@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { cardInt, cardStr, combosOfClass, seedFrom, xorshift32 } from '../shared/poker-eval.js';
 import { handIndex } from '../training/solver/ranges.js';
 import { DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
-import { naiveBestValue, naiveFacing, naiveLocate, questionDistribution, solveSpot } from './helpers/solver-oracle.mjs';
+import { naiveFacing, naiveHandValue, naiveLocate, questionDistribution, solveSpot } from './helpers/solver-oracle.mjs';
 
 const RIVER = { street: 'river', board: ['Kd', 'Qh', '8c', '5s', '2d'], pot: 8, stack: 30,
   ranges: [{ AKs: 1, AQs: 0.5, KQs: 1, JJ: 1, TT: 0.5, '98s': 1, A5s: 0.75, KJo: 0.5 }, { AA: 0.5, AKo: 1, KQs: 1, QQ: 1, JTs: 1, '87s': 0.5, A4s: 1, KTs: 1 }],
@@ -26,7 +26,7 @@ test('a decision node reports the acting range by class, with frequencies that s
   assert.deepEqual(root.board, RIVER.board);
   assert.deepEqual(root.actions.map((action) => action.kind), ['check', 'bet', 'bet']);
   assert.equal(root.reached, true);
-  close(root.share, 1, 1e-6, 'every deal reaches the root');
+  close(root.lineShare, 1, 1e-6, 'every deal reaches the root');
   close(root.overall.reduce((a, b) => a + b, 0), 1, 2e-4);
   assert.deepEqual(root.classes.map((row) => row.cls).sort(), Object.keys(RIVER.ranges[0]).sort());
   for (const row of root.classes) {
@@ -35,7 +35,9 @@ test('a decision node reports the acting range by class, with frequencies that s
     const live = combosOfClass(row.cls).filter((combo) => !combo.some((card) => solved.board.includes(card))).length;
     close(row.combos, live * RIVER.ranges[0][row.cls], 1e-3, `${row.cls} combos`);
   }
+  close(root.classes.reduce((sum, row) => sum + row.share, 0), 1, 1e-4, 'class shares');
   assert.deepEqual(root.opponent.map((row) => row.cls).sort(), Object.keys(RIVER.ranges[1]).sort());
+  close(root.opponent.reduce((sum, row) => sum + row.share, 0), 1, 1e-4, 'opponent shares');
   assert.equal(root.hand, undefined);
   assert.equal(root.detail, undefined);
 });
@@ -96,13 +98,15 @@ for (const [name, spot, iterations, pick] of [
     for (const cls of view.classes.map((row) => row.cls)) {
       for (const combo of solved.solution.node(path, { detail: cls }).detail) {
         const h = handIndex(solved.hands[p], combo.cards);
-        const facing = naiveFacing(solved, p, h, naive.reach[1 - p]);
-        const held = combo.cards.some((card) => naive.dealt.includes(cardInt(card)));
+        const mine = [solved.hands[p].c1[h], solved.hands[p].c2[h]];
+        const facing = naiveFacing(solved, p, mine, naive.reach[1 - p]);
+        const held = mine.some((card) => naive.dealt.includes(card));
         if (!combo.reached) { assert.ok(held || !(facing > 1e-12) || !view.reached, combo.cards.join('')); continue; }
         assert.ok(!held, 'a hand holding the river card is not reported');
         naive.node.children.forEach((child, a) => {
           if (!view.actions[a].supported) { assert.equal(combo.ev[a], null); return; }
-          const expected = naiveBestValue(solved, p, h, child, naive.reach[1 - p], naive.dealt) / facing + spot.pot / 2 + naive.node.commit[p];
+          // Both players on their average strategies below the action (the hand's own later mix included).
+          const expected = naiveHandValue(solved, p, mine, h, child, naive.reach[1 - p], naive.dealt) / facing + spot.pot / 2 + naive.node.commit[p];
           close(combo.ev[a], expected, 2e-3, `${combo.cards.join('')} action ${a}`);
           checked += 1;
         });
@@ -111,6 +115,33 @@ for (const [name, spot, iterations, pick] of [
     assert.ok(checked > 10, `compared ${checked} values`);
   });
 }
+
+test('how often a line is played is measured on the board it is played on', () => {
+  const solved = solveSpot(TURN, 30);
+  // After check, check and a river card: the out-of-position player opens the river. Every deal the board allows
+  // that checked the turn through reaches this node, so the share is the probability of check-check on this river.
+  for (const river of ['Jc', '9h', 'As']) {
+    const path = [0, 0, river];
+    const view = solved.solution.node(path);
+    const naive = naiveLocate(solved, path, cardInt);
+    const card = cardInt(river);
+    let reached = 0;
+    let allowed = 0;
+    for (let i = 0; i < solved.hands[0].c1.length; i += 1) {
+      for (let j = 0; j < solved.hands[1].c1.length; j += 1) {
+        const held = [solved.hands[0].c1[i], solved.hands[0].c2[i], solved.hands[1].c1[j], solved.hands[1].c2[j]];
+        if (new Set(held).size !== 4 || held.includes(card)) continue;
+        allowed += solved.hands[0].weight[i] * solved.hands[1].weight[j];
+        reached += naive.reach[0][i] * naive.reach[1][j];
+      }
+    }
+    close(view.lineShare, reached / allowed, 1e-5, river);
+    assert.ok(view.lineShare <= 1 + 1e-9);
+  }
+  // The turn node after a check: no card was dealt, so the share is the plain probability of the check.
+  const afterCheck = solved.solution.node([0]);
+  close(afterCheck.lineShare, solved.solution.node([]).overall[0], 2e-4);
+});
 
 // The polarised game of the core tests: out of position never bets, so everything below its bet is untrained.
 const POLAR = { street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack: 10, ranges: [{ KK: 1 }, { AA: 1, QQ: 1 }],
@@ -124,13 +155,16 @@ test('an action the range never takes has no value unless nothing is left for th
   assert.equal(root.hand.ev[1], null);
   assert.ok(root.hand.ev[0] !== null);
   assert.equal(root.classes[0].ev[1], null);
-  const shoved = solved.solution.grade([], { side: 0, hand: ['Kh', 'Ks'], action: 1 });
+  const shoved = solved.solution.grade([], { side: 0, hand: ['Kh', 'Ks'], action: 1, converged: true });
   assert.equal(shoved.comparable, false);
   assert.equal(shoved.reason, 'action-not-supported');
   assert.equal(shoved.gap, undefined);
-  const checked = solved.solution.grade([], { side: 0, hand: ['Kh', 'Ks'], action: 0 });
+  // Checking is the only action with a value: there is nothing to compare it with, so no band is given.
+  const checked = solved.solution.grade([], { side: 0, hand: ['Kh', 'Ks'], action: 0, converged: true });
   assert.equal(checked.comparable, true);
+  assert.equal(checked.alternatives, 1);
   assert.equal(checked.gap, 0);
+  assert.equal(checked.band, null);
   // The node below the untrained bet is not reached: it reports no strategy at all.
   const below = solved.solution.node([1], { side: 1, hand: ['Ah', 'As'] });
   assert.equal(below.reached, false);
@@ -152,31 +186,73 @@ test('grading one action: the gap to the best action, its share of the pot and a
   const at = [0];
   const root = solved.solution.node(at, { detail: 'AA' });
   const combo = root.detail.find((entry) => entry.reached);
-  const big = 0;
-  const graded = solved.solution.grade(at, { side: 1, hand: combo.cards, action: big });
+  const graded = solved.solution.grade(at, { side: 1, hand: combo.cards, action: 0, converged: true });
   assert.equal(graded.comparable, true);
-  assert.equal(graded.action, big);
+  assert.equal(graded.outside, false);
+  assert.equal(graded.action, 0);
+  assert.equal(graded.alternatives, 3);
   const best = Math.max(...combo.ev.filter((value) => value !== null));
   close(graded.best, best, 1e-9);
   assert.equal(graded.node.hand.ev[graded.bestAction], graded.best);
-  close(graded.gap, best - combo.ev[big], 1.5e-3);
+  close(graded.gap, best - combo.ev[0], 1.5e-3);
   close(graded.gapShare, graded.gap / 8, 1e-4);
   assert.equal(graded.band, graded.gapShare <= DISPLAY_BANDS.close ? 'close' : graded.gapShare <= DISPLAY_BANDS.clear ? 'clear' : 'wide');
-  assert.equal(graded.frequency, combo.freq[big]);
+  assert.notEqual(graded.band, 'close');
+  assert.equal(graded.frequency, combo.freq[0]);
   assert.ok(graded.gap > 0.5, `checking back aces costs chips: ${graded.gap}`);
-  assert.equal(solved.solution.grade(at, { side: 1, hand: combo.cards, action: graded.bestAction }).gap, 0);
-  assert.equal(solved.solution.grade(at, { side: 1, hand: combo.cards, action: graded.bestAction }).band, 'close');
+  const top = solved.solution.grade(at, { side: 1, hand: combo.cards, action: graded.bestAction, converged: true });
+  assert.equal(top.gap, 0);
+  assert.equal(top.band, 'close');
   assert.deepEqual(graded.node.board, RIVER.board);
+  // A solve that is not close to equilibrium gives the numbers and no band.
+  const unfinished = solved.solution.grade(at, { side: 1, hand: combo.cards, action: 0 });
+  assert.equal(unfinished.band, null);
+  assert.equal(unfinished.gap, graded.gap);
+  const raw = solveSpot(RIVER, 1);
+  assert.equal(raw.solution.grade(at, { side: 1, hand: combo.cards, action: 0, converged: false }).band, null);
 });
 
-test('hands outside the range, impossible hands and bad paths are told apart', () => {
+test('a hand outside the range is compared as a hypothetical against the solve\'s fixed opponent', () => {
+  const solved = solveSpot(RIVER, 300);
+  const at = [0];
+  const hand = ['7h', '2c'];
+  assert.equal(handIndex(solved.hands[1], hand), -1);
+  const view = solved.solution.node(at, { side: 1, hand });
+  assert.deepEqual({ ...view.hand, ev: undefined }, { cards: hand, outside: true, reached: true, reach: 0, freq: null, ev: undefined });
+  // Its values: the opponent on the average strategy, this hand on its best line below each action.
+  const naive = naiveLocate(solved, at, cardInt);
+  const mine = hand.map(cardInt);
+  const facing = naiveFacing(solved, 1, mine, naive.reach[0]);
+  naive.node.children.forEach((child, a) => {
+    close(view.hand.ev[a], naiveHandValue(solved, 1, mine, null, child, naive.reach[0], naive.dealt) / facing + RIVER.pot / 2 + naive.node.commit[1], 2e-3, `action ${a}`);
+  });
+  close(view.hand.ev[0], 0, 1e-9, 'seven high checks back and loses');
+  const graded = solved.solution.grade(at, { side: 1, hand, action: 0, converged: true });
+  assert.equal(graded.comparable, true);
+  assert.equal(graded.outside, true);
+  assert.equal(graded.band, null, 'a hypothetical gets no band');
+  assert.equal(graded.frequency, null);
+  close(graded.gap, Math.max(...view.hand.ev) - view.hand.ev[0], 1.5e-3);
+  // The ranges of the solve are untouched by the question.
+  assert.equal(handIndex(solved.hands[1], hand), -1);
+  assert.equal(solved.solution.node(at).classes.some((row) => row.cls === '72o'), false);
+});
+
+test('impossible hands and bad paths are told apart', () => {
   const solved = solveSpot(TURN, 30);
-  assert.equal(solved.solution.grade([], { side: 0, hand: ['7h', '2c'], action: 0 }).reason, 'hand-not-in-range');
-  assert.equal(solved.solution.node([], { side: 0, hand: ['7h', '2c'] }).hand.unknown, true);
-  // After the river 9h, the hand 9h8h cannot be held any more.
-  const blocked = solved.solution.grade([0, 0, '9h'], { side: 0, hand: ['9h', '8h'], action: 0 });
+  // After the river 9h, the hand 9h8h cannot be held any more, although the opponent's reach is untouched.
+  const blocked = solved.solution.grade([0, 0, '9h'], { side: 0, hand: ['9h', '8h'], action: 0, converged: true });
   assert.equal(blocked.comparable, false);
   assert.equal(blocked.reason, 'hand-not-possible');
+  assert.deepEqual(blocked.node.hand, { cards: ['9h', '8h'], reached: false });
+  const detail = solved.solution.node([0, 0, '9h'], { detail: '98s' }).detail;
+  assert.deepEqual(detail.find((entry) => entry.cards.includes('9h')), { cards: ['9h', '8h'], reached: false });
+  assert.ok(detail.some((entry) => entry.reached));
+  // A hand outside the range that holds a board card or the river card is impossible too.
+  for (const hand of [['Kd', '2c'], ['9h', '2c']]) {
+    assert.equal(solved.solution.grade([0, 0, '9h'], { side: 0, hand, action: 0 }).reason, 'hand-not-possible');
+    assert.deepEqual(solved.solution.node([0, 0, '9h'], { side: 0, hand }).hand, { cards: hand, outside: true, reached: false });
+  }
   const chance = solved.solution.node([0, 0]);
   assert.equal(chance.kind, 'chance');
   assert.equal(chance.street, 'river');
@@ -192,6 +268,8 @@ test('hands outside the range, impossible hands and bad paths are told apart', (
   invalid(() => solved.solution.node('x'));
   invalid(() => solved.solution.node(Array.from({ length: SOLUTION_LIMITS.maxPath + 1 }, () => 0)));
   invalid(() => solved.solution.node([], { side: 1, hand: ['Ah', 'As'] }));
+  invalid(() => solved.solution.node([], { side: 0, hand: ['Ah', 'Ah'] }));
+  invalid(() => solved.solution.node([], { side: 0, hand: ['Ah'] }));
   invalid(() => solved.solution.node([], { detail: 'ZZ' }));
   invalid(() => solved.solution.grade([], { side: 1, hand: ['Ah', 'As'], action: 0 }));
   invalid(() => solved.solution.grade([], { side: 0, hand: ['Ah', 'Kh'], action: 7 }));
@@ -203,26 +281,33 @@ test('a query result is owned by the caller: later queries do not change it', ()
   const copy = structuredClone(first);
   solved.solution.node([1], { detail: 'KQs' });
   solved.solution.grade([], { side: 0, hand: first.detail[0].cards, action: 0 });
+  solved.solution.grade([0], { side: 1, hand: ['7h', '2c'], action: 0 });
   solved.solver.exploitability();
   assert.deepEqual(first, copy);
 });
 
-test('a hand its own strategy never brings to a node still has values, and no mix', () => {
-  const solved = solveSpot(POLAR, 3000);
-  // QQ checks back half the time and bets half; AA always bets. At the showdown node nothing is asked, so use the
-  // facing node of a game where a class always folds instead: KK facing the bet after checking is on its path, and
-  // AA at the node after a check has reach for betting only.
-  const view = solved.solution.node([0], { side: 1, hand: ['Ah', 'As'] });
-  assert.equal(view.hand.reached, true);
-  assert.equal(view.hand.played, true);
-  assert.ok(view.hand.freq[1] > 0.98);
+test('a hand that hardly ever takes a line still has a mix and values at the nodes of that line', () => {
+  const river = solveSpot(RIVER, 300);
+  // In position bets small after a check and is raised. Hands that almost never bet small have next to no reach here.
+  const path = [0, 1, 2];
+  const view = river.solution.node(path);
+  assert.ok(view.reached);
+  let rare = 0;
+  for (const row of view.classes) {
+    for (const combo of river.solution.node(path, { detail: row.cls }).detail.filter((entry) => entry.reached)) {
+      assert.equal(combo.ev[0], 0);
+      assert.ok(combo.ev.every((value) => typeof value === 'number'));
+      assert.ok(Math.abs(combo.freq.reduce((a, b) => a + b, 0) - 1) < 3e-4);
+      if (combo.reach < 0.01) rare += 1;
+    }
+  }
+  assert.ok(rare > 0, 'some hands hardly ever get here');
 });
 
 test('training questions follow the distribution of hands played out by the solution (river)', () => {
   const solved = solveSpot(RIVER, 120);
   for (const side of [0, 1]) {
-    const { distribution, total } = questionDistribution(solved, side, cardStr);
-    close(total, 1, 1e-9, 'every hand played out meets a decision of each side here');
+    const { distribution } = questionDistribution(solved, side, cardStr);
     const uniform = uniformFrom(`river-${side}`);
     const counts = new Map();
     const samples = 60000;
@@ -267,15 +352,39 @@ test('questions on the turn: the river is never a card either player holds, and 
   assert.ok(exact.get('none') > 0.3, 'many questions are asked before the river');
 });
 
+test('every visit of a decision is equally likely, however many decisions its hand held', () => {
+  // On the turn the out-of-position player decides once or several times in a hand (check, then facing a bet, then
+  // the river). Count questions by how deep they sit and compare with the exact visit frequencies.
+  const solved = solveSpot(TURN, 30);
+  const { distribution } = questionDistribution(solved, 0, cardStr);
+  const depthOf = (key) => JSON.parse(key)[1].length;
+  const exact = new Map();
+  for (const [key, value] of distribution) exact.set(depthOf(key), (exact.get(depthOf(key)) ?? 0) + value);
+  assert.ok(exact.size >= 3, 'decisions come up at several depths');
+  const uniform = uniformFrom('visits');
+  const samples = 40000;
+  const counts = new Map();
+  for (let k = 0; k < samples; k += 1) {
+    const depth = solved.solution.sampleQuestion({ side: 0, uniform }).path.length;
+    counts.set(depth, (counts.get(depth) ?? 0) + 1);
+  }
+  for (const [depth, share] of exact) close((counts.get(depth) ?? 0) / samples, share, 0.012, `depth ${depth}`);
+  // The root is asked less often than once per hand: a hand with later decisions spreads over them.
+  assert.ok(exact.get(0) < 0.75);
+});
+
 test('questions are reproducible from the random numbers, and either side can be asked', () => {
   const solved = solveSpot(RIVER, 60);
   const draw = (seed) => { const uniform = uniformFrom(seed); return Array.from({ length: 20 }, () => solved.solution.sampleQuestion({ uniform })); };
   assert.deepEqual(draw('a'), draw('a'));
   const sides = new Set(draw('b').map((question) => question.side));
   assert.deepEqual([...sides].sort(), [0, 1]);
-  const edges = [0, 0.999999999, 0, 0.999999999, 0, 0.999999999, 0, 0.999999999];
-  let k = 0;
-  const question = solved.solution.sampleQuestion({ side: 1, uniform: () => edges[k++ % edges.length] });
-  assert.equal(question.side, 1);
-  assert.equal(question.history.length, question.path.length);
+  // The smallest random number picks the first pair, the first action everywhere and the first decision met.
+  const first = solved.solution.sampleQuestion({ side: 1, uniform: () => 0 });
+  assert.equal(first.side, 1);
+  assert.equal(first.history.length, first.path.length);
+  assert.ok(first.path.every((step) => step === 0));
+  // The largest one never throws: it yields a question or, when every hand it plays out is turned down, nothing.
+  const last = solved.solution.sampleQuestion({ side: 0, uniform: () => 1 - 2 ** -32 });
+  assert.ok(last === null || last.side === 0);
 });

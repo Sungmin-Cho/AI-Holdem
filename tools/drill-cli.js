@@ -710,6 +710,99 @@ export async function readSpotChart(storeDir, { spotKey, source: requested } = {
   });
 }
 
+// ---- solver lab -----------------------------------------------------------------------------
+// The lab shows ranges taken from v3 chart cells, so it is a chart view: the same record, the same lock while a
+// measurement run is open. `labChart` is the only place the lab gets chart content from, and it is the pinned
+// dataset's quantized cell (what the chart view shows), not the generator's continuous value.
+const LAB_HANDS = (() => {
+  const out = [];
+  for (let i = 0; i < 13; i += 1) {
+    out.push(`${RANKS[i]}${RANKS[i]}`);
+    for (let j = i + 1; j < 13; j += 1) out.push(`${RANKS[i]}${RANKS[j]}s`, `${RANKS[i]}${RANKS[j]}o`);
+  }
+  return out;
+})();
+const labCharts = new Map();
+/** One v3 spot's cells as { source, raise, call }: 169 frequencies in shared/poker-eval HAND_CLASSES order, or null. */
+export function labChart(spotKey) {
+  if (!parsePreflopKeyV3(spotKey)) return null;
+  if (labCharts.has(spotKey)) return labCharts.get(spotKey);
+  let chart;
+  try { chart = spotChart(spotKey, V3_REFERENCE_SOURCE); } catch (error) {
+    if (error.code === 'UNSUPPORTED_SPOT') return null;
+    throw error;
+  }
+  const row = { source: chart.source, raise: Float64Array.from(LAB_HANDS, (hand) => chart.cells[hand]?.raise ?? 0),
+    call: Float64Array.from(LAB_HANDS, (hand) => chart.cells[hand]?.call ?? 0) };
+  labCharts.set(spotKey, row);
+  return row;
+}
+
+// Several chart views at once (caller holds the drill lock), in the order recordChartView uses: the ledger rows
+// first, then the recent-view file. `ledger` views get a ledger row and a fresh recent-view row; `file` views only
+// the fresh recent-view row (their ledger row is recent enough, see lab-service). A failure after the ledger leaves
+// the views over-recorded, the conservative side.
+function recordChartViews(storeDir, { ledger, file }, at, fault) {
+  const row = (view) => ({ at, sourceIdentity: { ...view.source }, spotKey: view.spotKey });
+  const latest = new Map();
+  for (const entry of [...loadExposures(storeDir), ...ledger.map(row), ...file.map(row)]) {
+    if (Date.parse(at) - Date.parse(entry.at) > EXPOSURE_WINDOW_MS) continue;
+    const key = JSON.stringify([entry.sourceIdentity.id, entry.sourceIdentity.version, entry.sourceIdentity.contentSha256 ?? null, entry.spotKey]);
+    const prior = latest.get(key);
+    if (!prior || Date.parse(entry.at) >= Date.parse(prior.at)) latest.set(key, entry);
+  }
+  const rows = [...latest.values()].sort((left, right) => left.at.localeCompare(right.at));
+  if (ledger.length) appendLedgerRows(trainingRoot(storeDir), 'exposure', ledger.map(row), { at, seedRows: () => readRecentViewSeed(trainingRoot(storeDir)) });
+  fault('recent-view');
+  writeContained(trainingRoot(storeDir), EXPOSURE_SEGMENTS, JSON.stringify(rows), { mode: 'replace' });
+}
+
+/**
+ * The lab's gate, under the drill lock: nothing derived from a chart leaves while a measurement run may be open,
+ * the chart views are written before anything is released, and the release itself happens inside the lock.
+ *
+ * No session file is no run. A session that cannot be read or is not a session is an unknown state (STUDY_BUSY); a
+ * measurement run that is not provably finished is GRID_LOCKED. An ordinary practice run, pending answer or not,
+ * does not block: the lab changes no review state.
+ *
+ *   plan(session)  called inside the lock with a token naming the drill session's state (it changes whenever a run
+ *                  starts or moves on); returns { ledger, file }: spot keys to record in the exposure ledger and
+ *                  spot keys whose recent-view row is refreshed without a ledger row
+ *   deliver()      called last, synchronously, still inside the lock: the caller hands the content over here, so
+ *                  that no run can start between the check and the release
+ *   fault          a test seam between the writes
+ */
+export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }), deliver = () => {}, now = new Date().toISOString(), fault = () => {} } = {}) {
+  return withDrillLock(storeDir, () => {
+    let session = null;
+    try {
+      session = JSON.parse(openContained(trainingRoot(storeDir), SESSION_SEGMENTS, { maxBytes: SESSION_MAX_BYTES }).toString('utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw coded('STUDY_BUSY', 'the drill session cannot be read');
+    }
+    if (session !== null) {
+      if (!object(session) || typeof session.mode !== 'string') throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
+      if (LOCKED_RUN_MODES.has(session.mode) && !runProvenFinished(session)) {
+        throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
+      }
+    }
+    const token = session === null ? 'none' : JSON.stringify([session.sessionId ?? null, session.mode, session.index ?? null, session.queue?.length ?? null, session.pending ? 1 : 0]);
+    const wanted = plan(token);
+    const view = (spotKey) => {
+      const chart = labChart(spotKey);
+      if (!chart) throw coded('UNSUPPORTED_SPOT', 'spot is not in the reference dataset');
+      return { source: chart.source, spotKey };
+    };
+    const views = { ledger: wanted.ledger.map(view), file: wanted.file.map(view) };
+    if (views.ledger.length || views.file.length) {
+      fault('before-record');
+      recordChartViews(storeDir, views, now, fault);
+    }
+    deliver();
+    return { session: token, ledger: wanted.ledger, file: wanted.file };
+  });
+}
+
 // A run is provably finished only when its whole shape says so. Anything else
 // (a foreign shape, a non-list queue, a bad index, a pending answer) is treated as
 // unfinished by a protected start.

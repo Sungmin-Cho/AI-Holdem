@@ -3,7 +3,7 @@
 // representation, so its digest names the solve.
 import { cardInt, cardStr } from '../../shared/poker-eval.js';
 import { hashCanonical } from '../../shared/decision-observation.js';
-import { BOARD_CARDS, TREE_LIMITS, buildTree, normalizeTreeConfig } from './tree.js';
+import { BOARD_CARDS, TREE_LIMITS, actionIndex, buildTree, normalizeTreeConfig, pathOfLine } from './tree.js';
 import { normalizeRange, rangeHands } from './ranges.js';
 import { estimateBytes } from './cfr.js';
 
@@ -94,6 +94,11 @@ function runoutsFrom(street) {
  * Builds the tree and the two expanded ranges of a normalized spot and checks
  * them against the limits. Throws SOLVER_RANGE_EMPTY, SOLVER_TOO_LARGE or
  * SOLVER_LINE_INVALID.
+ *
+ * A spot with a line is about one decision: `focus` is the path to it and the
+ * player who makes it. The line must end at a decision (a check or call that
+ * closes the street leads nowhere to decide), and an observed action must be
+ * one of that decision's actions.
  */
 export function prepareSpot(normalized) {
   const board = normalized.board.map((card) => cardInt(card));
@@ -105,5 +110,17 @@ export function prepareSpot(normalized) {
     deck, line: normalized.line, observed: normalized.observed, maxDecisions: SPOT_LIMITS.maxDecisions });
   const bytes = estimateBytes({ decisions: tree.decisions, hands: [hands[0].c1.length, hands[1].c1.length], runouts: runoutsFrom(normalized.street) });
   if (bytes > SPOT_LIMITS.maxBytes) throw coded('SOLVER_TOO_LARGE', 'the spot needs more memory than the limit');
-  return { board, hands, tree, bytes };
+  let focus = null;
+  if (normalized.line !== null || normalized.observed !== null) {
+    const path = pathOfLine(tree, normalized.line ?? [], normalized.stack);
+    let node = tree.root;
+    for (const step of path ?? []) node = node.children[step];
+    if (!path || node.type !== 'decision') throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
+    const observed = normalized.observed;
+    if (observed && (observed.player !== node.player || actionIndex(node, observed, normalized.stack) < 0)) {
+      throw coded('SOLVER_LINE_INVALID', 'the observed action is not an action of the decision');
+    }
+    focus = { path, player: node.player, observed: observed ? actionIndex(node, observed, normalized.stack) : -1 };
+  }
+  return { board, hands, tree, bytes, focus };
 }

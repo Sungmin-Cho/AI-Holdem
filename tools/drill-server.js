@@ -8,6 +8,7 @@ import { startDrill, nextQuestion, answerQuestion, readDrillSession, readSpotCha
 import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
+import { createLabService } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY = 64 * 1024;
@@ -46,6 +47,14 @@ const REPLAY_STATIC = new Map([
   ['/public/replay.css', ['server/public/replay.css', 'text/css; charset=utf-8']],
   ...['decision-facts', 'poker-eval'].map(name => [`/shared/${name}.js`, [`shared/${name}.js`, 'text/javascript; charset=utf-8']]),
 ]);
+// The solver lab: its page and that page's whole import closure, so that it loads on a listener without the replay assets.
+const LAB_STATIC = new Map([
+  ['/lab.html', ['server/drill-public/lab.html', 'text/html; charset=utf-8']],
+  ['/lab.js', ['server/drill-public/lab.js', 'text/javascript; charset=utf-8']],
+  ['/lab-format.js', ['server/drill-public/lab-format.js', 'text/javascript; charset=utf-8']],
+  ['/lab.css', ['server/drill-public/lab.css', 'text/css; charset=utf-8']],
+  ['/replay-library-state.js', ['server/drill-public/replay-library-state.js', 'text/javascript; charset=utf-8']],
+]);
 const CLIENT_ERRORS = new Map([
   ['REPLAY_BAD_REQUEST', 400], ['REPLAY_NOT_FOUND', 404], ['REPLAY_NOT_COMPLETED', 409],
   ['REPLAY_UNAVAILABLE', 422], ['REPLAY_UNSUPPORTED', 422], ['REPLAY_LIMIT_EXCEEDED', 413], ['REPLAY_BUSY', 429],
@@ -56,6 +65,8 @@ const CLIENT_ERRORS = new Map([
   ['RETEST_NOT_DUE', 409], ['UNFINISHED_RUN', 409], ['GRID_LOCKED', 409], ['INCOMPLETE_ASSESSMENT', 409], ['SOURCE_UNAVAILABLE', 409], ['SOURCE_CHANGED', 409], ['SOURCE_UNVERIFIED', 409],
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
+  ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
+  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_OCCUPIED', 409], ['LAB_FAILED', 500], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -126,6 +137,25 @@ const START_FIELDS = {
     && Object.keys(value).sort().join(',') === 'contentSha256,id,version'
     && string(64)(value.id) && string(32)(value.version) && /^[0-9a-f]{64}$/.test(value.contentSha256),
 };
+const CARD = (value) => typeof value === 'string' && /^[2-9TJQKA][shdc]$/.test(value);
+const cards = (min, max) => (value) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(CARD);
+const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
+const side = (value) => value === 0 || value === 1;
+const revision = (value) => Number.isInteger(value) && value >= 1 && value <= 1_000_000;
+const labPath = (value) => Array.isArray(value) && value.length <= 24 && value.every((step) => CARD(step) || (Number.isInteger(step) && step >= 0 && step < 16));
+const LAB_FIELDS = {
+  spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
+    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(4, 5), tree: string(16) },
+  ['seated', 'potType', 'opener', 'defender', 'street', 'flopLine']],
+  'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
+    ['gameId', 'handNo', 'decisionId']],
+  solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken }, ['spotId']],
+  stop: [{ solveId: labToken }, ['solveId']],
+  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: string(4), revision }, ['solveId', 'path']],
+  deal: [{ solveId: labToken, side, revision }, ['solveId']],
+  grade: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
+    ['solveId', 'path', 'side', 'hand', 'action']],
+};
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -134,16 +164,21 @@ const ANSWER_FIELDS = {
 
 /** Shared HTTP adapter. Store and hooks are trusted startup configuration only. */
 export function createDrillHandler({ storeDir, token, onActivity = () => {}, beforeRequest = () => {},
-  health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport } = {}) {
+  health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport, labService, labEnabled = true } = {}) {
   if (typeof storeDir !== 'string' || !storeDir || typeof token !== 'string' || !token) {
     throw new TypeError('storeDir and token required');
   }
   // Privileged constructor options support mixed-version fixtures; HTTP callers
   // cannot change this closure or the library capability.
-  const assets = staticAssets ?? new Map([...STATIC, ...(replayEnabled ? REPLAY_STATIC : [])]);
+  const assets = staticAssets ?? new Map([...STATIC, ...(replayEnabled ? REPLAY_STATIC : []), ...(labEnabled ? LAB_STATIC : [])]);
   let libraryPromise;
   const library = () => replayLibrary ?? (libraryPromise ??= import('./replay-library.js').then(({ createReplayLibrary }) => createReplayLibrary(storeDir)).catch(error => { libraryPromise = undefined; throw error; }));
-  return async (req, res) => {
+  // The solver lab: its routes, its assets and the capability go together (`labEnabled`). The service is made on the
+  // first lab request, so a listener nobody opens the lab on has no worker and no timer.
+  let lab = labService ?? null;
+  const labOf = () => (lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
+    readHand: replayEnabled ? async (gameId, handNo) => (await library()).readHand(gameId, handNo) : null }));
+  const handler = async (req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       const api = url.pathname === '/api' || url.pathname.startsWith('/api/');
@@ -176,7 +211,40 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...health.capabilities, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}) } }); return;
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...health.capabilities, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labEnabled ? { solverLab: 1 } : {}) } }); return;
+      }
+      if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
+        if (!labEnabled) fail('NOT_FOUND');
+        const route = url.pathname.slice('/api/lab/'.length);
+        const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
+        if (req.method === 'GET') {
+          if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
+          if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
+          if (route === 'solve') {
+            const id = one('id');
+            if (!labToken(id)) fail('USAGE');
+            sendJson(res, 200, { ok: true, solve: labOf().status(id) }); return;
+          }
+          if (route === 'hand') {
+            const handNo = one('hand');
+            if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
+            sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
+          }
+          fail('NOT_FOUND');
+        }
+        if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
+        const body = await readJsonBody(req, res); if (body === null) return;
+        await beforeRequest();
+        typedBody(body, ...LAB_FIELDS[route]);
+        const service = labOf();
+        // Content is handed to the response inside the lab's gate (under the drill lock): queued here, it is out.
+        const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
+        if (route === 'solve') send({ solve: await service.solve(body) });
+        else if (route === 'stop') send({ solve: await service.stop(body.solveId) });
+        else if (route === 'spot') await service.spot(body, send);
+        else if (route === 'hand-spot') await service.handSpot(body, send);
+        else await service[route](body, send);
+        return;
       }
       if (url.pathname === '/api/replays' || url.pathname.startsWith('/api/replays/')) {
         if (!replayEnabled || req.method !== 'GET') fail('NOT_FOUND');
@@ -249,20 +317,30 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       const nextAvailableAt = code === 'RETEST_NOT_DUE' && typeof error.nextAvailableAt === 'string'
         && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
       sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
-        ...(nextAvailableAt ? { nextAvailableAt } : {}) });
+        ...(nextAvailableAt ? { nextAvailableAt } : {}),
+        // Another tab's solve is open: say which, so the page can offer to take its place.
+        ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}) });
     }
   };
+  /** Ends what the handler started on its own: the lab's worker and timers. */
+  handler.dispose = async () => { await lab?.dispose(); };
+  return handler;
 }
 
 export async function startDrillServer({ port = 0, ...options } = {}) {
-  const server = http.createServer(createDrillHandler(options));
+  const handler = createDrillHandler(options);
+  const server = http.createServer(handler);
   server.requestTimeout = 10_000;
   server.headersTimeout = 10_000;
-  const close = () => new Promise((resolve, reject) => {
-    if (!server.listening) { resolve(); return; }
-    server.close((error) => error ? reject(error) : resolve());
-    server.closeAllConnections();
-  });
+  const close = async () => {
+    // The lab first: it refuses new work and ends its worker, so nothing answers after the listener is gone.
+    await handler.dispose();
+    await new Promise((resolve, reject) => {
+      if (!server.listening) { resolve(); return; }
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+  };
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close }));

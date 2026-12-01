@@ -117,12 +117,12 @@ export function presetSpot(input, chartOf) {
       lines.push({ street: count === 3 ? 'flop' : 'turn', line: name, bet: null });
       continue;
     }
-    // The likelihoods read the bet as a share of the pot: they get the exact share, the chips are rounded.
+    // The likelihoods read the bet as a share of the pot: they get the preset's share itself, the chips are rounded.
     const exact = fraction * pot;
     const bet = round4(exact);
     if (!(bet < stack)) throw coded('SOLVER_SPEC_INVALID', 'the line leaves no stack behind');
     if (aggressor === 1) seen[0].push({ action: 'check', board: shown });
-    seen[aggressor].push({ action: 'raise', board: shown, potTotal: pot, callAmount: 0, amount: exact });
+    seen[aggressor].push({ action: 'raise', board: shown, share: fraction, callAmount: 0 });
     seen[1 - aggressor].push({ action: 'call', board: shown, potTotal: pot + exact, callAmount: exact, amount: exact });
     lines.push({ street: count === 3 ? 'flop' : 'turn', line: name, bet });
     pot = round4(pot + 2 * bet);
@@ -133,6 +133,6 @@ export function presetSpot(input, chartOf) {
   const spec = { schemaVersion: SPOT_SCHEMA_VERSION, street, board: [...board], pot: round4(pot), stack: round4(stack), ranges: narrowed,
     tree, line: null, observed: null };
   const context = { origin: 'preset', seated, potType, positions: sides, opener, defender, aggressor, lines, tree: treeName,
-    ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false, projected: false, heroOutside: false } };
+    ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false, projected: false, projection: [], heroOutside: false } };
   return { spec, context, spotKeys: situation.spotKeys };
 }

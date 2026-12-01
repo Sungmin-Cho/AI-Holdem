@@ -38,12 +38,13 @@ export function naiveLocate({ tree, hands, solver }, path, cardInt) {
 }
 
 /**
- * Counterfactual value of hand `h` of player `pl` at `node`: the opponent on its average strategy, `pl` choosing
- * the best action for this hand at every later node of its own. Not divided by the opponent's reach.
+ * Counterfactual value at `node` of one hand of player `pl`, given as two card ints: the opponent on its average
+ * strategy and, at the hand's own later nodes, either the average strategy of hand index `own` (a hand of the range)
+ * or, with `own` null, the best action (a hand the solve holds no strategy for). Not divided by the opponent's reach.
  */
-export function naiveBestValue({ hands, solver, board }, pl, h, node, reach, dealt) {
+export function naiveHandValue({ hands, solver, board }, pl, mine, own, node, reach, dealt) {
   const m = hands[1 - pl].c1.length;
-  const mine = cardsOf(hands[pl], h);
+  const n = hands[pl].c1.length;
   const value = (at, opp, seen) => {
     if (at.type === 'fold' || at.type === 'showdown') {
       let total = 0;
@@ -65,8 +66,12 @@ export function naiveBestValue({ hands, solver, board }, pl, h, node, reach, dea
       });
       return total / (52 - board.length - seen.length - 4);
     }
-    if (at.player === pl) return Math.max(...at.children.map((child) => value(child, opp, seen)));
     const sigma = solver.averageStrategy(at);
+    if (at.player === pl) {
+      const below = at.children.map((child) => value(child, opp, seen));
+      if (own === null) return Math.max(...below);
+      return below.reduce((sum, v, a) => sum + sigma[a * n + own] * v, 0);
+    }
     let total = 0;
     at.children.forEach((child, a) => { total += value(child, opp.map((x, o) => x * sigma[a * m + o]), seen); });
     return total;
@@ -74,9 +79,8 @@ export function naiveBestValue({ hands, solver, board }, pl, h, node, reach, dea
   return value(node, reach, dealt);
 }
 
-/** Opponent reach a hand can meet: every opponent hand that shares no card with it. */
-export function naiveFacing({ hands }, pl, h, reach) {
-  const mine = cardsOf(hands[pl], h);
+/** Opponent reach a hand (two card ints) can meet: every opponent hand that shares no card with it. */
+export function naiveFacing({ hands }, pl, mine, reach) {
   let total = 0;
   for (let o = 0; o < hands[1 - pl].c1.length; o += 1) {
     const theirs = cardsOf(hands[1 - pl], o);
@@ -86,42 +90,39 @@ export function naiveFacing({ hands }, pl, h, reach) {
 }
 
 /**
- * The exact distribution of training questions for `side`: Map of JSON([hand index, path]) -> probability,
- * by enumerating every pair of hands and every way the hand can be played out.
+ * The exact distribution of training questions for `side`: Map of JSON([hand index, path]) -> probability that a
+ * visit of one of `side`'s decisions is that one, by enumerating every pair of hands and every way the hand can be
+ * played out. Every visit counts once, however many decisions its hand held.
  */
-export function questionDistribution({ tree, hands, solver, board }, side, cardStr) {
+export function questionDistribution({ tree, hands, solver }, side, cardStr) {
   const out = new Map();
-  let pairs = 0;
   const average = new Map(tree.decisions.map((node) => [node, solver.averageStrategy(node)]));
   for (let i = 0; i < hands[0].c1.length; i += 1) {
     for (let j = 0; j < hands[1].c1.length; j += 1) {
       const held = [...cardsOf(hands[0], i), ...cardsOf(hands[1], j)];
       if (new Set(held).size !== 4) continue;
-      const weight = hands[0].weight[i] * hands[1].weight[j];
-      pairs += weight;
       const index = [i, j];
-      const walk = (node, probability, path, met, dealt) => {
+      const walk = (node, probability, path) => {
         if (!(probability > 0)) return;
         if (node.type === 'chance') {
           const free = node.cards.filter((card) => !held.includes(card));
-          for (const card of free) walk(node.children[node.cards.indexOf(card)], probability / free.length, [...path, cardStr(card)], met, dealt + 1);
+          for (const card of free) walk(node.children[node.cards.indexOf(card)], probability / free.length, [...path, cardStr(card)]);
           return;
         }
-        if (node.type !== 'decision') {
-          for (const key of met) out.set(key, (out.get(key) ?? 0) + probability / met.length);
-          return;
+        if (node.type !== 'decision') return;
+        if (node.player === side) {
+          const key = JSON.stringify([index[side], path]);
+          out.set(key, (out.get(key) ?? 0) + probability);
         }
         const n = hands[node.player].c1.length;
         const sigma = average.get(node);
-        const here = node.player === side ? [...met, JSON.stringify([index[side], path])] : met;
-        node.children.forEach((child, a) => walk(child, probability * sigma[a * n + index[node.player]], [...path, a], here, dealt));
+        node.children.forEach((child, a) => walk(child, probability * sigma[a * n + index[node.player]], [...path, a]));
       };
-      walk(tree.root, weight, [], [], 0);
+      walk(tree.root, hands[0].weight[i] * hands[1].weight[j], []);
     }
   }
-  assert(board.length >= 4);
-  let total = 0;
-  for (const [key, value] of out) { out.set(key, value / pairs); total += value / pairs; }
-  return { distribution: out, total };
+  let visits = 0;
+  for (const value of out.values()) visits += value;
+  for (const [key, value] of out) out.set(key, value / visits);
+  return { distribution: out };
 }
-function assert(condition) { if (!condition) throw new Error('oracle precondition'); }

@@ -46,8 +46,9 @@ export function createSolver({ tree, board, hands, float64 = false }) {
       const a = hands[p].c1[i];
       const b = hands[p].c2[i];
       const weight = hands[p].weight[i];
+      // Weights are range weights, at most 1: larger numbers only invite overflow in the pair mass.
       if (!(a < b) || b > 51 || board.includes(a) || board.includes(b) || seen.has(a * 64 + b)
-        || !(weight > 0) || !Number.isFinite(weight)) throw coded('SOLVER_SPEC_INVALID', 'a range holds a malformed hand');
+        || !(weight > 0) || !(weight <= 1)) throw coded('SOLVER_SPEC_INVALID', 'a range holds a malformed hand');
       seen.add(a * 64 + b);
     }
   }
@@ -193,16 +194,27 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     }
   }
 
-  /** The average strategy of a node as an array [a * n + i]; uniform for a hand that never reached it. */
+  /**
+   * The average strategy of a node as an array [a * n + i]. A hand that never
+   * reached the node has no average: it gets its current regret-matched
+   * strategy instead, which is trained at every node whatever the hand's own
+   * reach (and is uniform only when no action has positive regret).
+   */
   function averageStrategy(node, out = new Float64Array(node.sum.length)) {
     const n = size[node.player];
     const actions = node.actions.length;
     const sum = node.sum;
+    const regret = node.regret;
     for (let i = 0; i < n; i += 1) {
       let total = 0;
       for (let a = 0; a < actions; a += 1) total += sum[a * n + i];
-      if (total > 0) for (let a = 0; a < actions; a += 1) out[a * n + i] = sum[a * n + i] / total;
-      else for (let a = 0; a < actions; a += 1) out[a * n + i] = 1 / actions;
+      if (total > 0) { for (let a = 0; a < actions; a += 1) out[a * n + i] = sum[a * n + i] / total; continue; }
+      let positive = 0;
+      for (let a = 0; a < actions; a += 1) { const r = regret[a * n + i]; if (r > 0) positive += r; }
+      for (let a = 0; a < actions; a += 1) {
+        const r = regret[a * n + i];
+        out[a * n + i] = positive > 0 ? (r > 0 ? r / positive : 0) : 1 / actions;
+      }
     }
     return out;
   }
@@ -336,6 +348,7 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     const m = size[1 - pl];
     let total = 0;
     for (let j = 0; j < m; j += 1) total += opp[j];
+    if (!(total > 0)) { out.fill(0, 0, size[pl]); return out; }
     const floor = total * 1e-9;
     for (let i = 0; i < size[pl]; i += 1) {
       if (out[i] > floor) continue;
@@ -375,8 +388,9 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     const first = valueOf(0, 1);
     const second = valueOf(1, 1);
     const gap = (first + second) / 2;
-    // A best response cannot do worse than the strategy it responds to; anything below rounding is a defect.
-    if (gap < -1e-6 * (1 + Math.abs(first) + Math.abs(second))) throw coded('SOLVER_INTERNAL', 'negative exploitability');
+    // A best response cannot do worse than the strategy it responds to: both values come from the same strategies in
+    // double precision, so anything beyond summation rounding, or a value that is not a number, is a defect.
+    if (!Number.isFinite(gap) || gap < -1e-9 * (1 + Math.abs(first) + Math.abs(second))) throw coded('SOLVER_INTERNAL', 'exploitability is not a non-negative number');
     return Math.max(0, gap);
   }
 
@@ -386,16 +400,15 @@ export function createSolver({ tree, board, hands, float64 = false }) {
   }
 
   /**
-   * Counterfactual values of player `pl`'s hands at `node` as a new array. The
-   * opponent plays its average strategy below the node; `pl` plays its own
-   * average strategy, or with `best` the best action for each hand. `opp` is
-   * the opponent's reach at the node (dealt cards already zeroed) and `dealt`
-   * the cards dealt since the root. Divide by `compatibleExact(pl, opp)` for a
-   * value per hand.
+   * Counterfactual values of player `pl`'s hands at `node` as a new array, with
+   * both players on their average strategies below it (see averageStrategy for
+   * a hand that never reached a node). `opp` is the opponent's reach at the
+   * node (dealt cards already zeroed) and `dealt` the cards dealt since the
+   * root. Divide by `compatibleExact(pl, opp)` for a value per hand.
    */
-  function valuesAt(node, pl, opp, dealt, { best = false } = {}) {
+  function valuesAt(node, pl, opp, dealt) {
     const out = new Float64Array(size[pl]);
-    walk(node, pl, opp, out, 0, [...dealt], best ? 1 : 2);
+    walk(node, pl, opp, out, 0, [...dealt], 2);
     return out;
   }
 

@@ -144,7 +144,7 @@ test('preset pots, stacks and positions', () => {
   assert.deepEqual(srp.spec.tree, treePreset('standard'));
   assert.equal(srp.spec.line, null);
   assert.equal(srp.spec.observed, null);
-  assert.deepEqual(srp.context.ranges, { source: 'local-preflop-baseline@3.0.0', method: 'coach-public-action-heuristic', calibrated: false, projected: false, heroOutside: false });
+  assert.deepEqual(srp.context.ranges, { source: 'local-preflop-baseline@3.0.0', method: 'coach-public-action-heuristic', calibrated: false, projected: false, projection: [], heroOutside: false });
   normalizeSpec(srp.spec);
 
   const blinds = preset({ opener: 'SB', defender: 'BB' });
@@ -179,8 +179,7 @@ test('preset lines move the pot and the stack, and narrow both ranges on the boa
   const base = preflopSituation({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB' }, chartOf).ranges;
   const flop = BOARD.slice(0, 3).map(cardInt);
   const turn = BOARD.slice(0, 4).map(cardInt);
-  const ip = reweightRange(base.opener, [{ action: 'raise', board: flop, potTotal: 5.5, callAmount: 0, amount: 0.33 * 5.5 },
-    { action: 'raise', board: turn, potTotal: 9.13, callAmount: 0, amount: 0.75 * 9.13 }]);
+  const ip = reweightRange(base.opener, [{ action: 'raise', board: flop, share: 0.33, callAmount: 0 }, { action: 'raise', board: turn, share: 0.75, callAmount: 0 }]);
   const oop = reweightRange(base.defender, [{ action: 'check', board: flop }, { action: 'call', board: flop, potTotal: 5.5 + 0.33 * 5.5, callAmount: 0.33 * 5.5, amount: 0.33 * 5.5 },
     { action: 'check', board: turn }, { action: 'call', board: turn, potTotal: 9.13 + 0.75 * 9.13, callAmount: 0.75 * 9.13, amount: 0.75 * 9.13 }]);
   assert.deepEqual(barrelled.spec.ranges, [oop, ip]);
@@ -192,7 +191,17 @@ test('preset lines move the pot and the stack, and narrow both ranges on the boa
   const lead = presetSpot({ seated: 6, potType: 'srp', opener: 'SB', defender: 'BB', street: 'turn', flopLine: 'bet75-call', board: BOARD.slice(0, 4), tree: 'light' }, chartOf);
   const blind = preflopSituation({ seated: 6, potType: 'srp', opener: 'SB', defender: 'BB' }, chartOf).ranges;
   assert.deepEqual(lead.spec.ranges[1], reweightRange(blind.defender, [{ action: 'call', board: flop, potTotal: 5 + 3.75, callAmount: 3.75, amount: 3.75 }]));
-  assert.deepEqual(lead.spec.ranges[0], reweightRange(blind.opener, [{ action: 'raise', board: flop, potTotal: 5, callAmount: 0, amount: 3.75 }]));
+  assert.deepEqual(lead.spec.ranges[0], reweightRange(blind.opener, [{ action: 'raise', board: flop, share: 0.75, callAmount: 0 }]));
+  // A 75% bet is read as a large bet whatever the pot: the share is the preset's own number, not a division.
+  // In this 3-bet pot the turn pot is 30.71 and 0.75 * 30.71 / 30.71 comes out below 0.75.
+  assert.ok((30.71 * 0.75) / 30.71 < 0.75);
+  const threeBet = presetSpot({ seated: 4, potType: '3bp', opener: 'CO', defender: 'BTN', street: 'river', flopLine: 'bet33-call', turnLine: 'bet75-call', board: BOARD, tree: 'light' }, chartOf);
+  const charts = preflopSituation({ seated: 4, potType: '3bp', opener: 'CO', defender: 'BTN' }, chartOf).ranges;
+  assert.equal(threeBet.context.lines[1].bet, 23.0325);
+  const large = reweightRange(charts.defender, [{ action: 'raise', board: flop, share: 0.33, callAmount: 0 }, { action: 'raise', board: turn, potTotal: 100, callAmount: 0, amount: 75 }]);
+  assert.deepEqual(threeBet.spec.ranges[1], large, 'the same as a bet of exactly three quarters of the pot');
+  const small = reweightRange(charts.defender, [{ action: 'raise', board: flop, share: 0.33, callAmount: 0 }, { action: 'raise', board: turn, potTotal: 100, callAmount: 0, amount: 74 }]);
+  assert.notDeepEqual(threeBet.spec.ranges[1], small);
 });
 
 test('malformed presets are refused', () => {
@@ -243,7 +252,9 @@ test('reweightRange refuses what it cannot read instead of guessing', () => {
   assert.deepEqual(reweightRange({ AKs: 0.5, QQ: 0.25 }, []), { AKs: 1, QQ: 0.5 }, 'weights are relative: the largest is 1');
   const bet = { action: 'raise', board: flop, potTotal: 500, callAmount: 0, amount: 300 };
   assert.ok(reweightRange(range, [bet]));
-  for (const bad of [{ ...bet, action: 'fold' }, { ...bet, action: 'bet' }, { ...bet, board: flop.slice(0, 2) }, { ...bet, board: [flop[0], flop[0], flop[1]] },
+  assert.deepEqual(reweightRange(range, [{ action: 'raise', board: flop, share: 0.6, callAmount: 0 }]), reweightRange(range, [bet]), 'a share is the amount over the pot');
+  for (const bad of [{ action: 'raise', board: flop, share: 0, callAmount: 0 }, { action: 'raise', board: flop, share: 0.5 }, { action: 'raise', board: flop, share: '0.5', callAmount: 0 },
+    { ...bet, action: 'fold' }, { ...bet, action: 'bet' }, { ...bet, board: flop.slice(0, 2) }, { ...bet, board: [flop[0], flop[0], flop[1]] },
     { ...bet, board: ['Kc', '7s', '2d'] }, { ...bet, potTotal: undefined }, { ...bet, callAmount: undefined }, { ...bet, amount: 0 }, { ...bet, amount: NaN },
     { action: 'call', board: flop, potTotal: 800, callAmount: 0 }, { action: 'call', board: flop, callAmount: 300 }, null, 'check']) {
     assert.equal(reweightRange(range, [bad]), null, JSON.stringify(bad));

@@ -6,9 +6,10 @@ import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { cardInt } from '../shared/poker-eval.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { reweightRange } from '../training/ranges/coach-estimate.js';
-import { OUTSIDE_RANGE_WEIGHT, replayDecisions, replayPrefix, replaySpot, replaySpotKeys } from '../training/solver/from-replay.js';
+import { replayDecisions, replayPrefix, replaySpot } from '../training/solver/from-replay.js';
 import { preflopSituation } from '../training/solver/preflop.js';
 import { normalizeSpec, prepareSpot, specDigest } from '../training/solver/spot.js';
+import { normalizeRange } from '../training/solver/ranges.js';
 import { actionIndex, pathOfLine } from '../training/solver/tree.js';
 import { treePreset } from '../training/solver/presets.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -58,18 +59,21 @@ test('a single-raised pot played heads-up: the turn and river decisions become s
   assert.equal(turn.spec.stack, 95.7);
   assert.deepEqual(turn.spec.line, [{ player: 0, kind: 'check' }]);
   assert.deepEqual(turn.spec.observed, { player: 1, kind: 'bet', to: 6.66 });
-  assert.deepEqual(turn.spec.tree, treePreset('standard'));
-  assert.deepEqual(turn.hero, { side: 1, hand: ['As', 'Kd'], line: [{ player: 0, kind: 'check' }], chosen: { player: 1, kind: 'bet', to: 6.66 } });
+  assert.deepEqual(turn.spec, normalizeSpec(turn.spec), 'the spot comes back in normal form');
+  assert.deepEqual({ bet: turn.spec.tree.bet, raise: turn.spec.tree.raise, maxRaises: turn.spec.tree.maxRaises }, treePreset('standard'));
+  // The path to the decision and the index of what the host did there: 6.66bb sits between the presets (3 and 6.83
+  // of a 9.1 pot) and is within 15% of the larger one, whose place it takes.
+  assert.deepEqual(turn.hero, { side: 1, hand: ['As', 'Kd'], line: [{ player: 0, kind: 'check' }], chosen: { player: 1, kind: 'bet', to: 6.66 }, path: [0], action: 2 });
   assert.deepEqual(turn.spotKeys, ['6max-100bb-btn-rfi-v3', '6max-100bb-bb-vs-btn-open-v3']);
-  assert.deepEqual(replaySpotKeys(replay, byStreet(replay, 'turn').decisionId, chartOf), turn.spotKeys);
   assert.deepEqual(turn.context, { origin: 'replay', handNo: 1, decisionId: byStreet(replay, 'turn').decisionId, seated: 6, potType: 'srp', positions: ['BB', 'BTN'], tree: 'standard',
-    ranges: { source: 'local-preflop-baseline@3.0.0', method: 'coach-public-action-heuristic', calibrated: false, projected: false, depthBb: 100, heroOutside: false } });
+    openBb: 2.5, threeBetBb: null,
+    ranges: { source: 'local-preflop-baseline@3.0.0', method: 'coach-public-action-heuristic', calibrated: false, projected: false, projection: [], depthBb: 100, heroOutside: false } });
 
   // The ranges: the chart's ranges for the two, narrowed by what each did on the flop with the recorded chips.
   const base = preflopSituation({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB' }, chartOf).ranges;
   const flop = BOARD.slice(0, 3).map(cardInt);
-  assert.deepEqual(turn.spec.ranges[0], reweightRange(base.defender, [{ action: 'check', board: flop }, { action: 'call', board: flop, potTotal: 365, callAmount: 90, amount: 90 }]));
-  assert.deepEqual(turn.spec.ranges[1], reweightRange(base.opener, [{ action: 'raise', board: flop, potTotal: 275, callAmount: 0, amount: 90 }]));
+  assert.deepEqual(turn.spec.ranges[0], normalizeRange(reweightRange(base.defender, [{ action: 'check', board: flop }, { action: 'call', board: flop, potTotal: 365, callAmount: 90, amount: 90 }])));
+  assert.deepEqual(turn.spec.ranges[1], normalizeRange(reweightRange(base.opener, [{ action: 'raise', board: flop, potTotal: 275, callAmount: 0, amount: 90 }])));
 
   const river = replaySpot(replay, byStreet(replay, 'river').decisionId, chartOf, { tree: 'light' });
   assert.equal(river.spec.street, 'river');
@@ -78,27 +82,31 @@ test('a single-raised pot played heads-up: the turn and river decisions become s
   assert.equal(river.spec.stack, (4785 - 333) / 50);
   assert.equal(river.spec.observed, null, 'a check adds nothing to the tree');
   assert.deepEqual(river.hero.chosen, { player: 1, kind: 'check' });
-  assert.deepEqual(river.spec.tree, treePreset('light'));
+  assert.deepEqual(river.hero.path, [0]);
+  assert.equal(river.hero.action, 0);
+  assert.deepEqual(river.spec.tree.bet, treePreset('light').bet);
   assert.equal(river.context.tree, 'light');
 });
 
-test('every eligible decision builds: the line leads to the host\'s node and the action taken is one of its actions', async (t) => {
+test('every eligible decision builds: the path leads to the host\'s node and the action taken is one of its actions', async (t) => {
   const { replays } = await play(t, { hands: [SRP, THREE_BET] });
   let built = 0;
   for (const replay of replays) {
     for (const row of decisionsOf(replay).filter((entry) => entry.eligible)) {
       const spot = replaySpot(replay, row.decisionId, chartOf, { tree: 'light' });
-      const spec = normalizeSpec(spot.spec);
-      assert.match(specDigest(spec), /^[0-9a-f]{64}$/);
-      const { tree } = prepareSpot(spec);
-      const path = pathOfLine(tree, spot.hero.line, spec.stack);
-      assert.ok(path, `${row.decisionId} line resolves`);
+      assert.match(specDigest(spot.spec), /^[0-9a-f]{64}$/);
+      const { tree, focus } = prepareSpot(spot.spec);
+      assert.deepEqual(pathOfLine(tree, spot.hero.line, spot.spec.stack), spot.hero.path, `${row.decisionId} line resolves`);
+      assert.deepEqual(focus.path, spot.hero.path);
+      assert.equal(focus.player, spot.hero.side);
       let node = tree.root;
-      for (const step of path) node = node.children[step];
+      for (const step of spot.hero.path) node = node.children[step];
       assert.equal(node.type, 'decision');
       assert.equal(node.player, spot.hero.side);
-      assert.ok(actionIndex(node, spot.hero.chosen, spec.stack) >= 0, `${row.decisionId} action exists`);
-      if (spec.observed) assert.equal(node.actions.filter((action) => ['bet', 'raise', 'allin'].includes(action.kind)).length, 1, 'only the size actually used');
+      assert.equal(actionIndex(node, spot.hero.chosen, spot.spec.stack), spot.hero.action, `${row.decisionId} action exists`);
+      assert.ok(spot.hero.action >= 0);
+      // What was done sits next to the preset sizes of the node, not in their place.
+      if (spot.spec.observed) assert.ok(node.actions.filter((action) => ['bet', 'raise', 'allin'].includes(action.kind)).length >= 1);
       built += 1;
     }
   }
@@ -122,12 +130,15 @@ test('a 3-bet pot: the opener\'s range is the opens that call, positions follow 
   assert.deepEqual(raise.spotKeys, ['6max-100bb-co-rfi-v3', '6max-100bb-btn-vs-co-open-v3', '6max-100bb-co-vs-btn-3bet-v3']);
   const base = preflopSituation({ seated: 6, potType: '3bp', opener: 'CO', defender: 'BTN' }, chartOf).ranges;
   const flop = BOARD.slice(0, 3).map(cardInt);
-  assert.deepEqual(raise.spec.ranges[0], reweightRange(base.opener, [{ action: 'check', board: flop }, { action: 'call', board: flop, potTotal: 1225, callAmount: 300, amount: 300 }]));
+  assert.deepEqual(raise.spec.ranges[0], normalizeRange(reweightRange(base.opener, [{ action: 'check', board: flop }, { action: 'call', board: flop, potTotal: 1225, callAmount: 300, amount: 300 }])));
+  assert.deepEqual(raise.hero.path, [0, 1]);
+  assert.equal(raise.context.threeBetBb, 8.5);
   // The first turn decision (the check) has an empty line and nothing observed.
   const check = replaySpot(replay, rows[0].decisionId, chartOf);
   assert.deepEqual(check.spec.line, []);
   assert.equal(check.spec.observed, null);
-  assert.equal(specDigest(normalizeSpec({ ...check.spec })) === specDigest(normalizeSpec({ ...raise.spec })), false);
+  assert.notEqual(specDigest(check.spec), specDigest(raise.spec));
+  assert.deepEqual(check.hero.path, []);
   // The river: the host leads into the 3-bettor.
   const river = replaySpot(replay, byStreet(replay, 'river').decisionId, chartOf);
   assert.deepEqual(river.spec.line, []);
@@ -149,7 +160,6 @@ test('what the charts do not cover is refused with its reason', async (t) => {
     for (const row of decisionsOf(replay)) {
       assert.equal(row.eligible, false);
       assert.deepEqual(replaySpot(replay, row.decisionId, chartOf), { eligible: false, reason: row.reason });
-      assert.equal(replaySpotKeys(replay, row.decisionId, chartOf), null);
     }
   }
 });
@@ -162,8 +172,12 @@ test('stack depth: outside 25-250bb there is no range, between the exact band an
   assert.equal(spot.eligible, true);
   assert.equal(spot.context.ranges.projected, true);
   assert.equal(spot.context.ranges.depthBb, 60);
+  assert.deepEqual(spot.context.ranges.projection, ['depth']);
   // The effective stack is the shorter one: 3000 - 125 - 90 chips.
   assert.equal(spot.spec.stack, (3000 - 215) / 50);
+  // 250bb is the deepest stack the chart is projected to.
+  const deep = await play(t, { stacks: { user: 12600, p2: 20000 }, hands: [SRP] });
+  assert.equal(byStreet(deep.replays[0], 'turn').reason, 'no-preflop-range');
 });
 
 test('uneven stacks and odd chip amounts: a bet beyond the shorter stack is the all-in, amounts keep four decimals', async (t) => {
@@ -180,26 +194,86 @@ test('uneven stacks and odd chip amounts: a bet beyond the shorter stack is the 
   assert.equal(spot.spec.pot, 11.8333);
   assert.equal(spot.spec.stack, 54.3333);
   assert.deepEqual(spot.spec.line, [{ player: 0, kind: 'allin', to: 54.3333 }]);
+  // The bet was 25000 chips; the modeled game knows only the 16300 the host could lose. Both numbers are kept.
+  assert.deepEqual(spot.hero.line, [{ player: 0, kind: 'allin', to: 54.3333, raw: 83.3333 }]);
   assert.deepEqual(spot.hero.chosen, { player: 1, kind: 'call' });
   assert.equal(spot.spec.observed, null);
-  const spec = normalizeSpec(spot.spec);
-  const { tree } = prepareSpot(spec);
+  const { tree } = prepareSpot(spot.spec);
   assert.deepEqual(tree.root.actions.map((action) => action.kind), ['check', 'allin']);
-  const node = tree.root.children[pathOfLine(tree, spot.hero.line, spec.stack)[0]];
+  assert.deepEqual(spot.hero.path, [1]);
+  const node = tree.root.children[1];
   assert.deepEqual(node.actions.map((action) => action.kind), ['fold', 'call']);
-  assert.equal(actionIndex(node, spot.hero.chosen, spec.stack), 1);
+  assert.equal(spot.hero.action, 1);
+  assert.deepEqual(spot.context.ranges.projection, ['depth'], 'a 2.33bb open is inside the exact band; 60bb is not');
 });
 
-test('a hand the estimated range does not hold is added with a weight too small to matter, and flagged', async (t) => {
+test('a hand the estimated range does not hold is flagged and stays out of the range', async (t) => {
   const junk = { ...SRP, holes: { user: ['7c', '2d'] } };
   const { replays } = await play(t, { hands: [junk] });
   const spot = replaySpot(replays[0], byStreet(replays[0], 'turn').decisionId, chartOf);
   assert.equal(spot.eligible, true);
   assert.equal(spot.context.ranges.heroOutside, true);
-  assert.equal(spot.spec.ranges[1]['72o'], OUTSIDE_RANGE_WEIGHT);
-  assert.equal(normalizeSpec(spot.spec).ranges[1]['72o'], OUTSIDE_RANGE_WEIGHT, 'the weight survives normalisation');
+  assert.equal(spot.spec.ranges[1]['72o'], undefined, 'the solve is not bent around the hand');
   const inside = await play(t, { hands: [SRP] });
-  assert.ok(replaySpot(inside.replays[0], byStreet(inside.replays[0], 'turn').decisionId, chartOf).spec.ranges[1].AKo > 0.5);
+  const same = replaySpot(inside.replays[0], byStreet(inside.replays[0], 'turn').decisionId, chartOf);
+  assert.ok(same.spec.ranges[1].AKo > 0.5);
+  assert.equal(same.context.ranges.heroOutside, false);
+  assert.deepEqual(spot.spec.ranges, same.spec.ranges, 'the same public line gives the same ranges whatever the host held');
+});
+
+test('preflop sizes: an open or 3-bet outside the chart\'s bands is a projection or no range at all', async (t) => {
+  const sized = (open, threeBet) => ({ hero: 'CO', holes: { user: ['Qs', 'Qd'] }, board: BOARD,
+    script: { preflop: threeBet ? { CO: [['raise', open], ['call']], BTN: [['raise', threeBet]] } : { CO: [['raise', open]], BTN: [['call']] },
+      flop: { CO: [['check']], BTN: [['check']] }, turn: { CO: [['check']], BTN: [['check']] } } });
+  const { replays } = await play(t, { hands: [sized(175), sized(1000), sized(100), sized(125, 700), sized(125, 250), sized(125, 900)] });
+  const turnOf = (replay) => { const row = byStreet(replay, 'turn'); return row.eligible ? replaySpot(replay, row.decisionId, chartOf).context : row.reason; };
+  assert.deepEqual(turnOf(replays[0]).ranges.projection, ['open-size'], 'a 3.5bb open');
+  assert.equal(turnOf(replays[0]).openBb, 3.5);
+  assert.equal(turnOf(replays[1]), 'no-preflop-range', 'a 20bb open');
+  assert.deepEqual(turnOf(replays[2]).ranges.projection, [], 'a minimum open');
+  assert.deepEqual(turnOf(replays[3]).ranges.projection, ['3bet-size'], 'a 14bb 3-bet');
+  assert.equal(turnOf(replays[4]), 'no-preflop-range', 'a 5bb 3-bet');
+  assert.equal(turnOf(replays[5]), 'no-preflop-range', 'an 18bb 3-bet');
+});
+
+test('a two-handed table has no range: its chart puts the big blind in position', async (t) => {
+  const hand = { hero: 'BTN/SB', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { 'BTN/SB': [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], 'BTN/SB': [['check']] }, turn: { BB: [['check']], 'BTN/SB': [['check']] } } };
+  const { replays } = await play(t, { aiCount: 1, hands: [hand] });
+  assert.equal(byStreet(replays[0], 'turn').reason, 'no-preflop-range');
+});
+
+test('a fold with nothing to call is not an action of the modeled game', async (t) => {
+  const hand = { ...SRP, script: { ...SRP.script, turn: { BB: [['check']], BTN: [['fold']] }, river: {} } };
+  const { replays } = await play(t, { hands: [hand] });
+  const row = byStreet(replays[0], 'turn');
+  assert.deepEqual([row.action, row.eligible, row.reason], ['fold', false, 'action']);
+  assert.deepEqual(replaySpot(replays[0], row.decisionId, chartOf), { eligible: false, reason: 'action' });
+  // A fold facing a bet is an ordinary action.
+  const facing = { hero: 'BB', holes: { user: ['Qs', 'Jd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] }, turn: { BB: [['check'], ['fold']], BTN: [['raise', 200]] } } };
+  const played = await play(t, { hands: [facing] });
+  const rows = decisionsOf(played.replays[0]).filter((entry) => entry.street === 'turn');
+  assert.deepEqual(rows.map((entry) => [entry.action, entry.eligible]), [['check', true], ['fold', true]]);
+  const spot = replaySpot(played.replays[0], rows[1].decisionId, chartOf);
+  assert.deepEqual(spot.hero.chosen, { player: 0, kind: 'fold' });
+  assert.equal(spot.hero.action, 0);
+  assert.deepEqual(spot.hero.path, [0, 1]);
+  assert.equal(spot.hero.side, 0, 'the big blind is out of position');
+});
+
+test('amounts are checked in chips: a minimum raise that rounding would shave is still the legal raise it was', async (t) => {
+  // Blinds 150/300. On the turn the host bets 301 chips (1.0033bb) and is raised the minimum, to 602 (2.0067bb).
+  const hand = { hero: 'BB', holes: { user: ['Qs', 'Jd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 750]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] },
+      turn: { BB: [['raise', 301], ['call']], BTN: [['raise', 602]] } } };
+  const { replays } = await play(t, { blinds0: [150, 300], startStack: 30000, hands: [hand] });
+  const rows = decisionsOf(replays[0]).filter((entry) => entry.street === 'turn');
+  assert.deepEqual(rows.map((entry) => [entry.action, entry.amount, entry.eligible, entry.reason]), [['raise', 301, true, null], ['call', 301, true, null]]);
+  const call = replaySpot(replays[0], rows[1].decisionId, chartOf);
+  assert.deepEqual(call.spec.line, [{ player: 0, kind: 'bet', to: 1.0033 }, { player: 1, kind: 'raise', to: 2.0067 }]);
+  assert.deepEqual(call.hero.path.length, 2);
+  assert.deepEqual(call.hero.chosen, { player: 0, kind: 'call' });
 });
 
 test('nothing outside the decision\'s past reaches the spot: other cards, later streets and the result do not change it', async (t) => {
@@ -227,7 +301,7 @@ test('nothing outside the decision\'s past reaches the spot: other cards, later 
   assert.ok(Object.keys(replay.holes).length > 1, 'the record reveals another seat\'s cards');
   const actual = replaySpot(edited, turnId, chartOf);
   assert.deepEqual(actual, expected);
-  assert.equal(specDigest(normalizeSpec(actual.spec)), specDigest(normalizeSpec(expected.spec)));
+  assert.equal(specDigest(actual.spec), specDigest(expected.spec));
   assert.deepEqual(decisionsOf(edited).find((row) => row.decisionId === turnId), rows.find((row) => row.decisionId === turnId));
 
   const prefix = replayPrefix(replay, turnId);
@@ -235,7 +309,7 @@ test('nothing outside the decision\'s past reaches the spot: other cards, later 
   assert.equal(prefix.actions.length, at + 1);
   assert.deepEqual(prefix.board, BOARD.slice(0, 4));
   assert.deepEqual(prefix.hole, ['As', 'Kd']);
-  const allowed = ['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'maxRaiseTo', 'board', 'decisionId', 'forced'];
+  const allowed = ['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'board', 'decisionId', 'forced'];
   for (const action of prefix.actions) for (const key of Object.keys(action)) assert.ok(allowed.includes(key), key);
   // The projection is a copy: editing it does not touch the record.
   prefix.actions[0].amount = 1;
@@ -252,28 +326,44 @@ test('a record that does not add up is refused as evidence, never repaired', asy
   const { replays } = await play(t, { hands: [SRP] });
   const replay = replays[0];
   const turnId = byStreet(replay, 'turn').decisionId;
+  const riverId = byStreet(replay, 'river').decisionId;
   const at = replay.actions.findIndex((action) => action.decisionId === turnId);
   const flopBet = replay.actions.findIndex((action) => action.street === 'flop' && action.action === 'raise');
+  const flopCall = replay.actions.findIndex((action) => action.street === 'flop' && action.action === 'call');
   const open = replay.actions.findIndex((action) => action.street === 'preflop' && action.action === 'raise');
-  const broken = (change) => { const copy = structuredClone(replay); change(copy); return replaySpot(copy, turnId, chartOf); };
+  const turnCheck = replay.actions.findIndex((action) => action.street === 'turn' && action.action === 'check');
+  const broken = (change, id = turnId) => { const copy = structuredClone(replay); change(copy); return replaySpot(copy, id, chartOf); };
   const evidence = { eligible: false, reason: 'evidence' };
+  assert.equal(replaySpot(replay, riverId, chartOf).eligible, true);
   assert.deepEqual(broken((copy) => { copy.actions.splice(at + 1, 0, { ...copy.actions[at] }); }), evidence, 'the decision id names two host actions');
   assert.deepEqual(broken((copy) => { delete copy.actions[flopBet].amount; }), evidence, 'a bet without an amount');
   assert.deepEqual(broken((copy) => { copy.actions[flopBet].potTotal += 1; }), evidence, 'a pot that disagrees with the chips');
+  assert.deepEqual(broken((copy) => { copy.actions[flopCall].callAmount -= 1; }), evidence, 'a price that disagrees with the bet');
+  assert.deepEqual(broken((copy) => { copy.actions[flopCall].amount -= 1; }), evidence, 'a call for another amount than the price');
   assert.deepEqual(broken((copy) => { delete copy.actions[flopBet].street; }), evidence, 'an action without a street');
   assert.deepEqual(broken((copy) => { delete copy.actions[flopBet].board; }), evidence, 'an action without its board');
   assert.deepEqual(broken((copy) => { copy.actions[flopBet].board = ['Ks', '9d', '5c']; }), evidence, 'a board that is not the hand\'s');
   assert.deepEqual(broken((copy) => { delete copy.actions[flopBet].maxRaiseTo; }), evidence, 'a raise without its cap');
+  assert.deepEqual(broken((copy) => { copy.actions[flopBet].maxRaiseTo += 1; }), evidence, 'a cap that is not the stack');
   assert.deepEqual(broken((copy) => { delete copy.actions[open].maxRaiseTo; }), evidence, 'an open that cannot be told from a shove');
   assert.deepEqual(broken((copy) => { copy.posts = []; }), evidence, 'missing blinds');
   assert.deepEqual(broken((copy) => { copy.blinds = [25, 0]; }), evidence);
   assert.deepEqual(broken((copy) => { delete copy.holes.user; }), evidence, 'the host\'s cards are missing');
   assert.deepEqual(broken((copy) => { copy.holes.user = ['Ks', 'Kd']; }), evidence, 'the host holds a board card');
   assert.deepEqual(broken((copy) => { copy.startStacks.user = 100; }), evidence, 'more chips in the pot than the stack held');
+  // The decision's own row is checked like every other.
+  assert.deepEqual(broken((copy) => { copy.actions[at].potTotal += 1; }), evidence, 'the decision\'s pot');
+  assert.deepEqual(broken((copy) => { copy.actions[at].board = ['Ks', '9d', '4c', '8h']; }), evidence, 'the decision\'s board');
+  assert.deepEqual(broken((copy) => { copy.actions[at].amount = 99999; }), evidence, 'a bet above the stack');
+  assert.deepEqual(broken((copy) => { delete copy.actions[at].maxRaiseTo; }), evidence, 'the decision\'s cap');
+  assert.deepEqual(broken((copy) => { copy.actions[at].callAmount = 5; }), evidence, 'the decision\'s price');
+  // Chips do not move on a check, so a missing check is caught by who still had to act, and a missing street by its order.
+  assert.deepEqual(broken((copy) => { copy.actions.splice(turnCheck, 1); }), evidence, 'the turn check before the decision is gone');
+  assert.deepEqual(broken((copy) => { copy.actions = copy.actions.filter((action) => action.street !== 'turn'); }, riverId), evidence, 'the whole turn is gone');
+  assert.deepEqual(broken((copy) => { copy.actions = copy.actions.filter((action) => action.street !== 'flop'); }), evidence, 'the whole flop is gone');
+  assert.deepEqual(broken((copy) => { copy.actions.splice(flopCall, 1); }), evidence, 'the flop bet was never answered');
   assert.deepEqual(broken((copy) => { delete copy.positions; }), { eligible: false, reason: 'no-preflop-range' });
   assert.deepEqual(broken((copy) => { copy.positions.p2 = 'XX'; }), { eligible: false, reason: 'no-preflop-range' });
-  // An open for the whole stack is a shove, which the charts treat as another game.
-  assert.deepEqual(broken((copy) => { copy.actions[open].maxRaiseTo = copy.actions[open].amount; }), { eligible: false, reason: 'no-preflop-range' });
   assert.deepEqual(replaySpot(replay, 'd-9-turn-9', chartOf), evidence);
   assert.deepEqual(replaySpot(null, turnId, chartOf), evidence);
   assert.deepEqual(replayDecisions(null, chartOf), []);
@@ -281,4 +371,25 @@ test('a record that does not add up is refused as evidence, never repaired', asy
   assert.throws(() => replaySpot(replay, turnId, chartOf, { tree: 'giant' }), (error) => error.code === 'SOLVER_SPEC_INVALID');
   // A chart that does not cover the line gives no range.
   assert.deepEqual(replaySpot(replay, turnId, () => null), { eligible: false, reason: 'no-preflop-range' });
+});
+
+test('a shove before the flop is another game: no range', async (t) => {
+  const shove = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD, script: { preflop: { BTN: [['raise', 5000]], BB: [['call']] } } };
+  const { replays } = await play(t, { hands: [shove, SRP] });
+  assert.deepEqual(decisionsOf(replays[0]), [], 'nobody decides after an all-in and a call');
+  assert.equal(byStreet(replays[1], 'turn').eligible, true);
+});
+
+test('a tree too large for its ranges is reported as such, and the list of decisions judges with the lightest tree', async (t) => {
+  // 250bb deep every tree preset still fits the chart's ranges.
+  const { replays } = await play(t, { stacks: { user: 12500, p2: 12500 }, hands: [SRP] });
+  const row = byStreet(replays[0], 'turn');
+  assert.equal(row.eligible, true);
+  for (const tree of ['light', 'standard', 'big']) assert.equal(replaySpot(replays[0], row.decisionId, chartOf, { tree }).eligible, true, tree);
+  // With every hand in both ranges the largest tree needs more memory than the limit: that is said, not hidden as
+  // missing evidence. The list still answers, because it judges with the lightest tree.
+  const full = { raise: Float64Array.from({ length: 169 }, () => 1), call: Float64Array.from({ length: 169 }, () => 1) };
+  const everything = () => full;
+  assert.throws(() => replaySpot(replays[0], row.decisionId, everything, { tree: 'big' }), (error) => error.code === 'SOLVER_TOO_LARGE');
+  assert.equal(replayDecisions(replays[0], everything).find((entry) => entry.street === 'turn').eligible, true);
 });

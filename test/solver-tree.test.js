@@ -103,7 +103,7 @@ test('building stops at the decision-node limit', () => {
   assert.throws(() => build({ maxDecisions: 17 }), (error) => error.code === 'SOLVER_TOO_LARGE');
 });
 
-test('an observed bet is the only sized action at its node, and the tree elsewhere keeps its presets', () => {
+test('a bet on the line is the only sized action at its node, and the tree elsewhere keeps its presets', () => {
   const line = [{ player: 0, kind: 'check' }, { player: 1, kind: 'bet', to: 5.5 }];
   const { root } = build({ line });
   assert.deepEqual(labels(root), ['check', 'bet:3.3', 'bet:7.5'], 'the root is on the path with a check: its own bets are presets');
@@ -116,16 +116,26 @@ test('an observed bet is the only sized action at its node, and the tree elsewhe
   assert.equal(actionIndex(facing, { player: 0, kind: 'call' }, 100), 1);
 });
 
-test('an observed action at the decision is added without becoming part of the path', () => {
+test('the action taken at the decision joins the preset menu there without becoming part of the path', () => {
   const line = [{ player: 0, kind: 'check' }, { player: 1, kind: 'bet', to: 5.5 }];
   const observed = { player: 0, kind: 'raise', to: 21.25 };
   const tree = build({ line, observed });
   const path = pathOfLine(tree, line, 100);
   assert.deepEqual(path, [0, 1]);
   const focus = child(child(tree.root, 'check'), 'bet');
-  assert.deepEqual(labels(focus), ['fold', 'call:5.5', 'raise:21.25']);
-  assert.equal(actionIndex(focus, observed, 100), 2);
-  assert.deepEqual(labels(child(focus, 'raise')), ['fold', 'call:21.25', 'raise:52.75', 'allin:100'], 'below the observed action the presets return');
+  // The preset raise (18.1) stays: what was done is compared with the same alternatives whatever was done.
+  assert.deepEqual(labels(focus), ['fold', 'call:5.5', 'raise:18.1', 'raise:21.25']);
+  assert.equal(actionIndex(focus, observed, 100), 3);
+  assert.deepEqual(labels(child(focus, 'raise', 21.25)), ['fold', 'call:21.25', 'raise:52.75', 'allin:100'], 'below the observed action the presets return');
+  // A size close to a preset (within 15% of the bet) takes that preset's place instead of sitting next to it.
+  const near = build({ line, observed: { player: 0, kind: 'raise', to: 19 } });
+  assert.deepEqual(labels(child(child(near.root, 'check'), 'bet')), ['fold', 'call:5.5', 'raise:19']);
+  const lead = build({ observed: { player: 0, kind: 'bet', to: 5 } });
+  assert.deepEqual(labels(lead.root), ['check', 'bet:3.3', 'bet:5', 'bet:7.5'], 'a size between the presets is added');
+  assert.deepEqual(labels(build({ observed: { player: 0, kind: 'bet', to: 3.5 } }).root), ['check', 'bet:3.5', 'bet:7.5']);
+  // An all-in is never merged with a preset size, and the preset all-in stays when a size is observed.
+  const short = build({ stack: 25, config: { bet: [0.33], raise: [], maxRaises: 0 }, observed: { player: 0, kind: 'bet', to: 22 } });
+  assert.deepEqual(labels(short.root), ['check', 'bet:3.3', 'bet:22', 'allin:25']);
   // Nothing observed at the decision: the node keeps its presets.
   assert.deepEqual(labels(child(child(build({ line }).root, 'check'), 'bet')), ['fold', 'call:5.5', 'raise:18.1']);
 });
@@ -144,6 +154,9 @@ test('an observed all-in, including one for less than a full raise, replaces the
   const line = [{ player: 0, kind: 'bet', to: 8 }];
   const tree = build({ stack: 12, line, observed: { player: 1, kind: 'allin', to: 12 } });
   assert.deepEqual(labels(child(tree.root, 'bet')), ['fold', 'call:8', 'allin:12'], 'a raise of 4 over a bet of 8 is legal as an all-in');
+  // On the line itself an all-in replaces everything else that is sized.
+  const shoved = build({ stack: 60, line: [{ player: 0, kind: 'allin', to: 60 }] });
+  assert.deepEqual(labels(shoved.root), ['check', 'allin:60']);
   // An amount above the effective stack is the all-in.
   const over = build({ stack: 12, line: [{ player: 0, kind: 'bet', to: 30 }] });
   assert.deepEqual(labels(over.root), ['check', 'allin:12']);
@@ -170,6 +183,26 @@ test('observed lines that could not have been played are refused', () => {
   // The same amounts are legal when they are an all-in.
   assert.doesNotThrow(() => build({ stack: 5.01, line: [{ player: 0, kind: 'bet', to: 5 }, { player: 1, kind: 'raise', to: 5.01 }] }));
   assert.doesNotThrow(() => build({ pot: 0.6, stack: 0.2, line: [{ player: 0, kind: 'bet', to: 0.2 }] }));
+});
+
+test('amounts that come from chips: a legal minimum raise survives the rounding, and an action is named exactly', () => {
+  // Big blind 3 chips: a bet of 5 chips and the minimum raise to 10 are 1.6667 and 3.3333 big blinds.
+  const line = [{ player: 0, kind: 'bet', to: 1.6667 }, { player: 1, kind: 'raise', to: 3.3333 }];
+  const tree = build({ pot: 4, stack: 50, line });
+  assert.deepEqual(pathOfLine(tree, line, 50), [1, 2]);
+  // Big blind 150: 151 chips and the minimum raise to 302.
+  assert.doesNotThrow(() => build({ pot: 4, stack: 50, line: [{ player: 0, kind: 'bet', to: 1.0067 }, { player: 1, kind: 'raise', to: 2.0133 }] }));
+  assert.throws(() => build({ pot: 4, stack: 50, line: [{ player: 0, kind: 'bet', to: 1.6667 }, { player: 1, kind: 'raise', to: 3.3 }] }),
+    (error) => error.code === 'SOLVER_LINE_INVALID', 'a raise short by more than rounding');
+  const { root } = build({});
+  assert.equal(actionIndex(root, { player: 0, kind: 'bet', to: 3.3 }, 100), 1);
+  assert.equal(actionIndex(root, { player: 0, kind: 'bet', to: 3.3001 }, 100), -1, 'a neighbouring amount is another action');
+  assert.equal(actionIndex(root, { player: 0, kind: 'raise', to: 3.3 }, 100), -1, 'a bet is not a raise');
+  assert.equal(actionIndex(root, { player: 0, kind: 'bet' }, 100), -1);
+  assert.equal(actionIndex(root, null, 100), -1);
+  const short = build({ stack: 6, config: { bet: [1], raise: [], maxRaises: 0 } });
+  assert.equal(actionIndex(short.root, { player: 0, kind: 'bet', to: 9 }, 6), 1, 'an amount beyond the stack is the all-in');
+  assert.equal(actionIndex(short.root, { player: 0, kind: 'allin', to: 6 }, 6), 1);
 });
 
 test('a line the tree does not hold has no path', () => {

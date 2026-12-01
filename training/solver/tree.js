@@ -33,6 +33,11 @@ export const DEFAULT_TREE = Object.freeze({
 
 const SIZED = new Set(['bet', 'raise', 'allin']);
 const EPSILON = 1e-6;
+// Observed amounts are chips divided by the big blind and kept to four decimals, so a legal minimum raise can come
+// out a hair short of the minimum; a check of an observed amount allows that much.
+const ROUNDING = 2e-4;
+// An observed size this close to a preset size (as a share of the bet) takes that preset's place.
+const SAME_SIZE = 0.15;
 const round4 = (value) => Math.round(value * 10000) / 10000;
 
 function coded(code, message) {
@@ -85,17 +90,21 @@ export function normalizeTreeConfig(config = {}) {
  *            is added to the tree but is not part of the path
  *   maxDecisions  building stops with SOLVER_TOO_LARGE beyond this many decision nodes
  *
- * On the observed path a node offers the observed size and no other sized
- * action: next to preset sizes the solution may hardly ever use the observed
- * one, and then nothing below it is solved. Every observed step must be a
- * legal action of the player to act or the build fails with SOLVER_LINE_INVALID.
+ * A node on the line offers the size that was played and no other sized
+ * action: the line is what happened, and next to preset sizes the solution
+ * might hardly ever take it, leaving everything below unsolved. The node the
+ * line leads to keeps its whole preset menu and gets the observed action as
+ * one more choice (in place of a preset size it nearly equals), so that what
+ * the player did is compared with the same alternatives whatever they did.
+ * Every observed step must be a legal action of the player to act or the
+ * build fails with SOLVER_LINE_INVALID.
  *
  * Returns { root, decisions, terminals, chances }.
  */
 export function buildTree({ street, pot, stack, config, deck, line = null, observed = null, maxDecisions = Infinity }) {
   if (!STREETS.includes(street)) throw coded('SOLVER_SPEC_INVALID', 'street');
   if (!(pot > 0) || !(stack >= 0) || !Number.isFinite(pot) || !Number.isFinite(stack)) throw coded('SOLVER_SPEC_INVALID', 'pot/stack');
-  const steps = [...(line ?? []), ...(observed ? [observed] : [])];
+  const steps = [...(line ?? []).map((step) => ({ ...step, choice: false })), ...(observed ? [{ ...observed, choice: true }] : [])];
   if (steps.length > TREE_LIMITS.maxLineSteps + 1) throw coded('SOLVER_LINE_INVALID', 'the observed line is too long');
   const decisions = [];
   const counts = { terminals: 0, chances: 0 };
@@ -144,7 +153,7 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
     if (step.kind === 'allin') throw coded('SOLVER_LINE_INVALID', 'an observed all-in is smaller than the stack');
     if ((step.kind === 'bet') !== (toCall <= EPSILON)) throw coded('SOLVER_LINE_INVALID', 'an observed bet or raise does not fit the action in front');
     const minimum = toCall > EPSILON ? lastRaise : TREE_LIMITS.minBetBb;
-    if (to - commit[other] < minimum - EPSILON) throw coded('SOLVER_LINE_INVALID', 'an observed bet or raise is below the minimum');
+    if (to - commit[other] < minimum - ROUNDING) throw coded('SOLVER_LINE_INVALID', 'an observed bet or raise is below the minimum');
     return [to, step.kind];
   };
 
@@ -201,8 +210,16 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
     let onLine = null;
     if (step && SIZED.has(step.kind)) {
       const [to, kind] = observedTarget(step, player, commit, lastRaise);
-      targets = new Map([[to, kind]]);
       onLine = to;
+      if (step.choice) {
+        targets = presetTargets(player, commit, lastRaise, raises);
+        for (const preset of [...targets.keys()]) {
+          if (preset !== to && preset < stack && to < stack && Math.abs(preset - to) <= SAME_SIZE * (to - commit[other])) targets.delete(preset);
+        }
+        targets.set(to, kind);
+      } else {
+        targets = new Map([[to, kind]]);
+      }
     } else {
       targets = presetTargets(player, commit, lastRaise, raises);
     }
@@ -243,10 +260,16 @@ export function pathOfLine(tree, line, stack) {
   return path;
 }
 
-/** Index of the action a step names at a decision node, or -1. */
+/**
+ * Index of the action a step names at a decision node, or -1. A sized step
+ * names the action of its kind with its amount to four decimals; an amount at
+ * or above the stack is the all-in, whatever the step calls it.
+ */
 export function actionIndex(node, step, stack) {
-  if (!node || node.type !== 'decision') return -1;
+  if (!node || node.type !== 'decision' || !step) return -1;
   if (!SIZED.has(step.kind)) return node.actions.findIndex((action) => action.kind === step.kind);
+  if (typeof step.to !== 'number' || !Number.isFinite(step.to)) return -1;
   const to = Math.min(stack, round4(step.to));
-  return node.actions.findIndex((action) => SIZED.has(action.kind) && Math.abs(action.to - to) < 1e-4);
+  const kind = to >= stack - EPSILON ? 'allin' : step.kind;
+  return node.actions.findIndex((action) => action.kind === kind && Math.abs(action.to - to) < 5e-5);
 }

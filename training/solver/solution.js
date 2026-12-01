@@ -2,25 +2,32 @@
 // A path is an array of action indexes (numbers) and dealt cards (strings such
 // as "7h"). Everything is computed at query time from the solver's strategy
 // sums and returned as plain owned values.
-import { HAND_CLASSES, cardInt, cardStr } from '../../shared/poker-eval.js';
+//
+// A value here is a comparison inside one solve: both players follow the
+// solve's average strategies from the node on. It carries no error bound; the
+// solve's exploitability is a range-wide number and is reported separately.
+import { HAND_CLASSES, cardInt, cardStr, scoreCards } from '../../shared/poker-eval.js';
 import { handCards, handIndex } from './ranges.js';
 
 export const SOLUTION_LIMITS = Object.freeze({
   maxPath: 24,
   // An action the whole range takes less often than this leads to opponent
-  // decisions the solve never trained: its value is not reported.
+  // decisions the solve hardly trained: its value is not reported. A display
+  // rule, not a guarantee about everything below a more frequent action.
   supportShare: 0.005,
-  // A node the two ranges reach less often than this (as a share of all deals)
-  // has no trained strategy at all.
+  // A line that happens less often than this, on the board it is played on,
+  // has no trained strategy to show.
   reachShare: 0.001,
-  maxSampleTries: 16,
+  // A hand that can meet less than this share of the opponent's reach has no
+  // well-conditioned value.
+  facingShare: 1e-9,
+  maxSampleTries: 256,
 });
 // Display bands for the gap between two actions, as shares of the pot at the
 // decision. They colour the screen; they are not error bounds.
 export const DISPLAY_BANDS = Object.freeze({ close: 0.01, clear: 0.05 });
-// A solve further than this from equilibrium (share of the starting pot) is shown as unfinished.
+// A solve further than this from equilibrium (share of the starting pot) is shown as unfinished, without bands.
 export const CONVERGED_SHARE = 0.005;
-const TINY = 1e-12;
 
 function coded(code, message) {
   const error = new Error(message);
@@ -31,6 +38,7 @@ const round = (value, digits) => { const k = 10 ** digits; return Math.round(val
 
 export function createSolution({ spec, tree, solver, hands }) {
   const size = solver.size;
+  const rootBoard = spec.board.map((card) => cardInt(card));
   const opponentActs = new Map();
   // Whether the opponent of `p` still has a decision somewhere below a node.
   function opponentDecides(node, p) {
@@ -40,11 +48,18 @@ export function createSolution({ spec, tree, solver, hands }) {
     if (memo[p] === null) memo[p] = (node.type === 'decision' && node.player !== p) || node.children.some((child) => opponentDecides(child, p));
     return memo[p];
   }
+  // The most decisions one player can meet between the root and the end of a hand.
+  const deepest = [0, 1].map((p) => {
+    const depth = (node) => (node.type === 'decision' || node.type === 'chance'
+      ? (node.type === 'decision' && node.player === p ? 1 : 0) + Math.max(...node.children.map(depth)) : 0);
+    return Math.max(1, depth(tree.root));
+  });
 
-  /** Follows a path and returns the node, both reaches and the cards dealt on the way. */
+  /** Follows a path: the node, both reaches, both ranges with only the dealt cards removed, and those cards. */
   function locate(path) {
     if (!Array.isArray(path) || path.length > SOLUTION_LIMITS.maxPath) throw coded('SOLVER_PATH_INVALID', 'path');
     const reach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
+    const dealtRange = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
     const dealt = [];
     let node = tree.root;
     for (const step of path) {
@@ -60,7 +75,9 @@ export function createSolution({ spec, tree, solver, hands }) {
         const index = node.cards.indexOf(card);
         if (card < 0 || index < 0) throw coded('SOLVER_PATH_INVALID', 'dealt card');
         for (let p = 0; p < 2; p += 1) {
-          for (let i = 0; i < size[p]; i += 1) if (hands[p].c1[i] === card || hands[p].c2[i] === card) reach[p][i] = 0;
+          for (let i = 0; i < size[p]; i += 1) {
+            if (hands[p].c1[i] === card || hands[p].c2[i] === card) { reach[p][i] = 0; dealtRange[p][i] = 0; }
+          }
         }
         dealt.push(card);
         node = node.children[index];
@@ -68,44 +85,50 @@ export function createSolution({ spec, tree, solver, hands }) {
         throw coded('SOLVER_PATH_INVALID', 'the path continues past the end of the hand');
       }
     }
-    return { node, reach, dealt };
+    return { node, reach, dealtRange, dealt };
   }
 
   const boardOf = (dealt) => [...spec.board, ...dealt.map((card) => cardStr(card))];
+  const mass = (p, mine, facing) => { let total = 0; for (let i = 0; i < size[p]; i += 1) total += mine[i] * facing[i]; return total; };
 
   /** Per-hand numbers of the acting player at a decision node. */
-  function decisionNumbers({ node, reach, dealt }) {
+  function decisionNumbers({ node, reach, dealtRange, dealt }) {
     const p = node.player;
     const n = size[p];
     const actions = node.actions.length;
     const average = solver.averageStrategy(node);
     // Opponent reach each hand can meet, exact at zero.
     const facing = solver.compatibleExact(p, reach[1 - p], new Float64Array(n));
+    let opposing = 0;
+    for (let j = 0; j < size[1 - p]; j += 1) opposing += reach[1 - p][j];
+    // A hand can be held here when it has none of the cards dealt since the root and can meet the opponent's reach.
+    const possible = (i) => facing[i] > SOLUTION_LIMITS.facingShare * opposing && !dealt.includes(hands[p].c1[i]) && !dealt.includes(hands[p].c2[i]);
     // A hand's share of the acting range here: its own reach times the opponent reach it can meet.
     const weight = new Float64Array(n);
-    let mass = 0;
-    for (let i = 0; i < n; i += 1) { weight[i] = reach[p][i] * facing[i]; mass += weight[i]; }
-    const reached = mass / solver.pairs >= SOLUTION_LIMITS.reachShare;
+    let total = 0;
+    for (let i = 0; i < n; i += 1) { if (possible(i)) { weight[i] = reach[p][i] * facing[i]; total += weight[i]; } }
+    // How often this line is played on this board: the deals that reach the node among the deals the board allows.
+    const allowed = mass(p, dealtRange[p], solver.compatibleExact(p, dealtRange[1 - p], new Float64Array(n)));
+    const lineShare = allowed > 0 ? total / allowed : 0;
+    const reached = lineShare >= SOLUTION_LIMITS.reachShare;
     const overall = new Float64Array(actions);
-    if (mass > 0) {
+    if (total > 0) {
       for (let a = 0; a < actions; a += 1) {
         let sum = 0;
         for (let i = 0; i < n; i += 1) sum += weight[i] * average[a * n + i];
-        overall[a] = sum / mass;
+        overall[a] = sum / total;
       }
     }
-    // An action is comparable when the range takes it often enough for the opponent's reply to be trained, or when
-    // the opponent has nothing left to decide below it (a fold, a call that ends the betting).
+    // An action is comparable when the range takes it often enough for the opponent's reply to have been trained,
+    // or when the opponent has nothing left to decide below it (a fold, a call that ends the betting).
     const supported = node.children.map((child, a) => reached && (overall[a] >= SOLUTION_LIMITS.supportShare || !opponentDecides(child, p)));
-    // Value of an action for each hand: the opponent on its average strategy below, the hand on its best line.
-    const values = node.children.map((child, a) => (supported[a] ? solver.valuesAt(child, p, reach[1 - p], dealt, { best: true }) : null));
+    const values = node.children.map((child, a) => (supported[a] ? solver.valuesAt(child, p, reach[1 - p], dealt) : null));
     // Chips expected from here on: the zero-sum value is centred on half the starting pot and counts what the player
-    // already put in as lost, so both are added back. Folding is 0 at every node.
+    // already put in as lost, so both are added back. Folding is exactly 0 at every node.
     const offset = spec.pot / 2 + node.commit[p];
-    // A hand that holds a card dealt since the root cannot be held here, whatever the opponent's reach.
-    const possible = (i) => facing[i] > TINY && !dealt.includes(hands[p].c1[i]) && !dealt.includes(hands[p].c2[i]);
-    const ev = (a, i) => (values[a] && possible(i) ? values[a][i] / facing[i] + offset : null);
-    return { p, n, actions, average, facing, weight, mass, reached, overall, supported, possible, ev };
+    const folds = node.children.map((child) => child.type === 'fold' && child.folder === p);
+    const ev = (a, i) => (!values[a] || !possible(i) ? null : folds[a] ? 0 : values[a][i] / facing[i] + offset);
+    return { p, n, actions, average, facing, weight, total, lineShare, reached, overall, supported, possible, ev, offset };
   }
 
   function handNumbers(numbers, reach, i) {
@@ -119,9 +142,70 @@ export function createSolution({ spec, tree, solver, hands }) {
       evs.push(value === null ? null : round(value, 3));
       freq.push(round(average[a * n + i], 4));
     }
-    // A hand its own strategy never brings here still has values; its mix is the uniform fallback and is not shown.
-    const played = reach[p][i] > TINY;
-    return { cards, reached: true, played, reach: round(reach[p][i], 4), freq: played ? freq : null, ev: evs };
+    // `reach` is how much of the hand its own strategy brings here; a hand it never brings here still has values and
+    // a mix (its trained strategy, see the solver's averageStrategy).
+    return { cards, reached: true, reach: round(reach[p][i], 4), freq, ev: evs };
+  }
+
+  // ---- a hand outside the range -------------------------------------------------------------------------------
+  // The solve holds no strategy for it, so its value is a hypothetical: the opponent keeps its average strategy
+  // (which never accounted for this hand) and the hand takes its best action at every later decision.
+  function outsideNumbers(at, cards) {
+    const p = at.node.player;
+    const m = size[1 - p];
+    const other = hands[1 - p];
+    const [a1, a2] = cards;
+    const strength = new Map();
+    const theirs = (dealt) => {
+      const key = dealt.join(',');
+      let scores = strength.get(key);
+      if (!scores) {
+        const full = [...rootBoard, ...dealt];
+        scores = new Int32Array(m);
+        for (let j = 0; j < m; j += 1) scores[j] = full.includes(other.c1[j]) || full.includes(other.c2[j]) ? -1 : scoreCards([other.c1[j], other.c2[j], ...full]);
+        strength.set(key, scores);
+      }
+      return scores;
+    };
+    const meets = (j) => other.c1[j] !== a1 && other.c1[j] !== a2 && other.c2[j] !== a1 && other.c2[j] !== a2;
+    const value = (node, opp, dealt) => {
+      if (node.type === 'fold') {
+        let total = 0;
+        for (let j = 0; j < m; j += 1) if (opp[j] > 0 && meets(j)) total += opp[j];
+        return (node.folder === p ? -node.amount : node.amount) * total;
+      }
+      if (node.type === 'showdown') {
+        const scores = theirs(dealt);
+        const mine = scoreCards([a1, a2, ...rootBoard, ...dealt]);
+        let total = 0;
+        for (let j = 0; j < m; j += 1) if (opp[j] > 0 && meets(j)) total += opp[j] * Math.sign(mine - scores[j]);
+        return node.amount * total;
+      }
+      if (node.type === 'chance') {
+        let total = 0;
+        node.cards.forEach((card, k) => {
+          if (card === a1 || card === a2) return;
+          const next = Float64Array.from(opp);
+          for (let j = 0; j < m; j += 1) if (other.c1[j] === card || other.c2[j] === card) next[j] = 0;
+          total += value(node.children[k], next, [...dealt, card]);
+        });
+        return total / (52 - rootBoard.length - dealt.length - 4);
+      }
+      if (node.player === p) return Math.max(...node.children.map((child) => value(child, opp, dealt)));
+      const sigma = solver.averageStrategy(node);
+      let total = 0;
+      node.children.forEach((child, a) => {
+        const next = new Float64Array(m);
+        for (let j = 0; j < m; j += 1) next[j] = opp[j] * sigma[a * m + j];
+        total += value(child, next, dealt);
+      });
+      return total;
+    };
+    let facing = 0;
+    let opposing = 0;
+    for (let j = 0; j < m; j += 1) { opposing += at.reach[1 - p][j]; if (meets(j)) facing += at.reach[1 - p][j]; }
+    const possible = facing > SOLUTION_LIMITS.facingShare * opposing;
+    return { possible, ev: (child, folds, offset) => (folds ? 0 : value(child, at.reach[1 - p], at.dealt) / facing + offset) };
   }
 
   function nodeView(at, { side = null, hand = null, detail = null } = {}) {
@@ -129,7 +213,7 @@ export function createSolution({ spec, tree, solver, hands }) {
     if (at.node.type === 'chance') return { ...base, kind: 'chance', street: at.node.street, cards: at.node.cards.map((card) => cardStr(card)) };
     if (at.node.type !== 'decision') return { ...base, kind: at.node.type };
     const numbers = decisionNumbers(at);
-    const { p, n, actions, average, weight, reached, overall, supported, ev } = numbers;
+    const { p, n, actions, average, weight, total, reached, overall, supported, possible, ev } = numbers;
     const out = {
       ...base,
       kind: 'decision',
@@ -140,7 +224,7 @@ export function createSolution({ spec, tree, solver, hands }) {
       commit: [...at.node.commit],
       actions: at.node.actions.map((action, a) => ({ kind: action.kind, to: action.to, supported: supported[a] })),
       reached,
-      share: round(numbers.mass / solver.pairs, 6),
+      lineShare: round(numbers.lineShare, 6),
       overall: reached ? [...overall].map((x) => round(x, 4)) : null,
       classes: [],
       opponent: [],
@@ -161,20 +245,28 @@ export function createSolution({ spec, tree, solver, hands }) {
       out.classes = [...byClass.entries()].sort((x, y) => x[0] - y[0]).map(([k, row]) => ({
         cls: HAND_CLASSES[k],
         combos: round(row.combos, 3),
+        share: round(row.weight / total, 6),
         freq: [...row.freq].map((x) => round(x / row.weight, 4)),
         ev: [...row.ev].map((x, a) => (supported[a] ? round(x / row.weight, 3) : null)),
       }));
+      // The opponent's range as the acting range meets it: each hand's reach times the acting reach it can face.
+      const q = 1 - p;
+      const meeting = solver.compatibleExact(q, at.reach[p], new Float64Array(size[q]));
       const opponent = new Map();
-      for (let j = 0; j < size[1 - p]; j += 1) {
-        const r = at.reach[1 - p][j];
-        if (r > TINY) opponent.set(hands[1 - p].cls[j], (opponent.get(hands[1 - p].cls[j]) ?? 0) + r);
+      let sum = 0;
+      for (let j = 0; j < size[q]; j += 1) {
+        const joint = at.reach[q][j] * meeting[j];
+        if (!(joint > 0)) continue;
+        sum += joint;
+        opponent.set(hands[q].cls[j], (opponent.get(hands[q].cls[j]) ?? 0) + joint);
       }
-      out.opponent = [...opponent.entries()].sort((x, y) => x[0] - y[0]).map(([k, combos]) => ({ cls: HAND_CLASSES[k], combos: round(combos, 3) }));
+      out.opponent = [...opponent.entries()].sort((x, y) => x[0] - y[0]).map(([k, joint]) => ({ cls: HAND_CLASSES[k], share: round(joint / sum, 6) }));
     }
     if (hand !== null) {
       if (side !== p) throw coded('SOLVER_PATH_INVALID', 'the hand does not act at this node');
       const index = handIndex(hands[p], hand);
-      out.hand = index < 0 ? { cards: [...hand], reached: false, unknown: true } : handNumbers(numbers, at.reach, index);
+      if (index >= 0) out.hand = handNumbers(numbers, at.reach, index);
+      else out.hand = outsideHand(at, numbers, hand);
     }
     if (detail !== null) {
       const k = HAND_CLASSES.indexOf(detail);
@@ -183,6 +275,18 @@ export function createSolution({ spec, tree, solver, hands }) {
       for (let i = 0; i < n; i += 1) if (hands[p].cls[i] === k) out.detail.push(handNumbers(numbers, at.reach, i));
     }
     return out;
+  }
+
+  function outsideHand(at, numbers, hand) {
+    const cards = Array.isArray(hand) && hand.length === 2 ? hand.map((card) => cardInt(card)) : [];
+    if (cards.length !== 2 || cards.some((card) => card < 0) || cards[0] === cards[1]) throw coded('SOLVER_PATH_INVALID', 'hand');
+    const shown = [...hand];
+    if (cards.some((card) => rootBoard.includes(card) || at.dealt.includes(card)) || !numbers.reached) return { cards: shown, outside: true, reached: false };
+    const outside = outsideNumbers(at, cards);
+    if (!outside.possible) return { cards: shown, outside: true, reached: false };
+    const evs = at.node.children.map((child, a) => (numbers.supported[a]
+      ? round(outside.ev(child, child.type === 'fold' && child.folder === numbers.p, numbers.offset), 3) : null));
+    return { cards: shown, outside: true, reached: true, reach: 0, freq: null, ev: evs };
   }
 
   /**
@@ -195,39 +299,51 @@ export function createSolution({ spec, tree, solver, hands }) {
   }
 
   /**
-   * One action of one hand against that hand's best action here. The gap is a
-   * comparison inside this solve (the opponent on its average strategy, the
-   * hand on its best line afterwards); it carries no error bound.
+   * One action of one hand against that hand's best supported action here.
+   * `converged` says whether the solve is close enough to equilibrium for the
+   * gap to be put in a display band.
    */
-  function grade(path, { side, hand, action }) {
+  function grade(path, { side, hand, action, converged = false }) {
     const at = locate(path);
     if (at.node.type !== 'decision' || at.node.player !== side) throw coded('SOLVER_PATH_INVALID', 'not a decision of that side');
     if (!Number.isInteger(action) || action < 0 || action >= at.node.actions.length) throw coded('SOLVER_PATH_INVALID', 'action index');
+    const numbers = decisionNumbers(at);
     const view = nodeView(at, { side, hand });
     const row = view.hand;
-    const out = { node: view, action, comparable: false, reason: null };
-    if (row.unknown) return { ...out, reason: 'hand-not-in-range' };
+    const out = { node: view, action, comparable: false, reason: null, outside: row.outside === true };
     if (!view.reached) return { ...out, reason: 'line-not-reached' };
     if (!row.reached) return { ...out, reason: 'hand-not-possible' };
     if (!view.actions[action].supported) return { ...out, reason: 'action-not-supported' };
+    // Compare unrounded values; a hand in the range reads them from the solve, one outside from its hypothetical.
+    const index = row.outside ? -1 : handIndex(hands[side], hand);
+    const outside = row.outside ? outsideNumbers(at, hand.map((card) => cardInt(card))) : null;
+    const raw = at.node.children.map((child, a) => {
+      if (!numbers.supported[a]) return null;
+      return row.outside ? outside.ev(child, child.type === 'fold' && child.folder === side, numbers.offset) : numbers.ev(a, index);
+    });
     let best = -Infinity;
     let bestAction = -1;
-    row.ev.forEach((value, a) => { if (value !== null && value > best) { best = value; bestAction = a; } });
-    const gap = Math.max(0, round(best - row.ev[action], 3));
+    let alternatives = 0;
+    raw.forEach((value, a) => { if (value === null) return; alternatives += 1; if (value > best) { best = value; bestAction = a; } });
+    const gap = Math.max(0, best - raw[action]);
     const share = gap / view.pot;
-    return { ...out, comparable: true, best: round(best, 3), bestAction, gap, gapShare: round(share, 4),
-      band: share <= DISPLAY_BANDS.close ? 'close' : share <= DISPLAY_BANDS.clear ? 'clear' : 'wide',
+    // No band for a hypothetical hand, an unfinished solve, or a node where nothing else can be compared.
+    const banded = converged && !row.outside && alternatives >= 2;
+    return { ...out, comparable: true, best: round(best, 3), bestAction, alternatives, gap: round(gap, 3), gapShare: round(share, 4),
+      band: !banded ? null : share <= DISPLAY_BANDS.close ? 'close' : share <= DISPLAY_BANDS.clear ? 'clear' : 'wide',
       frequency: row.freq ? row.freq[action] : null };
   }
 
   /**
-   * A training question: one decision of `side` on a hand played out by the
-   * solution itself. A pair of hands that can be dealt together is drawn by
-   * weight, both players follow their average strategies and the river comes
-   * from the cards neither holds; one of the decisions `side` met on the way
-   * is picked evenly. `uniform()` returns numbers in [0, 1). Returns
-   * { side, hand, path, history, node } with no strategy in `node`, or null
-   * when no decision came up.
+   * A training question: one decision of `side`, drawn the way decisions come
+   * up when the solution plays itself. A pair of hands that can be dealt
+   * together is drawn by weight, both players follow their average strategies
+   * and the river comes from the cards neither holds. A hand played out that
+   * way is kept with a probability proportional to the number of decisions
+   * `side` met in it, and one of those is picked evenly: every visit of a
+   * decision is then equally likely, however long its hand was.
+   * `uniform()` returns numbers in [0, 1). Returns { side, hand, path,
+   * history, node } with no strategy in `node`, or null when the tries ran out.
    */
   function sampleQuestion({ side = null, uniform }) {
     const want = side === 0 || side === 1 ? side : (uniform() < 0.5 ? 0 : 1);
@@ -260,7 +376,7 @@ export function createSolution({ spec, tree, solver, hands }) {
         history.push({ player: p, kind: node.actions[a].kind, to: node.actions[a].to });
         node = node.children[a];
       }
-      if (!met.length) continue;
+      if (!met.length || uniform() >= met.length / deepest[want]) continue;
       const chosen = met[Math.min(met.length - 1, Math.floor(uniform() * met.length))];
       return { side: want, hand: handCards(hands[want], pair.index[want]), path: chosen.path, history: chosen.history,
         node: { kind: 'decision', street: chosen.node.street, player: want, board: boardOf(chosen.dealt), pot: chosen.node.pot,
