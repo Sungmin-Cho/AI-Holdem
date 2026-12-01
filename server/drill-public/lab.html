@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>AI 홀덤 · 솔버 연구실</title>
+  <script src="/theme-boot.js"></script>
+  <link rel="preload" href="/font-pretendard-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/design-tokens.css">
+  <link rel="stylesheet" href="/ui-base.css">
+  <link rel="stylesheet" href="/lab.css">
+  <script type="module" src="/lab.js"></script>
+</head>
+<body class="ui-page lab" data-no-onboarding>
+  <header class="app-header">
+    <strong class="brand">AI 홀덤 <span class="brand-sub">솔버 연구실</span></strong>
+    <span class="header-spacer"></span>
+    <a id="back-study" class="ui-btn ui-btn--quiet" href="/drill.html">학습실로</a>
+    <a id="to-replay" class="ui-btn ui-btn--quiet" hidden>플레이 기록</a>
+  </header>
+  <main class="lab-grid">
+    <section class="lab-setup" aria-labelledby="lab-title">
+      <h1 id="lab-title" class="ui-h1">솔버 연구실</h1>
+      <p class="ui-muted">턴·리버의 헤즈업 상황을 풀어 레인지 전체의 전략을 살펴보고, 그 자리에서 연습하고, 내가 한 선택과 견줍니다.</p>
+      <div class="ui-segmented lab-tabs" role="group" aria-label="연구실 모드">
+        <button type="button" id="tab-spot" aria-pressed="true">스팟 풀이</button>
+        <button type="button" id="tab-trainer" aria-pressed="false">트레이너</button>
+        <button type="button" id="tab-mine" aria-pressed="false">내 핸드</button>
+      </div>
+      <p id="lab-status" class="lab-status" role="status" aria-live="polite">연구실을 준비하고 있습니다.</p>
+      <button id="lab-retry" class="ui-btn ui-btn--ghost" type="button" hidden>읽기 다시 시도</button>
+      <button id="lab-retry-change" class="ui-btn ui-btn--ghost" type="button" hidden>스팟 만들기·풀이 시작 다시 시도</button>
+      <p id="lab-lost" class="ui-banner ui-banner--warn" hidden>학습 서비스와의 연결이 끊겼습니다. 주소와 접속 토큰이 바뀌었을 수 있으니 게임 화면이나 <code>npm run study</code>로 학습실 링크를 다시 열어 주세요.</p>
+      <form id="spot-form" class="lab-form" hidden>
+        <div class="ui-field"><label class="ui-label" for="f-seated">인원</label><span class="ui-select-wrap"><select id="f-seated" class="ui-select"></select></span></div>
+        <div class="ui-field"><label class="ui-label" for="f-pot">팟 종류</label><span class="ui-select-wrap"><select id="f-pot" class="ui-select"></select></span></div>
+        <div class="ui-field"><label class="ui-label" for="f-pair">프리플랍 상황</label><span class="ui-select-wrap"><select id="f-pair" class="ui-select"></select></span></div>
+        <div class="ui-field"><label class="ui-label" for="f-street">푸는 스트리트</label><span class="ui-select-wrap"><select id="f-street" class="ui-select"></select></span></div>
+        <div class="ui-field"><label class="ui-label" for="f-flop">플랍 라인</label><span class="ui-select-wrap"><select id="f-flop" class="ui-select"></select></span></div>
+        <div class="ui-field" id="f-turn-field" hidden><label class="ui-label" for="f-turn">턴 라인</label><span class="ui-select-wrap"><select id="f-turn" class="ui-select"></select></span></div>
+        <div class="ui-field">
+          <label class="ui-label" for="f-board">보드</label>
+          <label class="ui-check"><input type="checkbox" id="f-random" checked> 무작위로 뽑기</label>
+          <input id="f-board" class="ui-input" type="text" autocomplete="off" spellcheck="false" aria-describedby="f-board-error" disabled>
+          <p id="f-board-error" class="ui-error" role="alert"></p>
+        </div>
+        <div class="ui-field"><label class="ui-label" for="f-tree">벳 크기 설정</label><span class="ui-select-wrap"><select id="f-tree" class="ui-select"></select></span></div>
+        <div class="ui-field" id="f-side-field" hidden><label class="ui-label" for="f-side">연습할 자리</label><span class="ui-select-wrap"><select id="f-side" class="ui-select"><option value="">무작위</option><option value="0">먼저 행동하는 쪽</option><option value="1">나중에 행동하는 쪽</option></select></span></div>
+        <button id="spot-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">스팟 만들어 풀기</button>
+      </form>
+      <section id="hand-panel" class="lab-hand" aria-label="플레이한 핸드의 내 결정" hidden></section>
+      <section id="solve-panel" class="lab-solve ui-card" aria-label="풀이 진행" hidden>
+        <p id="solve-line" role="status" aria-live="polite"></p>
+        <p id="solve-note" class="ui-caption"></p>
+        <div class="lab-solve-buttons">
+          <button id="solve-stop" class="ui-btn ui-btn--ghost" type="button" hidden>중지</button>
+          <button id="solve-more" class="ui-btn ui-btn--ghost" type="button" hidden>더 풀기</button>
+          <button id="solve-recheck" class="ui-btn ui-btn--ghost" type="button" hidden>진행 상태 다시 보기</button>
+        </div>
+        <div id="occupied" hidden>
+          <p>다른 창에서 연 풀이가 있습니다. 풀이는 한 번에 하나만 열 수 있어, 계속하면 그 풀이는 닫힙니다.</p>
+          <button id="occupied-replace" class="ui-btn ui-btn--danger" type="button">그 풀이를 닫고 풀기</button>
+        </div>
+      </section>
+    </section>
+    <section id="lab-view" class="lab-view" aria-label="풀이" tabindex="-1"></section>
+  </main>
+  <footer class="lab-foot">
+    <p id="lab-honesty" class="lab-honesty"></p>
+    <details class="ui-accordion">
+      <summary>이 화면의 수치가 뜻하는 것</summary>
+      <ul class="lab-explain">
+        <li><strong>풀이</strong>: 고른 벳 크기만 있는 2인 게임을 반복 계산(CFR)으로 푼 근사 균형입니다. 플랍과 프리플랍은 풀지 않고, 두 사람의 레인지는 기준표 v3와 공개 행동 휴리스틱으로 추정합니다.</li>
+        <li><strong>균형까지의 거리</strong>: 이 풀이의 전략이 서로에게 얼마나 더 착취될 수 있는지를 레인지 평균으로 잰 수치입니다(팟 대비 %). 0.5%를 넘으면 "덜 풀림"으로 표시합니다. 개별 손패 값의 오차 한계가 아닙니다.</li>
+        <li><strong>값(BB)</strong>: 그 결정부터 두 사람 모두 이 풀이의 평균 전략으로 플레이한다고 볼 때의 기대 칩 변화입니다. 폴드는 0입니다. 칩 기준이며 토너먼트의 상금 가치는 반영하지 않습니다.</li>
+        <li><strong>차이</strong>: 한 패에서 값이 가장 높은 행동과 고른 행동의 값 차이입니다. "거의 같음(팟 1% 이하) · 차이 있음(5% 이하) · 큰 차이"는 화면 표시용 구간이고, 풀이가 덜 풀렸거나 견줄 행동이 하나뿐이면 표시하지 않습니다.</li>
+        <li><strong>값 없음</strong>: 모델 레인지 전체가 0.5% 미만으로 쓰는 행동은 그 뒤의 상대 대응이 풀리지 않아 값을 내지 않습니다. 그 행동 뒤에 상대의 결정이 없으면(예: 베팅을 끝내는 콜) 드물게 쓰여도 값을 냅니다. 이 기준은 표시 규칙이며, 더 자주 쓰이는 행동의 값이 모두 정확하다는 뜻은 아닙니다.</li>
+        <li><strong>내 핸드</strong>: 처음부터 두 사람이 플랍을 본 싱글 레이즈 팟·3벳 팟의 턴·리버 결정만 풉니다. 상대의 실제 패는 쓰지 않습니다. 내 패가 추정 레인지에 없으면 상대 전략을 그대로 두고 그 패가 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교로 표시합니다. 이전 규칙 버전으로 기록된 핸드는 풀지 않습니다.</li>
+        <li><strong>기록</strong>: 연구실은 점수·목표·복습·학습 효과 평가에 아무것도 넣지 않습니다. 다만 스팟의 레인지는 기준표 내용이므로 학습실의 "차트 보기"와 같이 열람으로 기록되고, 평가·재평가·일반화 연습이 진행 중일 때는 볼 수 없습니다.</li>
+      </ul>
+    </details>
+  </footer>
+</body>
+</html>

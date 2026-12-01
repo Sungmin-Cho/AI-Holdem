@@ -1,0 +1,1038 @@
+// The solver lab service (tools/lab-service.js) with its real worker and the real gate on a real store: what leaves,
+// when it leaves, what is written on the way out, and how one solve lives and dies.
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
+import { answerQuestion, labChart, labGate, nextQuestion, startDrill, withDrillLock } from '../tools/drill-cli.js';
+import { chartForKey } from '../training/ranges/charts-v3.js';
+import { quantizeHand, UNITS } from '../training/ranges/charts-v3.js';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
+
+// The lab keeps nothing in the event loop: its worker and its timers are unref'd, because in the study service the
+// listener is what keeps the process alive. A test process has no listener, so it holds the loop itself while it
+// waits for the lab (without this, on Node 20 and 22 the loop empties while a test awaits the worker's answer).
+const holdLoop = setInterval(() => {}, 1000);
+after(() => clearInterval(holdLoop));
+
+const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
+const TURN = { ...RIVER, street: 'turn', turnLine: undefined, board: ['Ks', '9d', '4c', '7h'], tree: 'standard' };
+const KEYS = ['6max-100bb-btn-rfi-v3', '6max-100bb-bb-vs-btn-open-v3'];
+const training = (store, name) => path.join(store, '.training', name);
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const ledgerRows = (store) => (fs.existsSync(training(store, 'grid-exposure-log.json')) ? readJson(training(store, 'grid-exposure-log.json')).rows : []);
+const recent = (store) => (fs.existsSync(training(store, 'grid-exposures.json')) ? readJson(training(store, 'grid-exposures.json')) : []);
+const writeSession = (store, session) => { fs.mkdirSync(path.join(store, '.training'), { recursive: true }); fs.writeFileSync(training(store, 'drill-session.json'), typeof session === 'string' ? session : JSON.stringify(session)); };
+const codeOf = async (promise) => { try { await promise; return null; } catch (error) { return error.code ?? String(error); } };
+const collector = () => { const sent = []; return { sent, send: (payload) => sent.push(payload) }; };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function lab(t, options = {}) {
+  const store = options.store ?? createOwnedTempDir('lab-service');
+  const service = createLabService({ storeDir: store, ...options });
+  t.after(() => service.dispose());
+  return { store, service };
+}
+async function solved(service, spotId, options = {}) {
+  let progress = await service.solve({ spotId, ...options });
+  for (let k = 0; progress.state === 'running'; k += 1) {
+    assert.ok(k < 2000, 'the solve finishes');
+    await sleep(15);
+    progress = service.status(progress.solveId);
+  }
+  return progress;
+}
+
+test('the chart cells the lab reads are the pinned dataset\'s: the quantized cells the chart view shows', () => {
+  for (const key of [...KEYS, '6max-100bb-co-vs-btn-3bet-v3']) {
+    const cells = labChart(key);
+    const generated = chartForKey(key);
+    assert.equal(cells.raise.length, 169);
+    for (let i = 0; i < 169; i += 1) {
+      const [raise, call] = quantizeHand(generated.raise[i], generated.call[i]);
+      assert.ok(Math.abs(cells.raise[i] - raise / UNITS) < 1e-9 && Math.abs(cells.call[i] - call / UNITS) < 1e-9, `${key} hand ${i}`);
+    }
+    assert.match(cells.source.contentSha256, /^[0-9a-f]{64}$/);
+    assert.equal(cells.source.version, '3.0.0');
+  }
+  assert.equal(labChart('6max-100bb-btn-rfi-v2'), null);
+  assert.equal(labChart('nonsense'), null);
+});
+
+test('a spot is released inside the drill lock, after its chart views are on record', async (t) => {
+  const { store, service } = lab(t);
+  const before = sourceSnapshot(store);
+  let lockHeld = null;
+  let recordedFirst = null;
+  const payloads = [];
+  const made = await service.spot(RIVER, (payload) => {
+    lockHeld = fs.existsSync(training(store, 'drill.lock.d'));
+    recordedFirst = ledgerRows(store).map((row) => row.spotKey);
+    payloads.push(payload);
+  });
+  assert.equal(lockHeld, true, 'the content is handed over while the drill lock is held');
+  assert.deepEqual(recordedFirst, KEYS, 'both chart views were in the ledger before the hand-over');
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0], made);
+  assert.match(made.spotId, /^[0-9a-f]{24}$/);
+  assert.equal(made.spec.street, 'river');
+  assert.deepEqual(made.spec.board, RIVER.board);
+  assert.ok(Object.keys(made.spec.ranges[0]).length > 20);
+  assert.equal(made.context.origin, 'preset');
+  assert.deepEqual(recent(store).map((row) => row.spotKey).sort(), [...KEYS].sort());
+  for (const row of ledgerRows(store)) assert.equal(row.sourceIdentity.version, '3.0.0');
+  // Nothing else in the store changed: no score, goal, review or event file exists or moved.
+  const after = sourceSnapshot(store);
+  assert.deepEqual(Object.keys(after).filter((file) => after[file] !== before[file]).sort(), ['.training/grid-exposure-log.json', '.training/grid-exposures.json']);
+  assert.equal(fs.existsSync(training(store, 'drill.lock.d')), false, 'the lock is released afterwards');
+});
+
+test('a 3-bet pot records its three charts; a board is drawn when none is given; bad presets are refused before anything is written', async (t) => {
+  const { store, service } = lab(t);
+  const made = await service.spot({ seated: 6, potType: '3bp', opener: 'CO', defender: 'BTN', street: 'turn', flopLine: 'bet33-call', tree: 'light' }, () => {});
+  assert.deepEqual(ledgerRows(store).map((row) => row.spotKey), ['6max-100bb-co-rfi-v3', '6max-100bb-btn-vs-co-open-v3', '6max-100bb-co-vs-btn-3bet-v3']);
+  assert.equal(made.spec.board.length, 4);
+  assert.equal(new Set(made.spec.board).size, 4);
+  const rows = ledgerRows(store).length;
+  const sink = collector();
+  for (const bad of [{ ...RIVER, seated: 2, opener: 'SB', defender: 'BB' }, { ...RIVER, board: ['Ks', '9d', '4c', '7h'] }, { ...RIVER, tree: 'giant' }, { ...RIVER, flopLine: 'bet10-call' },
+    { ...RIVER, street: 'flop' }]) {
+    assert.equal(await codeOf(service.spot(bad, sink.send)), 'LAB_SPEC_INVALID', JSON.stringify(bad));
+  }
+  assert.equal(sink.sent.length, 0);
+  assert.equal(ledgerRows(store).length, rows);
+});
+
+test('solve, browse, deal and grade: every content answer is sent once, with the revision it was read from', async (t) => {
+  const { store, service } = lab(t, { dealSeed: () => 7 });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  assert.equal(done.state, 'done');
+  assert.equal(done.revision, done.iteration);
+  assert.ok(done.iteration >= 20 && done.exploitabilityShare < 0.01);
+  assert.equal(typeof done.converged, 'boolean');
+  assert.deepEqual(done.hands.map((n) => n > 100), [true, true]);
+
+  const sink = collector();
+  let lockHeld = null;
+  const root = await service.node({ solveId: done.solveId, path: [], revision: done.revision }, (payload) => { lockHeld = fs.existsSync(training(store, 'drill.lock.d')); sink.send(payload); });
+  assert.equal(lockHeld, true);
+  assert.deepEqual(sink.sent, [root]);
+  assert.equal(root.node.kind, 'decision');
+  assert.equal(root.solve.revision, done.revision);
+  assert.equal(root.node.classes.length > 20, true);
+
+  const dealt = await service.deal({ solveId: done.solveId, side: 1 }, () => {});
+  assert.equal(dealt.question.side, 1);
+  assert.equal(dealt.question.hand.length, 2);
+  assert.deepEqual(Object.keys(dealt.question.node).sort(), ['actions', 'base', 'board', 'commit', 'kind', 'player', 'pot', 'street', 'toCall']);
+  const again = await service.deal({ solveId: done.solveId, side: 1 }, () => {});
+  assert.deepEqual(again.question, dealt.question, 'the injected seed makes the deal reproducible');
+
+  const graded = await service.grade({ solveId: done.solveId, path: dealt.question.path, side: 1, hand: dealt.question.hand, action: 0, revision: dealt.solve.revision }, () => {});
+  assert.equal(graded.grade.comparable, true);
+  assert.equal(graded.grade.node.player, 1);
+  assert.equal(graded.grade.band === null, !graded.solve.converged || graded.grade.alternatives < 2);
+  // A wrong path, a wrong hand and a wrong revision are the caller's mistakes, not failures of the solve.
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [9] }, () => {})), 'LAB_SPEC_INVALID');
+  assert.equal(await codeOf(service.grade({ solveId: done.solveId, path: [], side: 0, hand: ['Ks', '2c'], action: 0 }, () => {})), null, 'a board card is a hand that cannot be held, not an error');
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [], revision: done.revision + 1 }, () => {})), 'LAB_STALE');
+  assert.equal(await codeOf(service.node({ solveId: 'f'.repeat(24), path: [] }, () => {})), 'LAB_NOT_FOUND');
+  assert.equal(service.status(done.solveId).state, 'done', 'the solve survives bad questions');
+});
+
+test('nothing leaves while a measurement run may be open, and an unreadable session blocks too', async (t) => {
+  const { store, service } = lab(t);
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  const rows = ledgerRows(store).length;
+  // A session holds one answer for every question it has gone past.
+  const open = (mode, over = {}) => {
+    const session = { sessionId: '11111111-1111-4111-8111-111111111111', mode, queue: [{ questionId: 'q1' }, { questionId: 'q2' }], index: 1, pending: null, ...over };
+    return { answers: session.queue.slice(0, session.index).map((question) => ({ questionId: question.questionId, action: 'fold' })), ...session };
+  };
+  for (const mode of ['assessment', 'retest', 'transfer']) {
+    writeSession(store, open(mode));
+    const sink = collector();
+    assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, sink.send)), 'GRID_LOCKED', mode);
+    assert.equal(await codeOf(service.deal({ solveId: done.solveId }, sink.send)), 'GRID_LOCKED');
+    assert.equal(await codeOf(service.grade({ solveId: done.solveId, path: [], side: 0, hand: ['Ah', 'Kh'], action: 0 }, sink.send)), 'GRID_LOCKED');
+    assert.equal(await codeOf(service.spot(RIVER, sink.send)), 'GRID_LOCKED');
+    assert.equal(sink.sent.length, 0);
+    assert.deepEqual(await service.gate(), { locked: true, code: 'GRID_LOCKED' });
+  }
+  assert.equal(ledgerRows(store).length, rows, 'a refused release records nothing');
+  // A finished measurement run and an ordinary practice run (even with an unanswered question) do not block.
+  for (const session of [open('assessment', { index: 2 }), open('free'), open('daily', { pending: { questionId: 'q' } })]) {
+    writeSession(store, session);
+    assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), null, session.mode);
+    assert.deepEqual(await service.gate(), { locked: false });
+  }
+  // A measurement run with an unanswered question is not provably finished even at the end of its queue.
+  writeSession(store, open('retest', { index: 2, pending: { questionId: 'q' } }));
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), 'GRID_LOCKED');
+  // Nor is one whose file says "at the end" without the answers that would have taken it there, or with no questions.
+  const recordedSoFar = ledgerRows(store).length;
+  for (const unproven of [open('assessment', { queue: [{ questionId: 'q1' }], index: 1, answers: [] }), open('assessment', { index: 2, answers: [{ questionId: 'q1' }] }),
+    open('retest', { index: 2, answers: undefined }),
+    // As many answers as questions, but not the answers to those questions.
+    open('assessment', { index: 2, answers: [null, null] }), open('assessment', { index: 2, answers: [{}, {}] }),
+    open('retest', { index: 2, answers: [{ questionId: 'q1' }, { questionId: 'other' }] }), open('transfer', { index: 2, answers: [{ questionId: 'q2' }, { questionId: 'q1' }] }),
+    open('assessment', { queue: [{}, {}], index: 2, answers: [{}, {}] })]) {
+    assert.notEqual(unproven.queue.length, 0);
+    writeSession(store, unproven);
+    const sink = collector();
+    assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, sink.send)), 'GRID_LOCKED', JSON.stringify(unproven));
+    assert.equal(sink.sent.length, 0);
+  }
+  assert.equal(ledgerRows(store).length, recordedSoFar, 'none of them recorded a view');
+  for (const broken of ['{not json', 'null', '[]', '{"queue":[]}', '{"mode":"unknown","queue":[],"index":0,"answers":[]}', '{"mode":"free"}', '{"mode":"free","queue":[{}],"index":5,"answers":[]}',
+    '{"mode":"free","queue":[{},{}],"index":1,"answers":[]}', '{"mode":"daily","queue":[{},{}],"index":1}',
+    '{"mode":"free","queue":[{"questionId":"q1"},{"questionId":"q2"}],"index":1,"answers":[{"questionId":"q2"}]}']) {
+    writeSession(store, broken);
+    assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), 'STUDY_BUSY', broken);
+    assert.deepEqual(await service.gate(), { locked: true, code: 'STUDY_BUSY' });
+  }
+  // A measurement session that is malformed is still a measurement session.
+  writeSession(store, '{"mode":"assessment"}');
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), 'GRID_LOCKED');
+  // Status and stop carry no content and stay available.
+  assert.equal(service.status(done.solveId).state, 'done');
+  assert.equal((await service.stop(done.solveId)).state, 'done');
+  fs.rmSync(training(store, 'drill-session.json'));
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), null);
+});
+
+test('a run that opens while the solver is computing stops the answer at the gate', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  // The gate is entered only after the worker has answered: opening a run at that moment is the latest another
+  // process can do it before the lock is taken.
+  let openRun = false;
+  const gate = (dir, options) => {
+    if (openRun) writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null });
+    return labGate(dir, options);
+  };
+  const { service } = lab(t, { store, gate });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  openRun = true;
+  const sink = collector();
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, sink.send)), 'GRID_LOCKED');
+  assert.equal(sink.sent.length, 0);
+});
+
+test('chart views: the recent view is refreshed while content is shown, the ledger hourly, and at once after drill activity', async (t) => {
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const { store, service } = lab(t, { now: () => clock });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  const node = () => service.node({ solveId: done.solveId, path: [] }, () => {});
+  const seenAt = () => [...new Set(recent(store).map((row) => row.at))];
+  assert.equal(ledgerRows(store).length, 2);
+  assert.deepEqual(seenAt(), ['2026-12-01T00:00:00.000Z']);
+  clock += 30_000;
+  await node();
+  assert.equal(ledgerRows(store).length, 2, 'within a minute nothing is written');
+  assert.deepEqual(seenAt(), ['2026-12-01T00:00:00.000Z']);
+  clock += 45_000;
+  await node();
+  assert.equal(ledgerRows(store).length, 2, 'after a minute only the last-seen time moves');
+  assert.deepEqual(seenAt(), ['2026-12-01T00:01:15.000Z']);
+  clock += 59 * 60_000;
+  await node();
+  assert.equal(ledgerRows(store).length, 4, 'after an hour the ledger gets fresh rows');
+  assert.deepEqual(seenAt(), ['2026-12-01T01:00:15.000Z']);
+  // A drill run that started (or moved on) in between always gets its own ledger rows, however recent the last ones.
+  clock += 5_000;
+  writeSession(store, { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null });
+  await node();
+  assert.equal(ledgerRows(store).length, 6);
+  clock += 5_000;
+  await node();
+  assert.equal(ledgerRows(store).length, 6, 'the same session state: nothing new');
+  writeSession(store, { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{ questionId: 'q1' }, {}], index: 1, answers: [{ questionId: 'q1' }], pending: null });
+  clock += 5_000;
+  await node();
+  assert.equal(ledgerRows(store).length, 8, 'the run moved on');
+  assert.deepEqual(ledgerRows(store).slice(-2).map((row) => [row.spotKey, row.at]), KEYS.map((key) => [key, '2026-12-01T01:00:30.000Z']));
+  assert.equal(LAB_LIMITS.ledgerEveryMs, 3_600_000);
+  assert.equal(LAB_LIMITS.recentEveryMs, 60_000);
+});
+
+test('a record that failed half-way is not counted: the answer is withheld and the next one records again', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let failNext = false;
+  const gate = (dir, options) => labGate(dir, { ...options, fault: (stage) => { if (failNext && stage === 'recent-view') { failNext = false; throw Object.assign(new Error('disk'), { code: 'EIO' }); } } });
+  const { service } = lab(t, { store, gate });
+  failNext = true;
+  const sink = collector();
+  assert.equal(await codeOf(service.spot(RIVER, sink.send)), 'LAB_RECORD_FAILED');
+  assert.equal(sink.sent.length, 0, 'no ranges were released');
+  assert.equal(ledgerRows(store).length, 2, 'the ledger rows written before the failure stay (over-recorded, the safe side)');
+  assert.deepEqual(recent(store), []);
+  await service.spot(RIVER, sink.send);
+  assert.equal(sink.sent.length, 1);
+  assert.equal(ledgerRows(store).length, 4, 'the views are recorded again, in full');
+  assert.equal(recent(store).length, 2);
+});
+
+test('one solve at a time: the same spot continues, another spot needs the caller to name the solve it replaces', async (t) => {
+  const workers = [];
+  const { Worker } = await import('node:worker_threads');
+  const spawn = () => { const worker = new Worker(new URL('../tools/lab-solver-worker.js', import.meta.url)); workers.push({ worker, exited: new Promise((resolve) => worker.once('exit', resolve)) }); return worker; };
+  const { service } = lab(t, { createWorker: spawn });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  const a = await solved(service, first.spotId, { iterations: 40 });
+  assert.equal(a.iteration <= 40, true);
+  // The same spot again is the same solve; asking for more continues it and moves the revision on.
+  assert.equal((await service.solve({ spotId: first.spotId, iterations: 40 })).solveId, a.solveId);
+  const continued = await solved(service, first.spotId, { iterations: a.iteration + 60 });
+  assert.equal(continued.solveId, a.solveId);
+  assert.equal(workers.length, 1);
+  if (continued.iteration > a.iteration) {
+    assert.equal(await codeOf(service.node({ solveId: a.solveId, path: [], revision: a.revision }, () => {})), 'LAB_STALE', 'an answer for the old revision is refused');
+  }
+  assert.equal(await codeOf(service.node({ solveId: a.solveId, path: [], revision: continued.revision }, () => {})), null);
+  // Another spot does not evict it behind the caller's back.
+  let occupied = null;
+  try { await service.solve({ spotId: second.spotId }); } catch (error) { occupied = error; }
+  assert.equal(occupied?.code, 'LAB_OCCUPIED');
+  assert.equal(occupied.solve.solveId, a.solveId);
+  assert.equal(service.status(a.solveId).state, 'done');
+  assert.equal(await codeOf(service.solve({ spotId: second.spotId, replace: '0'.repeat(24) })), 'LAB_OCCUPIED');
+  const b = await solved(service, second.spotId, { replace: a.solveId });
+  assert.notEqual(b.solveId, a.solveId);
+  assert.equal(workers.length, 2);
+  await workers[0].exited;
+  assert.equal(await codeOf(service.node({ solveId: a.solveId, path: [] }, () => {})), 'LAB_NOT_FOUND');
+  assert.throws(() => service.status(a.solveId), (error) => error.code === 'LAB_NOT_FOUND');
+  assert.equal(await codeOf(service.solve({ spotId: 'e'.repeat(24) })), 'LAB_NOT_FOUND');
+  assert.equal(await codeOf(service.solve({ spotId: 42 })), 'LAB_NOT_FOUND');
+});
+
+test('content is read from a strategy that stands still: a running solve answers progress only', async (t) => {
+  const { service } = lab(t);
+  const spot = await service.spot(TURN, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 400 });
+  assert.equal(started.state, 'running');
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [] }, () => {})), 'LAB_NOT_READY');
+  assert.equal(await codeOf(service.deal({ solveId: started.solveId }, () => {})), 'LAB_NOT_READY');
+  const stopped = await service.stop(started.solveId);
+  assert.equal(stopped.solveId, started.solveId);
+  let progress = service.status(started.solveId);
+  for (let k = 0; progress.state === 'running'; k += 1) { assert.ok(k < 2000); await sleep(15); progress = service.status(started.solveId); }
+  assert.equal(progress.state, 'done');
+  assert.equal(progress.stopped, 'stopped');
+  assert.ok(progress.iteration >= 1 && progress.iteration < 400);
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [], revision: progress.revision }, () => {})), null, 'the strategy so far can be read');
+});
+
+// A worker that takes requests and never answers.
+function silentWorker() {
+  const worker = new EventEmitter();
+  worker.posted = [];
+  worker.terminated = 0;
+  worker.postMessage = (message) => worker.posted.push(message);
+  worker.terminate = async () => { worker.terminated += 1; };
+  worker.unref = () => {};
+  return worker;
+}
+
+test('a solver that stops answering is terminated, and the solve is reported as failed', async (t) => {
+  const worker = silentWorker();
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, replyMs: 40 } });
+  const spot = await service.spot(RIVER, () => {});
+  assert.equal(await codeOf(service.solve({ spotId: spot.spotId })), 'LAB_FAILED');
+  assert.equal(worker.terminated, 1);
+  assert.equal(worker.posted[0].type, 'start');
+});
+
+test('questions waiting for the solver are bounded, and a solver that dies fails them', async (t) => {
+  const worker = silentWorker();
+  // The start is answered by hand; everything after it waits.
+  worker.postMessage = (message) => {
+    worker.posted.push(message);
+    if (message.type === 'start') queueMicrotask(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false } }); });
+  };
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, pending: 2, replyMs: 10_000 } });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId });
+  await sleep(5);
+  const waiting = [service.node({ solveId: started.solveId, path: [] }, () => {}), service.node({ solveId: started.solveId, path: [0] }, () => {})].map(codeOf);
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [1] }, () => {})), 'LAB_BUSY');
+  worker.emit('exit', 1);
+  assert.deepEqual(await Promise.all(waiting), ['LAB_FAILED', 'LAB_FAILED']);
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [] }, () => {})), 'LAB_FAILED');
+  assert.equal(service.status(started.solveId).state, 'failed');
+  // A late message from the dead worker changes nothing.
+  worker.emit('message', { event: 'done', status: { iteration: 9, revision: 9 } });
+  assert.equal(service.status(started.solveId).state, 'failed');
+});
+
+test('an answer computed from a solve that was replaced in the meantime does not leave', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let hold = null;
+  const gate = async (dir, options) => { if (hold) await hold(); return labGate(dir, options); };
+  const { service } = lab(t, { store, gate });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  const a = await solved(service, first.spotId);
+  // The node answer is computed, then held at the gate while the other spot takes the solve's place.
+  let replaced;
+  hold = async () => { hold = null; replaced = await solved(service, second.spotId, { replace: a.solveId }); };
+  const sink = collector();
+  assert.equal(await codeOf(service.node({ solveId: a.solveId, path: [] }, sink.send)), 'LAB_NOT_FOUND');
+  assert.equal(sink.sent.length, 0);
+  assert.equal(service.status(replaced.solveId).state, 'done');
+});
+
+test('closing the lab ends the worker, fails what was waiting and refuses everything afterwards', async (t) => {
+  const { Worker } = await import('node:worker_threads');
+  let exited = null;
+  const spawn = () => { const worker = new Worker(new URL('../tools/lab-solver-worker.js', import.meta.url)); exited = new Promise((resolve) => worker.once('exit', resolve)); return worker; };
+  const { service } = lab(t, { createWorker: spawn });
+  const spot = await service.spot(TURN, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 400 });
+  const stop = codeOf(service.stop(started.solveId));
+  await service.dispose();
+  await exited;
+  assert.ok(['LAB_FAILED', null].includes(await stop));
+  assert.throws(() => service.presets(), (error) => error.code === 'LAB_NOT_FOUND');
+  assert.throws(() => service.status(started.solveId), (error) => error.code === 'LAB_NOT_FOUND');
+  assert.equal(await codeOf(service.spot(RIVER, () => {})), 'LAB_NOT_FOUND');
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [] }, () => {})), 'LAB_NOT_FOUND');
+  await service.dispose();
+});
+
+test('a played hand: its decisions are listed without touching the store, and a decision becomes a spot through the gate', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  let reads = 0;
+  const readHand = async (gameId, handNo) => { reads += 1; assert.equal(gameId, game.gameId); return { replay: game.replays[handNo - 1] }; };
+  const { service } = lab(t, { store, readHand });
+  assert.equal(service.presets().replay, true);
+  const before = sourceSnapshot(store);
+  const listed = await service.hand({ gameId: game.gameId, handNo: 1 });
+  assert.equal(listed.bigBlind, 50);
+  assert.deepEqual(listed.decisions.map((row) => [row.street, row.eligible, row.reason]), [['flop', false, 'street'], ['turn', true, null], ['river', true, null]]);
+  assert.deepEqual(sourceSnapshot(store), before, 'listing writes nothing');
+  const flop = collector();
+  assert.deepEqual(await service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: listed.decisions[0].decisionId }, flop.send), { eligible: false, reason: 'street' });
+  assert.deepEqual(flop.sent, [{ eligible: false, reason: 'street' }]);
+  assert.deepEqual(sourceSnapshot(store), before, 'a refusal writes nothing');
+  let lockHeld = null;
+  const spot = await service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: listed.decisions[1].decisionId, tree: 'light' }, () => { lockHeld = fs.existsSync(training(store, 'drill.lock.d')); });
+  assert.equal(lockHeld, true);
+  assert.equal(spot.eligible, true);
+  assert.equal(spot.context.gameId, game.gameId);
+  assert.deepEqual(spot.hero.hand, ['As', 'Kd']);
+  assert.deepEqual(spot.hero.path, [0]);
+  assert.deepEqual(ledgerRows(store).map((row) => row.spotKey), KEYS);
+  // The played decision is graded at the path and action the spot names.
+  const done = await solved(service, spot.spotId, { iterations: 30 });
+  const graded = await service.grade({ solveId: done.solveId, path: spot.hero.path, side: spot.hero.side, hand: spot.hero.hand, action: spot.hero.action, revision: done.revision }, () => {});
+  assert.equal(graded.grade.comparable, true);
+  assert.equal(graded.grade.node.actions[spot.hero.action].to, 6.66);
+  writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null });
+  assert.equal(await codeOf(service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: listed.decisions[1].decisionId }, () => {})), 'GRID_LOCKED');
+  assert.equal((await service.hand({ gameId: game.gameId, handNo: 1 })).decisions.length, 3, 'the list itself carries no chart content');
+  assert.equal(await codeOf(service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: listed.decisions[1].decisionId, tree: 'giant' }, () => {})), 'LAB_SPEC_INVALID');
+  assert.ok(reads >= 5);
+  // Without a replay library the lab offers no played hands.
+  const bare = lab(t);
+  assert.equal(bare.service.presets().replay, false);
+  assert.equal(await codeOf(bare.service.hand({ gameId: game.gameId, handNo: 1 })), 'NOT_FOUND');
+  assert.equal(await codeOf(bare.service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: 'd' }, () => {})), 'NOT_FOUND');
+});
+
+test('the service proves it still owns its store before content leaves', async (t) => {
+  let owned = true;
+  const { service } = lab(t, { proof: () => { if (!owned) throw Object.assign(new Error('lost'), { code: 'STUDY_IDENTITY_MISMATCH' }); } });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  owned = false;
+  const sink = collector();
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, sink.send)), 'STUDY_IDENTITY_MISMATCH');
+  assert.equal(await codeOf(service.spot(RIVER, sink.send)), 'STUDY_IDENTITY_MISMATCH');
+  assert.equal(sink.sent.length, 0);
+});
+
+test('the store is proved to be ours at every try, with the lock in hand: ownership lost while waiting stops the answer', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let owned = true;
+  let proofs = 0;
+  let tries = 0;
+  const heldAtProof = [];
+  // The first try finds the drill lock busy; the store changes hands while the request waits for its next try.
+  const gate = (dir, options) => { tries += 1; if (tries === 1) { owned = false; throw Object.assign(new Error('busy'), { code: 'LOCKED' }); } return labGate(dir, options); };
+  const proof = () => { proofs += 1; heldAtProof.push(fs.existsSync(training(store, 'drill.lock.d'))); if (!owned) throw Object.assign(new Error('lost'), { code: 'SOME_OWNERSHIP_ERROR' }); };
+  const { service } = lab(t, { store, gate, proof, limits: { ...LAB_LIMITS, lockRetryMs: 5 } });
+  const sink = collector();
+  assert.equal(await codeOf(service.spot(RIVER, sink.send)), 'SOME_OWNERSHIP_ERROR', 'the proof\'s own error, whatever its code');
+  assert.deepEqual([tries, proofs, sink.sent.length, ledgerRows(store).length, recent(store).length], [2, 1, 0, 0, 0], 'the try that got the lock proved, failed, and wrote nothing');
+  // With the store still ours, the same wait ends in an answer; the proof runs once, on the try that got the lock.
+  owned = true;
+  tries = 0;
+  proofs = 0;
+  const kept = (dir, options) => { tries += 1; if (tries <= 2) throw Object.assign(new Error('busy'), { code: 'LOCKED' }); return labGate(dir, options); };
+  const { service: steady } = lab(t, { store, gate: kept, proof, limits: { ...LAB_LIMITS, lockRetryMs: 5 } });
+  await steady.spot(RIVER, sink.send);
+  assert.deepEqual([tries, proofs, sink.sent.length], [3, 1, 1]);
+  assert.ok(heldAtProof.every(Boolean), 'every proof was made with the drill lock held');
+});
+
+test('nothing runs between the ownership proof and the answer leaving, not even a microtask', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let owned = true;
+  // The proof succeeds, and ownership is lost in the very next microtask.
+  const proof = () => { if (!owned) throw Object.assign(new Error('lost'), { code: 'STUDY_IDENTITY_MISMATCH' }); queueMicrotask(() => { owned = false; }); };
+  const { service } = lab(t, { store, proof });
+  let ownedAtSend = null;
+  let rowsAtSend = null;
+  await service.spot(RIVER, () => { ownedAtSend = owned; rowsAtSend = ledgerRows(store).length; });
+  assert.deepEqual([ownedAtSend, rowsAtSend], [true, 2], 'recorded and sent on the proof\'s own call stack');
+  assert.equal(owned, false);
+  assert.equal(await codeOf(service.spot(RIVER, () => {})), 'STUDY_IDENTITY_MISMATCH');
+  // A proof that answers later cannot be made inside the lock: it is refused, not awaited.
+  const { service: slow } = lab(t, { store: createOwnedTempDir('lab-service'), proof: async () => {} });
+  const sink = collector();
+  assert.equal(await codeOf(slow.spot(RIVER, sink.send)), 'LAB_FAILED');
+  assert.equal(sink.sent.length, 0);
+});
+
+test('spots are kept in a bounded table: an old one expires', async (t) => {
+  const { service } = lab(t, { limits: { ...LAB_LIMITS, spots: 2 } });
+  const ids = [];
+  for (const board of [['Ks', '9d', '4c', '7h', '2s'], ['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s']]) ids.push((await service.spot({ ...RIVER, board }, () => {})).spotId);
+  assert.equal(await codeOf(service.solve({ spotId: ids[0] })), 'LAB_NOT_FOUND');
+  assert.equal((await service.solve({ spotId: ids[2] })).state, 'running');
+});
+
+test('a view is timed after the drill lock was taken, never before an answer written while the lab waited', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  // The clock moves while the release waits for the lock: the recorded time is the one read inside it.
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const gate = (dir, options) => { clock += 90_000; return labGate(dir, options); };
+  const heldAtRead = [];
+  const { service } = lab(t, { store, gate, now: () => { heldAtRead.push(fs.existsSync(training(store, 'drill.lock.d'))); return clock; } });
+  await service.spot(RIVER, () => {});
+  assert.ok(heldAtRead.length >= 1 && heldAtRead.every(Boolean), 'the clock is read with the drill lock in hand, not on the way to it');
+  assert.deepEqual([...new Set(ledgerRows(store).map((row) => row.at))], ['2026-12-01T00:01:30.000Z']);
+  assert.deepEqual([...new Set(recent(store).map((row) => row.at))], ['2026-12-01T00:01:30.000Z']);
+});
+
+test('a client that hung up gets nothing, and nothing is recorded as shown to it', async (t) => {
+  const { store, service } = lab(t);
+  const gone = Object.assign(() => { throw new Error('must not be sent'); }, { gone: () => true });
+  assert.equal(await codeOf(service.spot(RIVER, gone)), 'CLIENT_GONE');
+  assert.deepEqual(ledgerRows(store), []);
+  assert.deepEqual(recent(store), []);
+  // The spot table did not take an entry for it either: a later spot still gets the first slot's worth of room.
+  const made = await service.spot(RIVER, () => {});
+  assert.match(made.spotId, /^[0-9a-f]{24}$/);
+  assert.equal(ledgerRows(store).length, 2);
+});
+
+test('a release that fails after the record does not make the next one write the ledger again', async (t) => {
+  const { store, service } = lab(t);
+  let fail = true;
+  const flaky = () => { if (fail) { fail = false; throw Object.assign(new Error('socket'), { code: 'EPIPE' }); } };
+  assert.equal(await codeOf(service.spot(RIVER, flaky)), 'LAB_RECORD_FAILED');
+  assert.equal(ledgerRows(store).length, 2, 'the views were recorded before the hand-over failed');
+  await service.spot(RIVER, () => {});
+  assert.equal(ledgerRows(store).length, 2, 'the record stands: the same views are not written twice');
+});
+
+test('workers never overlap: the idle stop, a replacement and a start all wait for the old worker to be gone', async (t) => {
+  // A worker whose termination takes a while and that answers its start by hand.
+  const made = [];
+  const spawn = () => {
+    const worker = silentWorker();
+    worker.alive = true;
+    worker.postMessage = (message) => {
+      worker.posted.push(message);
+      if (message.type === 'start') queueMicrotask(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5 } }); });
+    };
+    worker.terminate = async () => { worker.terminated += 1; await sleep(40); worker.alive = false; };
+    made.push(worker);
+    assert.equal(made.filter((other) => other.alive).length, 1, 'no second worker while one is alive');
+    return worker;
+  };
+  const { service } = lab(t, { createWorker: spawn, limits: { ...LAB_LIMITS, idleMs: 30 } });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  const a = await service.solve({ spotId: first.spotId });
+  await sleep(45);
+  // The idle stop has begun and is still terminating the first worker: a new solve waits for it.
+  const b = await service.solve({ spotId: second.spotId });
+  assert.equal(made.length, 2);
+  assert.equal(made[0].alive, false);
+  assert.throws(() => service.status(a.solveId), (error) => error.code === 'LAB_NOT_FOUND');
+  // A replacement the caller agreed to waits the same way.
+  const c = await service.solve({ spotId: first.spotId, replace: b.solveId });
+  assert.equal(made.length, 3);
+  assert.deepEqual(made.map((worker) => worker.alive), [false, false, true]);
+  assert.notEqual(c.solveId, b.solveId);
+});
+
+test('closing the lab while a solve is still starting terminates that worker too', async (t) => {
+  const worker = silentWorker();
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, replyMs: 60_000 } });
+  const spot = await service.spot(RIVER, () => {});
+  const starting = codeOf(service.solve({ spotId: spot.spotId }));
+  await sleep(10);
+  assert.equal(worker.posted.length, 1, 'the start was sent and never answered');
+  await service.dispose();
+  assert.equal(worker.terminated, 1);
+  assert.equal(await starting, 'LAB_FAILED');
+});
+
+test('asking for more when the solver cannot take the request leaves the solve as it was', async (t) => {
+  const worker = silentWorker();
+  let answerMore = false;
+  worker.postMessage = (message) => {
+    worker.posted.push(message);
+    const reply = (result) => queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result }));
+    if (message.type === 'start') { reply({ status: { iteration: 0, revision: 0, running: true, target: 5 } }); queueMicrotask(() => worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5, stopped: 'stopped' } })); }
+    if (message.type === 'more' && answerMore) reply({ status: { iteration: 5, revision: 5, running: true, target: message.target } });
+  };
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, pending: 1, replyMs: 60_000 } });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 5 });
+  await sleep(5);
+  assert.equal(service.status(started.solveId).state, 'done');
+  // One question is waiting, so the queue is full: asking for more is refused and the state stays "done".
+  const waiting = codeOf(service.node({ solveId: started.solveId, path: [] }, () => {}));
+  assert.equal(await codeOf(service.solve({ spotId: spot.spotId, iterations: 50 })), 'LAB_BUSY');
+  assert.equal(service.status(started.solveId).state, 'done');
+  assert.equal(service.status(started.solveId).running, false);
+  // The same target again continues a solve that stopped short of nothing here (5 of 5): no request is sent.
+  const sent = worker.posted.length;
+  assert.equal((await service.solve({ spotId: spot.spotId, iterations: 5 })).state, 'done');
+  assert.equal(worker.posted.length, sent);
+  worker.emit('exit', 1);
+  assert.equal(await waiting, 'LAB_FAILED');
+  void answerMore;
+});
+
+test('a solve that was stopped short continues to the same target when asked again', async (t) => {
+  const { service } = lab(t);
+  const spot = await service.spot(TURN, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 300 });
+  await service.stop(started.solveId);
+  let progress = service.status(started.solveId);
+  for (let k = 0; progress.state === 'running'; k += 1) { assert.ok(k < 2000); await sleep(15); progress = service.status(started.solveId); }
+  assert.equal(progress.stopped, 'stopped');
+  const short = progress.iteration;
+  assert.ok(short < 300);
+  const again = await service.solve({ spotId: spot.spotId, iterations: short + 3 });
+  assert.equal(again.solveId, started.solveId);
+  assert.equal(again.state, 'running');
+  progress = service.status(started.solveId);
+  for (let k = 0; progress.state === 'running'; k += 1) { assert.ok(k < 2000); await sleep(15); progress = service.status(started.solveId); }
+  assert.ok(progress.iteration > short && progress.iteration <= short + 3, `${short} -> ${progress.iteration}`);
+});
+
+test('the gate answers "ask again" when the drill lock is busy, and names a store failure as such', async (t) => {
+  let fail = 'LOCKED';
+  const gate = async () => { throw Object.assign(new Error(fail), { code: fail }); };
+  const { service } = lab(t, { gate });
+  assert.deepEqual(await service.gate(), { locked: false, retry: true });
+  fail = 'EACCES';
+  assert.equal(await codeOf(service.gate()), 'EACCES');
+  assert.equal(await codeOf(service.spot(RIVER, () => {})), 'LAB_RECORD_FAILED');
+  fail = 'LOCKED';
+  assert.equal(await codeOf(service.spot(RIVER, () => {})), 'LOCKED');
+});
+
+test('a solve can be stopped early: what it has is readable, and it continues to its target when asked again', async (t) => {
+  const { service } = lab(t);
+  const spot = await service.spot(TURN, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 50 });
+  assert.equal(started.iteration, 0, 'the start is acknowledged before any iteration ran');
+  await service.stop(started.solveId);
+  let progress = service.status(started.solveId);
+  for (let k = 0; progress.state === 'running'; k += 1) { assert.ok(k < 2000); await sleep(10); progress = service.status(started.solveId); }
+  assert.deepEqual([progress.state, progress.stopped], ['done', 'stopped']);
+  assert.ok(progress.iteration < 50);
+  assert.equal(progress.measuredAt, progress.iteration === 0 ? null : progress.iteration, 'the gap reported is the gap of the strategy that stands');
+  const again = await solved(service, spot.spotId, { iterations: progress.iteration + 3 });
+  assert.equal(again.solveId, started.solveId);
+  assert.equal(again.iteration, progress.iteration + 3);
+  assert.equal(again.measuredAt, again.iteration);
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [], revision: again.revision }, () => {})), null);
+});
+
+test('the worker\'s state machine: stopped before its first iteration it has nothing to read, and it goes on when asked', async () => {
+  const { createLabWorker } = await import('../tools/lab-solver-worker.js');
+  const { normalizeSpec } = await import('../training/solver/spot.js');
+  const { presetSpot } = await import('../training/solver/presets.js');
+  const spec = normalizeSpec(presetSpot(RIVER, labChart).spec);
+  const posted = [];
+  const pauses = [];
+  const worker = createLabWorker({ post: (message) => posted.push(message), pause: () => new Promise((resolve) => pauses.push(resolve)) });
+  const reply = (id) => posted.find((message) => message.id === id);
+  const step = async () => { pauses.shift()(); await new Promise((resolve) => setImmediate(resolve)); };
+  worker.handle({ id: 1, type: 'start', spec, target: 3, goal: 0, deadlineMs: 60_000 });
+  assert.deepEqual([reply(1).ok, reply(1).result.status.iteration, reply(1).result.status.running], [true, 0, true]);
+  // The solve waits at its first pause: stop it there.
+  worker.handle({ id: 2, type: 'node', path: [] });
+  assert.deepEqual([reply(2).ok, reply(2).code], [false, 'LAB_NOT_READY']);
+  worker.handle({ id: 3, type: 'stop' });
+  await step();
+  const done = posted.find((message) => message.event === 'done');
+  assert.deepEqual([done.status.iteration, done.status.stopped, done.status.running, done.status.exploitabilityBb, done.status.measuredAt], [0, 'stopped', false, null, null]);
+  worker.handle({ id: 4, type: 'node', path: [] });
+  assert.equal(reply(4).code, 'LAB_NOT_READY', 'no iteration, no strategy');
+  // Asked for the same target again, it goes on from where it stood.
+  worker.handle({ id: 5, type: 'more', target: 3, deadlineMs: 60_000 });
+  assert.equal(reply(5).result.status.running, true);
+  for (let k = 0; k < 3; k += 1) await step();
+  const finished = posted.filter((message) => message.event === 'done').at(-1);
+  assert.deepEqual([finished.status.iteration, finished.status.revision, finished.status.stopped, finished.status.measuredAt], [3, 3, 'target', 3]);
+  worker.handle({ id: 6, type: 'node', path: [], revision: 3 });
+  assert.equal(reply(6).ok, true);
+  worker.handle({ id: 7, type: 'node', path: [], revision: 2 });
+  assert.equal(reply(7).code, 'LAB_STALE');
+  worker.handle({ id: 8, type: 'grade', path: [], side: 0, hand: ['Ah', 'Kh'], action: 0, revision: 3 });
+  assert.equal(reply(8).result.grade.band, null, 'three iterations are not a finished solve: no band');
+  worker.handle({ id: 9, type: 'nonsense' });
+  assert.equal(reply(9).code, 'LAB_SPEC_INVALID');
+  worker.handle({ id: 10, type: 'start', spec, target: 3, goal: 0, deadlineMs: 60_000 });
+  assert.equal(reply(10).code, 'LAB_BUSY', 'one worker, one solve');
+  // A spot that cannot be built fails its start and leaves the worker empty.
+  const bare = createLabWorker({ post: (message) => posted.push(message), pause: () => new Promise(() => {}) });
+  bare.handle({ id: 11, type: 'start', spec: { ...spec, ranges: [{ KK: 1 }, { KK: 1 }], board: ['Ks', 'Kh', 'Kd', '2c', '3d'] }, target: 3, goal: 0, deadlineMs: 1 });
+  assert.equal(reply(11).code, 'SOLVER_RANGE_EMPTY');
+  bare.handle({ id: 12, type: 'status' });
+  assert.equal(reply(12).code, 'LAB_NOT_FOUND');
+});
+
+test('a solve that goes quiet past its deadline is stopped from outside, whatever is polling it', async (t) => {
+  const worker = silentWorker();
+  worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, deadlineMs: 30, runGraceMs: 30 } });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId });
+  for (let k = 0; k < 20; k += 1) { await sleep(10); try { service.status(started.solveId); } catch { /* gone */ } }
+  assert.equal(worker.terminated, 1);
+  assert.equal(service.status(started.solveId).state, 'failed');
+});
+
+test('the live solve can be continued however many spots were made since, and solve requests do not pile up', async (t) => {
+  const worker = silentWorker();
+  let starts = [];
+  worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') starts.push(message.id); };
+  const answer = (id) => { worker.emit('message', { id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 5 } } }); worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5 } }); };
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, spots: 2, queued: 2, replyMs: 60_000 } });
+  const first = await service.spot(RIVER, () => {});
+  const starting = service.solve({ spotId: first.spotId, iterations: 5 });
+  await sleep(5);
+  // While the start is unanswered, requests wait their turn; beyond the bound they are refused.
+  const second = codeOf(service.solve({ spotId: first.spotId, iterations: 5 }));
+  assert.equal(await codeOf(service.solve({ spotId: first.spotId, iterations: 5 })), 'LAB_BUSY');
+  answer(starts[0]);
+  const a = await starting;
+  assert.equal(await second, null);
+  for (const board of [['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s'], ['Ts', '8d', '3c', '6h', '2s']]) await service.spot({ ...RIVER, board }, () => {});
+  assert.equal(await codeOf(service.solve({ spotId: 'c'.repeat(24) })), 'LAB_NOT_FOUND', 'an evicted spot is gone');
+  assert.equal((await service.solve({ spotId: first.spotId, iterations: 5 })).solveId, a.solveId, 'the live solve\'s own spot is not');
+});
+
+test('closing is one operation for every caller', async (t) => {
+  const { service } = lab(t);
+  const spot = await service.spot(TURN, () => {});
+  await service.solve({ spotId: spot.spotId, iterations: 400 });
+  const closings = [service.dispose(), service.dispose(), service.dispose()];
+  assert.equal(closings[0], closings[1]);
+  await Promise.all(closings);
+  assert.equal(await codeOf(service.solve({ spotId: spot.spotId })), 'LAB_NOT_FOUND');
+});
+
+test('a lab with a finished solve does not keep its process alive', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const store = createOwnedTempDir('lab-service-exit');
+  const script = `
+    import { createLabService } from ${JSON.stringify(new URL('../tools/lab-service.js', import.meta.url).href)};
+    const service = createLabService({ storeDir: ${JSON.stringify(store)} });
+    // The worker and the lab's timers do not hold the event loop (in the study service the listener does): this
+    // script holds it itself while it works, and lets go at the end.
+    const busy = setInterval(() => {}, 1000);
+    const spot = await service.spot(${JSON.stringify(RIVER)}, () => {});
+    let progress = await service.solve({ spotId: spot.spotId, iterations: 20 });
+    while (progress.state === 'running') { await new Promise((resolve) => setTimeout(resolve, 10)); progress = service.status(progress.solveId); }
+    await service.node({ solveId: progress.solveId, path: [] }, () => {});
+    console.log('solved', progress.state);
+    clearInterval(busy);
+    // No dispose: with the script's own timer gone, nothing of the lab keeps the process from ending.
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.signal, null, 'the process ended by itself, not by the timeout');
+  assert.match(child.stdout, /solved done/);
+});
+
+test('the drill lock held by a request of this process is waited for without stopping that request', async (t) => {
+  const { service, store: dir } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 10, lockRetries: 200 } });
+  let released = 0;
+  // The holder needs the event loop (a timer) to let go: a gate that waited in place would never see it released.
+  const holding = withDrillLock(dir, async () => { await sleep(80); released = Date.now(); });
+  await sleep(5);
+  const sink = collector();
+  const spot = await service.spot(RIVER, sink.send);
+  assert.ok(released > 0, 'the content left after the holder was done');
+  assert.equal(sink.sent.length, 1);
+  assert.equal(typeof spot.spotId, 'string');
+  await holding;
+  // A holder that never lets go: the request gives up with LOCKED, and the poll says "ask again".
+  const { service: impatient, store: other } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 3 } });
+  let free;
+  const stuck = withDrillLock(other, () => new Promise((resolve) => { free = resolve; }));
+  await sleep(5);
+  const before = Date.now();
+  assert.equal(await codeOf(impatient.spot(RIVER, () => {})), 'LOCKED');
+  assert.deepEqual(await impatient.gate(), { locked: false, retry: true });
+  assert.ok(Date.now() - before < 1500, 'neither waited in place for the lock');
+  free();
+  await stuck;
+  assert.deepEqual(await impatient.gate(), { locked: false });
+});
+
+test('the drill lock of another process: never waited for in place, taken over at once when its owner died', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const { service, store: dir } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 20, lockRetries: 100 } });
+  const holder = (body) => {
+    const script = `
+      import { withDrillLock } from ${JSON.stringify(new URL('../tools/drill-cli.js', import.meta.url).href)};
+      await withDrillLock(${JSON.stringify(dir)}, async () => { console.log('held'); ${body} });
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const held = new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('exit', () => reject(new Error('the holder ended early'))); });
+    const ended = new Promise((resolve) => child.once('exit', resolve));
+    return { child, held, ended };
+  };
+  const live = holder('await new Promise((resolve) => setTimeout(resolve, 600));');
+  await live.held;
+  // While the other process holds the lock, this process's event loop keeps turning: a timer that should fire every
+  // 10 ms is never late by anything like the three seconds a wait in place would take, with several requests waiting.
+  let last = performance.now();
+  let worst = 0;
+  let beats = 0;
+  let pending = 3;
+  let beatsWhilePending = 0;
+  const beat = setInterval(() => { const at = performance.now(); worst = Math.max(worst, at - last); last = at; beats += 1; if (pending > 0) beatsWhilePending += 1; }, 10);
+  const sinks = [collector(), collector(), collector()];
+  const waited = performance.now();
+  await Promise.all(sinks.map((sink, k) => service.spot({ ...RIVER, board: [['Ks', '9d', '4c', '7h', '2s'], ['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s']][k] }, sink.send).finally(() => { pending -= 1; })));
+  const took = performance.now() - waited;
+  clearInterval(beat);
+  assert.deepEqual(sinks.map((sink) => sink.sent.length), [1, 1, 1]);
+  assert.ok(took > 150, `the requests really waited for the other process (${took.toFixed(0)} ms)`);
+  assert.ok(beatsWhilePending >= 5, `the timer kept firing while they waited: ${beatsWhilePending} of ${beats} beats`);
+  assert.ok(worst < 400, `the listener was never held up: worst gap ${worst.toFixed(0)} ms`);
+  await live.ended;
+  // An owner that dies holding the lock leaves the lock behind: one try takes it over, no retry needed.
+  const dead = holder('process.exit(0);');
+  await dead.held.catch(() => {});
+  await dead.ended;
+  assert.equal(fs.existsSync(training(dir, 'drill.lock.d')), true, 'the dead owner left its lock');
+  const { service: second } = lab(t, { store: dir, limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 0 } });
+  const after = collector();
+  assert.equal(await codeOf(second.spot({ ...RIVER, board: ['Ts', '8d', '3c', '6h', '2s'] }, after.send)), null);
+  assert.equal(after.sent.length, 1);
+});
+
+test('content of the revision that stood does not leave once the solver was asked to go on, before it said so', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const worker = silentWorker();
+  const finished = { iteration: 10, revision: 10, target: 10, running: false, stopped: 'target' };
+  const asked = {};
+  worker.postMessage = (message) => {
+    worker.posted.push(message);
+    asked[message.type] = message.id;
+    if (message.type === 'start') queueMicrotask(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { ...finished, iteration: 0, revision: 0, running: true } } }); worker.emit('message', { event: 'done', status: finished }); });
+    // The node is answered from revision 10; "more" is taken by the worker, whose acknowledgement is on its way.
+    if (message.type === 'node') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { node: { kind: 'decision' }, status: finished } }));
+  };
+  let hold = null;
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const gate = async (dir, options) => { if (hold) await hold(); return labGate(dir, options); };
+  const { service } = lab(t, { store, gate, createWorker: () => worker, now: () => clock });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 10 });
+  await sleep(5);
+  assert.equal(service.status(started.solveId).state, 'done');
+  // Two hours on: a release now would write the ledger and the recent view again, so "nothing recorded" below is
+  // the refusal's doing and not the throttle's.
+  clock += 2 * 60 * 60_000;
+  const rows = ledgerRows(store).length;
+  const stamps = JSON.stringify(recent(store));
+  let continuing;
+  // The node answer is held at the gate; meanwhile the solve is asked to go on (the request is posted, unanswered).
+  hold = async () => { hold = null; continuing = service.solve({ spotId: spot.spotId, iterations: 20 }); continuing.catch(() => {}); await sleep(5); assert.equal(typeof asked.more, 'number'); };
+  const sink = collector();
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [], revision: 10 }, sink.send)), 'LAB_STALE');
+  assert.deepEqual([sink.sent.length, ledgerRows(store).length, JSON.stringify(recent(store)) === stamps], [0, rows, true], 'nothing sent, nothing recorded');
+  // The worker turns the request down: the finished solve is what it was, and its content can be read again.
+  worker.emit('message', { id: asked.more, ok: false, code: 'LAB_BUSY' });
+  assert.equal(await codeOf(continuing), 'LAB_BUSY');
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [], revision: 10 }, sink.send)), null);
+  assert.equal(sink.sent.length, 1);
+  assert.equal(ledgerRows(store).length, rows + 2, 'and this release, two hours after the last record, did write');
+});
+
+test('a solver whose termination cannot be confirmed stays owned: nothing is spawned beside it, and closing says so', async (t) => {
+  const workers = [];
+  const spawn = () => {
+    const worker = silentWorker();
+    worker.stubborn = workers.length === 0;
+    worker.terminate = async () => { worker.terminated += 1; if (worker.stubborn) throw new Error('terminate failed'); };
+    worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
+    workers.push(worker);
+    return worker;
+  };
+  const store = createOwnedTempDir('lab-service');
+  const service = createLabService({ storeDir: store, createWorker: spawn });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  const a = await service.solve({ spotId: first.spotId });
+  assert.equal(await codeOf(service.solve({ spotId: second.spotId, replace: a.solveId })), 'LAB_FAILED');
+  assert.deepEqual([workers.length, workers[0].terminated], [1, 1], 'no second worker while the first may still be alive');
+  assert.equal(await codeOf(service.solve({ spotId: second.spotId })), 'LAB_FAILED');
+  assert.deepEqual([workers.length, workers[0].terminated], [1, 2], 'the next request tries the termination again');
+  // Once the exit is seen, the lab can spawn again.
+  workers[0].emit('exit', 1);
+  assert.equal((await service.solve({ spotId: second.spotId })).state, 'running');
+  assert.equal(workers.length, 2);
+  // Closing with a worker that will not go is reported, not passed over.
+  workers[1].stubborn = true;
+  assert.equal(await codeOf(service.dispose()), 'LAB_FAILED');
+  assert.equal(workers[1].terminated >= 1, true);
+  // The failure is not kept: once the worker is seen to exit, closing again succeeds.
+  workers[1].emit('exit', 1);
+  assert.equal(await codeOf(service.dispose()), null);
+});
+
+test('a termination that throws on the spot is tried again by the next request', async () => {
+  const workers = [];
+  const spawn = () => {
+    const worker = silentWorker();
+    worker.failures = workers.length === 0 ? 1 : 0;
+    // Not a rejected promise: a throw from the call itself.
+    worker.terminate = () => { worker.terminated += 1; if (worker.failures > 0) { worker.failures -= 1; throw new Error('terminate threw'); } return Promise.resolve(); };
+    worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
+    workers.push(worker);
+    return worker;
+  };
+  const service = createLabService({ storeDir: createOwnedTempDir('lab-service'), createWorker: spawn });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  const a = await service.solve({ spotId: first.spotId });
+  assert.equal(await codeOf(service.solve({ spotId: second.spotId, replace: a.solveId })), 'LAB_FAILED');
+  assert.deepEqual([workers.length, workers[0].terminated], [1, 1]);
+  // The second attempt is really made, and succeeds: the lab spawns again.
+  assert.equal((await service.solve({ spotId: second.spotId })).state, 'running');
+  assert.deepEqual([workers.length, workers[0].terminated], [2, 2]);
+  assert.equal(await codeOf(service.dispose()), null);
+});
+
+test('sessions written by the drill itself: an ordinary run passes, a measurement run blocks until its last answer, an empty one never blocks', async (t) => {
+  const { service, store } = lab(t);
+  const shown = async () => codeOf(service.spot(RIVER, () => {}));
+  const answerOne = async (started) => {
+    const next = await nextQuestion(store);
+    if (next.done) return false;
+    await answerQuestion(store, { action: 'fold', sessionId: started.sessionId, questionId: next.question.questionId, attemptNo: next.attemptNo });
+    return true;
+  };
+  assert.equal(await shown(), null, 'no session at all');
+  // Ordinary practice, before and after an answer.
+  const practice = await startDrill(store, { mode: 'free', seed: 'lab-1', idempotencyKey: 'lab-free' });
+  assert.equal(await shown(), null);
+  assert.equal(await answerOne(practice), true);
+  assert.equal(await shown(), null);
+  // An assessment: closed from its start to the answer to its last question.
+  const assessment = await startDrill(store, { mode: 'assessment', seed: 'lab-2', idempotencyKey: 'lab-assessment' });
+  assert.ok(assessment.queue.length >= 2, `an assessment of ${assessment.queue.length} questions`);
+  assert.equal(await shown(), 'GRID_LOCKED');
+  for (let answered = 1; answered < assessment.queue.length; answered += 1) {
+    assert.equal(await answerOne(assessment), true);
+    if (answered === 1 || answered === assessment.queue.length - 1) assert.equal(await shown(), 'GRID_LOCKED', `after ${answered} of ${assessment.queue.length}`);
+  }
+  assert.equal(await answerOne(assessment), true);
+  assert.equal((await nextQuestion(store)).done, true);
+  assert.equal(await shown(), null, 'the run the drill reports as done is done for the lab too');
+  // A measurement run with no question in it (a transfer run on a store with nothing to transfer) is done at once.
+  const fresh = lab(t);
+  const transfer = await startDrill(fresh.store, { mode: 'transfer', seed: 'lab-3', idempotencyKey: 'lab-transfer' });
+  assert.deepEqual([transfer.queue.length, transfer.studyRun, (await nextQuestion(fresh.store)).done], [0, null, true], 'the drill writes an empty run without a study run, and reports it done');
+  assert.equal(await codeOf(fresh.service.spot(RIVER, () => {})), null);
+  // Empty runs of every schema, each put to the drill's own reader first: what the drill reads as a finished session
+  // the lab lets through, what the drill refuses the lab keeps closed.
+  const written = readJson(training(fresh.store, 'drill-session.json'));
+  const { assistanceContractVersion, ...second } = written;
+  const { sourceIdentity, studyRun, ...first } = second;
+  const boards = [['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s'], ['Ts', '8d', '3c', '6h', '2s'], ['9s', '8d', '3c', '6h', '2s']];
+  let n = 0;
+  // What the drill's own reader says of the record: true when it reads it as a finished session, otherwise the code it refuses it with.
+  const drillReads = async () => { try { return (await nextQuestion(fresh.store)).done === true; } catch (error) { return error.code ?? String(error); } };
+  const judged = async (session) => { writeSession(fresh.store, session); const sink = collector(); const drill = await drillReads(); n += 1;
+    return { drill, lab: await codeOf(fresh.service.spot({ ...RIVER, board: boards[n % boards.length] }, sink.send)), sent: sink.sent.length }; };
+  for (const [label, session] of [['schema 3', written], ['schema 2', { ...second, schemaVersion: 2 }], ['schema 1', { ...first, schemaVersion: 1 }], ['schema 3 assessment', { ...written, mode: 'assessment' }]]) {
+    assert.deepEqual(await judged(session), { drill: true, lab: null, sent: 1 }, label);
+  }
+  for (const [label, session] of [
+    ['a study run that says it had questions', { ...written, studyRun: { id: 'x', mode: 'transfer', total: 10, index: 0, startedAt: '2026-12-01T00:00:00.000Z' } }],
+    ['no study-run field in schema 3', { ...written, studyRun: undefined }],
+    ['schema 1 assessment (that schema had none)', { ...first, schemaVersion: 1, mode: 'assessment' }],
+    ['schema 1 with later fields', { ...written, schemaVersion: 1 }],
+    ['no source identity', { ...written, sourceIdentity: undefined }],
+    ['schema 3 without its assistance contract', { ...second, schemaVersion: 3 }],
+    ['an unknown schema', { ...written, schemaVersion: 9 }],
+    ['no session id', { ...written, sessionId: undefined }],
+    ['a bare record', { mode: 'assessment', queue: [], index: 0, answers: [], studyRun: null, pending: null }],
+  ]) {
+    const verdict = await judged(session);
+    assert.ok(['PENDING_UNRESOLVED', 'SOURCE_CHANGED'].includes(verdict.drill), `${label}: the drill refuses the record as a session (${verdict.drill}), not by accident`);
+    assert.deepEqual([verdict.lab, verdict.sent], ['GRID_LOCKED', 0], label);
+  }
+});
+
+test('a termination that never answers does not hold the lab for ever: an exit that is seen settles it, and so does time', async () => {
+  const make = (limits) => {
+    const workers = [];
+    const spawn = () => {
+      const worker = silentWorker();
+      worker.terminate = () => { worker.terminated += 1; return new Promise(() => {}); };
+      worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
+      workers.push(worker);
+      return worker;
+    };
+    return { workers, service: createLabService({ storeDir: createOwnedTempDir('lab-service'), createWorker: spawn, limits: { ...LAB_LIMITS, ...limits } }) };
+  };
+  // The exit is seen while terminate() is still pending: closing completes.
+  const seen = make({ terminateMs: 60_000 });
+  const spot = await seen.service.spot(RIVER, () => {});
+  await seen.service.solve({ spotId: spot.spotId });
+  const closing = seen.service.dispose();
+  await sleep(10);
+  const exitedAt = Date.now();
+  seen.workers[0].emit('exit', 1);
+  assert.equal(await codeOf(closing), null);
+  assert.ok(Date.now() - exitedAt < 1000, 'at the exit, not at the end of the minute the termination was given');
+  // No exit and no answer: after the bound the worker counts as not confirmed gone, and closing says so.
+  const silent = make({ terminateMs: 40 });
+  const other = await silent.service.spot(RIVER, () => {});
+  await silent.service.solve({ spotId: other.spotId });
+  const before = Date.now();
+  assert.equal(await codeOf(silent.service.dispose()), 'LAB_FAILED');
+  assert.ok(Date.now() - before < 2000);
+});

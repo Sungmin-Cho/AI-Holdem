@@ -19,6 +19,15 @@ export async function mountReplayLibrary({ doc = document, location = window.loc
   const node = (tag, text, cls) => { const el = doc.createElement(tag); if (text != null) el.textContent = text; if (cls) el.className = cls; return el; };
   const button = (text, action) => { const b = node('button', text, 'ui-btn ui-btn--quiet'); b.type = 'button'; b.addEventListener('click', action); return b; };
   let player = null, authenticated = true, lastFocus = null, gameOffset = 0, gameLimit = 25, pendingFocus = false, closed = false, stopHeartbeat = () => {};
+  // The solver lab is linked from a hand only when this study service offers it (an older service does not).
+  let labOffered = false;
+  const labLink = $('lab-hand-link');
+  function showLabLink(state) {
+    if (!labLink) return;
+    const hand = labOffered && state.kind === 'ready' && state.page === 'hand' ? state : null;
+    labLink.hidden = !hand;
+    if (hand) labLink.href = `/lab.html?${new URLSearchParams({ game: hand.gameId, hand: String(hand.handNo) })}#${new URLSearchParams({ token: entry.token })}`;
+  }
   const pageAbort = new AbortController();
   status.setAttribute('tabindex','-1');
   $('replay-unit').addEventListener('change',()=>player?.setUnit($('replay-unit').value));
@@ -45,6 +54,7 @@ export async function mountReplayLibrary({ doc = document, location = window.loc
     if (nextOffset != null) nav.append(button('다음 페이지', () => state.page === 'games' ? selection.games(nextOffset,state.limit) : selection.hands(state.gameId,nextOffset,state.limit)));
   }
   function render(state) {
+    showLabLink(state);
     if (state.kind === 'loading') pendingFocus = content.contains(doc.activeElement) || nav.contains(doc.activeElement) || doc.activeElement === doc.body;
     content.replaceChildren(); nav.replaceChildren();
     if (state.page !== 'games') nav.append(button('게임 목록', () => { lastFocus = {gameId:state.gameId}; selection.games(gameOffset,gameLimit); }));
@@ -111,6 +121,7 @@ export async function mountReplayLibrary({ doc = document, location = window.loc
       const health = await api('/api/health');
       if (closed) return;
       if (!health.ok) { status.textContent=ERRORS[health.code] ?? ERRORS.CONNECTION; nav.append(button('다시 확인',start)); return; }
+      labOffered = health.capabilities?.solverLab === 1;
       if (health.capabilities?.replayLibrary !== 1) { status.textContent='구버전 학습 서비스가 실행 중입니다. 서버에서 학습 서비스를 종료한 뒤 다시 열어 주세요.'; nav.append(button('다시 확인',start)); return; }
       stopHeartbeat(); stopHeartbeat=heartbeatFactory({api,visible:()=>authenticated && doc.visibilityState!=='hidden',onError:code=>{status.textContent=ERRORS[code] ?? ERRORS.CONNECTION;}});
       await selection.games();

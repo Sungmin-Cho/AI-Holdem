@@ -1,0 +1,480 @@
+// A solver spot from one of the host's own played decisions (pure).
+//
+// `replayPrefix` is the boundary: it copies from the replay DTO only what was
+// known when the decision was made (blinds, starting stacks, posts, positions,
+// the actions up to and including the decision, the board so far and the
+// host's own cards). No other seat's cards, no showdown, no later action,
+// later card or result is read, shown or not.
+//
+// The prefix is then replayed chip by chip. Every recorded pot, price, raise
+// cap and board must agree with the replay, every street before the decision
+// must be complete, and the decision itself must be an action of the tree the
+// spot builds. Anything else is refused: the record is never repaired.
+//
+// Both ranges are estimates: each player's v3 chart range for the preflop
+// line, reweighted by their actions on the earlier streets with the coach's
+// public-action likelihoods. The host's own range is estimated the same way,
+// because the solver needs the whole range a hand is played with; the host's
+// actual hand is not added to it.
+import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../../shared/preflop-key.js';
+import { V3_BANDS } from '../../shared/reference-coverage-v3.js';
+import { cardInt, classOfCards } from '../../shared/poker-eval.js';
+import { COACH_RANGE_METHOD, reweightRange } from '../ranges/coach-estimate.js';
+import { BOARD_CARDS, actionIndex } from './tree.js';
+import { SOLVED_STREETS, SPOT_LIMITS, SPOT_SCHEMA_VERSION, normalizeSpec, prepareSpot } from './spot.js';
+import { treePreset } from './presets.js';
+import { preflopSituation, situationKeys } from './preflop.js';
+
+export const HOST_ID = 'user';
+// Why a decision cannot be solved.
+//   street            not a turn or river decision
+//   forced            the engine acted for a player at or before the decision
+//   multiway          more than two players saw the flop
+//   all-in            nobody can bet any more
+//   no-preflop-range  the chart does not cover the preflop line, its sizes, the stack depth or a two-handed table
+//   action            the action taken is not part of the modeled game (a fold with nothing to call)
+//   limit             the street's line is longer than the model takes (more raises than it follows)
+//   legacy            the hand was recorded under the engine's earlier rules (before rules v2), which this replay does not mirror
+//   evidence          the record is incomplete or does not add up
+export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence']);
+const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
+const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
+// What a rules-v2 action row always carries (engine/hand.js applyAction). A v2 row without one of them is damaged.
+const V2_ROW = Object.freeze(['decisionId', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board']);
+const round4 = (value) => Math.round(value * 10000) / 10000;
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isChips = (value) => Number.isInteger(value) && value >= 0;
+const within = (value, [low, high]) => value >= low && value <= high;
+
+function refuse(reason) {
+  return { eligible: false, reason };
+}
+
+/**
+ * What was known at one host decision, or null when the decision cannot be
+ * found exactly once. The result shares nothing with the DTO.
+ */
+export function replayPrefix(replay, decisionId) {
+  if (!isObject(replay) || !Array.isArray(replay.actions) || typeof decisionId !== 'string') return null;
+  const matches = [];
+  replay.actions.forEach((action, k) => { if (isObject(action) && action.decisionId === decisionId && action.playerId === HOST_ID) matches.push(k); });
+  if (matches.length !== 1) return null;
+  const at = matches[0];
+  const street = replay.actions[at].street;
+  if (!STREETS.includes(street)) return null;
+  const actions = replay.actions.slice(0, at + 1).map((action) => {
+    const row = {};
+    if (isObject(action)) for (const key of ACTION_KEYS) if (action[key] !== undefined) row[key] = Array.isArray(action[key]) ? [...action[key]] : action[key];
+    return row;
+  });
+  const shown = { preflop: 0, flop: 3, turn: 4, river: 5 }[street];
+  return {
+    handNo: Number.isInteger(replay.handNo) ? replay.handNo : null,
+    rulesVersion: replay.rulesVersion === 2 ? 2 : null,
+    button: typeof replay.button === 'string' ? replay.button : null,
+    blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null,
+    startStacks: isObject(replay.startStacks) ? { ...replay.startStacks } : null,
+    posts: Array.isArray(replay.posts) ? replay.posts.map((post) => (isObject(post) ? { playerId: post.playerId, amount: post.amount, ...(post.allIn === undefined ? {} : { allIn: post.allIn }) } : null)) : [],
+    positions: isObject(replay.positions) ? { ...replay.positions } : null,
+    actions,
+    at,
+    street,
+    board: Array.isArray(replay.board) ? replay.board.slice(0, shown) : [],
+    hole: Array.isArray(replay.holes?.[HOST_ID]) ? [...replay.holes[HOST_ID]] : null,
+  };
+}
+
+// Seats clockwise from the button, read from the engine's position labels (BTN, SB, BB, UTG, UTG+n, CO; heads-up
+// BTN/SB and BB). Null when the labels are not exactly one table.
+function seatOrder(positions, pids) {
+  const n = pids.length;
+  if (!positions || n < 2) return null;
+  const rank = (label) => {
+    if (n === 2) return label === 'BTN/SB' ? 0 : label === 'BB' ? 1 : -1;
+    if (label === 'BTN') return 0;
+    if (label === 'SB') return 1;
+    if (label === 'BB') return 2;
+    if (label === 'CO') return n >= 5 ? n - 1 : -1;
+    if (label === 'UTG') return n >= 4 ? 3 : -1;
+    const later = /^UTG\+([1-9])$/.exec(label ?? '');
+    return later && 3 + Number(later[1]) < n - 1 ? 3 + Number(later[1]) : -1;
+  };
+  const order = new Array(n).fill(null);
+  for (const pid of pids) {
+    const at = rank(positions[pid]);
+    if (at < 0 || order[at] !== null) return null;
+    order[at] = pid;
+  }
+  return order;
+}
+
+/**
+ * Replays the prefix the way the engine played it (engine/hand.js, rules v2): the blinds, who is to act, what they
+ * must match, the minimum and maximum raise, short all-ins that do or do not reopen the betting, and when a street
+ * closes. Every row must be the action of the player whose turn it was, on the street the hand was on, with the
+ * pot, price, raise bounds and board the engine recorded there. Returns the state before each action
+ * (`before[k]`: chips in, stacks, who folded) or null as soon as a row disagrees: a missing check, an action out of
+ * turn, an action after the street closed, a wrong amount.
+ *
+ * Whatever a row says is checked against the replay, whether or not anything else depends on it: the bet to match,
+ * the board (none before the flop), a blind post's all-in mark, and the engine's decision id (hand, street and place
+ * in the hand; no two rows share one). A record that says it follows rules v2 must carry every field a v2 row has.
+ */
+export function replayChips(prefix) {
+  return replayOf(prefix, null);
+}
+function replayOf(prefix, trace) {
+  const { before, failedAt } = replayRows(prefix, trace);
+  return failedAt === null ? before : null;
+}
+// The replay itself: the states before the rows that agree, and the first row that does not (-1: the table or the
+// blinds; null: every row agrees).
+function replayRows(prefix, trace = null) {
+  if (trace) trace.replays = (trace.replays ?? 0) + 1;
+  const wrong = (at, before = []) => ({ before, failedAt: at });
+  const strict = prefix.rulesVersion === 2;
+  const pids = Object.keys(prefix.startStacks ?? {});
+  const order = seatOrder(prefix.positions, pids);
+  const blinds = prefix.blinds;
+  if (!order || !Array.isArray(blinds) || !blinds.every((chips) => Number.isInteger(chips) && chips > 0)) return wrong(-1);
+  // The record names its button twice: as a seat, and by the position labels. They must be one player.
+  if (strict ? prefix.button !== order[0] : prefix.button != null && prefix.button !== order[0]) return wrong(-1);
+  const n = order.length;
+  const [sb, bb] = blinds;
+  const stack = {};
+  const bets = {};
+  const contrib = {};
+  for (const pid of order) {
+    if (!isChips(prefix.startStacks[pid]) || prefix.startStacks[pid] === 0) return wrong(-1);
+    stack[pid] = prefix.startStacks[pid];
+    bets[pid] = 0;
+    contrib[pid] = 0;
+  }
+  const folded = new Set();
+  const allIn = new Set();
+  const put = (pid, chips) => { stack[pid] -= chips; bets[pid] += chips; contrib[pid] += chips; if (stack[pid] === 0) allIn.add(pid); };
+  // Heads-up the button posts the small blind.
+  const sbAt = n === 2 ? 0 : 1;
+  const bbAt = (sbAt + 1) % n;
+  const posts = prefix.posts ?? [];
+  if (posts.length !== 2) return wrong(-1);
+  for (const [k, at, blind] of [[0, sbAt, sb], [1, bbAt, bb]]) {
+    const pid = order[at];
+    if (!posts[k] || posts[k].playerId !== pid || posts[k].amount !== Math.min(stack[pid], blind)) return wrong(-1);
+    put(pid, posts[k].amount);
+    // A post says whether it took the whole stack.
+    if (strict ? typeof posts[k].allIn !== 'boolean' : posts[k].allIn !== undefined && typeof posts[k].allIn !== 'boolean') return wrong(-1);
+    if (posts[k].allIn !== undefined && posts[k].allIn !== (stack[pid] === 0)) return wrong(-1);
+  }
+  let street = 'preflop';
+  let currentBet = bb;
+  let lastRaise = bb;
+  let acted = new Set();
+  let actedAt = {};
+  let toAct = (bbAt + 1) % n;
+
+  const inPot = () => order.filter((pid) => !folded.has(pid));
+  const canPut = (pid) => !folded.has(pid) && !allIn.has(pid) && stack[pid] > 0;
+  const actionable = () => order.filter(canPut);
+  // The lone player still able to act never has to match more than another player in the pot has bet.
+  const toMatch = (pid) => {
+    const able = actionable();
+    if (able.length !== 1 || able[0] !== pid) return currentBet;
+    const others = inPot().filter((id) => id !== pid).map((id) => bets[id]);
+    return others.length ? Math.min(currentBet, Math.max(...others)) : currentBet;
+  };
+  const needs = (at) => {
+    const pid = order[at];
+    if (!canPut(pid)) return false;
+    const matched = bets[pid] >= toMatch(pid);
+    if (actionable().length === 1) return !matched;
+    return !(acted.has(pid) && matched);
+  };
+  const nextNeeding = (from) => { for (let step = 1; step <= n; step += 1) { const at = (from + step) % n; if (needs(at)) return at; } return wrong(-1); };
+  const closed = () => {
+    if (inPot().length <= 1) return true;
+    const able = actionable();
+    if (able.length === 0) return true;
+    if (able.length === 1) return bets[able[0]] >= toMatch(able[0]);
+    return able.every((pid) => acted.has(pid) && bets[pid] >= currentBet);
+  };
+  const mark = (pid) => { acted.add(pid); actedAt[pid] = currentBet; };
+
+  const before = [];
+  const ids = new Set();
+  let row = -1;
+  let over = false;
+  for (const action of prefix.actions) {
+    row += 1;
+    if (over || toAct === null || !needs(toAct)) return wrong(row, before);
+    const pid = order[toAct];
+    if (action.playerId !== pid || action.street !== street) return wrong(row, before);
+    if (strict && V2_ROW.some((key) => action[key] === undefined)) return wrong(row, before);
+    // The engine names a decision by its hand, its street and its place in the hand.
+    if (action.decisionId !== undefined) {
+      if (ids.has(action.decisionId)) return wrong(row, before);
+      ids.add(action.decisionId);
+      if (strict && action.decisionId !== `d-${prefix.handNo}-${street}-${row}`) return wrong(row, before);
+    }
+    if (action.currentBet !== undefined && action.currentBet !== currentBet) return wrong(row, before);
+    const pot = order.reduce((sum, id) => sum + contrib[id], 0);
+    const mine = bets[pid];
+    const owed = Math.max(0, toMatch(pid) - mine);
+    const price = Math.min(owed, stack[pid]);
+    const minRaiseTo = currentBet + lastRaise;
+    const maxRaiseTo = mine + stack[pid];
+    if (action.potTotal !== pot || action.callAmount !== price) return wrong(row, before);
+    if (action.minRaiseTo !== undefined && action.minRaiseTo !== minRaiseTo) return wrong(row, before);
+    if (action.maxRaiseTo !== undefined && action.maxRaiseTo !== maxRaiseTo) return wrong(row, before);
+    if (street !== 'preflop') {
+      const shown = Array.isArray(action.board) ? action.board : [];
+      if (shown.length !== BOARD_CARDS[street] || shown.some((card, k) => card !== prefix.board[k])) return wrong(row, before);
+    } else if (action.board !== undefined && !(Array.isArray(action.board) && action.board.length === 0)) return wrong(row, before);
+    before.push({ contrib: { ...contrib }, stack: { ...stack }, folded: new Set(folded), pot });
+    // A fold and a check move no chips, and the record must say so.
+    if ((action.action === 'fold' || action.action === 'check') && action.amount !== undefined && action.amount !== 0) return wrong(row, before);
+    if (action.action === 'fold') { folded.add(pid); mark(pid); }
+    else if (action.action === 'check') { if (owed !== 0) return wrong(row, before); mark(pid); }
+    else if (action.action === 'call') {
+      if (owed === 0 || price <= 0 || action.amount !== price) return wrong(row, before);
+      put(pid, price);
+      mark(pid);
+    } else if (action.action === 'raise') {
+      // Both bounds must be on the record: without the cap a shove cannot be told from a raise.
+      if (action.minRaiseTo === undefined || action.maxRaiseTo === undefined || !isChips(action.amount)) return wrong(row, before);
+      const blocked = acted.has(pid) && currentBet - (actedAt[pid] ?? currentBet) < lastRaise;
+      const answered = actionable().some((id) => id !== pid);
+      if (blocked || !answered || maxRaiseTo <= currentBet) return wrong(row, before);
+      if (minRaiseTo > maxRaiseTo ? action.amount !== maxRaiseTo : action.amount < minRaiseTo || action.amount > maxRaiseTo) return wrong(row, before);
+      const by = action.amount - currentBet;
+      const full = action.amount >= currentBet + lastRaise;
+      put(pid, action.amount - mine);
+      currentBet = action.amount;
+      if (full) { lastRaise = by; acted = new Set([pid]); actedAt = { [pid]: action.amount }; } else mark(pid);
+    } else return wrong(row, before);
+    // What the engine does after an action.
+    if (inPot().length <= 1) { over = true; continue; }
+    if (!closed()) { toAct = nextNeeding(toAct); continue; }
+    if (actionable().length <= 1 || street === 'river') { over = true; continue; }
+    street = STREETS[STREETS.indexOf(street) + 1];
+    for (const id of order) bets[id] = 0;
+    currentBet = 0;
+    lastRaise = bb;
+    acted = new Set();
+    actedAt = {};
+    toAct = nextNeeding(0);
+  }
+  return { before, failedAt: null };
+}
+
+// The whole preflop action list as one covered situation, or null: an open and
+// a call, or an open, a 3-bet and a call, with nothing else but folds, at sizes
+// the chart's bands admit. `projected` lists what lies outside the exact bands.
+function preflopLine(prefix, seated, bb) {
+  const order = PREFLOP_ORDERS_V3[seated];
+  // The two-handed chart was built with the big blind in position; on this table the big blind acts first.
+  if (!order || seated === 2 || !prefix.positions) return null;
+  const positionOf = (pid) => trainingPositionV3(prefix.positions[pid], seated);
+  const live = prefix.actions.filter((action) => action.street === 'preflop' && action.action !== 'fold');
+  if (live.some((action) => action.action === 'check' || (action.action === 'raise' && action.amount === action.maxRaiseTo))) return null;
+  const kinds = live.map((action) => action.action).join(',');
+  let potType;
+  if (kinds === 'raise,call') potType = 'srp';
+  else if (kinds === 'raise,raise,call') potType = '3bp';
+  else return null;
+  const openerId = live[0].playerId;
+  const defenderId = live[1].playerId;
+  if (openerId === defenderId || live[live.length - 1].playerId !== (potType === 'srp' ? defenderId : openerId)) return null;
+  const opener = positionOf(openerId);
+  const defender = positionOf(defenderId);
+  if (!opener || !defender || !situationKeys({ seated, potType, opener, defender })) return null;
+  const projected = [];
+  const sized = (toBb, exact, wider, label) => {
+    if (within(toBb, exact)) return true;
+    if (!within(toBb, wider)) return false;
+    projected.push(label);
+    return true;
+  };
+  const openBb = live[0].amount / bb;
+  if (!sized(openBb, V3_BANDS.facingOpenExact, V3_BANDS.facingOpenProjected, 'open-size')) return null;
+  const threeBetBb = potType === '3bp' ? live[1].amount / bb : null;
+  if (threeBetBb !== null && !sized(threeBetBb, V3_BANDS.threeBetExact, V3_BANDS.threeBetProjected, '3bet-size')) return null;
+  return { seated, potType, opener, defender, openerId, defenderId, projected, openBb: round4(openBb), threeBetBb: threeBetBb === null ? null : round4(threeBetBb) };
+}
+
+// `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
+function analyze(prefix, chartOf, tree, memo = null, trace = null) {
+  if (!SOLVED_STREETS.includes(prefix.street)) return refuse('street');
+  // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
+  if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');
+  if (!prefix.startStacks || !prefix.blinds || !prefix.hole) return refuse('evidence');
+  const bb = prefix.blinds[1];
+  if (!Number.isInteger(bb) || bb <= 0) return refuse('evidence');
+  const street = prefix.street;
+  const board = prefix.board.map((card) => cardInt(card));
+  if (board.length !== BOARD_CARDS[street] || board.some((card) => card < 0) || new Set(board).size !== board.length) return refuse('evidence');
+  // The mirror below is of the engine's rules v2; a hand recorded under the earlier rules is not replayed by it.
+  if (prefix.rulesVersion !== 2) return refuse('legacy');
+  // One replay of the hand serves all its decisions: a prefix agrees when the first row that does not comes later.
+  const whole = memo?.get('chips');
+  const before = whole && prefix.at <= whole.upTo ? (whole.failedAt === null || whole.failedAt > prefix.at ? whole.before : null) : replayOf(prefix, trace);
+  if (!before) return refuse('evidence');
+  const flopAt = prefix.actions.findIndex((action) => action.street === 'flop');
+  const first = prefix.actions.findIndex((action) => action.street === street);
+  if (flopAt < 0 || first < 0) return refuse('evidence');
+  const dealt = Object.keys(prefix.startStacks);
+  const sawFlop = dealt.filter((pid) => !before[flopAt].folded.has(pid));
+  if (!sawFlop.includes(HOST_ID)) return refuse('evidence');
+  if (sawFlop.length !== 2) return refuse('multiway');
+  const villainId = sawFlop.find((pid) => pid !== HOST_ID);
+  const start = before[first];
+  if (start.folded.has(HOST_ID) || start.folded.has(villainId)) return refuse('evidence');
+  const behind = sawFlop.map((pid) => start.stack[pid]);
+  if (behind.some((chips) => chips <= 0)) return refuse('all-in');
+  const pot = start.pot / bb;
+  const stack = Math.min(...behind) / bb;
+  if (!(pot >= SPOT_LIMITS.minPotBb && pot <= SPOT_LIMITS.maxPotBb && stack >= SPOT_LIMITS.minStackBb && stack <= SPOT_LIMITS.maxStackBb)) return refuse('evidence');
+
+  const situation = preflopLine(prefix, dealt.length, bb);
+  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return refuse('no-preflop-range');
+  const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
+  if (!within(depth, V3_BANDS.deepProjected)) return refuse('no-preflop-range');
+  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...situation.projected];
+  const charted = preflopSituation(situation, chartOf);
+  if (!charted) return refuse('no-preflop-range');
+
+  // Out of position: whichever of the two acted first on the flop.
+  const ids = prefix.actions[flopAt].playerId === HOST_ID ? [HOST_ID, villainId] : [villainId, HOST_ID];
+  const heroSide = ids.indexOf(HOST_ID);
+  let ranges = memo?.get(street) ?? null;
+  if (!ranges) {
+    ranges = [];
+    for (const pid of ids) {
+      const seen = [];
+      for (let k = flopAt; k < first; k += 1) {
+        const action = prefix.actions[k];
+        if (action.playerId !== pid) continue;
+        seen.push({ action: action.action, board: action.board.map((card) => cardInt(card)), potTotal: action.potTotal, callAmount: action.callAmount, amount: action.amount });
+      }
+      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen);
+      if (!narrowed) return refuse('evidence');
+      ranges.push(narrowed);
+    }
+    memo?.set(street, ranges);
+  }
+
+  // The street's actions up to the decision, and the decision itself, as commitments in bb. A raise beyond the
+  // shorter stack is the all-in of the modeled game; the amount actually put in is kept beside it.
+  const commit = [0, 0];
+  const stepOf = (action) => {
+    const side = ids.indexOf(action.playerId);
+    if (action.action === 'check') return { player: side, kind: 'check' };
+    if (action.action === 'fold') return { player: side, kind: 'fold' };
+    if (action.action === 'call') { commit[side] = commit[1 - side]; return { player: side, kind: 'call' }; }
+    const raw = action.amount / bb;
+    const to = Math.min(stack, raw);
+    if (!(to > commit[1 - side])) return null;
+    commit[side] = to;
+    return { player: side, kind: to >= stack ? 'allin' : action.callAmount > 0 ? 'raise' : 'bet', to: round4(to), ...(raw > stack ? { raw: round4(raw) } : {}) };
+  };
+  const line = [];
+  for (let k = first; k < prefix.at; k += 1) {
+    const step = stepOf(prefix.actions[k]);
+    if (!step || step.kind === 'fold') return refuse('evidence');
+    line.push(step);
+  }
+  const decided = prefix.actions[prefix.at];
+  // The engine lets a player fold with nothing to call; the modeled game has no such action.
+  if (decided.action === 'fold' && decided.callAmount === 0) return refuse('action');
+  const chosen = stepOf(decided);
+  if (!chosen) return refuse('evidence');
+  if (line.length > SPOT_LIMITS.maxLineSteps) return refuse('limit');
+
+  const hole = prefix.hole;
+  if (hole.length !== 2 || hole.some((card) => cardInt(card) < 0 || board.includes(cardInt(card))) || hole[0] === hole[1]) return refuse('evidence');
+  const positions = ids.map((pid) => (pid === situation.openerId ? situation.opener : situation.defender));
+  const strip = ({ player, kind, to }) => (to === undefined ? { player, kind } : { player, kind, to });
+  const sized = ['bet', 'raise', 'allin'].includes(chosen.kind);
+  const spec = { schemaVersion: SPOT_SCHEMA_VERSION, street, board: [...prefix.board], pot: round4(pot), stack: round4(stack), ranges,
+    tree: treePreset(tree), line: line.map(strip), observed: sized ? strip(chosen) : null };
+  // The decision must be a decision of the tree, and what was done one of its actions.
+  let normal;
+  let prepared;
+  try {
+    normal = normalizeSpec(spec);
+    prepared = prepareSpot(normal);
+  } catch (error) {
+    if (error.code === 'SOLVER_TOO_LARGE') throw error;
+    return refuse('evidence');
+  }
+  let node = prepared.tree.root;
+  for (const step of prepared.focus.path) node = node.children[step];
+  const action = actionIndex(node, chosen, normal.stack);
+  if (prepared.focus.player !== heroSide || action < 0) return refuse('action');
+  return {
+    eligible: true, spec: normal, heroSide, hole: [...hole], line, chosen, path: prepared.focus.path, action,
+    spotKeys: charted.spotKeys, seated: situation.seated, positions, potType: situation.potType,
+    // Whether the solve holds the host's hand is read from the ranges the solve will use (weights below 0.0001 are gone).
+    outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected, depthBb: round4(depth), openBb: situation.openBb, threeBetBb: situation.threeBetBb,
+  };
+}
+
+function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null) {
+  const prefix = replayPrefix(replay, decisionId);
+  if (!prefix) return refuse('evidence');
+  try { return analyze(prefix, chartOf, tree, memo, trace); } catch (error) {
+    if (error?.code === 'SOLVER_TOO_LARGE') throw error;
+    return refuse('evidence');
+  }
+}
+
+/**
+ * The host's postflop decisions of a hand, each with whether the lab can solve
+ * it (judged with the lightest tree). `chartOf` is read to build the ranges
+ * the check needs; no range leaves this function. The hand's chips are
+ * replayed once for the whole list (`trace.replays` counts, for the tests);
+ * each eligible decision still builds its tree here, which the hand records
+ * the replay library serves (256 KiB at most) keep to tens of milliseconds,
+ * about 130 ms measured on a hand at that limit.
+ */
+export function replayDecisions(replay, chartOf, { trace = null } = {}) {
+  if (!isObject(replay) || !Array.isArray(replay.actions)) return [];
+  const rows = [];
+  const memo = new Map();
+  const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
+  // The longest prefix that can be cut at all (a damaged last row does not cost the rows before it their one replay).
+  let last = null;
+  for (let k = host.length - 1; k >= 0 && !last; k -= 1) last = replayPrefix(replay, host[k].decisionId);
+  if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace) });
+  for (const action of replay.actions) {
+    if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;
+    if (!['flop', 'turn', 'river'].includes(action.street)) continue;
+    let result;
+    try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { result = refuse('evidence'); }
+    rows.push({ decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
+      eligible: result.eligible, reason: result.eligible ? null : result.reason });
+  }
+  return rows;
+}
+
+/**
+ * The spot of one host decision: { eligible: false, reason } or
+ * { eligible: true, spec, context, hero, spotKeys }. `spec` is in normal form.
+ * `hero.line` is the street's actions before the decision, `hero.path` the
+ * path they follow in the spot's tree, `hero.chosen` the action taken and
+ * `hero.action` its index at that node. A sized choice is the spot's
+ * `observed` action, so the tree holds the size actually used next to its
+ * preset sizes. Throws SOLVER_TOO_LARGE when the tree preset is too big for
+ * the stacks.
+ */
+export function replaySpot(replay, decisionId, chartOf, { tree = 'standard' } = {}) {
+  treePreset(tree);
+  const found = inspect(replay, decisionId, chartOf, tree);
+  if (!found.eligible) return found;
+  const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId).handNo, decisionId, seated: found.seated, potType: found.potType,
+    positions: found.positions, tree, openBb: found.openBb, threeBetBb: found.threeBetBb,
+    ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
+      projected: found.projected.length > 0, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside } };
+  const hero = { side: found.heroSide, hand: found.hole, line: found.line, chosen: found.chosen, path: found.path, action: found.action };
+  return { eligible: true, spec: found.spec, context, hero, spotKeys: found.spotKeys };
+}

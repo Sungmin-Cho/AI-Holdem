@@ -1,0 +1,306 @@
+// Words and view models of the solver lab (pure: no DOM, no network). Every
+// number shown comes from the study service; this module only says how it
+// reads on screen. Nothing here is a verdict: a gap is a comparison inside one
+// solve of a simplified game.
+import { chartClassAt } from './spot-chart.js';
+
+export const LAB_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
+export const LAB_CHIP_EV_KO = '값은 칩(BB) 기준입니다. 토너먼트 핸드에서도 상금 가치(ICM)는 반영하지 않습니다.';
+export const LAB_FOCUS_MENU_KO = '이 자리의 비교는 프리셋 벳 크기들과 실제로 쓴 크기 가운데서 한 것입니다(실제 크기가 프리셋과 거의 같으면 그 프리셋 자리를 대신합니다). 다른 크기는 이 풀이에 없고, 모델이 실제 크기를 거의 쓰지 않으면 값을 견줄 수 없습니다.';
+export const LAB_SAMPLING_KO = '문제는 고른 자리(무작위면 두 자리 중 하나를 반반으로)에서, 모델이 스스로 플레이할 때 그 자리의 결정이 나오는 빈도대로 뽑습니다. 요약은 이 창에서만 유지되고 저장되지 않습니다.';
+
+const POT_TYPES = { srp: '싱글 레이즈 팟', '3bp': '3벳 팟' };
+const STREETS = { flop: '플랍', turn: '턴', river: '리버' };
+const LINES = { xx: '체크-체크', 'bet33-call': '벳 33% - 콜', 'bet75-call': '벳 75% - 콜' };
+const TREES = { light: '가벼움 · 벳 50%, 레이즈 1회', standard: '표준 · 벳 33/75%, 레이즈 2회', big: '큰 벳 · 벳 33/75/125%, 레이즈 1회' };
+const REASONS = {
+  street: '플랍 결정은 아직 풀지 않습니다(턴·리버만).',
+  forced: '시간 초과 등으로 자동 처리된 행동이 있는 핸드입니다.',
+  multiway: '플랍을 세 명 이상이 본 핸드입니다(헤즈업만 풉니다).',
+  'all-in': '더 베팅할 칩이 없는 상황입니다.',
+  'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블입니다.',
+  action: '모델 게임에 없는 행동입니다(콜할 것이 없는데 폴드).',
+  limit: '이 스트리트의 레이즈가 모델이 따라가는 한도보다 많습니다.',
+  legacy: '이전 규칙 버전으로 기록된 핸드라 풀지 않습니다.',
+  evidence: '기록이 불완전하거나 서로 맞지 않습니다.',
+};
+const INCOMPARABLE = {
+  'line-not-reached': '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 견줄 전략이 없습니다.',
+  'hand-not-possible': '이 자리에서 가질 수 없는 패입니다(깔린 카드와 겹치거나 상대 레인지와 양립하지 않음).',
+  'action-not-supported': '모델 레인지 전체가 이 행동을 거의 쓰지 않아(0.5% 미만) 그 뒤의 상대 대응이 풀리지 않았습니다. 값을 견줄 수 없습니다.',
+};
+const ERRORS = {
+  LAB_SPEC_INVALID: '입력한 스팟을 만들 수 없습니다. 선택과 보드를 확인해 주세요.',
+  LAB_RANGE_EMPTY: '이 보드에서는 한쪽 레인지에 남는 패가 없습니다. 보드를 바꿔 주세요.',
+  LAB_TOO_LARGE: '이 스팟은 풀이 한도를 넘습니다. 더 가벼운 벳 크기 설정을 골라 주세요.',
+  LAB_BUSY: '요청이 밀려 있습니다. 잠시 뒤 다시 시도해 주세요.',
+  LAB_NOT_FOUND: '풀이가 만료되었습니다. 스팟을 다시 만들어 주세요.',
+  LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
+  LAB_STALE: '풀이가 더 진행되어 이전 내용과 맞지 않습니다. 다시 불러옵니다.',
+  LAB_NO_QUESTION: '이번에는 그 자리의 결정이 뽑히지 않았습니다. 다시 시도해 주세요.',
+  LAB_OCCUPIED: '다른 창에서 연 풀이가 있습니다.',
+  LAB_FAILED: '풀이가 실패했습니다. 다시 시도해 주세요.',
+  LAB_RECORD_FAILED: '차트 열람 기록을 쓰지 못해 내용을 보여 주지 않았습니다. 잠시 뒤 다시 시도해 주세요.',
+  GRID_LOCKED: '평가·재평가·일반화 연습이 진행 중이라 연구실 내용을 볼 수 없습니다. 그 실행을 마친 뒤 다시 열어 주세요.',
+  STUDY_BUSY: '학습실의 연습 상태를 확인할 수 없어 내용을 보여 주지 않았습니다. 학습실에서 현재 상태를 확인해 주세요.',
+  LOCKED: '학습 서비스가 바쁩니다. 잠시 뒤 다시 시도해 주세요.',
+  USAGE: '요청 형식이 올바르지 않습니다.',
+  NOT_FOUND: '이 학습 서비스에서는 쓸 수 없는 기능입니다.',
+  UNAUTHORIZED: '접속 토큰이 만료되었거나 유효하지 않습니다. 학습실 링크를 다시 열어 주세요.',
+  FORBIDDEN: '이 주소에서는 연구실을 열 수 없습니다.',
+  CONNECTION: '학습 서비스에 연결하지 못했습니다. 서비스가 내려갔을 수 있으니 학습실 링크를 다시 열어 주세요.',
+  REPLAY_NOT_FOUND: '그 핸드를 찾을 수 없습니다.',
+  REPLAY_BAD_REQUEST: '핸드 주소가 올바르지 않습니다.',
+  REPLAY_UNAVAILABLE: '그 핸드의 기록을 확인할 수 없습니다.',
+  REPLAY_BUSY: '기록을 읽는 중입니다. 잠시 뒤 다시 시도해 주세요.',
+};
+
+export const potTypeLabel = (potType) => POT_TYPES[potType] ?? potType;
+export const streetLabel = (street) => STREETS[street] ?? street;
+export const lineLabel = (line) => LINES[line] ?? line;
+export const treeLabel = (tree) => TREES[tree] ?? tree;
+export const reasonText = (reason) => REASONS[reason] ?? REASONS.evidence;
+export const labError = (code) => ERRORS[code] ?? '요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
+/** Errors after which the lab's content must come off the screen. */
+export const hidesContent = (code) => code === 'GRID_LOCKED' || code === 'STUDY_BUSY';
+/** Errors after which the same request can simply be made again. */
+export const retryable = (code) => code === 'LOCKED' || code === 'LAB_BUSY' || code === 'LAB_RECORD_FAILED' || code === 'LAB_NO_QUESTION';
+export const LAB_STALLED_KO = '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다. "진행 상태 다시 보기"를 눌러 주세요.';
+export const LAB_NOTHING_SOLVED_KO = '한 번도 반복하지 않고 멈춘 풀이입니다. "더 풀기"를 누르면 이어서 풉니다.';
+/** Errors that mean the service itself is gone (another address or token may be needed). */
+export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
+
+/** An amount in big blinds as it is shown: two decimals at most. */
+export const bb = (value) => (Number.isFinite(value) ? `${Math.round(value * 100) / 100}` : '—');
+export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
+const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
+
+/**
+ * "체크", "벳 3.3", "레이즈 12.5까지", "올인 30", "콜 4.5". The tree counts what a player has put in since the spot
+ * began (`to`, `commit`); a table counts a bet from the start of its street. `node.base` is what both had in when
+ * the street began, so a raise "to" and an all-in are read from there.
+ */
+export function actionLabel(action, node = null) {
+  const own = node ? node.commit[node.player] : 0;
+  const base = node?.base ?? 0;
+  if (action.kind === 'fold') return '폴드';
+  if (action.kind === 'check') return '체크';
+  if (action.kind === 'call') return `콜 ${bb(node ? node.toCall : action.to - own)}`;
+  if (action.kind === 'bet') return `벳 ${bb(action.to - own)}`;
+  if (action.kind === 'raise') return `레이즈 ${bb(action.to - base)}까지`;
+  return `올인 ${bb(action.to - base)}`;
+}
+
+/**
+ * A colour slot for every action of a node: fold, the passive action, the
+ * sized actions from small to large, the all-in. Slots are names, the colours
+ * are in lab.css; every place that uses one also carries a text label.
+ */
+export function actionSlots(actions) {
+  let sized = 0;
+  return actions.map((action) => {
+    if (action.kind === 'fold') return 'fold';
+    if (action.kind === 'check' || action.kind === 'call') return 'passive';
+    if (action.kind === 'allin') return 'allin';
+    sized += 1;
+    return `size-${Math.min(sized, 3)}`;
+  });
+}
+
+/**
+ * The 13x13 view of a decision node: one cell per hand class, with the share
+ * of each action, how much of the class is still here and an accessible
+ * label. `mode` is 'strategy' (the acting range) or 'opponent' (who it faces).
+ */
+export function matrixModel(node, mode = 'strategy') {
+  const slots = actionSlots(node.actions);
+  const classes = new Map((mode === 'opponent' ? node.opponent : node.classes).map((row) => [row.cls, row]));
+  const top = Math.max(0, ...[...classes.values()].map((row) => row.share));
+  const cells = [];
+  for (let row = 0; row < 13; row += 1) {
+    for (let col = 0; col < 13; col += 1) {
+      const cls = chartClassAt(row, col);
+      const entry = classes.get(cls);
+      if (!entry) { cells.push({ cls, row, col, present: false, label: `${cls}: 이 자리에 없음` }); continue; }
+      // Faint for a class that is a small part of the range here, so the eye goes to what matters.
+      const weight = top > 0 ? 0.25 + 0.75 * Math.sqrt(entry.share / top) : 1;
+      if (mode === 'opponent') {
+        cells.push({ cls, row, col, present: true, weight, segments: [], label: `${cls}: 상대 레인지의 ${pct(entry.share, 1)}` });
+        continue;
+      }
+      const segments = entry.freq.map((share, a) => ({ slot: slots[a], share })).filter((segment) => segment.share > 0.0005);
+      const parts = entry.freq.map((share, a) => (share >= 0.005 ? `${actionLabel(node.actions[a], node)} ${pct(share)}` : null)).filter(Boolean);
+      cells.push({ cls, row, col, present: true, weight, segments, label: `${cls}: ${parts.join(', ')}` });
+    }
+  }
+  return { cells, slots };
+}
+
+/** CSS background of a cell: its action shares side by side, in slot colours. */
+export function cellBackground(segments) {
+  if (!segments.length) return '';
+  let at = 0;
+  const stops = segments.map((segment) => {
+    const from = at;
+    at += segment.share * 100;
+    return `var(--lab-${segment.slot}) ${from.toFixed(1)}% ${Math.min(100, at).toFixed(1)}%`;
+  });
+  return `linear-gradient(to right, ${stops.join(', ')})`;
+}
+
+/** The legend rows of a node: every action with its range-wide frequency. */
+export function actionRows(node) {
+  const slots = actionSlots(node.actions);
+  return node.actions.map((action, a) => ({
+    index: a,
+    slot: slots[a],
+    label: actionLabel(action, node),
+    share: node.overall ? node.overall[a] : null,
+    supported: action.supported !== false,
+    note: action.supported === false ? '모델이 거의 쓰지 않음 · 값 없음' : null,
+  }));
+}
+
+/** One line on where a solve stands. */
+export function solveLine(solve) {
+  if (!solve) return '';
+  if (solve.state === 'failed') return '풀이가 실패했습니다.';
+  const gap = solve.exploitabilityShare == null ? '측정 전' : `균형까지 팟의 ${pct(solve.exploitabilityShare, 2)}`;
+  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}`;
+  const why = { goal: '목표 도달', target: '반복 완료', deadline: '시간 한도', stopped: '중지함' }[solve.stopped] ?? '완료';
+  return `${why} · 반복 ${solve.iteration} · ${gap}${solve.converged ? '' : ' · 덜 풀림'}`;
+}
+
+/** What "the solve's distance from equilibrium" means, said next to the number. */
+export const EXPLOITABILITY_NOTE_KO = '균형까지의 거리는 이 풀이 전체(레인지 평균)의 수치입니다. 개별 손패 값의 오차 한계가 아닙니다.';
+
+/** The spot in one paragraph: who, where, how much, and where the ranges come from. */
+export function spotLines(spec, context) {
+  const lines = [];
+  const where = context.positions ? `${context.positions[0]}(먼저 행동) 대 ${context.positions[1]}` : '';
+  lines.push(`${context.seated}인 · ${potTypeLabel(context.potType)} · ${where} · ${streetLabel(spec.street)}`);
+  lines.push(`시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${treeLabel(context.tree)}`);
+  if (context.origin === 'preset') lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
+  const notes = ['레인지: 기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)'];
+  const projection = context.ranges?.projection ?? [];
+  if (projection.includes('depth')) notes.push(`스택 깊이 ${bb(context.ranges.depthBb)}BB는 기준표 범위(80~150BB) 밖이라 투영입니다`);
+  if (projection.includes('open-size')) notes.push(`오픈 ${bb(context.openBb)}BB는 기준표 크기(2~3BB) 밖이라 투영입니다`);
+  if (projection.includes('3bet-size')) notes.push(`3벳 ${bb(context.threeBetBb)}BB는 기준표 크기(6~12BB) 밖이라 투영입니다`);
+  lines.push(notes.join(' · '));
+  return lines;
+}
+
+/** The play so far as text: "BB 체크, BTN 벳 3.3, 리버 7♥". */
+export function historyLine(history, positions) {
+  // Commitments run on from the start of the spot; a new street starts counting from what both have in.
+  const commit = [0, 0];
+  let base = 0;
+  return history.map((entry) => {
+    if (entry.deal) { base = Math.max(commit[0], commit[1]); return `${entry.deal} 딜`; }
+    const who = positions?.[entry.player] ?? (entry.player === 0 ? '선' : '후');
+    const other = commit[1 - entry.player];
+    let text;
+    if (entry.kind === 'check' || entry.kind === 'fold') text = entry.kind === 'check' ? '체크' : '폴드';
+    else if (entry.kind === 'call') { text = `콜 ${bb(other - commit[entry.player])}`; commit[entry.player] = other; }
+    else {
+      text = entry.kind === 'bet' ? `벳 ${bb(entry.to - commit[entry.player])}` : entry.kind === 'raise' ? `레이즈 ${bb(entry.to - base)}까지` : `올인 ${bb(entry.to - base)}`;
+      commit[entry.player] = entry.to;
+    }
+    return `${who} ${text}`;
+  }).join(' → ');
+}
+
+const BANDS = { close: '거의 같음', clear: '차이 있음', wide: '큰 차이' };
+
+/**
+ * A graded action as lines of text. `title` says what was compared, `lines`
+ * give the numbers, `notes` the caveats that apply to this very answer.
+ */
+export function gradeView(grade, { own = '고른 행동' } = {}) {
+  const node = grade.node;
+  const chosen = actionLabel(node.actions[grade.action], node);
+  const notes = [];
+  if (!grade.comparable) return { title: `${own}: ${chosen}`, comparable: false, band: null, lines: [INCOMPARABLE[grade.reason] ?? '견줄 수 없습니다.'], notes, rows: [] };
+  const best = actionLabel(node.actions[grade.bestAction], node);
+  const lines = [];
+  if (grade.alternatives < 2) lines.push('이 자리에서 값이 있는 행동이 이것뿐이라 견줄 다른 행동이 없습니다.');
+  else if (grade.gap === 0) lines.push('이 패에서 값이 가장 높은 행동을 골랐습니다.');
+  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${bb(grade.gap)}BB(팟의 ${pct(grade.gapShare, 1)}).`);
+  if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
+  // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.
+  if (grade.outside) notes.push('이 패는 추정 레인지에 없습니다. 상대는 이 풀이의 평균 전략 그대로, 이 패는 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교입니다. 레인지 안의 패와 같은 기준이 아니고, 오차 한계도 아닙니다.');
+  else {
+    if (grade.band === null && grade.alternatives >= 2) notes.push('풀이가 덜 풀려 차이의 크기를 구간으로 나누지 않았습니다(수치만 참고).');
+    notes.push('차이는 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 행동 간 차이입니다. 오차 한계가 아닙니다.');
+  }
+  const rows = node.actions.map((action, a) => ({
+    label: actionLabel(action, node),
+    ev: node.hand.ev[a],
+    evText: node.hand.ev[a] === null ? '값 없음' : `${signed(node.hand.ev[a])}BB`,
+    freq: node.hand.freq ? node.hand.freq[a] : null,
+    chosen: a === grade.action,
+    best: a === grade.bestAction,
+  }));
+  return { title: `${own}: ${chosen}`, comparable: true, band: grade.band, bandText: grade.band ? BANDS[grade.band] : null, lines, notes, rows };
+}
+
+/**
+ * Running summary of a training session. Only answers that could be compared, on a solve that had converged when
+ * they were graded, enter the mean: a gap on an unfinished solve is a number of another kind.
+ */
+export function sessionSummary(results) {
+  const comparable = results.filter((result) => result.comparable && result.converged);
+  const loose = results.filter((result) => result.comparable && !result.converged).length;
+  const mean = comparable.length ? comparable.reduce((sum, result) => sum + result.gapShare, 0) / comparable.length : null;
+  const parts = [`문제 ${results.length}개`];
+  parts.push(`견줄 수 있었던 답 ${comparable.length}개`);
+  if (mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(mean, 1)}`);
+  if (loose) parts.push(`덜 풀린 풀이에서 답한 ${loose}개는 평균에서 뺐습니다`);
+  return parts.join(' · ');
+}
+
+/** "Ks 9d 4c 7h" -> cards, or null when it is not `count` different cards. */
+export function parseBoard(text, count) {
+  const cards = String(text ?? '').trim().split(/[\s,]+/).filter(Boolean).map((card) => `${card[0]?.toUpperCase() ?? ''}${card.slice(1).toLowerCase()}`);
+  if (cards.length !== count || new Set(cards).size !== count || !cards.every((card) => /^[2-9TJQKA][shdc]$/.test(card))) return null;
+  return cards;
+}
+
+/** One step of a recorded line as a breadcrumb label. */
+export function stepLabel(step) {
+  if (step.kind === 'check') return '체크';
+  if (step.kind === 'call') return '콜';
+  if (step.kind === 'fold') return '폴드';
+  // A bet beyond what the shorter stack can call is the all-in of the modeled game; what was recorded is said too.
+  return `${step.kind === 'bet' ? '벳' : step.kind === 'raise' ? '레이즈' : '올인'} ${bb(step.to)}까지${step.raw === undefined ? '' : `(기록 ${bb(step.raw)})`}`;
+}
+
+/** A decision of a played hand as a list row; amounts are shown in big blinds when the blind is known. */
+export function decisionRow(row, bigBlind) {
+  const size = (chips) => (bigBlind > 0 ? `${bb(chips / bigBlind)}BB` : `${chips}칩`);
+  const amount = row.action === 'raise' ? ` ${size(row.amount)}까지` : row.action === 'call' ? ` ${size(row.amount)}` : '';
+  const action = { fold: '폴드', check: '체크', call: '콜', raise: '벳/레이즈' }[row.action] ?? row.action;
+  return { decisionId: row.decisionId, eligible: row.eligible, text: `${streetLabel(row.street)} · ${action}${amount}`, reason: row.eligible ? null : reasonText(row.reason) };
+}
+
+/**
+ * The lab's entry from the address. The token is read from the fragment only (a query string would have gone to the
+ * server and into its logs); a played hand may be named in the query.
+ */
+export function readLabEntry(location) {
+  const url = new URL(location.href);
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const token = fragment.get('token') ?? '';
+  const game = url.searchParams.get('game');
+  const hand = url.searchParams.get('hand');
+  url.searchParams.delete('token');
+  url.hash = token ? new URLSearchParams({ token }).toString() : '';
+  return {
+    token,
+    cleanUrl: url.href,
+    studyUrl: `/drill.html#${new URLSearchParams({ token })}`,
+    replayUrl: `/replay.html#${new URLSearchParams({ token })}`,
+    game: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(game ?? '') ? game : null,
+    hand: /^[1-9][0-9]{0,8}$/.test(hand ?? '') ? Number(hand) : null,
+  };
+}
