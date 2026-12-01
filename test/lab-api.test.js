@@ -198,6 +198,12 @@ test('the capability follows the whole page: a missing shared file withholds it,
   assert.equal((await off.call('GET', '/api/health')).capabilities.solverLab, undefined);
   for (const url of ['/lab.html', '/lab.js', '/lab-format.js', '/lab.css']) assert.equal((await off.call('GET', url, null, {})).status, 404, url);
   assert.equal((await off.call('GET', '/spot-chart.js', null, {})).status, 200);
+  // Every path in the map, one of them pointing at a file that is not there: the page could not load either.
+  const missing = mapOf(closure);
+  missing.set('/spot-chart.js', ['server/drill-public/no-such-file.js', 'text/javascript; charset=utf-8']);
+  const broken = await serve(t, { staticAssets: missing });
+  assert.equal((await broken.call('GET', '/api/health')).capabilities.solverLab, undefined);
+  assert.equal((await broken.call('GET', '/lab.html', null, {})).status, 404);
   const on = await serve(t, { staticAssets: mapOf(closure) });
   assert.equal((await on.call('GET', '/api/health')).capabilities.solverLab, 1);
   assert.equal((await on.call('GET', '/lab.html', null, {})).status, 200);

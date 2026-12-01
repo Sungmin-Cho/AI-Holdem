@@ -135,7 +135,8 @@ export function createLabWorker({ post, now = Date.now, pause = () => new Promis
       if (seed === null) uniform = () => randomInt(0x100000000) / 0x100000000;
       else { const next = xorshift32(seed); uniform = () => next() / 0x100000000; }
       const question = job.solution.sampleQuestion({ side, uniform });
-      if (!question) throw coded('LAB_NOT_READY', 'no decision came up for that side');
+      // The sampler gave up (its tries are bounded): not a state of the solve, and asking again may well succeed.
+      if (!question) throw coded('LAB_NO_QUESTION', 'no decision came up for that side');
       return { question, status: snapshot() };
     },
   };

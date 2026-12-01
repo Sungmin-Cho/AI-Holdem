@@ -228,7 +228,8 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
           for (const preset of [...targets.keys()].sort((a, b) => a - b)) {
             if (preset < stack && (nearest === null || Math.abs(units(preset) - units(to)) < Math.abs(units(nearest) - units(to)))) nearest = preset;
           }
-          if (nearest !== null && Math.abs(units(nearest) - units(to)) <= Math.round(SAME_SIZE * (units(to) - units(commit[other])))) targets.delete(nearest);
+          // "Within 15% of the bet", in whole units on both sides: 100 x distance <= 15 x bet.
+          if (nearest !== null && 100 * Math.abs(units(nearest) - units(to)) <= Math.round(SAME_SIZE * 100) * (units(to) - units(commit[other]))) targets.delete(nearest);
         }
         targets.set(to, kind);
       } else {

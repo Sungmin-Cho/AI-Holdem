@@ -69,10 +69,18 @@ export async function withDrillLock(storeDir, fn) {
   return withNamedLock(root, DRILL_LOCK, fn);
 }
 // The same lock, tried once and never waited for: taken when it is free or its owner is dead, LOCKED otherwise.
+// On Windows a lock name that is being deleted answers EPERM for a moment (engine/state.js, readLockForWaiter); a
+// waiter judges it again on its next round, and with no next round here that is contention like any other.
 async function withDrillLockNow(storeDir, fn) {
   const root = trainingRoot(storeDir);
   ensureDir(root);
-  return withNamedLock(root, DRILL_LOCK, fn, { timeoutMs: 0 });
+  let entered = false;
+  try {
+    return await withNamedLock(root, DRILL_LOCK, () => { entered = true; return fn(); }, { timeoutMs: 0 });
+  } catch (error) {
+    if (!entered && process.platform === 'win32' && error?.code === 'EPERM') throw coded('LOCKED', 'the drill lock is being released');
+    throw error;
+  }
 }
 
 function persistSession(storeDir, session) {
@@ -777,6 +785,9 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
  * stall the listener, and if a request of this same process held the lock across an await, it would stop the very
  * event loop that holder needs. One try still takes over a lock whose owner died.
  *
+ * `check()` is also where the caller proves, synchronously, that the store is still its own: with the lock in hand
+ * and nothing awaited before the record.
+ *
  * In order, all inside the lock and without an await:
  *   clock()            the time of this release, read after the lock was taken, so that a view never carries a time
  *                      earlier than a drill answer that was written while the lab waited for the lock
@@ -802,9 +813,12 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
     }
     if (present) {
       if (!object(session) || typeof session.mode !== 'string') throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
-      // A session holds one answer for every question it has gone past (assertSession). A measurement run counts as
-      // finished only when it went past all of them that way: a file that merely says "index at the end" does not.
-      const answered = Array.isArray(session.answers) && session.answers.length === session.index;
+      // A session holds, for every question it has gone past, the answer to that very question (assertSession). A
+      // measurement run counts as finished only when it went past all of them that way: a file that merely says
+      // "index at the end", or carries as many answers of some other kind, does not.
+      const named = (entry) => object(entry) && typeof entry.questionId === 'string' && entry.questionId.length > 0;
+      const answered = Array.isArray(session.queue) && Array.isArray(session.answers) && session.answers.length === session.index
+        && session.answers.every((answer, at) => named(answer) && named(session.queue[at]) && answer.questionId === session.queue[at].questionId);
       if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && session.queue.length > 0)) {
         throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
       }

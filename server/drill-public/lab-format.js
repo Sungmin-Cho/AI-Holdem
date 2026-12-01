@@ -37,6 +37,7 @@ const ERRORS = {
   LAB_NOT_FOUND: '풀이가 만료되었습니다. 스팟을 다시 만들어 주세요.',
   LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
   LAB_STALE: '풀이가 더 진행되어 이전 내용과 맞지 않습니다. 다시 불러옵니다.',
+  LAB_NO_QUESTION: '이번에는 그 자리의 결정이 뽑히지 않았습니다. 다시 시도해 주세요.',
   LAB_OCCUPIED: '다른 창에서 연 풀이가 있습니다.',
   LAB_FAILED: '풀이가 실패했습니다. 다시 시도해 주세요.',
   LAB_RECORD_FAILED: '차트 열람 기록을 쓰지 못해 내용을 보여 주지 않았습니다. 잠시 뒤 다시 시도해 주세요.',
@@ -63,7 +64,7 @@ export const labError = (code) => ERRORS[code] ?? '요청을 처리하지 못했
 /** Errors after which the lab's content must come off the screen. */
 export const hidesContent = (code) => code === 'GRID_LOCKED' || code === 'STUDY_BUSY';
 /** Errors after which the same request can simply be made again. */
-export const retryable = (code) => code === 'LOCKED' || code === 'LAB_BUSY' || code === 'LAB_RECORD_FAILED';
+export const retryable = (code) => code === 'LOCKED' || code === 'LAB_BUSY' || code === 'LAB_RECORD_FAILED' || code === 'LAB_NO_QUESTION';
 export const LAB_NOTHING_SOLVED_KO = '한 번도 반복하지 않고 멈춘 풀이입니다. "더 풀기"를 누르면 이어서 풉니다.';
 /** Errors that mean the service itself is gone (another address or token may be needed). */
 export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
@@ -269,7 +270,8 @@ export function stepLabel(step) {
   if (step.kind === 'check') return '체크';
   if (step.kind === 'call') return '콜';
   if (step.kind === 'fold') return '폴드';
-  return `${step.kind === 'bet' ? '벳' : step.kind === 'raise' ? '레이즈' : '올인'} ${bb(step.to)}까지`;
+  // A bet beyond what the shorter stack can call is the all-in of the modeled game; what was recorded is said too.
+  return `${step.kind === 'bet' ? '벳' : step.kind === 'raise' ? '레이즈' : '올인'} ${bb(step.to)}까지${step.raw === undefined ? '' : `(기록 ${bb(step.raw)})`}`;
 }
 
 /** A decision of a played hand as a list row; amounts are shown in big blinds when the blind is known. */

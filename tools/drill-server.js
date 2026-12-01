@@ -56,8 +56,8 @@ const LAB_STATIC = new Map([
   ['/lab.css', ['server/drill-public/lab.css', 'text/css; charset=utf-8']],
   ['/replay-library-state.js', ['server/drill-public/replay-library-state.js', 'text/javascript; charset=utf-8']],
 ]);
-// Everything the lab page loads: its own files and the shared ones it links or imports. A listener offers the lab
-// only when it serves all of them.
+// What the lab page needs to work: its own files and the shared modules and stylesheets it links or imports (fonts
+// fall back and are not counted). A listener offers the lab only when it serves all of them, from files that exist.
 const LAB_REQUIRED = Object.freeze([...LAB_STATIC.keys(), '/spot-chart.js', '/public/card-render.js', '/design-tokens.css', '/ui-base.css', '/theme-boot.js']);
 // Files that are the lab's alone: not served when the lab is not offered.
 const LAB_ONLY = Object.freeze(['/lab.html', '/lab.js', '/lab-format.js', '/lab.css']);
@@ -72,7 +72,7 @@ const CLIENT_ERRORS = new Map([
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
-  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_OCCUPIED', 409], ['LAB_FAILED', 500], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
+  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_FAILED', 500], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -184,7 +184,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   // first lab request, so a listener nobody opens the lab on has no worker and no timer.
   // The lab is on when it was asked for and this listener really serves its page: the capability, the routes and the
   // assets are one switch.
-  const labOffered = labEnabled && LAB_REQUIRED.every((url) => assets.has(url));
+  const labOffered = labEnabled && LAB_REQUIRED.every((url) => assets.has(url) && fs.existsSync(path.join(ROOT, assets.get(url)[0])));
   let lab = labService ?? null;
   let disposed = false;
   const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),

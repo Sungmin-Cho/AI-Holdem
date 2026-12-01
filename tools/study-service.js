@@ -1165,7 +1165,11 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   const stop = async (reason = 'requested') => {
     if (stopping) return; stopping = true; clearTimeout(timer);
     try { process.stderr.write(`STUDY_CHILD_STOPPED ${reason} pid=${own.pid} instance=${instanceId ?? 'none'}\n`); } catch { /* closed stdio */ }
-    await server?.close();
+    // The listener is closed either way; a solver lab worker that could not be confirmed gone is a thread of this
+    // process and ends with it. Say so and go on: the descriptor and the lock must not be left behind for that.
+    try { await server?.close(); } catch (error) {
+      try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'}\n`); } catch { /* closed stdio */ }
+    }
     const cleanupDeadline = platformNow() + STOP_CLEANUP_MS;
     // Unsafe/foreign descriptor stays untouched; HTTP still closes.
     await runCleanupStep('descriptor', () => {

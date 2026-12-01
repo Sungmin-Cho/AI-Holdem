@@ -230,6 +230,10 @@ test('a size at the focus that ties between two presets, or sits exactly at the 
   // Exactly 15% of the bet away: still the same size.
   assert.deepEqual(menu(4.6, [0.75], 3), ['check', 3]);
   assert.deepEqual(menu(4.6, [0.75], 2.99), ['check', 2.99, 3.45]);
+  // One unit either side of the boundary. The preset is 3.4505; from 3.0004 it is 0.4501 away, a hair over 15% of
+  // 3.0004 (0.45006): a different size. From 3.0005 it is 0.4500 away, within 15% of 3.0005: the same size.
+  assert.deepEqual(menu(4.6007, [0.75], 3.0004), ['check', 3.0004, 3.4505]);
+  assert.deepEqual(menu(4.6007, [0.75], 3.0005), ['check', 3.0005]);
 });
 
 test('every decision knows what both players had in when its street began', () => {

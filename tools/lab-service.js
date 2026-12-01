@@ -62,7 +62,8 @@ function translate(error) {
 /**
  * createLabService({ storeDir, readHand, proof })
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
- *   proof()                   proves the service still owns its store; called again just before content leaves
+ *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
+ *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests.
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
@@ -105,12 +106,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       }
     }
   }
-  // One try at the way out. The store is proved to be ours at every try, and nothing is awaited between that proof
-  // and the record: the gate takes the lock, checks, writes and hands over in one go. (A proof made once before the
-  // retries would be stale by the time a later try got the lock.)
+  // One try at the way out. The store is proved to be ours inside the gate, with the drill lock in hand, on the same
+  // call stack as the record and the hand-over: nothing, not even a microtask, runs between the proof and the write.
+  // The proof must therefore answer at once (the study service's does); one that answers later cannot be used here.
   async function pass(spotKeys, send, still) {
-    await proof();
     open();
+    let unproven = null;
     try {
       await gate(storeDir, {
         clock: () => new Date(now()).toISOString(),
@@ -118,6 +119,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           open();
           if (send.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer');
           still();
+          try {
+            const proved = proof();
+            if (typeof proved?.then === 'function') { proved.then(() => {}, () => {}); throw coded('LAB_FAILED', 'the ownership proof must answer at once'); }
+          } catch (error) { unproven = error; throw error; }
         },
         plan(session, at) {
           const ms = Date.parse(at);
@@ -140,7 +145,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         deliver: send,
       });
     } catch (error) {
-      if (typeof error?.code === 'string' && PASSED.test(error.code)) throw error;
+      // A failed proof is reported as what it is, whatever its code.
+      if (error === unproven || (typeof error?.code === 'string' && PASSED.test(error.code))) throw error;
       throw coded('LAB_RECORD_FAILED', 'the chart view could not be recorded');
     }
   }
@@ -184,11 +190,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       for (const waiter of entry.pending.values()) { clearTimeout(waiter.timer); waiter.reject(coded(reason === 'replaced' ? 'LAB_NOT_FOUND' : 'LAB_FAILED', reason)); }
       entry.pending.clear();
     }
-    entry.gone ??= (async () => {
-      try { await entry.worker.terminate(); entry.exited = true; } catch { /* not confirmed */ }
-      if (entry.exited) owned.delete(entry);
-      else entry.gone = null;
-    })();
+    if (!entry.gone) {
+      // Published before it can fail, so that a failure (a throw from terminate() included) clears this very promise.
+      const going = Promise.resolve().then(() => entry.worker.terminate()).then(() => { entry.exited = true; }, () => { /* not confirmed */ })
+        .then(() => { if (entry.exited) owned.delete(entry); else if (entry.gone === going) entry.gone = null; });
+      entry.gone = going;
+    }
     return entry.gone;
   }
   // Every worker this lab still owns is asked to go; throws when one of them cannot be confirmed gone.
@@ -444,8 +451,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
 
     /** Stops everything: no new request is taken, waiting ones fail, the worker is terminated. */
     dispose() {
-      // Every caller waits for the same closing.
-      closing ??= (async () => {
+      // Every caller waits for the same closing. One that could not confirm a worker gone is not kept: the next call
+      // looks again (the worker may have exited since).
+      if (closing) return closing;
+      const attempt = (async () => {
         closed = true;
         if (idle) clearTimeout(idle);
         solve = null;
@@ -456,7 +465,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // Rejects when a worker could not be confirmed gone: the caller is told, not reassured.
         await clearWorkers('closed');
       })();
-      return closing;
+      closing = attempt;
+      attempt.catch(() => { if (closing === attempt) closing = null; });
+      return attempt;
     },
   };
 }

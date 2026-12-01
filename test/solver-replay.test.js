@@ -308,7 +308,7 @@ test('nothing outside the decision\'s past reaches the spot: other cards, later 
   assert.deepEqual(decisionsOf(edited).find((row) => row.decisionId === turnId), rows.find((row) => row.decisionId === turnId));
 
   const prefix = replayPrefix(replay, turnId);
-  assert.deepEqual(Object.keys(prefix).sort(), ['actions', 'at', 'blinds', 'board', 'handNo', 'hole', 'positions', 'posts', 'rulesVersion', 'startStacks', 'street']);
+  assert.deepEqual(Object.keys(prefix).sort(), ['actions', 'at', 'blinds', 'board', 'button', 'handNo', 'hole', 'positions', 'posts', 'rulesVersion', 'startStacks', 'street']);
   assert.equal(prefix.actions.length, at + 1);
   assert.deepEqual(prefix.board, BOARD.slice(0, 4));
   assert.deepEqual(prefix.hole, ['As', 'Kd']);
@@ -412,6 +412,10 @@ test('a rules-v2 record is held to everything its rows say; a record of the earl
     assert.deepEqual(tampered((copy) => { delete copy.actions[fold][key]; }), refused, `a v2 row without ${key}`);
   }
   assert.deepEqual(tampered((copy) => { delete copy.posts[1].allIn; }), refused);
+  // The record names its button as a seat and by the position labels: they must be the same player.
+  assert.equal(replay.positions[replay.button], 'BTN');
+  for (const other of Object.keys(replay.startStacks).filter((pid) => pid !== replay.button)) assert.deepEqual(tampered((copy) => { copy.button = other; }), refused, `button moved to ${other}`);
+  assert.deepEqual(tampered((copy) => { delete copy.button; }), refused);
   // The list of decisions says the same, from its one replay of the hand.
   const listed = (edit) => { const copy = structuredClone(replay); edit(copy); return decisionsOf(copy).map((row) => row.reason); };
   assert.deepEqual(listed(() => {}), ['street', null, null]);
@@ -508,7 +512,7 @@ function randomHands(seed, count) {
   return records;
 }
 // The whole hand as a prefix, held to the v2 row contract (every field present, the decision ids the engine's).
-const wholePrefix = (replay) => ({ handNo: replay.handNo, rulesVersion: replay.rulesVersion === 2 ? 2 : null, blinds: replay.blinds, startStacks: replay.startStacks,
+const wholePrefix = (replay) => ({ handNo: replay.handNo, rulesVersion: replay.rulesVersion === 2 ? 2 : null, button: replay.button, blinds: replay.blinds, startStacks: replay.startStacks,
   posts: replay.posts, positions: replay.positions, actions: replay.actions, board: replay.board });
 // The same without the decision ids and without the contract: what is left is the chips and whose turn it was.
 const chipsOnly = (replay) => ({ ...wholePrefix(replay), rulesVersion: null, actions: replay.actions.map(({ decisionId, ...row }) => row) });
@@ -619,6 +623,10 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   assert.deepEqual([rows.filter((row) => row.reason === null).length, rows.filter((row) => row.reason === 'limit').length], [4, 9]);
   // Each decision's answer is the one its own replay gives.
   for (const row of rows) assert.equal(replaySpot(replay, row.decisionId, chartOf, { tree: 'light' }).eligible, row.eligible, row.decisionId);
+  // One replay of the chips for the whole list, however many decisions it has; asking for one decision replays once too.
+  const trace = { replays: 0 };
+  assert.equal(replayDecisions(replay, chartOf, { trace }).length, decisionsOf(replay).length);
+  assert.equal(trace.replays, 1);
   const started = performance.now();
   for (let k = 0; k < 5; k += 1) decisionsOf(replay);
   const each = (performance.now() - started) / 5;

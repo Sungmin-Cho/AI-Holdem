@@ -71,6 +71,7 @@ export function replayPrefix(replay, decisionId) {
   return {
     handNo: Number.isInteger(replay.handNo) ? replay.handNo : null,
     rulesVersion: replay.rulesVersion === 2 ? 2 : null,
+    button: typeof replay.button === 'string' ? replay.button : null,
     blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null,
     startStacks: isObject(replay.startStacks) ? { ...replay.startStacks } : null,
     posts: Array.isArray(replay.posts) ? replay.posts.map((post) => (isObject(post) ? { playerId: post.playerId, amount: post.amount, ...(post.allIn === undefined ? {} : { allIn: post.allIn }) } : null)) : [],
@@ -120,18 +121,24 @@ function seatOrder(positions, pids) {
  * in the hand; no two rows share one). A record that says it follows rules v2 must carry every field a v2 row has.
  */
 export function replayChips(prefix) {
-  const { before, failedAt } = replayRows(prefix);
+  return replayOf(prefix, null);
+}
+function replayOf(prefix, trace) {
+  const { before, failedAt } = replayRows(prefix, trace);
   return failedAt === null ? before : null;
 }
 // The replay itself: the states before the rows that agree, and the first row that does not (-1: the table or the
 // blinds; null: every row agrees).
-function replayRows(prefix) {
+function replayRows(prefix, trace = null) {
+  if (trace) trace.replays = (trace.replays ?? 0) + 1;
   const wrong = (at, before = []) => ({ before, failedAt: at });
   const strict = prefix.rulesVersion === 2;
   const pids = Object.keys(prefix.startStacks ?? {});
   const order = seatOrder(prefix.positions, pids);
   const blinds = prefix.blinds;
   if (!order || !Array.isArray(blinds) || !blinds.every((chips) => Number.isInteger(chips) && chips > 0)) return wrong(-1);
+  // The record names its button twice: as a seat, and by the position labels. They must be one player.
+  if (strict ? prefix.button !== order[0] : prefix.button != null && prefix.button !== order[0]) return wrong(-1);
   const n = order.length;
   const [sb, bb] = blinds;
   const stack = {};
@@ -296,7 +303,7 @@ function preflopLine(prefix, seated, bb) {
 }
 
 // `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
-function analyze(prefix, chartOf, tree, memo = null) {
+function analyze(prefix, chartOf, tree, memo = null, trace = null) {
   if (!SOLVED_STREETS.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');
@@ -310,7 +317,7 @@ function analyze(prefix, chartOf, tree, memo = null) {
   if (prefix.rulesVersion !== 2) return refuse('legacy');
   // One replay of the hand serves all its decisions: a prefix agrees when the first row that does not comes later.
   const whole = memo?.get('chips');
-  const before = whole && prefix.at <= whole.upTo ? (whole.failedAt === null || whole.failedAt > prefix.at ? whole.before : null) : replayChips(prefix);
+  const before = whole && prefix.at <= whole.upTo ? (whole.failedAt === null || whole.failedAt > prefix.at ? whole.before : null) : replayOf(prefix, trace);
   if (!before) return refuse('evidence');
   const flopAt = prefix.actions.findIndex((action) => action.street === 'flop');
   const first = prefix.actions.findIndex((action) => action.street === street);
@@ -412,10 +419,10 @@ function analyze(prefix, chartOf, tree, memo = null) {
   };
 }
 
-function inspect(replay, decisionId, chartOf, tree, memo = null) {
+function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null) {
   const prefix = replayPrefix(replay, decisionId);
   if (!prefix) return refuse('evidence');
-  try { return analyze(prefix, chartOf, tree, memo); } catch (error) {
+  try { return analyze(prefix, chartOf, tree, memo, trace); } catch (error) {
     if (error?.code === 'SOLVER_TOO_LARGE') throw error;
     return refuse('evidence');
   }
@@ -424,20 +431,24 @@ function inspect(replay, decisionId, chartOf, tree, memo = null) {
 /**
  * The host's postflop decisions of a hand, each with whether the lab can solve
  * it (judged with the lightest tree). `chartOf` is read to build the ranges
- * the check needs; no range leaves this function.
+ * the check needs; no range leaves this function. The hand's chips are
+ * replayed once for the whole list (`trace.replays` counts, for the tests);
+ * each eligible decision still builds its tree here, which the hand records
+ * the replay library serves (256 KiB at most) keep to tens of milliseconds,
+ * about 130 ms measured on a hand at that limit.
  */
-export function replayDecisions(replay, chartOf) {
+export function replayDecisions(replay, chartOf, { trace = null } = {}) {
   if (!isObject(replay) || !Array.isArray(replay.actions)) return [];
   const rows = [];
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
   const last = host.length ? replayPrefix(replay, host[host.length - 1].decisionId) : null;
-  if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }) });
+  if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace) });
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
     let result;
-    try { result = inspect(replay, action.decisionId, chartOf, 'light', memo); } catch { result = refuse('evidence'); }
+    try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { result = refuse('evidence'); }
     rows.push({ decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
       eligible: result.eligible, reason: result.eligible ? null : result.reason });
   }

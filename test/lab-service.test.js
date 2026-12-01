@@ -146,8 +146,8 @@ test('nothing leaves while a measurement run may be open, and an unreadable sess
   const rows = ledgerRows(store).length;
   // A session holds one answer for every question it has gone past.
   const open = (mode, over = {}) => {
-    const session = { sessionId: '11111111-1111-4111-8111-111111111111', mode, queue: [{}, {}], index: 1, pending: null, ...over };
-    return { answers: Array.from({ length: session.index }, () => ({})), ...session };
+    const session = { sessionId: '11111111-1111-4111-8111-111111111111', mode, queue: [{ questionId: 'q1' }, { questionId: 'q2' }], index: 1, pending: null, ...over };
+    return { answers: session.queue.slice(0, session.index).map((question) => ({ questionId: question.questionId, action: 'fold' })), ...session };
   };
   for (const mode of ['assessment', 'retest', 'transfer']) {
     writeSession(store, open(mode));
@@ -171,8 +171,12 @@ test('nothing leaves while a measurement run may be open, and an unreadable sess
   assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), 'GRID_LOCKED');
   // Nor is one whose file says "at the end" without the answers that would have taken it there, or with no questions.
   const recordedSoFar = ledgerRows(store).length;
-  for (const unproven of [open('assessment', { queue: [{}], index: 1, answers: [] }), open('assessment', { index: 2, answers: [{}] }), open('retest', { index: 2, answers: undefined }),
-    open('transfer', { queue: [], index: 0 })]) {
+  for (const unproven of [open('assessment', { queue: [{ questionId: 'q1' }], index: 1, answers: [] }), open('assessment', { index: 2, answers: [{ questionId: 'q1' }] }),
+    open('retest', { index: 2, answers: undefined }), open('transfer', { queue: [], index: 0 }),
+    // As many answers as questions, but not the answers to those questions.
+    open('assessment', { index: 2, answers: [null, null] }), open('assessment', { index: 2, answers: [{}, {}] }),
+    open('retest', { index: 2, answers: [{ questionId: 'q1' }, { questionId: 'other' }] }), open('transfer', { index: 2, answers: [{ questionId: 'q2' }, { questionId: 'q1' }] }),
+    open('assessment', { queue: [{}, {}], index: 2, answers: [{}, {}] })]) {
     writeSession(store, unproven);
     const sink = collector();
     assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, sink.send)), 'GRID_LOCKED', JSON.stringify(unproven));
@@ -180,7 +184,8 @@ test('nothing leaves while a measurement run may be open, and an unreadable sess
   }
   assert.equal(ledgerRows(store).length, recordedSoFar, 'none of them recorded a view');
   for (const broken of ['{not json', 'null', '[]', '{"queue":[]}', '{"mode":"unknown","queue":[],"index":0,"answers":[]}', '{"mode":"free"}', '{"mode":"free","queue":[{}],"index":5,"answers":[]}',
-    '{"mode":"free","queue":[{},{}],"index":1,"answers":[]}', '{"mode":"daily","queue":[{},{}],"index":1}']) {
+    '{"mode":"free","queue":[{},{}],"index":1,"answers":[]}', '{"mode":"daily","queue":[{},{}],"index":1}',
+    '{"mode":"free","queue":[{"questionId":"q1"},{"questionId":"q2"}],"index":1,"answers":[{"questionId":"q2"}]}']) {
     writeSession(store, broken);
     assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, () => {})), 'STUDY_BUSY', broken);
     assert.deepEqual(await service.gate(), { locked: true, code: 'STUDY_BUSY' });
@@ -242,7 +247,7 @@ test('chart views: the recent view is refreshed while content is shown, the ledg
   clock += 5_000;
   await node();
   assert.equal(ledgerRows(store).length, 6, 'the same session state: nothing new');
-  writeSession(store, { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 1, answers: [{}], pending: null });
+  writeSession(store, { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{ questionId: 'q1' }, {}], index: 1, answers: [{ questionId: 'q1' }], pending: null });
   clock += 5_000;
   await node();
   assert.equal(ledgerRows(store).length, 8, 'the run moved on');
@@ -453,26 +458,47 @@ test('the service proves it still owns its store before content leaves', async (
   assert.equal(sink.sent.length, 0);
 });
 
-test('the store is proved to be ours at every try for the lock: ownership lost while waiting stops the answer', async (t) => {
+test('the store is proved to be ours at every try, with the lock in hand: ownership lost while waiting stops the answer', async (t) => {
   const store = createOwnedTempDir('lab-service');
   let owned = true;
   let proofs = 0;
   let tries = 0;
+  const heldAtProof = [];
   // The first try finds the drill lock busy; the store changes hands while the request waits for its next try.
   const gate = (dir, options) => { tries += 1; if (tries === 1) { owned = false; throw Object.assign(new Error('busy'), { code: 'LOCKED' }); } return labGate(dir, options); };
-  const { service } = lab(t, { store, gate, limits: { ...LAB_LIMITS, lockRetryMs: 5 },
-    proof: () => { proofs += 1; if (!owned) throw Object.assign(new Error('lost'), { code: 'STUDY_IDENTITY_MISMATCH' }); } });
+  const proof = () => { proofs += 1; heldAtProof.push(fs.existsSync(training(store, 'drill.lock.d'))); if (!owned) throw Object.assign(new Error('lost'), { code: 'SOME_OWNERSHIP_ERROR' }); };
+  const { service } = lab(t, { store, gate, proof, limits: { ...LAB_LIMITS, lockRetryMs: 5 } });
   const sink = collector();
-  assert.equal(await codeOf(service.spot(RIVER, sink.send)), 'STUDY_IDENTITY_MISMATCH');
-  assert.deepEqual([tries, proofs, sink.sent.length, ledgerRows(store).length, recent(store).length], [1, 2, 0, 0, 0], 'the second try never reached the gate: nothing recorded, nothing sent');
-  // With the store still ours, the same wait ends in an answer, proved once per try.
+  assert.equal(await codeOf(service.spot(RIVER, sink.send)), 'SOME_OWNERSHIP_ERROR', 'the proof\'s own error, whatever its code');
+  assert.deepEqual([tries, proofs, sink.sent.length, ledgerRows(store).length, recent(store).length], [2, 1, 0, 0, 0], 'the try that got the lock proved, failed, and wrote nothing');
+  // With the store still ours, the same wait ends in an answer; the proof runs once, on the try that got the lock.
   owned = true;
   tries = 0;
   proofs = 0;
   const kept = (dir, options) => { tries += 1; if (tries <= 2) throw Object.assign(new Error('busy'), { code: 'LOCKED' }); return labGate(dir, options); };
-  const { service: steady } = lab(t, { store, gate: kept, limits: { ...LAB_LIMITS, lockRetryMs: 5 }, proof: () => { proofs += 1; } });
+  const { service: steady } = lab(t, { store, gate: kept, proof, limits: { ...LAB_LIMITS, lockRetryMs: 5 } });
   await steady.spot(RIVER, sink.send);
-  assert.deepEqual([tries, proofs, sink.sent.length], [3, 3, 1]);
+  assert.deepEqual([tries, proofs, sink.sent.length], [3, 1, 1]);
+  assert.ok(heldAtProof.every(Boolean), 'every proof was made with the drill lock held');
+});
+
+test('nothing runs between the ownership proof and the answer leaving, not even a microtask', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let owned = true;
+  // The proof succeeds, and ownership is lost in the very next microtask.
+  const proof = () => { if (!owned) throw Object.assign(new Error('lost'), { code: 'STUDY_IDENTITY_MISMATCH' }); queueMicrotask(() => { owned = false; }); };
+  const { service } = lab(t, { store, proof });
+  let ownedAtSend = null;
+  let rowsAtSend = null;
+  await service.spot(RIVER, () => { ownedAtSend = owned; rowsAtSend = ledgerRows(store).length; });
+  assert.deepEqual([ownedAtSend, rowsAtSend], [true, 2], 'recorded and sent on the proof\'s own call stack');
+  assert.equal(owned, false);
+  assert.equal(await codeOf(service.spot(RIVER, () => {})), 'STUDY_IDENTITY_MISMATCH');
+  // A proof that answers later cannot be made inside the lock: it is refused, not awaited.
+  const { service: slow } = lab(t, { store: createOwnedTempDir('lab-service'), proof: async () => {} });
+  const sink = collector();
+  assert.equal(await codeOf(slow.spot(RIVER, sink.send)), 'LAB_FAILED');
+  assert.equal(sink.sent.length, 0);
 });
 
 test('spots are kept in a bounded table: an old one expires', async (t) => {
@@ -792,11 +818,18 @@ test('the drill lock of another process: never waited for in place, taken over a
   // 10 ms is never late by anything like the three seconds a wait in place would take, with several requests waiting.
   let last = performance.now();
   let worst = 0;
-  const beat = setInterval(() => { const at = performance.now(); worst = Math.max(worst, at - last); last = at; }, 10);
+  let beats = 0;
+  let pending = 3;
+  let beatsWhilePending = 0;
+  const beat = setInterval(() => { const at = performance.now(); worst = Math.max(worst, at - last); last = at; beats += 1; if (pending > 0) beatsWhilePending += 1; }, 10);
   const sinks = [collector(), collector(), collector()];
-  await Promise.all(sinks.map((sink, k) => service.spot({ ...RIVER, board: [['Ks', '9d', '4c', '7h', '2s'], ['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s']][k] }, sink.send)));
+  const waited = performance.now();
+  await Promise.all(sinks.map((sink, k) => service.spot({ ...RIVER, board: [['Ks', '9d', '4c', '7h', '2s'], ['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s']][k] }, sink.send).finally(() => { pending -= 1; })));
+  const took = performance.now() - waited;
   clearInterval(beat);
   assert.deepEqual(sinks.map((sink) => sink.sent.length), [1, 1, 1]);
+  assert.ok(took > 150, `the requests really waited for the other process (${took.toFixed(0)} ms)`);
+  assert.ok(beatsWhilePending >= 5, `the timer kept firing while they waited: ${beatsWhilePending} of ${beats} beats`);
   assert.ok(worst < 400, `the listener was never held up: worst gap ${worst.toFixed(0)} ms`);
   await live.ended;
   // An owner that dies holding the lock leaves the lock behind: one try takes it over, no retry needed.
@@ -823,12 +856,16 @@ test('content of the revision that stood does not leave once the solver was aske
     if (message.type === 'node') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { node: { kind: 'decision' }, status: finished } }));
   };
   let hold = null;
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
   const gate = async (dir, options) => { if (hold) await hold(); return labGate(dir, options); };
-  const { service } = lab(t, { store, gate, spawn: () => worker });
+  const { service } = lab(t, { store, gate, spawn: () => worker, now: () => clock });
   const spot = await service.spot(RIVER, () => {});
   const started = await service.solve({ spotId: spot.spotId, iterations: 10 });
   await sleep(5);
   assert.equal(service.status(started.solveId).state, 'done');
+  // Two hours on: a release now would write the ledger and the recent view again, so "nothing recorded" below is
+  // the refusal's doing and not the throttle's.
+  clock += 2 * 60 * 60_000;
   const rows = ledgerRows(store).length;
   const stamps = JSON.stringify(recent(store));
   let continuing;
@@ -842,6 +879,7 @@ test('content of the revision that stood does not leave once the solver was aske
   assert.equal(await codeOf(continuing), 'LAB_BUSY');
   assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [], revision: 10 }, sink.send)), null);
   assert.equal(sink.sent.length, 1);
+  assert.equal(ledgerRows(store).length, rows + 2, 'and this release, two hours after the last record, did write');
 });
 
 test('a solver whose termination cannot be confirmed stays owned: nothing is spawned beside it, and closing says so', async (t) => {
@@ -871,4 +909,30 @@ test('a solver whose termination cannot be confirmed stays owned: nothing is spa
   workers[1].stubborn = true;
   assert.equal(await codeOf(service.dispose()), 'LAB_FAILED');
   assert.equal(workers[1].terminated >= 1, true);
+  // The failure is not kept: once the worker is seen to exit, closing again succeeds.
+  workers[1].emit('exit', 1);
+  assert.equal(await codeOf(service.dispose()), null);
+});
+
+test('a termination that throws on the spot is tried again by the next request', async () => {
+  const workers = [];
+  const spawn = () => {
+    const worker = silentWorker();
+    worker.failures = workers.length === 0 ? 1 : 0;
+    // Not a rejected promise: a throw from the call itself.
+    worker.terminate = () => { worker.terminated += 1; if (worker.failures > 0) { worker.failures -= 1; throw new Error('terminate threw'); } return Promise.resolve(); };
+    worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
+    workers.push(worker);
+    return worker;
+  };
+  const service = createLabService({ storeDir: createOwnedTempDir('lab-service'), spawn });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  const a = await service.solve({ spotId: first.spotId });
+  assert.equal(await codeOf(service.solve({ spotId: second.spotId, replace: a.solveId })), 'LAB_FAILED');
+  assert.deepEqual([workers.length, workers[0].terminated], [1, 1]);
+  // The second attempt is really made, and succeeds: the lab spawns again.
+  assert.equal((await service.solve({ spotId: second.spotId })).state, 'running');
+  assert.deepEqual([workers.length, workers[0].terminated], [2, 2]);
+  assert.equal(await codeOf(service.dispose()), null);
 });
