@@ -938,6 +938,7 @@ test('back in view: covered at once, and uncovered only by a conclusive answer t
   assert.deepEqual([h2.state.spot !== null, h2.state.veiled, h2.state.node, h2.posts('/api/lab/node').length], [true, true, null, 0], 'nothing is read for a covered page');
   gate.resolve({ ok: true, locked: false });
   await back;
+  await h2.controller.settled();
   assert.deepEqual([h2.state.veiled, h2.state.node !== null], [false, true]);
   assert.equal(h2.states.some((state) => state.spot && !state.veiled && state.node === null && state.solve?.state === 'done' && state.readError), false);
 });
@@ -1216,6 +1217,7 @@ test('a lock that arrives after the page came back does not take the cover off w
   await flush();
   held[2].resolve({ ok: true, locked: false });
   await next;
+  await h.controller.settled();
   assert.deepEqual([h.state.veiled, h.state.node !== null], [false, true]);
 });
 
@@ -1657,4 +1659,55 @@ test('"the solve is gone" beside a change that waits to be retried; a class queu
   await Promise.all([checking, clicked]);
   await v.controller.settled();
   assert.equal(v.posts('/api/lab/node').filter((request) => request.body.detail).length, 0);
+});
+
+// ---- round fourteen ----------------------------------------------------------------------------------------------
+test('follow-ups of the last round: one request after a refused "next", a gate check before the read that the uncovering makes, no read while the solve cannot be asked about', async () => {
+  // The token has expired: one click on "next" is one request, and the page says so.
+  let expired = false;
+  const h = await solvedPage({ '/api/lab/deal': () => (expired ? { ok: false, code: 'UNAUTHORIZED' } : { ok: true, question: QUESTION, solve: done }) }, 'trainer');
+  await h.controller.answer(1);
+  expired = true;
+  const before = h.posts('/api/lab/deal').length;
+  await h.controller.deal();
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/deal').length - before, h.state.readError, h.state.lost, h.state.question], [1, 'UNAUTHORIZED', true, null]);
+  // The cover comes off while another gate check is waiting: that check goes before the read the uncovering makes.
+  const gates = [];
+  const order = [];
+  const g = harness(usual({ '/api/lab/node': () => { order.push('node'); return { ok: true, node: ROOT, solve: done }; },
+    '/api/lab/gate': () => { order.push('gate'); const gate = deferred(); gates.push(gate); return gate.promise; } }));
+  await g.controller.start();
+  // Back in view; the first check cannot get the drill lock. A spot is made and solved under the cover.
+  const returning = g.controller.resume();
+  await flush();
+  gates[0].resolve({ ok: true, locked: false, retry: true });
+  await returning;
+  await g.controller.build({});
+  await g.tick();
+  assert.deepEqual([g.state.veiled, g.state.solve.state, g.state.node, order], [true, 'done', null, ['gate']]);
+  // A check is out; another one comes round and waits; the first is answered "open".
+  const first = g.controller.checkGate();
+  await flush();
+  const second = g.controller.checkGate();
+  gates[1].resolve({ ok: true, locked: false });
+  await first;
+  await flush();
+  gates[2].resolve({ ok: true, locked: false });
+  await second;
+  await g.controller.settled();
+  assert.deepEqual([order, g.state.veiled, g.state.node !== null], [['gate', 'gate', 'gate', 'node'], false, true], 'the check that was waiting went before the read');
+  // "More" loses its answer and the look at the solve fails too: nothing is read until the poll has heard the service.
+  const seen = [];
+  let step = 0;
+  const t = await solvedPage({ '/api/lab/solve': (body, path) => {
+    if (!path.includes('?')) { if (body.iterations) { seen.push('more'); return new Error('network'); } return { ok: true, solve: running }; }
+    step += 1; seen.push('status'); return step === 2 ? new Error('network') : { ok: true, solve: done };
+  }, '/api/lab/deal': () => { seen.push('deal'); return { ok: true, question: QUESTION, solve: done }; } }, 'trainer');
+  seen.length = 0;
+  await t.controller.more();
+  await t.controller.settled();
+  assert.deepEqual([seen, t.state.question, t.timers.length, t.state.retryContent], [['more', 'status'], null, 1, null], 'no deal on a guess; the watch is armed');
+  await t.tick();
+  assert.deepEqual([seen, t.state.question !== null, t.state.retryContent], [['more', 'status', 'status', 'deal'], true, null], 'the poll heard the service, and the question is back without a click');
 });

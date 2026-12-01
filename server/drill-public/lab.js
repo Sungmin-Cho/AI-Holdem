@@ -212,8 +212,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // The answer was lost, not the request: the service may well have taken it. Ask where the solve stands
         // (now: the write is in doubt); what the tab shows is read as an operation of its own, behind what waits.
         state.readError = started.code;
-        await progress(state.solve.solveId, 0, { thenShow: false });
-        void enqueue(show);
+        // (Only if the service was heard: when that look fails too, the poll it armed brings the tab back, and
+        // nothing is read meanwhile from a revision that may be gone.)
+        if (await progress(state.solve.solveId, 0, { thenShow: false })) void enqueue(show);
         return;
       } else if (started.code === 'CONNECTION') {
         // The same for a first start, but there is no solve id to ask about: starting again finds the solve the
@@ -449,7 +450,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const turnOver = () => { if (counted) { counted = false; dealsWaiting -= 1; } };
     // If the click ends without a question and nothing else is on its way to one (the solve moved on meanwhile),
     // the tab is read once more.
-    return selection((latest) => { turnOver(); return dealNow(latest); }).finally(() => { turnOver(); if (!state.question && !dealsWaiting) void enqueue(show); });
+    // (Not after a failure that is about the whole page: asking again with the same credentials changes nothing.)
+    return selection((latest) => { turnOver(); return dealNow(latest); }).finally(() => { turnOver(); if (!state.question && !dealsWaiting && !state.lost && !state.locked) void enqueue(show); });
   }
   /** Answers the open question, once: the action is graded against the very revision the question was dealt from. */
   function answer(index) {
@@ -603,7 +605,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).
       if (state.locked) { state.locked = false; if (hidesContent(state.error)) state.error = null; }
-      if (state.veiled) { state.veiled = false; await show(); }
+      // (What the tab shows is read behind whatever is waiting, another gate check included.)
+      if (state.veiled) { state.veiled = false; void enqueue(show); }
     });
     gateWaiting = run;
     return run;
