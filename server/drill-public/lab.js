@@ -51,6 +51,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let lastOpen = now();   // when the gate last let something through, conclusively
   let deadline = null;    // the timer that covers the content a minute after that
   let needsLook = null;   // a solve an abandoned read found to have moved on: looked at before it is read again
+  let dealsWaiting = 0;   // "next question" clicks that have not had their turn: the empty question is theirs to fill
   let disposed = false;
   let poller = null;
   let watching = 0;      // moves whenever the watch is stopped or restarted: a poll queued for an earlier one is skipped
@@ -208,9 +209,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!started.ok) {
       if (started.code === 'LAB_OCCUPIED') state.occupied = started.solve ?? {};
       else if (started.code === 'CONNECTION' && state.solve) {
-        // The answer was lost, not the request: the service may well have taken it. Ask where the solve stands.
+        // The answer was lost, not the request: the service may well have taken it. Ask where the solve stands
+        // (now: the write is in doubt); what the tab shows is read as an operation of its own, behind what waits.
         state.readError = started.code;
-        await progress(state.solve.solveId, 0);
+        await progress(state.solve.solveId, 0, { thenShow: false });
+        void enqueue(show);
         return;
       } else if (started.code === 'CONNECTION') {
         // The same for a first start, but there is no solve id to ask about: starting again finds the solve the
@@ -325,7 +328,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const mine = turn;
     const latest = () => mine === turn;
     if (state.spot.hero) { if (!state.mine) await compareNow(latest); return; }
-    if (state.mode === 'trainer') { if (!state.question) await dealNow(latest); return; }
+    if (state.mode === 'trainer') { if (!state.question && !dealsWaiting) await dealNow(latest); return; }
     if (!state.node) await goNow([], [], null, latest);
   }
   /**
@@ -394,8 +397,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (mine !== turn) return;
       // The solve moved on behind the user's back: what the tab shows is read again from where it stands.
       // (Finding that out takes the old content down, which counts as a selection of its own: the click that was
-      // waiting is about a revision that is gone and is not made, but the tab is read.)
-      if (await look()) { await show(); return; }
+      // waiting is about a revision that is gone and is not made, but the tab is read, behind what is waiting.)
+      if (await look()) { void enqueue(show); return; }
       if (mine !== turn) return;
       if (same(at) && readable() && visible()) await run(() => mine === turn);
     });
@@ -440,7 +443,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     gradingFor = null;
     Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
     emit();
-    return selection((latest) => dealNow(latest));
+    // Until this click has had its turn, a read of the tab made for another reason leaves the question to it.
+    dealsWaiting += 1;
+    let counted = true;
+    const turnOver = () => { if (counted) { counted = false; dealsWaiting -= 1; } };
+    // If the click ends without a question and nothing else is on its way to one (the solve moved on meanwhile),
+    // the tab is read once more.
+    return selection((latest) => { turnOver(); return dealNow(latest); }).finally(() => { turnOver(); if (!state.question && !dealsWaiting) void enqueue(show); });
   }
   /** Answers the open question, once: the action is graded against the very revision the question was dealt from. */
   function answer(index) {

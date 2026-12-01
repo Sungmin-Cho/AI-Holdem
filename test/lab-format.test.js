@@ -1452,7 +1452,10 @@ function movingService(box) {
 }
 // No state painted after `from` shows content beside a solve of another revision.
 const neverStale = (h, from) => h.states.slice(from).every((state) => !state.solve || ((!state.node || state.node.tag === `r${state.solve.revision}`)
-  && (!state.question || state.question.revision === state.solve.revision) && (!state.mine || state.mine.from === state.solve.revision)));
+  && (!state.question || state.question.revision === state.solve.revision) && (!state.mine || state.mine.from === state.solve.revision)
+  && (!state.feedback || state.feedback.from === state.solve.revision)));
+// The first state painted after `from` shows nothing that was read from a solve.
+const emptiedAt = (h, from) => { const state = h.states[from]; return state.node === null && state.question === null && state.feedback === null && state.mine === null && state.feedbackRows === null; };
 
 test('a tab emptied because its revision was gone is read again by itself: another class clicked, the view changed, a solve that runs on', async () => {
   // Class AA is being read when KK is clicked; another tab has continued the solve to 120.
@@ -1484,9 +1487,11 @@ test('a tab emptied because its revision was gone is read again by itself: anoth
   r.controller.setView('opponent');
   run.state = 'running';
   run.revision = 80;
+  const emptied = r.states.length;
   run.hold.resolve();
   await first;
   await r.controller.settled();
+  assert.equal(emptiedAt(r, emptied), true, 'the revision-60 root was gone at the first paint after the answer');
   assert.deepEqual([r.state.node, r.state.solve.state, r.timers.length, r.state.stalled], [null, 'running', 1, false], 'emptied, and watched: not left "loading" with nothing going on');
   run.state = 'done';
   run.revision = 400;
@@ -1510,6 +1515,7 @@ test('a tab emptied because its revision was gone is read again by itself: anoth
   tr.hold.resolve();
   await detail;
   await t.controller.settled();
+  assert.equal(emptiedAt(t, mark), true, 'the answered question and its feedback were gone at the first paint after the answer');
   assert.deepEqual([t.state.feedback, t.state.question?.tag, t.state.solve.revision, t.state.stalled], [null, 'q120', 120, false], 'a new question from the revision that stands');
   assert.equal(neverStale(t, mark), true);
 });
@@ -1517,7 +1523,7 @@ test('a tab emptied because its revision was gone is read again by itself: anoth
 test('the look that is owed after an abandoned "moved on" is made before the next read, until the service has been heard', async () => {
   const box = { revision: 60, state: 'done', hold: deferred() };
   let polls = 0;
-  const failing = new Set([2]);     // the first quiet look fails
+  const failing = new Set([2, 3]);  // the first quiet look fails, and so does the look after the first refused read
   const service = movingService(box);
   const solve = service['/api/lab/solve'];
   const order = [];
@@ -1541,4 +1547,114 @@ test('the look that is owed after an abandoned "moved on" is made before the nex
   // before the next read, which then used the revision that stands.
   assert.deepEqual(order, ['status', 'deal@60', 'status', 'status', 'deal@120'], 'a look before each read until one was heard');
   assert.deepEqual([h.state.question.tag, h.state.solve.revision, h.state.stalled], ['q120', 120, false]);
+  // The look that failed after the refused read had armed a poll; the look that then found the solve standing
+  // cancelled it: a finished solve is not polled.
+  assert.equal(h.states.some((state) => state.progressError === 'CONNECTION'), true, 'the failed look in the open was said');
+  assert.equal(h.timers.length, 0, 'no poll is left armed for a solve that stands');
+});
+
+// ---- round thirteen ----------------------------------------------------------------------------------------------
+test('a read made to recover never goes ahead of a gate check that was waiting', async () => {
+  // "More" whose answer is lost: the solve is asked about at once (the write is in doubt), the gate has its turn,
+  // then the tab is read.
+  const order = [];
+  let lost = true;
+  const h = await solvedPage({ '/api/lab/solve': (body, path) => { if (path.includes('?')) { order.push('status'); return { ok: true, solve: done }; } if (body.iterations) { order.push('more'); if (lost) { lost = false; return new Error('network'); } } return { ok: true, solve: running }; },
+    '/api/lab/node': () => { order.push('node'); return { ok: true, node: ROOT, solve: done }; }, '/api/lab/gate': () => { order.push('gate'); return { ok: true, locked: false }; } });
+  order.length = 0;
+  const continuing = h.controller.more();
+  const checking = h.controller.checkGate();
+  await Promise.all([continuing, checking]);
+  await h.controller.settled();
+  assert.deepEqual(order, ['more', 'status', 'gate', 'node']);
+  assert.ok(h.state.node);
+  // A class is being read when another is clicked and a gate check queued; the solve has moved on.
+  const box = { revision: 60, state: 'done', hold: deferred() };
+  const service = movingService(box);
+  const seen = [];
+  const g = harness(usual({ ...service, '/api/lab/solve': (body, path) => { if (path.includes('?')) seen.push('status'); return service['/api/lab/solve'](body, path); },
+    '/api/lab/node': (body) => { if (!body.detail) seen.push(`node@${body.revision}`); return service['/api/lab/node'](body); }, '/api/lab/gate': () => { seen.push('gate'); return { ok: true, locked: false }; } }));
+  await g.controller.start();
+  await g.controller.build({});
+  await g.tick();
+  seen.length = 0;
+  const aa = g.controller.select('AA');
+  await flush();
+  const kk = g.controller.select('KK');
+  const gate = g.controller.checkGate();
+  box.revision = 120;
+  box.hold.resolve();
+  await Promise.all([aa, kk, gate]);
+  await g.controller.settled();
+  assert.deepEqual(seen, ['status', 'gate', 'node@120'], 'the look, the gate check that was waiting, then the read');
+});
+
+test('one click on "next" is one question, whatever else reads the tab meanwhile', async () => {
+  let spots = 0;
+  const gate = deferred();
+  const order = [];
+  const h = await solvedPage({ '/api/lab/spot': () => { spots += 1; order.push('spot'); return spots === 1 ? SPOT : { ok: false, code: 'LAB_RANGE_EMPTY' }; },
+    '/api/lab/gate': () => { order.push('gate'); return gate.promise; }, '/api/lab/deal': () => { order.push('deal'); return { ok: true, question: QUESTION, solve: done }; } }, 'trainer');
+  await h.controller.answer(1);
+  order.length = 0;
+  // A spot that cannot be made (its failure queues a read of the tab), a gate check behind it, and "next" pressed
+  // while the gate check is out.
+  const building = h.controller.build({ board: 'x' });
+  const checking = h.controller.checkGate();
+  await flush();
+  const next = h.controller.deal();
+  gate.resolve({ ok: true, locked: false });
+  await Promise.all([building, checking, next]);
+  await h.controller.settled();
+  assert.deepEqual(order, ['spot', 'gate', 'deal'], 'the read of the tab left the question to the click that was waiting');
+  assert.ok(h.state.question);
+  // A click that loses its premise (the solve was found to have moved on first) still ends in a question.
+  const box = { revision: 60, state: 'done', hold: null };
+  const t = harness(usual(movingService(box)));
+  await t.controller.start();
+  await t.controller.setMode('trainer');
+  await t.controller.build({});
+  await t.tick();
+  await t.controller.answer(1);
+  const hold = deferred();
+  const service = movingService(box);
+  box.hold = hold;
+  const detail = t.controller.selectFeedback('KK');
+  await flush();
+  const pressed = t.controller.deal();
+  box.revision = 120;
+  hold.resolve();
+  await Promise.all([detail, pressed]);
+  await t.controller.settled();
+  assert.deepEqual([t.state.question?.tag, t.state.solve.revision, t.posts('/api/lab/deal').filter((request) => request.body.revision === 120).length], ['q120', 120, 1]);
+  assert.equal(typeof service, 'object');
+});
+
+test('"the solve is gone" beside a change that waits to be retried; a class queued behind something slow is not read on the other view', async () => {
+  let spots = 0;
+  let gone = false;
+  const h = harness(usual({ '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : spots === 2 ? { ok: false, code: 'LAB_RECORD_FAILED' } : SPOT_B; },
+    '/api/lab/solve': (body, path) => (path.includes('?') ? (gone ? { ok: false, code: 'LAB_NOT_FOUND' } : { ok: true, solve: running }) : { ok: true, solve: body.spotId === SPOT_B.spotId ? runningB : running }) }));
+  await h.controller.start();
+  await h.controller.build({ seated: 6 });
+  await h.controller.build({ seated: 7 });
+  assert.deepEqual([h.state.error, h.state.retry !== null, h.state.solve.state, h.timers.length], ['LAB_RECORD_FAILED', true, 'running', 1]);
+  gone = true;
+  await h.tick();
+  assert.deepEqual([h.state.error, h.state.readError, h.state.retry !== null, h.state.solve, h.timers.length], ['LAB_RECORD_FAILED', 'LAB_NOT_FOUND', true, null, 0],
+    'each notice in its own place: the button still says what it retries');
+  h.controller.retryChange();
+  await h.controller.settled();
+  assert.deepEqual([h.state.spot.spotId, h.posts('/api/lab/spot').at(-1).body], [SPOT_B.spotId, { seated: 7 }]);
+  // A class clicked while a gate check holds the queue, then the opponent view: its combos are never asked for.
+  const gate = deferred();
+  const v = await solvedPage({ '/api/lab/gate': () => gate.promise });
+  const checking = v.controller.checkGate();
+  await flush();
+  const clicked = v.controller.select('AA');
+  v.controller.setView('opponent');
+  gate.resolve({ ok: true, locked: false });
+  await Promise.all([checking, clicked]);
+  await v.controller.settled();
+  assert.equal(v.posts('/api/lab/node').filter((request) => request.body.detail).length, 0);
 });
