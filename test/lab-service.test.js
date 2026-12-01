@@ -1,6 +1,6 @@
 // The solver lab service (tools/lab-service.js) with its real worker and the real gate on a real store: what leaves,
 // when it leaves, what is written on the way out, and how one solve lives and dies.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,6 +12,12 @@ import { quantizeHand, UNITS } from '../training/ranges/charts-v3.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
+
+// The lab keeps nothing in the event loop: its worker and its timers are unref'd, because in the study service the
+// listener is what keeps the process alive. A test process has no listener, so it holds the loop itself while it
+// waits for the lab (without this, on Node 20 and 22 the loop empties while a test awaits the worker's answer).
+const holdLoop = setInterval(() => {}, 1000);
+after(() => clearInterval(holdLoop));
 
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
 const TURN = { ...RIVER, street: 'turn', turnLine: undefined, board: ['Ks', '9d', '4c', '7h'], tree: 'standard' };

@@ -636,5 +636,7 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   const started = performance.now();
   for (let k = 0; k < 5; k += 1) decisionsOf(replay);
   const each = (performance.now() - started) / 5;
-  assert.ok(each < 150, `one listing took ${each.toFixed(1)} ms`);
+  // The count above is the claim. The time is a coarse guard against the quadratic replay coming back (it was seconds
+  // on a hand like this), loose enough for a slow shared runner: 27 ms on the author's machine, 300 ms on CI Windows.
+  assert.ok(each < 2000, `one listing took ${each.toFixed(1)} ms`);
 });
