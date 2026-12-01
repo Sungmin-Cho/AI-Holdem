@@ -173,17 +173,20 @@ function harness(routes) {
   const paintErrors = [];
   const painter = { fail: null };
   const clock = { now: 1_000_000 };
-  // The cover's own timer: kept apart from the poll's, and fired by `elapse`.
-  let due = null;
+  // The cover's own timers: kept apart from the poll's. Every one that was armed and not cancelled is outstanding.
+  const deadlines = new Set();
   const controller = createLabController({ api, onPaintError: (error) => paintErrors.push(error), now: () => clock.now,
-    setDeadline: (fn, ms) => { due = { at: clock.now + ms, fn }; return due; }, clearDeadline: (id) => { if (due === id) due = null; },
+    setDeadline: (fn, ms) => { const handle = { at: clock.now + ms, fn }; deadlines.add(handle); return handle; }, clearDeadline: (handle) => { deadlines.delete(handle); },
     onState: (state) => { if (painter.fail) { const error = painter.fail; painter.fail = null; throw error; } states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry), retryContent: Boolean(state.retryContent) })); },
     setTimer: (fn) => { nextTimer += 1; timers.push([nextTimer, fn]); return nextTimer; }, clearTimer: (id) => { const at = timers.findIndex(([timer]) => timer === id); if (at >= 0) timers.splice(at, 1); } });
   // Runs the oldest timer that was not cleared, to the end of everything it set going.
   const tick = async () => { const next = timers.shift(); if (next) await next[1](); await controller.settled(); };
-  // Lets time pass; the cover's timer fires when its time has come.
-  const elapse = (ms) => { clock.now += ms; if (due && clock.now >= due.at) { const { fn } = due; due = null; fn(); } };
-  return { controller, state: controller.state, requests, states, tick, timers, painter, paintErrors, clock, elapse, posts: (route) => requests.filter((request) => request.path === route),
+  // Lets time pass; a cover timer fires when its time has come. `fireDeadlines` fires them whatever the clock says
+  // (a timer does not ask a clock).
+  const fire = (handle) => { deadlines.delete(handle); handle.fn(); };
+  const elapse = (ms) => { clock.now += ms; for (const handle of [...deadlines]) if (clock.now >= handle.at) fire(handle); };
+  const fireDeadlines = () => { for (const handle of [...deadlines]) fire(handle); };
+  return { controller, state: controller.state, requests, states, tick, timers, painter, paintErrors, clock, elapse, fireDeadlines, deadlines, posts: (route) => requests.filter((request) => request.path === route),
     polls: () => requests.filter((request) => request.path.startsWith('/api/lab/solve?')), most: () => most };
 }
 const deferred = () => { let resolve; const promise = new Promise((done2) => { resolve = done2; }); return { promise, resolve }; };
@@ -613,7 +616,8 @@ test('one failed progress request does not end the watch; several in a row offer
   await h3.controller.start();
   await h3.controller.build({});
   await h3.tick();
-  assert.deepEqual([h3.state.progressError, h3.state.solve, h3.state.stalled, h3.timers.length, h3.state.spot !== null], ['LAB_NOT_FOUND', null, false, 0, true]);
+  assert.deepEqual([h3.state.error, h3.state.progressError, h3.state.solve, h3.state.stalled, h3.timers.length, h3.state.spot !== null], ['LAB_NOT_FOUND', null, null, false, 0, true],
+    'what is left to say is about the spot (solve it again), not about a solve that is gone');
   const asked = h3.polls().length;
   await h3.controller.recheck();
   assert.equal(h3.polls().length, asked, 'no solve, nothing to look at');
@@ -1167,12 +1171,17 @@ test('the cover comes a minute after the gate last said "open", whenever the che
   assert.equal(t.state.veiled, true);
   await t.controller.checkGate();
   assert.equal(t.state.veiled, false);
-  // A page that was left covers nothing later.
+  // One timer is armed at a time, and none is left behind by a page that was left.
+  assert.equal(t.deadlines.size, 1);
   const d = await solvedPage();
+  assert.equal(d.deadlines.size, 1, 'each answer through the gate re-arms the one timer; the one before it is cancelled');
   d.controller.dispose();
-  const painted = d.states.length;
-  d.elapse(120_000);
-  assert.equal(d.states.length, painted);
+  assert.equal(d.deadlines.size, 0, 'cancelled on leaving');
+  // The timer is the minute: when it fires it covers, whatever a clock would say (a wall clock can be set back).
+  const w = await solvedPage({ '/api/lab/gate': { ok: true, locked: false, retry: true } });
+  w.clock.now -= 10_000;
+  w.fireDeadlines();
+  assert.deepEqual([w.state.veiled, w.states.at(-1).veiled, w.deadlines.size], [true, true, 0]);
 });
 
 test('a lock that arrives after the page came back does not take the cover off what is made next', async () => {
@@ -1299,4 +1308,129 @@ test('a progress failure stays with the solve across tabs; a class\'s retry does
   c.controller.retryRead();
   await c.controller.settled();
   assert.deepEqual([c.state.stalled, c.state.readError, c.state.node?.tag], [false, null, 'ok'], 'the page did not give up: the reads were not two "moved on" in a row');
+});
+
+// ---- round eleven ------------------------------------------------------------------------------------------------
+test('what was read from a revision that is gone leaves the screen at once, and the solve is looked at until the service has been heard', async () => {
+  // The spot tab holds the root of revision 60. The trainer's deal is out when the user goes back to the spot tab;
+  // the solve has moved on, the deal comes back "moved on", and the look on the side fails.
+  const slowDeal = deferred();
+  let revision = 60;
+  let down = false;
+  const roots = [];
+  const h = harness(usual({ '/api/lab/solve': (body, path) => (!path.includes('?') ? { ok: true, solve: running } : down ? new Error('network') : { ok: true, solve: at(revision) }),
+    '/api/lab/node': (body) => { roots.push(body.revision); return body.revision === revision ? { ok: true, node: { ...ROOT, tag: `r${body.revision}` }, solve: at(revision) } : { ok: false, code: 'LAB_STALE' }; },
+    '/api/lab/deal': () => slowDeal.promise, '/api/lab/gate': { ok: true, locked: false } }));
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  assert.equal(h.state.node.tag, 'r60');
+  const toTrainer = h.controller.setMode('trainer');
+  await flush();
+  const toSpot = h.controller.setMode('spot');
+  revision = 120;
+  down = true;
+  slowDeal.resolve({ ok: false, code: 'LAB_STALE' });
+  await Promise.all([toTrainer, toSpot]);
+  await h.controller.settled();
+  const from = h.states.length;
+  // The spot tab read its root again with what it had, was told "moved on" twice (its looks at the solve failing
+  // too), and stopped: nothing of revision 60 is on screen, and the way on is "look again".
+  assert.deepEqual([h.state.node, h.state.stalled, h.state.readError, h.timers.length], [null, true, 'LAB_STALE', 0]);
+  // The connection is back. Gate checks come and go, tabs are opened: none of that brings revision 60 back.
+  down = false;
+  await h.controller.checkGate();
+  await h.controller.setMode('trainer');
+  await h.controller.setMode('spot');
+  await h.controller.settled();
+  assert.deepEqual([h.state.node, h.state.stalled], [null, true]);
+  await h.controller.recheck();
+  assert.deepEqual([h.state.solve.revision, h.state.node?.tag, h.state.stalled], [120, 'r120', false], 'the root of the revision that stands');
+  const afterStale = h.states.slice(h.states.findIndex((state, k) => k > 0 && state.node === null && h.states[k - 1].node?.tag === 'r60'));
+  assert.equal(afterStale.some((state) => state.node?.tag === 'r60'), false, 'once it was known to be stale, the revision-60 root was never painted again');
+  assert.ok(from > 0);
+});
+
+test('a lock found on return is lifted, notice and all, by the check that finds the run over', async () => {
+  let answer = { ok: true, locked: true, code: 'GRID_LOCKED' };
+  const h = harness(usual({ '/api/lab/gate': () => answer }));
+  await h.controller.start();
+  await h.controller.resume();
+  assert.deepEqual([h.state.locked, h.state.veiled, h.state.error], [true, true, 'GRID_LOCKED']);
+  // The periodic check keeps asking although nothing is on screen; then the run is over.
+  await h.controller.checkGate();
+  assert.equal(h.requests.filter((request) => request.path === '/api/lab/gate').length, 2);
+  answer = { ok: true, locked: false };
+  await h.controller.checkGate();
+  assert.deepEqual([h.state.locked, h.state.veiled, h.state.error], [false, false, null]);
+  // An ordinary lock, found while the page was in view, ends the same way; a change's own notice is not touched.
+  const g = await solvedPage({ '/api/lab/gate': () => answer });
+  answer = { ok: true, locked: true, code: 'GRID_LOCKED' };
+  await g.controller.checkGate();
+  assert.deepEqual([g.state.locked, g.state.spot], [true, null]);
+  answer = { ok: true, locked: false };
+  await g.controller.checkGate();
+  assert.deepEqual([g.state.locked, g.state.error, g.state.spot], [false, null, null]);
+});
+
+test('a class\'s combos are read for the strategy view: an answer that comes after the view was changed leaves nothing there', async () => {
+  const slow = deferred();
+  const h = await solvedPage({ '/api/lab/node': (body) => (body.detail ? slow.promise : { ok: true, node: ROOT, solve: done }) });
+  const reading = h.controller.select('AA');
+  await flush();
+  h.controller.setView('opponent');
+  slow.resolve({ ok: false, code: 'LOCKED' });
+  await reading;
+  assert.deepEqual([h.state.readError, h.state.retryContent, h.state.detail], [null, null, null], 'no notice and no retry on the opponent view');
+  // The same in a trainer answer.
+  const slow2 = deferred();
+  const t = await solvedPage({ '/api/lab/node': () => slow2.promise }, 'trainer');
+  await t.controller.answer(1);
+  const detail = t.controller.selectFeedback('KK');
+  await flush();
+  t.controller.setView('opponent');
+  slow2.resolve({ ok: true, node: { ...NODE, detail: [{ cls: 'KK' }] }, solve: done });
+  await detail;
+  assert.deepEqual([t.state.feedbackDetail, t.state.readError, t.state.retryContent], [null, null, null]);
+});
+
+test('a poll that was queued for a watch that was since restarted is not made; a finished solve is not polled', async () => {
+  const gate = deferred();
+  let progress = 'running';
+  let more = 0;
+  const h = harness(usual({ '/api/lab/gate': () => gate.promise,
+    '/api/lab/solve': (body, path) => { if (path.includes('?')) return { ok: true, solve: progress === 'running' ? running : done }; if (body.iterations) { more += 1; return { ok: false, code: 'LAB_BUSY' }; } return { ok: true, solve: running }; } }));
+  await h.controller.start();
+  await h.controller.build({});
+  assert.deepEqual([h.state.solve.state, h.timers.length], ['running', 1]);
+  // Something slow holds the queue; a change is queued behind it; then the old poll timer fires and queues its poll.
+  const checking = h.controller.checkGate();
+  await flush();
+  const again = h.controller.solve({ iterations: 500 });
+  const oldPoll = h.tick();
+  progress = 'done';
+  gate.resolve({ ok: true, locked: false });
+  await Promise.all([checking, again, oldPoll]);
+  await h.controller.settled();
+  // The change was refused and restarted the watch; the old poll, queued behind it, was not made.
+  assert.deepEqual([more, h.polls().length, h.timers.length, h.state.solve.state], [1, 0, 1, 'running']);
+  await h.tick();
+  assert.deepEqual([h.polls().length, h.state.solve.state, h.timers.length, h.state.node !== null], [1, 'done', 0, true], 'one poll saw it finish, and nothing is scheduled after that');
+});
+
+test('"moved on", then a failure of a read nobody waits for, then "moved on": one in a row', async () => {
+  const slowNode = deferred();
+  let nodes = 0;
+  let deals = 0;
+  const h = await solvedPage({ '/api/lab/node': () => { nodes += 1; return nodes === 1 ? { ok: true, node: ROOT, solve: done } : nodes === 2 ? { ok: false, code: 'LAB_STALE' } : slowNode.promise; },
+    '/api/lab/deal': () => { deals += 1; return deals === 1 ? { ok: false, code: 'LAB_STALE' } : { ok: true, question: QUESTION, solve: done }; } });
+  // A node read is answered "moved on"; the read that follows it is still out when the tab is changed, and fails.
+  const reading = h.controller.descend(1);
+  await flush();
+  await flush();
+  const leaving = h.controller.setMode('trainer');
+  slowNode.resolve({ ok: false, code: 'LOCKED' });
+  await Promise.all([reading, leaving]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.stalled, h.state.question !== null, deals], [false, true, 2], 'the trainer\'s first "moved on" is not the second in a row');
 });

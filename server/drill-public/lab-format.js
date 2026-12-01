@@ -65,6 +65,7 @@ export const labError = (code) => ERRORS[code] ?? '요청을 처리하지 못했
 export const hidesContent = (code) => code === 'GRID_LOCKED' || code === 'STUDY_BUSY';
 /** Errors after which the same request can simply be made again. */
 export const retryable = (code) => code === 'LOCKED' || code === 'LAB_BUSY' || code === 'LAB_RECORD_FAILED' || code === 'LAB_NO_QUESTION';
+export const LAB_STALLED_KO = '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다. "진행 상태 다시 보기"를 눌러 주세요.';
 export const LAB_NOTHING_SOLVED_KO = '한 번도 반복하지 않고 멈춘 풀이입니다. "더 풀기"를 누르면 이어서 풉니다.';
 /** Errors that mean the service itself is gone (another address or token may be needed). */
 export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
