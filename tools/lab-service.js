@@ -37,6 +37,8 @@ export const LAB_LIMITS = Object.freeze({
   runGraceMs: 30_000,
   // Solve requests waiting for their turn (a start or a replacement in progress).
   queued: 4,
+  // How long a termination may take to answer before the worker counts as not confirmed gone.
+  terminateMs: 5000,
 });
 // Solver errors as the lab's client errors.
 const SOLVER_CODES = Object.freeze({
@@ -70,7 +72,7 @@ function translate(error) {
  * measurement-run check and the chart-view record. Nothing is returned before that call.
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
-  spawn = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null } = {}) {
+  createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys }
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -192,8 +194,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     }
     if (!entry.gone) {
       // Published before it can fail, so that a failure (a throw from terminate() included) clears this very promise.
-      const going = Promise.resolve().then(() => entry.worker.terminate()).then(() => { entry.exited = true; }, () => { /* not confirmed */ })
-        .then(() => { if (entry.exited) owned.delete(entry); else if (entry.gone === going) entry.gone = null; });
+      // An exit that is seen settles it whatever terminate() does, and a termination that never answers is given up
+      // on after a while: the worker then stays owned, and the next retire tries again.
+      let timer = null;
+      const exit = new Promise((resolve) => { entry.left = resolve; if (entry.exited) resolve(); });
+      const bound = new Promise((resolve) => { timer = setTimeout(resolve, limits.terminateMs); timer.unref?.(); });
+      const asked = Promise.resolve().then(() => entry.worker.terminate()).then(() => { entry.exited = true; }, () => { /* not confirmed */ });
+      const going = Promise.race([asked, exit, bound]).then(() => {
+        clearTimeout(timer);
+        if (entry.exited) owned.delete(entry); else if (entry.gone === going) entry.gone = null;
+      });
       entry.gone = going;
     }
     return entry.gone;
@@ -252,7 +262,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     });
     const lost = () => { if (!entry.retired) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver stopped'); } };
     entry.worker.on('error', lost);
-    entry.worker.on('exit', () => { entry.exited = true; owned.delete(entry); lost(); });
+    entry.worker.on('exit', () => { entry.exited = true; owned.delete(entry); entry.left?.(); lost(); });
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
     entry.worker.unref?.();
   }
@@ -399,7 +409,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
         await clearWorkers('replaced');
         open();
-        const fresh = { solveId: id(), spotId, worker: spawn(), pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
+        const fresh = { solveId: id(), spotId, worker: createWorker(), pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
           exited: false, moving: false, entry };
         owned.add(fresh);
         attach(fresh);

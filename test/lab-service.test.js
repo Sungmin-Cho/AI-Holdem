@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
-import { labChart, labGate, withDrillLock } from '../tools/drill-cli.js';
+import { answerQuestion, labChart, labGate, nextQuestion, startDrill, withDrillLock } from '../tools/drill-cli.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { quantizeHand, UNITS } from '../training/ranges/charts-v3.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -172,11 +172,12 @@ test('nothing leaves while a measurement run may be open, and an unreadable sess
   // Nor is one whose file says "at the end" without the answers that would have taken it there, or with no questions.
   const recordedSoFar = ledgerRows(store).length;
   for (const unproven of [open('assessment', { queue: [{ questionId: 'q1' }], index: 1, answers: [] }), open('assessment', { index: 2, answers: [{ questionId: 'q1' }] }),
-    open('retest', { index: 2, answers: undefined }), open('transfer', { queue: [], index: 0 }),
+    open('retest', { index: 2, answers: undefined }),
     // As many answers as questions, but not the answers to those questions.
     open('assessment', { index: 2, answers: [null, null] }), open('assessment', { index: 2, answers: [{}, {}] }),
     open('retest', { index: 2, answers: [{ questionId: 'q1' }, { questionId: 'other' }] }), open('transfer', { index: 2, answers: [{ questionId: 'q2' }, { questionId: 'q1' }] }),
     open('assessment', { queue: [{}, {}], index: 2, answers: [{}, {}] })]) {
+    assert.notEqual(unproven.queue.length, 0);
     writeSession(store, unproven);
     const sink = collector();
     assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [] }, sink.send)), 'GRID_LOCKED', JSON.stringify(unproven));
@@ -277,7 +278,7 @@ test('one solve at a time: the same spot continues, another spot needs the calle
   const workers = [];
   const { Worker } = await import('node:worker_threads');
   const spawn = () => { const worker = new Worker(new URL('../tools/lab-solver-worker.js', import.meta.url)); workers.push({ worker, exited: new Promise((resolve) => worker.once('exit', resolve)) }); return worker; };
-  const { service } = lab(t, { spawn });
+  const { service } = lab(t, { createWorker: spawn });
   const first = await service.spot(RIVER, () => {});
   const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
   const a = await solved(service, first.spotId, { iterations: 40 });
@@ -338,7 +339,7 @@ function silentWorker() {
 
 test('a solver that stops answering is terminated, and the solve is reported as failed', async (t) => {
   const worker = silentWorker();
-  const { service } = lab(t, { spawn: () => worker, limits: { ...LAB_LIMITS, replyMs: 40 } });
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, replyMs: 40 } });
   const spot = await service.spot(RIVER, () => {});
   assert.equal(await codeOf(service.solve({ spotId: spot.spotId })), 'LAB_FAILED');
   assert.equal(worker.terminated, 1);
@@ -352,7 +353,7 @@ test('questions waiting for the solver are bounded, and a solver that dies fails
     worker.posted.push(message);
     if (message.type === 'start') queueMicrotask(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false } }); });
   };
-  const { service } = lab(t, { spawn: () => worker, limits: { ...LAB_LIMITS, pending: 2, replyMs: 10_000 } });
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, pending: 2, replyMs: 10_000 } });
   const spot = await service.spot(RIVER, () => {});
   const started = await service.solve({ spotId: spot.spotId });
   await sleep(5);
@@ -388,7 +389,7 @@ test('closing the lab ends the worker, fails what was waiting and refuses everyt
   const { Worker } = await import('node:worker_threads');
   let exited = null;
   const spawn = () => { const worker = new Worker(new URL('../tools/lab-solver-worker.js', import.meta.url)); exited = new Promise((resolve) => worker.once('exit', resolve)); return worker; };
-  const { service } = lab(t, { spawn });
+  const { service } = lab(t, { createWorker: spawn });
   const spot = await service.spot(TURN, () => {});
   const started = await service.solve({ spotId: spot.spotId, iterations: 400 });
   const stop = codeOf(service.stop(started.solveId));
@@ -559,7 +560,7 @@ test('workers never overlap: the idle stop, a replacement and a start all wait f
     assert.equal(made.filter((other) => other.alive).length, 1, 'no second worker while one is alive');
     return worker;
   };
-  const { service } = lab(t, { spawn, limits: { ...LAB_LIMITS, idleMs: 30 } });
+  const { service } = lab(t, { createWorker: spawn, limits: { ...LAB_LIMITS, idleMs: 30 } });
   const first = await service.spot(RIVER, () => {});
   const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
   const a = await service.solve({ spotId: first.spotId });
@@ -578,7 +579,7 @@ test('workers never overlap: the idle stop, a replacement and a start all wait f
 
 test('closing the lab while a solve is still starting terminates that worker too', async (t) => {
   const worker = silentWorker();
-  const { service } = lab(t, { spawn: () => worker, limits: { ...LAB_LIMITS, replyMs: 60_000 } });
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, replyMs: 60_000 } });
   const spot = await service.spot(RIVER, () => {});
   const starting = codeOf(service.solve({ spotId: spot.spotId }));
   await sleep(10);
@@ -597,7 +598,7 @@ test('asking for more when the solver cannot take the request leaves the solve a
     if (message.type === 'start') { reply({ status: { iteration: 0, revision: 0, running: true, target: 5 } }); queueMicrotask(() => worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5, stopped: 'stopped' } })); }
     if (message.type === 'more' && answerMore) reply({ status: { iteration: 5, revision: 5, running: true, target: message.target } });
   };
-  const { service } = lab(t, { spawn: () => worker, limits: { ...LAB_LIMITS, pending: 1, replyMs: 60_000 } });
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, pending: 1, replyMs: 60_000 } });
   const spot = await service.spot(RIVER, () => {});
   const started = await service.solve({ spotId: spot.spotId, iterations: 5 });
   await sleep(5);
@@ -712,7 +713,7 @@ test('the worker\'s state machine: stopped before its first iteration it has not
 test('a solve that goes quiet past its deadline is stopped from outside, whatever is polling it', async (t) => {
   const worker = silentWorker();
   worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
-  const { service } = lab(t, { spawn: () => worker, limits: { ...LAB_LIMITS, deadlineMs: 30, runGraceMs: 30 } });
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, deadlineMs: 30, runGraceMs: 30 } });
   const spot = await service.spot(RIVER, () => {});
   const started = await service.solve({ spotId: spot.spotId });
   for (let k = 0; k < 20; k += 1) { await sleep(10); try { service.status(started.solveId); } catch { /* gone */ } }
@@ -725,7 +726,7 @@ test('the live solve can be continued however many spots were made since, and so
   let starts = [];
   worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') starts.push(message.id); };
   const answer = (id) => { worker.emit('message', { id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 5 } } }); worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5 } }); };
-  const { service } = lab(t, { spawn: () => worker, limits: { ...LAB_LIMITS, spots: 2, queued: 2, replyMs: 60_000 } });
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, spots: 2, queued: 2, replyMs: 60_000 } });
   const first = await service.spot(RIVER, () => {});
   const starting = service.solve({ spotId: first.spotId, iterations: 5 });
   await sleep(5);
@@ -858,7 +859,7 @@ test('content of the revision that stood does not leave once the solver was aske
   let hold = null;
   let clock = Date.parse('2026-12-01T00:00:00.000Z');
   const gate = async (dir, options) => { if (hold) await hold(); return labGate(dir, options); };
-  const { service } = lab(t, { store, gate, spawn: () => worker, now: () => clock });
+  const { service } = lab(t, { store, gate, createWorker: () => worker, now: () => clock });
   const spot = await service.spot(RIVER, () => {});
   const started = await service.solve({ spotId: spot.spotId, iterations: 10 });
   await sleep(5);
@@ -893,7 +894,7 @@ test('a solver whose termination cannot be confirmed stays owned: nothing is spa
     return worker;
   };
   const store = createOwnedTempDir('lab-service');
-  const service = createLabService({ storeDir: store, spawn });
+  const service = createLabService({ storeDir: store, createWorker: spawn });
   const first = await service.spot(RIVER, () => {});
   const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
   const a = await service.solve({ spotId: first.spotId });
@@ -925,7 +926,7 @@ test('a termination that throws on the spot is tried again by the next request',
     workers.push(worker);
     return worker;
   };
-  const service = createLabService({ storeDir: createOwnedTempDir('lab-service'), spawn });
+  const service = createLabService({ storeDir: createOwnedTempDir('lab-service'), createWorker: spawn });
   const first = await service.spot(RIVER, () => {});
   const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
   const a = await service.solve({ spotId: first.spotId });
@@ -935,4 +936,72 @@ test('a termination that throws on the spot is tried again by the next request',
   assert.equal((await service.solve({ spotId: second.spotId })).state, 'running');
   assert.deepEqual([workers.length, workers[0].terminated], [2, 2]);
   assert.equal(await codeOf(service.dispose()), null);
+});
+
+test('sessions written by the drill itself: an ordinary run passes, a measurement run blocks until its last answer, an empty one never blocks', async (t) => {
+  const { service, store } = lab(t);
+  const shown = async () => codeOf(service.spot(RIVER, () => {}));
+  const answerOne = async (started) => {
+    const next = await nextQuestion(store);
+    if (next.done) return false;
+    await answerQuestion(store, { action: 'fold', sessionId: started.sessionId, questionId: next.question.questionId, attemptNo: next.attemptNo });
+    return true;
+  };
+  assert.equal(await shown(), null, 'no session at all');
+  // Ordinary practice, before and after an answer.
+  const practice = await startDrill(store, { mode: 'free', seed: 'lab-1', idempotencyKey: 'lab-free' });
+  assert.equal(await shown(), null);
+  assert.equal(await answerOne(practice), true);
+  assert.equal(await shown(), null);
+  // An assessment: closed from its start to the answer to its last question.
+  const assessment = await startDrill(store, { mode: 'assessment', seed: 'lab-2', idempotencyKey: 'lab-assessment' });
+  assert.ok(assessment.queue.length >= 2, `an assessment of ${assessment.queue.length} questions`);
+  assert.equal(await shown(), 'GRID_LOCKED');
+  for (let answered = 1; answered < assessment.queue.length; answered += 1) {
+    assert.equal(await answerOne(assessment), true);
+    if (answered === 1 || answered === assessment.queue.length - 1) assert.equal(await shown(), 'GRID_LOCKED', `after ${answered} of ${assessment.queue.length}`);
+  }
+  assert.equal(await answerOne(assessment), true);
+  assert.equal((await nextQuestion(store)).done, true);
+  assert.equal(await shown(), null, 'the run the drill reports as done is done for the lab too');
+  // A measurement run with no question in it (a transfer run on a store with nothing to transfer) is done at once.
+  const fresh = lab(t);
+  const transfer = await startDrill(fresh.store, { mode: 'transfer', seed: 'lab-3', idempotencyKey: 'lab-transfer' }).catch((error) => error);
+  if (!(transfer instanceof Error) && transfer.queue.length === 0) {
+    assert.equal((await nextQuestion(fresh.store)).done, true);
+    assert.equal(await codeOf(fresh.service.spot(RIVER, () => {})), null);
+  } else {
+    // This build's transfer run has questions on a fresh store (or refuses to start): the empty case is the hand-made one.
+    writeSession(fresh.store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'transfer', queue: [], index: 0, answers: [], pending: null });
+    assert.equal(await codeOf(fresh.service.spot(RIVER, () => {})), null);
+  }
+});
+
+test('a termination that never answers does not hold the lab for ever: an exit that is seen settles it, and so does time', async () => {
+  const make = (limits) => {
+    const workers = [];
+    const spawn = () => {
+      const worker = silentWorker();
+      worker.terminate = () => { worker.terminated += 1; return new Promise(() => {}); };
+      worker.postMessage = (message) => { worker.posted.push(message); if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } })); };
+      workers.push(worker);
+      return worker;
+    };
+    return { workers, service: createLabService({ storeDir: createOwnedTempDir('lab-service'), createWorker: spawn, limits: { ...LAB_LIMITS, ...limits } }) };
+  };
+  // The exit is seen while terminate() is still pending: closing completes.
+  const seen = make({ terminateMs: 60_000 });
+  const spot = await seen.service.spot(RIVER, () => {});
+  await seen.service.solve({ spotId: spot.spotId });
+  const closing = seen.service.dispose();
+  await sleep(10);
+  seen.workers[0].emit('exit', 1);
+  assert.equal(await codeOf(closing), null);
+  // No exit and no answer: after the bound the worker counts as not confirmed gone, and closing says so.
+  const silent = make({ terminateMs: 40 });
+  const other = await silent.service.spot(RIVER, () => {});
+  await silent.service.solve({ spotId: other.spotId });
+  const before = Date.now();
+  assert.equal(await codeOf(silent.service.dispose()), 'LAB_FAILED');
+  assert.ok(Date.now() - before < 2000);
 });

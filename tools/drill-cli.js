@@ -819,7 +819,8 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
       const named = (entry) => object(entry) && typeof entry.questionId === 'string' && entry.questionId.length > 0;
       const answered = Array.isArray(session.queue) && Array.isArray(session.answers) && session.answers.length === session.index
         && session.answers.every((answer, at) => named(answer) && named(session.queue[at]) && answer.questionId === session.queue[at].questionId);
-      if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && session.queue.length > 0)) {
+      // (A run with no questions at all, which the drill itself reports as done, is finished the moment it starts.)
+      if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered)) {
         throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
       }
       const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue) && answered

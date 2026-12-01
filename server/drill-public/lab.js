@@ -16,62 +16,67 @@ const GATE_MS = 30_000;
  * The page's state machine, without a DOM. `api(path, { method, body })`
  * resolves to the response body with `ok` (false with `code` on failure).
  * `onState(state)` is called after every change.
+ *
+ * Four rules keep what is on screen true, whatever order answers come back in:
+ *   1. Making a spot and starting, continuing or replacing a solve happen one at
+ *      a time (`busy`), from the click to the service's answer.
+ *   2. The solve's state comes from the answer to a start and from the progress
+ *      poll, never from an answer that carries content.
+ *   3. An answer with content is put on screen only if the spot, the solve and
+ *      the revision it was asked of are still the ones on screen, the solve is
+ *      standing still, and nothing was selected since (`turn`).
+ *   4. The poll follows the solve on screen until another spot takes its place
+ *      or the solve is gone; picking, listing or failing to make something else
+ *      does not end it.
  */
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id) }) {
-  const state = { mode: 'spot', presets: null, spot: null, solve: null, node: null, path: [], steps: [], view: 'strategy', detail: null,
+  const state = { mode: 'spot', presets: null, spot: null, solve: null, starting: false, node: null, path: [], steps: [], view: 'strategy', detail: null,
     question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
-    notice: '', error: null, lost: false, locked: false, occupied: null, busy: false, retry: null };
-  // Counters decide whether an answer still belongs on screen.
-  //   generation  the spot: an answer for a spot that was cleared or replaced is dropped
-  //   epoch       what is shown of it: it moves whenever the solve, the mode or the selection moves on, so of two
-  //               content requests the later one wins, whatever order their answers come back in
-  //   starting    the one request to start or continue the solve that may still report (a tab change does not
-  //               drop it: the solve it started must be polled whatever is on screen)
-  //   polling     the one progress poll that may still report
-  //   detailing   the one class picked in a trainer answer
-  let generation = 0;
-  let epoch = 0;
-  let starting = 0;
+    notice: '', error: null, lost: false, locked: false, occupied: null, busy: false, retry: null, retryContent: null };
+  let turn = 0;          // moves with every selection: of two content requests, the later one is shown
+  let detailing = 0;     // the class picked last in a trainer answer
+  let listing = 0;       // the hand asked for last
+  let released = 0;      // content answers received: a gate check that one of them overtook is void
+  let locks = 0;         // times a measurement run took the content off the screen
   let polling = 0;
-  let detailing = 0;
   let poller = null;
   let disposed = false;
-  // The solve this page last started: the one it may ask the service to replace. Never shown by itself.
+  // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   const emit = () => { if (!disposed) onState(state); };
-  // A retry of a content request belongs to what was on screen and goes with it; a retry of making a spot or
-  // starting its solve stays until that is tried again or another spot is made (a tab change does not drop it).
-  let retryStays = false;
-  const dropRetry = () => { state.retry = null; retryStays = false; };
-  const advance = () => { epoch += 1; detailing += 1; state.grading = false; if (!retryStays) state.retry = null; };
-  // A request that can simply be made again keeps `again` for the retry button; anything else is a failure.
-  const refused = (code, again) => {
-    if (!retryable(code)) { fail(code); return; }
-    state.error = code;
-    state.retry = again;
-    retryStays = true;
-    emit();
-  };
+  const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null };
+  // A selection: content asked for before it is no longer wanted.
+  const select = () => { turn += 1; detailing += 1; state.grading = false; state.retryContent = null; };
   const unwatch = () => { polling += 1; if (poller) { clearTimer(poller); poller = null; } };
   const fail = (code) => {
     state.error = code;
     if (hidesContent(code)) clearContent(true);
     if (serviceLost(code)) state.lost = true;
-    if (code === 'LAB_NOT_FOUND') { unwatch(); Object.assign(state, { solve: null, node: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null }); }
+    if (code === 'LAB_NOT_FOUND') { unwatch(); select(); Object.assign(state, { ...NO_CONTENT, solve: null, starting: false }); }
     emit();
   };
   function clearContent(locked) {
-    generation += 1;
-    starting += 1;
-    dropRetry();
-    advance();
+    if (locked) locks += 1;
+    select();
     unwatch();
-    Object.assign(state, { spot: null, solve: null, node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null,
-      feedbackRows: null, mine: null, occupied: null, locked });
+    Object.assign(state, { ...NO_CONTENT, spot: null, solve: null, starting: false, occupied: null, retry: null, locked });
   }
   async function call(path, options) {
     try { return await api(path, options); } catch { return { ok: false, code: 'CONNECTION' }; }
   }
+  // Rule 1. `run` makes the change; nothing else of its kind starts until it has its answer.
+  async function oneAtATime(run) {
+    if (state.busy || disposed) return;
+    Object.assign(state, { busy: true, retry: null, error: null, occupied: null });
+    emit();
+    try { await run(); } finally { state.busy = false; emit(); }
+  }
+  // A change the service was too busy for keeps `again` for the retry button until it is made or another one starts.
+  const refused = (code, again) => {
+    if (!retryable(code)) { fail(code); return; }
+    state.error = code;
+    state.retry = again;
+  };
 
   async function start() {
     const presets = await call('/api/lab/presets');
@@ -80,72 +85,78 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
   }
 
-  /** Makes a preset spot and solves it. `form` holds the preset fields; `board` null draws a random one. */
-  async function build(form) {
-    if (state.busy) return;
-    const mine = (generation += 1);
-    dropRetry();
-    advance();
+  // A new spot takes the screen: nothing of the one before it stays, and its solve is no longer followed.
+  function install(spot) {
+    select();
     unwatch();
-    Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, question: null, feedback: null, feedbackDetail: null,
-      feedbackRows: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
-    emit();
-    const made = await call('/api/lab/spot', { method: 'POST', body: form });
-    state.busy = false;
-    if (mine !== generation) { emit(); return; }
-    if (!made.ok) { state.notice = ''; refused(made.code, () => build(form)); return; }
-    state.spot = { spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form };
-    await solve();
+    Object.assign(state, { ...NO_CONTENT, spot, solve: null, starting: false, locked: false, notice: '' });
   }
-
-  /** Starts (or continues) the solve of the current spot. `replace` names another tab's solve the user agreed to close. */
-  async function solve({ iterations, replace } = {}) {
-    if (!state.spot) return;
-    const mine = generation;
-    const ticket = (starting += 1);
-    // Whatever was asked of the solve as it stood is no longer wanted: its answers and its poll are dropped.
-    dropRetry();
-    advance();
-    unwatch();
-    // A solve of another spot is never shown under this one, not even while this one's is being started.
-    if (state.solve && state.solve.spotId !== state.spot.spotId) state.solve = null;
-    state.notice = '풀이를 시작합니다.';
-    state.error = null;
-    state.occupied = null;
+  /** Makes a preset spot and solves it. `form` holds the preset fields; `board` null draws a random one. */
+  function build(form) {
+    return oneAtATime(async () => {
+      state.notice = '스팟을 만들고 있습니다.';
+      emit();
+      const seen = locks;
+      const made = await call('/api/lab/spot', { method: 'POST', body: form });
+      state.notice = '';
+      // A measurement run was found open while this was on its way: what was asked before that is not shown.
+      if (locks !== seen) return;
+      if (!made.ok) { refused(made.code, () => build(form)); return; }
+      released += 1;
+      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form });
+      await begin({});
+    });
+  }
+  // Starts, continues or replaces the solve of the spot on screen; runs inside `oneAtATime`.
+  async function begin({ iterations, replace }) {
+    const spotId = state.spot.spotId;
+    // While the solve is asked to move, nothing of the revision that stood is shown or asked for.
+    select();
+    Object.assign(state, { ...NO_CONTENT, starting: true, notice: '풀이를 시작합니다.' });
     emit();
     const named = replace ?? ownSolveId;
-    const started = await call('/api/lab/solve', { method: 'POST', body: { spotId: state.spot.spotId, ...(iterations ? { iterations } : {}), ...(named ? { replace: named } : {}) } });
-    if (mine !== generation || ticket !== starting) return;
+    const started = await call('/api/lab/solve', { method: 'POST', body: { spotId, ...(iterations ? { iterations } : {}), ...(named ? { replace: named } : {}) } });
+    state.starting = false;
+    state.notice = '';
+    // The solve is this page's from the moment the service says so, whatever the screen shows by now.
+    if (started.ok) ownSolveId = started.solve.solveId;
+    if (state.spot?.spotId !== spotId) return;
     if (!started.ok) {
-      state.notice = '';
-      if (started.code === 'LAB_OCCUPIED') { state.occupied = started.solve ?? {}; state.error = null; emit(); return; }
-      refused(started.code, () => solve({ iterations, replace }));
+      if (started.code === 'LAB_OCCUPIED') state.occupied = started.solve ?? {};
+      else refused(started.code, () => solve({ iterations, replace }));
+      // A solve that could not be continued is still what it was: show it again.
+      if (state.solve) { emit(); await show(); }
       return;
     }
-    ownSolveId = started.solve.solveId;
-    Object.assign(state, { solve: started.solve, node: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
+    state.solve = started.solve;
     emit();
-    watch();
+    if (started.solve.state === 'running') watch();
+    else await show();
+  }
+  /** Starts the solve of the spot on screen again: after a refusal, or to take another tab's place (`replace`). */
+  function solve(options = {}) {
+    if (!state.spot) return Promise.resolve();
+    return oneAtATime(() => begin(options));
   }
 
-  // Asks for progress one second after the last answer came back (a request can take seconds on some hosts). A poll
-  // that fails is tried again a few times before the solve is given up: one lost request must not end the watch.
+  // Rule 4. Asks for progress one second after the last answer came back (a request can take seconds on some
+  // hosts). One lost request does not end the watch; after several in a row the user is offered to look again.
   function watch(failures = 0) {
     unwatch();
-    const mine = generation;
     const ticket = polling;
-    const current = () => mine === generation && ticket === polling && state.solve;
+    const id = state.solve.solveId;
+    const current = () => ticket === polling && state.solve?.solveId === id;
     poller = setTimer(async () => {
       poller = null;
       if (!current()) return;
-      const progress = await call(`/api/lab/solve?id=${state.solve.solveId}`);
+      const progress = await call(`/api/lab/solve?id=${id}`);
       if (!current()) return;
       if (!progress.ok) {
-        const final = progress.code === 'LAB_NOT_FOUND' || progress.code === 'UNAUTHORIZED' || progress.code === 'FORBIDDEN' || hidesContent(progress.code) || failures + 1 >= POLL_TRIES;
-        if (final) { fail(progress.code); return; }
+        if (progress.code === 'LAB_NOT_FOUND' || progress.code === 'UNAUTHORIZED' || progress.code === 'FORBIDDEN' || hidesContent(progress.code)) { fail(progress.code); return; }
         state.error = progress.code;
+        if (failures + 1 >= POLL_TRIES) state.retry = async () => { if (state.solve?.solveId === id) watch(); };
         emit();
-        watch(failures + 1);
+        if (failures + 1 < POLL_TRIES) watch(failures + 1);
         return;
       }
       state.solve = progress.solve;
@@ -153,54 +164,60 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (failures) state.error = null;
       emit();
       if (progress.solve.state === 'running') { watch(); return; }
-      if (progress.solve.state === 'done') await solved();
+      if (progress.solve.state === 'done') await show();
     }, POLL_MS);
   }
 
   // A solve can be read once it stands still with at least one iteration behind it.
-  // It must also be the solve of the spot on screen.
-  const readable = () => state.solve?.state === 'done' && (state.solve.iteration ?? 0) >= 1 && state.solve.spotId === state.spot?.spotId;
-  async function solved() {
-    if (!readable()) { state.notice = state.solve?.state === 'done' ? LAB_NOTHING_SOLVED_KO : ''; emit(); return; }
-    if (state.mode === 'trainer' && !state.spot.hero) { await deal(); return; }
-    if (state.spot.hero) { await compare(); return; }
-    await go([], []);
+  const readable = () => !state.starting && state.solve?.state === 'done' && (state.solve.iteration ?? 0) >= 1 && state.solve.spotId === state.spot?.spotId;
+  // A played hand's spot belongs to the "my hands" tab, a preset spot to the other two.
+  const visible = () => Boolean(state.spot) && (state.spot.hero ? state.mode === 'mine' : state.mode !== 'mine');
+  // Puts on screen what the tab shows of a solve that stands still.
+  async function show() {
+    if (!state.solve || state.solve.state !== 'done') return;
+    if (!readable()) { state.notice = LAB_NOTHING_SOLVED_KO; emit(); return; }
+    if (!visible()) return;
+    if (state.spot.hero) { if (!state.mine) await compare(); return; }
+    if (state.mode === 'trainer') { if (!state.question) await deal(); return; }
+    if (!state.node) await go([], []);
   }
 
-  const contentBody = (extra) => ({ solveId: state.solve.solveId, revision: state.solve.revision, ...extra });
   /**
-   * A content request. Its answer is dropped when the spot or what is shown of it has moved on since it was sent.
-   * A solve that moved on is polled and read again from its new revision; a failure that says "try again" keeps
-   * `again` for the retry button.
+   * A content request (rule 3). `body` names the solve and the revision it reads. The answer is dropped when the
+   * screen has moved on; `valid()` adds the request's own condition and is asked before anything is changed. A solve
+   * that moved on is polled and read again; a failure that says "try again" keeps `again` for the retry button.
    */
-  async function content(route, body, again) {
-    const mine = generation;
-    const asked = epoch;
+  async function content(route, body, { again = null, valid = () => true } = {}) {
+    const asked = { spotId: state.spot.spotId, turn };
     const answer = await call(route, { method: 'POST', body });
-    if (mine !== generation || asked !== epoch) return null;
+    const still = state.spot?.spotId === asked.spotId && turn === asked.turn && readable() && state.solve.solveId === body.solveId
+      && state.solve.revision === body.revision && valid();
+    if (!still) return null;
     if (!answer.ok) {
       if (answer.code === 'LAB_STALE' || answer.code === 'LAB_NOT_READY') {
-        // What is on screen was read from a revision that is gone: a question from it cannot be answered any more.
-        Object.assign(state, { error: answer.code, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
+        // What is on screen was read from a revision that is gone: the service is asked where the solve stands.
+        select();
+        Object.assign(state, { ...NO_CONTENT, error: answer.code });
         emit();
         watch();
         return null;
       }
-      if (retryable(answer.code)) { state.error = answer.code; state.retry = again ?? null; retryStays = false; state.grading = false; emit(); return null; }
       state.grading = false;
+      if (retryable(answer.code)) { state.error = answer.code; state.retryContent = again; emit(); return null; }
       fail(answer.code);
       return null;
     }
-    state.error = null;
-    dropRetry();
-    if (answer.solve?.solveId === state.solve?.solveId) state.solve = answer.solve;
+    released += 1;
+    state.retryContent = null;
+    if (!state.retry) state.error = null;
     return answer;
   }
-  /** Makes the request that last failed with "try again" once more. */
+  const reading = (extra) => ({ solveId: state.solve.solveId, revision: state.solve.revision, ...extra });
+  /** Makes the request that last failed with "try again" once more: a change first, then a content request. */
   function retry() {
-    const again = state.retry;
-    if (!again) return;
-    dropRetry();
+    const again = state.retry ?? state.retryContent;
+    if (!again || state.busy) return;
+    if (state.retry) state.retry = null; else state.retryContent = null;
     state.error = null;
     emit();
     void again();
@@ -208,29 +225,31 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
   async function go(path, steps, detail = null) {
-    if (!readable()) return;
-    advance();
-    const answer = await content('/api/lab/node', contentBody({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail));
+    if (!readable() || !visible() || state.mode === 'trainer') return;
+    select();
+    const answer = await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), { again: () => go(path, steps, detail) });
     if (!answer) return;
     Object.assign(state, { node: answer.node, path, steps, detail });
     emit();
   }
-  const descend = (index) => go([...state.path, index], [...state.steps, actionLabel(state.node.actions[index], state.node)]);
-  const dealCard = (card) => go([...state.path, card], [...state.steps, `${card} 딜`]);
+  // A click on a node that has just left the screen goes nowhere.
+  const descend = (index) => (state.node?.actions?.[index] ? go([...state.path, index], [...state.steps, actionLabel(state.node.actions[index], state.node)]) : Promise.resolve());
+  const dealCard = (card) => (state.node ? go([...state.path, card], [...state.steps, `${card} 딜`]) : Promise.resolve());
   const back = (length) => go(state.path.slice(0, length), state.steps.slice(0, length));
-  const select = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
+  const pickClass = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
   function setView(view) { state.view = view; emit(); }
 
   /** A new training question from the solved spot. It remembers the solve and the revision it was dealt from. */
   async function deal() {
-    if (!readable()) return;
-    advance();
+    if (!readable() || !visible() || state.spot.hero || state.mode !== 'trainer') return;
+    select();
     // The question on screen is over the moment the next one is asked for: it can no longer be answered.
     Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
     emit();
-    const answer = await content('/api/lab/deal', contentBody(state.side === null ? {} : { side: state.side }), () => deal());
+    const body = reading(state.side === null ? {} : { side: state.side });
+    const answer = await content('/api/lab/deal', body, { again: () => deal() });
     if (!answer) return;
-    Object.assign(state, { question: { ...answer.question, solveId: answer.solve.solveId, revision: answer.solve.revision }, node: null, path: [], steps: [] });
+    Object.assign(state, { question: { ...answer.question, solveId: body.solveId, revision: body.revision } });
     emit();
   }
   /** Answers the open question, once: the action is graded against the very revision the question was dealt from. */
@@ -240,12 +259,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.grading = true;
     emit();
     const graded = await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
-      hand: question.hand, action: index }, () => answer(index));
-    if (!graded || state.question !== question) return;
+      hand: question.hand, action: index }, { again: () => answer(index), valid: () => state.question === question });
+    if (!graded) return;
     state.grading = false;
     state.feedback = graded.grade;
     state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
-      converged: graded.solve?.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
+      converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
     emit();
   }
   /** The combos of one hand class at the node of the answered question (the feedback's own node, not the browser's). */
@@ -253,91 +272,96 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const question = state.question;
     const feedback = state.feedback;
     if (!question || !feedback) return;
-    // The class picked last is the one shown, whichever answer comes back last.
+    // The class clicked last is the one shown, whichever answer comes back last, and whatever that answer says.
     const ticket = (detailing += 1);
     if (cls === state.feedbackDetail) { Object.assign(state, { feedbackDetail: null, feedbackRows: null }); emit(); return; }
     const answered = await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
-      () => selectFeedback(cls));
-    if (!answered || ticket !== detailing || state.feedback !== feedback) return;
+      { again: () => selectFeedback(cls), valid: () => ticket === detailing && state.feedback === feedback });
+    if (!answered) return;
     Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null });
     emit();
   }
 
-  /** The host's decisions of a played hand. */
+  /** The host's decisions of a played hand. The spot and the solve on screen are left as they are. */
   async function openHand(gameId, handNo) {
-    const mine = (generation += 1);
-    dropRetry();
-    advance();
-    Object.assign(state, { mode: 'mine', hand: null, error: null, notice: '핸드를 읽고 있습니다.' });
+    const ticket = (listing += 1);
+    select();
+    Object.assign(state, { mode: 'mine', hand: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, notice: '핸드를 읽고 있습니다.' });
     emit();
     const list = await call(`/api/lab/hand?game=${encodeURIComponent(gameId)}&hand=${handNo}`);
-    if (mine !== generation) return;
+    if (ticket !== listing) return;
     state.notice = '';
     if (!list.ok) { fail(list.code); return; }
     state.hand = { gameId, handNo, bigBlind: list.bigBlind ?? null, decisions: list.decisions, picked: null, refused: null };
     emit();
+    await show();
   }
   /** Builds and solves the spot of one played decision, then compares what the host did with the solution. */
-  async function pick(decisionId, tree = 'standard') {
-    if (!state.hand || state.busy) return;
-    const mine = (generation += 1);
-    dropRetry();
-    advance();
-    unwatch();
-    Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
-    state.hand.picked = decisionId;
-    emit();
-    const made = await call('/api/lab/hand-spot', { method: 'POST', body: { gameId: state.hand.gameId, handNo: state.hand.handNo, decisionId, tree } });
-    state.busy = false;
-    if (mine !== generation) { emit(); return; }
-    if (!made.ok) { state.notice = ''; refused(made.code, () => pick(decisionId, tree)); return; }
-    if (!made.eligible) { state.notice = ''; state.error = null; state.hand.refused = made.reason; emit(); return; }
-    state.spot = { spotId: made.spotId, spec: made.spec, context: made.context, hero: made.hero };
-    await solve();
+  function pick(decisionId, tree = 'standard') {
+    if (!state.hand) return Promise.resolve();
+    const hand = state.hand;
+    return oneAtATime(async () => {
+      Object.assign(hand, { picked: decisionId, refused: null });
+      state.notice = '스팟을 만들고 있습니다.';
+      emit();
+      const seen = locks;
+      const made = await call('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree } });
+      state.notice = '';
+      if (locks !== seen) return;
+      if (!made.ok) { refused(made.code, () => pick(decisionId, tree)); return; }
+      if (!made.eligible) { hand.refused = made.reason; return; }
+      released += 1;
+      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: made.hero });
+      await begin({});
+    });
   }
   async function compare() {
-    if (!readable()) return;
-    advance();
+    if (!readable() || !visible() || !state.spot.hero) return;
+    select();
     const hero = state.spot.hero;
-    const graded = await content('/api/lab/grade', contentBody({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => compare());
+    const graded = await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), { again: () => compare() });
     if (!graded) return;
-    const steps = hero.line.map((step) => stepLabel(step));
-    Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps, detail: null });
+    Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null });
     emit();
   }
 
   function setMode(mode) {
     if (mode === state.mode) return;
-    advance();
+    select();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
     emit();
-    if (mode === 'trainer' && readable() && !state.spot?.hero) void deal();
-    if (mode === 'spot' && readable() && !state.node) void go([], []);
+    void show();
   }
   function setSide(side) { state.side = side; emit(); }
 
-  async function more() {
-    if (!state.solve || state.solve.state !== 'done') return;
+  function more() {
+    if (!state.solve || state.solve.state !== 'done' || !state.spot) return Promise.resolve();
     // A solve that never iterated goes on to the default target; any other one to about twice what it has done.
-    if ((state.solve.iteration ?? 0) < 1) { await solve(); return; }
-    await solve({ iterations: Math.min(state.presets?.limits?.maxIterations ?? 1000, Math.max(state.solve.iteration * 2, state.solve.target + 100)) });
+    const iterations = (state.solve.iteration ?? 0) < 1 ? undefined
+      : Math.min(state.presets?.limits?.maxIterations ?? 1000, Math.max(state.solve.iteration * 2, state.solve.target + 100));
+    return oneAtATime(() => begin({ iterations }));
   }
   async function stop() {
     if (!state.solve || state.solve.state !== 'running') return;
-    const stopped = await call('/api/lab/stop', { method: 'POST', body: { solveId: state.solve.solveId } });
-    if (!stopped.ok) fail(stopped.code);
+    const id = state.solve.solveId;
+    const stopped = await call('/api/lab/stop', { method: 'POST', body: { solveId: id } });
+    // The answer is about the solve that was stopped: if another one is on screen by now it says nothing.
+    if (!stopped.ok && state.solve?.solveId === id) fail(stopped.code);
   }
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   async function checkGate() {
     if (!state.spot && !state.node && !state.question) return;
+    const seen = released;
     const gate = await call('/api/lab/gate');
+    // Content that was let through since the question was asked is the newer answer to it.
+    if (released !== seen) return;
     if (gate.ok && gate.locked) fail(gate.code ?? 'GRID_LOCKED');
     else if (!gate.ok && serviceLost(gate.code)) fail(gate.code);
   }
 
-  return { state, start, build, solve, go, descend, dealCard, back, select, setView, deal, answer, selectFeedback, retry, openHand, pick, setMode, setSide,
-    more, stop, checkGate,
-    dispose() { disposed = true; generation += 1; epoch += 1; starting += 1; unwatch(); } };
+  return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retry, openHand, pick, setMode,
+    setSide, more, stop, checkGate,
+    dispose() { disposed = true; select(); listing += 1; unwatch(); } };
 }
 
 // ---- the page ------------------------------------------------------------------------------------------------
@@ -558,9 +582,9 @@ function mountLab({ doc = document, location = window.location, history = window
     $('spot-form').hidden = state.mode === 'mine' || !state.presets;
     $('f-side-field').hidden = state.mode !== 'trainer';
     $('spot-submit').textContent = state.mode === 'trainer' ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
-    $('spot-submit').disabled = state.busy || state.solve?.state === 'running';
+    $('spot-submit').disabled = state.busy;
     status.textContent = state.error ? labError(state.error) : state.notice;
-    $('lab-retry').hidden = !state.retry;
+    $('lab-retry').hidden = !(state.retry || state.retryContent) || state.busy;
     $('lab-lost').hidden = !state.lost;
     // The solve's progress.
     const solve = state.solve;
@@ -568,7 +592,9 @@ function mountLab({ doc = document, location = window.location, history = window
     $('solve-line').textContent = solve ? solveLine(solve) : '';
     $('solve-note').textContent = solve ? EXPLOITABILITY_NOTE_KO : '';
     $('solve-stop').hidden = solve?.state !== 'running';
-    $('solve-more').hidden = solve?.state !== 'done' || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
+    $('solve-more').hidden = solve?.state !== 'done' || state.starting || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
+    $('solve-more').disabled = state.busy;
+    $('occupied-replace').disabled = state.busy;
     $('occupied').hidden = !state.occupied;
     // Played hand: its decisions.
     const handBox = $('hand-panel');
@@ -597,6 +623,11 @@ function mountLab({ doc = document, location = window.location, history = window
     lab.replaceChildren();
     if (state.locked) { lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn')); return; }
     if (!state.spot) { lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted')); return; }
+    // A played hand's spot is shown on its own tab, a preset spot on the other two.
+    if (Boolean(state.spot.hero) !== (state.mode === 'mine')) {
+      lab.append(el('p', state.spot.hero ? '지금 풀어 둔 것은 플레이한 핸드의 스팟입니다. "내 핸드" 탭에서 봅니다.' : state.hand ? '위에서 결정을 고르면 그 스팟을 풉니다. 지금 풀어 둔 프리셋 스팟은 "스팟 풀이"·"트레이너" 탭에 있습니다.' : '', 'ui-muted'));
+      return;
+    }
     const summary = el('div', null, 'lab-summary ui-card');
     summary.append(cards(state.spot.spec.board));
     for (const line of spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));

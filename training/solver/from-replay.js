@@ -442,7 +442,9 @@ export function replayDecisions(replay, chartOf, { trace = null } = {}) {
   const rows = [];
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
-  const last = host.length ? replayPrefix(replay, host[host.length - 1].decisionId) : null;
+  // The longest prefix that can be cut at all (a damaged last row does not cost the rows before it their one replay).
+  let last = null;
+  for (let k = host.length - 1; k >= 0 && !last; k -= 1) last = replayPrefix(replay, host[k].decisionId);
   if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace) });
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;

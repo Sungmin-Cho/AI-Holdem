@@ -184,7 +184,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   // first lab request, so a listener nobody opens the lab on has no worker and no timer.
   // The lab is on when it was asked for and this listener really serves its page: the capability, the routes and the
   // assets are one switch.
-  const labOffered = labEnabled && LAB_REQUIRED.every((url) => assets.has(url) && fs.existsSync(path.join(ROOT, assets.get(url)[0])));
+  const isFile = (file) => { try { return fs.statSync(path.join(ROOT, file)).isFile(); } catch { return false; } };
+  const labOffered = labEnabled && LAB_REQUIRED.every((url) => assets.has(url) && isFile(assets.get(url)[0]));
   let lab = labService ?? null;
   let disposed = false;
   const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),

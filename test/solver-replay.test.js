@@ -627,6 +627,12 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   const trace = { replays: 0 };
   assert.equal(replayDecisions(replay, chartOf, { trace }).length, decisionsOf(replay).length);
   assert.equal(trace.replays, 1);
+  // A last row too damaged to be cut at (no street) does not cost the rows before it their one replay.
+  const damaged = structuredClone(replay);
+  damaged.actions.push({ playerId: 'user', action: 'check', decisionId: 'd-1-river-999' });
+  const second = { replays: 0 };
+  assert.deepEqual(replayDecisions(damaged, chartOf, { trace: second }).map((row) => row.eligible), decisionsOf(replay).map((row) => row.eligible));
+  assert.equal(second.replays, 1);
   const started = performance.now();
   for (let k = 0; k < 5; k += 1) decisionsOf(replay);
   const each = (performance.now() - started) / 5;

@@ -163,7 +163,7 @@ function harness(routes) {
     return value;
   };
   let nextTimer = 0;
-  const controller = createLabController({ api, onState: (state) => states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry) })),
+  const controller = createLabController({ api, onState: (state) => states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry), retryContent: Boolean(state.retryContent) })),
     setTimer: (fn) => { nextTimer += 1; timers.push([nextTimer, fn]); return nextTimer; }, clearTimer: (id) => { const at = timers.findIndex(([timer]) => timer === id); if (at >= 0) timers.splice(at, 1); } });
   // Runs the oldest timer that was not cleared.
   const tick = async () => { const next = timers.shift(); if (next) await next[1](); };
@@ -402,7 +402,7 @@ test('of two nodes asked for, the one asked for last is shown, whichever answer 
   slow.resolve();
   await late;
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual([h2.controller.state.node, h2.controller.state.question !== null], [null, true]);
+  assert.deepEqual([h2.controller.state.node.tag, h2.controller.state.question !== null], ['root', true], 'the late node is dropped; the place in the tree is kept for the way back');
 });
 
 test('a class picked in a trainer answer shows the combos of the answered node, not of the browser\'s', async () => {
@@ -461,12 +461,12 @@ test('a request the service was too busy for can be made again', async () => {
   await h.controller.start();
   await h.controller.build({});
   await h.tick();
-  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retry, h.controller.state.node, h.timers.length], ['LOCKED', 'function', null, 0],
+  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retryContent, h.controller.state.node, h.timers.length], ['LOCKED', 'function', null, 0],
     'the poll is over: the retry is the only way on');
   busy = false;
   h.controller.retry();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual([h.controller.state.error, h.controller.state.retry, h.controller.state.node !== null], [null, null, true]);
+  assert.deepEqual([h.controller.state.error, h.controller.state.retryContent, h.controller.state.node !== null], [null, null, true]);
   h.controller.retry();
   assert.equal(h.requests.filter((request) => request.path === '/api/lab/node').length, 2, 'nothing to retry any more');
 });
@@ -536,13 +536,20 @@ test('one failed progress request does not end the watch; a solve that is gone d
   assert.deepEqual([h.controller.state.error, h.timers.length], ['LOCKED', 1]);
   await h.tick();
   assert.deepEqual([h.controller.state.error, h.controller.state.solve.state, h.controller.state.node !== null], [null, 'done', true]);
-  // Five in a row is the end of it.
-  const h2 = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => (path.includes('?') ? new Error('network') : { ok: true, solve: running }) });
+  // After five in a row the page stops asking by itself and offers to look again; the solve is not written off.
+  let down = true;
+  const h2 = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/node': { ok: true, node: ROOT, solve: done },
+    '/api/lab/solve': (body, path) => (path.includes('?') ? (down ? new Error('network') : { ok: true, solve: done }) : { ok: true, solve: running }) });
   await h2.controller.start();
   await h2.controller.build({});
-  for (let k = 0; k < 4; k += 1) { await h2.tick(); assert.deepEqual([h2.controller.state.lost, h2.timers.length], [false, 1], `failure ${k + 1}`); }
+  for (let k = 0; k < 4; k += 1) { await h2.tick(); assert.deepEqual([h2.controller.state.lost, h2.timers.length, h2.controller.state.retry], [false, 1, null], `failure ${k + 1}`); }
   await h2.tick();
-  assert.deepEqual([h2.controller.state.error, h2.controller.state.lost, h2.timers.length], ['CONNECTION', true, 0]);
+  assert.deepEqual([h2.controller.state.error, h2.controller.state.solve.state, typeof h2.controller.state.retry, h2.timers.length, h2.controller.state.busy], ['CONNECTION', 'running', 'function', 0, false]);
+  down = false;
+  h2.controller.retry();
+  assert.equal(h2.timers.length, 1, 'looking again');
+  await h2.tick();
+  assert.deepEqual([h2.controller.state.error, h2.controller.state.solve.state, h2.controller.state.node !== null, h2.controller.state.retry], [null, 'done', true, null]);
 });
 
 test('the question on screen is over once the next one is asked for: no second answer, and a late grade blocks nothing', async () => {
@@ -611,7 +618,7 @@ test('a sampler that came up empty is asked again by the user, not in a loop; a 
   h.controller.setMode('trainer');
   await h.controller.build({});
   await h.tick();
-  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retry, h.timers.length], ['LAB_NO_QUESTION', 'function', 0], 'no poll, no automatic deal');
+  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retryContent, h.timers.length], ['LAB_NO_QUESTION', 'function', 0], 'no poll, no automatic deal');
   empty = false;
   h.controller.retry();
   await new Promise((resolve) => setImmediate(resolve));
@@ -650,4 +657,230 @@ test('a spot request that comes back after the content was taken off the screen 
   slow.resolve(SPOT);
   await first;
   assert.deepEqual([h.controller.state.busy, h.states.at(-1).busy, h.controller.state.spot], [false, false, null], 'the last state painted has the form enabled again');
+});
+
+// ---- round six: one change at a time, content by identity, a poll that outlives everything but its solve ---------------
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const HERO = { side: 1, hand: ['As', 'Kd'], line: [{ player: 0, kind: 'check' }], chosen: { player: 1, kind: 'bet', to: 6.66 }, path: [0], action: 2 };
+const HAND = { ok: true, gameId: 'g', handNo: 3, bigBlind: 50, decisions: [{ decisionId: 'd1', street: 'turn', action: 'raise', amount: 333, eligible: true, reason: null }, { decisionId: 'd2', street: 'river', action: 'check', amount: 0, eligible: true, reason: null }] };
+
+test('two submissions and two presses of "more" are one request each: a second change waits for the first one\'s answer', async () => {
+  const first = deferred();
+  const starts = [];
+  const h = harness({ '/api/lab/presets': { ok: true, limits: { maxIterations: 1000 } }, '/api/lab/spot': SPOT, '/api/lab/node': { ok: true, node: ROOT, solve: done },
+    '/api/lab/solve': (body, path) => { if (path.includes('?')) return { ok: true, solve: done }; starts.push(body); return starts.length === 1 ? first.promise : { ok: true, solve: { ...running, target: 500 } }; } });
+  await h.controller.start();
+  const a = h.controller.build({ seated: 6 });
+  await flush();
+  assert.deepEqual([h.controller.state.busy, h.controller.state.starting], [true, true], 'busy from the click to the service\'s answer');
+  await h.controller.build({ seated: 7 });
+  await h.controller.more();
+  assert.deepEqual([h.requests.filter((request) => request.path === '/api/lab/spot').length, starts.length], [1, 1], 'nothing else was sent meanwhile');
+  first.resolve({ ok: true, solve: running });
+  await a;
+  assert.deepEqual([h.controller.state.busy, h.controller.state.solve.state, h.timers.length], [false, 'running', 1]);
+  await h.tick();
+  assert.ok(h.controller.state.node);
+  const once = h.controller.more();
+  const twice = h.controller.more();
+  await Promise.all([once, twice]);
+  assert.equal(starts.length, 2, 'one continuation');
+  assert.deepEqual(starts[1], { spotId: SPOT.spotId, iterations: 400, replace: done.solveId }, 'and it names the solve this page started');
+  assert.deepEqual([h.controller.state.solve.state, h.timers.length], ['running', 1]);
+});
+
+test('once the solve is asked to go on, nothing of the revision that stood is shown, asked for or let back in', async () => {
+  const slowNode = deferred();
+  const ack = deferred();
+  let nodes = 0;
+  const h = harness({ '/api/lab/presets': { ok: true, limits: { maxIterations: 1000 } }, '/api/lab/spot': SPOT,
+    '/api/lab/node': (body) => { nodes += 1; return body.path.length ? slowNode.promise : { ok: true, node: ROOT, solve: done }; },
+    '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: done } : body.iterations ? ack.promise : { ok: true, solve: running }) });
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  // A node is asked for at revision 60 and is slow; "more" is pressed; the service answers "more" first.
+  const late = h.controller.descend(1);
+  const continuing = h.controller.more();
+  await flush();
+  assert.deepEqual([h.controller.state.node, h.controller.state.starting], [null, true], 'the old content left the screen with the request');
+  await h.controller.go([], []);
+  await h.controller.descend(0);
+  await h.controller.dealCard('7h');
+  assert.equal(nodes, 2, 'nothing can be asked of a solve that is being continued');
+  ack.resolve({ ok: true, solve: { ...running, iteration: 60, revision: 60, target: 400 } });
+  await continuing;
+  slowNode.resolve({ ok: true, node: { ...ROOT, tag: 'old' }, solve: done });
+  await late;
+  assert.deepEqual([h.controller.state.solve.state, h.controller.state.solve.target, h.controller.state.node, h.timers.length], ['running', 400, null, 1],
+    'the late answer neither shows its node nor sets the solve back to "done"');
+});
+
+test('a played hand\'s comparison leaves the screen when its solve is continued', async () => {
+  const ack = deferred();
+  const h = harness({ '/api/lab/presets': { ok: true, limits: { maxIterations: 1000 }, replay: true }, '/api/lab/hand': HAND, '/api/lab/hand-spot': { ok: true, eligible: true, ...SPOT, hero: HERO },
+    '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: done } : body.iterations ? ack.promise : { ok: true, solve: running }),
+    '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }) });
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  await h.controller.pick('d1', 'light');
+  await h.tick();
+  assert.ok(h.controller.state.mine);
+  const continuing = h.controller.more();
+  await flush();
+  assert.deepEqual([h.controller.state.mine, h.controller.state.node], [null, null]);
+  ack.resolve({ ok: true, solve: running });
+  await continuing;
+  await h.tick();
+  assert.ok(h.controller.state.mine, 'and comes back from the new revision');
+});
+
+test('a decision that could not be made into a spot, or a hand listed meanwhile, does not end the watch of the running solve', async () => {
+  let locked = true;
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {}, replay: true }, '/api/lab/hand': HAND,
+    '/api/lab/hand-spot': (body) => (body.decisionId === 'd2' && locked ? { ok: false, code: 'LOCKED' } : { ok: true, eligible: true, ...(body.decisionId === 'd2' ? SPOT_B : SPOT), hero: HERO }),
+    '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: path.includes(done.solveId) ? done : { ...done, solveId: 'b'.repeat(24), spotId: SPOT_B.spotId } }
+      : { ok: true, solve: body.spotId === SPOT_B.spotId ? { ...running, solveId: 'b'.repeat(24), spotId: SPOT_B.spotId } : running }),
+    '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }) });
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  await h.controller.pick('d1', 'light');
+  assert.deepEqual([h.controller.state.solve.state, h.timers.length], ['running', 1]);
+  // Another decision is picked while the first one is being solved, and the service is too busy to make its spot.
+  await h.controller.pick('d2', 'light');
+  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retry, h.controller.state.spot.spotId, h.controller.state.solve.state, h.timers.length, h.controller.state.busy],
+    ['LOCKED', 'function', SPOT.spotId, 'running', 1, false], 'the first decision is still on screen and still watched');
+  // Listing the hand again does not end the watch either.
+  await h.controller.openHand('g', 3);
+  assert.equal(h.timers.length, 1);
+  await h.tick();
+  assert.deepEqual([h.controller.state.solve.state, h.controller.state.mine !== null], ['done', true], 'it finished and was compared');
+  // The retry makes the second decision's spot; its solve names the first one as the solve to replace.
+  locked = false;
+  h.controller.retry();
+  await flush();
+  assert.deepEqual([h.controller.state.spot.spotId, h.controller.state.solve.solveId, h.controller.state.mine], [SPOT_B.spotId, 'b'.repeat(24), null]);
+  assert.deepEqual(h.requests.filter((request) => request.path === '/api/lab/solve' && request.method === 'POST').at(-1).body, { spotId: SPOT_B.spotId, replace: done.solveId });
+});
+
+test('a late answer to "stop" says nothing about the solve that took the stopped one\'s place', async () => {
+  const stopping = deferred();
+  let spots = 0;
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : SPOT_B; }, '/api/lab/stop': () => stopping.promise,
+    '/api/lab/solve': (body) => ({ ok: true, solve: body?.spotId === SPOT_B.spotId ? { ...running, solveId: 'b'.repeat(24), spotId: SPOT_B.spotId } : running }) });
+  await h.controller.start();
+  await h.controller.build({});
+  const stopped = h.controller.stop();
+  await h.controller.build({});
+  assert.equal(h.controller.state.solve.solveId, 'b'.repeat(24));
+  stopping.resolve({ ok: false, code: 'LAB_NOT_FOUND' });
+  await stopped;
+  assert.deepEqual([h.controller.state.solve?.solveId, h.controller.state.error, h.timers.length], ['b'.repeat(24), null, 1], 'spot B and its watch are untouched');
+});
+
+test('a retry belongs to the request that failed: another request\'s answer neither removes it nor replaces it', async () => {
+  let spots = 0;
+  let locked = true;
+  const slowAA = deferred();
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : locked ? { ok: false, code: 'LOCKED' } : SPOT_B; },
+    '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: done } : { ok: true, solve: body.spotId === SPOT_B.spotId ? { ...running, solveId: 'b'.repeat(24), spotId: SPOT_B.spotId } : running }),
+    '/api/lab/node': (body) => (body.detail === 'AA' ? slowAA.promise : { ok: true, node: { ...ROOT, detail: body.detail ? [{ cls: body.detail }] : undefined }, solve: done }),
+    '/api/lab/deal': { ok: true, question: QUESTION, solve: done }, '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }) });
+  await h.controller.start();
+  await h.controller.build({ seated: 6 });
+  await h.tick();
+  // Spot A is solved and on screen. Making spot B fails: the service is busy.
+  await h.controller.build({ seated: 7 });
+  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retry, h.controller.state.spot.spotId], ['LOCKED', 'function', SPOT.spotId]);
+  // The trainer deals from A, which is what is on screen: that succeeds, and B's retry is still there.
+  h.controller.setMode('trainer');
+  await flush();
+  assert.deepEqual([h.controller.state.question?.solveId, typeof h.controller.state.retry], [done.solveId, 'function']);
+  await h.controller.answer(1);
+  // Class AA, then KK. KK comes back first; AA comes back last, and busy.
+  const aa = h.controller.selectFeedback('AA');
+  await h.controller.selectFeedback('KK');
+  slowAA.resolve({ ok: false, code: 'LOCKED' });
+  await aa;
+  assert.deepEqual([h.controller.state.feedbackDetail, h.controller.state.retryContent, typeof h.controller.state.retry], ['KK', null, 'function'], 'the overtaken request\'s failure is nobody\'s business');
+  locked = false;
+  h.controller.retry();
+  await flush();
+  assert.deepEqual([h.controller.state.spot.spotId, h.controller.state.question, h.controller.state.feedback, h.controller.state.retry], [SPOT_B.spotId, null, null, null]);
+  assert.deepEqual(h.requests.filter((request) => request.path === '/api/lab/spot').at(-1).body, { seated: 7 });
+});
+
+test('a question dealt from the spot that was on screen is gone when another spot takes its place, whatever becomes of that spot\'s solve', async () => {
+  const making = deferred();
+  let spots = 0;
+  let grades = 0;
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : making.promise; },
+    '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: done } : body.spotId === SPOT_B.spotId ? { ok: false, code: 'LAB_BUSY' } : { ok: true, solve: running }),
+    '/api/lab/node': { ok: true, node: ROOT, solve: done }, '/api/lab/deal': { ok: true, question: QUESTION, solve: done },
+    '/api/lab/grade': (body) => { grades += 1; return { ok: true, grade: graded({ action: body.action }), solve: done }; } });
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  // Spot B is being made; the trainer tab is opened meanwhile and deals from A, which is still what is on screen.
+  const building = h.controller.build({});
+  await flush();
+  h.controller.setMode('trainer');
+  await flush();
+  assert.deepEqual([h.controller.state.spot.spotId, h.controller.state.question?.solveId], [SPOT.spotId, done.solveId]);
+  making.resolve(SPOT_B);
+  await building;
+  assert.deepEqual([h.controller.state.spot.spotId, h.controller.state.solve, h.controller.state.question, h.controller.state.error, typeof h.controller.state.retry],
+    [SPOT_B.spotId, null, null, 'LAB_BUSY', 'function'], 'B\'s board with nothing of A under it');
+  await h.controller.answer(1);
+  await h.controller.deal();
+  assert.deepEqual([grades, h.controller.state.results.length, typeof h.controller.state.retry], [0, 0, 'function'], 'nothing of A can be answered, and B\'s retry stays');
+});
+
+test('a gate answer that a newer content answer overtook is not acted on; one asked before a spot arrived keeps that spot off the screen', async () => {
+  const gate = deferred();
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/gate': () => gate.promise, '/api/lab/node': { ok: true, node: ROOT, solve: done },
+    '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? done : running }) });
+  await h.controller.start();
+  await h.controller.build({});
+  const checking = h.controller.checkGate();
+  // While the gate question is out, a content request is let through: the run it may have seen is over.
+  await h.tick();
+  assert.ok(h.controller.state.node);
+  gate.resolve({ ok: true, locked: true, code: 'GRID_LOCKED' });
+  await checking;
+  assert.deepEqual([h.controller.state.locked, h.controller.state.node !== null, h.controller.state.spot !== null], [false, true, true]);
+});
+
+test('a preset spot is not shown under "my hands", nor a played hand\'s spot under the other tabs', async () => {
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {}, replay: true }, '/api/lab/spot': SPOT, '/api/lab/hand': HAND, '/api/lab/hand-spot': { ok: true, eligible: true, ...SPOT_B, hero: HERO },
+    '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? (path.includes('b'.repeat(24)) ? { ...done, solveId: 'b'.repeat(24), spotId: SPOT_B.spotId } : done)
+      : body.spotId === SPOT_B.spotId ? { ...running, solveId: 'b'.repeat(24), spotId: SPOT_B.spotId } : running }),
+    '/api/lab/node': { ok: true, node: ROOT, solve: done }, '/api/lab/deal': { ok: true, question: QUESTION, solve: done },
+    '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }) });
+  await h.controller.start();
+  h.controller.setMode('trainer');
+  await h.controller.build({});
+  await h.tick();
+  assert.ok(h.controller.state.question);
+  const before = h.requests.length;
+  // "My hands" with a preset on screen: its questions and nodes are not asked for there.
+  await h.controller.openHand('g', 3);
+  await h.controller.go([], []);
+  await h.controller.deal();
+  assert.deepEqual(h.requests.slice(before).map((request) => request.path.split('?')[0]), ['/api/lab/hand']);
+  assert.deepEqual([h.controller.state.mode, h.controller.state.question, h.controller.state.node], ['mine', null, null]);
+  // A decision is picked and solved: its comparison shows; on the "spot" tab it is not browsed as if it were a preset.
+  await h.controller.pick('d1', 'light');
+  await h.tick();
+  assert.ok(h.controller.state.mine);
+  const then = h.requests.length;
+  h.controller.setMode('spot');
+  await flush();
+  await h.controller.go([], []);
+  h.controller.setMode('trainer');
+  await flush();
+  assert.equal(h.requests.length, then, 'nothing is asked of a played hand\'s solve on the preset tabs');
+  h.controller.setMode('mine');
+  await flush();
+  assert.ok(h.controller.state.mine, 'and it is still there on its own tab');
 });

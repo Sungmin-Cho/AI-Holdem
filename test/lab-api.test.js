@@ -204,6 +204,10 @@ test('the capability follows the whole page: a missing shared file withholds it,
   const broken = await serve(t, { staticAssets: missing });
   assert.equal((await broken.call('GET', '/api/health')).capabilities.solverLab, undefined);
   assert.equal((await broken.call('GET', '/lab.html', null, {})).status, 404);
+  // A required path that names a directory is not a file the page can load.
+  const folder = mapOf(closure);
+  folder.set('/spot-chart.js', ['server/drill-public', 'text/javascript; charset=utf-8']);
+  assert.equal((await (await serve(t, { staticAssets: folder })).call('GET', '/api/health')).capabilities.solverLab, undefined);
   const on = await serve(t, { staticAssets: mapOf(closure) });
   assert.equal((await on.call('GET', '/api/health')).capabilities.solverLab, 1);
   assert.equal((await on.call('GET', '/lab.html', null, {})).status, 200);
