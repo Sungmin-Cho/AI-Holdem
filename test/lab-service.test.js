@@ -966,15 +966,19 @@ test('sessions written by the drill itself: an ordinary run passes, a measuremen
   assert.equal(await shown(), null, 'the run the drill reports as done is done for the lab too');
   // A measurement run with no question in it (a transfer run on a store with nothing to transfer) is done at once.
   const fresh = lab(t);
-  const transfer = await startDrill(fresh.store, { mode: 'transfer', seed: 'lab-3', idempotencyKey: 'lab-transfer' }).catch((error) => error);
-  if (!(transfer instanceof Error) && transfer.queue.length === 0) {
-    assert.equal((await nextQuestion(fresh.store)).done, true);
-    assert.equal(await codeOf(fresh.service.spot(RIVER, () => {})), null);
-  } else {
-    // This build's transfer run has questions on a fresh store (or refuses to start): the empty case is the hand-made one.
-    writeSession(fresh.store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'transfer', queue: [], index: 0, answers: [], pending: null });
-    assert.equal(await codeOf(fresh.service.spot(RIVER, () => {})), null);
+  const transfer = await startDrill(fresh.store, { mode: 'transfer', seed: 'lab-3', idempotencyKey: 'lab-transfer' });
+  assert.deepEqual([transfer.queue.length, transfer.studyRun, (await nextQuestion(fresh.store)).done], [0, null, true], 'the drill writes an empty run without a study run, and reports it done');
+  assert.equal(await codeOf(fresh.service.spot(RIVER, () => {})), null);
+  // The same file with a study run that says it had questions is a damaged record, not a finished run.
+  const written = readJson(training(fresh.store, 'drill-session.json'));
+  for (const studyRun of [{ id: 'x', mode: 'transfer', total: 10, index: 0, startedAt: '2026-12-01T00:00:00.000Z' }, undefined, {}]) {
+    writeSession(fresh.store, { ...written, studyRun });
+    const sink = collector();
+    assert.equal(await codeOf(fresh.service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, sink.send)), 'GRID_LOCKED', JSON.stringify(studyRun));
+    assert.equal(sink.sent.length, 0);
   }
+  writeSession(fresh.store, { ...written, mode: 'assessment' });
+  assert.equal(await codeOf(fresh.service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {})), null, 'what the drill itself would write for an empty assessment');
 });
 
 test('a termination that never answers does not hold the lab for ever: an exit that is seen settles it, and so does time', async () => {
@@ -995,8 +999,10 @@ test('a termination that never answers does not hold the lab for ever: an exit t
   await seen.service.solve({ spotId: spot.spotId });
   const closing = seen.service.dispose();
   await sleep(10);
+  const exitedAt = Date.now();
   seen.workers[0].emit('exit', 1);
   assert.equal(await codeOf(closing), null);
+  assert.ok(Date.now() - exitedAt < 1000, 'at the exit, not at the end of the minute the termination was given');
   // No exit and no answer: after the bound the worker counts as not confirmed gone, and closing says so.
   const silent = make({ terminateMs: 40 });
   const other = await silent.service.spot(RIVER, () => {});
