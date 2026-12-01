@@ -822,9 +822,9 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
       // A run with no questions at all, which the drill itself reports as done, is finished the moment it starts:
       // but only if it is a session the drill would read (its own check of the record: schema, header, source, what
       // each schema allows). An empty queue in any other record is a damaged record, not a finished run.
+      // (Asked for measurement runs only: the check loads the session's dataset, and nothing else needs its answer.)
       const drills = () => { try { assertSession(session); return true; } catch { return false; } };
-      const whole = Array.isArray(session.queue) && (session.queue.length > 0 || drills());
-      if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && whole)) {
+      if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && (session.queue.length > 0 || drills()))) {
         throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
       }
       const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue) && answered

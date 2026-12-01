@@ -976,7 +976,8 @@ test('sessions written by the drill itself: an ordinary run passes, a measuremen
   const { sourceIdentity, studyRun, ...first } = second;
   const boards = [['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s'], ['Ts', '8d', '3c', '6h', '2s'], ['9s', '8d', '3c', '6h', '2s']];
   let n = 0;
-  const drillReads = async () => { try { return (await nextQuestion(fresh.store)).done === true; } catch { return false; } };
+  // What the drill's own reader says of the record: true when it reads it as a finished session, otherwise the code it refuses it with.
+  const drillReads = async () => { try { return (await nextQuestion(fresh.store)).done === true; } catch (error) { return error.code ?? String(error); } };
   const judged = async (session) => { writeSession(fresh.store, session); const sink = collector(); const drill = await drillReads(); n += 1;
     return { drill, lab: await codeOf(fresh.service.spot({ ...RIVER, board: boards[n % boards.length] }, sink.send)), sent: sink.sent.length }; };
   for (const [label, session] of [['schema 3', written], ['schema 2', { ...second, schemaVersion: 2 }], ['schema 1', { ...first, schemaVersion: 1 }], ['schema 3 assessment', { ...written, mode: 'assessment' }]]) {
@@ -993,7 +994,9 @@ test('sessions written by the drill itself: an ordinary run passes, a measuremen
     ['no session id', { ...written, sessionId: undefined }],
     ['a bare record', { mode: 'assessment', queue: [], index: 0, answers: [], studyRun: null, pending: null }],
   ]) {
-    assert.deepEqual(await judged(session), { drill: false, lab: 'GRID_LOCKED', sent: 0 }, label);
+    const verdict = await judged(session);
+    assert.ok(['PENDING_UNRESOLVED', 'SOURCE_CHANGED'].includes(verdict.drill), `${label}: the drill refuses the record as a session (${verdict.drill}), not by accident`);
+    assert.deepEqual([verdict.lab, verdict.sent], ['GRID_LOCKED', 0], label);
   }
 });
 

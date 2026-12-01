@@ -36,16 +36,20 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
  * seat, the matrix view. None of it decides whose content is shown.
  */
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
-  onPaintError = (error) => queueMicrotask(() => { throw error; }), now = () => Date.now() }) {
+  onPaintError = (error) => queueMicrotask(() => { throw error; }), now = () => Date.now(),
+  setDeadline = (fn, ms) => setTimeout(fn, ms), clearDeadline = (id) => clearTimeout(id) }) {
   const state = { mode: 'spot', presets: null, spot: null, solve: null, starting: false, stalled: false, node: null, path: [], steps: [], view: 'strategy', detail: null,
     question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
-    // Two notices, each cleared by its own kind of success: `error` is about a change (a spot, a solve, a hand, the
-    // page as a whole), `readError` about reading what is on screen (content, progress).
-    notice: '', error: null, readError: null, lost: false, locked: false, veiled: false, gateUnknown: false, occupied: null, busy: false, retry: null, retryContent: null };
+    // Three notices, each cleared by its own kind of success: `error` is about a change (a spot, a solve, a hand,
+    // the page as a whole), `readError` about a read of what the tab shows, `progressError` about the solve's
+    // progress (it stays with the solve whatever tab is open).
+    notice: '', error: null, readError: null, progressError: null, lost: false, locked: false, veiled: false, gateUnknown: false, occupied: null, busy: false, retry: null, retryContent: null };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
   let lastOpen = now();   // when the gate last let something through, conclusively
+  let deadline = null;    // the timer that covers the content a minute after that
+  let needsLook = null;   // a solve an abandoned read found to have moved on: looked at before it is read again
   let disposed = false;
   let poller = null;
   let turn = 0;          // the selection made last: an earlier one still waiting in the queue is skipped
@@ -79,7 +83,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     try { answer = await api(path, options); } catch { answer = { ok: false, code: 'CONNECTION' }; }
     if (disposed) return GONE;
     // The service answered: a connection that was lost is back, and the notice that said so goes with it.
-    if (answer.code !== 'CONNECTION' && lostBy === 'CONNECTION') { lostBy = null; state.lost = false; if (state.error === 'CONNECTION') state.error = null; if (state.readError === 'CONNECTION') state.readError = null; }
+    if (answer.code !== 'CONNECTION' && lostBy === 'CONNECTION') { lostBy = null; state.lost = false; for (const slot of ['error', 'readError', 'progressError']) if (state[slot] === 'CONNECTION') state[slot] = null; }
     return answer;
   }
 
@@ -109,12 +113,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function lockScreen(code) {
     unwatch();
     clearContent();
-    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, veiled: false, gateUnknown: false, occupied: null, retry: null, locked: true, error: code, readError: null });
+    // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
+    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null });
   }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
     if (hidesContent(code)) { lockScreen(code); return; }
-    if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false }); }
+    if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); }
     state[slot] = code;
     if (serviceLost(code)) { state.lost = true; lostBy = code; }
   }
@@ -167,8 +172,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.stalled = false;
     clearContent();
     // The spot came through the gate just now.
-    lastOpen = now();
-    Object.assign(state, { spot, solve: null, starting: false, occupied: null, locked: false, notice: '' });
+    opened();
+    Object.assign(state, { spot, solve: null, starting: false, occupied: null, locked: false, notice: '', progressError: null });
   }
   /** Makes a preset spot and solves it. `form` holds the preset fields; `board` null draws a random one. */
   function build(form) {
@@ -191,7 +196,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     staleRuns = 0;
     state.stalled = false;
     clearContent();
-    state.starting = true;
+    Object.assign(state, { starting: true, progressError: null });
     emit();
     const named = replace ?? ownSolveId;
     const started = await ask('/api/lab/solve', { method: 'POST', body: { spotId, ...(iterations ? { iterations } : {}), ...(named ? { replace: named } : {}) } });
@@ -210,8 +215,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         Object.assign(state, { error: started.code, lost: true, retry: { again: () => solve({ iterations, replace }), valid: () => state.spot?.spotId === spotId, about: 'spot' } });
         lostBy = started.code;
       } else refuse(started.code, () => solve({ iterations, replace }), () => state.spot?.spotId === spotId);
-      // A solve that was not continued is still what it was.
-      await show();
+      // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
+      // it), shown if it stands.
+      if (state.solve?.state === 'running') watch(0); else await show();
       return;
     }
     ownSolveId = started.solve.solveId;
@@ -260,20 +266,21 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // One look at where the solve stands. One lost request does not end the watch; after several in a row the page
   // stops asking by itself and says so (`stalled`), with a way to look again that nothing else takes away.
-  async function progress(id, failures, { thenShow = true } = {}) {
+  async function progress(id, failures, { thenShow = true, quiet = false } = {}) {
     if (state.solve?.solveId !== id || state.stalled) return;
     const answer = await ask(`/api/lab/solve?id=${id}`);
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) {
-      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(answer.code, 'readError'); return; }
-      state.readError = answer.code;
+      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(answer.code, 'progressError'); return; }
+      // A look made on the side (for a read nobody waits for) says nothing when it fails; the next read will.
+      if (quiet) return;
+      state.progressError = answer.code;
       if (failures + 1 >= POLL_TRIES) stall(); else watch(failures + 1);
       return;
     }
     // Content read from another revision than the one the solve is at now is not its content any more.
     if (answer.solve.revision !== state.solve.revision || answer.solve.state !== 'done') clearContent();
-    Object.assign(state, { solve: answer.solve, stalled: false });
-    if (!state.retryContent) state.readError = null;
+    Object.assign(state, { solve: answer.solve, stalled: false, progressError: null });
     if (answer.solve.state === 'running') { watch(0); return; }
     if (answer.solve.state === 'done' && thenShow) await show();
   }
@@ -283,14 +290,25 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!id) return Promise.resolve();
     unwatch();
     staleRuns = 0;
-    Object.assign(state, { stalled: false, readError: null, retryContent: null });
+    Object.assign(state, { stalled: false, readError: null, progressError: null, retryContent: null });
     emit();
     return enqueue(() => progress(id, 0));
   }
 
   // ---- content --------------------------------------------------------------------------------------------------
   // Puts on screen what the tab shows of a solve that stands still, if it is not there yet.
+  // A solve that an abandoned read found to have moved on is looked at, quietly, before anything is read from it.
+  async function look() {
+    if (!needsLook || needsLook !== state.solve?.solveId) return false;
+    const id = needsLook;
+    needsLook = null;
+    const before = state.solve.revision;
+    await progress(id, 0, { thenShow: false, quiet: true });
+    return state.solve?.revision !== before || state.solve?.state !== 'done';
+  }
   async function show() {
+    if (state.stalled) return;
+    await look();
     if (!readable() || !visible() || state.stalled) return;
     // A read that failed and waits for the user is not made again behind their back.
     if (state.retryContent) return;
@@ -306,7 +324,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * moved on (it is then looked at again), a measurement run is open, or the request failed (`again` is kept for
    * the retry button when the service was merely busy).
    */
-  async function content(route, body, again, valid = () => true) {
+  async function content(route, body, again, valid = () => true, { detail = false } = {}) {
     const answer = await ask(route, { method: 'POST', body });
     if (answer.code === 'DISPOSED') return null;
     if (!answer.ok) {
@@ -316,7 +334,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!valid()) {
         // Nobody is waiting for this read any more (another tab, another class, another question): its failure is
         // nobody's business. If it says the solve moved on, the solve is looked at, quietly.
-        if (moved) { const id = state.solve.solveId; void enqueue(() => progress(id, 0)); }
+        if (moved) needsLook = state.solve.solveId;
         return null;
       }
       if (moved) {
@@ -334,15 +352,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         return null;
       }
       if (gradingFor) { gradingFor = null; state.grading = false; }
-      // Any other failure of a read can be tried again by the user.
+      // Any other failure of a read can be tried again by the user (and is not a "moved on" in a row).
+      staleRuns = 0;
       state.readError = answer.code;
-      state.retryContent = { again, valid };
+      state.retryContent = { again, valid, detail };
       if (serviceLost(answer.code)) { state.lost = true; lostBy = answer.code; }
       return null;
     }
     staleRuns = 0;
     // It came through the gate just now.
-    lastOpen = now();
+    opened();
     if (!valid()) return null;
     state.retryContent = null;
     if (!state.stalled) state.readError = null;
@@ -353,11 +372,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const at = here();
     supersede();
     const mine = turn;
-    return enqueue(async () => { if (mine === turn && same(at) && readable() && visible()) await run(() => mine === turn); });
+    return enqueue(async () => {
+      if (mine !== turn) return;
+      // The solve moved on behind the user's back: what the tab shows is read again from where it stands.
+      if (await look()) { await show(); return; }
+      if (same(at) && readable() && visible()) await run(() => mine === turn);
+    });
   }
   async function goNow(path, steps, detail, latest = () => true) {
     if (state.spot.hero ? state.mode !== 'mine' : state.mode !== 'spot') return;
-    const answer = await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail), latest);
+    const answer = await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail), latest, { detail: Boolean(detail) });
     if (!answer) return;
     Object.assign(state, { node: answer.node, path, steps, detail });
   }
@@ -368,7 +392,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const dealCard = (card) => (state.node ? go([...state.path, card], [...state.steps, `${card} 딜`]) : Promise.resolve());
   const back = (length) => go(state.path.slice(0, length), state.steps.slice(0, length));
   const pickClass = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
-  function setView(view) { state.view = view; emit(); }
+  function setView(view) {
+    state.view = view;
+    // The combos of a class are a thing of the strategy view: a retry for them does not follow to the other one.
+    if (view !== 'strategy' && state.retryContent?.detail) { state.retryContent = null; if (!state.stalled) state.readError = null; }
+    emit();
+  }
 
   async function dealNow(latest = () => true) {
     if (state.spot.hero || state.mode !== 'trainer') return;
@@ -425,7 +454,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       if (!current() || !readable() || !visible()) return;
       const answered = await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
-        () => selectFeedback(cls), current);
+        () => selectFeedback(cls), current, { detail: true });
       if (!answered || !current()) return;
       Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null });
     });
@@ -508,6 +537,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function cover() {
     if (!state.veiled) { state.veiled = true; emit(); }
   }
+  // The gate let something through just now. A minute from now, unless it does again, the content is covered:
+  // by a timer of its own, so that the minute does not depend on when the next check happens to come round.
+  function opened() {
+    lastOpen = now();
+    if (deadline !== null) clearDeadline(deadline);
+    if (disposed) return;
+    deadline = setDeadline(() => { deadline = null; if (state.spot && now() - lastOpen >= VIEW_LIMIT_MS) cover(); }, VIEW_LIMIT_MS);
+  }
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
    * time. Content stays on screen only while the gate has said "open" conclusively within the last minute: a check
@@ -529,7 +566,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
       if (!open || period !== gatePeriod) return;
-      lastOpen = now();
+      opened();
       if (state.veiled) { state.veiled = false; await show(); }
     });
     gateWaiting = run;
@@ -550,7 +587,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick,
     setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
-    dispose() { disposed = true; unwatch(); } };
+    dispose() { disposed = true; unwatch(); if (deadline !== null) { clearDeadline(deadline); deadline = null; } } };
 }
 
 // ---- the page ------------------------------------------------------------------------------------------------
@@ -774,7 +811,7 @@ function mountLab({ doc = document, location = window.location, history = window
     $('f-side-field').hidden = state.mode !== 'trainer';
     $('spot-submit').textContent = state.mode === 'trainer' ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
     $('spot-submit').disabled = state.busy;
-    const said = [state.error, state.readError].filter(Boolean).map((code) => labError(code));
+    const said = [state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code));
     status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
     $('lab-retry-change').hidden = !state.retry || state.busy;
@@ -824,13 +861,12 @@ function mountLab({ doc = document, location = window.location, history = window
     // The content.
     lab.replaceChildren();
     if (state.locked) { lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn')); return; }
-    if (!state.spot) { lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted')); return; }
-    // Content that has gone unchecked (the page was out of view, or the check is held up) is covered until it is checked.
     if (state.veiled) {
       lab.append(el('p', state.gateUnknown ? '내용을 보여도 되는지 확인하지 못했습니다. 잠시 뒤 자동으로 다시 확인합니다.' : '내용을 보여도 되는지 학습 서비스에 확인하고 있습니다.', 'ui-muted'),
         button('지금 다시 확인', () => controller.checkGate()));
       return;
     }
+    if (!state.spot) { lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted')); return; }
     // A played hand's spot is shown on its own tab, a preset spot on the other two.
     if (Boolean(state.spot.hero) !== (state.mode === 'mine')) {
       lab.append(el('p', state.spot.hero ? '지금 풀어 둔 것은 플레이한 핸드의 스팟입니다. "내 핸드" 탭에서 봅니다.' : state.hand ? '위에서 결정을 고르면 그 스팟을 풉니다. 지금 풀어 둔 프리셋 스팟은 "스팟 풀이"·"트레이너" 탭에 있습니다.' : '', 'ui-muted'));
