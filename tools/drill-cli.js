@@ -819,14 +819,11 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
       const named = (entry) => object(entry) && typeof entry.questionId === 'string' && entry.questionId.length > 0;
       const answered = Array.isArray(session.queue) && Array.isArray(session.answers) && session.answers.length === session.index
         && session.answers.every((answer, at) => named(answer) && named(session.queue[at]) && answer.questionId === session.queue[at].questionId);
-      // A run with no questions at all, which the drill itself reports as done, is finished the moment it starts: but
-      // only in the shape the drill writes it (no study run goes with an empty queue). An empty queue beside a run
-      // that says it had questions is a damaged record, not a finished one.
-      // The drill writes an empty run with its header and, from schema 2 on, a null study run (schema 1 has no such
-      // field): assertSession.
-      const header = [1, 2, 3].includes(session.schemaVersion) && isSessionId(session.sessionId);
-      const whole = Array.isArray(session.queue) && (session.queue.length > 0
-        || (header && (session.schemaVersion === 1 ? session.studyRun === undefined : session.studyRun === null)));
+      // A run with no questions at all, which the drill itself reports as done, is finished the moment it starts:
+      // but only if it is a session the drill would read (its own check of the record: schema, header, source, what
+      // each schema allows). An empty queue in any other record is a damaged record, not a finished run.
+      const drills = () => { try { assertSession(session); return true; } catch { return false; } };
+      const whole = Array.isArray(session.queue) && (session.queue.length > 0 || drills());
       if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && whole)) {
         throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
       }
