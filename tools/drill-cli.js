@@ -63,10 +63,18 @@ function trainingRoot(storeDir) {
   return path.join(storeDir, '.training');
 }
 
+// Stores whose drill lock a request of this process holds right now (it may be awaiting I/O inside).
+const drillHeldHere = new Map();
 export async function withDrillLock(storeDir, fn) {
   const root = trainingRoot(storeDir);
   ensureDir(root);
-  return withNamedLock(root, DRILL_LOCK, fn);
+  return withNamedLock(root, DRILL_LOCK, async () => {
+    drillHeldHere.set(root, (drillHeldHere.get(root) ?? 0) + 1);
+    try { return await fn(); } finally {
+      const left = drillHeldHere.get(root) - 1;
+      if (left > 0) drillHeldHere.set(root, left); else drillHeldHere.delete(root);
+    }
+  });
 }
 
 function persistSession(storeDir, session) {
@@ -761,33 +769,57 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
  * The lab's gate, under the drill lock: nothing derived from a chart leaves while a measurement run may be open,
  * the chart views are written before anything is released, and the release itself happens inside the lock.
  *
- * No session file is no run. A session that cannot be read or is not a session is an unknown state (STUDY_BUSY); a
- * measurement run that is not provably finished is GRID_LOCKED. An ordinary practice run, pending answer or not,
- * does not block: the lab changes no review state.
+ * No session file is no run. A file that cannot be read, holds something that is not a session (`null` included)
+ * or names a mode this build does not know is an unknown state (STUDY_BUSY). A measurement run that is not provably
+ * finished is GRID_LOCKED, malformed or not. An ordinary practice run, with or without an unanswered question, does
+ * not block: the lab changes no review state.
  *
- *   plan(session)  called inside the lock with a token naming the drill session's state (it changes whenever a run
- *                  starts or moves on); returns { ledger, file }: spot keys to record in the exposure ledger and
- *                  spot keys whose recent-view row is refreshed without a ledger row
- *   deliver()      called last, synchronously, still inside the lock: the caller hands the content over here, so
- *                  that no run can start between the check and the release
- *   fault          a test seam between the writes
+ * The lock is not waited for unless `wait` is set: when it is held, the gate fails with LOCKED and the caller
+ * retries. A lock held by this very process is never waited for.
+ *
+ * In order, all inside the lock and without an await:
+ *   clock()            the time of this release, read after the lock was taken, so that a view never carries a time
+ *                      earlier than a drill answer that was written while the lab waited for the lock
+ *   check()            throws when there is nothing to release any more (the client is gone, the solve moved on);
+ *                      nothing has been written yet
+ *   plan(session, at)  returns { ledger, file }: spot keys to record in the exposure ledger, and spot keys whose
+ *                      recent-view row is refreshed without a ledger row. `session` names the drill session's
+ *                      state; it changes whenever a run starts or moves on
+ *   recorded(wanted, at)  called once the views are on disk, before the release
+ *   deliver()          hands the content over
+ * `fault` is a test seam between the writes.
  */
-export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }), deliver = () => {}, now = new Date().toISOString(), fault = () => {} } = {}) {
+export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }), check = () => {}, recorded = () => {}, deliver = () => {},
+  clock = () => new Date().toISOString(), fault = () => {}, wait = false } = {}) {
+  // The drill lock is taken by waiting in place (engine/state.js). If a request of this same process holds it across
+  // an await, waiting here would stop the very event loop that holder needs: that is never waited for. A lock some
+  // other process holds is reported at once too, so the listener is not stalled, unless the caller says `wait`:
+  // then the lock is taken the ordinary way, which is also what takes over a lock whose owner died.
+  const root = trainingRoot(storeDir);
+  if (drillHeldHere.has(root)) throw coded('LOCKED', 'the drill lock is held');
+  if (!wait && fs.existsSync(path.join(root, DRILL_LOCK))) throw coded('LOCKED', 'the drill lock is held');
   return withDrillLock(storeDir, () => {
     let session = null;
+    let present = true;
     try {
       session = JSON.parse(openContained(trainingRoot(storeDir), SESSION_SEGMENTS, { maxBytes: SESSION_MAX_BYTES }).toString('utf8'));
     } catch (error) {
       if (error.code !== 'ENOENT') throw coded('STUDY_BUSY', 'the drill session cannot be read');
+      present = false;
     }
-    if (session !== null) {
+    if (present) {
       if (!object(session) || typeof session.mode !== 'string') throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
       if (LOCKED_RUN_MODES.has(session.mode) && !runProvenFinished(session)) {
         throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
       }
+      const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue)
+        && Number.isSafeInteger(session.index) && session.index >= 0 && session.index <= session.queue.length;
+      if (!shaped) throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
     }
-    const token = session === null ? 'none' : JSON.stringify([session.sessionId ?? null, session.mode, session.index ?? null, session.queue?.length ?? null, session.pending ? 1 : 0]);
-    const wanted = plan(token);
+    const token = !present ? 'none' : JSON.stringify([session.sessionId ?? null, session.mode, session.index, session.queue.length, session.pending ? 1 : 0]);
+    const at = clock();
+    check();
+    const wanted = plan(token, at);
     const view = (spotKey) => {
       const chart = labChart(spotKey);
       if (!chart) throw coded('UNSUPPORTED_SPOT', 'spot is not in the reference dataset');
@@ -796,10 +828,11 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
     const views = { ledger: wanted.ledger.map(view), file: wanted.file.map(view) };
     if (views.ledger.length || views.file.length) {
       fault('before-record');
-      recordChartViews(storeDir, views, now, fault);
+      recordChartViews(storeDir, views, at, fault);
     }
+    recorded(wanted, at);
     deliver();
-    return { session: token, ledger: wanted.ledger, file: wanted.file };
+    return { session: token, at, ledger: wanted.ledger, file: wanted.file };
   });
 }
 

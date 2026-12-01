@@ -13,6 +13,7 @@ const PAGE_CSS = [
   'server/public/join.css',
   'server/drill-public/drill.css',
   'server/drill-public/replay.css',
+  'server/drill-public/lab.css',
 ];
 
 function withoutComments(css) {

@@ -133,6 +133,11 @@ test('the action taken at the decision joins the preset menu there without becom
   const lead = build({ observed: { player: 0, kind: 'bet', to: 5 } });
   assert.deepEqual(labels(lead.root), ['check', 'bet:3.3', 'bet:5', 'bet:7.5'], 'a size between the presets is added');
   assert.deepEqual(labels(build({ observed: { player: 0, kind: 'bet', to: 3.5 } }).root), ['check', 'bet:3.5', 'bet:7.5']);
+  // Only the nearest preset makes way: with presets on both sides within reach, the other one stays.
+  const between = build({ config: { bet: [0.9, 1.1], raise: [], maxRaises: 0 }, observed: { player: 0, kind: 'bet', to: 10.2 } });
+  assert.deepEqual(labels(between.root), ['check', 'bet:9', 'bet:10.2'], '11 was nearer than 9');
+  const tie = build({ config: { bet: [0.9, 1.1], raise: [], maxRaises: 0 }, observed: { player: 0, kind: 'bet', to: 10 } });
+  assert.deepEqual(labels(tie.root), ['check', 'bet:10', 'bet:11'], 'on a tie the smaller preset makes way');
   // An all-in is never merged with a preset size, and the preset all-in stays when a size is observed.
   const short = build({ stack: 25, config: { bet: [0.33], raise: [], maxRaises: 0 }, observed: { player: 0, kind: 'bet', to: 22 } });
   assert.deepEqual(labels(short.root), ['check', 'bet:3.3', 'bet:22', 'allin:25']);

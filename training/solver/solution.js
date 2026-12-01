@@ -101,12 +101,15 @@ export function createSolution({ spec, tree, solver, hands }) {
     const facing = solver.compatibleExact(p, reach[1 - p], new Float64Array(n));
     let opposing = 0;
     for (let j = 0; j < size[1 - p]; j += 1) opposing += reach[1 - p][j];
-    // A hand can be held here when it has none of the cards dealt since the root and can meet the opponent's reach.
-    const possible = (i) => facing[i] > SOLUTION_LIMITS.facingShare * opposing && !dealt.includes(hands[p].c1[i]) && !dealt.includes(hands[p].c2[i]);
-    // A hand's share of the acting range here: its own reach times the opponent reach it can meet.
+    // A hand can be held here when it has none of the cards dealt since the root and meets some opponent hand. Its
+    // values are well-conditioned only when that meeting is more than a sliver of the opponent's reach.
+    const held = (i) => facing[i] > 0 && !dealt.includes(hands[p].c1[i]) && !dealt.includes(hands[p].c2[i]);
+    const possible = (i) => held(i) && facing[i] > SOLUTION_LIMITS.facingShare * opposing;
+    // A hand's share of the acting range here: its own reach times the opponent reach it can meet. Every pair of
+    // hands that can be dealt counts, the same pairs the opponent's side of the node is drawn from.
     const weight = new Float64Array(n);
     let total = 0;
-    for (let i = 0; i < n; i += 1) { if (possible(i)) { weight[i] = reach[p][i] * facing[i]; total += weight[i]; } }
+    for (let i = 0; i < n; i += 1) { if (held(i)) { weight[i] = reach[p][i] * facing[i]; total += weight[i]; } }
     // How often this line is played on this board: the deals that reach the node among the deals the board allows.
     const allowed = mass(p, dealtRange[p], solver.compatibleExact(p, dealtRange[1 - p], new Float64Array(n)));
     const lineShare = allowed > 0 ? total / allowed : 0;
@@ -234,12 +237,14 @@ export function createSolution({ spec, tree, solver, hands }) {
       for (let i = 0; i < n; i += 1) {
         if (!(weight[i] > 0)) continue;
         let row = byClass.get(hands[p].cls[i]);
-        if (!row) byClass.set(hands[p].cls[i], row = { combos: 0, weight: 0, freq: new Float64Array(actions), ev: new Float64Array(actions) });
+        if (!row) byClass.set(hands[p].cls[i], row = { combos: 0, weight: 0, valued: 0, freq: new Float64Array(actions), ev: new Float64Array(actions) });
         row.combos += at.reach[p][i];
         row.weight += weight[i];
-        for (let a = 0; a < actions; a += 1) {
-          row.freq[a] += weight[i] * average[a * n + i];
-          if (supported[a]) row.ev[a] += weight[i] * ev(a, i);
+        for (let a = 0; a < actions; a += 1) row.freq[a] += weight[i] * average[a * n + i];
+        // Values are averaged over the hands that have one; a missing value is never counted as zero.
+        if (possible(i)) {
+          row.valued += weight[i];
+          for (let a = 0; a < actions; a += 1) if (supported[a]) row.ev[a] += weight[i] * ev(a, i);
         }
       }
       out.classes = [...byClass.entries()].sort((x, y) => x[0] - y[0]).map(([k, row]) => ({
@@ -247,7 +252,7 @@ export function createSolution({ spec, tree, solver, hands }) {
         combos: round(row.combos, 3),
         share: round(row.weight / total, 6),
         freq: [...row.freq].map((x) => round(x / row.weight, 4)),
-        ev: [...row.ev].map((x, a) => (supported[a] ? round(x / row.weight, 3) : null)),
+        ev: [...row.ev].map((x, a) => (supported[a] && row.valued > 0 ? round(x / row.valued, 3) : null)),
       }));
       // The opponent's range as the acting range meets it: each hand's reach times the acting reach it can face.
       const q = 1 - p;

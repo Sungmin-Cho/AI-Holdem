@@ -1,0 +1,516 @@
+// The solver lab page: build a spot, solve it, browse the solution, train on
+// it, and compare a played decision with it. All numbers come from the study
+// service (/api/lab/*); this file is the page's state and its DOM. Importing
+// it without a document does nothing.
+import { renderCard } from '../public/card-render.js';
+import { startReplayHeartbeat } from './replay-library-state.js';
+import { EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO, LAB_SAMPLING_KO, actionLabel, actionRows, cellBackground, decisionRow,
+  gradeView, hidesContent, historyLine, labError, lineLabel, matrixModel, parseBoard, pct, potTypeLabel, readLabEntry, serviceLost, sessionSummary,
+  solveLine, spotLines, stepLabel, streetLabel, treeLabel } from './lab-format.js';
+
+const POLL_MS = 1000;
+const GATE_MS = 30_000;
+
+/**
+ * The page's state machine, without a DOM. `api(path, { method, body })`
+ * resolves to the response body with `ok` (false with `code` on failure).
+ * `onState(state)` is called after every change.
+ */
+export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id) }) {
+  const state = { mode: 'spot', presets: null, spot: null, solve: null, node: null, path: [], steps: [], view: 'strategy', detail: null,
+    question: null, feedback: null, results: [], side: null, hand: null, mine: null, notice: '', error: null, lost: false, locked: false,
+    occupied: null, busy: false };
+  // Content requests carry the generation they were sent in: a response that arrives after the content was cleared
+  // or replaced is dropped.
+  let generation = 0;
+  let poller = null;
+  let disposed = false;
+  const emit = () => { if (!disposed) onState(state); };
+  const fail = (code) => {
+    state.error = code;
+    if (hidesContent(code)) clearContent(true);
+    if (serviceLost(code)) state.lost = true;
+    if (code === 'LAB_NOT_FOUND') { state.solve = null; state.node = null; state.question = null; state.feedback = null; }
+    emit();
+  };
+  function clearContent(locked) {
+    generation += 1;
+    if (poller) { clearTimer(poller); poller = null; }
+    Object.assign(state, { spot: null, solve: null, node: null, path: [], steps: [], detail: null, question: null, feedback: null, mine: null, occupied: null, locked });
+  }
+  async function call(path, options) {
+    try { return await api(path, options); } catch { return { ok: false, code: 'CONNECTION' }; }
+  }
+
+  async function start() {
+    const presets = await call('/api/lab/presets');
+    if (!presets.ok) { fail(presets.code); return; }
+    state.presets = presets;
+    emit();
+  }
+
+  /** Makes a preset spot and solves it. `form` holds the preset fields; `board` null draws a random one. */
+  async function build(form) {
+    if (state.busy) return;
+    const mine = (generation += 1);
+    Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, question: null, feedback: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
+    emit();
+    const made = await call('/api/lab/spot', { method: 'POST', body: form });
+    state.busy = false;
+    if (mine !== generation) return;
+    if (!made.ok) { state.notice = ''; fail(made.code); return; }
+    state.spot = { spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form };
+    await solve();
+  }
+
+  /** Starts (or continues) the solve of the current spot. `replace` names another tab's solve the user agreed to close. */
+  async function solve({ iterations, replace } = {}) {
+    if (!state.spot) return;
+    const mine = generation;
+    const own = state.solve?.solveId ?? null;
+    state.notice = '풀이를 시작합니다.';
+    state.error = null;
+    state.occupied = null;
+    emit();
+    const started = await call('/api/lab/solve', { method: 'POST', body: { spotId: state.spot.spotId, ...(iterations ? { iterations } : {}), ...(replace ?? own ? { replace: replace ?? own } : {}) } });
+    if (mine !== generation) return;
+    if (!started.ok) {
+      state.notice = '';
+      if (started.code === 'LAB_OCCUPIED') { state.occupied = started.solve ?? {}; state.error = null; emit(); return; }
+      fail(started.code);
+      return;
+    }
+    state.solve = started.solve;
+    state.node = null;
+    state.question = null;
+    state.feedback = null;
+    emit();
+    watch();
+  }
+
+  // Asks for progress one second after the last answer came back (a request can take seconds on some hosts).
+  function watch() {
+    if (poller) clearTimer(poller);
+    const mine = generation;
+    poller = setTimer(async () => {
+      poller = null;
+      if (mine !== generation || !state.solve) return;
+      const progress = await call(`/api/lab/solve?id=${state.solve.solveId}`);
+      if (mine !== generation) return;
+      if (!progress.ok) { fail(progress.code); return; }
+      state.solve = progress.solve;
+      state.notice = '';
+      emit();
+      if (progress.solve.state === 'running') { watch(); return; }
+      if (progress.solve.state === 'done') await solved();
+    }, POLL_MS);
+  }
+
+  async function solved() {
+    if (state.mode === 'trainer') { await deal(); return; }
+    if (state.spot.hero) { await compare(); return; }
+    await go([], []);
+  }
+
+  const contentBody = (extra) => ({ solveId: state.solve.solveId, revision: state.solve.revision, ...extra });
+  // A content response: stale ones are dropped, a solve that moved on is reloaded from its new revision.
+  async function content(route, body) {
+    const mine = generation;
+    const answer = await call(route, { method: 'POST', body });
+    if (mine !== generation) return null;
+    if (!answer.ok) {
+      if (answer.code === 'LAB_STALE' || answer.code === 'LAB_NOT_READY') { state.error = answer.code; emit(); watch(); return null; }
+      fail(answer.code);
+      return null;
+    }
+    state.error = null;
+    state.solve = answer.solve;
+    return answer;
+  }
+
+  /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
+  async function go(path, steps, detail = null) {
+    if (!state.solve || state.solve.state !== 'done') return;
+    const answer = await content('/api/lab/node', contentBody({ path, ...(detail ? { detail } : {}) }));
+    if (!answer) return;
+    Object.assign(state, { node: answer.node, path, steps, detail });
+    emit();
+  }
+  const descend = (index) => go([...state.path, index], [...state.steps, actionLabel(state.node.actions[index], state.node)]);
+  const dealCard = (card) => go([...state.path, card], [...state.steps, `${card} 딜`]);
+  const back = (length) => go(state.path.slice(0, length), state.steps.slice(0, length));
+  const select = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
+  function setView(view) { state.view = view; emit(); }
+
+  /** A new training question from the solved spot. */
+  async function deal() {
+    if (!state.solve || state.solve.state !== 'done') return;
+    state.feedback = null;
+    const answer = await content('/api/lab/deal', contentBody(state.side === null ? {} : { side: state.side }));
+    if (!answer) return;
+    Object.assign(state, { question: answer.question, node: null, path: [], steps: [] });
+    emit();
+  }
+  /** Answers the open question: the action is graded against the solution it was dealt from. */
+  async function answer(index) {
+    const question = state.question;
+    if (!question || state.feedback) return;
+    const graded = await content('/api/lab/grade', contentBody({ path: question.path, side: question.side, hand: question.hand, action: index }));
+    if (!graded) return;
+    state.feedback = graded.grade;
+    state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside, gapShare: graded.grade.gapShare ?? 0 }];
+    emit();
+  }
+
+  /** The host's decisions of a played hand. */
+  async function openHand(gameId, handNo) {
+    const mine = (generation += 1);
+    Object.assign(state, { mode: 'mine', hand: null, error: null, notice: '핸드를 읽고 있습니다.' });
+    emit();
+    const list = await call(`/api/lab/hand?game=${encodeURIComponent(gameId)}&hand=${handNo}`);
+    if (mine !== generation) return;
+    state.notice = '';
+    if (!list.ok) { fail(list.code); return; }
+    state.hand = { gameId, handNo, bigBlind: list.bigBlind ?? null, decisions: list.decisions, picked: null, refused: null };
+    emit();
+  }
+  /** Builds and solves the spot of one played decision, then compares what the host did with the solution. */
+  async function pick(decisionId, tree = 'standard') {
+    if (!state.hand || state.busy) return;
+    const mine = (generation += 1);
+    Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
+    state.hand.picked = decisionId;
+    emit();
+    const made = await call('/api/lab/hand-spot', { method: 'POST', body: { gameId: state.hand.gameId, handNo: state.hand.handNo, decisionId, tree } });
+    state.busy = false;
+    if (mine !== generation) return;
+    if (!made.ok) { state.notice = ''; fail(made.code); return; }
+    if (!made.eligible) { state.notice = ''; state.error = null; state.hand.refused = made.reason; emit(); return; }
+    state.spot = { spotId: made.spotId, spec: made.spec, context: made.context, hero: made.hero };
+    await solve();
+  }
+  async function compare() {
+    const hero = state.spot.hero;
+    const graded = await content('/api/lab/grade', contentBody({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }));
+    if (!graded) return;
+    const steps = hero.line.map((step) => stepLabel(step));
+    Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps });
+    emit();
+  }
+
+  function setMode(mode) {
+    if (mode === state.mode) return;
+    state.mode = mode;
+    state.question = null;
+    state.feedback = null;
+    emit();
+    if (mode === 'trainer' && state.solve?.state === 'done' && !state.spot?.hero) void deal();
+    if (mode === 'spot' && state.solve?.state === 'done' && !state.node) void go([], []);
+  }
+  function setSide(side) { state.side = side; emit(); }
+
+  async function more() {
+    if (!state.solve || state.solve.state !== 'done') return;
+    await solve({ iterations: Math.min(state.presets?.limits?.maxIterations ?? 1000, Math.max(state.solve.iteration * 2, state.solve.target + 100)) });
+  }
+  async function stop() {
+    if (!state.solve || state.solve.state !== 'running') return;
+    const stopped = await call('/api/lab/stop', { method: 'POST', body: { solveId: state.solve.solveId } });
+    if (!stopped.ok) fail(stopped.code);
+  }
+  /** Asks whether content may still be shown; another tab may have opened a measurement run. */
+  async function checkGate() {
+    if (!state.spot && !state.node && !state.question) return;
+    const gate = await call('/api/lab/gate');
+    if (gate.ok && gate.locked) fail(gate.code ?? 'GRID_LOCKED');
+    else if (!gate.ok && serviceLost(gate.code)) fail(gate.code);
+  }
+
+  return { state, start, build, solve, go, descend, dealCard, back, select, setView, deal, answer, openHand, pick, setMode, setSide, more, stop, checkGate,
+    dispose() { disposed = true; generation += 1; if (poller) clearTimer(poller); } };
+}
+
+// ---- the page ------------------------------------------------------------------------------------------------
+
+function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch } = {}) {
+  const $ = (id) => doc.getElementById(id);
+  const entry = readLabEntry(location);
+  history.replaceState(null, '', entry.cleanUrl);
+  $('back-study').href = entry.studyUrl;
+  $('lab-honesty').textContent = LAB_HONESTY_KO;
+  const el = (tag, text, cls) => { const node = doc.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
+  const button = (text, action, cls = 'ui-btn ui-btn--ghost') => { const b = el('button', text, cls); b.type = 'button'; b.addEventListener('click', action); return b; };
+  const cards = (codes) => { const box = el('span', null, 'lab-cards'); for (const code of codes) box.append(renderCard(code, { small: true, doc })); return box; };
+
+  async function api(pathname, options = {}) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 40_000);
+    try {
+      const response = await fetcher(pathname, { method: options.method ?? 'GET', signal: abort.signal, cache: 'no-store', referrerPolicy: 'no-referrer',
+        headers: { 'x-drill-token': entry.token, ...(options.body ? { 'Content-Type': 'application/json' } : {}) },
+        ...(options.body ? { body: JSON.stringify(options.body) } : {}) });
+      const body = await response.json();
+      return { ...body, ok: response.ok && body.ok === true };
+    } finally { clearTimeout(timer); }
+  }
+  const controller = createLabController({ api, onState: render });
+  const { state } = controller;
+
+  // ---- the form -------------------------------------------------------------------------------------------
+  const form = { seated: $('f-seated'), potType: $('f-pot'), pair: $('f-pair'), street: $('f-street'), flopLine: $('f-flop'), turnLine: $('f-turn'),
+    board: $('f-board'), random: $('f-random'), tree: $('f-tree'), side: $('f-side') };
+  const option = (value, text) => { const o = el('option', text); o.value = value; return o; };
+  function fillForm() {
+    const presets = state.presets;
+    form.seated.replaceChildren(...presets.seated.map((n) => option(String(n), `${n}인`)));
+    form.seated.value = '6';
+    form.potType.replaceChildren(...presets.potTypes.map((type) => option(type, potTypeLabel(type))));
+    form.street.replaceChildren(...presets.streets.map((street) => option(street, streetLabel(street))));
+    for (const select of [form.flopLine, form.turnLine]) select.replaceChildren(...presets.lines.map((line) => option(line, lineLabel(line))));
+    form.tree.replaceChildren(...Object.keys(presets.trees).map((tree) => option(tree, treeLabel(tree))));
+    form.tree.value = 'light';
+    fillPairs();
+    syncForm();
+  }
+  function fillPairs() {
+    const pairs = state.presets.pairs[form.seated.value] ?? [];
+    form.pair.replaceChildren(...pairs.map((pair) => option(`${pair.opener}:${pair.defender}`, `${pair.opener} 오픈 · ${pair.defender}`)));
+    const wanted = pairs.find((pair) => pair.opener === 'BTN' && pair.defender === 'BB') ?? pairs[0];
+    if (wanted) form.pair.value = `${wanted.opener}:${wanted.defender}`;
+  }
+  function syncForm() {
+    $('f-turn-field').hidden = form.street.value !== 'river';
+    form.board.disabled = form.random.checked;
+    form.board.placeholder = form.street.value === 'river' ? 'Ks 9d 4c 7h 2s' : 'Ks 9d 4c 7h';
+  }
+  function readForm() {
+    const [opener, defender] = form.pair.value.split(':');
+    const street = form.street.value;
+    const input = { seated: Number(form.seated.value), potType: form.potType.value, opener, defender, street, flopLine: form.flopLine.value, tree: form.tree.value,
+      ...(street === 'river' ? { turnLine: form.turnLine.value } : {}) };
+    if (!form.random.checked) {
+      const board = parseBoard(form.board.value, state.presets.boardCards[street]);
+      if (!board) { $('f-board-error').textContent = `보드는 서로 다른 카드 ${state.presets.boardCards[street]}장입니다(예: ${form.board.placeholder}).`; return null; }
+      input.board = board;
+    }
+    $('f-board-error').textContent = '';
+    return input;
+  }
+  form.seated.addEventListener('change', fillPairs);
+  for (const key of ['street', 'random']) form[key].addEventListener('change', syncForm);
+  form.side.addEventListener('change', () => controller.setSide(form.side.value === '' ? null : Number(form.side.value)));
+  $('spot-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const input = readForm();
+    if (input) void controller.build(input);
+  });
+  for (const mode of ['spot', 'trainer', 'mine']) $(`tab-${mode}`).addEventListener('click', () => controller.setMode(mode));
+  $('solve-more').addEventListener('click', () => controller.more());
+  $('solve-stop').addEventListener('click', () => controller.stop());
+  $('occupied-replace').addEventListener('click', () => controller.solve({ replace: state.occupied?.solveId }));
+
+  // ---- rendering -------------------------------------------------------------------------------------------
+  function renderMatrix(box, node, view) {
+    const model = matrixModel(node, view);
+    const grid = el('div', null, 'lab-matrix');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', view === 'opponent' ? '상대 레인지' : '행동하는 쪽의 레인지와 전략');
+    for (const cell of model.cells) {
+      const b = el('button', cell.cls, `lab-cell${cell.present ? '' : ' is-absent'}${cell.cls === state.detail && view === 'strategy' ? ' is-picked' : ''}`);
+      b.type = 'button';
+      b.title = cell.label;
+      b.setAttribute('aria-label', cell.label);
+      if (cell.present) {
+        b.style.setProperty('--lab-weight', cell.weight.toFixed(3));
+        if (cell.segments.length) b.style.background = cellBackground(cell.segments);
+        else b.classList.add('is-plain');
+      }
+      b.disabled = !cell.present || view !== 'strategy';
+      if (cell.present && view === 'strategy') b.addEventListener('click', () => controller.select(cell.cls));
+      grid.append(b);
+    }
+    box.append(grid);
+  }
+  function renderLegend(box, node, { navigate }) {
+    const list = el('ul', null, 'lab-actions');
+    for (const row of actionRows(node)) {
+      const item = el('li', null, 'lab-action');
+      const swatch = el('span', null, `lab-swatch lab-swatch--${row.slot}`);
+      swatch.setAttribute('aria-hidden', 'true');
+      item.append(swatch, el('span', row.label, 'lab-action-label'), el('span', row.share === null ? '—' : pct(row.share, 1), 'lab-action-share ui-num'));
+      if (row.note) item.append(el('span', row.note, 'ui-caption'));
+      if (navigate) item.append(button('이 행동 뒤', () => controller.descend(row.index), 'ui-btn ui-btn--quiet'));
+      list.append(item);
+    }
+    box.append(list);
+  }
+  function renderDetail(box, node) {
+    if (!node.detail) return;
+    const table = el('table', null, 'lab-detail');
+    table.append(el('caption', `${state.detail} 콤보별 전략과 값(BB)`));
+    const head = el('tr');
+    head.append(el('th', '패'), ...node.actions.map((action) => el('th', actionLabel(action, node))));
+    table.append(head);
+    for (const combo of node.detail) {
+      const tr = el('tr');
+      const th = el('th');
+      th.append(cards(combo.cards));
+      tr.append(th);
+      if (!combo.reached) { const td = el('td', '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length; tr.append(td); table.append(tr); continue; }
+      combo.freq.forEach((share, a) => tr.append(el('td', `${pct(share)} · ${combo.ev[a] === null ? '값 없음' : combo.ev[a].toFixed(2)}`, 'ui-num')));
+      table.append(tr);
+    }
+    box.append(table);
+  }
+  function renderNode(box, node, { navigate }) {
+    if (node.kind === 'chance') {
+      box.append(el('p', `${streetLabel(node.street)} 카드를 고르세요.`, 'lab-node-head'));
+      const picker = el('div', null, 'lab-picker');
+      for (const card of node.cards) { const b = button('', () => controller.dealCard(card), 'lab-card-btn'); b.setAttribute('aria-label', `${card} 딜`); b.append(renderCard(card, { small: true, doc })); picker.append(b); }
+      box.append(picker);
+      return;
+    }
+    if (node.kind !== 'decision') { box.append(el('p', node.kind === 'fold' ? '폴드로 핸드가 끝났습니다.' : '쇼다운으로 핸드가 끝났습니다.', 'lab-node-head')); return; }
+    const who = state.spot.context.positions?.[node.player] ?? (node.player === 0 ? '선' : '후');
+    const head = el('p', null, 'lab-node-head');
+    head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${node.pot}BB${node.toCall > 0 ? ` · 콜 ${node.toCall}BB` : ''}`));
+    box.append(head);
+    if (!node.reached) { box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn')); return; }
+    box.append(el('p', `이 보드에서 이 라인이 나오는 비율 ${pct(node.lineShare, 1)}`, 'ui-caption'));
+    renderLegend(box, node, { navigate });
+    const toggle = el('div', null, 'ui-segmented');
+    for (const [view, text] of [['strategy', '전략'], ['opponent', '상대 레인지']]) {
+      const b = button(text, () => controller.setView(view), '');
+      b.setAttribute('aria-pressed', String(state.view === view));
+      toggle.append(b);
+    }
+    box.append(toggle);
+    renderMatrix(box, node, state.view);
+    if (state.view === 'strategy') {
+      box.append(el('p', '칸을 누르면 그 패의 콤보별 전략과 값을 봅니다. 흐린 칸은 이 자리에 드물게 오는 패입니다.', 'ui-caption'));
+      renderDetail(box, node);
+    }
+  }
+  function renderGrade(box, grade, own) {
+    const view = gradeView(grade, { own });
+    const card = el('div', null, 'lab-grade ui-card');
+    card.append(el('h3', view.title, 'ui-h3'));
+    if (view.bandText) card.append(el('span', view.bandText, `ui-pill lab-band lab-band--${view.band}`));
+    for (const line of view.lines) card.append(el('p', line));
+    if (view.rows.length) {
+      const table = el('table', null, 'lab-detail');
+      table.append(el('caption', '이 패의 행동별 값과 모델 빈도'));
+      for (const row of view.rows) {
+        const tr = el('tr', null, row.chosen ? 'is-chosen' : '');
+        tr.append(el('th', `${row.label}${row.chosen ? ' (선택)' : ''}${row.best ? ' ★' : ''}`), el('td', row.evText, 'ui-num'), el('td', row.freq === null ? '—' : pct(row.freq), 'ui-num'));
+        table.append(tr);
+      }
+      card.append(table);
+    }
+    for (const note of view.notes) card.append(el('p', note, 'ui-caption'));
+    box.append(card);
+  }
+
+  function render() {
+    const lab = $('lab-view');
+    const status = $('lab-status');
+    for (const mode of ['spot', 'trainer', 'mine']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
+    $('spot-form').hidden = state.mode === 'mine' || !state.presets;
+    $('f-side-field').hidden = state.mode !== 'trainer';
+    $('spot-submit').textContent = state.mode === 'trainer' ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
+    $('spot-submit').disabled = state.busy || state.solve?.state === 'running';
+    status.textContent = state.error ? labError(state.error) : state.notice;
+    $('lab-lost').hidden = !state.lost;
+    // The solve's progress.
+    const solve = state.solve;
+    $('solve-panel').hidden = !solve && !state.occupied;
+    $('solve-line').textContent = solve ? solveLine(solve) : '';
+    $('solve-note').textContent = solve ? EXPLOITABILITY_NOTE_KO : '';
+    $('solve-stop').hidden = solve?.state !== 'running';
+    $('solve-more').hidden = solve?.state !== 'done' || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
+    $('occupied').hidden = !state.occupied;
+    // Played hand: its decisions.
+    const handBox = $('hand-panel');
+    handBox.hidden = state.mode !== 'mine';
+    handBox.replaceChildren();
+    if (state.mode === 'mine') {
+      if (!state.hand) handBox.append(el('p', '플레이 기록의 핸드 화면에서 "솔버 연구실에서 보기"를 눌러 들어오면 그 핸드의 내 결정을 풀 수 있습니다.', 'ui-muted'));
+      else {
+        handBox.append(el('h2', `핸드 ${state.hand.handNo}의 내 결정`, 'ui-h3'));
+        const list = el('ul', null, 'lab-decisions');
+        for (const raw of state.hand.decisions) {
+          const row = decisionRow(raw, state.hand.bigBlind);
+          const item = el('li');
+          const b = button(row.text, () => controller.pick(row.decisionId, form.tree.value || 'standard'), 'ui-btn ui-btn--ghost');
+          b.disabled = !row.eligible || state.busy;
+          if (state.hand.picked === row.decisionId) b.setAttribute('aria-current', 'true');
+          item.append(b);
+          if (row.reason) item.append(el('span', row.reason, 'ui-caption'));
+          list.append(item);
+        }
+        if (!state.hand.decisions.length) handBox.append(el('p', '이 핸드에는 플랍 이후의 내 결정이 없습니다.', 'ui-muted'));
+        handBox.append(list, el('p', LAB_CHIP_EV_KO, 'ui-caption'));
+      }
+    }
+    // The content.
+    lab.replaceChildren();
+    if (state.locked) { lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn')); return; }
+    if (!state.spot) { lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted')); return; }
+    const summary = el('div', null, 'lab-summary ui-card');
+    summary.append(cards(state.spot.spec.board));
+    for (const line of spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));
+    lab.append(summary);
+    if (state.mode === 'trainer' && !state.spot.hero) {
+      const question = state.question;
+      if (!question) { lab.append(el('p', solve?.state === 'done' ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.', 'ui-muted')); return; }
+      const who = state.spot.context.positions?.[question.side] ?? '';
+      const card = el('div', null, 'lab-question ui-card');
+      card.append(el('h2', `내 자리: ${who}`, 'ui-h3'));
+      const table = el('p', null, 'lab-node-head');
+      table.append(el('span', '보드 '), cards(question.node.board), el('span', ' · 내 패 '), cards(question.hand));
+      card.append(table, el('p', question.history.length ? historyLine(question.history, state.spot.context.positions) : '첫 행동입니다.'),
+        el('p', `팟 ${question.node.pot}BB${question.node.toCall > 0 ? ` · 콜 ${question.node.toCall}BB` : ''}`));
+      const choices = el('div', null, 'lab-choices');
+      question.node.actions.forEach((action, a) => { const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary'); b.disabled = Boolean(state.feedback); choices.append(b); });
+      card.append(choices);
+      lab.append(card);
+      if (state.feedback) {
+        renderGrade(lab, state.feedback, '고른 행동');
+        const node = el('div', null, 'lab-node');
+        renderNode(node, state.feedback.node, { navigate: false });
+        lab.append(node, button('다음 문제', () => controller.deal(), 'ui-btn ui-btn--primary'), el('p', sessionSummary(state.results), 'ui-caption'),
+          el('p', LAB_SAMPLING_KO, 'ui-caption'));
+      }
+      return;
+    }
+    if (state.mine) {
+      renderGrade(lab, state.mine, '내 선택');
+      lab.append(el('p', LAB_FOCUS_MENU_KO, 'ui-caption'));
+    }
+    if (!state.node) { if (solve?.state === 'done' && !state.error) lab.append(el('p', '풀이를 불러오고 있습니다.', 'ui-muted')); return; }
+    const crumbs = el('nav', null, 'lab-crumbs');
+    crumbs.setAttribute('aria-label', '행동 경로');
+    crumbs.append(button('처음', () => controller.back(0), 'ui-btn ui-btn--quiet'));
+    state.steps.forEach((step, k) => crumbs.append(el('span', '›', 'lab-crumb-sep'), button(step, () => controller.back(k + 1), 'ui-btn ui-btn--quiet')));
+    const node = el('div', null, 'lab-node');
+    renderNode(node, state.node, { navigate: true });
+    lab.append(crumbs, node);
+  }
+
+  if (!entry.token) { $('lab-status').textContent = '접속 토큰이 없습니다. 학습실 링크를 다시 열어 주세요.'; return controller; }
+  const stopHeartbeat = startReplayHeartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost });
+  const gateTimer = setInterval(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
+  doc.defaultView?.addEventListener('pagehide', () => { controller.dispose(); stopHeartbeat(); clearInterval(gateTimer); }, { once: true });
+  void controller.start().then(() => {
+    if (!state.presets) return;
+    fillForm();
+    // Played hands and the play record exist only on a listener that serves the replay library.
+    $('tab-mine').hidden = !state.presets.replay;
+    if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
+    if (entry.game && entry.hand && state.presets.replay) void controller.openHand(entry.game, entry.hand);
+    else render();
+  });
+  return controller;
+}
+
+if (typeof document !== 'undefined') mountLab();

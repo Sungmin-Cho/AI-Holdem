@@ -6,7 +6,7 @@ import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { cardInt } from '../shared/poker-eval.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { reweightRange } from '../training/ranges/coach-estimate.js';
-import { replayDecisions, replayPrefix, replaySpot } from '../training/solver/from-replay.js';
+import { replayChips, replayDecisions, replayPrefix, replaySpot } from '../training/solver/from-replay.js';
 import { preflopSituation } from '../training/solver/preflop.js';
 import { normalizeSpec, prepareSpot, specDigest } from '../training/solver/spot.js';
 import { normalizeRange } from '../training/solver/ranges.js';
@@ -14,6 +14,9 @@ import { actionIndex, pathOfLine } from '../training/solver/tree.js';
 import { treePreset } from '../training/solver/presets.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
+import { replayRecord } from '../shared/hand-replay.js';
+import { seedFrom, xorshift32 } from '../shared/poker-eval.js';
 
 const chartOf = (key) => { if (!parsePreflopKeyV3(key)) return null; const chart = chartForKey(key); return { raise: chart.raise, call: chart.call }; };
 const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
@@ -362,8 +365,16 @@ test('a record that does not add up is refused as evidence, never repaired', asy
   assert.deepEqual(broken((copy) => { copy.actions = copy.actions.filter((action) => action.street !== 'turn'); }, riverId), evidence, 'the whole turn is gone');
   assert.deepEqual(broken((copy) => { copy.actions = copy.actions.filter((action) => action.street !== 'flop'); }), evidence, 'the whole flop is gone');
   assert.deepEqual(broken((copy) => { copy.actions.splice(flopCall, 1); }), evidence, 'the flop bet was never answered');
-  assert.deepEqual(broken((copy) => { delete copy.positions; }), { eligible: false, reason: 'no-preflop-range' });
-  assert.deepEqual(broken((copy) => { copy.positions.p2 = 'XX'; }), { eligible: false, reason: 'no-preflop-range' });
+  // The seats' order comes from their position labels; without it nobody's turn can be checked.
+  assert.deepEqual(broken((copy) => { delete copy.positions; }), evidence);
+  assert.deepEqual(broken((copy) => { copy.positions.p2 = 'XX'; }), evidence);
+  assert.deepEqual(broken((copy) => { copy.positions.p2 = 'SB'; }), evidence, 'two players in one seat');
+  // Order and closure: an action out of turn, one after the street closed, bounds that are not the engine's.
+  assert.deepEqual(broken((copy) => { const [x] = copy.actions.splice(turnCheck, 1); copy.actions.splice(turnCheck + 1, 0, x); }, riverId), evidence, 'the turn actions swapped');
+  assert.deepEqual(broken((copy) => { const flopCheck = copy.actions.findIndex((action) => action.street === 'flop'); copy.actions.splice(flopCall + 1, 0, { ...copy.actions[flopCheck], potTotal: copy.actions[turnCheck].potTotal }); }), evidence, 'a check after the flop closed');
+  assert.deepEqual(broken((copy) => { delete copy.actions[open].minRaiseTo; }), evidence, 'a raise without its minimum');
+  assert.deepEqual(broken((copy) => { copy.actions[open].minRaiseTo += 1; }), evidence, 'a minimum that is not the engine\'s');
+  assert.deepEqual(broken((copy) => { copy.posts.reverse(); }), evidence, 'the blinds posted by the wrong seats');
   assert.deepEqual(replaySpot(replay, 'd-9-turn-9', chartOf), evidence);
   assert.deepEqual(replaySpot(null, turnId, chartOf), evidence);
   assert.deepEqual(replayDecisions(null, chartOf), []);
@@ -371,6 +382,30 @@ test('a record that does not add up is refused as evidence, never repaired', asy
   assert.throws(() => replaySpot(replay, turnId, chartOf, { tree: 'giant' }), (error) => error.code === 'SOLVER_SPEC_INVALID');
   // A chart that does not cover the line gives no range.
   assert.deepEqual(replaySpot(replay, turnId, () => null), { eligible: false, reason: 'no-preflop-range' });
+});
+
+test('valid hands outside the model are refused for what they are, not as damaged records', async (t) => {
+  // A big blind that is all-in for less than the blind: three players see the flop and two can still bet.
+  const short = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], SB: [['call']] }, flop: { SB: [['check']], BTN: [['check']] }, turn: { SB: [['check']], BTN: [['check']] } } };
+  const blind = await play(t, { aiCount: 2, stacks: { user: 5000, p1: 5000, p2: 20 }, hands: [short] });
+  const replay = blind.replays[0];
+  assert.equal(replay.posts.some((post) => post.allIn), true, 'the big blind is all-in from its post');
+  assert.ok(replayChips({ blinds: replay.blinds, startStacks: replay.startStacks, posts: replay.posts, positions: replay.positions, actions: replay.actions, board: replay.board }), 'the record replays');
+  assert.equal(byStreet(replay, 'turn').reason, 'multiway');
+  // More raises on one street than the model follows: the hand is fine, the model's limit is the reason.
+  const war = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] },
+      turn: { BB: [['raise', 50], ['raise', 150], ['raise', 250], ['raise', 350], ['raise', 450]], BTN: [['raise', 100], ['raise', 200], ['raise', 300], ['raise', 400], ['call']] } } };
+  const raised = await play(t, { hands: [war] });
+  const rows = decisionsOf(raised.replays[0]).filter((row) => row.street === 'turn');
+  assert.equal(rows.length, 5);
+  assert.deepEqual(rows.map((row) => row.reason), [null, null, null, null, 'limit']);
+  assert.deepEqual(replaySpot(raised.replays[0], rows[4].decisionId, chartOf), { eligible: false, reason: 'limit' });
+  // A check that claims to have moved chips is not a check.
+  const tampered = structuredClone(raised.replays[0]);
+  tampered.actions.find((action) => action.street === 'flop' && action.action === 'check').amount = 5000;
+  assert.deepEqual(replaySpot(tampered, rows[0].decisionId, chartOf), { eligible: false, reason: 'evidence' });
 });
 
 test('a shove before the flop is another game: no range', async (t) => {
@@ -392,4 +427,96 @@ test('a tree too large for its ranges is reported as such, and the list of decis
   const everything = () => full;
   assert.throws(() => replaySpot(replays[0], row.decisionId, everything, { tree: 'big' }), (error) => error.code === 'SOLVER_TOO_LARGE');
   assert.equal(replayDecisions(replays[0], everything).find((entry) => entry.street === 'turn').eligible, true);
+});
+
+// ---- the chip replay against the engine itself -------------------------------------------------------------------
+// Hands played by the engine with random legal actions (short stacks, all-in blinds, short all-in raises, side pots,
+// two to six players). The replay must accept every one of them action by action, and reconstruct the engine's own
+// stacks; a record with one action moved, dropped or added must be refused.
+function randomHands(seed, count) {
+  const next = xorshift32(seedFrom(seed));
+  const uniform = () => next() / 4294967296;
+  const records = [];
+  let guard = 0;
+  while (records.length < count) {
+    guard += 1;
+    assert.ok(guard < count * 4);
+    const players = 2 + Math.floor(uniform() * 5);
+    let state = createGame({ aiCount: players - 1, mode: 'tournament', levelEvery: 1000, replayReveal: 'all', showdownPolicy: 'open', button: Math.floor(uniform() * players), startStack: 5000 });
+    // Stacks from two chips to two hundred big blinds: blinds that are all-in, shoves, deep hands.
+    for (const seat of state.seats) seat.stack = [2, 30, 60, 180, 900, 2500, 5000, 10000][Math.floor(uniform() * 8)] + Math.floor(uniform() * 40);
+    state = startHand(state, {}).state;
+    let turns = 0;
+    while (!legalFor(state).handOver) {
+      turns += 1;
+      assert.ok(turns < 400);
+      const legal = legalFor(state);
+      const roll = uniform();
+      let action;
+      let amount;
+      if (legal.canRaise && roll < 0.3) {
+        action = 'raise';
+        if (legal.minRaiseTo > legal.maxRaiseTo || uniform() < 0.25) amount = legal.maxRaiseTo;
+        else amount = legal.minRaiseTo + Math.floor(uniform() * Math.min(legal.maxRaiseTo - legal.minRaiseTo + 1, 400));
+      } else if (legal.canCheck) action = roll < 0.9 ? 'check' : 'fold';
+      else action = roll < 0.75 ? 'call' : 'fold';
+      state = applyAction(state, legal.toAct, action, amount).state;
+    }
+    if (state.lastHand.actions.length) records.push(state.lastHand);
+  }
+  return records;
+}
+const wholePrefix = (replay) => ({ blinds: replay.blinds, startStacks: replay.startStacks, posts: replay.posts, positions: replay.positions, actions: replay.actions, board: replay.board });
+
+test('the chip replay follows the engine on hundreds of random hands, action by action', () => {
+  const records = randomHands('replay-chips', 400);
+  const seen = { shortRaise: 0, allInBlind: 0, players: new Set(), streets: new Set(), raises: 0 };
+  for (const record of records) {
+    const replay = replayRecord(record, { reveal: 'all' });
+    const before = replayChips(wholePrefix(replay));
+    assert.ok(before, `hand with ${Object.keys(record.startStacks).length} players and ${record.actions.length} actions replays`);
+    assert.equal(before.length, record.actions.length);
+    record.actions.forEach((action, k) => {
+      // The engine records every seat's stack as the action is taken: the replay has the same stacks at that point.
+      assert.deepEqual(before[k].stack, Object.fromEntries(Object.keys(before[k].stack).map((pid) => [pid, action.stacks[pid]])), `stacks at action ${k}`);
+      assert.equal(before[k].pot, action.potTotal);
+      seen.streets.add(action.street);
+      if (action.action === 'raise') { seen.raises += 1; if (action.amount < action.minRaiseTo) seen.shortRaise += 1; }
+    });
+    seen.players.add(Object.keys(record.startStacks).length);
+    if (record.posts.some((post) => post.allIn)) seen.allInBlind += 1;
+  }
+  // The sample really holds the awkward cases.
+  assert.deepEqual([...seen.players].sort(), [2, 3, 4, 5, 6]);
+  assert.deepEqual([...seen.streets].sort(), ['flop', 'preflop', 'river', 'turn']);
+  assert.ok(seen.shortRaise >= 5, `short all-in raises: ${seen.shortRaise}`);
+  assert.ok(seen.allInBlind >= 5, `all-in blinds: ${seen.allInBlind}`);
+  assert.ok(seen.raises > 300);
+});
+
+test('a random record with one action dropped, repeated or out of turn does not replay', () => {
+  const records = randomHands('replay-chips-broken', 120).filter((record) => record.actions.length >= 4);
+  let dropped = 0;
+  let repeated = 0;
+  let swapped = 0;
+  for (const record of records) {
+    const replay = replayRecord(record, { reveal: 'all' });
+    const whole = wholePrefix(replay);
+    assert.ok(replayChips(whole));
+    for (let k = 0; k < whole.actions.length; k += 1) {
+      const without = { ...whole, actions: whole.actions.filter((_, at) => at !== k) };
+      // Dropping the very last action leaves a shorter, still valid, prefix: every other drop must be noticed.
+      if (k < whole.actions.length - 1) { assert.equal(replayChips(without), null, `action ${k} dropped`); dropped += 1; }
+      const twice = { ...whole, actions: [...whole.actions.slice(0, k + 1), whole.actions[k], ...whole.actions.slice(k + 1)] };
+      assert.equal(replayChips(twice), null, `action ${k} repeated`);
+      repeated += 1;
+      if (k + 1 < whole.actions.length && whole.actions[k].playerId !== whole.actions[k + 1].playerId) {
+        const order = [...whole.actions];
+        [order[k], order[k + 1]] = [order[k + 1], order[k]];
+        assert.equal(replayChips({ ...whole, actions: order }), null, `actions ${k} and ${k + 1} swapped`);
+        swapped += 1;
+      }
+    }
+  }
+  assert.ok(dropped > 300 && repeated > 300 && swapped > 200, `${dropped} ${repeated} ${swapped}`);
 });

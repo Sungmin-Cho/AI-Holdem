@@ -213,8 +213,14 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
       onLine = to;
       if (step.choice) {
         targets = presetTargets(player, commit, lastRaise, raises);
-        for (const preset of [...targets.keys()]) {
-          if (preset !== to && preset < stack && to < stack && Math.abs(preset - to) <= SAME_SIZE * (to - commit[other])) targets.delete(preset);
+        // The one preset size nearest to it, if that is near enough, makes way (the smaller one on a tie); an all-in
+        // is never merged, in either direction.
+        if (to < stack && !targets.has(to)) {
+          let nearest = null;
+          for (const preset of [...targets.keys()].sort((a, b) => a - b)) {
+            if (preset < stack && (nearest === null || Math.abs(preset - to) < Math.abs(nearest - to))) nearest = preset;
+          }
+          if (nearest !== null && Math.abs(nearest - to) <= SAME_SIZE * (to - commit[other])) targets.delete(nearest);
         }
         targets.set(to, kind);
       } else {

@@ -66,7 +66,7 @@ const CLIENT_ERRORS = new Map([
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
-  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_OCCUPIED', 409], ['LAB_FAILED', 500], ['STUDY_BUSY', 409],
+  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_OCCUPIED', 409], ['LAB_FAILED', 500], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -151,10 +151,11 @@ const LAB_FIELDS = {
     ['gameId', 'handNo', 'decisionId']],
   solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken }, ['spotId']],
   stop: [{ solveId: labToken }, ['solveId']],
-  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: string(4), revision }, ['solveId', 'path']],
+  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && /^[2-9TJQKA]{2}[so]?$/.test(value), revision }, ['solveId', 'path']],
   deal: [{ solveId: labToken, side, revision }, ['solveId']],
   grade: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
-    ['solveId', 'path', 'side', 'hand', 'action']],
+    // An answer is graded against the strategy its question came from: the revision is not optional here.
+    ['solveId', 'path', 'side', 'hand', 'action', 'revision']],
 };
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
@@ -175,8 +176,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   const library = () => replayLibrary ?? (libraryPromise ??= import('./replay-library.js').then(({ createReplayLibrary }) => createReplayLibrary(storeDir)).catch(error => { libraryPromise = undefined; throw error; }));
   // The solver lab: its routes, its assets and the capability go together (`labEnabled`). The service is made on the
   // first lab request, so a listener nobody opens the lab on has no worker and no timer.
+  // The lab is on when it was asked for and this listener really serves its page: the capability, the routes and the
+  // assets are one switch.
+  const labOffered = labEnabled && [...LAB_STATIC.keys()].every((url) => assets.has(url));
   let lab = labService ?? null;
-  const labOf = () => (lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
+  let disposed = false;
+  const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
     readHand: replayEnabled ? async (gameId, handNo) => (await library()).readHand(gameId, handNo) : null }));
   const handler = async (req, res) => {
     try {
@@ -211,10 +216,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...health.capabilities, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labEnabled ? { solverLab: 1 } : {}) } }); return;
+        // The lab is advertised by this handler alone, together with its routes and assets: a value passed in is dropped.
+        const { solverLab: _ignored, ...inherited } = health.capabilities ?? {};
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
-        if (!labEnabled) fail('NOT_FOUND');
+        if (!labOffered) fail('NOT_FOUND');
         const route = url.pathname.slice('/api/lab/'.length);
         const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
         if (req.method === 'GET') {
@@ -234,11 +241,16 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         }
         if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
         const body = await readJsonBody(req, res); if (body === null) return;
-        await beforeRequest();
+        // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
+        // gate); between the two only this request's own body is read.
         typedBody(body, ...LAB_FIELDS[route]);
+        // A hand is always some side's hand.
+        if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
         const service = labOf();
         // Content is handed to the response inside the lab's gate (under the drill lock): queued here, it is out.
         const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
+        // A client that hung up gets nothing, so nothing is recorded as shown to it.
+        send.gone = () => res.destroyed || res.writableEnded;
         if (route === 'solve') send({ solve: await service.solve(body) });
         else if (route === 'stop') send({ solve: await service.stop(body.solveId) });
         else if (route === 'spot') await service.spot(body, send);
@@ -323,7 +335,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
     }
   };
   /** Ends what the handler started on its own: the lab's worker and timers. */
-  handler.dispose = async () => { await lab?.dispose(); };
+  handler.dispose = async () => { disposed = true; await lab?.dispose(); };
   return handler;
 }
 

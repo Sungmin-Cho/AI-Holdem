@@ -29,6 +29,23 @@ export function estimateBytes({ decisions, hands, runouts }) {
   return bytes;
 }
 
+/** Total weight of the pairs of hands, one of each range, that share no card: zero when the ranges cannot be dealt together. */
+export function pairMass(hands) {
+  let total = 0;
+  for (let i = 0; i < hands[0].c1.length; i += 1) {
+    const a = hands[0].c1[i];
+    const b = hands[0].c2[i];
+    let facing = 0;
+    for (let j = 0; j < hands[1].c1.length; j += 1) {
+      const c = hands[1].c1[j];
+      const d = hands[1].c2[j];
+      if (a !== c && a !== d && b !== c && b !== d) facing += hands[1].weight[j];
+    }
+    total += hands[0].weight[i] * facing;
+  }
+  return total;
+}
+
 /**
  * hands[p] = { c1: Uint8Array, c2: Uint8Array, weight: Float64Array } for
  * player p, with no hand touching the board. Returns a solver whose
@@ -318,24 +335,10 @@ export function createSolver({ tree, board, hands, float64 = false }) {
   const rootOut = [new Float64Array(size[0]), new Float64Array(size[1])];
   const rootReach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
 
-  // Total weight of the hand pairs that can be dealt together, summed pair by pair: the card-sum shortcut above
-  // subtracts nearly equal numbers, and its rounding residue would pass for a deal that does not exist.
-  const pairs = (() => {
-    let total = 0;
-    for (let i = 0; i < size[0]; i += 1) {
-      const a = hands[0].c1[i];
-      const b = hands[0].c2[i];
-      let facing = 0;
-      for (let j = 0; j < size[1]; j += 1) {
-        const c = hands[1].c1[j];
-        const d = hands[1].c2[j];
-        if (a !== c && a !== d && b !== c && b !== d) facing += hands[1].weight[j];
-      }
-      total += hands[0].weight[i] * facing;
-    }
-    return total;
-  })();
-  if (!(pairs > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
+  // The card-sum shortcut above subtracts nearly equal numbers, and its rounding residue would pass for a deal that
+  // does not exist: the pair mass is summed pair by pair.
+  const pairs = pairMass(hands);
+  if (!(pairs > 0) || !Number.isFinite(pairs)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
 
   /**
    * `compatible`, exact where it matters: a result that is tiny next to the

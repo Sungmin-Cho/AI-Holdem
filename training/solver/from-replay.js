@@ -33,8 +33,9 @@ export const HOST_ID = 'user';
 //   all-in            nobody can bet any more
 //   no-preflop-range  the chart does not cover the preflop line, its sizes, the stack depth or a two-handed table
 //   action            the action taken is not part of the modeled game (a fold with nothing to call)
+//   limit             the street's line is longer than the model takes (more raises than it follows)
 //   evidence          the record is incomplete or does not add up
-export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'evidence']);
+export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'evidence']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
 const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'board', 'decisionId', 'forced']);
 const round4 = (value) => Math.round(value * 10000) / 10000;
@@ -78,66 +79,153 @@ export function replayPrefix(replay, decisionId) {
   };
 }
 
-// Replays the prefix action by action, the decision included, and checks every
-// row against the state it was recorded in. Returns the state before each
-// action (`before[k]`: chips in, who folded) or null when a row disagrees, a
-// street was skipped or a street ended with somebody still to act.
-function replayChips(prefix) {
+// Seats clockwise from the button, read from the engine's position labels (BTN, SB, BB, UTG, UTG+n, CO; heads-up
+// BTN/SB and BB). Null when the labels are not exactly one table.
+function seatOrder(positions, pids) {
+  const n = pids.length;
+  if (!positions || n < 2) return null;
+  const rank = (label) => {
+    if (n === 2) return label === 'BTN/SB' ? 0 : label === 'BB' ? 1 : -1;
+    if (label === 'BTN') return 0;
+    if (label === 'SB') return 1;
+    if (label === 'BB') return 2;
+    if (label === 'CO') return n >= 5 ? n - 1 : -1;
+    if (label === 'UTG') return n >= 4 ? 3 : -1;
+    const later = /^UTG\+([1-9])$/.exec(label ?? '');
+    return later && 3 + Number(later[1]) < n - 1 ? 3 + Number(later[1]) : -1;
+  };
+  const order = new Array(n).fill(null);
+  for (const pid of pids) {
+    const at = rank(positions[pid]);
+    if (at < 0 || order[at] !== null) return null;
+    order[at] = pid;
+  }
+  return order;
+}
+
+/**
+ * Replays the prefix the way the engine played it (engine/hand.js, rules v2): the blinds, who is to act, what they
+ * must match, the minimum and maximum raise, short all-ins that do or do not reopen the betting, and when a street
+ * closes. Every row must be the action of the player whose turn it was, on the street the hand was on, with the
+ * pot, price, raise bounds and board the engine recorded there. Returns the state before each action
+ * (`before[k]`: chips in, stacks, who folded) or null as soon as a row disagrees: a missing check, an action out of
+ * turn, an action after the street closed, a wrong amount.
+ */
+export function replayChips(prefix) {
+  const pids = Object.keys(prefix.startStacks ?? {});
+  const order = seatOrder(prefix.positions, pids);
+  const blinds = prefix.blinds;
+  if (!order || !Array.isArray(blinds) || !blinds.every((chips) => Number.isInteger(chips) && chips > 0)) return null;
+  const n = order.length;
+  const [sb, bb] = blinds;
+  const stack = {};
+  const bets = {};
   const contrib = {};
-  const streetBet = {};
-  for (const [pid, chips] of Object.entries(prefix.startStacks)) {
-    if (!isChips(chips) || chips === 0) return null;
+  for (const pid of order) {
+    if (!isChips(prefix.startStacks[pid]) || prefix.startStacks[pid] === 0) return null;
+    stack[pid] = prefix.startStacks[pid];
+    bets[pid] = 0;
     contrib[pid] = 0;
-    streetBet[pid] = 0;
   }
-  for (const post of prefix.posts) {
-    if (!post || !Object.hasOwn(contrib, post.playerId) || !isChips(post.amount) || post.amount > prefix.startStacks[post.playerId] - contrib[post.playerId]) return null;
-    contrib[post.playerId] += post.amount;
-    streetBet[post.playerId] += post.amount;
-  }
-  const behind = (pid) => prefix.startStacks[pid] - contrib[pid];
   const folded = new Set();
-  let acted = new Set();
+  const allIn = new Set();
+  const put = (pid, chips) => { stack[pid] -= chips; bets[pid] += chips; contrib[pid] += chips; if (stack[pid] === 0) allIn.add(pid); };
+  // Heads-up the button posts the small blind.
+  const sbAt = n === 2 ? 0 : 1;
+  const bbAt = (sbAt + 1) % n;
+  const posts = prefix.posts ?? [];
+  if (posts.length !== 2) return null;
+  for (const [k, at, blind] of [[0, sbAt, sb], [1, bbAt, bb]]) {
+    const pid = order[at];
+    if (!posts[k] || posts[k].playerId !== pid || posts[k].amount !== Math.min(stack[pid], blind)) return null;
+    put(pid, posts[k].amount);
+  }
   let street = 'preflop';
-  let currentBet = Math.max(0, ...Object.values(streetBet));
-  // A street is over when everyone still in has either no chips left or has acted and matched the bet.
-  const closed = () => Object.keys(contrib).every((pid) => folded.has(pid) || behind(pid) === 0 || (acted.has(pid) && streetBet[pid] === currentBet));
+  let currentBet = bb;
+  let lastRaise = bb;
+  let acted = new Set();
+  let actedAt = {};
+  let toAct = (bbAt + 1) % n;
+
+  const inPot = () => order.filter((pid) => !folded.has(pid));
+  const canPut = (pid) => !folded.has(pid) && !allIn.has(pid) && stack[pid] > 0;
+  const actionable = () => order.filter(canPut);
+  // The lone player still able to act never has to match more than another player in the pot has bet.
+  const toMatch = (pid) => {
+    const able = actionable();
+    if (able.length !== 1 || able[0] !== pid) return currentBet;
+    const others = inPot().filter((id) => id !== pid).map((id) => bets[id]);
+    return others.length ? Math.min(currentBet, Math.max(...others)) : currentBet;
+  };
+  const needs = (at) => {
+    const pid = order[at];
+    if (!canPut(pid)) return false;
+    const matched = bets[pid] >= toMatch(pid);
+    if (actionable().length === 1) return !matched;
+    return !(acted.has(pid) && matched);
+  };
+  const nextNeeding = (from) => { for (let step = 1; step <= n; step += 1) { const at = (from + step) % n; if (needs(at)) return at; } return null; };
+  const closed = () => {
+    if (inPot().length <= 1) return true;
+    const able = actionable();
+    if (able.length === 0) return true;
+    if (able.length === 1) return bets[able[0]] >= toMatch(able[0]);
+    return able.every((pid) => acted.has(pid) && bets[pid] >= currentBet);
+  };
+  const mark = (pid) => { acted.add(pid); actedAt[pid] = currentBet; };
+
   const before = [];
+  let over = false;
   for (const action of prefix.actions) {
-    const pid = action.playerId;
-    if (!Object.hasOwn(contrib, pid) || !STREETS.includes(action.street) || folded.has(pid) || behind(pid) === 0) return null;
-    if (action.street !== street) {
-      if (STREETS.indexOf(action.street) !== STREETS.indexOf(street) + 1 || !closed()) return null;
-      street = action.street;
-      for (const key of Object.keys(streetBet)) streetBet[key] = 0;
-      currentBet = 0;
-      acted = new Set();
-    }
-    const pot = Object.values(contrib).reduce((sum, chips) => sum + chips, 0);
-    const price = Math.min(currentBet - streetBet[pid], behind(pid));
+    if (over || toAct === null || !needs(toAct)) return null;
+    const pid = order[toAct];
+    if (action.playerId !== pid || action.street !== street) return null;
+    const pot = order.reduce((sum, id) => sum + contrib[id], 0);
+    const mine = bets[pid];
+    const owed = Math.max(0, toMatch(pid) - mine);
+    const price = Math.min(owed, stack[pid]);
+    const minRaiseTo = currentBet + lastRaise;
+    const maxRaiseTo = mine + stack[pid];
     if (action.potTotal !== pot || action.callAmount !== price) return null;
+    if (action.minRaiseTo !== undefined && action.minRaiseTo !== minRaiseTo) return null;
+    if (action.maxRaiseTo !== undefined && action.maxRaiseTo !== maxRaiseTo) return null;
     if (street !== 'preflop') {
       const shown = Array.isArray(action.board) ? action.board : [];
-      if (shown.length !== BOARD_CARDS[street] || shown.some((card, i) => card !== prefix.board[i])) return null;
+      if (shown.length !== BOARD_CARDS[street] || shown.some((card, k) => card !== prefix.board[k])) return null;
     }
-    before.push({ contrib: { ...contrib }, folded: new Set(folded), pot });
-    if (action.action === 'fold') folded.add(pid);
-    else if (action.action === 'check') { if (price !== 0) return null; }
+    before.push({ contrib: { ...contrib }, stack: { ...stack }, folded: new Set(folded), pot });
+    // A fold and a check move no chips, and the record must say so.
+    if ((action.action === 'fold' || action.action === 'check') && action.amount !== undefined && action.amount !== 0) return null;
+    if (action.action === 'fold') { folded.add(pid); mark(pid); }
+    else if (action.action === 'check') { if (owed !== 0) return null; mark(pid); }
     else if (action.action === 'call') {
-      if (price === 0 || action.amount !== price) return null;
-      contrib[pid] += price;
-      streetBet[pid] += price;
+      if (owed === 0 || price <= 0 || action.amount !== price) return null;
+      put(pid, price);
+      mark(pid);
     } else if (action.action === 'raise') {
-      // A raise records the street total it raises to and the most it could have been; without the cap a shove
-      // cannot be told from a raise. Below the minimum it is legal only as an all-in.
-      const cap = streetBet[pid] + behind(pid);
-      if (!isChips(action.amount) || action.maxRaiseTo !== cap || action.amount <= currentBet || action.amount > cap) return null;
-      if (isChips(action.minRaiseTo) && action.amount < action.minRaiseTo && action.amount !== cap) return null;
-      contrib[pid] += action.amount - streetBet[pid];
-      streetBet[pid] = action.amount;
+      // Both bounds must be on the record: without the cap a shove cannot be told from a raise.
+      if (action.minRaiseTo === undefined || action.maxRaiseTo === undefined || !isChips(action.amount)) return null;
+      const blocked = acted.has(pid) && currentBet - (actedAt[pid] ?? currentBet) < lastRaise;
+      const answered = actionable().some((id) => id !== pid);
+      if (blocked || !answered || maxRaiseTo <= currentBet) return null;
+      if (minRaiseTo > maxRaiseTo ? action.amount !== maxRaiseTo : action.amount < minRaiseTo || action.amount > maxRaiseTo) return null;
+      const by = action.amount - currentBet;
+      const full = action.amount >= currentBet + lastRaise;
+      put(pid, action.amount - mine);
       currentBet = action.amount;
+      if (full) { lastRaise = by; acted = new Set([pid]); actedAt = { [pid]: action.amount }; } else mark(pid);
     } else return null;
-    acted.add(pid);
+    // What the engine does after an action.
+    if (inPot().length <= 1) { over = true; continue; }
+    if (!closed()) { toAct = nextNeeding(toAct); continue; }
+    if (actionable().length <= 1 || street === 'river') { over = true; continue; }
+    street = STREETS[STREETS.indexOf(street) + 1];
+    for (const id of order) bets[id] = 0;
+    currentBet = 0;
+    lastRaise = bb;
+    acted = new Set();
+    actedAt = {};
+    toAct = nextNeeding(0);
   }
   return before;
 }
@@ -177,7 +265,8 @@ function preflopLine(prefix, seated, bb) {
   return { seated, potType, opener, defender, openerId, defenderId, projected, openBb: round4(openBb), threeBetBb: threeBetBb === null ? null : round4(threeBetBb) };
 }
 
-function analyze(prefix, chartOf, tree) {
+// `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
+function analyze(prefix, chartOf, tree, memo = null) {
   if (!SOLVED_STREETS.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');
@@ -199,7 +288,7 @@ function analyze(prefix, chartOf, tree) {
   const villainId = sawFlop.find((pid) => pid !== HOST_ID);
   const start = before[first];
   if (start.folded.has(HOST_ID) || start.folded.has(villainId)) return refuse('evidence');
-  const behind = sawFlop.map((pid) => prefix.startStacks[pid] - start.contrib[pid]);
+  const behind = sawFlop.map((pid) => start.stack[pid]);
   if (behind.some((chips) => chips <= 0)) return refuse('all-in');
   const pot = start.pot / bb;
   const stack = Math.min(...behind) / bb;
@@ -216,17 +305,21 @@ function analyze(prefix, chartOf, tree) {
   // Out of position: whichever of the two acted first on the flop.
   const ids = prefix.actions[flopAt].playerId === HOST_ID ? [HOST_ID, villainId] : [villainId, HOST_ID];
   const heroSide = ids.indexOf(HOST_ID);
-  const ranges = [];
-  for (const pid of ids) {
-    const seen = [];
-    for (let k = flopAt; k < first; k += 1) {
-      const action = prefix.actions[k];
-      if (action.playerId !== pid) continue;
-      seen.push({ action: action.action, board: action.board.map((card) => cardInt(card)), potTotal: action.potTotal, callAmount: action.callAmount, amount: action.amount });
+  let ranges = memo?.get(street) ?? null;
+  if (!ranges) {
+    ranges = [];
+    for (const pid of ids) {
+      const seen = [];
+      for (let k = flopAt; k < first; k += 1) {
+        const action = prefix.actions[k];
+        if (action.playerId !== pid) continue;
+        seen.push({ action: action.action, board: action.board.map((card) => cardInt(card)), potTotal: action.potTotal, callAmount: action.callAmount, amount: action.amount });
+      }
+      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen);
+      if (!narrowed) return refuse('evidence');
+      ranges.push(narrowed);
     }
-    const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen);
-    if (!narrowed) return refuse('evidence');
-    ranges.push(narrowed);
+    memo?.set(street, ranges);
   }
 
   // The street's actions up to the decision, and the decision itself, as commitments in bb. A raise beyond the
@@ -253,7 +346,8 @@ function analyze(prefix, chartOf, tree) {
   // The engine lets a player fold with nothing to call; the modeled game has no such action.
   if (decided.action === 'fold' && decided.callAmount === 0) return refuse('action');
   const chosen = stepOf(decided);
-  if (!chosen || line.length > SPOT_LIMITS.maxLineSteps) return refuse('evidence');
+  if (!chosen) return refuse('evidence');
+  if (line.length > SPOT_LIMITS.maxLineSteps) return refuse('limit');
 
   const hole = prefix.hole;
   if (hole.length !== 2 || hole.some((card) => cardInt(card) < 0 || board.includes(cardInt(card))) || hole[0] === hole[1]) return refuse('evidence');
@@ -279,14 +373,15 @@ function analyze(prefix, chartOf, tree) {
   return {
     eligible: true, spec: normal, heroSide, hole: [...hole], line, chosen, path: prepared.focus.path, action,
     spotKeys: charted.spotKeys, seated: situation.seated, positions, potType: situation.potType,
-    outside: !(ranges[heroSide][classOfCards(hole)] > 0), projected, depthBb: round4(depth), openBb: situation.openBb, threeBetBb: situation.threeBetBb,
+    // Whether the solve holds the host's hand is read from the ranges the solve will use (weights below 0.0001 are gone).
+    outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected, depthBb: round4(depth), openBb: situation.openBb, threeBetBb: situation.threeBetBb,
   };
 }
 
-function inspect(replay, decisionId, chartOf, tree) {
+function inspect(replay, decisionId, chartOf, tree, memo = null) {
   const prefix = replayPrefix(replay, decisionId);
   if (!prefix) return refuse('evidence');
-  try { return analyze(prefix, chartOf, tree); } catch (error) {
+  try { return analyze(prefix, chartOf, tree, memo); } catch (error) {
     if (error?.code === 'SOLVER_TOO_LARGE') throw error;
     return refuse('evidence');
   }
@@ -300,11 +395,12 @@ function inspect(replay, decisionId, chartOf, tree) {
 export function replayDecisions(replay, chartOf) {
   if (!isObject(replay) || !Array.isArray(replay.actions)) return [];
   const rows = [];
+  const memo = new Map();
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
     let result;
-    try { result = inspect(replay, action.decisionId, chartOf, 'light'); } catch { result = refuse('evidence'); }
+    try { result = inspect(replay, action.decisionId, chartOf, 'light', memo); } catch { result = refuse('evidence'); }
     rows.push({ decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
       eligible: result.eligible, reason: result.eligible ? null : result.reason });
   }

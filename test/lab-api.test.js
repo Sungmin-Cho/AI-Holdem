@@ -1,0 +1,197 @@
+// The solver lab over HTTP (tools/drill-server.js): routes, validation, error codes, the capability and the assets.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { startDrillServer } from '../tools/drill-server.js';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+
+const TOKEN = 'lab-api-token';
+const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function serve(t, options = {}) {
+  const storeDir = options.storeDir ?? createOwnedTempDir('lab-api');
+  const handle = await startDrillServer({ storeDir, token: TOKEN, ...options });
+  let closed = false;
+  const close = async () => { if (!closed) { closed = true; await handle.close(); } };
+  t.after(close);
+  const call = async (method, route, body, headers = { 'x-drill-token': TOKEN }) => {
+    const response = await fetch(`http://127.0.0.1:${handle.port}${route}`, { method, headers: { ...headers, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    const text = await response.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* an asset */ }
+    return { status: response.status, type: response.headers.get('content-type'), ...(json ?? { text }) };
+  };
+  const solved = async (spotId, extra = {}) => {
+    let progress = (await call('POST', '/api/lab/solve', { spotId, ...extra })).solve;
+    for (let k = 0; progress.state === 'running'; k += 1) { assert.ok(k < 2000); await sleep(15); progress = (await call('GET', `/api/lab/solve?id=${progress.solveId}`)).solve; }
+    return progress;
+  };
+  return { storeDir, call, solved, close, port: handle.port };
+}
+
+test('the lab is offered with its capability, its page and that page\'s whole import closure', async (t) => {
+  const { call } = await serve(t);
+  const health = await call('GET', '/api/health');
+  assert.equal(health.capabilities.solverLab, 1);
+  for (const [url, type] of [['/lab.html', 'text/html'], ['/lab.js', 'text/javascript'], ['/lab-format.js', 'text/javascript'], ['/lab.css', 'text/css'],
+    ['/replay-library-state.js', 'text/javascript'], ['/spot-chart.js', 'text/javascript'], ['/public/card-render.js', 'text/javascript']]) {
+    const asset = await call('GET', url, null, {});
+    assert.equal(asset.status, 200, url);
+    assert.ok(asset.type.startsWith(type), url);
+  }
+  // Without the replay assets the lab's closure is still complete.
+  const bare = await serve(t, { replayEnabled: false });
+  assert.equal((await bare.call('GET', '/replay-library-state.js', null, {})).status, 200);
+  assert.equal((await bare.call('GET', '/replay.html', null, {})).status, 404);
+  assert.equal((await bare.call('GET', '/api/health')).capabilities.replayLibrary, undefined);
+  assert.equal((await bare.call('GET', '/api/lab/presets')).replay, false);
+  assert.equal((await bare.call('GET', `/api/lab/hand?game=5ff87004-4756-48be-8df1-860bc0d9b2be&hand=1`)).code, 'NOT_FOUND');
+});
+
+test('a listener without the lab has no capability, no routes and no assets', async (t) => {
+  // A capability handed in from outside does not turn the lab on.
+  const { call } = await serve(t, { labEnabled: false, health: { capabilities: { solverLab: 1, extra: 7 } } });
+  assert.equal((await call('GET', '/api/health')).capabilities.extra, 7);
+  assert.equal((await call('GET', '/api/health')).capabilities.solverLab, undefined);
+  assert.deepEqual([(await call('GET', '/api/lab/presets')).status, (await call('POST', '/api/lab/spot', RIVER)).status], [404, 404]);
+  for (const url of ['/lab.html', '/lab.js', '/lab-format.js', '/lab.css']) assert.equal((await call('GET', url, null, {})).status, 404, url);
+  assert.equal((await call('GET', '/drill.html', null, {})).status, 200);
+});
+
+test('every lab route is behind the study token and the same-origin check', async (t) => {
+  const { call, port } = await serve(t);
+  for (const [method, route, body] of [['GET', '/api/lab/presets'], ['GET', '/api/lab/gate'], ['POST', '/api/lab/spot', RIVER], ['POST', '/api/lab/node', { solveId: 'a'.repeat(24), path: [] }]]) {
+    assert.equal((await call(method, route, body, {})).status, 401, route);
+    assert.equal((await call(method, route, body, { 'x-drill-token': 'wrong' })).status, 401, route);
+    assert.equal((await call(method, route, body, { 'x-drill-token': TOKEN, origin: 'http://evil.invalid' })).status, 403, route);
+    assert.notEqual((await call(method, route, body, { 'x-drill-token': TOKEN, origin: `http://127.0.0.1:${port}` })).status, 403, route);
+  }
+});
+
+test('the whole flow over HTTP: presets, a spot, a solve, a node, a question and its grade', async (t) => {
+  const { call, solved, storeDir } = await serve(t);
+  const presets = await call('GET', '/api/lab/presets');
+  assert.equal(presets.ok, true);
+  assert.deepEqual(presets.seated, [3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(Object.keys(presets.limits).sort(), ['bands', 'convergedShare', 'deadlineMs', 'defaultIterations', 'goalShare', 'maxIterations', 'maxPotBb', 'reachShare', 'supportShare']);
+  assert.deepEqual(await call('GET', '/api/lab/gate'), { status: 200, type: 'application/json; charset=utf-8', ok: true, locked: false });
+  const spot = await call('POST', '/api/lab/spot', RIVER);
+  assert.equal(spot.status, 200);
+  assert.match(spot.spotId, /^[0-9a-f]{24}$/);
+  assert.ok(fs.existsSync(path.join(storeDir, '.training', 'grid-exposure-log.json')));
+  const done = await solved(spot.spotId);
+  assert.equal(done.state, 'done');
+  const node = await call('POST', '/api/lab/node', { solveId: done.solveId, path: [], revision: done.revision, detail: 'AKo' });
+  assert.equal(node.status, 200);
+  assert.equal(node.node.kind, 'decision');
+  assert.ok(node.node.detail.length > 0);
+  assert.equal(node.solve.solveId, done.solveId);
+  const deal = await call('POST', '/api/lab/deal', { solveId: done.solveId, side: 0 });
+  assert.equal(deal.question.side, 0);
+  const grade = await call('POST', '/api/lab/grade', { solveId: done.solveId, path: deal.question.path, side: 0, hand: deal.question.hand, action: 0, revision: deal.solve.revision });
+  assert.equal(grade.status, 200);
+  assert.equal(grade.grade.action, 0);
+  assert.equal(typeof grade.grade.comparable, 'boolean');
+  assert.equal((await call('POST', '/api/lab/stop', { solveId: done.solveId })).solve.state, 'done');
+});
+
+test('error codes keep their HTTP statuses, and another tab\'s solve is named in the refusal', async (t) => {
+  const { call, solved, storeDir } = await serve(t);
+  const first = await call('POST', '/api/lab/spot', RIVER);
+  const second = await call('POST', '/api/lab/spot', { ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] });
+  const a = await solved(first.spotId);
+  const occupied = await call('POST', '/api/lab/solve', { spotId: second.spotId });
+  assert.deepEqual([occupied.status, occupied.code, occupied.solve.solveId], [409, 'LAB_OCCUPIED', a.solveId]);
+  const pairs = [
+    [await call('POST', '/api/lab/node', { solveId: a.solveId, path: [15] }), 400, 'LAB_SPEC_INVALID'],
+    [await call('POST', '/api/lab/node', { solveId: a.solveId, path: [], revision: a.revision + 5 }), 409, 'LAB_STALE'],
+    [await call('POST', '/api/lab/node', { solveId: 'b'.repeat(24), path: [] }), 404, 'LAB_NOT_FOUND'],
+    [await call('POST', '/api/lab/solve', { spotId: 'b'.repeat(24) }), 404, 'LAB_NOT_FOUND'],
+    [await call('GET', `/api/lab/solve?id=${'b'.repeat(24)}`), 404, 'LAB_NOT_FOUND'],
+    [await call('POST', '/api/lab/spot', { ...RIVER, seated: 2, opener: 'SB', defender: 'BB' }), 400, 'LAB_SPEC_INVALID'],
+    [await call('GET', '/api/lab/nothing'), 404, 'NOT_FOUND'],
+    [await call('POST', '/api/lab/nothing', {}), 404, 'NOT_FOUND'],
+    [await call('GET', '/api/lab/solve'), 400, 'USAGE'],
+    [await call('GET', '/api/lab/solve?id=x'), 400, 'USAGE'],
+    [await call('GET', '/api/lab/hand?game=x&hand=0'), 400, 'USAGE'],
+  ];
+  for (const [answer, status, code] of pairs) {
+    assert.equal(answer.status, status, JSON.stringify(answer));
+    if (code) assert.equal(answer.code, code);
+    assert.equal(answer.ok, false);
+  }
+  // Bodies are closed: unknown keys, wrong types and oversized paths are refused before any work.
+  for (const [route, body] of [['spot', { ...RIVER, extra: 1 }], ['spot', { ...RIVER, seated: '6' }], ['spot', { ...RIVER, board: ['Ks', '9d', '4c'] }], ['spot', { potType: 'srp' }],
+    ['solve', { spotId: first.spotId, iterations: 0 }], ['solve', { spotId: first.spotId, iterations: 1001 }], ['solve', { spotId: 'short' }],
+    ['node', { solveId: a.solveId }], ['node', { solveId: a.solveId, path: Array(25).fill(0) }], ['node', { solveId: a.solveId, path: [-1] }], ['node', { solveId: a.solveId, path: ['Zz'] }],
+    ['node', { solveId: a.solveId, path: [], hand: ['Ah'] }], ['node', { solveId: a.solveId, path: [], side: 2 }], ['node', { solveId: a.solveId, path: [], revision: 0 }],
+    ['node', { solveId: a.solveId, path: [], hand: ['Ah', 'Kh'] }], ['node', { solveId: a.solveId, path: [], side: 0 }], ['node', { solveId: a.solveId, path: [], detail: 'ZZ' }], ['node', { solveId: a.solveId, path: [], detail: 'aks' }],
+    ['grade', { solveId: a.solveId, path: [], side: 0, hand: ['Ah', 'Kh'] }], ['deal', { solveId: a.solveId, side: 'x' }], ['stop', {}],
+    // An answer without the revision of its question is not graded against whatever the solve has become.
+    ['grade', { solveId: a.solveId, path: [], side: 0, hand: ['Ah', 'Kh'], action: 0 }],
+    ['hand-spot', { gameId: 'g', handNo: 0, decisionId: 'd' }]]) {
+    const answer = await call('POST', `/api/lab/${route}`, body);
+    assert.deepEqual([answer.status, answer.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
+  }
+  // A measurement run: content is refused with 409, progress is not.
+  fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), JSON.stringify({ sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, pending: null }));
+  const locked = await call('POST', '/api/lab/node', { solveId: a.solveId, path: [] });
+  assert.deepEqual([locked.status, locked.code, locked.node], [409, 'GRID_LOCKED', undefined]);
+  assert.deepEqual([(await call('POST', '/api/lab/spot', RIVER)).status, (await call('GET', '/api/lab/gate')).locked], [409, true]);
+  assert.equal((await call('GET', `/api/lab/solve?id=${a.solveId}`)).solve.state, 'done');
+  fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), '{broken');
+  const busy = await call('POST', '/api/lab/node', { solveId: a.solveId, path: [] });
+  assert.deepEqual([busy.status, busy.code], [409, 'STUDY_BUSY']);
+});
+
+test('played hands over HTTP: the list, a refusal as an ordinary answer, and a spot', async (t) => {
+  const storeDir = createOwnedTempDir('lab-api');
+  const game = await playScriptedHands(storeDir, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  const { call, solved } = await serve(t, { storeDir });
+  const listed = await call('GET', `/api/lab/hand?game=${game.gameId}&hand=1`);
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.decisions.map((row) => row.eligible), [false, true, true]);
+  assert.equal(listed.bigBlind, 50);
+  const refused = await call('POST', '/api/lab/hand-spot', { gameId: game.gameId, handNo: 1, decisionId: listed.decisions[0].decisionId });
+  assert.deepEqual([refused.status, refused.ok, refused.eligible, refused.reason], [200, true, false, 'street']);
+  const spot = await call('POST', '/api/lab/hand-spot', { gameId: game.gameId, handNo: 1, decisionId: listed.decisions[2].decisionId, tree: 'light' });
+  assert.deepEqual([spot.status, spot.eligible, spot.hero.side, spot.hero.action], [200, true, 1, 0]);
+  const done = await solved(spot.spotId);
+  const grade = await call('POST', '/api/lab/grade', { solveId: done.solveId, path: spot.hero.path, side: spot.hero.side, hand: spot.hero.hand, action: spot.hero.action, revision: done.revision });
+  assert.equal(grade.grade.comparable, true);
+  assert.deepEqual([(await call('GET', `/api/lab/hand?game=${game.gameId}&hand=9`)).status, (await call('GET', '/api/lab/hand?game=nope&hand=1')).status], [404, 400]);
+  assert.equal((await call('POST', '/api/lab/hand-spot', { gameId: game.gameId, handNo: 9, decisionId: 'd-9-turn-1' })).status, 404);
+});
+
+test('the capability is the page: a listener that does not serve the lab\'s files does not offer the lab', async (t) => {
+  // An asset table without the lab's files, as an older build's would be.
+  const assets = new Map([['/', ['server/drill-public/drill.html', 'text/html; charset=utf-8']], ['/drill.html', ['server/drill-public/drill.html', 'text/html; charset=utf-8']]]);
+  const { call } = await serve(t, { staticAssets: assets });
+  assert.equal((await call('GET', '/api/health')).capabilities.solverLab, undefined);
+  assert.equal((await call('GET', '/api/lab/presets')).status, 404);
+  assert.equal((await call('GET', '/lab.html', null, {})).status, 404);
+});
+
+test('a handler that was closed does not start a lab for a request that arrives late', async () => {
+  const { createDrillHandler } = await import('../tools/drill-server.js');
+  let created = 0;
+  const handler = createDrillHandler({ storeDir: createOwnedTempDir('lab-api'), token: TOKEN });
+  await handler.dispose();
+  const res = { headersSent: false, destroyed: false, writeHead(status) { this.status = status; }, end(body) { this.body = JSON.parse(body); created += 1; } };
+  await handler({ method: 'GET', url: '/api/lab/presets', headers: { 'x-drill-token': TOKEN }, socket: { localPort: 1 } }, res);
+  assert.deepEqual([res.status, res.body.code, created], [404, 'NOT_FOUND', 1]);
+});
+
+test('closing the server ends a running solve: nothing keeps the process alive and nothing answers afterwards', async (t) => {
+  const { call, close, port } = await serve(t);
+  const spot = await call('POST', '/api/lab/spot', { ...RIVER, street: 'turn', turnLine: undefined, board: ['Ks', '9d', '4c', '7h'], tree: 'standard' });
+  const started = await call('POST', '/api/lab/solve', { spotId: spot.spotId, iterations: 1000 });
+  assert.equal(started.solve.state, 'running');
+  await close();
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/api/health`, { headers: { 'x-drill-token': TOKEN } }));
+});

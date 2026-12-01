@@ -5,7 +5,7 @@ import { cardInt, cardStr } from '../../shared/poker-eval.js';
 import { hashCanonical } from '../../shared/decision-observation.js';
 import { BOARD_CARDS, TREE_LIMITS, actionIndex, buildTree, normalizeTreeConfig, pathOfLine } from './tree.js';
 import { normalizeRange, rangeHands } from './ranges.js';
-import { estimateBytes } from './cfr.js';
+import { estimateBytes, pairMass } from './cfr.js';
 
 export const SPOT_SCHEMA_VERSION = 1;
 // The first version solves the turn and the river. A flop subgame is two
@@ -103,7 +103,8 @@ function runoutsFrom(street) {
 export function prepareSpot(normalized) {
   const board = normalized.board.map((card) => cardInt(card));
   const hands = normalized.ranges.map((range) => rangeHands(range, board));
-  if (!hands[0].c1.length || !hands[1].c1.length) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left on this board');
+  // The same test the solver applies: some hand of one range must be dealable with some hand of the other.
+  if (!hands[0].c1.length || !hands[1].c1.length || !(pairMass(hands) > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together on this board');
   const deck = [];
   for (let card = 0; card < 52; card += 1) if (!board.includes(card)) deck.push(card);
   const tree = buildTree({ street: normalized.street, pot: normalized.pot, stack: normalized.stack, config: normalized.tree,

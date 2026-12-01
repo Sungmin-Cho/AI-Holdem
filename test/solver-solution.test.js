@@ -388,3 +388,25 @@ test('questions are reproducible from the random numbers, and either side can be
   const last = solved.solution.sampleQuestion({ side: 0, uniform: () => 1 - 2 ** -32 });
   assert.ok(last === null || last.side === 0);
 });
+
+test('with no seat asked for, each seat gets half the questions, whichever decides more often', () => {
+  // In the polar game the in-position player decides once in every hand (after the check) and the out-of-position
+  // player twice in most (the root, and facing the bet): by visits it would get well over half.
+  const solved = solveSpot(POLAR, 600);
+  const visits = [0, 1].map((side) => { let n = 0; for (const key of questionDistribution(solved, side, cardStr).distribution.keys()) n += JSON.parse(key)[1].length >= 0 ? 1 : 0; return n; });
+  assert.ok(visits[0] > 0 && visits[1] > 0);
+  const uniform = uniformFrom('either-side');
+  const count = [0, 0];
+  for (let k = 0; k < 8000; k += 1) count[solved.solution.sampleQuestion({ uniform }).side] += 1;
+  close(count[0] / 8000, 0.5, 0.03, 'the seat is drawn evenly first');
+});
+
+test('when no hand that is played out is kept, the sampler gives up instead of looping', () => {
+  const solved = solveSpot(RIVER, 20);
+  let calls = 0;
+  // Every acceptance draw is refused: the largest random number is never below (decisions met) / (most possible),
+  // except when a hand meets the most decisions possible.
+  const question = solved.solution.sampleQuestion({ side: 1, uniform: () => { calls += 1; return 1 - 2 ** -32; } });
+  assert.ok(question === null || question.side === 1);
+  assert.ok(calls <= SOLUTION_LIMITS.maxSampleTries * 40, `bounded work: ${calls} random numbers`);
+});

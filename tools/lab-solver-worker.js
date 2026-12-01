@@ -30,7 +30,8 @@ export function createLabWorker({ post, now = Date.now, pause = () => new Promis
   // `revision` names the strategy an answer was computed from: the iteration count, which only moves while running.
   function snapshot() {
     return { iteration: job.solver.iteration, revision: job.solver.iteration, target: job.target, running: job.running, stopped: job.stopped,
-      exploitabilityBb: job.gap, exploitabilityShare: job.gap === null ? null : job.gap / job.spec.pot,
+      // The gap was measured at `measuredAt`; while the solve runs that can be a few iterations behind.
+      exploitabilityBb: job.gap, exploitabilityShare: job.gap === null ? null : job.gap / job.spec.pot, measuredAt: job.measuredAt < 0 ? null : job.measuredAt,
       converged: job.gap !== null && job.gap / job.spec.pot <= CONVERGED_SHARE, elapsedMs: job.elapsed + (job.running ? now() - job.since : 0),
       decisions: job.tree.decisions.length, hands: [...job.solver.size] };
   }
@@ -47,6 +48,9 @@ export function createLabWorker({ post, now = Date.now, pause = () => new Promis
     let lastPost = 0;
     try {
       while (job.solver.iteration < job.target) {
+        // Messages are handled between iterations, the first one included: a solve can be stopped before it began.
+        await pause();
+        if (job.halt) { job.stopped = 'stopped'; break; }
         job.solver.iterate();
         job.cache.clear();
         const done = job.solver.iteration;
@@ -56,8 +60,6 @@ export function createLabWorker({ post, now = Date.now, pause = () => new Promis
         }
         if (now() - job.since + job.elapsed >= job.deadlineMs) { job.stopped = 'deadline'; break; }
         if (now() - lastPost >= PROGRESS_MS) { lastPost = now(); post({ event: 'progress', status: snapshot() }); }
-        await pause();
-        if (job.halt) { job.stopped = 'stopped'; break; }
       }
       if (!job.stopped) job.stopped = 'target';
       if (job.solver.iteration > 0 && job.measuredAt !== job.solver.iteration) measure();

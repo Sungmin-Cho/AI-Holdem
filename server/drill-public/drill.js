@@ -294,6 +294,11 @@ export function createStudyController({ api, storage, storageKey, initialTarget 
   };
 }
 
+/** The solver lab's link, or null when this study service does not offer the lab (an older service, for one). */
+export function labEntryHref(health, token) {
+  return health?.ok === true && health.capabilities?.solverLab === 1 ? `/lab.html#${new URLSearchParams({ token })}` : null;
+}
+
 export function replayEntryState(health, token) {
   if (health?.ok !== true) return { message: '플레이 기록 연결을 확인하지 못했습니다.', retry: true };
   if (health.capabilities?.replayLibrary !== 1) return { message: '구버전 학습 서비스가 실행 중입니다. 서버에서 학습 서비스를 종료한 뒤 다시 열어 주세요.', retry: true };
@@ -673,12 +678,15 @@ async function mountStudy() {
     if (!$('replay-entry-link')) return;
     $('replay-entry-link').hidden = true;
     $('replay-entry-retry').hidden = true;
+    if ($('lab-entry-link')) $('lab-entry-link').hidden = true;
     let health;
     try { health = await api('/api/health'); } catch { health = null; }
     const state = replayEntryState(health, entry.token);
     $('replay-entry-status').textContent = state.message;
     $('replay-entry-retry').hidden = !state.retry;
     if (state.href) { $('replay-entry-link').href = state.href; $('replay-entry-link').hidden = false; }
+    const lab = labEntryHref(health, entry.token);
+    if ($('lab-entry-link')) { $('lab-entry-link').hidden = !lab; if (lab) $('lab-entry-link').href = lab; }
   }
   $('replay-entry-retry')?.addEventListener('click', refreshReplayEntry);
   void refreshReplayEntry();

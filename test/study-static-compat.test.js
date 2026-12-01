@@ -183,3 +183,67 @@ test('the old allow-list and the current service both serve the whole page graph
   const current = await statusesOf(urls, null);
   assert.deepEqual(Object.entries(current).filter(([, status]) => status !== 200), [], 'current service');
 });
+
+// ---- the solver lab ----------------------------------------------------------------------------------------------
+// The lab is a new page. The two pages that existed before it only gained a link, shown when the service says it
+// offers the lab, so an older running service (old allow-list, new files on disk) still serves them whole.
+
+// Every same-origin resource an HTML file names in src or href (scripts, stylesheets, preloads).
+function htmlResources(file) {
+  const html = fs.readFileSync(path.join(ROOT, file), 'utf8');
+  return [...html.matchAll(/\b(?:src|href)="([^"]+)"/g)].map((match) => match[1]).filter((url) => url.startsWith('/') && !url.startsWith('//')).map((url) => url.split(/[?#]/)[0]);
+}
+
+test('the study room and the play record still load whole from a service that predates the lab', async () => {
+  const dir = createOwnedTempDir('static-compat-old-pages');
+  const urls = new Set(['/drill.html', '/replay.html', ...htmlResources('server/drill-public/drill.html'), ...htmlResources('server/drill-public/replay.html')]);
+  for (const [entry, url] of [['server/drill-public/drill.js', '/drill.js'], ['server/drill-public/replay.js', '/replay.js']]) {
+    fs.rmSync(path.join(dir, 'requests.jsonl'), { force: true });
+    for (const [key, fileUrl] of pageGraph(dir, path.join(ROOT, entry), url)) {
+      urls.add(key);
+      assert.ok(OLD_FILE.has(key), `${url} imports ${key}, which the old allow-list does not serve`);
+      assert.ok(sameFile(fileUrl, path.join(ROOT, OLD_FILE.get(key))), key);
+    }
+  }
+  assert.ok(urls.has('/replay-library-state.js') && urls.has('/public/replay-player.js') && urls.has('/drill.css'), 'both pages were walked');
+  assert.equal([...urls].some((url) => url.includes('lab')), false, 'neither page loads anything of the lab');
+  const old = await statusesOf([...urls], new Map(OLD_SERVICE_ASSETS.map(([url, file, mime]) => [url, [file, mime]])));
+  assert.deepEqual(Object.entries(old).filter(([, status]) => status !== 200), [], 'old allow-list');
+  // The lab's own page is simply not there on the old service; its links stay hidden (next test), so nothing asks for it.
+  const lab = await statusesOf(['/lab.html', '/lab.js'], new Map(OLD_SERVICE_ASSETS.map(([url, file, mime]) => [url, [file, mime]])));
+  assert.deepEqual([lab['/lab.html'], lab['/lab.js']], [404, 404]);
+});
+
+test('the lab links are hidden in the markup and shown only when the service reports the lab', async () => {
+  const drillHtml = fs.readFileSync(path.join(ROOT, 'server/drill-public/drill.html'), 'utf8');
+  const replayHtml = fs.readFileSync(path.join(ROOT, 'server/drill-public/replay.html'), 'utf8');
+  assert.match(drillHtml, /<a id="lab-entry-link"[^>]*\bhidden\b[^>]*>/);
+  assert.doesNotMatch(drillHtml.match(/<a id="lab-entry-link"[^>]*>/)[0], /href=/, 'no address until the service offers the lab');
+  assert.match(replayHtml, /<a id="lab-hand-link"[^>]*\bhidden\b[^>]*>/);
+  assert.doesNotMatch(replayHtml.match(/<a id="lab-hand-link"[^>]*>/)[0], /href=/);
+  const { labEntryHref } = await import('../server/drill-public/drill.js');
+  assert.equal(labEntryHref({ ok: true, capabilities: { study: true, playReport: 1, replayLibrary: 1 } }, 'tok'), null, 'a service from before the lab');
+  assert.equal(labEntryHref({ ok: false, capabilities: { solverLab: 1 } }, 'tok'), null);
+  assert.equal(labEntryHref(null, 'tok'), null);
+  assert.equal(labEntryHref({ ok: true, capabilities: { solverLab: 1 } }, 'a b'), '/lab.html#token=a+b');
+});
+
+test('the lab page loads whole from the current service: its markup and its import graph, with the replay assets on or off', async () => {
+  const dir = createOwnedTempDir('static-compat-lab');
+  const graph = pageGraph(dir, path.join(ROOT, 'server/drill-public/lab.js'), '/lab.js');
+  assert.ok(graph.has('/lab-format.js') && graph.has('/spot-chart.js') && graph.has('/replay-library-state.js') && graph.has('/public/card-render.js'), 'the walk follows the imports');
+  assert.deepEqual([...graph.keys()].filter((key) => key.startsWith('EXTERNAL')), []);
+  const urls = [...new Set(['/lab.html', ...htmlResources('server/drill-public/lab.html'), ...graph.keys()])];
+  assert.deepEqual(Object.entries(await statusesOf(urls, null)).filter(([, status]) => status !== 200), [], 'current service');
+  // The same page on a listener without the replay assets.
+  const storeDir = createOwnedTempDir('static-compat-lab-bare');
+  const server = http.createServer(createDrillHandler({ storeDir, token: 'compat-token', replayEnabled: false }));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    for (const url of urls) {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}${url}`);
+      await response.arrayBuffer();
+      assert.equal(response.status, 200, `${url} without the replay assets`);
+    }
+  } finally { await new Promise((resolve) => { server.close(resolve); server.closeAllConnections?.(); }); }
+});

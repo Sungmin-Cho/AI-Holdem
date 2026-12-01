@@ -501,3 +501,32 @@ test('malformed hands are refused', () => {
     bad((h) => { h.c1[0] = board[0]; h.c2[0] = 51; }),
   ]) assert.throws(() => createSolver({ tree, board, hands: [broken, handsOf(['QQ'], board)] }), (error) => error.code === 'SOLVER_SPEC_INVALID');
 });
+
+test('a hand that never reached a node plays its trained strategy there: regret matching, uniform only without positive regret', () => {
+  const board = ints(['Kd', 'Qh', '8c', '5s', '2d']);
+  const { tree, hands, solver } = solverFor({ street: 'river', board, pot: 8, stack: 30, config: { bet: [0.5, 1], raise: [], maxRaises: 0 }, ranges: OVERLAP });
+  run(solver, 5);
+  const node = tree.root;
+  const n = hands[0].c1.length;
+  assert.equal(node.actions.length, 3);
+  // Hand 0 has an average; hands 1 to 3 are given no strategy sum and known regrets.
+  const set = (h, sums, regrets) => { for (let a = 0; a < 3; a += 1) { node.sum[a * n + h] = sums[a]; node.regret[a * n + h] = regrets[a]; } };
+  set(0, [1, 3, 0], [9, -9, 9]);
+  set(1, [0, 0, 0], [3, -2, 1]);
+  set(2, [0, 0, 0], [-1, 0, -4]);
+  set(3, [0, 0, 0], [0, 5, 0]);
+  const average = solver.averageStrategy(node);
+  const mix = (h) => [0, 1, 2].map((a) => average[a * n + h]);
+  assert.deepEqual(mix(0), [0.25, 0.75, 0], 'a strategy sum is used as it is, whatever the regrets say');
+  assert.deepEqual(mix(1), [0.75, 0, 0.25], 'positive regrets, in proportion');
+  assert.deepEqual(mix(2), [1 / 3, 1 / 3, 1 / 3], 'no positive regret: uniform');
+  assert.deepEqual(mix(3), [0, 1, 0]);
+  // The value of a hand below that node follows the same mix: its counterfactual value is the mix of its action values.
+  const opp = Float64Array.from(hands[1].weight);
+  const below = node.children.map((child) => solver.valuesAt(child, 0, opp, []));
+  const at = solver.valuesAt(node, 0, opp, []);
+  for (const h of [0, 1, 2, 3]) {
+    const expected = mix(h).reduce((sum, p, a) => sum + p * below[a][h], 0);
+    assert.ok(Math.abs(at[h] - expected) < 1e-9, `hand ${h}`);
+  }
+});
