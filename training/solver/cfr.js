@@ -1,0 +1,404 @@
+// Discounted counterfactual regret minimization over a heads-up postflop
+// betting tree (pure: no I/O, no clock, no randomness). Every hand of a range
+// is carried through the tree as one vector entry, so a traversal costs
+// (nodes x hands) and card removal between the two ranges is exact.
+//
+// Utilities are zero-sum around the starting pot: winning a pot is worth half
+// the starting pot plus what the loser added, losing it costs the same.
+import { scoreCards } from '../../shared/poker-eval.js';
+import { BOARD_CARDS } from './tree.js';
+
+const ALPHA = 1.5;
+const GAMMA = 2;
+const NEGATIVE_DISCOUNT = 0.5;
+
+function coded(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/**
+ * Bytes the solver allocates for a tree: regrets and strategy sums of every
+ * decision node, plus the strengths of every runout.
+ */
+export function estimateBytes({ decisions, hands, runouts }) {
+  let bytes = 0;
+  for (const node of decisions) bytes += node.actions.length * hands[node.player] * 8;
+  bytes += runouts * (hands[0] + hands[1]) * 8;
+  return bytes;
+}
+
+/**
+ * hands[p] = { c1: Uint8Array, c2: Uint8Array, weight: Float64Array } for
+ * player p, with no hand touching the board. Returns a solver whose
+ * `iterate()` runs one DCFR iteration (both players).
+ */
+export function createSolver({ tree, board, hands, float64 = false }) {
+  const size = [hands[0].c1.length, hands[1].c1.length];
+  if (!size[0] || !size[1]) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
+  const rootBoardSize = board.length;
+  const maxN = Math.max(size[0], size[1]);
+  // Every hand is two different cards off the board, lower card first, listed once, with a positive weight.
+  for (let p = 0; p < 2; p += 1) {
+    const seen = new Set();
+    for (let i = 0; i < size[p]; i += 1) {
+      const a = hands[p].c1[i];
+      const b = hands[p].c2[i];
+      const weight = hands[p].weight[i];
+      if (!(a < b) || b > 51 || board.includes(a) || board.includes(b) || seen.has(a * 64 + b)
+        || !(weight > 0) || !Number.isFinite(weight)) throw coded('SOLVER_SPEC_INVALID', 'a range holds a malformed hand');
+      seen.add(a * 64 + b);
+    }
+  }
+  // Regrets and strategy sums: single precision unless asked otherwise (tests compare the two).
+  const Store = float64 ? Float64Array : Float32Array;
+
+  // same[p][i]: index of the identical two cards in the opponent's range, or -1.
+  const same = [0, 1].map((p) => {
+    const other = hands[1 - p];
+    const index = new Map();
+    for (let j = 0; j < other.c1.length; j += 1) index.set(other.c1[j] * 64 + other.c2[j], j);
+    const out = new Int32Array(size[p]).fill(-1);
+    for (let i = 0; i < size[p]; i += 1) out[i] = index.get(hands[p].c1[i] * 64 + hands[p].c2[i]) ?? -1;
+    return out;
+  });
+  // withCard[p][card]: the hands of player p that hold the card.
+  const withCard = [0, 1].map((p) => {
+    const lists = Array.from({ length: 52 }, () => []);
+    for (let i = 0; i < size[p]; i += 1) { lists[hands[p].c1[i]].push(i); lists[hands[p].c2[i]].push(i); }
+    return lists.map((list) => Int32Array.from(list));
+  });
+
+  for (const node of tree.decisions) {
+    const cells = node.actions.length * size[node.player];
+    node.regret = new Store(cells);
+    node.sum = new Store(cells);
+  }
+
+  // Showdown strengths per full board, computed when a runout is first reached.
+  const strengthCache = new Map();
+  function strengthsFor(dealt) {
+    const key = dealt.length === 2 && dealt[0] > dealt[1] ? `${dealt[1]},${dealt[0]}` : dealt.join(',');
+    let entry = strengthCache.get(key);
+    if (entry) return entry;
+    const full = [...board, ...dealt];
+    if (full.length !== BOARD_CARDS.river) throw coded('SOLVER_INTERNAL', 'showdown before the river');
+    const cards = new Array(7);
+    for (let k = 0; k < 5; k += 1) cards[k + 2] = full[k];
+    entry = [0, 1].map((p) => {
+      const strength = new Int32Array(size[p]);
+      for (let i = 0; i < size[p]; i += 1) {
+        const a = hands[p].c1[i];
+        const b = hands[p].c2[i];
+        if (full.includes(a) || full.includes(b)) { strength[i] = -1; continue; }
+        cards[0] = a; cards[1] = b;
+        strength[i] = scoreCards(cards);
+      }
+      const order = Int32Array.from({ length: size[p] }, (_, i) => i).sort((x, y) => strength[x] - strength[y]);
+      return { strength, order };
+    });
+    strengthCache.set(key, entry);
+    return entry;
+  }
+
+  // Scratch vectors, one stack per recursion depth.
+  const pool = [];
+  function scratch(depth, slot) {
+    const level = pool[depth] ?? (pool[depth] = []);
+    return level[slot] ?? (level[slot] = new Float64Array(maxN));
+  }
+  const cardSum = new Float64Array(52);
+
+  // out[i] = sum of the opponent's reach over hands that share no card with i.
+  function compatible(pl, opp, out) {
+    const other = hands[1 - pl];
+    const n = size[1 - pl];
+    cardSum.fill(0);
+    let total = 0;
+    for (let j = 0; j < n; j += 1) {
+      const reach = opp[j];
+      if (reach === 0) continue;
+      total += reach;
+      cardSum[other.c1[j]] += reach;
+      cardSum[other.c2[j]] += reach;
+    }
+    const mine = hands[pl];
+    const twin = same[pl];
+    for (let i = 0; i < size[pl]; i += 1) {
+      const t = twin[i];
+      out[i] = total - cardSum[mine.c1[i]] - cardSum[mine.c2[i]] + (t >= 0 ? opp[t] : 0);
+    }
+  }
+
+  function foldValue(node, pl, opp, out) {
+    compatible(pl, opp, out);
+    const amount = node.folder === pl ? -node.amount : node.amount;
+    for (let i = 0; i < size[pl]; i += 1) out[i] *= amount;
+  }
+
+  function showdownValue(node, pl, opp, out, dealt) {
+    const table = strengthsFor(dealt);
+    const mine = hands[pl];
+    const other = hands[1 - pl];
+    const { strength: sMine, order: oMine } = table[pl];
+    const { strength: sOther, order: oOther } = table[1 - pl];
+    const n = size[pl];
+    const m = size[1 - pl];
+    const amount = node.amount;
+    cardSum.fill(0);
+    let sum = 0;
+    let j = 0;
+    for (let k = 0; k < n; k += 1) {
+      const i = oMine[k];
+      const s = sMine[i];
+      while (j < m && sOther[oOther[j]] < s) {
+        const o = oOther[j];
+        const reach = opp[o];
+        if (reach !== 0) { sum += reach; cardSum[other.c1[o]] += reach; cardSum[other.c2[o]] += reach; }
+        j += 1;
+      }
+      out[i] = amount * (sum - cardSum[mine.c1[i]] - cardSum[mine.c2[i]]);
+    }
+    cardSum.fill(0);
+    sum = 0;
+    j = m - 1;
+    for (let k = n - 1; k >= 0; k -= 1) {
+      const i = oMine[k];
+      const s = sMine[i];
+      while (j >= 0 && sOther[oOther[j]] > s) {
+        const o = oOther[j];
+        const reach = opp[o];
+        if (reach !== 0) { sum += reach; cardSum[other.c1[o]] += reach; cardSum[other.c2[o]] += reach; }
+        j -= 1;
+      }
+      out[i] -= amount * (sum - cardSum[mine.c1[i]] - cardSum[mine.c2[i]]);
+    }
+  }
+
+  // Current strategy by regret matching, written as sigma[a * n + i].
+  function matchRegrets(node, sigma) {
+    const n = size[node.player];
+    const actions = node.actions.length;
+    const regret = node.regret;
+    for (let i = 0; i < n; i += 1) {
+      let positive = 0;
+      for (let a = 0; a < actions; a += 1) { const r = regret[a * n + i]; if (r > 0) positive += r; }
+      if (positive > 0) {
+        for (let a = 0; a < actions; a += 1) { const r = regret[a * n + i]; sigma[a * n + i] = r > 0 ? r / positive : 0; }
+      } else {
+        const uniform = 1 / actions;
+        for (let a = 0; a < actions; a += 1) sigma[a * n + i] = uniform;
+      }
+    }
+  }
+
+  /** The average strategy of a node as an array [a * n + i]; uniform for a hand that never reached it. */
+  function averageStrategy(node, out = new Float64Array(node.sum.length)) {
+    const n = size[node.player];
+    const actions = node.actions.length;
+    const sum = node.sum;
+    for (let i = 0; i < n; i += 1) {
+      let total = 0;
+      for (let a = 0; a < actions; a += 1) total += sum[a * n + i];
+      if (total > 0) for (let a = 0; a < actions; a += 1) out[a * n + i] = sum[a * n + i] / total;
+      else for (let a = 0; a < actions; a += 1) out[a * n + i] = 1 / actions;
+    }
+    return out;
+  }
+
+  const sigmaPool = [];
+  function sigmaScratch(depth, length) {
+    const have = sigmaPool[depth];
+    if (have && have.length >= length) return have;
+    return (sigmaPool[depth] = new Float64Array(length));
+  }
+
+  let iteration = 0;
+  let positiveDiscount = 0;
+  let sumDiscount = 0;
+
+  // mode: 0 = DCFR update, 1 = best response of `pl` to the average strategy,
+  // 2 = both players on their average strategy (values only).
+  function walk(node, pl, opp, out, depth, dealt, mode) {
+    if (node.type === 'fold') { foldValue(node, pl, opp, out); return; }
+    if (node.type === 'showdown') { showdownValue(node, pl, opp, out, dealt); return; }
+    const n = size[pl];
+    const m = size[1 - pl];
+    if (node.type === 'chance') {
+      const child = scratch(depth, 0);
+      const reach = scratch(depth, 1);
+      out.fill(0, 0, n);
+      // Cards left for the dealer once both players hold two.
+      const scale = 1 / (52 - rootBoardSize - dealt.length - 4);
+      for (let k = 0; k < node.children.length; k += 1) {
+        const card = node.cards[k];
+        for (let j = 0; j < m; j += 1) reach[j] = opp[j];
+        const blockedOpp = withCard[1 - pl][card];
+        for (let b = 0; b < blockedOpp.length; b += 1) reach[blockedOpp[b]] = 0;
+        dealt.push(card);
+        walk(node.children[k], pl, reach, child, depth + 1, dealt, mode);
+        dealt.pop();
+        const blockedMine = withCard[pl][card];
+        for (let b = 0; b < blockedMine.length; b += 1) child[blockedMine[b]] = 0;
+        for (let i = 0; i < n; i += 1) out[i] += child[i];
+      }
+      for (let i = 0; i < n; i += 1) out[i] *= scale;
+      return;
+    }
+    const actions = node.actions.length;
+    if (node.player === pl) {
+      const values = sigmaScratch(depth, actions * n * 2);
+      const sigma = values.subarray(actions * n, actions * n * 2);
+      if (mode === 0) matchRegrets(node, sigma); else if (mode === 2) averageStrategy(node, sigma);
+      const child = scratch(depth, 0);
+      for (let a = 0; a < actions; a += 1) {
+        walk(node.children[a], pl, opp, child, depth + 1, dealt, mode);
+        values.set(child.subarray(0, n), a * n);
+      }
+      if (mode === 1) {
+        for (let i = 0; i < n; i += 1) {
+          let best = -Infinity;
+          for (let a = 0; a < actions; a += 1) { const v = values[a * n + i]; if (v > best) best = v; }
+          out[i] = best;
+        }
+        return;
+      }
+      for (let i = 0; i < n; i += 1) {
+        let value = 0;
+        for (let a = 0; a < actions; a += 1) value += sigma[a * n + i] * values[a * n + i];
+        out[i] = value;
+      }
+      if (mode === 0) {
+        const regret = node.regret;
+        for (let a = 0; a < actions; a += 1) {
+          for (let i = 0; i < n; i += 1) {
+            const at = a * n + i;
+            const before = regret[at];
+            regret[at] = before * (before > 0 ? positiveDiscount : NEGATIVE_DISCOUNT) + values[at] - out[i];
+          }
+        }
+      }
+      return;
+    }
+    // The opponent acts: its strategy splits its reach between the children.
+    const sigma = sigmaScratch(depth, actions * m);
+    if (mode === 0) matchRegrets(node, sigma); else averageStrategy(node, sigma);
+    const reach = scratch(depth, 1);
+    const child = scratch(depth, 0);
+    out.fill(0, 0, n);
+    for (let a = 0; a < actions; a += 1) {
+      for (let j = 0; j < m; j += 1) reach[j] = opp[j] * sigma[a * m + j];
+      walk(node.children[a], pl, reach, child, depth + 1, dealt, mode);
+      for (let i = 0; i < n; i += 1) out[i] += child[i];
+    }
+    if (mode === 0) {
+      const sum = node.sum;
+      for (let a = 0; a < actions; a += 1) {
+        for (let j = 0; j < m; j += 1) {
+          const at = a * m + j;
+          sum[at] = sum[at] * sumDiscount + opp[j] * sigma[at];
+        }
+      }
+    }
+  }
+
+  const rootOut = [new Float64Array(size[0]), new Float64Array(size[1])];
+  const rootReach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
+
+  // Total weight of the hand pairs that can be dealt together, summed pair by pair: the card-sum shortcut above
+  // subtracts nearly equal numbers, and its rounding residue would pass for a deal that does not exist.
+  const pairs = (() => {
+    let total = 0;
+    for (let i = 0; i < size[0]; i += 1) {
+      const a = hands[0].c1[i];
+      const b = hands[0].c2[i];
+      let facing = 0;
+      for (let j = 0; j < size[1]; j += 1) {
+        const c = hands[1].c1[j];
+        const d = hands[1].c2[j];
+        if (a !== c && a !== d && b !== c && b !== d) facing += hands[1].weight[j];
+      }
+      total += hands[0].weight[i] * facing;
+    }
+    return total;
+  })();
+  if (!(pairs > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
+
+  /**
+   * `compatible`, exact where it matters: a result that is tiny next to the
+   * total is recomputed by direct summation, so that "no opponent hand is
+   * possible" is an exact zero and a small positive reach stays positive.
+   */
+  function compatibleExact(pl, opp, out) {
+    compatible(pl, opp, out);
+    const other = hands[1 - pl];
+    const m = size[1 - pl];
+    let total = 0;
+    for (let j = 0; j < m; j += 1) total += opp[j];
+    const floor = total * 1e-9;
+    for (let i = 0; i < size[pl]; i += 1) {
+      if (out[i] > floor) continue;
+      const a = hands[pl].c1[i];
+      const b = hands[pl].c2[i];
+      let sum = 0;
+      for (let j = 0; j < m; j += 1) {
+        if (opp[j] > 0 && other.c1[j] !== a && other.c1[j] !== b && other.c2[j] !== a && other.c2[j] !== b) sum += opp[j];
+      }
+      out[i] = sum;
+    }
+    return out;
+  }
+
+  function iterate() {
+    const previous = iteration;
+    iteration += 1;
+    const power = previous ** ALPHA;
+    positiveDiscount = power / (power + 1);
+    sumDiscount = (previous / (previous + 1)) ** GAMMA;
+    for (let pl = 0; pl < 2; pl += 1) walk(tree.root, pl, rootReach[1 - pl], rootOut[pl], 0, [], 0);
+    return iteration;
+  }
+
+  function valueOf(pl, mode) {
+    walk(tree.root, pl, rootReach[1 - pl], rootOut[pl], 0, [], mode);
+    let total = 0;
+    for (let i = 0; i < size[pl]; i += 1) total += rootOut[pl][i] * rootReach[pl][i];
+    return total / pairs;
+  }
+
+  /**
+   * How far the average strategies are from equilibrium: the mean of what each
+   * player could gain by best-responding, in big blinds per hand.
+   */
+  function exploitability() {
+    const first = valueOf(0, 1);
+    const second = valueOf(1, 1);
+    const gap = (first + second) / 2;
+    // A best response cannot do worse than the strategy it responds to; anything below rounding is a defect.
+    if (gap < -1e-6 * (1 + Math.abs(first) + Math.abs(second))) throw coded('SOLVER_INTERNAL', 'negative exploitability');
+    return Math.max(0, gap);
+  }
+
+  /** Value of the game for player p under the average strategies (bb, zero-sum). */
+  function gameValue(pl) {
+    return valueOf(pl, 2);
+  }
+
+  /**
+   * Counterfactual values of player `pl`'s hands at `node` as a new array. The
+   * opponent plays its average strategy below the node; `pl` plays its own
+   * average strategy, or with `best` the best action for each hand. `opp` is
+   * the opponent's reach at the node (dealt cards already zeroed) and `dealt`
+   * the cards dealt since the root. Divide by `compatibleExact(pl, opp)` for a
+   * value per hand.
+   */
+  function valuesAt(node, pl, opp, dealt, { best = false } = {}) {
+    const out = new Float64Array(size[pl]);
+    walk(node, pl, opp, out, 0, [...dealt], best ? 1 : 2);
+    return out;
+  }
+
+  return { size, iterate, exploitability, gameValue, valuesAt, averageStrategy, compatible, compatibleExact,
+    get iteration() { return iteration; }, pairs };
+}

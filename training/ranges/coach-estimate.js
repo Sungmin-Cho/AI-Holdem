@@ -376,3 +376,42 @@ export function coachEquityRanges(estimate) {
   if (!estimate.acted.length) return { ranges: null, reason: 'no-acted-opponent', excluded: estimate.unacted.length };
   return { ranges: estimate.acted.map((pid) => players[pid].range), reason: null, excluded: estimate.unacted.length };
 }
+
+/**
+ * One range reweighted by postflop actions with the same likelihoods as the
+ * estimate above (solver lab: both players' ranges at the start of a street).
+ *   range    { handClass: weight }
+ *   actions  [{ action: 'check'|'call'|'raise', board: card ints of the street it was made on,
+ *              potTotal, callAmount, amount }] in order; a bet is a raise with nothing to call
+ *   dead     card ints no hand of the range can hold besides the board (none for an observer-neutral range)
+ * Returns the reweighted range (largest weight 1) or null when no hand is left
+ * or an action cannot be read. Uncalibrated, like everything in this module.
+ */
+export function reweightRange(range, actions, { dead = [] } = {}) {
+  if (!isObject(range) || !Array.isArray(actions) || !Array.isArray(dead)) return null;
+  let weights = {};
+  let top = 0;
+  for (const [cls, weight] of Object.entries(range)) {
+    if (!HAND_CLASSES.includes(cls) || typeof weight !== 'number' || !(weight > 0)) continue;
+    weights[cls] = weight;
+    top = Math.max(top, weight);
+  }
+  if (!(top > 0)) return null;
+  for (const cls of Object.keys(weights)) weights[cls] /= top;
+  for (const action of actions) {
+    if (!isObject(action) || !['check', 'call', 'raise'].includes(action.action)) return null;
+    const board = action.board;
+    if (!Array.isArray(board) || ![3, 4, 5].includes(board.length) || board.some((card) => !Number.isInteger(card) || card < 0 || card > 51)
+      || new Set([...board, ...dead]).size !== board.length + dead.length) return null;
+    if (action.action !== 'check') {
+      const numbers = action.action === 'raise' ? [action.potTotal, action.callAmount, action.amount] : [action.potTotal, action.callAmount];
+      if (numbers.some((x) => typeof x !== 'number' || !Number.isFinite(x) || x < 0)) return null;
+      if (action.action === 'raise' && !(action.amount > 0)) return null;
+      if (action.action === 'call' && !(action.callAmount > 0)) return null;
+    }
+    const next = applyAction(weights, action, strengthTable(board, dead));
+    if (!next) return null;
+    weights = next;
+  }
+  return weights;
+}
