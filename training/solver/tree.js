@@ -108,6 +108,9 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
   if (steps.length > TREE_LIMITS.maxLineSteps + 1) throw coded('SOLVER_LINE_INVALID', 'the observed line is too long');
   const decisions = [];
   const counts = { terminals: 0, chances: 0 };
+  // What each player had in when the street being built began (`base` of its decision nodes): an amount on screen
+  // is read from there, a commitment in the tree from the root.
+  let base = 0;
   // Set when the last observed step has been placed in the tree.
   let resolved = steps.length === 0;
   const afterStep = (forced) => {
@@ -133,12 +136,15 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
     const allIn = commit[0] >= stack;
     counts.chances += 1;
     const node = { type: 'chance', street: STREETS[next], cards: [], children: [] };
+    const outer = base;
+    base = commit[0];
     for (const card of deck) {
       if (dealt.includes(card)) continue;
       const cards = [...dealt, card];
       node.cards.push(card);
       node.children.push(allIn ? closeStreet(next, commit, cards, []) : decide(next, 0, commit, 0, 0, false, cards, []));
     }
+    base = outer;
     return node;
   };
 
@@ -182,7 +188,7 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
     const toCall = commit[other] - commit[player];
     const facing = toCall > EPSILON;
     const node = { type: 'decision', id: decisions.length, player, street: STREETS[streetIndex], actions: [], children: [],
-      pot: round4(pot + commit[0] + commit[1]), toCall: round4(Math.max(0, toCall)), commit: [round4(commit[0]), round4(commit[1])] };
+      pot: round4(pot + commit[0] + commit[1]), toCall: round4(Math.max(0, toCall)), commit: [round4(commit[0]), round4(commit[1])], base: round4(base) };
     decisions.push(node);
     if (decisions.length > maxDecisions) throw coded('SOLVER_TOO_LARGE', 'the tree has too many decision nodes');
     const step = forced.length ? forced[0] : null;
@@ -215,12 +221,14 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
         targets = presetTargets(player, commit, lastRaise, raises);
         // The one preset size nearest to it, if that is near enough, makes way (the smaller one on a tie); an all-in
         // is never merged, in either direction.
+        // Distances are compared in the tree's own unit (a ten-thousandth of a big blind), so a tie is a tie.
         if (to < stack && !targets.has(to)) {
+          const units = (value) => Math.round(value * 10000);
           let nearest = null;
           for (const preset of [...targets.keys()].sort((a, b) => a - b)) {
-            if (preset < stack && (nearest === null || Math.abs(preset - to) < Math.abs(nearest - to))) nearest = preset;
+            if (preset < stack && (nearest === null || Math.abs(units(preset) - units(to)) < Math.abs(units(nearest) - units(to)))) nearest = preset;
           }
-          if (nearest !== null && Math.abs(nearest - to) <= SAME_SIZE * (to - commit[other])) targets.delete(nearest);
+          if (nearest !== null && Math.abs(units(nearest) - units(to)) <= Math.round(SAME_SIZE * (units(to) - units(commit[other])))) targets.delete(nearest);
         }
         targets.set(to, kind);
       } else {

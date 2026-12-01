@@ -29,6 +29,7 @@
         <button type="button" id="tab-mine" aria-pressed="false">내 핸드</button>
       </div>
       <p id="lab-status" class="lab-status" role="status" aria-live="polite">연구실을 준비하고 있습니다.</p>
+      <button id="lab-retry" class="ui-btn ui-btn--ghost" type="button" hidden>다시 시도</button>
       <p id="lab-lost" class="ui-banner ui-banner--warn" hidden>학습 서비스와의 연결이 끊겼습니다. 주소와 접속 토큰이 바뀌었을 수 있으니 게임 화면이나 <code>npm run study</code>로 학습실 링크를 다시 열어 주세요.</p>
       <form id="spot-form" class="lab-form" hidden>
         <div class="ui-field"><label class="ui-label" for="f-seated">인원</label><span class="ui-select-wrap"><select id="f-seated" class="ui-select"></select></span></div>
@@ -72,8 +73,8 @@
         <li><strong>균형까지의 거리</strong>: 이 풀이의 전략이 서로에게 얼마나 더 착취될 수 있는지를 레인지 평균으로 잰 수치입니다(팟 대비 %). 0.5%를 넘으면 "덜 풀림"으로 표시합니다. 개별 손패 값의 오차 한계가 아닙니다.</li>
         <li><strong>값(BB)</strong>: 그 결정부터 두 사람 모두 이 풀이의 평균 전략으로 플레이한다고 볼 때의 기대 칩 변화입니다. 폴드는 0입니다. 칩 기준이며 토너먼트의 상금 가치는 반영하지 않습니다.</li>
         <li><strong>차이</strong>: 한 패에서 값이 가장 높은 행동과 고른 행동의 값 차이입니다. "거의 같음(팟 1% 이하) · 차이 있음(5% 이하) · 큰 차이"는 화면 표시용 구간이고, 풀이가 덜 풀렸거나 견줄 행동이 하나뿐이면 표시하지 않습니다.</li>
-        <li><strong>값 없음</strong>: 모델 레인지 전체가 0.5% 미만으로 쓰는 행동은 그 뒤의 상대 대응이 풀리지 않아 값을 내지 않습니다. 이 기준은 표시 규칙이며, 더 자주 쓰이는 행동의 값이 모두 정확하다는 뜻은 아닙니다.</li>
-        <li><strong>내 핸드</strong>: 처음부터 두 사람이 플랍을 본 싱글 레이즈 팟·3벳 팟의 턴·리버 결정만 풉니다. 상대의 실제 패는 쓰지 않습니다. 내 패가 추정 레인지에 없으면 상대 전략을 그대로 두고 계산한 가상 비교로 표시합니다.</li>
+        <li><strong>값 없음</strong>: 모델 레인지 전체가 0.5% 미만으로 쓰는 행동은 그 뒤의 상대 대응이 풀리지 않아 값을 내지 않습니다. 그 행동 뒤에 상대의 결정이 없으면(예: 베팅을 끝내는 콜) 드물게 쓰여도 값을 냅니다. 이 기준은 표시 규칙이며, 더 자주 쓰이는 행동의 값이 모두 정확하다는 뜻은 아닙니다.</li>
+        <li><strong>내 핸드</strong>: 처음부터 두 사람이 플랍을 본 싱글 레이즈 팟·3벳 팟의 턴·리버 결정만 풉니다. 상대의 실제 패는 쓰지 않습니다. 내 패가 추정 레인지에 없으면 상대 전략을 그대로 두고 그 패가 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교로 표시합니다. 이전 규칙 버전으로 기록된 핸드는 풀지 않습니다.</li>
         <li><strong>기록</strong>: 연구실은 점수·목표·복습·학습 효과 평가에 아무것도 넣지 않습니다. 다만 스팟의 레인지는 기준표 내용이므로 학습실의 "차트 보기"와 같이 열람으로 기록되고, 평가·재평가·일반화 연습이 진행 중일 때는 볼 수 없습니다.</li>
       </ul>
     </details>

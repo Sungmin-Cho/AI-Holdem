@@ -51,7 +51,7 @@
 .lab-cell.is-absent { background: var(--c-surface-1); color: var(--c-text-3); text-shadow: none; cursor: default; }
 .lab-cell.is-absent::before { content: none; }
 .lab-cell.is-picked { outline: 2px solid var(--c-focus); outline-offset: 1px; }
-.lab-cell:disabled { cursor: default; }
+.lab-cell[aria-disabled="true"] { cursor: default; }
 .lab-detail { border-collapse: collapse; font-size: var(--fs-13); }
 .lab-detail caption { caption-side: top; text-align: left; padding-bottom: var(--sp-1); color: var(--c-text-2); }
 .lab-detail th, .lab-detail td { padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-line); text-align: left; white-space: nowrap; }

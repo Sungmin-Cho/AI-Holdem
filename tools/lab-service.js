@@ -29,9 +29,10 @@ export const LAB_LIMITS = Object.freeze({
   ledgerEveryMs: 60 * 60_000,
   // The "last seen" time the seven-day window reads is refreshed this often while content keeps being shown.
   recentEveryMs: 60_000,
-  // The drill lock is taken without waiting; a release that finds it busy tries again this often, this many times.
+  // The drill lock is tried, never waited for; a release that finds it busy tries again this often, this many times
+  // (three seconds in all, what the drill's own operations wait).
   lockRetryMs: 100,
-  lockRetries: 20,
+  lockRetries: 30,
   // A running solve that reports nothing for this long past its own deadline is taken for dead.
   runGraceMs: 30_000,
   // Solve requests waiting for their turn (a start or a replacement in progress).
@@ -90,31 +91,28 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
    * is open, the views are on record, and `send` runs before the drill lock is released. `still()` throws when
    * what was computed is no longer what the caller asked about; it runs before anything is written.
    */
-  async function release(spotKeys, send, still = () => {}) {
-    await proof();
-    try {
-      await patient((wait) => pass(spotKeys, send, still, wait));
-    } catch (error) {
-      if (typeof error?.code === 'string' && PASSED.test(error.code)) throw error;
-      throw coded('LAB_RECORD_FAILED', 'the chart view could not be recorded');
-    }
+  function release(spotKeys, send, still = () => {}) {
+    return patient(() => pass(spotKeys, send, still));
   }
   // Somebody holds the drill lock right now. The gate does not wait for it (that would stall this listener): the
-  // request waits here instead, without blocking anything. Only the last try takes the lock the ordinary way, which
-  // is what takes over a lock whose owner died.
+  // request waits here instead, on a timer, and tries again.
   async function patient(run) {
     for (let attempt = 0; ; attempt += 1) {
-      try { return await run(attempt >= limits.lockRetries); } catch (error) {
+      try { return await run(); } catch (error) {
         if (error?.code !== 'LOCKED' || attempt >= limits.lockRetries) throw error;
         await pause(limits.lockRetryMs);
         open();
       }
     }
   }
-  async function pass(spotKeys, send, still, wait) {
-    {
+  // One try at the way out. The store is proved to be ours at every try, and nothing is awaited between that proof
+  // and the record: the gate takes the lock, checks, writes and hands over in one go. (A proof made once before the
+  // retries would be stale by the time a later try got the lock.)
+  async function pass(spotKeys, send, still) {
+    await proof();
+    open();
+    try {
       await gate(storeDir, {
-        wait,
         clock: () => new Date(now()).toISOString(),
         check() {
           open();
@@ -141,6 +139,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         },
         deliver: send,
       });
+    } catch (error) {
+      if (typeof error?.code === 'string' && PASSED.test(error.code)) throw error;
+      throw coded('LAB_RECORD_FAILED', 'the chart view could not be recorded');
     }
   }
 
@@ -169,20 +170,31 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
 
   // ---- the worker ------------------------------------------------------------------------------------------
-  // A worker is owned from the moment it is spawned until its termination has been confirmed. Replacing a solve,
-  // the idle timer, a failure and closing the lab all wait on the same promise, so two workers never run at once.
+  // A worker is owned from the moment it is spawned until it is known to be gone: its termination succeeded or its
+  // exit was seen. Replacing a solve, the idle timer, a failure and closing the lab all wait on the same promise, so
+  // two workers never run at once. A termination that fails leaves the worker owned (and nothing new is spawned);
+  // the next retire tries again.
   const owned = new Set();
   function retire(entry, reason) {
     if (!entry) return Promise.resolve();
-    if (!entry.gone) {
+    if (!entry.retired) {
       entry.retired = true;
       clearTimeout(entry.watchdog);
       if (entry.state !== 'done') entry.state = 'failed';
       for (const waiter of entry.pending.values()) { clearTimeout(waiter.timer); waiter.reject(coded(reason === 'replaced' ? 'LAB_NOT_FOUND' : 'LAB_FAILED', reason)); }
       entry.pending.clear();
-      entry.gone = Promise.resolve().then(() => entry.worker.terminate()).catch(() => {}).then(() => { owned.delete(entry); });
     }
+    entry.gone ??= (async () => {
+      try { await entry.worker.terminate(); entry.exited = true; } catch { /* not confirmed */ }
+      if (entry.exited) owned.delete(entry);
+      else entry.gone = null;
+    })();
     return entry.gone;
+  }
+  // Every worker this lab still owns is asked to go; throws when one of them cannot be confirmed gone.
+  async function clearWorkers(reason) {
+    await Promise.all([...owned].map((entry) => retire(entry, reason)));
+    if (owned.size) throw coded('LAB_FAILED', 'a solver could not be stopped');
   }
   function ask(entry, type, body = {}) {
     if (entry.retired) return Promise.reject(coded('LAB_NOT_FOUND', 'the solve is gone'));
@@ -233,7 +245,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     });
     const lost = () => { if (!entry.retired) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver stopped'); } };
     entry.worker.on('error', lost);
-    entry.worker.on('exit', lost);
+    entry.worker.on('exit', () => { entry.exited = true; owned.delete(entry); lost(); });
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
     entry.worker.unref?.();
   }
@@ -254,9 +266,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
   const progress = (entry) => ({ solveId: entry.solveId, spotId: entry.spotId, state: entry.failed ? 'failed' : entry.state, ...entry.status });
   // Content computed from a solve leaves only while that solve is the live one and has not moved on.
+  // `moving` covers the moment between asking the worker to go on and hearing that it did: the worker may already
+  // be iterating while this side still shows the old revision as done.
   const unchanged = (entry, revision) => () => {
     if (solve !== entry || entry.retired) throw coded('LAB_NOT_FOUND', 'the solve was replaced');
-    if (entry.status?.revision !== revision || entry.state !== 'done') throw coded('LAB_STALE', 'the solve has moved on');
+    if (entry.moving || entry.status?.revision !== revision || entry.state !== 'done') throw coded('LAB_STALE', 'the solve has moved on');
   };
   async function content(solveId, type, body, shape, send) {
     open();
@@ -283,7 +297,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /** Whether lab content may be shown right now. Writes nothing. */
     async gate() {
       open();
-      try { await patient((wait) => gate(storeDir, { wait, clock: () => new Date(now()).toISOString() })); } catch (error) {
+      try { await patient(() => gate(storeDir, { clock: () => new Date(now()).toISOString() })); } catch (error) {
         if (error.code === 'GRID_LOCKED' || error.code === 'STUDY_BUSY') return { locked: true, code: error.code };
         // The drill lock is held by something else right now: nothing is known, ask again later.
         if (error.code === 'LOCKED') return { locked: false, retry: true };
@@ -364,8 +378,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           // time. The state changes only once the worker has taken the request.
           const done = live.status?.iteration ?? 0;
           if (live.status?.running ? target > (live.status.target ?? 0) : target > done) {
-            await ask(live, 'more', { target, deadlineMs: limits.deadlineMs });
+            // From here no content of the old revision leaves; a request the worker never took changes nothing.
+            live.moving = true;
+            try { await ask(live, 'more', { target, deadlineMs: limits.deadlineMs }); } catch (error) { live.moving = false; throw error; }
             live.state = 'running';
+            live.moving = false;
             watch(live);
           }
           return progress(live);
@@ -373,9 +390,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (live && replace !== live.solveId) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: progress(live) });
         solve = null;
         // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
-        await Promise.all([...owned].map((old) => retire(old, 'replaced')));
+        await clearWorkers('replaced');
         open();
-        const fresh = { solveId: id(), spotId, worker: spawn(), pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null, entry };
+        const fresh = { solveId: id(), spotId, worker: spawn(), pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
+          exited: false, moving: false, entry };
         owned.add(fresh);
         attach(fresh);
         try {
@@ -435,7 +453,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // Every worker this lab ever spawned and has not seen exit, one that is still starting included.
         await Promise.all([...owned].map((entry) => retire(entry, 'closed')));
         await chain;
-        await Promise.all([...owned].map((entry) => retire(entry, 'closed')));
+        // Rejects when a worker could not be confirmed gone: the caller is told, not reassured.
+        await clearWorkers('closed');
       })();
       return closing;
     },

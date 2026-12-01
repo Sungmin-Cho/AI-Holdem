@@ -2,7 +2,7 @@
 // (createLabController in lab.js) against a scripted study service.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LAB_HONESTY_KO, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, gradeView, hidesContent, historyLine, labError, matrixModel,
+import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, gradeView, hidesContent, historyLine, labError, matrixModel,
   parseBoard, readLabEntry, reasonText, serviceLost, sessionSummary, solveLine, spotLines, stepLabel } from '../server/drill-public/lab-format.js';
 import { createLabController } from '../server/drill-public/lab.js';
 
@@ -20,6 +20,15 @@ test('actions read as what the player does, in big blinds', () => {
   assert.deepEqual(actionSlots(NODE.actions), ['fold', 'passive', 'size-1', 'allin']);
   // A bet after chips already went in shows the chips added, a raise the total it raises to.
   assert.equal(actionLabel({ kind: 'bet', to: 9 }, { commit: [4, 4], player: 0, toCall: 0 }), '벳 5');
+  // The tree counts chips from the start of the spot; a table counts a raise from the start of its street. After a
+  // turn bet of 5 and a call, the river starts with 5 in from each: a river raise to 39 in the tree is a raise to 34
+  // on the table, and the all-in of a 100 stack is 95.
+  const river = { commit: [15, 5], player: 1, toCall: 10, base: 5 };
+  assert.deepEqual([{ kind: 'fold', to: null }, { kind: 'call', to: 15 }, { kind: 'raise', to: 39 }, { kind: 'allin', to: 100 }].map((action) => actionLabel(action, river)),
+    ['폴드', '콜 10', '레이즈 34까지', '올인 95']);
+  assert.equal(actionLabel({ kind: 'bet', to: 9 }, { commit: [5, 5], player: 0, toCall: 0, base: 5 }), '벳 4');
+  assert.equal(historyLine([{ player: 0, kind: 'bet', to: 5 }, { player: 1, kind: 'call', to: 5 }, { deal: '2s' }, { player: 0, kind: 'bet', to: 9 }, { player: 1, kind: 'raise', to: 39 }, { player: 0, kind: 'allin', to: 100 }], ['BB', 'BTN']),
+    'BB 벳 5 → BTN 콜 5 → 2s 딜 → BB 벳 4 → BTN 레이즈 34까지 → BB 올인 95');
   assert.deepEqual([stepLabel({ kind: 'check' }), stepLabel({ kind: 'bet', to: 6.66 }), stepLabel({ kind: 'allin', to: 54.3333 })], ['체크', '벳 6.66까지', '올인 54.33까지']);
 });
 
@@ -69,13 +78,15 @@ test('a graded action: what was compared, the gap, the model\'s frequency, and t
   assert.deepEqual(view.lines, ['이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.2BB(팟의 1.7%).', '모델이 이 패로 고른 행동을 쓰는 빈도: 75%.']);
   assert.deepEqual(view.rows.map((row) => [row.label, row.evText, row.freq, row.chosen, row.best]),
     [['폴드', '+0.00BB', 0, false, false], ['콜 4', '+3.20BB', 0.75, true, false], ['레이즈 14까지', '+3.40BB', 0.25, false, true], ['올인 60', '값 없음', 0, false, false]]);
-  assert.equal(view.notes.at(-1).includes('오차 한계가 아닙니다'), true);
+  assert.deepEqual(view.notes, ['차이는 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 행동 간 차이입니다. 오차 한계가 아닙니다.']);
   assert.equal(gradeView(graded({ gap: 0, gapShare: 0, band: 'close', action: 2 })).lines[0], '이 패에서 값이 가장 높은 행동을 골랐습니다.');
   // No band: the solve is unfinished, the hand is a hypothetical, or there is nothing else to compare with.
   const unfinished = gradeView(graded({ band: null }));
   assert.deepEqual([unfinished.bandText, unfinished.notes[0]], [null, '풀이가 덜 풀려 차이의 크기를 구간으로 나누지 않았습니다(수치만 참고).']);
   const outside = gradeView(graded({ band: null, outside: true, frequency: null, node: { ...NODE, hand: { cards: ['7c', '2d'], outside: true, reached: true, reach: 0, freq: null, ev: [0, -1, -3, null] } } }));
   assert.match(outside.notes[0], /추정 레인지에 없습니다/);
+  assert.equal(outside.notes.length, 1, 'one explanation of what the gap is: not "both follow the average" as well');
+  assert.doesNotMatch(outside.notes[0], /두 사람 모두/);
   assert.equal(outside.lines.length, 1, 'no model frequency for a hand the model does not hold');
   assert.equal(outside.rows[1].freq, null);
   assert.equal(gradeView(graded({ alternatives: 1, gap: 0, gapShare: 0, band: null })).lines[0], '이 자리에서 값이 있는 행동이 이것뿐이라 견줄 다른 행동이 없습니다.');
@@ -88,7 +99,12 @@ test('a graded action: what was compared, the gap, the model\'s frequency, and t
 
 test('a training session is summed over the answers that could be compared', () => {
   assert.equal(sessionSummary([]), '문제 0개 · 견줄 수 있었던 답 0개');
-  assert.equal(sessionSummary([{ comparable: true, gapShare: 0.02 }, { comparable: false, gapShare: 0 }, { comparable: true, gapShare: 0.04 }]), '문제 3개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0%');
+  assert.equal(sessionSummary([{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: false, converged: true, gapShare: 0 }, { comparable: true, converged: true, gapShare: 0.04 }]),
+    '문제 3개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0%');
+  // A gap on a solve that had not converged is not averaged with the others, however large it is.
+  assert.equal(sessionSummary([{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: true, converged: false, gapShare: 0.25 }]),
+    '문제 2개 · 견줄 수 있었던 답 1개 · 그 답들의 평균 차이 팟의 2.0% · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+  assert.equal(sessionSummary([{ comparable: true, converged: false, gapShare: 0.25 }]), '문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
 });
 
 test('spots, lines, reasons and errors have words; unknown codes fall back to a neutral sentence', () => {
@@ -99,13 +115,14 @@ test('spots, lines, reasons and errors have words; unknown codes fall back to a 
   const preset = spotLines({ street: 'river', pot: 5.5, stack: 97.5 }, { origin: 'preset', seated: 6, potType: '3bp', positions: ['CO', 'BTN'], tree: 'standard', lines: [{ street: 'flop', line: 'bet33-call' }, { street: 'turn', line: 'xx' }], ranges: { projection: [] } });
   assert.equal(preset[2], '이전 라인: 플랍 벳 33% - 콜, 턴 체크-체크');
   assert.equal(historyLine([{ player: 0, kind: 'check', to: null }, { player: 1, kind: 'bet', to: 3 }, { player: 0, kind: 'raise', to: 10 }, { player: 1, kind: 'call', to: 10 }, { deal: '7h' }, { player: 0, kind: 'allin', to: 60 }], ['BB', 'BTN']),
-    'BB 체크 → BTN 벳 3 → BB 레이즈 10까지 → BTN 콜 7 → 7h 딜 → BB 올인 60');
-  for (const reason of ['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'evidence']) assert.ok(reasonText(reason).length > 8, reason);
+    'BB 체크 → BTN 벳 3 → BB 레이즈 10까지 → BTN 콜 7 → 7h 딜 → BB 올인 50');
+  for (const reason of ['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence']) assert.ok(reasonText(reason).length > 8, reason);
   assert.equal(reasonText('something-new'), reasonText('evidence'));
   for (const code of ['LAB_SPEC_INVALID', 'LAB_RANGE_EMPTY', 'LAB_TOO_LARGE', 'LAB_BUSY', 'LAB_NOT_FOUND', 'LAB_NOT_READY', 'LAB_STALE', 'LAB_OCCUPIED', 'LAB_FAILED', 'LAB_RECORD_FAILED', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED',
     'USAGE', 'NOT_FOUND', 'UNAUTHORIZED', 'FORBIDDEN', 'CONNECTION', 'REPLAY_NOT_FOUND']) assert.notEqual(labError(code), labError('SOMETHING_ELSE'), code);
   assert.deepEqual(['GRID_LOCKED', 'STUDY_BUSY', 'LAB_BUSY'].map(hidesContent), [true, true, false]);
   assert.deepEqual(['CONNECTION', 'UNAUTHORIZED', 'LAB_NOT_FOUND'].map(serviceLost), [true, true, false]);
+  assert.deepEqual(['LOCKED', 'LAB_BUSY', 'LAB_RECORD_FAILED', 'LAB_STALE', 'GRID_LOCKED'].map(retryable), [true, true, true, false, false]);
   assert.match(LAB_HONESTY_KO, /GTO 정답·실제 수익·실력을 증명하지 않으며/);
   assert.deepEqual(decisionRow({ decisionId: 'd', street: 'turn', action: 'raise', amount: 333, eligible: true, reason: null }, 50), { decisionId: 'd', eligible: true, text: '턴 · 벳/레이즈 6.66BB까지', reason: null });
   assert.equal(decisionRow({ decisionId: 'd', street: 'river', action: 'call', amount: 40, eligible: false, reason: 'multiway' }, null).text, '리버 · 콜 40칩');
@@ -122,7 +139,8 @@ test('a board is typed as cards; the address keeps the token in the fragment and
   assert.deepEqual([entry.studyUrl, entry.replayUrl], ['/drill.html#token=abc', '/replay.html#token=abc']);
   const plain = readLabEntry({ href: 'http://127.0.0.1:5000/lab.html?game=x&hand=0#token=t' });
   assert.deepEqual([plain.game, plain.hand], [null, null]);
-  assert.equal(readLabEntry({ href: 'http://127.0.0.1:5000/lab.html?token=q' }).token, 'q', 'an old link with the token in the query still opens');
+  assert.equal(readLabEntry({ href: 'http://127.0.0.1:5000/lab.html?token=q' }).token, '', 'a token in the query (it went to the server with the request) is not taken');
+  assert.equal(readLabEntry({ href: 'http://127.0.0.1:5000/lab.html?token=q' }).cleanUrl, 'http://127.0.0.1:5000/lab.html');
   assert.equal(readLabEntry({ href: 'http://127.0.0.1:5000/lab.html' }).token, '');
 });
 
@@ -141,8 +159,11 @@ function harness(routes) {
     if (value instanceof Error) throw value;
     return value;
   };
-  const controller = createLabController({ api, onState: (state) => states.push(structuredClone({ ...state, presets: undefined })), setTimer: (fn) => { timers.push(fn); return timers.length; }, clearTimer: (id) => { timers[id - 1] = null; } });
-  const tick = async () => { const fn = timers.shift(); if (fn) await fn(); };
+  let nextTimer = 0;
+  const controller = createLabController({ api, onState: (state) => states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry) })),
+    setTimer: (fn) => { nextTimer += 1; timers.push([nextTimer, fn]); return nextTimer; }, clearTimer: (id) => { const at = timers.findIndex(([timer]) => timer === id); if (at >= 0) timers.splice(at, 1); } });
+  // Runs the oldest timer that was not cleared.
+  const tick = async () => { const next = timers.shift(); if (next) await next[1](); };
   return { controller, requests, states, tick, timers };
 }
 const SPOT = { ok: true, spotId: 's'.repeat(24), spec: { street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 5.5, stack: 97.5 }, context: { origin: 'preset', positions: ['BB', 'BTN'] } };
@@ -232,13 +253,13 @@ test('the trainer deals one decision, grades it once against the revision it cam
   await h.controller.build({});
   await h.tick();
   assert.deepEqual(h.requests.at(-1), { path: '/api/lab/deal', method: 'POST', body: { solveId: done.solveId, revision: 60, side: 1 } });
-  assert.deepEqual(h.controller.state.question, question);
+  assert.deepEqual(h.controller.state.question, { ...question, solveId: done.solveId, revision: 60 }, 'a question remembers the solve and the revision it was dealt from');
   await h.controller.answer(1);
   assert.deepEqual(h.requests.at(-1).body, { solveId: done.solveId, revision: 60, path: [0], side: 1, hand: ['Ah', 'Kh'], action: 1 });
   assert.equal(h.controller.state.feedback.action, 1);
   await h.controller.answer(2);
   assert.equal(grades, 1, 'a question is answered once');
-  assert.deepEqual(h.controller.state.results, [{ comparable: true, gapShare: 0.0167 }]);
+  assert.deepEqual(h.controller.state.results, [{ comparable: true, converged: true, gapShare: 0.0167 }]);
   await h.controller.deal();
   assert.deepEqual([h.controller.state.feedback, h.controller.state.question !== null], [null, true]);
 });
@@ -289,4 +310,160 @@ test('a lost service, a failed request and a disposed page', async () => {
   h2.controller.dispose();
   await h2.controller.build({});
   assert.equal(h2.states.length, before, 'a disposed page paints nothing');
+});
+
+// ---- answers that come back late, twice or out of order -------------------------------------------------------------
+const deferred = () => { let resolve; const promise = new Promise((done2) => { resolve = done2; }); return { promise, resolve }; };
+const QUESTION = { side: 1, hand: ['Ah', 'Kh'], path: [0], history: [{ player: 0, kind: 'check', to: null }], node: { ...NODE, actions: NODE.actions.map(({ kind, to }) => ({ kind, to })) } };
+const later = { ...done, iteration: 120, revision: 120 };
+
+test('a question is answered against the revision it was dealt from, even after the solve went on', async () => {
+  let progress = done;
+  let dealt = 0;
+  const grades = [];
+  const h = harness({ '/api/lab/presets': { ok: true, limits: { maxIterations: 1000 } }, '/api/lab/spot': SPOT,
+    '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? progress : running }),
+    '/api/lab/deal': () => { dealt += 1; return { ok: true, question: { ...QUESTION, hand: dealt === 1 ? ['Ah', 'Kh'] : ['Qc', 'Qd'] }, solve: progress }; },
+    '/api/lab/grade': (body) => { grades.push(body); return body.revision === progress.revision ? { ok: true, grade: graded({ action: body.action }), solve: progress } : { ok: false, code: 'LAB_STALE' }; } });
+  await h.controller.start();
+  h.controller.setMode('trainer');
+  await h.controller.build({});
+  await h.tick();
+  assert.equal(h.controller.state.question.revision, 60);
+  // Another tab continued the solve: this page still shows the question from revision 60.
+  progress = later;
+  await h.controller.answer(1);
+  assert.deepEqual([grades.length, grades[0].revision, grades[0].hand], [1, 60, ['Ah', 'Kh']]);
+  assert.deepEqual([h.controller.state.error, h.controller.state.question, h.controller.state.feedback, h.controller.state.grading], ['LAB_STALE', null, null, false],
+    'the question from the old revision is gone: it cannot be answered against the new one');
+  await h.controller.answer(1);
+  assert.equal(grades.length, 1, 'nothing to answer until a new question is dealt');
+  await h.tick();
+  assert.deepEqual([h.controller.state.solve.revision, h.controller.state.question.revision, h.controller.state.question.hand], [120, 120, ['Qc', 'Qd']]);
+  await h.controller.answer(2);
+  assert.deepEqual([grades.at(-1).revision, grades.at(-1).hand, h.controller.state.results.length], [120, ['Qc', 'Qd'], 1]);
+});
+
+test('a deal that comes back after "more" was pressed is dropped, and two clicks are one answer', async () => {
+  const slow = deferred();
+  let deals = 0;
+  let grades = 0;
+  const grading = deferred();
+  const h = harness({ '/api/lab/presets': { ok: true, limits: { maxIterations: 1000 } }, '/api/lab/spot': SPOT,
+    '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? done : running }),
+    '/api/lab/deal': () => { deals += 1; return deals === 2 ? slow.promise : { ok: true, question: QUESTION, solve: done }; },
+    '/api/lab/grade': (body) => { grades += 1; return grading.promise.then(() => ({ ok: true, grade: graded({ action: body.action }), solve: done })); } });
+  await h.controller.start();
+  h.controller.setMode('trainer');
+  await h.controller.build({});
+  await h.tick();
+  // Two clicks before the first grade is back: one request, one result.
+  const first = h.controller.answer(1);
+  const second = h.controller.answer(2);
+  assert.equal(h.controller.state.grading, true, 'the choices are off as soon as one is taken');
+  grading.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual([grades, h.controller.state.results.length, h.controller.state.feedback.action, h.controller.state.grading], [1, 1, 1, false]);
+  // The next deal is slow; "more" is pressed meanwhile; the old deal then arrives.
+  const dealing = h.controller.deal();
+  const continuing = h.controller.more();
+  slow.resolve({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done });
+  await Promise.all([dealing, continuing]);
+  assert.deepEqual([h.controller.state.question, h.controller.state.solve.state], [null, 'running'], 'the deal of the solve as it stood is not put on screen');
+});
+
+test('of two nodes asked for, the one asked for last is shown, whichever answer comes back last', async () => {
+  const slowA = deferred();
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? done : running }),
+    '/api/lab/node': (body) => { const node = { ...ROOT, tag: body.path.join('/') }; return body.path[0] === 0 ? slowA.promise.then(() => ({ ok: true, node, solve: done })) : { ok: true, node, solve: done }; } });
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  const a = h.controller.descend(0);
+  const b = h.controller.descend(1);
+  await b;
+  assert.deepEqual([h.controller.state.node.tag, h.controller.state.path, h.controller.state.steps], ['1', [1], ['벳 3']]);
+  slowA.resolve();
+  await a;
+  assert.deepEqual([h.controller.state.node.tag, h.controller.state.path, h.controller.state.steps], ['1', [1], ['벳 3']], 'the earlier answer does not replace the later selection');
+  // A mode change drops what was on its way too.
+  const slow = deferred();
+  const h2 = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? done : running }),
+    '/api/lab/node': (body) => (body.path.length ? slow.promise.then(() => ({ ok: true, node: { ...ROOT, tag: 'late' }, solve: done })) : { ok: true, node: { ...ROOT, tag: 'root' }, solve: done }),
+    '/api/lab/deal': { ok: true, question: QUESTION, solve: done } });
+  await h2.controller.start();
+  await h2.controller.build({});
+  await h2.tick();
+  const late = h2.controller.descend(1);
+  h2.controller.setMode('trainer');
+  slow.resolve();
+  await late;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([h2.controller.state.node, h2.controller.state.question !== null], [null, true]);
+});
+
+test('a class picked in a trainer answer shows the combos of the answered node, not of the browser\'s', async () => {
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? done : running }),
+    '/api/lab/deal': { ok: true, question: QUESTION, solve: done }, '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }),
+    '/api/lab/node': (body) => ({ ok: true, node: { ...NODE, detail: [{ cards: ['As', 'Ks'], reached: true, freq: [0, 1, 0, 0], ev: [0, 3, 3, null], at: body.path.join('/') }] }, solve: done }) });
+  await h.controller.start();
+  h.controller.setMode('trainer');
+  await h.controller.build({});
+  await h.tick();
+  await h.controller.selectFeedback('AKs');
+  assert.equal(h.requests.at(-1).path, '/api/lab/deal', 'nothing to pick before an answer');
+  await h.controller.answer(1);
+  await h.controller.selectFeedback('AKs');
+  assert.deepEqual(h.requests.at(-1).body, { solveId: done.solveId, revision: 60, path: [0], detail: 'AKs' }, 'the question\'s own path and revision');
+  assert.deepEqual([h.controller.state.feedbackDetail, h.controller.state.feedbackRows[0].at, h.controller.state.node], ['AKs', '0', null]);
+  await h.controller.selectFeedback('AKs');
+  assert.deepEqual([h.controller.state.feedbackDetail, h.controller.state.feedbackRows], [null, null]);
+  await h.controller.selectFeedback('AKs');
+  await h.controller.deal();
+  assert.deepEqual([h.controller.state.feedbackDetail, h.controller.state.feedbackRows], [null, null], 'a new question starts clean');
+});
+
+test('an answer on a solve that had not converged is kept out of the mean', async () => {
+  const loose = { ...done, converged: false, exploitabilityShare: 0.04, stopped: 'stopped' };
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? loose : running }),
+    '/api/lab/deal': { ok: true, question: QUESTION, solve: loose }, '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action, band: null, gap: 3, gapShare: 0.25 }), solve: loose }) });
+  await h.controller.start();
+  h.controller.setMode('trainer');
+  await h.controller.build({});
+  await h.tick();
+  await h.controller.answer(1);
+  assert.deepEqual(h.controller.state.results, [{ comparable: true, converged: false, gapShare: 0.25 }]);
+  assert.equal(sessionSummary(h.controller.state.results), '문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+});
+
+test('a solve stopped before its first iteration asks for nothing and can be continued', async () => {
+  const empty = { ...running, state: 'done', running: false, stopped: 'stopped', iteration: 0, revision: 0, exploitabilityShare: null, converged: false };
+  const h = harness({ '/api/lab/presets': { ok: true, limits: { maxIterations: 1000 } }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? empty : running }) });
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  assert.deepEqual([h.controller.state.solve.iteration, h.controller.state.notice, h.controller.state.error], [0, LAB_NOTHING_SOLVED_KO, null]);
+  assert.equal(h.requests.some((request) => /node|deal|grade/.test(request.path)), false, 'no content is asked of a solve that has none');
+  await h.controller.go([], []);
+  h.controller.setMode('trainer');
+  assert.equal(h.requests.some((request) => /node|deal|grade/.test(request.path)), false);
+  await h.controller.more();
+  assert.deepEqual(h.requests.at(-1).body, { spotId: SPOT.spotId, replace: empty.solveId }, 'it goes on to the default target');
+});
+
+test('a request the service was too busy for can be made again', async () => {
+  let busy = true;
+  const h = harness({ '/api/lab/presets': { ok: true, limits: {} }, '/api/lab/spot': SPOT, '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? done : running }),
+    '/api/lab/node': () => (busy ? { ok: false, code: 'LOCKED' } : { ok: true, node: ROOT, solve: done }) });
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  assert.deepEqual([h.controller.state.error, typeof h.controller.state.retry, h.controller.state.node, h.timers.length], ['LOCKED', 'function', null, 0],
+    'the poll is over: the retry is the only way on');
+  busy = false;
+  h.controller.retry();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([h.controller.state.error, h.controller.state.retry, h.controller.state.node !== null], [null, null, true]);
+  h.controller.retry();
+  assert.equal(h.requests.filter((request) => request.path === '/api/lab/node').length, 2, 'nothing to retry any more');
 });

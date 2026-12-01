@@ -177,6 +177,48 @@ test('the capability is the page: a listener that does not serve the lab\'s file
   assert.equal((await call('GET', '/lab.html', null, {})).status, 404);
 });
 
+test('the capability follows the whole page: a missing shared file withholds it, and the lab\'s own files are not served without it', async (t) => {
+  const { createDrillHandler } = await import('../tools/drill-server.js');
+  // What a full listener serves, read from one.
+  const full = await serve(t);
+  const closure = ['/lab.html', '/lab.js', '/lab-format.js', '/lab.css', '/replay-library-state.js', '/spot-chart.js', '/public/card-render.js', '/design-tokens.css', '/ui-base.css', '/theme-boot.js'];
+  for (const url of closure) assert.equal((await full.call('GET', url, null, {})).status, 200, url);
+  const files = { '/lab.html': 'server/drill-public/lab.html', '/lab.js': 'server/drill-public/lab.js', '/lab-format.js': 'server/drill-public/lab-format.js', '/lab.css': 'server/drill-public/lab.css',
+    '/replay-library-state.js': 'server/drill-public/replay-library-state.js', '/spot-chart.js': 'server/drill-public/spot-chart.js', '/public/card-render.js': 'server/public/card-render.js',
+    '/design-tokens.css': 'server/public/design-tokens.css', '/ui-base.css': 'server/public/ui-base.css', '/theme-boot.js': 'server/public/theme-boot.js' };
+  const mapOf = (urls) => new Map(urls.map((url) => [url, [files[url], url.endsWith('.html') ? 'text/html; charset=utf-8' : url.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8']]));
+  // Every file of the lab's own, but not the chart module its formatter imports: the page could not load.
+  const partial = await serve(t, { staticAssets: mapOf(closure.filter((url) => url !== '/spot-chart.js')) });
+  assert.equal((await partial.call('GET', '/api/health')).capabilities.solverLab, undefined);
+  assert.equal((await partial.call('GET', '/api/lab/presets')).status, 404);
+  assert.equal((await partial.call('GET', '/lab.html', null, {})).status, 404, 'a page that cannot work is not served');
+  assert.equal((await partial.call('GET', '/replay-library-state.js', null, {})).status, 200, 'a shared file stays');
+  // The whole closure in the map, the lab switched off: no capability, no routes, none of the lab's own files.
+  const off = await serve(t, { staticAssets: mapOf(closure), labEnabled: false });
+  assert.equal((await off.call('GET', '/api/health')).capabilities.solverLab, undefined);
+  for (const url of ['/lab.html', '/lab.js', '/lab-format.js', '/lab.css']) assert.equal((await off.call('GET', url, null, {})).status, 404, url);
+  assert.equal((await off.call('GET', '/spot-chart.js', null, {})).status, 200);
+  const on = await serve(t, { staticAssets: mapOf(closure) });
+  assert.equal((await on.call('GET', '/api/health')).capabilities.solverLab, 1);
+  assert.equal((await on.call('GET', '/lab.html', null, {})).status, 200);
+  assert.equal(typeof createDrillHandler, 'function');
+});
+
+test('a hand class that is not one of the 169 is refused at the door, wherever the path ends', async (t) => {
+  const { call, solved } = await serve(t);
+  const spot = await call('POST', '/api/lab/spot', RIVER);
+  const done = await solved(spot.spotId);
+  const root = await call('POST', '/api/lab/node', { solveId: done.solveId, path: [], revision: done.revision });
+  const check = root.node.actions.findIndex((action) => action.kind === 'check');
+  // After check-check the river is over: a terminal node.
+  const terminal = await call('POST', '/api/lab/node', { solveId: done.solveId, path: [check, check], revision: done.revision });
+  assert.notEqual(terminal.node.kind, 'decision');
+  for (const detail of ['AAo', 'KAs', 'AK', '72', 'AKss', 'aks', '']) {
+    for (const path of [[], [check, check]]) assert.deepEqual([(await call('POST', '/api/lab/node', { solveId: done.solveId, path, detail })).status, detail], [400, detail]);
+  }
+  for (const detail of ['AA', 'AKs', '72o']) assert.equal((await call('POST', '/api/lab/node', { solveId: done.solveId, path: [], detail })).status, 200, detail);
+});
+
 test('a handler that was closed does not start a lab for a request that arrives late', async () => {
   const { createDrillHandler } = await import('../tools/drill-server.js');
   let created = 0;

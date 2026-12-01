@@ -308,11 +308,12 @@ test('nothing outside the decision\'s past reaches the spot: other cards, later 
   assert.deepEqual(decisionsOf(edited).find((row) => row.decisionId === turnId), rows.find((row) => row.decisionId === turnId));
 
   const prefix = replayPrefix(replay, turnId);
-  assert.deepEqual(Object.keys(prefix).sort(), ['actions', 'at', 'blinds', 'board', 'handNo', 'hole', 'positions', 'posts', 'startStacks', 'street']);
+  assert.deepEqual(Object.keys(prefix).sort(), ['actions', 'at', 'blinds', 'board', 'handNo', 'hole', 'positions', 'posts', 'rulesVersion', 'startStacks', 'street']);
   assert.equal(prefix.actions.length, at + 1);
   assert.deepEqual(prefix.board, BOARD.slice(0, 4));
   assert.deepEqual(prefix.hole, ['As', 'Kd']);
-  const allowed = ['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'board', 'decisionId', 'forced'];
+  const allowed = ['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced'];
+  for (const post of prefix.posts) assert.deepEqual(Object.keys(post).sort(), ['allIn', 'amount', 'playerId']);
   for (const action of prefix.actions) for (const key of Object.keys(action)) assert.ok(allowed.includes(key), key);
   // The projection is a copy: editing it does not touch the record.
   prefix.actions[0].amount = 1;
@@ -382,6 +383,46 @@ test('a record that does not add up is refused as evidence, never repaired', asy
   assert.throws(() => replaySpot(replay, turnId, chartOf, { tree: 'giant' }), (error) => error.code === 'SOLVER_SPEC_INVALID');
   // A chart that does not cover the line gives no range.
   assert.deepEqual(replaySpot(replay, turnId, () => null), { eligible: false, reason: 'no-preflop-range' });
+});
+
+test('a rules-v2 record is held to everything its rows say; a record of the earlier rules is not replayed at all', async (t) => {
+  // Three-handed: the button opens, the small blind folds, the big blind calls, both check the flop.
+  const hand = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], SB: [['fold']], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] }, turn: { BB: [['check']], BTN: [['check']] } } };
+  const { replays } = await play(t, { aiCount: 2, hands: [hand] });
+  const replay = replays[0];
+  assert.equal(replay.rulesVersion, 2);
+  const turnId = byStreet(replay, 'turn').decisionId;
+  assert.equal(replaySpot(replay, turnId, chartOf).eligible, true);
+  const open = replay.actions.findIndex((action) => action.action === 'raise');
+  const fold = replay.actions.findIndex((action) => action.action === 'fold');
+  const turn = replay.actions.findIndex((action) => action.decisionId === turnId);
+  assert.deepEqual([replay.actions[open].currentBet, replay.actions[open].board, replay.posts[0].allIn, turnId], [50, [], false, `d-${replay.handNo}-turn-${turn}`]);
+  const tampered = (edit, ask = turnId) => { const copy = structuredClone(replay); edit(copy); return replaySpot(copy, ask, chartOf); };
+  const refused = { eligible: false, reason: 'evidence' };
+  // The chips still add up in each of these; what the row says does not.
+  assert.deepEqual(tampered((copy) => { copy.actions[open].currentBet = 5000; }), refused, 'the bet the opener faced');
+  assert.deepEqual(tampered((copy) => { copy.actions[open].board = BOARD.slice(0, 3); }), refused, 'a board before the flop');
+  assert.deepEqual(tampered((copy) => { copy.posts[0].allIn = true; }), refused, 'a blind marked all-in with chips behind');
+  assert.deepEqual(tampered((copy) => { copy.actions[turn].decisionId = 'd-88-river-77'; }, 'd-88-river-77'), refused, 'a decision id of another hand and street');
+  assert.deepEqual(tampered((copy) => { copy.actions[fold].decisionId = `d-${replay.handNo}-preflop-0`; }), refused, 'two rows with one decision id');
+  assert.deepEqual(tampered((copy) => { const row = copy.actions[fold]; row.board = BOARD.slice(0, 3); delete row.amount; delete row.minRaiseTo; row.decisionId = turnId; }), refused,
+    'a fold dressed up as the turn decision of the host');
+  for (const key of ['amount', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId']) {
+    assert.deepEqual(tampered((copy) => { delete copy.actions[fold][key]; }), refused, `a v2 row without ${key}`);
+  }
+  assert.deepEqual(tampered((copy) => { delete copy.posts[1].allIn; }), refused);
+  // The list of decisions says the same, from its one replay of the hand.
+  const listed = (edit) => { const copy = structuredClone(replay); edit(copy); return decisionsOf(copy).map((row) => row.reason); };
+  assert.deepEqual(listed(() => {}), ['street', null, null]);
+  assert.deepEqual(listed((copy) => { copy.actions[open].currentBet = 5000; }), ['street', 'evidence', 'evidence']);
+  // A row that is wrong after one decision and before the next spoils only the later one.
+  assert.deepEqual(listed((copy) => { copy.actions[turn + 1].currentBet = 7; }), ['street', null, 'evidence']);
+  // A row after the decision does not reach back: the turn stays what it was when a later row is wrong.
+  assert.equal(tampered((copy) => { copy.actions.push({ ...copy.actions[turn], decisionId: 'd-1-river-99', street: 'river' }); }).eligible, true);
+  // The earlier rules matched bets differently; this replay mirrors rules v2 only.
+  assert.deepEqual(tampered((copy) => { delete copy.rulesVersion; }), { eligible: false, reason: 'legacy' });
+  assert.deepEqual(listed((copy) => { delete copy.rulesVersion; }), ['street', 'legacy', 'legacy']);
 });
 
 test('valid hands outside the model are refused for what they are, not as damaged records', async (t) => {
@@ -466,13 +507,18 @@ function randomHands(seed, count) {
   }
   return records;
 }
-const wholePrefix = (replay) => ({ blinds: replay.blinds, startStacks: replay.startStacks, posts: replay.posts, positions: replay.positions, actions: replay.actions, board: replay.board });
+// The whole hand as a prefix, held to the v2 row contract (every field present, the decision ids the engine's).
+const wholePrefix = (replay) => ({ handNo: replay.handNo, rulesVersion: replay.rulesVersion === 2 ? 2 : null, blinds: replay.blinds, startStacks: replay.startStacks,
+  posts: replay.posts, positions: replay.positions, actions: replay.actions, board: replay.board });
+// The same without the decision ids and without the contract: what is left is the chips and whose turn it was.
+const chipsOnly = (replay) => ({ ...wholePrefix(replay), rulesVersion: null, actions: replay.actions.map(({ decisionId, ...row }) => row) });
 
 test('the chip replay follows the engine on hundreds of random hands, action by action', () => {
   const records = randomHands('replay-chips', 400);
-  const seen = { shortRaise: 0, allInBlind: 0, players: new Set(), streets: new Set(), raises: 0 };
+  const seen = { shortRaise: 0, allInBlind: 0, sidePots: 0, option: 0, players: new Set(), streets: new Set(), raises: 0 };
   for (const record of records) {
     const replay = replayRecord(record, { reveal: 'all' });
+    assert.equal(replay.rulesVersion, 2);
     const before = replayChips(wholePrefix(replay));
     assert.ok(before, `hand with ${Object.keys(record.startStacks).length} players and ${record.actions.length} actions replays`);
     assert.equal(before.length, record.actions.length);
@@ -485,12 +531,17 @@ test('the chip replay follows the engine on hundreds of random hands, action by 
     });
     seen.players.add(Object.keys(record.startStacks).length);
     if (record.posts.some((post) => post.allIn)) seen.allInBlind += 1;
+    if (record.pots.length > 1) seen.sidePots += 1;
+    // The big blind's option: nobody raised, the action comes back to the blind, which may check.
+    if (record.actions.some((action) => action.street === 'preflop' && action.action === 'check')) seen.option += 1;
   }
   // The sample really holds the awkward cases.
   assert.deepEqual([...seen.players].sort(), [2, 3, 4, 5, 6]);
   assert.deepEqual([...seen.streets].sort(), ['flop', 'preflop', 'river', 'turn']);
   assert.ok(seen.shortRaise >= 5, `short all-in raises: ${seen.shortRaise}`);
   assert.ok(seen.allInBlind >= 5, `all-in blinds: ${seen.allInBlind}`);
+  assert.ok(seen.sidePots >= 20, `hands with side pots: ${seen.sidePots}`);
+  assert.ok(seen.option >= 20, `big-blind options: ${seen.option}`);
   assert.ok(seen.raises > 300);
 });
 
@@ -501,7 +552,8 @@ test('a random record with one action dropped, repeated or out of turn does not 
   let swapped = 0;
   for (const record of records) {
     const replay = replayRecord(record, { reveal: 'all' });
-    const whole = wholePrefix(replay);
+    // Without the decision ids, so that it is the chips and the turn order that notice.
+    const whole = chipsOnly(replay);
     assert.ok(replayChips(whole));
     for (let k = 0; k < whole.actions.length; k += 1) {
       const without = { ...whole, actions: whole.actions.filter((_, at) => at !== k) };
@@ -519,4 +571,56 @@ test('a random record with one action dropped, repeated or out of turn does not 
     }
   }
   assert.ok(dropped > 300 && repeated > 300 && swapped > 200, `${dropped} ${repeated} ${swapped}`);
+});
+
+test('a random record whose rows contradict themselves does not replay, whichever row and field', () => {
+  const records = randomHands('replay-chips-fields', 60).filter((record) => record.actions.length >= 3);
+  let edits = 0;
+  for (const record of records) {
+    const replay = replayRecord(record, { reveal: 'all' });
+    const whole = wholePrefix(replay);
+    assert.ok(replayChips(whole));
+    const broken = (k, edit) => {
+      const actions = whole.actions.map((row, at) => (at === k ? edit({ ...row, board: [...row.board] }) : row));
+      assert.equal(replayChips({ ...whole, actions }), null, `row ${k}: ${edit}`);
+      edits += 1;
+    };
+    for (let k = 0; k < whole.actions.length; k += 1) {
+      const row = whole.actions[k];
+      broken(k, (copy) => ({ ...copy, currentBet: copy.currentBet + 1 }));
+      broken(k, (copy) => ({ ...copy, potTotal: copy.potTotal + 1 }));
+      broken(k, (copy) => ({ ...copy, callAmount: copy.callAmount + 1 }));
+      broken(k, (copy) => ({ ...copy, minRaiseTo: copy.minRaiseTo + 1 }));
+      broken(k, (copy) => ({ ...copy, maxRaiseTo: copy.maxRaiseTo + 1 }));
+      broken(k, (copy) => ({ ...copy, board: row.street === 'preflop' ? ['2c'] : copy.board.slice(1) }));
+      broken(k, (copy) => ({ ...copy, decisionId: `d-${replay.handNo}-${row.street}-${k + 1}` }));
+      broken(k, (copy) => ({ ...copy, decisionId: `d-${replay.handNo + 1}-${row.street}-${k}` }));
+      if (row.action === 'fold' || row.action === 'check') broken(k, (copy) => ({ ...copy, amount: 1 }));
+      for (const key of ['decisionId', 'amount', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board']) broken(k, (copy) => { const rest = { ...copy }; delete rest[key]; return rest; });
+    }
+    for (const at of [0, 1]) {
+      const posts = whole.posts.map((post, k) => (k === at ? { ...post, allIn: !post.allIn } : post));
+      assert.equal(replayChips({ ...whole, posts }), null, 'a blind post with the wrong all-in mark');
+    }
+  }
+  assert.ok(edits > 5000, String(edits));
+});
+
+test('listing the decisions of a long hand replays it once', async (t) => {
+  // Deep stacks and minimum raises back and forth on the turn: a legal hand with far more decisions than the model follows.
+  const raises = (first, count) => Array.from({ length: count }, (_, k) => ['raise', first + 100 * k]);
+  const long = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] },
+      turn: { BB: [...raises(50, 13)], BTN: [...raises(100, 12), ['call']] } } };
+  const { replays } = await play(t, { startStack: 12500, hands: [long] });
+  const replay = replays[0];
+  const rows = decisionsOf(replay).filter((row) => row.street === 'turn');
+  assert.equal(rows.length, 13);
+  assert.deepEqual([rows.filter((row) => row.reason === null).length, rows.filter((row) => row.reason === 'limit').length], [4, 9]);
+  // Each decision's answer is the one its own replay gives.
+  for (const row of rows) assert.equal(replaySpot(replay, row.decisionId, chartOf, { tree: 'light' }).eligible, row.eligible, row.decisionId);
+  const started = performance.now();
+  for (let k = 0; k < 5; k += 1) decisionsOf(replay);
+  const each = (performance.now() - started) / 5;
+  assert.ok(each < 150, `one listing took ${each.toFixed(1)} ms`);
 });

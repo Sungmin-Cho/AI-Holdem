@@ -218,3 +218,35 @@ test('a line the tree does not hold has no path', () => {
   assert.deepEqual(pathOfLine(tree, null, 100), []);
   assert.equal(actionIndex(tree.root.children[0].children[0], { player: 0, kind: 'check' }, 100), -1, 'a terminal has no actions');
 });
+
+test('a size at the focus that ties between two presets, or sits exactly at the merge boundary, is decided in the tree\'s own unit', () => {
+  const menu = (pot, bet, to) => {
+    const { root } = buildTree({ street: 'river', pot, stack: 100, config: normalizeTreeConfig({ bet, raise: [], maxRaises: 0 }), deck: [], observed: { player: 0, kind: 'bet', to } });
+    return root.actions.map((action) => (action.to === null ? action.kind : action.to));
+  };
+  // 4.2 is as far from 4.1 as from 4.3: the smaller one makes way, whatever binary subtraction says.
+  assert.deepEqual(menu(10, [0.41, 0.43], 4.2), ['check', 4.2, 4.3]);
+  assert.deepEqual(menu(10, [0.315, 0.35], 3.325), ['check', 3.325, 3.5]);
+  // Exactly 15% of the bet away: still the same size.
+  assert.deepEqual(menu(4.6, [0.75], 3), ['check', 3]);
+  assert.deepEqual(menu(4.6, [0.75], 2.99), ['check', 2.99, 3.45]);
+});
+
+test('every decision knows what both players had in when its street began', () => {
+  const deck = [0, 1, 2, 3];
+  const { root, decisions } = buildTree({ street: 'turn', pot: 10, stack: 100, config: normalizeTreeConfig({ bet: [0.5], raise: [1], maxRaises: 1 }), deck });
+  assert.ok(decisions.filter((node) => node.street === 'turn').every((node) => node.base === 0));
+  // Turn: bet 5, call. On the river both have 5 in; a river bet and a raise over it are counted from there.
+  const bet = root.actions.findIndex((action) => action.kind === 'bet');
+  const facing = root.children[bet];
+  const river = facing.children[facing.actions.findIndex((action) => action.kind === 'call')].children[0];
+  assert.deepEqual([river.street, river.commit, river.base], ['river', [5, 5], 5]);
+  const riverBet = river.children[river.actions.findIndex((action) => action.kind === 'bet')];
+  assert.deepEqual([riverBet.commit, riverBet.base, riverBet.toCall], [[15, 5], 5, 10]);
+  const raise = riverBet.actions.find((action) => action.kind === 'raise');
+  assert.equal(raise.to - riverBet.base, raise.to - 5, 'a raise "to" on the table is the tree\'s commitment less the base');
+  // After check-check on the turn the river starts from nothing in.
+  const check = root.actions.findIndex((action) => action.kind === 'check');
+  assert.equal(root.children[check].children[check].children[0].base, 0);
+  assert.ok(decisions.every((node) => Number.isFinite(node.base) && node.base <= Math.min(...node.commit)));
+});

@@ -8,6 +8,7 @@ import { startDrill, nextQuestion, answerQuestion, readDrillSession, readSpotCha
 import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
+import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
 import { createLabService } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -55,6 +56,11 @@ const LAB_STATIC = new Map([
   ['/lab.css', ['server/drill-public/lab.css', 'text/css; charset=utf-8']],
   ['/replay-library-state.js', ['server/drill-public/replay-library-state.js', 'text/javascript; charset=utf-8']],
 ]);
+// Everything the lab page loads: its own files and the shared ones it links or imports. A listener offers the lab
+// only when it serves all of them.
+const LAB_REQUIRED = Object.freeze([...LAB_STATIC.keys(), '/spot-chart.js', '/public/card-render.js', '/design-tokens.css', '/ui-base.css', '/theme-boot.js']);
+// Files that are the lab's alone: not served when the lab is not offered.
+const LAB_ONLY = Object.freeze(['/lab.html', '/lab.js', '/lab-format.js', '/lab.css']);
 const CLIENT_ERRORS = new Map([
   ['REPLAY_BAD_REQUEST', 400], ['REPLAY_NOT_FOUND', 404], ['REPLAY_NOT_COMPLETED', 409],
   ['REPLAY_UNAVAILABLE', 422], ['REPLAY_UNSUPPORTED', 422], ['REPLAY_LIMIT_EXCEEDED', 413], ['REPLAY_BUSY', 429],
@@ -151,7 +157,7 @@ const LAB_FIELDS = {
     ['gameId', 'handNo', 'decisionId']],
   solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken }, ['spotId']],
   stop: [{ solveId: labToken }, ['solveId']],
-  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && /^[2-9TJQKA]{2}[so]?$/.test(value), revision }, ['solveId', 'path']],
+  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
   deal: [{ solveId: labToken, side, revision }, ['solveId']],
   grade: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
     // An answer is graded against the strategy its question came from: the revision is not optional here.
@@ -178,7 +184,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   // first lab request, so a listener nobody opens the lab on has no worker and no timer.
   // The lab is on when it was asked for and this listener really serves its page: the capability, the routes and the
   // assets are one switch.
-  const labOffered = labEnabled && [...LAB_STATIC.keys()].every((url) => assets.has(url));
+  const labOffered = labEnabled && LAB_REQUIRED.every((url) => assets.has(url));
   let lab = labService ?? null;
   let disposed = false;
   const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
@@ -316,7 +322,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         } else { typedBody(body, {}); sendJson(res, 200, { ok: true }); }
         return;
       }
-      if (api || req.method !== 'GET' || !assets.has(url.pathname)) fail('NOT_FOUND');
+      if (api || req.method !== 'GET' || !assets.has(url.pathname) || (!labOffered && LAB_ONLY.includes(url.pathname))) fail('NOT_FOUND');
       const [file, mime] = assets.get(url.pathname);
       fs.readFile(path.join(ROOT, file), (error, bytes) => {
         if (error) { sendJson(res, 404, { ok: false, code: 'NOT_FOUND' }); return; }
@@ -345,13 +351,16 @@ export async function startDrillServer({ port = 0, ...options } = {}) {
   server.requestTimeout = 10_000;
   server.headersTimeout = 10_000;
   const close = async () => {
-    // The lab first: it refuses new work and ends its worker, so nothing answers after the listener is gone.
-    await handler.dispose();
+    // The lab first: it refuses new work and ends its worker, so nothing answers after the listener is gone. A
+    // worker that could not be confirmed gone is reported once the listener is closed all the same.
+    let unconfirmed = null;
+    try { await handler.dispose(); } catch (error) { unconfirmed = error; }
     await new Promise((resolve, reject) => {
       if (!server.listening) { resolve(); return; }
       server.close((error) => error ? reject(error) : resolve());
       server.closeAllConnections();
     });
+    if (unconfirmed) throw unconfirmed;
   };
   return new Promise((resolve, reject) => {
     server.once('error', reject);

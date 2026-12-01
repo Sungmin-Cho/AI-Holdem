@@ -21,6 +21,7 @@ const REASONS = {
   'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블입니다.',
   action: '모델 게임에 없는 행동입니다(콜할 것이 없는데 폴드).',
   limit: '이 스트리트의 레이즈가 모델이 따라가는 한도보다 많습니다.',
+  legacy: '이전 규칙 버전으로 기록된 핸드라 풀지 않습니다.',
   evidence: '기록이 불완전하거나 서로 맞지 않습니다.',
 };
 const INCOMPARABLE = {
@@ -61,22 +62,31 @@ export const reasonText = (reason) => REASONS[reason] ?? REASONS.evidence;
 export const labError = (code) => ERRORS[code] ?? '요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
 /** Errors after which the lab's content must come off the screen. */
 export const hidesContent = (code) => code === 'GRID_LOCKED' || code === 'STUDY_BUSY';
+/** Errors after which the same request can simply be made again. */
+export const retryable = (code) => code === 'LOCKED' || code === 'LAB_BUSY' || code === 'LAB_RECORD_FAILED';
+export const LAB_NOTHING_SOLVED_KO = '한 번도 반복하지 않고 멈춘 풀이입니다. "더 풀기"를 누르면 이어서 풉니다.';
 /** Errors that mean the service itself is gone (another address or token may be needed). */
 export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
 
-const bb = (value) => (Number.isFinite(value) ? `${Math.round(value * 100) / 100}` : '—');
+/** An amount in big blinds as it is shown: two decimals at most. */
+export const bb = (value) => (Number.isFinite(value) ? `${Math.round(value * 100) / 100}` : '—');
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
 const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
 
-/** "체크", "벳 3.3", "레이즈 12.5까지", "올인 30", "콜 4.5": `commit` is what the actor already has in. */
+/**
+ * "체크", "벳 3.3", "레이즈 12.5까지", "올인 30", "콜 4.5". The tree counts what a player has put in since the spot
+ * began (`to`, `commit`); a table counts a bet from the start of its street. `node.base` is what both had in when
+ * the street began, so a raise "to" and an all-in are read from there.
+ */
 export function actionLabel(action, node = null) {
   const own = node ? node.commit[node.player] : 0;
+  const base = node?.base ?? 0;
   if (action.kind === 'fold') return '폴드';
   if (action.kind === 'check') return '체크';
   if (action.kind === 'call') return `콜 ${bb(node ? node.toCall : action.to - own)}`;
   if (action.kind === 'bet') return `벳 ${bb(action.to - own)}`;
-  if (action.kind === 'raise') return `레이즈 ${bb(action.to)}까지`;
-  return `올인 ${bb(action.to)}`;
+  if (action.kind === 'raise') return `레이즈 ${bb(action.to - base)}까지`;
+  return `올인 ${bb(action.to - base)}`;
 }
 
 /**
@@ -180,16 +190,18 @@ export function spotLines(spec, context) {
 
 /** The play so far as text: "BB 체크, BTN 벳 3.3, 리버 7♥". */
 export function historyLine(history, positions) {
+  // Commitments run on from the start of the spot; a new street starts counting from what both have in.
   const commit = [0, 0];
+  let base = 0;
   return history.map((entry) => {
-    if (entry.deal) return `${entry.deal} 딜`;
+    if (entry.deal) { base = Math.max(commit[0], commit[1]); return `${entry.deal} 딜`; }
     const who = positions?.[entry.player] ?? (entry.player === 0 ? '선' : '후');
     const other = commit[1 - entry.player];
     let text;
     if (entry.kind === 'check' || entry.kind === 'fold') text = entry.kind === 'check' ? '체크' : '폴드';
     else if (entry.kind === 'call') { text = `콜 ${bb(other - commit[entry.player])}`; commit[entry.player] = other; }
     else {
-      text = entry.kind === 'bet' ? `벳 ${bb(entry.to - commit[entry.player])}` : entry.kind === 'raise' ? `레이즈 ${bb(entry.to)}까지` : `올인 ${bb(entry.to)}`;
+      text = entry.kind === 'bet' ? `벳 ${bb(entry.to - commit[entry.player])}` : entry.kind === 'raise' ? `레이즈 ${bb(entry.to - base)}까지` : `올인 ${bb(entry.to - base)}`;
       commit[entry.player] = entry.to;
     }
     return `${who} ${text}`;
@@ -213,9 +225,12 @@ export function gradeView(grade, { own = '고른 행동' } = {}) {
   else if (grade.gap === 0) lines.push('이 패에서 값이 가장 높은 행동을 골랐습니다.');
   else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${bb(grade.gap)}BB(팟의 ${pct(grade.gapShare, 1)}).`);
   if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
-  if (grade.outside) notes.push('이 패는 추정 레인지에 없습니다. 상대 전략을 그대로 두고 이 패가 이후 최선으로 플레이한다고 가정한 가상 비교입니다.');
-  else if (grade.band === null && grade.alternatives >= 2) notes.push('풀이가 덜 풀려 차이의 크기를 구간으로 나누지 않았습니다(수치만 참고).');
-  notes.push('차이는 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 행동 간 차이입니다. 오차 한계가 아닙니다.');
+  // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.
+  if (grade.outside) notes.push('이 패는 추정 레인지에 없습니다. 상대는 이 풀이의 평균 전략 그대로, 이 패는 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교입니다. 레인지 안의 패와 같은 기준이 아니고, 오차 한계도 아닙니다.');
+  else {
+    if (grade.band === null && grade.alternatives >= 2) notes.push('풀이가 덜 풀려 차이의 크기를 구간으로 나누지 않았습니다(수치만 참고).');
+    notes.push('차이는 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 행동 간 차이입니다. 오차 한계가 아닙니다.');
+  }
   const rows = node.actions.map((action, a) => ({
     label: actionLabel(action, node),
     ev: node.hand.ev[a],
@@ -227,13 +242,18 @@ export function gradeView(grade, { own = '고른 행동' } = {}) {
   return { title: `${own}: ${chosen}`, comparable: true, band: grade.band, bandText: grade.band ? BANDS[grade.band] : null, lines, notes, rows };
 }
 
-/** Running summary of a training session: only comparable answers enter the mean. */
+/**
+ * Running summary of a training session. Only answers that could be compared, on a solve that had converged when
+ * they were graded, enter the mean: a gap on an unfinished solve is a number of another kind.
+ */
 export function sessionSummary(results) {
-  const comparable = results.filter((result) => result.comparable);
+  const comparable = results.filter((result) => result.comparable && result.converged);
+  const loose = results.filter((result) => result.comparable && !result.converged).length;
   const mean = comparable.length ? comparable.reduce((sum, result) => sum + result.gapShare, 0) / comparable.length : null;
   const parts = [`문제 ${results.length}개`];
   parts.push(`견줄 수 있었던 답 ${comparable.length}개`);
   if (mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(mean, 1)}`);
+  if (loose) parts.push(`덜 풀린 풀이에서 답한 ${loose}개는 평균에서 뺐습니다`);
   return parts.join(' · ');
 }
 
@@ -260,11 +280,14 @@ export function decisionRow(row, bigBlind) {
   return { decisionId: row.decisionId, eligible: row.eligible, text: `${streetLabel(row.street)} · ${action}${amount}`, reason: row.eligible ? null : reasonText(row.reason) };
 }
 
-/** The lab's entry from the address: the token stays in the fragment; a played hand may be named in the query. */
+/**
+ * The lab's entry from the address. The token is read from the fragment only (a query string would have gone to the
+ * server and into its logs); a played hand may be named in the query.
+ */
 export function readLabEntry(location) {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
-  const token = fragment.get('token') ?? url.searchParams.get('token') ?? '';
+  const token = fragment.get('token') ?? '';
   const game = url.searchParams.get('game');
   const hand = url.searchParams.get('hand');
   url.searchParams.delete('token');

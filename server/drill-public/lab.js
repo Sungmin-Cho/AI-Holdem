@@ -4,9 +4,9 @@
 // it without a document does nothing.
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
-import { EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO, LAB_SAMPLING_KO, actionLabel, actionRows, cellBackground, decisionRow,
-  gradeView, hidesContent, historyLine, labError, lineLabel, matrixModel, parseBoard, pct, potTypeLabel, readLabEntry, serviceLost, sessionSummary,
-  solveLine, spotLines, stepLabel, streetLabel, treeLabel } from './lab-format.js';
+import { EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, actionLabel, actionRows,
+  bb, cellBackground, decisionRow, gradeView, hidesContent, historyLine, labError, lineLabel, matrixModel, parseBoard, pct, potTypeLabel, readLabEntry,
+  retryable, serviceLost, sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const GATE_MS = 30_000;
@@ -18,25 +18,34 @@ const GATE_MS = 30_000;
  */
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id) }) {
   const state = { mode: 'spot', presets: null, spot: null, solve: null, node: null, path: [], steps: [], view: 'strategy', detail: null,
-    question: null, feedback: null, results: [], side: null, hand: null, mine: null, notice: '', error: null, lost: false, locked: false,
-    occupied: null, busy: false };
-  // Content requests carry the generation they were sent in: a response that arrives after the content was cleared
-  // or replaced is dropped.
+    question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
+    notice: '', error: null, lost: false, locked: false, occupied: null, busy: false, retry: null };
+  // Three counters decide whether an answer still belongs on screen.
+  //   generation  the spot: an answer for a spot that was cleared or replaced is dropped
+  //   epoch       what is shown of it: it moves whenever the solve, the mode or the selection moves on, so of two
+  //               requests the later one wins, whatever order their answers come back in
+  //   polling     the one progress poll that may still report
   let generation = 0;
+  let epoch = 0;
+  let polling = 0;
   let poller = null;
   let disposed = false;
   const emit = () => { if (!disposed) onState(state); };
+  const advance = () => { epoch += 1; state.grading = false; state.retry = null; };
+  const unwatch = () => { polling += 1; if (poller) { clearTimer(poller); poller = null; } };
   const fail = (code) => {
     state.error = code;
     if (hidesContent(code)) clearContent(true);
     if (serviceLost(code)) state.lost = true;
-    if (code === 'LAB_NOT_FOUND') { state.solve = null; state.node = null; state.question = null; state.feedback = null; }
+    if (code === 'LAB_NOT_FOUND') { unwatch(); Object.assign(state, { solve: null, node: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null }); }
     emit();
   };
   function clearContent(locked) {
     generation += 1;
-    if (poller) { clearTimer(poller); poller = null; }
-    Object.assign(state, { spot: null, solve: null, node: null, path: [], steps: [], detail: null, question: null, feedback: null, mine: null, occupied: null, locked });
+    advance();
+    unwatch();
+    Object.assign(state, { spot: null, solve: null, node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null,
+      feedbackRows: null, mine: null, occupied: null, locked });
   }
   async function call(path, options) {
     try { return await api(path, options); } catch { return { ok: false, code: 'CONNECTION' }; }
@@ -53,7 +62,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function build(form) {
     if (state.busy) return;
     const mine = (generation += 1);
-    Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, question: null, feedback: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
+    advance();
+    unwatch();
+    Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, question: null, feedback: null, feedbackDetail: null,
+      feedbackRows: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
     emit();
     const made = await call('/api/lab/spot', { method: 'POST', body: form });
     state.busy = false;
@@ -67,36 +79,39 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function solve({ iterations, replace } = {}) {
     if (!state.spot) return;
     const mine = generation;
+    // Whatever was asked of the solve as it stood is no longer wanted: its answers and its poll are dropped.
+    advance();
+    unwatch();
+    const asked = epoch;
     const own = state.solve?.solveId ?? null;
     state.notice = '풀이를 시작합니다.';
     state.error = null;
     state.occupied = null;
     emit();
     const started = await call('/api/lab/solve', { method: 'POST', body: { spotId: state.spot.spotId, ...(iterations ? { iterations } : {}), ...(replace ?? own ? { replace: replace ?? own } : {}) } });
-    if (mine !== generation) return;
+    if (mine !== generation || asked !== epoch) return;
     if (!started.ok) {
       state.notice = '';
       if (started.code === 'LAB_OCCUPIED') { state.occupied = started.solve ?? {}; state.error = null; emit(); return; }
       fail(started.code);
       return;
     }
-    state.solve = started.solve;
-    state.node = null;
-    state.question = null;
-    state.feedback = null;
+    Object.assign(state, { solve: started.solve, node: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
     emit();
     watch();
   }
 
   // Asks for progress one second after the last answer came back (a request can take seconds on some hosts).
   function watch() {
-    if (poller) clearTimer(poller);
+    unwatch();
     const mine = generation;
+    const ticket = polling;
+    const current = () => mine === generation && ticket === polling && state.solve;
     poller = setTimer(async () => {
       poller = null;
-      if (mine !== generation || !state.solve) return;
+      if (!current()) return;
       const progress = await call(`/api/lab/solve?id=${state.solve.solveId}`);
-      if (mine !== generation) return;
+      if (!current()) return;
       if (!progress.ok) { fail(progress.code); return; }
       state.solve = progress.solve;
       state.notice = '';
@@ -106,32 +121,59 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     }, POLL_MS);
   }
 
+  // A solve can be read once it stands still with at least one iteration behind it.
+  const readable = () => state.solve?.state === 'done' && (state.solve.iteration ?? 0) >= 1;
   async function solved() {
-    if (state.mode === 'trainer') { await deal(); return; }
+    if (!readable()) { state.notice = state.solve?.state === 'done' ? LAB_NOTHING_SOLVED_KO : ''; emit(); return; }
+    if (state.mode === 'trainer' && !state.spot.hero) { await deal(); return; }
     if (state.spot.hero) { await compare(); return; }
     await go([], []);
   }
 
   const contentBody = (extra) => ({ solveId: state.solve.solveId, revision: state.solve.revision, ...extra });
-  // A content response: stale ones are dropped, a solve that moved on is reloaded from its new revision.
-  async function content(route, body) {
+  /**
+   * A content request. Its answer is dropped when the spot or what is shown of it has moved on since it was sent.
+   * A solve that moved on is polled and read again from its new revision; a failure that says "try again" keeps
+   * `again` for the retry button.
+   */
+  async function content(route, body, again) {
     const mine = generation;
+    const asked = epoch;
     const answer = await call(route, { method: 'POST', body });
-    if (mine !== generation) return null;
+    if (mine !== generation || asked !== epoch) return null;
     if (!answer.ok) {
-      if (answer.code === 'LAB_STALE' || answer.code === 'LAB_NOT_READY') { state.error = answer.code; emit(); watch(); return null; }
+      if (answer.code === 'LAB_STALE' || answer.code === 'LAB_NOT_READY') {
+        // What is on screen was read from a revision that is gone: a question from it cannot be answered any more.
+        Object.assign(state, { error: answer.code, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
+        emit();
+        watch();
+        return null;
+      }
+      if (retryable(answer.code)) { state.error = answer.code; state.retry = again ?? null; state.grading = false; emit(); return null; }
+      state.grading = false;
       fail(answer.code);
       return null;
     }
     state.error = null;
-    state.solve = answer.solve;
+    state.retry = null;
+    if (answer.solve?.solveId === state.solve?.solveId) state.solve = answer.solve;
     return answer;
+  }
+  /** Makes the request that last failed with "try again" once more. */
+  function retry() {
+    const again = state.retry;
+    if (!again) return;
+    state.retry = null;
+    state.error = null;
+    emit();
+    void again();
   }
 
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
   async function go(path, steps, detail = null) {
-    if (!state.solve || state.solve.state !== 'done') return;
-    const answer = await content('/api/lab/node', contentBody({ path, ...(detail ? { detail } : {}) }));
+    if (!readable()) return;
+    advance();
+    const answer = await content('/api/lab/node', contentBody({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail));
     if (!answer) return;
     Object.assign(state, { node: answer.node, path, steps, detail });
     emit();
@@ -142,29 +184,48 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const select = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
   function setView(view) { state.view = view; emit(); }
 
-  /** A new training question from the solved spot. */
+  /** A new training question from the solved spot. It remembers the solve and the revision it was dealt from. */
   async function deal() {
-    if (!state.solve || state.solve.state !== 'done') return;
-    state.feedback = null;
-    const answer = await content('/api/lab/deal', contentBody(state.side === null ? {} : { side: state.side }));
+    if (!readable()) return;
+    advance();
+    Object.assign(state, { feedback: null, feedbackDetail: null, feedbackRows: null });
+    const answer = await content('/api/lab/deal', contentBody(state.side === null ? {} : { side: state.side }), () => deal());
     if (!answer) return;
-    Object.assign(state, { question: answer.question, node: null, path: [], steps: [] });
+    Object.assign(state, { question: { ...answer.question, solveId: answer.solve.solveId, revision: answer.solve.revision }, node: null, path: [], steps: [] });
     emit();
   }
-  /** Answers the open question: the action is graded against the solution it was dealt from. */
+  /** Answers the open question, once: the action is graded against the very revision the question was dealt from. */
   async function answer(index) {
     const question = state.question;
-    if (!question || state.feedback) return;
-    const graded = await content('/api/lab/grade', contentBody({ path: question.path, side: question.side, hand: question.hand, action: index }));
-    if (!graded) return;
+    if (!question || state.feedback || state.grading) return;
+    state.grading = true;
+    emit();
+    const graded = await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
+      hand: question.hand, action: index }, () => answer(index));
+    if (!graded || state.question !== question) return;
+    state.grading = false;
     state.feedback = graded.grade;
-    state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside, gapShare: graded.grade.gapShare ?? 0 }];
+    state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
+      converged: graded.solve?.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
+    emit();
+  }
+  /** The combos of one hand class at the node of the answered question (the feedback's own node, not the browser's). */
+  async function selectFeedback(cls) {
+    const question = state.question;
+    const feedback = state.feedback;
+    if (!question || !feedback) return;
+    if (cls === state.feedbackDetail) { Object.assign(state, { feedbackDetail: null, feedbackRows: null }); emit(); return; }
+    const answered = await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
+      () => selectFeedback(cls));
+    if (!answered || state.feedback !== feedback) return;
+    Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null });
     emit();
   }
 
   /** The host's decisions of a played hand. */
   async function openHand(gameId, handNo) {
     const mine = (generation += 1);
+    advance();
     Object.assign(state, { mode: 'mine', hand: null, error: null, notice: '핸드를 읽고 있습니다.' });
     emit();
     const list = await call(`/api/lab/hand?game=${encodeURIComponent(gameId)}&hand=${handNo}`);
@@ -178,6 +239,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function pick(decisionId, tree = 'standard') {
     if (!state.hand || state.busy) return;
     const mine = (generation += 1);
+    advance();
+    unwatch();
     Object.assign(state, { busy: true, error: null, locked: false, occupied: null, node: null, mine: null, path: [], steps: [], detail: null, notice: '스팟을 만들고 있습니다.' });
     state.hand.picked = decisionId;
     emit();
@@ -190,27 +253,30 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     await solve();
   }
   async function compare() {
+    if (!readable()) return;
+    advance();
     const hero = state.spot.hero;
-    const graded = await content('/api/lab/grade', contentBody({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }));
+    const graded = await content('/api/lab/grade', contentBody({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => compare());
     if (!graded) return;
     const steps = hero.line.map((step) => stepLabel(step));
-    Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps });
+    Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps, detail: null });
     emit();
   }
 
   function setMode(mode) {
     if (mode === state.mode) return;
-    state.mode = mode;
-    state.question = null;
-    state.feedback = null;
+    advance();
+    Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
     emit();
-    if (mode === 'trainer' && state.solve?.state === 'done' && !state.spot?.hero) void deal();
-    if (mode === 'spot' && state.solve?.state === 'done' && !state.node) void go([], []);
+    if (mode === 'trainer' && readable() && !state.spot?.hero) void deal();
+    if (mode === 'spot' && readable() && !state.node) void go([], []);
   }
   function setSide(side) { state.side = side; emit(); }
 
   async function more() {
     if (!state.solve || state.solve.state !== 'done') return;
+    // A solve that never iterated goes on to the default target; any other one to about twice what it has done.
+    if ((state.solve.iteration ?? 0) < 1) { await solve(); return; }
     await solve({ iterations: Math.min(state.presets?.limits?.maxIterations ?? 1000, Math.max(state.solve.iteration * 2, state.solve.target + 100)) });
   }
   async function stop() {
@@ -226,8 +292,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     else if (!gate.ok && serviceLost(gate.code)) fail(gate.code);
   }
 
-  return { state, start, build, solve, go, descend, dealCard, back, select, setView, deal, answer, openHand, pick, setMode, setSide, more, stop, checkGate,
-    dispose() { disposed = true; generation += 1; if (poller) clearTimer(poller); } };
+  return { state, start, build, solve, go, descend, dealCard, back, select, setView, deal, answer, selectFeedback, retry, openHand, pick, setMode, setSide,
+    more, stop, checkGate,
+    dispose() { disposed = true; generation += 1; epoch += 1; unwatch(); } };
 }
 
 // ---- the page ------------------------------------------------------------------------------------------------
@@ -308,27 +375,48 @@ function mountLab({ doc = document, location = window.location, history = window
   $('solve-more').addEventListener('click', () => controller.more());
   $('solve-stop').addEventListener('click', () => controller.stop());
   $('occupied-replace').addEventListener('click', () => controller.solve({ replace: state.occupied?.solveId }));
+  $('lab-retry').addEventListener('click', () => controller.retry());
 
   // ---- rendering -------------------------------------------------------------------------------------------
-  function renderMatrix(box, node, view) {
+  // The matrix is one tab stop: the arrow keys move inside it, and every cell, clickable or not, can be reached and
+  // read (its label says what the colours show). `key` tells this matrix from another one on the page.
+  function renderMatrix(box, node, view, { picked = null, select = null, key = 'node' } = {}) {
     const model = matrixModel(node, view);
     const grid = el('div', null, 'lab-matrix');
     grid.setAttribute('role', 'group');
-    grid.setAttribute('aria-label', view === 'opponent' ? '상대 레인지' : '행동하는 쪽의 레인지와 전략');
+    grid.setAttribute('aria-label', `${view === 'opponent' ? '상대 레인지' : '행동하는 쪽의 레인지와 전략'}. 화살표 키로 칸을 옮깁니다.`);
+    const cells = [];
     for (const cell of model.cells) {
-      const b = el('button', cell.cls, `lab-cell${cell.present ? '' : ' is-absent'}${cell.cls === state.detail && view === 'strategy' ? ' is-picked' : ''}`);
+      const act = cell.present && view === 'strategy' && select;
+      const b = el('button', cell.cls, `lab-cell${cell.present ? '' : ' is-absent'}${cell.cls === picked && view === 'strategy' ? ' is-picked' : ''}`);
       b.type = 'button';
       b.title = cell.label;
       b.setAttribute('aria-label', cell.label);
+      b.dataset.labCell = `${key}:${view}:${cell.cls}`;
+      b.tabIndex = -1;
       if (cell.present) {
         b.style.setProperty('--lab-weight', cell.weight.toFixed(3));
         if (cell.segments.length) b.style.background = cellBackground(cell.segments);
         else b.classList.add('is-plain');
       }
-      b.disabled = !cell.present || view !== 'strategy';
-      if (cell.present && view === 'strategy') b.addEventListener('click', () => controller.select(cell.cls));
+      if (act) b.addEventListener('click', () => select(cell.cls));
+      else b.setAttribute('aria-disabled', 'true');
+      cells.push(b);
       grid.append(b);
     }
+    const first = cells.find((b) => b.classList.contains('is-picked')) ?? cells.find((b) => !b.classList.contains('is-absent')) ?? cells[0];
+    if (first) first.tabIndex = 0;
+    grid.addEventListener('focusin', (event) => { for (const b of cells) b.tabIndex = b === event.target ? 0 : -1; });
+    grid.addEventListener('keydown', (event) => {
+      const at = cells.indexOf(event.target);
+      const move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -13, ArrowDown: 13 }[event.key];
+      if (at < 0 || move === undefined) return;
+      const row = Math.floor(at / 13);
+      const to = at + move;
+      if (to < 0 || to >= cells.length || (Math.abs(move) === 1 && Math.floor(to / 13) !== row)) return;
+      event.preventDefault();
+      cells[to].focus();
+    });
     box.append(grid);
   }
   function renderLegend(box, node, { navigate }) {
@@ -344,10 +432,10 @@ function mountLab({ doc = document, location = window.location, history = window
     }
     box.append(list);
   }
-  function renderDetail(box, node) {
+  function renderDetail(box, node, picked) {
     if (!node.detail) return;
     const table = el('table', null, 'lab-detail');
-    table.append(el('caption', `${state.detail} 콤보별 전략과 값(BB)`));
+    table.append(el('caption', `${picked} 콤보별 전략과 값(BB)`));
     const head = el('tr');
     head.append(el('th', '패'), ...node.actions.map((action) => el('th', actionLabel(action, node))));
     table.append(head);
@@ -362,7 +450,9 @@ function mountLab({ doc = document, location = window.location, history = window
     }
     box.append(table);
   }
-  function renderNode(box, node, { navigate }) {
+  // `picked` / `select` belong to the node being drawn: the browser's node and a trainer answer's node each have
+  // their own selection.
+  function renderNode(box, node, { navigate, picked = state.detail, select = (cls) => controller.select(cls), key = 'node' }) {
     if (node.kind === 'chance') {
       box.append(el('p', `${streetLabel(node.street)} 카드를 고르세요.`, 'lab-node-head'));
       const picker = el('div', null, 'lab-picker');
@@ -373,7 +463,7 @@ function mountLab({ doc = document, location = window.location, history = window
     if (node.kind !== 'decision') { box.append(el('p', node.kind === 'fold' ? '폴드로 핸드가 끝났습니다.' : '쇼다운으로 핸드가 끝났습니다.', 'lab-node-head')); return; }
     const who = state.spot.context.positions?.[node.player] ?? (node.player === 0 ? '선' : '후');
     const head = el('p', null, 'lab-node-head');
-    head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${node.pot}BB${node.toCall > 0 ? ` · 콜 ${node.toCall}BB` : ''}`));
+    head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}`));
     box.append(head);
     if (!node.reached) { box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn')); return; }
     box.append(el('p', `이 보드에서 이 라인이 나오는 비율 ${pct(node.lineShare, 1)}`, 'ui-caption'));
@@ -385,11 +475,11 @@ function mountLab({ doc = document, location = window.location, history = window
       toggle.append(b);
     }
     box.append(toggle);
-    renderMatrix(box, node, state.view);
+    renderMatrix(box, node, state.view, { picked, select, key });
     if (state.view === 'strategy') {
       box.append(el('p', '칸을 누르면 그 패의 콤보별 전략과 값을 봅니다. 흐린 칸은 이 자리에 드물게 오는 패입니다.', 'ui-caption'));
-      renderDetail(box, node);
-    }
+      renderDetail(box, node, picked);
+    } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
   }
   function renderGrade(box, grade, own) {
     const view = gradeView(grade, { own });
@@ -414,12 +504,20 @@ function mountLab({ doc = document, location = window.location, history = window
   function render() {
     const lab = $('lab-view');
     const status = $('lab-status');
+    // A matrix cell that had the focus gets it back after the redraw.
+    const focused = lab.contains(doc.activeElement) ? doc.activeElement.dataset?.labCell ?? null : null;
+    try { paint(lab, status); } finally {
+      if (focused) for (const cell of lab.querySelectorAll('[data-lab-cell]')) if (cell.dataset.labCell === focused) { cell.focus(); break; }
+    }
+  }
+  function paint(lab, status) {
     for (const mode of ['spot', 'trainer', 'mine']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
     $('spot-form').hidden = state.mode === 'mine' || !state.presets;
     $('f-side-field').hidden = state.mode !== 'trainer';
     $('spot-submit').textContent = state.mode === 'trainer' ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
     $('spot-submit').disabled = state.busy || state.solve?.state === 'running';
     status.textContent = state.error ? labError(state.error) : state.notice;
+    $('lab-retry').hidden = !state.retry;
     $('lab-lost').hidden = !state.lost;
     // The solve's progress.
     const solve = state.solve;
@@ -469,21 +567,25 @@ function mountLab({ doc = document, location = window.location, history = window
       const table = el('p', null, 'lab-node-head');
       table.append(el('span', '보드 '), cards(question.node.board), el('span', ' · 내 패 '), cards(question.hand));
       card.append(table, el('p', question.history.length ? historyLine(question.history, state.spot.context.positions) : '첫 행동입니다.'),
-        el('p', `팟 ${question.node.pot}BB${question.node.toCall > 0 ? ` · 콜 ${question.node.toCall}BB` : ''}`));
+        el('p', `팟 ${bb(question.node.pot)}BB${question.node.toCall > 0 ? ` · 콜 ${bb(question.node.toCall)}BB` : ''}`));
       const choices = el('div', null, 'lab-choices');
-      question.node.actions.forEach((action, a) => { const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary'); b.disabled = Boolean(state.feedback); choices.append(b); });
+      question.node.actions.forEach((action, a) => { const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary'); b.disabled = Boolean(state.feedback) || state.grading; choices.append(b); });
       card.append(choices);
       lab.append(card);
       if (state.feedback) {
         renderGrade(lab, state.feedback, '고른 행동');
         const node = el('div', null, 'lab-node');
-        renderNode(node, state.feedback.node, { navigate: false });
+        renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,
+          select: (cls) => controller.selectFeedback(cls), key: 'feedback' });
         lab.append(node, button('다음 문제', () => controller.deal(), 'ui-btn ui-btn--primary'), el('p', sessionSummary(state.results), 'ui-caption'),
           el('p', LAB_SAMPLING_KO, 'ui-caption'));
       }
       return;
     }
     if (state.mine) {
+      const held = el('p', null, 'lab-node-head');
+      held.append(el('span', '내 패 '), cards(state.spot.hero.hand));
+      lab.append(held);
       renderGrade(lab, state.mine, '내 선택');
       lab.append(el('p', LAB_FOCUS_MENU_KO, 'ui-caption'));
     }

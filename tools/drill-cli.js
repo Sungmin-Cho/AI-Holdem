@@ -63,18 +63,16 @@ function trainingRoot(storeDir) {
   return path.join(storeDir, '.training');
 }
 
-// Stores whose drill lock a request of this process holds right now (it may be awaiting I/O inside).
-const drillHeldHere = new Map();
 export async function withDrillLock(storeDir, fn) {
   const root = trainingRoot(storeDir);
   ensureDir(root);
-  return withNamedLock(root, DRILL_LOCK, async () => {
-    drillHeldHere.set(root, (drillHeldHere.get(root) ?? 0) + 1);
-    try { return await fn(); } finally {
-      const left = drillHeldHere.get(root) - 1;
-      if (left > 0) drillHeldHere.set(root, left); else drillHeldHere.delete(root);
-    }
-  });
+  return withNamedLock(root, DRILL_LOCK, fn);
+}
+// The same lock, tried once and never waited for: taken when it is free or its owner is dead, LOCKED otherwise.
+async function withDrillLockNow(storeDir, fn) {
+  const root = trainingRoot(storeDir);
+  ensureDir(root);
+  return withNamedLock(root, DRILL_LOCK, fn, { timeoutMs: 0 });
 }
 
 function persistSession(storeDir, session) {
@@ -774,8 +772,10 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
  * finished is GRID_LOCKED, malformed or not. An ordinary practice run, with or without an unanswered question, does
  * not block: the lab changes no review state.
  *
- * The lock is not waited for unless `wait` is set: when it is held, the gate fails with LOCKED and the caller
- * retries. A lock held by this very process is never waited for.
+ * The drill lock is tried once and never waited for: when it is held, the gate fails with LOCKED and the caller
+ * tries again later, on a timer. Waiting in place (as the drill's own operations do, for up to three seconds) would
+ * stall the listener, and if a request of this same process held the lock across an await, it would stop the very
+ * event loop that holder needs. One try still takes over a lock whose owner died.
  *
  * In order, all inside the lock and without an await:
  *   clock()            the time of this release, read after the lock was taken, so that a view never carries a time
@@ -790,15 +790,8 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
  * `fault` is a test seam between the writes.
  */
 export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }), check = () => {}, recorded = () => {}, deliver = () => {},
-  clock = () => new Date().toISOString(), fault = () => {}, wait = false } = {}) {
-  // The drill lock is taken by waiting in place (engine/state.js). If a request of this same process holds it across
-  // an await, waiting here would stop the very event loop that holder needs: that is never waited for. A lock some
-  // other process holds is reported at once too, so the listener is not stalled, unless the caller says `wait`:
-  // then the lock is taken the ordinary way, which is also what takes over a lock whose owner died.
-  const root = trainingRoot(storeDir);
-  if (drillHeldHere.has(root)) throw coded('LOCKED', 'the drill lock is held');
-  if (!wait && fs.existsSync(path.join(root, DRILL_LOCK))) throw coded('LOCKED', 'the drill lock is held');
-  return withDrillLock(storeDir, () => {
+  clock = () => new Date().toISOString(), fault = () => {} } = {}) {
+  return withDrillLockNow(storeDir, () => {
     let session = null;
     let present = true;
     try {
@@ -809,10 +802,13 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
     }
     if (present) {
       if (!object(session) || typeof session.mode !== 'string') throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
-      if (LOCKED_RUN_MODES.has(session.mode) && !runProvenFinished(session)) {
+      // A session holds one answer for every question it has gone past (assertSession). A measurement run counts as
+      // finished only when it went past all of them that way: a file that merely says "index at the end" does not.
+      const answered = Array.isArray(session.answers) && session.answers.length === session.index;
+      if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && session.queue.length > 0)) {
         throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
       }
-      const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue)
+      const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue) && answered
         && Number.isSafeInteger(session.index) && session.index >= 0 && session.index <= session.queue.length;
       if (!shaped) throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
     }

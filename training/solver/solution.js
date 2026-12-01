@@ -225,6 +225,8 @@ export function createSolution({ spec, tree, solver, hands }) {
       pot: at.node.pot,
       toCall: at.node.toCall,
       commit: [...at.node.commit],
+      // What both players had in when this street began: amounts on screen are read from there.
+      base: at.node.base,
       actions: at.node.actions.map((action, a) => ({ kind: action.kind, to: action.to, supported: supported[a] })),
       reached,
       lineShare: round(numbers.lineShare, 6),
@@ -385,7 +387,7 @@ export function createSolution({ spec, tree, solver, hands }) {
       const chosen = met[Math.min(met.length - 1, Math.floor(uniform() * met.length))];
       return { side: want, hand: handCards(hands[want], pair.index[want]), path: chosen.path, history: chosen.history,
         node: { kind: 'decision', street: chosen.node.street, player: want, board: boardOf(chosen.dealt), pot: chosen.node.pot,
-          toCall: chosen.node.toCall, commit: [...chosen.node.commit],
+          toCall: chosen.node.toCall, commit: [...chosen.node.commit], base: chosen.node.base,
           actions: chosen.node.actions.map((action) => ({ kind: action.kind, to: action.to })) } };
     }
     return null;
