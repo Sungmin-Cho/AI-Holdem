@@ -954,6 +954,7 @@ test('a retry on offer is always one that still applies; a notice goes with what
   await h.tick();
   assert.deepEqual([h.state.readError, h.state.retryContent !== null], ['LAB_NO_QUESTION', true]);
   await h.controller.build({ board: 'x' });
+  await h.controller.settled();
   assert.deepEqual([h.state.error, h.state.readError, h.state.retryContent, h.state.question !== null, deals], ['LAB_RANGE_EMPTY', null, null, true, 2],
     'the change voided the old retry, and the tab was read again: no button left that does nothing');
   // A deal whose answer was lost keeps its retry when the connection is back.
@@ -1123,6 +1124,7 @@ test('a first start whose answer was lost can be made again for the same spot; "
   const building = t.controller.build({ board: 'x' });
   nextDeal.resolve({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done });
   await Promise.all([next, building]);
+  await t.controller.settled();
   assert.deepEqual([t.state.error, t.state.spot.spotId, t.state.question.hand, t.state.busy], ['LAB_RANGE_EMPTY', SPOT.spotId, ['Qc', 'Qd'], false],
     'the deal the change voided is not shown; the tab has a question again');
 });
@@ -1229,6 +1231,7 @@ test('a continuation that is refused leaves a running solve watched, however oft
   await h.tick();
   // "More" is refused; a retry is on offer. Another tab then continues the solve.
   await h.controller.more();
+  await h.controller.settled();
   assert.deepEqual([h.state.error, h.state.retry !== null, h.state.node !== null], ['LAB_BUSY', true, true]);
   state = 'running';
   await h.controller.descend(1);
@@ -1433,4 +1436,109 @@ test('"moved on", then a failure of a read nobody waits for, then "moved on": on
   await Promise.all([reading, leaving]);
   await h.controller.settled();
   assert.deepEqual([h.state.stalled, h.state.question !== null, deals], [false, true, 2], 'the trainer\'s first "moved on" is not the second in a row');
+});
+
+// ---- round twelve ------------------------------------------------------------------------------------------------
+// A service that holds the worker's rule: a read of another revision than the one the solve is at is refused.
+function movingService(box) {
+  const stale = () => ({ ok: false, code: box.state === 'running' ? 'LAB_NOT_READY' : 'LAB_STALE' });
+  const fresh = (body) => body.revision === box.revision && box.state === 'done';
+  return { '/api/lab/solve': (body, path) => (!path.includes('?') ? { ok: true, solve: running } : { ok: true, solve: box.state === 'running' ? { ...running, iteration: box.revision, revision: box.revision } : at(box.revision) }),
+    '/api/lab/node': (body) => { const answer = fresh(body) ? { ok: true, node: { ...ROOT, tag: `r${body.revision}`, detail: body.detail ? [{ cls: body.detail }] : undefined }, solve: at(box.revision) } : stale();
+      return body.detail && box.hold ? box.hold.promise.then(() => (fresh(body) ? answer : stale())) : answer; },
+    '/api/lab/deal': (body) => (fresh(body) ? { ok: true, question: { ...QUESTION, tag: `q${body.revision}` }, solve: at(box.revision) } : stale()),
+    '/api/lab/grade': (body) => (fresh(body) ? { ok: true, grade: { ...graded({ action: body.action }), from: body.revision }, solve: at(box.revision) } : stale()),
+    '/api/lab/gate': { ok: true, locked: false } };
+}
+// No state painted after `from` shows content beside a solve of another revision.
+const neverStale = (h, from) => h.states.slice(from).every((state) => !state.solve || ((!state.node || state.node.tag === `r${state.solve.revision}`)
+  && (!state.question || state.question.revision === state.solve.revision) && (!state.mine || state.mine.from === state.solve.revision)));
+
+test('a tab emptied because its revision was gone is read again by itself: another class clicked, the view changed, a solve that runs on', async () => {
+  // Class AA is being read when KK is clicked; another tab has continued the solve to 120.
+  const box = { revision: 60, state: 'done', hold: deferred() };
+  const h = harness(usual(movingService(box)));
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  assert.equal(h.state.node.tag, 'r60');
+  const aa = h.controller.select('AA');
+  await flush();
+  const kk = h.controller.select('KK');
+  box.revision = 120;
+  const from = h.states.length;
+  box.hold.resolve();
+  await Promise.all([aa, kk]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.solve.revision, h.state.node?.tag, h.state.stalled, h.state.readError], [120, 'r120', false, null], 'the root of the revision that stands, with no click needed');
+  assert.equal(neverStale(h, from), true);
+  assert.equal(h.states[from].node, null, 'the revision-60 root was gone at the first paint after the answer');
+  // The same click sequence when the solve is still running elsewhere: the page watches it, and reads when it stands.
+  const run = { revision: 60, state: 'done', hold: deferred() };
+  const r = harness(usual(movingService(run)));
+  await r.controller.start();
+  await r.controller.build({});
+  await r.tick();
+  const first = r.controller.select('AA');
+  await flush();
+  r.controller.setView('opponent');
+  run.state = 'running';
+  run.revision = 80;
+  run.hold.resolve();
+  await first;
+  await r.controller.settled();
+  assert.deepEqual([r.state.node, r.state.solve.state, r.timers.length, r.state.stalled], [null, 'running', 1, false], 'emptied, and watched: not left "loading" with nothing going on');
+  run.state = 'done';
+  run.revision = 400;
+  await r.tick();
+  assert.deepEqual([r.state.solve.revision, r.state.node?.tag], [400, 'r400']);
+  // A trainer answer: a class's combos are being read when the view is changed.
+  const tr = { revision: 60, state: 'done', hold: null };
+  const t = harness(usual(movingService(tr)));
+  await t.controller.start();
+  await t.controller.setMode('trainer');
+  await t.controller.build({});
+  await t.tick();
+  await t.controller.answer(1);
+  assert.equal(t.state.feedback.from, 60);
+  tr.hold = deferred();
+  const detail = t.controller.selectFeedback('KK');
+  await flush();
+  t.controller.setView('opponent');
+  tr.revision = 120;
+  const mark = t.states.length;
+  tr.hold.resolve();
+  await detail;
+  await t.controller.settled();
+  assert.deepEqual([t.state.feedback, t.state.question?.tag, t.state.solve.revision, t.state.stalled], [null, 'q120', 120, false], 'a new question from the revision that stands');
+  assert.equal(neverStale(t, mark), true);
+});
+
+test('the look that is owed after an abandoned "moved on" is made before the next read, until the service has been heard', async () => {
+  const box = { revision: 60, state: 'done', hold: deferred() };
+  let polls = 0;
+  const failing = new Set([2]);     // the first quiet look fails
+  const service = movingService(box);
+  const solve = service['/api/lab/solve'];
+  const order = [];
+  const h = harness(usual({ ...service,
+    '/api/lab/solve': (body, path) => { if (!path.includes('?')) return solve(body, path); polls += 1; order.push('status'); return failing.has(polls) ? new Error('network') : solve(body, path); },
+    '/api/lab/node': (body) => { if (!body.detail) order.push(`node@${body.revision}`); return service['/api/lab/node'](body); },
+    '/api/lab/deal': (body) => { order.push(`deal@${body.revision}`); return service['/api/lab/deal'](body); } }));
+  await h.controller.start();
+  await h.controller.build({});
+  await h.tick();
+  order.length = 0;
+  // A class is being read; the trainer tab is opened; the solve has moved on.
+  const reading = h.controller.select('AA');
+  await flush();
+  const leaving = h.controller.setMode('trainer');
+  box.revision = 120;
+  box.hold.resolve();
+  await Promise.all([reading, leaving]);
+  await h.controller.settled();
+  // The look failed once: the trainer read with what it had and was refused; the look was owed again and made
+  // before the next read, which then used the revision that stands.
+  assert.deepEqual(order, ['status', 'deal@60', 'status', 'status', 'deal@120'], 'a look before each read until one was heard');
+  assert.deepEqual([h.state.question.tag, h.state.solve.revision, h.state.stalled], ['q120', 120, false]);
 });

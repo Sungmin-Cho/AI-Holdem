@@ -122,7 +122,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (code === 'DISPOSED') return;
     if (hidesContent(code)) { lockScreen(code); return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
-    if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = 'error'; }
+    // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
+    if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error'; }
     state[slot] = code;
     if (serviceLost(code)) { state.lost = true; lostBy = code; }
   }
@@ -184,7 +185,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       state.notice = '';
       // A change voids the selections before it. This one did not take the screen: what the tab shows of the solve
       // that is still there is read again.
-      if (!made.ok) { refuse(made.code, () => build(form)); await show(); return; }
+      if (!made.ok) { refuse(made.code, () => build(form)); void enqueue(show); return; }
       install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form });
       await begin({});
     });
@@ -219,7 +220,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } else refuse(started.code, () => solve({ iterations, replace }), () => state.spot?.spotId === spotId);
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
       // it), shown if it stands.
-      if (state.solve?.state === 'running') watch(0); else await show();
+      // (As an operation of its own: a gate check that was waiting has its turn first.)
+      if (state.solve?.state === 'running') watch(0); else void enqueue(show);
       return;
     }
     ownSolveId = started.solve.solveId;
@@ -349,6 +351,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           needsLook = state.solve.solveId;
           gradingFor = null;
           Object.assign(state, { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false });
+          // The tab that is open has lost what it showed: it is read again, once, behind whatever is waiting.
+          void enqueue(show);
         }
         return null;
       }
@@ -389,15 +393,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       if (mine !== turn) return;
       // The solve moved on behind the user's back: what the tab shows is read again from where it stands.
-      const moved = await look();
+      // (Finding that out takes the old content down, which counts as a selection of its own: the click that was
+      // waiting is about a revision that is gone and is not made, but the tab is read.)
+      if (await look()) { await show(); return; }
       if (mine !== turn) return;
-      if (moved) { await show(); return; }
       if (same(at) && readable() && visible()) await run(() => mine === turn);
     });
   }
   async function goNow(path, steps, detail, latest = () => true) {
     if (state.spot.hero ? state.mode !== 'mine' : state.mode !== 'spot') return;
-    // The combos of a class are read for the strategy view only.
+    // The combos of a class are read for the strategy view only: not asked for, and not shown, on the other one.
+    if (detail && state.view !== 'strategy') return;
     const wanted = detail ? () => latest() && state.view === 'strategy' : latest;
     const answer = await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail), wanted, { detail: Boolean(detail) });
     if (!answer) return;
@@ -519,8 +525,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       emit();
       const made = await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree } });
       state.notice = '';
-      if (!made.ok) { refuse(made.code, () => pick(decisionId, tree), () => state.hand === hand, 'hand'); await show(); return; }
-      if (!made.eligible) { Object.assign(hand, { refusedAt: decisionId, refused: made.reason }); await show(); return; }
+      if (!made.ok) { refuse(made.code, () => pick(decisionId, tree), () => state.hand === hand, 'hand'); void enqueue(show); return; }
+      if (!made.eligible) { Object.assign(hand, { refusedAt: decisionId, refused: made.reason }); void enqueue(show); return; }
       install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: made.hero, origin: { gameId: hand.gameId, handNo: hand.handNo, decisionId } });
       await begin({});
     }).finally(() => { if (hand.attempt === decisionId) hand.attempt = null; emit(); });
