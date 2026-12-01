@@ -979,6 +979,18 @@ test('sessions written by the drill itself: an ordinary run passes, a measuremen
   }
   writeSession(fresh.store, { ...written, mode: 'assessment' });
   assert.equal(await codeOf(fresh.service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {})), null, 'what the drill itself would write for an empty assessment');
+  // An empty run without the header the drill writes (schema, session id) is not the drill's.
+  const { schemaVersion, sessionId, ...bare } = written;
+  for (const headless of [bare, { ...bare, schemaVersion }, { ...bare, sessionId }, { ...written, schemaVersion: 9 }, { mode: 'assessment', queue: [], index: 0, answers: [], studyRun: null, pending: null }]) {
+    writeSession(fresh.store, headless);
+    assert.equal(await codeOf(fresh.service.spot({ ...RIVER, board: ['Js', '8d', '3c', '6h', '2s'] }, () => {})), 'GRID_LOCKED', JSON.stringify(Object.keys(headless)));
+  }
+  // The first schema had no study run at all: an empty transfer run of that schema is finished without the field.
+  const { studyRun, ...first } = written;
+  writeSession(fresh.store, { ...first, schemaVersion: 1 });
+  assert.equal(await codeOf(fresh.service.spot({ ...RIVER, board: ['Ts', '8d', '3c', '6h', '2s'] }, () => {})), null);
+  writeSession(fresh.store, { ...written, schemaVersion: 1 });
+  assert.equal(await codeOf(fresh.service.spot({ ...RIVER, board: ['9s', '8d', '3c', '6h', '2s'] }, () => {})), 'GRID_LOCKED', 'a study run beside a first-schema session is not what that schema wrote');
 });
 
 test('a termination that never answers does not hold the lab for ever: an exit that is seen settles it, and so does time', async () => {
