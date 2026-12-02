@@ -955,16 +955,24 @@ test('#364 i8: a refusal heard from inside a paint takes nothing back with it: o
   }
 });
 
-test('#364 i8: a refusal on an idle page takes the solution and its progress off the screen in its own step, even when the paint after it fails', async (t) => {
-  const page = await open(t);
-  await riverSpot(page);
-  assert.ok(page.has('.lab-matrix') && page.shown('solve-panel') && page.text('solve-line') !== '' && page.text('solve-note') !== '');
-  failPaints(page, 1);
-  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
-  await bounded(page.beat(), 'the keepalive beat');
-  assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed'], 'the paint after the refusal failed');
-  assert.deepEqual([page.$('lab-view').children.length, page.shown('solve-panel'), page.text('solve-line'), page.text('solve-note'), page.shown('range-editor')],
-    [0, false, '', '', false]);
+test('#364 i8: a refusal, a lock or a cover on an idle page takes the solution and its progress off the screen in its own step, even when the paint after it fails', async (t) => {
+  for (const how of ['refusal', 'lock', 'cover']) {
+    const page = await open(t);
+    await riverSpot(page);
+    assert.ok(page.has('.lab-matrix') && page.shown('solve-panel') && page.text('solve-line') !== '' && page.text('solve-note') !== '', how);
+    failPaints(page, 1);
+    if (how === 'refusal') {
+      page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+      await bounded(page.beat(), 'the keepalive beat');
+    } else if (how === 'lock') {
+      page.faults.push({ match: (p) => p === '/api/lab/gate', answer: { status: 200, body: { ok: true, locked: true } } });
+      page.repeatGate();
+      await until(() => page.controller.state.locked, 'the page is locked');
+    } else page.endMinute();
+    assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed'], `${how}: the paint after it failed`);
+    assert.deepEqual([page.$('lab-view').children.length, page.shown('solve-panel'), page.text('solve-line'), page.text('solve-note'), page.shown('range-editor')],
+      [0, false, '', '', false], how);
+  }
 });
 
 test('#364 i8: leaving the page empties the view and a played hand\'s decisions even when looking them up fails then', async (t) => {

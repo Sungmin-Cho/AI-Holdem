@@ -41,8 +41,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // `now` measures elapsed time: a clock that never goes back (a wall clock can be set back).
   onPaintError = (error) => queueMicrotask(() => { throw error; }), now = () => performance.now(),
   setDeadline = (fn, ms) => setTimeout(fn, ms), clearDeadline = (id) => clearTimeout(id),
-  // Called in the step that withdraws everything the service gave (see withdraw()): the page takes it off the screen
-  // there and then, without waiting for (or depending on) the next paint.
+  // Called in the step in which what the page shows has to come off it (a refused authorization withdraws everything,
+  // a lock takes the content down, a cover hides it): the page takes it off the screen there and then, without waiting
+  // for (or depending on) the next paint, which draws what is left.
   onWithdraw = () => {} }) {
   const state = { mode: 'spot', presets: null, spot: null, solve: null, starting: false, stalled: false, node: null, path: [], steps: [], view: 'strategy', detail: null,
     question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
@@ -134,6 +135,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     let answer;
     try { answer = await api(path, options); } catch { answer = { ok: false, code: 'CONNECTION' }; }
     if (disposed) return GONE;
+    takeHeldRefusal();
     // Refused while this request was on its way (the keepalive, another request): final. The reply is not handed to
     // anyone, unless it restricts the page further. (Its caller looks again in its own turn: `usable`.)
     if (authLost() && !restricts(answer, path)) return { ok: false, code: lostBy };
@@ -174,7 +176,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null, editor: null });
+    offScreen();
   }
+  function offScreen() { try { onWithdraw(); } catch (error) { onPaintError(error); } }
   // A refused authorization: the page keeps nothing the service gave it (the spot and its solve, what was read of
   // them, a question and its grades, this window's practice, a played hand's decisions, the editor), and no retry,
   // since asked again with the same credentials nothing can succeed. What is left is the preset list and the notice.
@@ -187,7 +191,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, retryContent: null, results: [], hand: null,
       notice: '', error: null, readError: null, progressError: null, editor: null });
-    try { onWithdraw(); } catch (error) { onPaintError(error); }
+    offScreen();
   }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
@@ -816,7 +820,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   function cover() {
     revokeEditor();
-    if (!state.veiled) { state.veiled = true; emit(); }
+    if (!state.veiled) { state.veiled = true; offScreen(); emit(); }
   }
   // The gate let something through just now. A minute from now, unless it does again, the content is covered:
   // by a timer of its own, so that the minute does not depend on when the next check happens to come round.
