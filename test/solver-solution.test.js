@@ -410,3 +410,24 @@ test('when no hand that is played out is kept, the sampler gives up instead of l
   assert.ok(question === null || question.side === 1);
   assert.ok(calls <= SOLUTION_LIMITS.maxSampleTries * 40, `bounded work: ${calls} random numbers`);
 });
+
+test('#363: a grade keeps its unrounded share for the trainer record, and its band is that share\'s', () => {
+  const solved = solveSpot(RIVER, 300);
+  const at = [0];
+  const combo = solved.solution.node(at, { detail: 'AA' }).detail.find((entry) => entry.reached);
+  const best = Math.max(...combo.ev.filter((value) => value !== null));
+  for (let action = 0; action < 3; action += 1) {
+    const graded = solved.solution.grade(at, { side: 1, hand: combo.cards, action, converged: true });
+    // The node's values are rounded to three decimals; the share is not.
+    close(graded.exact.gapShare, Math.max(0, best - combo.ev[action]) / 8, 2e-4);
+    close(graded.gapShare, graded.exact.gapShare, 5e-5 + 1e-12);
+    assert.equal(graded.band, graded.exact.gapShare <= DISPLAY_BANDS.close ? 'close' : graded.exact.gapShare <= DISPLAY_BANDS.clear ? 'clear' : 'wide');
+  }
+  // Not comparable: no share at all.
+  assert.equal(Object.hasOwn(solved.solution.grade([1], { side: 1, hand: ['Ah', 'As'], action: 1 }), 'exact'), false);
+  // Just past the "close" bound: shown as 0.01, kept (and banded) as what it is.
+  const edge = solveSpot(RIVER, 350).solution.grade([0], { side: 1, hand: ['Ac', 'As'], action: 1, converged: true });
+  assert.equal(edge.gapShare, 0.01);
+  assert.ok(edge.exact.gapShare > DISPLAY_BANDS.close && edge.exact.gapShare < 0.0101, `${edge.exact.gapShare}`);
+  assert.equal(edge.band, 'clear');
+});

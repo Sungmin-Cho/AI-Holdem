@@ -133,7 +133,10 @@ test('solve, browse, deal and grade: every content answer is sent once, with the
   assert.equal(dealt.question.hand.length, 2);
   assert.deepEqual(Object.keys(dealt.question.node).sort(), ['actions', 'base', 'board', 'commit', 'kind', 'player', 'pot', 'street', 'toCall']);
   const again = await service.deal({ solveId: done.solveId, side: 1 }, () => {});
-  assert.deepEqual(again.question, dealt.question, 'the injected seed makes the deal reproducible');
+  // (Every question a preset spot's solve deals gets an id of its own, #363.)
+  const { questionId: _first, ...one } = dealt.question;
+  const { questionId: _second, ...two } = again.question;
+  assert.deepEqual(two, one, 'the injected seed makes the deal reproducible');
 
   const graded = await service.grade({ solveId: done.solveId, path: dealt.question.path, side: 1, hand: dealt.question.hand, action: 0, revision: dealt.solve.revision }, () => {});
   assert.equal(graded.grade.comparable, true);
@@ -1354,4 +1357,386 @@ test('#364: the spot of the live solve is edited after the spot table has let it
   assert.equal(service.status(done.solveId).spotId, base.spotId);
   assert.deepEqual((await service.spotRanges({ spotId: base.spotId }, () => {})).ranges, base.spec.ranges, 'the live solve\'s spot is still known');
   assert.deepEqual((await service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, base.spec.ranges[1]] }, () => {})).context.edited, [true, false]);
+});
+
+// ---- #363: the trainer record ------------------------------------------------------------------------------------
+
+const trainerRows = (store) => (fs.existsSync(training(store, 'lab-trainer.json')) ? readJson(training(store, 'lab-trainer.json')).rows : []);
+const viewMark = (store) => JSON.stringify([ledgerRows(store), recent(store)]);
+// A worker that answers from a script: a finished solve, one question and the grade of an answer to it. `hold(message)`
+// may return a promise the answer waits for (one that never settles: never answered).
+function scriptedWorker({ hold = () => null } = {}) {
+  const worker = silentWorker();
+  const done = { iteration: 300, revision: 300, target: 300, running: false, stopped: 'target', exploitabilityShare: 0.002, converged: true, hands: [200, 200] };
+  const actions = [{ kind: 'check' }, { kind: 'bet' }, { kind: 'allin' }];
+  worker.postMessage = (message) => {
+    worker.posted.push(message);
+    const reply = (result) => worker.emit('message', { id: message.id, ok: true, result });
+    void (async () => {
+      await hold(message);
+      if (message.type === 'start') { reply({ status: { ...done, iteration: 0, revision: 0, running: true } }); worker.emit('message', { event: 'done', status: done }); return; }
+      // Asked to go on, it turns the request down (the finished solve stays as it was).
+      if (message.type === 'more') { worker.emit('message', { id: message.id, ok: false, code: 'LAB_BUSY' }); return; }
+      if (message.type === 'deal') { reply({ question: { path: [0], side: 1, hand: ['As', 'Kd'], node: { kind: 'decision', street: 'river', player: 1, actions }, history: [{ action: 0 }] }, status: done }); return; }
+      if (message.type === 'grade') {
+        if (message.action >= actions.length) { worker.emit('message', { id: message.id, ok: false, code: 'LAB_SPEC_INVALID' }); return; }
+        // Public share 0.01, unrounded a little more: "clear", not "close", in the record.
+        reply({ grade: { comparable: true, action: message.action, frequency: 0.4, outside: false, alternatives: 3, gapShare: 0.01, exact: { gapShare: 0.010_049 }, band: 'clear', node: { kind: 'decision', player: 1, actions } }, status: done });
+        return;
+      }
+      reply({ node: { kind: 'decision' }, status: done });
+    })();
+  };
+  return worker;
+}
+
+test('#363: the first answer to a question is graded from the lab\'s own record of it, recorded inside the drill lock after the chart views, and sent once', async (t) => {
+  let clock = Date.parse('2026-12-01T10:00:00.000Z');
+  const { store, service } = lab(t, { dealSeed: () => 7, now: () => clock });
+  assert.equal(service.presets().trainerLog, true, 'the service offers the record');
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  const dealt = await service.deal({ solveId: done.solveId, side: 1 }, () => {});
+  assert.match(dealt.question.questionId, /^[0-9a-f]{24}$/);
+  // The same seed deals the same question under another id.
+  const twin = await service.deal({ solveId: done.solveId, side: 1 }, () => {});
+  const { questionId: first, ...one } = dealt.question;
+  const { questionId: second, ...two } = twin.question;
+  assert.notEqual(first, second);
+  assert.deepEqual(one, two);
+  // The old route (a hand compared, a question of a played hand) is graded as before and never recorded.
+  const expected = await service.grade({ solveId: done.solveId, path: dealt.question.path, side: 1, hand: dealt.question.hand, action: 0, revision: dealt.solve.revision }, () => {});
+  assert.equal(Object.hasOwn(expected.grade, 'exact'), false, 'the unrounded share stays inside');
+  assert.deepEqual(trainerRows(store), []);
+  // The caller changes what it was handed: the lab grades its own record of the question.
+  const hand = [...dealt.question.hand];
+  dealt.question.path.push(3);
+  dealt.question.hand[0] = dealt.question.hand[0] === '2c' ? '3c' : '2c';
+  // Two hours on, so this release writes the ledger and the recent view: both are on disk before the reply leaves,
+  // and so is the trainer row.
+  clock += 2 * 60 * 60_000;
+  const before = sourceSnapshot(store);
+  const ledger = ledgerRows(store).length;
+  const stamps = JSON.stringify(recent(store));
+  let inside = null;
+  const sent = [];
+  const answered = await service.answer({ questionId: first, action: 0 }, (payload) => {
+    inside = { lock: fs.existsSync(training(store, 'drill.lock.d')), ledger: ledgerRows(store).length, recent: JSON.stringify(recent(store)) !== stamps, rows: trainerRows(store).length };
+    sent.push(payload);
+  });
+  assert.deepEqual(inside, { lock: true, ledger: ledger + 2, recent: true, rows: 1 });
+  assert.ok(sent.length === 1 && sent[0] === answered);
+  assert.equal(answered.recorded, true);
+  assert.deepEqual(answered.grade, expected.grade);
+  const [row] = trainerRows(store);
+  assert.equal(row.at, new Date(clock).toISOString());
+  assert.deepEqual([row.question.hand, row.question.side, row.question.position, row.question.inPosition, row.spot.tree, row.spot.edited], [hand, 1, 'BTN', true, 'light', [false, false]]);
+  assert.equal(row.solve.exploitabilityShare, answered.solve.exploitabilityShare);
+  assert.ok(Math.abs(row.grade.gapShare - answered.grade.gapShare) <= 0.00005, 'the row keeps the share before rounding');
+  const after = sourceSnapshot(store);
+  assert.deepEqual(Object.keys(after).filter((file) => after[file] !== before[file]).sort(), ['.training/grid-exposure-log.json', '.training/grid-exposures.json', '.training/lab-trainer.json']);
+  // The same answer again: the same reply, whatever the caller did to its copy, and no other row. Another action is refused.
+  const original = structuredClone(answered);
+  answered.grade.action = 9;
+  assert.deepEqual(await service.answer({ questionId: first, action: 0 }, () => {}), original);
+  assert.equal(await codeOf(service.answer({ questionId: first, action: 1 }, () => {})), 'LAB_ANSWERED');
+  assert.equal(trainerRows(store).length, 1);
+  for (const questionId of ['f'.repeat(24), undefined, 7]) assert.equal(await codeOf(service.answer({ questionId, action: 0 }, () => {})), 'LAB_QUESTION_GONE', String(questionId));
+  // The twin is a question of its own.
+  assert.equal((await service.answer({ questionId: second, action: 1 }, () => {})).recorded, true);
+  assert.equal(trainerRows(store).length, 2);
+});
+
+test('#363: answers to one question that arrive together make one row; the same action gets the same reply, another is refused', async (t) => {
+  const { store, service } = lab(t, { dealSeed: () => 5 });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  const { question } = await service.deal({ solveId: done.solveId, side: 0 }, () => {});
+  const [a, b] = await Promise.all([0, 0].map((action) => service.answer({ questionId: question.questionId, action }, () => {})));
+  assert.deepEqual(a, b);
+  assert.equal(trainerRows(store).length, 1);
+  const next = (await service.deal({ solveId: done.solveId, side: 0 }, () => {})).question;
+  const codes = await Promise.all([0, 1].map((action) => codeOf(service.answer({ questionId: next.questionId, action }, () => {}))));
+  assert.deepEqual([codes.filter((code) => code === null).length, codes.filter((code) => code === 'LAB_ANSWERED').length], [1, 1], codes.join());
+  assert.equal(trainerRows(store).length, 2);
+});
+
+test('#363: a question of a played hand\'s solve carries no id: its grade is the old route\'s and is never recorded', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  const readHand = async (gameId, handNo) => ({ replay: game.replays[handNo - 1] });
+  const { service } = lab(t, { store, readHand });
+  const listed = await service.hand({ gameId: game.gameId, handNo: 1 });
+  const river = listed.decisions.find((row) => row.eligible && row.street === 'river');
+  const spot = await service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: river.decisionId, tree: 'light' }, () => {});
+  const done = await solved(service, spot.spotId, { iterations: 30 });
+  const { question } = await service.deal({ solveId: done.solveId }, () => {});
+  assert.equal(Object.hasOwn(question, 'questionId'), false);
+  await service.grade({ solveId: done.solveId, path: spot.hero.path, side: spot.hero.side, hand: spot.hero.hand, action: 0 }, () => {});
+  assert.deepEqual(trainerRows(store), []);
+});
+
+test('#363: a row that cannot be written does not stop the reply, and the same answer again says so again; a reply that could not leave writes nothing', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let failViews = false;
+  const gate = (dir, options) => labGate(dir, { ...options, fault: (stage) => { if (failViews && stage === 'recent-view') { failViews = false; throw Object.assign(new Error('disk'), { code: 'EIO' }); } } });
+  let clock = Date.parse('2026-12-01T10:00:00.000Z');
+  const { service } = lab(t, { store, gate, now: () => clock, createWorker: () => scriptedWorker() });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId });
+  await sleep(5);
+  const deal = async () => (await service.deal({ solveId: started.solveId }, () => {})).question;
+  // The chart views cannot be recorded: nothing is sent and no row is written; the question can still be answered.
+  let question = await deal();
+  clock += 2 * 60 * 60_000;
+  failViews = true;
+  const sink = collector();
+  assert.equal(await codeOf(service.answer({ questionId: question.questionId, action: 0 }, sink.send)), 'LAB_RECORD_FAILED');
+  assert.deepEqual([sink.sent.length, trainerRows(store).length], [0, 0]);
+  // The client hung up while the answer waited: nothing is sent and no row is written; answered again, it is.
+  const gone = Object.assign(() => { throw new Error('must not be sent'); }, { gone: () => true });
+  assert.equal(await codeOf(service.answer({ questionId: question.questionId, action: 0 }, gone)), 'CLIENT_GONE');
+  assert.equal(trainerRows(store).length, 0);
+  assert.equal((await service.answer({ questionId: question.questionId, action: 0 }, () => {})).recorded, true);
+  assert.equal(trainerRows(store).length, 1);
+  // The record cannot be written (a directory where the file goes): the reply leaves all the same, saying so ...
+  question = await deal();
+  const file = training(store, 'lab-trainer.json');
+  const kept = fs.readFileSync(file);
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  const first = await service.answer({ questionId: question.questionId, action: 1 }, () => {});
+  assert.equal(first.recorded, false);
+  // ... and so does the same answer sent again once the store has recovered (as if the first reply had been lost).
+  fs.rmdirSync(file);
+  fs.writeFileSync(file, kept);
+  assert.deepEqual(await service.answer({ questionId: question.questionId, action: 1 }, () => {}), first);
+  assert.equal(trainerRows(store).length, 1);
+});
+
+test('#363: the same answer again is the lab\'s own reply: a solver with a full queue is not asked; the trends read the record without recording a view', async (t) => {
+  let free = null;
+  const worker = scriptedWorker({ hold: (message) => (message.type === 'node' ? new Promise((resolve) => { free = resolve; }) : null) });
+  let clock = Date.parse('2026-12-01T10:00:00.000Z');
+  const { store, service } = lab(t, { createWorker: () => worker, now: () => clock, limits: { ...LAB_LIMITS, pending: 1, replyMs: 60_000 } });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId });
+  await sleep(5);
+  const { question } = await service.deal({ solveId: started.solveId }, () => {});
+  const first = await service.answer({ questionId: question.questionId, action: 1 }, () => {});
+  const waiting = service.node({ solveId: started.solveId, path: [] }, () => {});
+  assert.equal(await codeOf(service.node({ solveId: started.solveId, path: [1] }, () => {})), 'LAB_BUSY', 'the queue is full');
+  const posted = worker.posted.length;
+  assert.deepEqual(await service.answer({ questionId: question.questionId, action: 1 }, () => {}), first);
+  assert.equal(worker.posted.length, posted, 'the solver was not asked');
+  assert.equal(trainerRows(store).length, 1);
+  free();
+  await waiting;
+  // The trends: the unrounded share a little over 0.01 is "clear". Reading them records no chart view (two hours on, when
+  // any release of chart content would write both view records again).
+  clock += 2 * 60 * 60_000;
+  const mark = viewMark(store);
+  const sink = collector();
+  const history = await service.trainerHistory({ period: 'all' }, sink.send);
+  assert.deepEqual(sink.sent, [history]);
+  assert.deepEqual([history.available, history.totals.answers, history.totals.comparable, history.metrics.bands], [true, 1, 1, { close: 0, clear: 1, wide: 0 }]);
+  assert.equal(viewMark(store), mark);
+  for (const period of ['90d', undefined, 7]) assert.equal(await codeOf(service.trainerHistory({ period }, () => {})), 'LAB_SPEC_INVALID');
+});
+
+test('#363: what became of the solve says what an answer is told, and nothing is sent, recorded as viewed or written for it', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  let hold = null;
+  const gate = async (dir, options) => { if (hold) await hold(); return labGate(dir, options); };
+  let holdGrade = false;
+  let goOn = null;
+  const workers = [];
+  const createWorker = () => {
+    const worker = scriptedWorker({ hold: (message) => (message.type === 'more' ? new Promise((resolve) => { goOn = resolve; }) : message.type === 'grade' && holdGrade ? new Promise(() => {}) : null) });
+    workers.push(worker);
+    return worker;
+  };
+  let clock = Date.parse('2026-12-01T10:00:00.000Z');
+  const { service } = lab(t, { store, gate, createWorker, now: () => clock, limits: { ...LAB_LIMITS, replyMs: 60_000 } });
+  const first = await service.spot(RIVER, () => {});
+  const second = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  let live = await service.solve({ spotId: first.spotId });
+  await sleep(5);
+  const deal = async () => (await service.deal({ solveId: live.solveId }, () => {})).question;
+  // Every case: the clock moves two hours first, so that a release would record both views; then nothing may change.
+  let mark = null;
+  const ready = () => { clock += 2 * 60 * 60_000; mark = viewMark(store); };
+  const answered = async (question, what) => {
+    const sink = collector();
+    const code = await codeOf(service.answer({ questionId: question.questionId, action: 0 }, sink.send));
+    assert.deepEqual([sink.sent.length, viewMark(store) === mark, trainerRows(store).length], [0, true, 0], what);
+    return code;
+  };
+  // A measurement run opens while the answer waits for the drill lock.
+  let question = await deal();
+  hold = async () => { hold = null; writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null }); ready(); };
+  assert.equal(await answered(question, 'a run opened'), 'GRID_LOCKED');
+  fs.rmSync(training(store, 'drill-session.json'));
+  // The same solve lets the question go (64 newer ones) while the answer waits for the drill lock.
+  hold = async () => { hold = null; for (let k = 0; k < 64; k += 1) await deal(); ready(); };
+  assert.equal(await answered(question, 'let go'), 'LAB_QUESTION_GONE');
+  // A live solver's own refusal is passed on as it is (the control).
+  question = await deal();
+  ready();
+  assert.equal(await codeOf(service.answer({ questionId: question.questionId, action: 7 }, () => {})), 'LAB_SPEC_INVALID');
+  // The solve is replaced while the answer waits for the drill lock.
+  hold = async () => { hold = null; live = await service.solve({ spotId: second.spotId, replace: live.solveId }); await sleep(5); ready(); };
+  assert.equal(await answered(question, 'replaced while waiting'), 'LAB_NOT_FOUND');
+  // A question of the solve that was replaced, answered now.
+  ready();
+  assert.equal(await answered(question, 'replaced before'), 'LAB_QUESTION_GONE');
+  // The same solve is asked to go on while the answer waits (the request is taken, not yet acknowledged).
+  question = await deal();
+  let continuing = null;
+  hold = async () => { hold = null; continuing = codeOf(service.solve({ spotId: second.spotId, iterations: 400 })); await sleep(5); ready(); };
+  assert.equal(await answered(question, 'moved'), 'LAB_STALE');
+  goOn();
+  assert.equal(await continuing, 'LAB_BUSY');
+  // The solver ends while it grades.
+  live = await service.solve({ spotId: first.spotId, replace: live.solveId });
+  await sleep(5);
+  question = await deal();
+  ready();
+  holdGrade = true;
+  const ending = answered(question, 'ended');
+  await sleep(5);
+  assert.equal(workers.at(-1).posted.at(-1).type, 'grade');
+  workers.at(-1).emit('exit', 1);
+  assert.equal(await ending, 'LAB_NOT_FOUND');
+});
+
+test('#363: the drill lock held by someone else: a measurement run that opens, or a client that leaves, while the answer waits for it writes nothing', async (t) => {
+  for (const what of ['a run opens', 'the client leaves']) {
+    const store = createOwnedTempDir('lab-service');
+    let refused = 0;
+    let onRefused = null;
+    // The real gate; a refusal for the held lock is counted (and acted on, once) before the answer tries again.
+    const gate = async (dir, options) => {
+      try { return await labGate(dir, options); } catch (error) {
+        if (error?.code === 'LOCKED') { refused += 1; const act = onRefused; onRefused = null; act?.(); }
+        throw error;
+      }
+    };
+    let clock = Date.parse('2026-12-01T10:00:00.000Z');
+    const { service } = lab(t, { store, gate, now: () => clock, createWorker: () => scriptedWorker(), limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 400 } });
+    const spot = await service.spot(RIVER, () => {});
+    const started = await service.solve({ spotId: spot.spotId });
+    await sleep(5);
+    const { question } = await service.deal({ solveId: started.solveId }, () => {});
+    clock += 2 * 60 * 60_000;
+    const mark = viewMark(store);
+    let free;
+    const holding = withDrillLock(store, () => new Promise((resolve) => { free = resolve; }));
+    await sleep(5);
+    let left = false;
+    const sent = [];
+    const send = Object.assign((payload) => sent.push(payload), { gone: () => left });
+    onRefused = what === 'a run opens'
+      ? () => writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null })
+      : () => { left = true; };
+    const answering = codeOf(service.answer({ questionId: question.questionId, action: 0 }, send));
+    // Waits for the first refusal of the held lock, for as long as the answer is still waiting and at most 10 s (an
+    // answer that settles without one, or never meets one, fails here instead of polling forever); the lock is let go
+    // whatever happened.
+    let settled = false;
+    void answering.then(() => { settled = true; });
+    const deadline = Date.now() + 10_000;
+    try {
+      while (refused === 0 && !settled && Date.now() < deadline) await sleep(2);
+      assert.ok(refused >= 1, `${what}: the held lock was refused before the answer settled`);
+    } finally {
+      free();
+      await holding;
+    }
+    assert.equal(await answering, what === 'a run opens' ? 'GRID_LOCKED' : 'CLIENT_GONE', what);
+    assert.deepEqual([sent.length, viewMark(store) === mark, trainerRows(store).length], [0, true, 0], what);
+  }
+});
+
+test('#363: an answer from an edited spot is kept as such and left out as edited; one from an edit back to the defaults is not edited', async (t) => {
+  const { store, service } = lab(t, { createWorker: () => scriptedWorker() });
+  const base = await service.spot(RIVER, () => {});
+  const { defaults } = await service.spotRanges({ spotId: base.spotId }, () => {});
+  const answerOn = async (spotId) => {
+    const started = await service.solve({ spotId, replace: answerOn.live });
+    answerOn.live = started.solveId;
+    await sleep(5);
+    const { question } = await service.deal({ solveId: started.solveId }, () => {});
+    return service.answer({ questionId: question.questionId, action: 1 }, () => {});
+  };
+  // One side's range changed: edited.
+  const changed = await service.editSpot({ spotId: base.spotId, ranges: [{ ...defaults[0], '22': 1 }, defaults[1]] }, () => {});
+  assert.deepEqual(changed.context.edited, [true, false]);
+  assert.equal((await answerOn(changed.spotId)).recorded, true);
+  // Edited back to what the preset starts from: not edited.
+  const restored = await service.editSpot({ spotId: changed.spotId, ranges: defaults }, () => {});
+  assert.deepEqual(restored.context.edited, [false, false]);
+  assert.equal((await answerOn(restored.spotId)).recorded, true);
+  assert.deepEqual(trainerRows(store).map((row) => row.spot.edited), [[true, false], [false, false]]);
+  const history = await service.trainerHistory({ period: 'all' }, () => {});
+  assert.deepEqual([history.totals.answers, history.totals.excluded.edited, history.totals.comparable], [2, 1, 1]);
+});
+
+test('#363 t5: an answer is said saved when its row is in the record and not saved when it is not, and so on its replay', async (t) => {
+  const { store, service } = lab(t, { dealSeed: () => 7 });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  const ask = async () => (await service.deal({ solveId: done.solveId, side: 1 }, () => {})).question.questionId;
+  const [zeroth, first, second] = [await ask(), await ask(), await ask()];
+  assert.equal((await service.answer({ questionId: zeroth, action: 0 }, () => {})).recorded, true);
+  // The record is given a second name (a backup made with a hard link): it is neither read nor written.
+  const backup = training(store, 'backup.json');
+  fs.linkSync(training(store, 'lab-trainer.json'), backup);
+  assert.equal((await service.answer({ questionId: first, action: 0 }, () => {})).recorded, false);
+  assert.equal((await service.answer({ questionId: first, action: 0 }, () => {})).recorded, false, 'the replay says the same');
+  fs.unlinkSync(backup);
+  assert.equal(trainerRows(store).length, 1, 'the row not saved is not there');
+  assert.equal((await service.answer({ questionId: second, action: 1 }, () => {})).recorded, true);
+  assert.equal(trainerRows(store).length, 2);
+});
+
+test('#363 t7: an answer whose staged row is no longer exactly what was written (its name taken by another file, or the file written in place) is said not saved, and so on its replay', async (t) => {
+  // (Renaming another file onto the staging name while the staged file is open is not something every Windows file
+  // system allows a test: that case is taken where it is.)
+  for (const how of [...(process.platform === 'win32' ? [] : ['replaced']), 'written in place']) {
+    const { store, service } = lab(t, { dealSeed: () => 7 });
+    const spot = await service.spot(RIVER, () => {});
+    const done = await solved(service, spot.spotId);
+    const ask = async () => (await service.deal({ solveId: done.solveId, side: 1 }, () => {})).question.questionId;
+    const [zeroth, first] = [await ask(), await ask()];
+    assert.equal((await service.answer({ questionId: zeroth, action: 0 }, () => {})).recorded, true, how);
+    const before = fs.readFileSync(training(store, 'lab-trainer.json'));
+    // Once the row's bytes are staged and synced, another file is renamed onto the staging name, or the old record's
+    // bytes are written into the staged file itself.
+    const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
+    const staging = () => fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('.lab-trainer.json.') && name.endsWith('.tmp'));
+    let taken = null;
+    const realSync = fs.fsyncSync;
+    fs.fsyncSync = (fd) => {
+      const out = realSync(fd);
+      const [name] = taken === null ? staging() : [];
+      if (name) {
+        if (how === 'replaced') { fs.writeFileSync(training(store, 'other.part'), foreign); fs.renameSync(training(store, 'other.part'), training(store, name)); }
+        else fs.writeFileSync(training(store, name), before);
+        // (Marked once the change is made: a change that failed is not taken for one that was refused.)
+        taken = name;
+      }
+      return out;
+    };
+    t.after(() => { fs.fsyncSync = realSync; });
+    const answered = await service.answer({ questionId: first, action: 0 }, () => {});
+    fs.fsyncSync = realSync;
+    assert.ok(taken, `${how}: the staged file was changed`);
+    assert.equal(answered.recorded, false, how);
+    assert.equal((await service.answer({ questionId: first, action: 0 }, () => {})).recorded, false, `${how}: the replay says the same`);
+    assert.ok(fs.readFileSync(training(store, 'lab-trainer.json')).equals(before), `${how}: the record is as it was`);
+    if (how === 'replaced') assert.ok(fs.readFileSync(training(store, taken)).equals(foreign), 'the file under the staging name is left as it is');
+  }
 });

@@ -5,9 +5,10 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
-  sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel } from './lab-format.js';
+  sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
+  LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -53,7 +54,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // progress (it stays with the solve whatever tab is open).
     notice: '', error: null, readError: null, progressError: null, lost: false, locked: false, veiled: false, gateUnknown: false, occupied: null, busy: false, retry: null, retryContent: null,
     // The range editor of the preset spot on screen, or null (see "the range editor" below).
-    editor: null };
+    editor: null,
+    // The trainer question's own end: refused for good by the service (LAB_ANSWERED, LAB_QUESTION_GONE), and whether
+    // the answer was kept in the trainer record (null: not asked of a service that keeps one).
+    questionClosed: null, recorded: null,
+    // The trainer record's trends (see "the trainer record" below): the summary on screen, the period picked.
+    history: null, historyPeriod: '7d', historyLoading: false, historyError: null };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -70,6 +76,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let gradingFor = null; // the question being graded
   let staleRuns = 0;     // reads answered "the solve moved on" in a row
   let lostBy = null;
+  let historyGen = 0;    // moves whenever the trainer record's trends on screen (or on their way) stop applying
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
@@ -149,7 +156,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return answer;
   }
 
-  const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null };
+  const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null,
+    questionClosed: null, recorded: null };
   // Whatever was being read for the screen as it was is no longer wanted: a read still waiting is skipped, and the
   // retry and the notice of one that failed go with it (so a retry that is on offer is always one that still applies).
   function supersede() {
@@ -175,6 +183,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function lockScreen(code) {
     unwatch();
     clearContent();
+    clearHistory();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null, editor: null });
     offScreen('lock');
@@ -192,6 +201,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, retryContent: null, results: [], hand: null,
       notice: '', error: null, readError: null, progressError: null, editor: null });
+    clearHistory();
     offScreen('withdraw');
   }
   function failure(code, slot = 'error') {
@@ -418,12 +428,21 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * the retry button when the service was merely busy). What it brings is put on screen by `install`, in the turn in
    * which it is found usable and still `valid`.
    */
-  async function content(route, body, again, valid, install, { detail = false } = {}) {
+  async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {}, final = [] } = {}) {
     const answer = usable(await ask(route, { method: 'POST', body }));
     if (answer.code === 'DISPOSED') return null;
     if (!answer.ok) {
       // A failure that is about the whole page is acted on whoever asked.
       if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(answer.code, 'readError'); return null; }
+      // A refusal the caller answers itself (no retry: asking again gets the same answer), in this same turn.
+      if (own.includes(answer.code)) {
+        staleRuns = 0;
+        if (gradingFor) { gradingFor = null; state.grading = false; }
+        if (valid()) refuse(answer.code);
+        // Painted in this turn too, like content that is installed: a refusal heard later never paints it first.
+        emit();
+        return null;
+      }
       const moved = answer.code === 'LAB_STALE' || answer.code === 'LAB_NOT_READY';
       // Anything else than "moved on" ends a run of them, whoever asked.
       if (!moved) staleRuns = 0;
@@ -456,9 +475,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         return null;
       }
       if (gradingFor) { gradingFor = null; state.grading = false; }
-      // Any other failure of a read can be tried again by the user.
+      // Any other failure of a read can be tried again by the user (unless asking again cannot change the answer).
       state.readError = answer.code;
-      state.retryContent = { again, valid, detail };
+      state.retryContent = final.includes(answer.code) ? null : { again, valid, detail };
       if (serviceLost(answer.code)) lose(answer.code);
       return null;
     }
@@ -516,7 +535,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.spot.hero || state.mode !== 'trainer') return;
     // The question on screen is over the moment the next one is asked for: it can no longer be answered.
     gradingFor = null;
-    Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
+    Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, questionClosed: null, recorded: null });
     emit();
     const body = reading(state.side === null ? {} : { side: state.side });
     // It remembers the solve and the revision it was dealt from.
@@ -527,7 +546,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (After a refused authorization the question on screen stays: no next one can be asked for.)
     if (authLost()) return Promise.resolve();
     gradingFor = null;
-    Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
+    Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, questionClosed: null, recorded: null });
     emit();
     // Until this click has had its turn, a read of the tab made for another reason leaves the question to it.
     dealsWaiting += 1;
@@ -538,23 +557,43 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (Not after a failure that is about the whole page: asking again with the same credentials changes nothing.)
     return selection((latest) => { turnOver(); return dealNow(latest); }).finally(() => { turnOver(); if (!state.question && !dealsWaiting && !state.lost && !state.locked) void enqueue(show); });
   }
-  /** Answers the open question, once: the action is graded against the very revision the question was dealt from. */
-  function answer(index) {
+  /**
+   * Answers the open question, once: the action is graded against the very revision the question was dealt from. A
+   * question the service issued (`questionId`, from a service that keeps the trainer record) is answered by its id,
+   * and the service grades the question it issued; any other is graded as before.
+   */
+  /** An answer to `asked`, the question the clicked choice was drawn for: if another question has taken its place
+   * (a redraw that failed left the old choices on the page), nothing is sent. */
+  function answer(index, asked = state.question) {
     const question = state.question;
-    if (!question || state.feedback || state.grading) return Promise.resolve();
+    if (!question || question !== asked || state.feedback || state.grading || state.questionClosed) return Promise.resolve();
     gradingFor = question;
     state.grading = true;
     emit();
     return enqueue(async () => {
       try {
         // Its question must still be the one on screen, unanswered, of the solve that stands there.
-        if (state.question !== question || state.feedback || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
-        await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
-          hand: question.hand, action: index }, () => answer(index), () => state.question === question && !state.feedback, (graded) => {
+        // (A click queued while an earlier one was on its way finds the question closed if that one was refused for good.)
+        if (state.question !== question || state.feedback || state.questionClosed || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
+        const logged = typeof question.questionId === 'string' && state.presets?.trainerLog === true;
+        const valid = () => state.question === question && !state.feedback;
+        const install = (graded) => {
           state.feedback = graded.grade;
+          // Three states: saved (the service said so), not saved, and not said (worded as neither).
+          state.recorded = logged ? (graded.recorded === true ? true : graded.recorded === false ? false : null) : null;
           state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
             converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
-        });
+        };
+        // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
+        // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
+        const refuse = (code) => { Object.assign(state, { questionClosed: code, retryContent: null, readError: null }); };
+        // An answer the service cannot take as it is (an action outside the question's menu) is not offered again.
+        const final = ['LAB_SPEC_INVALID'];
+        if (logged) await content('/api/lab/answer', { questionId: question.questionId, action: index }, () => answer(index, question), valid, install, { own: ['LAB_ANSWERED', 'LAB_QUESTION_GONE'], refuse, final });
+        else {
+          await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
+            hand: question.hand, action: index }, () => answer(index, question), valid, install, { final });
+        }
       } finally {
         if (gradingFor === question) { gradingFor = null; state.grading = false; }
       }
@@ -635,6 +674,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function leaveTab(mode) {
     supersede();
     revokeEditor();
+    clearHistory();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
   }
   function setMode(mode) {
@@ -821,6 +861,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   function cover() {
     revokeEditor();
+    clearHistory();
     if (!state.veiled) { state.veiled = true; offScreen('cover'); emit(); }
   }
   // The gate let something through just now. A minute from now, unless it does again, the content is covered:
@@ -830,7 +871,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (deadline !== null) clearDeadline(deadline);
     if (disposed) return;
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
-    deadline = setDeadline(() => { deadline = null; if (state.spot) cover(); }, VIEW_LIMIT_MS);
+    deadline = setDeadline(() => { deadline = null; if (state.spot || state.history) cover(); }, VIEW_LIMIT_MS);
   }
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
@@ -839,11 +880,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * content is covered until one does.
    */
   function checkGate() {
-    if (state.spot && now() - lastOpen > VIEW_LIMIT_MS) cover();
+    if ((state.spot || state.history) && now() - lastOpen > VIEW_LIMIT_MS) cover();
     if (gateWaiting) return gateWaiting;
     const run = enqueue(async () => {
       gateWaiting = null;
-      if (!state.spot && !state.veiled && !state.locked) return;
+      if (!state.spot && !state.history && !state.veiled && !state.locked) return;
       // The view this check is for: an answer to a check sent before the page last came back does not uncover it.
       const period = gatePeriod;
       const gate = usable(await ask(GATE), GATE);
@@ -872,6 +913,57 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return checkGate();
   }
 
+  // ---- the trainer record -------------------------------------------------------------------------------------
+  // The trends of the answers the service kept, on the trainer tab of a service that keeps them (`trainerLog`). They
+  // passed the gate like content: on screen they are covered by the same minute and checks, and a cover, a lock,
+  // leaving the tab, another period and a lost authorization take them off (`historyGen`); only the user asks again.
+  const historyOffered = () => state.presets?.trainerLog === true;
+  function clearHistory() {
+    historyGen += 1;
+    Object.assign(state, { history: null, historyLoading: false, historyError: null });
+  }
+  /** Asks for the trends of the period picked. A later ask, or anything that clears them, voids an earlier one. */
+  function loadHistory() {
+    // (After a refused authorization nothing is asked for: the trends would not be used.)
+    if (!historyOffered() || state.mode !== 'trainer' || state.veiled || state.locked || disposed || authLost()) return Promise.resolve();
+    clearHistory();
+    const gen = historyGen;
+    const period = state.historyPeriod;
+    state.historyLoading = true;
+    emit();
+    return enqueue(async () => {
+      try {
+        if (gen !== historyGen) return;
+        const answer = usable(await ask('/api/lab/trainer-history', { method: 'POST', body: { period } }));
+        if (answer.code === 'DISPOSED') return;
+        if (!answer.ok) {
+          // About the whole page, whoever asked and whenever the answer comes.
+          if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(answer.code, 'readError'); return; }
+          if (serviceLost(answer.code)) lose(answer.code);
+          if (gen === historyGen) state.historyError = answer.code;
+          return;
+        }
+        if (gen !== historyGen || state.mode !== 'trainer' || state.veiled || state.locked || state.historyPeriod !== period) return;
+        // Bound to the period it was asked for: an unreadable record's answer names no period of its own (it is given
+        // the one asked for); trends of another period than the one asked for are not shown under it.
+        const { ok: _ok, ...summary } = answer;
+        if (summary.available !== false && summary.period !== period) { state.historyError = 'LAB_HISTORY_MISMATCH'; return; }
+        state.history = summary.available === false ? { ...summary, period } : summary;
+        // They came through the gate just now (installed first: the minute is theirs).
+        opened();
+      } finally {
+        if (gen === historyGen) state.historyLoading = false;
+      }
+    });
+  }
+  /** Picks a period: the trends of another one come off, and this one's are asked for. */
+  function setHistoryPeriod(period) {
+    // (After a refused authorization or once the page is left, nothing changes: no trends can be asked for.)
+    if (disposed || authLost() || !Object.hasOwn(TRAINER_PERIOD_LABELS, period) || period === state.historyPeriod) return Promise.resolve();
+    clearHistory();
+    state.historyPeriod = period;
+    return loadHistory();
+  }
   /** The keepalive (not one of the lab's requests) was refused: a lost authorization takes effect at once. */
   function heard(code) {
     if (disposed || (code !== 'UNAUTHORIZED' && code !== 'FORBIDDEN')) return;
@@ -896,12 +988,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
+    loadHistory, setHistoryPeriod,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
     repaint: () => emit(),
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
-      disposed = true; unwatch(); revokeEditor(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+      disposed = true; unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
     } };
 }
 
@@ -944,6 +1037,8 @@ export function mountLab({ doc = document, location = window.location, history =
       return { ...body, ok: response.ok && body.ok === true };
     } finally { clearTimeout(timer); }
   }
+  // The trainer record's card last painted, and the trends on it if any (see withdrawHistory).
+  let historyPainted = null;
   const controller = createLabController({ ...controllerOptions, api, onState: render, onWithdraw: (kind, code) => scrub(kind, code) });
   const { state } = controller;
   // A box emptied: by replacing its children, or (if that throws) by removing them one by one, or by clearing its
@@ -972,7 +1067,7 @@ export function mountLab({ doc = document, location = window.location, history =
   const emptied = (box) => { if (!emptyBox(box)) throw new Error('the box could not be emptied'); };
   // What a step that takes content down takes off the screen, at once and each part on its own: none depends on
   // another being found, hidden or emptied, nor on the next paint (which may fail).
-  // - `cover` (the minute is over): the content — the editor's weights and the view. The solve's progress and a played
+  // - `cover` (the minute is over): the content — the editor's weights, the view, the trainer record's card. The solve's progress and a played
   //   hand's decisions are not content the gate lets through: they stay, as they always did.
   // - `lock` (a measurement run): that, and the solve's progress (the solve is let go).
   // - `withdraw` (a refused authorization) and `leave` (the page is left): everything the service gave — that, a played
@@ -986,6 +1081,8 @@ export function mountLab({ doc = document, location = window.location, history =
       () => hideNode(editorBox),
       () => { editorBuilt = null; editorControls = null; },
       () => emptyBox(editorBox),
+      // (The trainer record's card on its own too, loaded or not: hidden and emptied even if the view cannot be.)
+      () => withdrawHistory(true),
       () => emptyBox(viewBox),
     ];
     if (rank >= SCRUB_RANK.lock) {
@@ -1333,6 +1430,55 @@ export function mountLab({ doc = document, location = window.location, history =
       renderDetail(box, node, picked);
     } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
   }
+  // Trends the state no longer holds (a lost authorization, a cover, a lock, another period, the tab left) come off
+  // the card last painted with them first, on their own, before the rest is painted again: a paint that fails after
+  // this leaves no withdrawn trends on screen. Leaving the page takes them off too.
+  function withdrawHistory(always = false) {
+    if (!historyPainted || (!always && historyPainted.summary === state.history)) return;
+    const { node } = historyPainted;
+    historyPainted = null;
+    try { node.hidden = true; } catch { /* emptied all the same */ }
+    emptyBox(node);
+  }
+  // The trainer record's trends: three periods, a button that asks for them, and what came back for the period picked.
+  function historyCard() {
+    const card = el('section', null, 'lab-history ui-card');
+    card.append(el('h2', '저장된 트레이너 기록', 'ui-h3'));
+    const periods = el('div', null, 'lab-history-periods');
+    periods.setAttribute('role', 'group');
+    periods.setAttribute('aria-label', '기간');
+    for (const [period, label] of Object.entries(TRAINER_PERIOD_LABELS)) {
+      const b = button(label, () => controller.setHistoryPeriod(period), 'ui-btn ui-btn--quiet');
+      b.setAttribute('aria-pressed', String(state.historyPeriod === period));
+      b.dataset.period = period;
+      periods.append(b);
+    }
+    const load = button(state.history ? '다시 불러오기' : '기록 불러오기', () => controller.loadHistory(), 'ui-btn ui-btn--secondary');
+    load.dataset.history = 'load';
+    load.disabled = state.historyLoading || controller.authLost();
+    card.append(periods, load);
+    if (state.historyLoading) card.append(el('p', '기록을 불러오고 있습니다.', 'ui-muted'));
+    else if (state.historyError) card.append(el('p', labError(state.historyError), 'ui-banner ui-banner--warn'));
+    const summary = state.history?.period === state.historyPeriod ? state.history : null;
+    if (summary) {
+      const view = trainerHistoryView(summary);
+      if (view.unavailable) card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
+      else {
+        card.append(el('p', view.headline, 'lab-history-headline'));
+        if (view.excluded) card.append(el('p', view.excluded, 'ui-caption'));
+        for (const [title, rows] of [['스팟 종류별', view.kinds], ['벳 크기 설정별', view.trees], ['날짜별', view.days]]) {
+          if (!rows.length) continue;
+          const list = el('ul', null, 'lab-history-rows');
+          for (const row of rows) { const item = el('li'); item.append(el('strong', row.label), el('span', ` — ${row.text}`)); list.append(item); }
+          card.append(el('p', title, 'lab-history-title'), list);
+        }
+        card.append(el('p', view.retention, 'ui-caption lab-history-kept'));
+      }
+    }
+    card.append(el('p', LAB_TRAINER_HISTORY_NOTE_KO, 'ui-caption'));
+    historyPainted = { node: card, summary };
+    return card;
+  }
   function renderGrade(box, grade, own) {
     const view = gradeView(grade, { own });
     const card = el('div', null, 'lab-grade ui-card');
@@ -1385,6 +1531,8 @@ export function mountLab({ doc = document, location = window.location, history =
     if (failures.length > 0) throw failures[0];
   }
   function renderOnce() {
+    // Trends the state no longer holds come off first, before anything of the page is looked at.
+    try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
     // (A fill that fails does not keep the rest from being painted: the first failure is thrown once the paint is done,
     // and any other reported here.)
     const failed = [];
@@ -1445,6 +1593,9 @@ export function mountLab({ doc = document, location = window.location, history =
     $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
     $('solve-more').disabled = state.busy || !asking;
     $('solve-recheck').hidden = !state.stalled || !asking;
+    // The help says what this service does with trainer answers (an older service, still running, keeps none).
+    const keeps = state.presets?.trainerLog === true;
+    for (const [id, visibleHelp] of [['help-trainer-log', keeps], ['help-trainer-none', !keeps]]) { const node = doc.getElementById(id); if (node) node.hidden = !visibleHelp; }
     $('occupied-replace').disabled = state.busy || !asking;
     $('occupied').hidden = !state.occupied;
     // Played hand: its decisions.
@@ -1486,11 +1637,18 @@ export function mountLab({ doc = document, location = window.location, history =
       if (asking) lab.append(button('지금 다시 확인', () => controller.checkGate()));
       return;
     }
-    // (After a refused authorization no spot can be made: the notice above says what to do.)
-    if (!state.spot) { if (asking) lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted')); return; }
+    // The trainer record's card: on the trainer tab of a service that keeps the record, with or without a spot.
+    // (After a refused authorization no spot can be made and nothing can be asked: the notice above says what to do.)
+    const records = state.mode === 'trainer' && state.presets?.trainerLog === true && asking;
+    if (!state.spot) {
+      if (asking) lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted'));
+      if (records) lab.append(historyCard());
+      return;
+    }
     // A played hand's spot is shown on its own tab, a preset spot on the other two.
     if (Boolean(state.spot.hero) !== (state.mode === 'mine')) {
       lab.append(el('p', state.spot.hero ? '지금 풀어 둔 것은 플레이한 핸드의 스팟입니다. "내 핸드" 탭에서 봅니다.' : state.hand ? '위에서 결정을 고르면 그 스팟을 풉니다. 지금 풀어 둔 프리셋 스팟은 "스팟 풀이"·"트레이너" 탭에 있습니다.' : '', 'ui-muted'));
+      if (records) lab.append(historyCard());
       return;
     }
     // A played hand's spot is shown under the hand it came from.
@@ -1513,6 +1671,7 @@ export function mountLab({ doc = document, location = window.location, history =
       if (!question) {
         const waiting = unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? LAB_STALLED_KO : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
         if (waiting) lab.append(el('p', waiting, 'ui-muted'));
+        if (records) lab.append(historyCard());
         return;
       }
       const who = state.spot.context.positions?.[question.side] ?? '';
@@ -1523,19 +1682,29 @@ export function mountLab({ doc = document, location = window.location, history =
       card.append(table, el('p', question.history.length ? historyLine(question.history, state.spot.context.positions) : '첫 행동입니다.'),
         el('p', `팟 ${bb(question.node.pot)}BB${question.node.toCall > 0 ? ` · 콜 ${bb(question.node.toCall)}BB` : ''}`));
       const choices = el('div', null, 'lab-choices');
-      question.node.actions.forEach((action, a) => { const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary'); b.disabled = Boolean(state.feedback) || state.grading || !asking; choices.append(b); });
+      question.node.actions.forEach((action, a) => {
+        const b = button(actionLabel(action, question.node), () => controller.answer(a, question), 'ui-btn ui-btn--secondary');
+        b.disabled = Boolean(state.feedback) || state.grading || Boolean(state.questionClosed) || !asking;
+        choices.append(b);
+      });
       card.append(choices);
       lab.append(card);
+      // (After a refused authorization no next question can be asked for.)
+      const next = () => { const b = button('다음 문제', () => controller.deal(), 'ui-btn ui-btn--primary'); b.dataset.lab = 'next'; b.disabled = !asking; return b; };
+      if (state.questionClosed) lab.append(el('p', labError(state.questionClosed), 'ui-banner ui-banner--warn'), next());
       if (state.feedback) {
         renderGrade(lab, state.feedback, '고른 행동');
+        if (state.recorded === false) lab.append(el('p', LAB_NOT_RECORDED_KO, 'ui-banner ui-banner--warn lab-unrecorded'));
         const node = el('div', null, 'lab-node');
         renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,
           select: (cls) => controller.selectFeedback(cls), key: 'feedback' });
-        const next = button('다음 문제', () => controller.deal(), 'ui-btn ui-btn--primary');
-        next.disabled = !asking;
-        lab.append(node, next, el('p', sessionSummary(state.results), 'ui-caption'),
-          el('p', LAB_SAMPLING_KO, 'ui-caption'));
+        // What happened to this answer, as the service said: kept, not kept (the banner above says so), not known (a
+        // service that keeps a record and said neither), or a service that keeps nothing.
+        const kept = state.recorded === true ? LAB_TRAINER_SAVED_KO : state.recorded === false ? LAB_WINDOW_ONLY_KO
+          : state.presets?.trainerLog === true ? LAB_RECORD_UNCONFIRMED_KO : LAB_SESSION_ONLY_KO;
+        lab.append(node, next(), el('p', sessionSummary(state.results), 'ui-caption'), el('p', `${LAB_SAMPLING_KO} ${kept}`, 'ui-caption'));
       }
+      if (records) lab.append(historyCard());
       return;
     }
     if (state.mine) {

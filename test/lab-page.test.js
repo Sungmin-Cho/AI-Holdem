@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOTHING_SOLVED_KO, LAB_STALLED_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -580,6 +580,69 @@ test('#364 a lost authorization told by the keepalive takes the weights off at o
   assert.equal(page.sent.length, before);
 });
 
+test('#363 the trainer record on the page: its card on the trainer tab with or without a spot, an answer sent by its id, a row not kept said, leaving the page takes it off', async (t) => {
+  const page = await open(t);
+  const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+  const load = () => card().querySelectorAll('[data-history="load"]')[0];
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  const rows = () => { const file = path.join(page.storeDir, '.training', 'lab-trainer.json'); return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).rows.length : 0; };
+  page.click('tab-trainer');
+  await until(() => card() !== null, 'the card on the trainer tab, with no spot yet');
+  assert.match(card().textContent, /최근 7일/);
+  load().click();
+  await until(() => card()?.textContent.includes('이 기간에 기록된 답이 없습니다.'), 'an empty record');
+  assert.match(card().textContent, /남아 있는 답 0개/);
+  // A spot solved, a question on the trainer tab, answered: by its id, and kept.
+  page.click('tab-spot');
+  await riverSpot(page);
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  choices()[0].click();
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  assert.deepEqual([page.has('.lab-unrecorded'), rows(), page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, 1, true, false]);
+  assert.ok(page.view().includes('별개의 집계'), 'where the answer went is said');
+  assert.deepEqual([page.shown('help-trainer-log'), page.shown('help-trainer-none')], [true, false], 'the help says this service keeps answers');
+  load().click();
+  await until(() => card()?.textContent.includes('남아 있는 답 1개'), 'the record holds the answer');
+  // A record the service cannot write to (a newer build's file, put there by a restore): the service says the row was
+  // not kept, the page says so under the feedback (and does not say it was kept), and the record's card says why it
+  // cannot be read.
+  const file = path.join(page.storeDir, '.training', 'lab-trainer.json');
+  const newer = JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: [] });
+  fs.writeFileSync(file, newer);
+  page.clickIn('lab-view', '다음 문제');
+  await until(() => choices().length > 1 && !choices()[0].disabled, 'the next question');
+  choices()[0].click();
+  await until(() => page.has('.lab-unrecorded'), 'the notice');
+  assert.equal(page.view().includes('별개의 집계'), false, 'nothing says this answer was kept');
+  assert.equal(fs.readFileSync(file, 'utf8'), newer, 'the newer file is left as it was');
+  load().click();
+  await until(() => page.has('.lab-history-unavailable'), 'the reason the record cannot be read');
+  assert.match(card().textContent, /기록을 읽을 수 없습니다/);
+  assert.equal(card().textContent.includes('남아 있는 답'), false);
+  // Leaving the page takes the trends off with the rest.
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  assert.equal(page.view().includes('기록을 읽을 수 없습니다'), false);
+});
+
+test('#363 an older service that keeps no record: no card, and the answer is graded by the old route', async (t) => {
+  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', answer: (body) => { const { trainerLog: _kept, ...older } = body; return older; } }] });
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  page.click('tab-trainer');
+  await page.settled();
+  assert.equal(page.has('.lab-history'), false);
+  page.click('tab-spot');
+  await riverSpot(page);
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  choices()[0].click();
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  assert.deepEqual([page.has('.lab-history'), page.sent.includes('POST /api/lab/grade'), page.sent.includes('POST /api/lab/answer')], [false, true, false]);
+  assert.ok(page.view().includes('저장하지 않습니다'));
+  assert.deepEqual([page.shown('help-trainer-log'), page.shown('help-trainer-none')], [false, true], 'the help says this service keeps nothing');
+  assert.equal(fs.existsSync(path.join(page.storeDir, '.training', 'lab-trainer.json')), false);
+});
+
 test('#364 the page is left the same way whichever way it is left: closing its controller, or a pagehide whose paint fails', async (t) => {
   for (const how of ['dispose', 'pagehide']) {
     const page = await open(t);
@@ -745,6 +808,38 @@ test('#364 a cover, practice that moves on meanwhile, the cover lifted, the edit
   assert.equal(cells(), 169);
 });
 
+test('#363 t2: trends the authorization no longer covers leave the page even when the rest of it fails to paint; so does leaving the page', async (t) => {
+  for (const how of ['keepalive', 'pagehide', 'focus']) {
+    const page = await open(t);
+    const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+    page.click('tab-trainer');
+    await until(() => card() !== null, 'the card');
+    card().querySelectorAll('[data-history="load"]')[0].click();
+    await until(() => card()?.textContent.includes('남아 있는 답 0개'), 'the trends');
+    const painted = card();
+    const lab = page.$('lab-view');
+    // The redraw fails where it puts the page back together (`keepalive`: the tabs; `pagehide`: the first way of
+    // emptying the view), or (`focus`) where it first looks at the page.
+    if (how === 'focus') lab.contains = function fail() { delete lab.contains; throw new Error('focus look failed'); };
+    else if (how === 'keepalive') failPaints(page, 1);
+    else lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
+    if (how === 'focus') {
+      page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+      await bounded(page.beat(), 'the keepalive beat');
+      assert.equal(Object.hasOwn(lab, 'contains'), false, 'the look for the focus was made, and failed');
+      assert.equal(page.controller.state.history, null);
+    } else if (how === 'keepalive') {
+      page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+      await bounded(page.beat(), 'the keepalive beat');
+      assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed']);
+      assert.equal(page.controller.state.history, null);
+    } else page.doc.defaultView.fire('pagehide', { persisted: true });
+    // The card the trends were painted on is still in the page (its paint failed), hidden and empty.
+    assert.equal(painted.parentNode === lab || painted.parentNode === null, true);
+    assert.deepEqual([painted.hidden, painted.textContent.includes('남아 있는 답'), page.view().includes('남아 있는 답')], [true, false, false], how);
+  }
+});
+
 test('#364 i5: after a refused authorization a trainer question, its grade and "next question" come off; nothing is sent', async (t) => {
   const page = await open(t);
   await riverSpot(page);
@@ -777,6 +872,93 @@ test('#364 i5: a solve stopped before its first iteration, then a refused author
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
   assert.deepEqual([page.text('solve-note'), page.view().includes(LAB_NOTHING_SOLVED_KO), page.shown('solve-more'), page.shown('solve-panel')], ['', false, false, false]);
+});
+
+test('#363 t6: a refused authorization takes a trainer grade, a question\'s final refusal and the record\'s card (loaded or not) off the screen in its own step, even when the paint after it fails', async (t) => {
+  for (const what of ['grade', 'final refusal', 'unloaded card']) {
+    const page = await open(t);
+    const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+    const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+    if (what === 'unloaded card') {
+      page.click('tab-trainer');
+      await until(() => card() !== null, 'the card');
+    } else {
+      await riverSpot(page);
+      page.click('tab-trainer');
+      await until(() => choices().length > 1 && !choices()[0].disabled, 'a question');
+      if (what === 'final refusal') page.faults.push({ match: (p) => p === '/api/lab/answer', answer: { status: 409, body: { ok: false, code: 'LAB_ANSWERED' } } });
+      choices()[0].click();
+      if (what === 'grade') await until(() => page.has('.lab-grade'), 'its grade');
+      else await until(() => page.view().includes(labError('LAB_ANSWERED')), 'the final refusal');
+    }
+    const painted = card();
+    assert.ok(painted && !painted.hidden, `${what}: the record's card is on screen`);
+    failPaints(page, 1);
+    page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+    const before = page.sent.length;
+    await bounded(page.beat(), 'the keepalive beat');
+    assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed'], `${what}: the paint after the refusal failed`);
+    assert.deepEqual([page.$('lab-view').children.length, page.has('.lab-grade'), page.view().includes(labError('LAB_ANSWERED')), painted.hidden, painted.children.length],
+      [0, false, false, true, 0], what);
+    await bounded(page.settled(), 'the queue is through');
+    assert.deepEqual(page.sent.slice(before).filter((line) => !line.endsWith(' /api/heartbeat')), [], `${what}: nothing sent after the refusal`);
+  }
+});
+
+test('#363 t7: a refusal heard while the page is first painted after the presets (the trainer tab picked meanwhile) leaves no record card on the page', async (t) => {
+  const presets = deferred();
+  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  page.click('tab-trainer');
+  // Heard as the paint made once the form is filled (the one after the presets) puts the record's card into the view;
+  // the paints that follow fail (so none of them clears what that paint goes on to put in).
+  const lab = page.$('lab-view');
+  const proto = Object.getPrototypeOf(lab);
+  const own = proto.append;
+  t.after(() => { proto.append = own; });
+  let heard = false;
+  let heldInside = null;
+  proto.append = function hearing(...nodes) {
+    if (!heard && page.$('f-seated').children.length > 0 && nodes.some((node) => node?.classList?.contains?.('lab-history'))) {
+      heard = true;
+      failPaints(page, 50);
+      page.controller.heard('FORBIDDEN');
+      // A paint made the way every other is: the refusal waits for it to be over.
+      heldInside = !page.controller.authLost();
+    }
+    return own.apply(this, nodes);
+  };
+  presets.resolve();
+  await until(() => heard, 'the refusal is heard as the card goes in');
+  await bounded(page.settled(), 'the queue is through');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  proto.append = own;
+  const cards = [...lab.querySelectorAll('.lab-history')].filter((card) => !card.hidden);
+  delete page.$('tab-spot').setAttribute;
+  const failed = page.paintErrors.splice(0).map((error) => error.message);
+  assert.ok(failed.length > 0 && failed.every((message) => message === 'paint failed'), failed.join(' / '));
+  assert.deepEqual([heldInside, cards.length, page.controller.authLost()], [true, 0, true]);
+});
+
+test('#363 after a refused authorization the trends\' card comes off, and nothing asks for them: not its old button, not another period', async (t) => {
+  const page = await open(t);
+  const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+  const load = () => card()?.querySelectorAll('[data-history="load"]')[0] ?? null;
+  page.click('tab-trainer');
+  await until(() => load() !== null, 'the card');
+  const held = load();
+  const period = page.controller.state.historyPeriod;
+  assert.equal(held.disabled, false);
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([card(), page.view().includes('트레이너 기록'), page.text('lab-status')], [null, false, labError('FORBIDDEN')]);
+  const before = page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length;
+  held.click();
+  page.controller.loadHistory();
+  page.controller.setHistoryPeriod(period === '7d' ? '30d' : '7d');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length, page.controller.state.historyLoading, page.controller.state.history,
+    page.controller.state.historyPeriod], [before, false, null, period]);
 });
 
 test('#364 a redraw whose look for the focus fails still takes weights the grant no longer covers off the page, and paints the rest', async (t) => {
@@ -1380,5 +1562,67 @@ test('#364 i7: the refusal takes the weights and the solution off even when a lo
     page.doc.getElementById = find;
     if (fault === 'hidden') Object.defineProperty(box, 'hidden', { configurable: true, writable: true, value: true });
     assert.deepEqual([cells(), box.children.length, page.has('.lab-matrix'), page.text('lab-status'), looked], [0, 0, false, labError('FORBIDDEN'), 0], fault);
+  }
+});
+
+test('#363 t3: a choice a failed redraw left on the page answers nothing once another question took its place', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  page.click('tab-trainer');
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  await until(() => choices().length > 1 && !choices()[0].disabled, 'a question');
+  const first = page.controller.state.question;
+  assert.equal(typeof first.questionId, 'string');
+  const stale = choices()[0];
+  // Every redraw fails while the question on screen is not the first one: its choices stay on the page.
+  const lab = page.$('lab-view');
+  const own = Object.getPrototypeOf(lab).replaceChildren;
+  lab.replaceChildren = function maybeFail(...nodes) {
+    if (page.controller.state.question !== first) throw new Error('paint failed');
+    return own.apply(this, nodes);
+  };
+  page.controller.deal();
+  await until(() => page.controller.state.question && page.controller.state.question !== first, 'another question');
+  await bounded(page.settled(), 'the queue is through');
+  assert.ok(lab.contains(stale), 'the first question\'s choice is still on the page');
+  // Both ways of answering (by id, and the older grade route) are counted.
+  const answers = () => page.sent.filter((line) => line.endsWith(' /api/lab/answer') || line.endsWith(' /api/lab/grade')).length;
+  const before = answers();
+  stale.click();
+  await bounded(page.settled(), 'the queue is through');
+  await sleep(20);
+  assert.deepEqual([answers(), page.controller.state.feedback, page.controller.state.grading], [before, null, false]);
+  delete lab.replaceChildren;
+  // The question that took its place, once painted, is answered: one request, and its grade.
+  page.click('tab-spot');
+  page.click('tab-trainer');
+  await until(() => choices().length > 1 && !choices()[0].disabled && !lab.contains(stale), 'the question on screen');
+  choices()[0].click();
+  await until(() => page.controller.state.feedback !== null, 'its grade');
+  assert.equal(answers(), before + 1);
+  // (Every way of emptying the view goes through the failing call: the redraw is refused rather than drawn over it.)
+  const errors = page.paintErrors.splice(0).map((error) => error.message);
+  assert.ok(errors.length > 0 && errors.every((message) => message === 'paint failed' || message === 'the box could not be emptied'), errors.join());
+});
+
+test('#363 t3: what the page says of an answer\'s row is what the service said: saved, not saved, or (anything else) not known', async (t) => {
+  for (const [said, expected] of [[true, 'saved'], [false, 'not saved'], [null, 'not known'], ['yes', 'not known'], ['absent', 'not known']]) {
+    const page = await open(t);
+    await riverSpot(page);
+    page.click('tab-trainer');
+    const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+    await until(() => choices().length > 1 && !choices()[0].disabled, 'a question');
+    page.faults.push({ match: (p) => p === '/api/lab/answer', answer: (body) => {
+      const { recorded: _recorded, ...rest } = body;
+      return said === 'absent' ? rest : { ...rest, recorded: said };
+    } });
+    choices()[0].click();
+    await until(() => page.controller.state.feedback !== null, 'the grade');
+    await bounded(page.settled(), 'the queue is through');
+    // The caption itself, whole (the three captions begin alike), and the banner on its own.
+    const captions = [...page.$('lab-view').querySelectorAll('.ui-caption')].map((node) => node.textContent).filter((line) => line.startsWith(LAB_SAMPLING_KO));
+    const banners = [...page.$('lab-view').querySelectorAll('.lab-unrecorded')].map((node) => node.textContent);
+    const caption = { saved: LAB_TRAINER_SAVED_KO, 'not saved': LAB_WINDOW_ONLY_KO, 'not known': LAB_RECORD_UNCONFIRMED_KO }[expected];
+    assert.deepEqual([captions, banners], [[`${LAB_SAMPLING_KO} ${caption}`], expected === 'not saved' ? [LAB_NOT_RECORDED_KO] : []], String(said));
   }
 });

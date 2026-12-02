@@ -72,7 +72,7 @@ const CLIENT_ERRORS = new Map([
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
-  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_FAILED', 500], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
+  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -167,6 +167,10 @@ const LAB_FIELDS = {
   grade: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
     // An answer is graded against the strategy its question came from: the revision is not optional here.
     ['solveId', 'path', 'side', 'hand', 'action', 'revision']],
+  // A trainer answer names the question the lab issued and the action, nothing else: what the question was is the lab's.
+  answer: [{ questionId: labToken, action: (value) => Number.isInteger(value) && value >= 0 && value < 16 }, ['questionId', 'action']],
+  // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
+  'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
@@ -269,6 +273,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         else if (route === 'hand-spot') await service.handSpot(body, send);
         else if (route === 'spot-edit') await service.editSpot(body, send);
         else if (route === 'spot-ranges') await service.spotRanges(body, send);
+        else if (route === 'answer') await service.answer(body, send);
+        else if (route === 'trainer-history') await service.trainerHistory(body, send);
         else await service[route](body, send);
         return;
       }

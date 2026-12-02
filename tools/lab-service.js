@@ -3,8 +3,11 @@
 // carries chart-derived content passes on its way out.
 //
 // What leaves this module is a comparison inside an abstracted game with
-// estimated ranges. It is not written to any learning file: the only writes
-// are the chart-view records the study room's chart view already makes.
+// estimated ranges. It is not written to any learning file: the writes are the
+// chart-view records the study room's chart view already makes, and the lab's
+// own trainer record (tools/lab-trainer-log.js), a tally no score, goal, review,
+// evaluation or play report reads.
+import path from 'node:path';
 import { randomBytes, randomInt } from 'node:crypto';
 import { types } from 'node:util';
 import { Worker } from 'node:worker_threads';
@@ -15,6 +18,18 @@ import { replayDecisionRows, replaySpot } from '../training/solver/from-replay.j
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
+import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
+
+// The questions of one solve the lab takes an answer to: the most recent ones (a page asks one at a time).
+const QUESTIONS_PER_SOLVE = 64;
+// A grade as it leaves the service: without the unrounded share the trainer record keeps.
+const publicGrade = (grade) => { if (!grade || typeof grade !== 'object') return grade; const { exact: _exact, ...rest } = grade; return rest; };
+// How many actions came before the question on its own street (after the last card dealt).
+function depthOf(history) {
+  let depth = 0;
+  for (const step of Array.isArray(history) ? history : []) depth = step && typeof step === 'object' && 'deal' in step ? 0 : depth + 1;
+  return depth;
+}
 
 export const LAB_LIMITS = Object.freeze({
   spots: 16,
@@ -140,7 +155,7 @@ function sameRange(a, b) {
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
-  yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }) } = {}) {
+  yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -152,6 +167,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
   const chartOf = (spotKey) => chart(spotKey);
+  const trainerRoot = path.join(storeDir, '.training');
   const id = () => randomBytes(12).toString('hex');
   const open = () => { if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed'); };
 
@@ -223,7 +239,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         },
         deliver: send,
       });
-      recordDiagnosticEvent('lab-gate', { heldMs: Math.round(performance.now() - lockedAt), proofMs: Math.round(proofMs), keys: spotKeys.length });
+      recordDiagnosticEvent('lab-gate', { heldMs: Math.round(performance.now() - lockedAt), proofMs: Math.round(proofMs), keys: spotKeys.length,
+        ...(typeof send.trainerMs === 'number' ? { trainerMs: Math.round(send.trainerMs) } : {}) });
     } catch (error) {
       // A failed proof is reported as what it is, whatever its code.
       if (error === unproven || (typeof error?.code === 'string' && PASSED.test(error.code))) throw error;
@@ -373,6 +390,27 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (solve !== entry || entry.retired) throw coded('LAB_NOT_FOUND', 'the solve was replaced');
     if (entry.moving || entry.status?.revision !== revision || entry.state !== 'done') throw coded('LAB_STALE', 'the solve has moved on');
   };
+  // A question this lab takes an answer to: what it was (its own copies), kept on the solve it came from.
+  function issue(entry, question, revision) {
+    const questionId = id();
+    entry.questions.set(questionId, { revision, path: structuredClone(question.path), side: question.side, hand: [...question.hand],
+      street: question.node.street, depth: depthOf(question.history), outcome: null });
+    while (entry.questions.size > QUESTIONS_PER_SOLVE) entry.questions.delete(entry.questions.keys().next().value);
+    return questionId;
+  }
+  // One row of the trainer record, inside the drill lock, right before the reply leaves. A row that cannot be written
+  // does not stop the reply: the page is told (`recorded: false`) and a platform diagnostic names why.
+  function record(at, entry, asked, result) {
+    try {
+      if (typeof result.status?.exploitabilityShare !== 'number') throw coded('TRAINER_UNMEASURED', 'the solve has not been measured');
+      const row = trainerRow({ at, entry: entry.entry, question: asked, grade: result.grade, status: result.status, chartOf });
+      appendTrainerRow(trainerRoot, row, { at, limits: trainerLimits });
+      return true;
+    } catch (error) {
+      recordDiagnosticEvent('lab-trainer-failed', { code: typeof error?.code === 'string' ? error.code : 'FAILED' });
+      return false;
+    }
+  }
   async function content(solveId, type, body, shape, send) {
     open();
     const entry = liveSolve(solveId);
@@ -388,7 +426,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /** What the page needs to offer choices and to word its notices; no chart content. */
     presets() {
       open();
-      return { ...presetOptions(), boardCards: { ...BOARD_CARDS }, edit: true,
+      return { ...presetOptions(), boardCards: { ...BOARD_CARDS }, edit: true, trainerLog: true,
         limits: { maxIterations: limits.maxIterations, defaultIterations: { ...limits.defaultIterations }, goalShare: limits.goalShare,
           convergedShare: CONVERGED_SHARE, supportShare: SOLUTION_LIMITS.supportShare, reachShare: SOLUTION_LIMITS.reachShare, bands: { ...DISPLAY_BANDS },
           maxPotBb: SPOT_LIMITS.maxPotBb, deadlineMs: limits.deadlineMs },
@@ -544,7 +582,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         await clearWorkers('replaced');
         open();
         const fresh = { solveId: id(), spotId, worker: createWorker(), pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
-          exited: false, moving: false, entry };
+          exited: false, moving: false, entry, questions: new Map() };
         owned.add(fresh);
         attach(fresh);
         try {
@@ -583,14 +621,90 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return content(solveId, 'node', { path, side, hand, detail, revision }, (result) => ({ node: result.node }), send);
     },
 
-    /** One action of one hand against the solution, with the node it was taken at. */
+    /** One action of one hand against the solution, with the node it was taken at. Nothing is recorded. */
     grade({ solveId, path, side, hand, action, revision = null }, send) {
-      return content(solveId, 'grade', { path, side, hand, action, revision }, (result) => ({ grade: result.grade }), send);
+      return content(solveId, 'grade', { path, side, hand, action, revision }, (result) => ({ grade: publicGrade(result.grade) }), send);
     },
 
-    /** A training question from the solution: a hand, the play so far and the actions on offer. */
-    deal({ solveId, side = null, revision = null }, send) {
-      return content(solveId, 'deal', { side, seed: dealSeed(), revision }, (result) => ({ question: result.question }), send);
+    /**
+     * A training question from the solution: a hand, the play so far and the actions on offer. A question of a preset
+     * spot's solve carries a `questionId`, issued as it leaves: the one the lab takes an answer to (`answer`).
+     */
+    async deal({ solveId, side = null, revision = null }, send) {
+      open();
+      const entry = liveSolve(solveId);
+      let result;
+      try { result = await ask(entry, 'deal', { side, seed: dealSeed(), revision }); } catch (error) { throw translate(error); }
+      const asked = result.status.revision;
+      let payload;
+      await release(entry.entry.spotKeys, handing(send, () => {
+        const question = handed(result.question);
+        if (entry.entry.hero === null) question.questionId = issue(entry, result.question, asked);
+        payload = { question, solve: progress(entry) };
+        send(payload);
+      }), unchanged(entry, asked));
+      return payload;
+    },
+
+    /**
+     * The answer to a question this lab issued, graded against the solution it came from (the lab's own record of the
+     * question: nothing the caller says about it is used). The first answer is recorded in the trainer record as it
+     * leaves; the same answer again gets the same reply and no other row, another action LAB_ANSWERED.
+     */
+    async answer({ questionId, action } = {}, send) {
+      open();
+      const entry = solve;
+      if (!entry || entry.retired || entry.failed) throw coded('LAB_NOT_FOUND', 'no live solve');
+      const asked = typeof questionId === 'string' ? entry.questions.get(questionId) : undefined;
+      if (!asked) throw coded('LAB_QUESTION_GONE', 'that question can no longer be answered');
+      touch();
+      const same = unchanged(entry, asked.revision);
+      same();
+      // Inside the lock, before anything is written: the solve has not moved, the question is still on the table, and
+      // an answer that got there first decides (the same action is sent its reply, another refused).
+      const still = () => {
+        same();
+        if (entry.questions.get(questionId) !== asked) throw coded('LAB_QUESTION_GONE', 'that question can no longer be answered');
+        if (asked.outcome && asked.outcome.action !== action) throw coded('LAB_ANSWERED', 'that question has been answered');
+      };
+      if (asked.outcome) {
+        if (asked.outcome.action !== action) throw coded('LAB_ANSWERED', 'that question has been answered');
+        let again;
+        await release(entry.entry.spotKeys, handing(send, () => { again = handed(asked.outcome.reply); send(again); }), still);
+        return again;
+      }
+      let result;
+      try {
+        result = await ask(entry, 'grade', { path: asked.path, side: asked.side, hand: asked.hand, action, revision: asked.revision });
+      } catch (error) {
+        // A worker that ended (or stopped answering) while it graded: what became of the solve says what to tell.
+        same();
+        throw translate(error);
+      }
+      let reply;
+      const deliver = handing(send, (at) => {
+        if (asked.outcome) { reply = handed(asked.outcome.reply); send(reply); return; }
+        const started = performance.now();
+        const recorded = record(at, entry, asked, result);
+        deliver.trainerMs = performance.now() - started;
+        reply = { grade: publicGrade(result.grade), recorded, solve: progress(entry) };
+        asked.outcome = { action, reply: handed(reply) };
+        send(reply);
+      });
+      await release(entry.entry.spotKeys, deliver, still);
+      return reply;
+    },
+
+    /** The trends of the trainer record (no chart content: nothing is recorded as viewed). */
+    async trainerHistory({ period } = {}, send) {
+      open();
+      if (!TRAINER_PERIODS.includes(period)) throw coded('LAB_SPEC_INVALID', 'period');
+      let summary;
+      await release([], handing(send, () => {
+        summary = summarizeTrainer(readTrainerLog(trainerRoot, { limits: trainerLimits }), { now: now(), period, current: { chart: chartOf } });
+        send(summary);
+      }));
+      return summary;
     },
 
     /** Stops everything: no new request is taken, waiting ones fail, the worker is terminated. */

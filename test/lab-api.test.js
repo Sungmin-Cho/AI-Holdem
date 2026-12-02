@@ -21,6 +21,7 @@ function oversized(port, route) {
     const request = http.request({ hostname: '127.0.0.1', port, method: 'POST', path: route, agent: false,
       headers: { 'content-type': 'application/json', 'x-drill-token': TOKEN, 'content-length': String(70 * 1024) } }, (incoming) => {
       const chunks = [];
+      incoming.once('error', reject);
       incoming.on('data', (chunk) => chunks.push(chunk));
       incoming.on('end', () => {
         let json = null;
@@ -358,4 +359,65 @@ test('#364: the range editor\'s two routes over HTTP: offered together, closed b
     const answer = await call('POST', `/api/lab/${route}`, body);
     assert.deepEqual([answer.status, answer.code, answer.ranges, answer.spec], [409, 'GRID_LOCKED', undefined, undefined], route);
   }
+});
+
+test('#363: the trainer\'s answer and its record\'s trends over HTTP: closed bodies, the statuses of the refusals, a measurement run of every kind', async (t) => {
+  const { call, port, storeDir, solved } = await serve(t);
+  const file = path.join(storeDir, '.training', 'lab-trainer.json');
+  const rows = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).rows.length : 0);
+  const ledger = () => JSON.parse(fs.readFileSync(path.join(storeDir, '.training', 'grid-exposure-log.json'), 'utf8')).rows.length;
+  assert.equal((await call('GET', '/api/lab/presets')).trainerLog, true);
+  const spot = await call('POST', '/api/lab/spot', RIVER);
+  const done = await solved(spot.spotId);
+  const deal = await call('POST', '/api/lab/deal', { solveId: done.solveId, side: 1 });
+  assert.match(deal.question.questionId, /^[0-9a-f]{24}$/);
+  for (const [route, body] of [['/api/lab/answer', { questionId: deal.question.questionId, action: 0 }], ['/api/lab/trainer-history', { period: '7d' }]]) {
+    assert.equal((await call('POST', route, body, {})).status, 401, route);
+    assert.equal((await call('POST', route, body, { 'x-drill-token': TOKEN, origin: 'http://evil.invalid' })).status, 403, route);
+  }
+  assert.equal(rows(), 0, 'the refused requests wrote nothing');
+  // The old route grades as before and writes no row.
+  const old = await call('POST', '/api/lab/grade', { solveId: done.solveId, path: deal.question.path, side: 1, hand: deal.question.hand, action: 0, revision: deal.solve.revision });
+  assert.deepEqual([old.status, Object.hasOwn(old.grade, 'exact'), rows()], [200, false, 0]);
+  const answer = await call('POST', '/api/lab/answer', { questionId: deal.question.questionId, action: 0 }, { 'x-drill-token': TOKEN, origin: `http://127.0.0.1:${port}` });
+  assert.deepEqual([answer.status, answer.recorded, Object.hasOwn(answer.grade, 'exact'), rows()], [200, true, false, 1]);
+  assert.deepEqual(answer.grade, old.grade);
+  const again = await call('POST', '/api/lab/answer', { questionId: deal.question.questionId, action: 0 });
+  assert.deepEqual(again, answer);
+  for (const [body, code] of [[{ questionId: deal.question.questionId, action: 1 }, 'LAB_ANSWERED'], [{ questionId: 'c'.repeat(24), action: 0 }, 'LAB_QUESTION_GONE']]) {
+    const refused = await call('POST', '/api/lab/answer', body);
+    assert.deepEqual([refused.status, refused.code, refused.ok, refused.grade], [409, code, false, undefined]);
+  }
+  assert.equal(rows(), 1);
+  // Closed bodies: what the question was is the lab's, so naming it is refused; the periods are the module's three.
+  const id = deal.question.questionId;
+  for (const [route, body] of [
+    ['answer', { questionId: id }], ['answer', { action: 0 }], ['answer', { questionId: id, action: 16 }], ['answer', { questionId: id, action: -1 }], ['answer', { questionId: id, action: '0' }],
+    ['answer', { questionId: 'short', action: 0 }], ['answer', { questionId: id, action: 0, path: deal.question.path }], ['answer', { questionId: id, action: 0, hand: deal.question.hand }],
+    ['answer', { questionId: id, action: 0, solveId: done.solveId }], ['answer', { questionId: id, action: 0, side: 1 }], ['answer', { questionId: id, action: 0, revision: deal.solve.revision }],
+    ['trainer-history', {}], ['trainer-history', { period: '90d' }], ['trainer-history', { period: 7 }], ['trainer-history', { period: '7d', extra: 1 }]]) {
+    const refused = await call('POST', `/api/lab/${route}`, body);
+    assert.deepEqual([refused.status, refused.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
+  }
+  assert.equal((await call('GET', '/api/lab/trainer-history?period=7d')).status, 404, 'the trends are asked for with a body');
+  // The trends: what is kept, and no chart view recorded for reading them.
+  const views = ledger();
+  for (const period of ['7d', '30d', 'all']) {
+    const history = await call('POST', '/api/lab/trainer-history', { period });
+    assert.deepEqual([history.status, history.available, history.period, history.totals.answers, history.retention.kept, history.byKind.length, history.byTree.length], [200, true, period, 1, 1, 8, 3]);
+  }
+  assert.equal(ledger(), views);
+  // A measurement run of every kind: no answer leaves and no row is written; the trends are withheld too.
+  const fresh = await call('POST', '/api/lab/deal', { solveId: done.solveId });
+  for (const mode of ['assessment', 'retest', 'transfer']) {
+    fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), JSON.stringify({ sessionId: '11111111-1111-4111-8111-111111111111', mode, queue: [{}], index: 0, pending: null }));
+    const locked = await call('POST', '/api/lab/answer', { questionId: fresh.question.questionId, action: 0 });
+    assert.deepEqual([locked.status, locked.code, locked.grade], [409, 'GRID_LOCKED', undefined], mode);
+    const history = await call('POST', '/api/lab/trainer-history', { period: 'all' });
+    assert.deepEqual([history.status, history.code, history.totals], [409, 'GRID_LOCKED', undefined], mode);
+  }
+  assert.equal(rows(), 1);
+  fs.rmSync(path.join(storeDir, '.training', 'drill-session.json'));
+  assert.equal((await call('POST', '/api/lab/answer', { questionId: fresh.question.questionId, action: 0 })).recorded, true, 'the question was still open');
+  assert.equal(rows(), 2);
 });

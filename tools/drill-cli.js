@@ -848,7 +848,7 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
       recordChartViews(storeDir, views, at, fault);
     }
     recorded(wanted, at);
-    deliver();
+    deliver(at);
     return { session: token, at, ledger: wanted.ledger, file: wanted.file };
   });
 }
