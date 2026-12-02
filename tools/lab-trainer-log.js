@@ -142,7 +142,7 @@ function bounded(doc, added, limits) {
 export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = {}) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
   let current = readRaw(root, limits);
-  if (current.status === 'unavailable' && current.code === 'UNSAFE_PATH' && twinRemoved(root)) current = readRaw(root, limits);
+  if (current.status === 'unavailable' && current.code === 'UNSAFE_PATH' && settle(root) === 'single') current = readRaw(root, limits);
   afterRead?.();
   let doc;
   if (current.status === 'ok') doc = current.doc;
@@ -157,11 +157,16 @@ export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, after
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
   const next = bounded(doc, row, limits);
   if (current.status === 'absent') {
-    try { writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'create', beforeRename: () => beforePublish?.() }); } catch (error) {
+    let published;
+    try { published = writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'create', beforeRename: () => beforePublish?.() }); } catch (error) {
       if (error?.code === 'EXISTS') throw coded('TRAINER_CHANGED', 'a record appeared while the row was being added', error);
       throw error;
     }
-    if (!twinRemoved(root)) throw coded('TRAINER_LINKED', 'the new record keeps a second link');
+    // The record there now must be the file just published (a file put in its place since, a restore, is not this
+    // row), with a single link (its staging name gone).
+    const settled = settle(root, published);
+    if (settled === 'changed') throw coded('TRAINER_CHANGED', 'the record was replaced right after the row was added');
+    if (settled !== 'single') throw coded('TRAINER_LINKED', 'the new record keeps a second link');
   } else {
     writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
       beforePublish?.();
@@ -174,9 +179,9 @@ export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, after
   }
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
 }
-// Whether the record has a single link once a staging name left linked to it is removed (false when it cannot be).
-function twinRemoved(root) {
-  try { return unlinkStagingTwin(root, [TRAINER_FILE]); } catch { return false; }
+// The record once a staging name left linked to it is removed: 'single', 'changed' (not `expect`) or 'linked'.
+function settle(root, expect) {
+  try { return unlinkStagingTwin(root, [TRAINER_FILE], { expect }); } catch { return 'linked'; }
 }
 
 // ---- a row -------------------------------------------------------------------------------------------------------
@@ -313,14 +318,16 @@ export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = CO
 
 // ---- the trends ----------------------------------------------------------------------------------------------------
 
-const dateText = (year, month, day) => `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+const dateText = (year, month, day) => `${String(year).padStart(4, '0')}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 // The service's local date of an instant.
 const localDate = (ms) => { const day = new Date(ms); return dateText(day.getFullYear(), day.getMonth(), day.getDate()); };
 // The calendar date `back` days before the local date of `ms`, by calendar arithmetic alone: every date is one date
 // whatever the clock did on it (a midnight skipped or repeated, a clock set back across midnight, a date skipped whole).
 const dateBefore = (ms, back) => {
   const day = new Date(ms);
-  const date = new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate() - back));
+  // (setUTCFullYear, not Date.UTC: the years 0–99 are years of their own, not 1900–1999.)
+  const date = new Date(0);
+  date.setUTCFullYear(day.getFullYear(), day.getMonth(), day.getDate() - back);
   return dateText(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 };
 
@@ -393,6 +400,6 @@ export function summarizeTrainer(read, { now, period, current }) {
     byKind: [...byKind].map(([key, t]) => { const [street, potType, seat] = key.split('|'); return { street, potType, seat, ...cell(t) }; }),
     byTree: [...byTree].map(([tree, t]) => ({ tree, ...cell(t) })),
     retention: { kept: rows.length, dropped: read.status === 'ok' ? read.doc.dropped : 0, lastDroppedAt: read.status === 'ok' ? read.doc.lastDroppedAt : null,
-      oldestKeptAt: oldest === null ? null : new Date(oldest).toISOString(), skippedRows },
+      oldestKeptAt: oldest === null ? null : new Date(oldest).toISOString(), oldestKeptDate: oldest === null ? null : localDate(oldest), skippedRows },
   };
 }

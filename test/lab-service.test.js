@@ -1654,3 +1654,24 @@ test('#363: an answer from an edited spot is kept as such and left out as edited
   const history = await service.trainerHistory({ period: 'all' }, () => {});
   assert.deepEqual([history.totals.answers, history.totals.excluded.edited, history.totals.comparable], [2, 1, 1]);
 });
+
+test('#363 t3: a row published whose record still has a second link is reported neither saved nor not saved, and so on its replay', async (t) => {
+  const { store, service } = lab(t, { dealSeed: () => 7 });
+  const spot = await service.spot(RIVER, () => {});
+  const done = await solved(service, spot.spotId);
+  const first = (await service.deal({ solveId: done.solveId, side: 1 }, () => {})).question.questionId;
+  const second = (await service.deal({ solveId: done.solveId, side: 1 }, () => {})).question.questionId;
+  // The first record's staging name can be neither removed nor moved (another program holds it).
+  const staging = (target) => typeof target === 'string' && path.basename(target).startsWith('.lab-trainer.json.') && target.endsWith('.tmp');
+  const busy = () => Object.assign(new Error('busy'), { code: 'EBUSY' });
+  const was = { unlinkSync: fs.unlinkSync, renameSync: fs.renameSync };
+  fs.unlinkSync = (target) => { if (staging(target)) throw busy(); return was.unlinkSync(target); };
+  fs.renameSync = (from, to) => { if (staging(from)) throw busy(); return was.renameSync(from, to); };
+  let answered;
+  try { answered = await service.answer({ questionId: first, action: 0 }, () => {}); } finally { Object.assign(fs, was); }
+  assert.equal(answered.recorded, null);
+  assert.equal((await service.answer({ questionId: first, action: 0 }, () => {})).recorded, null, 'the replay says the same');
+  // The next answer mends the record: both rows are there, and that one is reported saved.
+  assert.equal((await service.answer({ questionId: second, action: 1 }, () => {})).recorded, true);
+  assert.equal(trainerRows(store).length, 2);
+});

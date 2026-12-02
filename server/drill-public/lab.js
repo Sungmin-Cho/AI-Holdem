@@ -5,7 +5,7 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView } from './lab-format.js';
@@ -387,7 +387,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * the retry button when the service was merely busy). What it brings is put on screen by `install`, in the turn in
    * which it is found usable and still `valid`.
    */
-  async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {} } = {}) {
+  async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {}, final = [] } = {}) {
     const answer = usable(await ask(route, { method: 'POST', body }));
     if (answer.code === 'DISPOSED') return null;
     if (!answer.ok) {
@@ -434,9 +434,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         return null;
       }
       if (gradingFor) { gradingFor = null; state.grading = false; }
-      // Any other failure of a read can be tried again by the user.
+      // Any other failure of a read can be tried again by the user (unless asking again cannot change the answer).
       state.readError = answer.code;
-      state.retryContent = { again, valid, detail };
+      state.retryContent = final.includes(answer.code) ? null : { again, valid, detail };
       if (serviceLost(answer.code)) lose(answer.code);
       return null;
     }
@@ -521,9 +521,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * question the service issued (`questionId`, from a service that keeps the trainer record) is answered by its id,
    * and the service grades the question it issued; any other is graded as before.
    */
-  function answer(index) {
+  /** An answer to `asked`, the question the clicked choice was drawn for: if another question has taken its place
+   * (a redraw that failed left the old choices on the page), nothing is sent. */
+  function answer(index, asked = state.question) {
     const question = state.question;
-    if (!question || state.feedback || state.grading || state.questionClosed) return Promise.resolve();
+    if (!question || question !== asked || state.feedback || state.grading || state.questionClosed) return Promise.resolve();
     gradingFor = question;
     state.grading = true;
     emit();
@@ -544,10 +546,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
         // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
         const refuse = (code) => { Object.assign(state, { questionClosed: code, retryContent: null, readError: null }); };
-        if (logged) await content('/api/lab/answer', { questionId: question.questionId, action: index }, () => answer(index), valid, install, { own: ['LAB_ANSWERED', 'LAB_QUESTION_GONE'], refuse });
+        // An answer the service cannot take as it is (an action outside the question's menu) is not offered again.
+        const final = ['LAB_SPEC_INVALID'];
+        if (logged) await content('/api/lab/answer', { questionId: question.questionId, action: index }, () => answer(index, question), valid, install, { own: ['LAB_ANSWERED', 'LAB_QUESTION_GONE'], refuse, final });
         else {
           await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
-            hand: question.hand, action: index }, () => answer(index), valid, install);
+            hand: question.hand, action: index }, () => answer(index, question), valid, install, { final });
         }
       } finally {
         if (gradingFor === question) { gradingFor = null; state.grading = false; }
@@ -1359,19 +1363,26 @@ export function mountLab({ doc = document, location = window.location, history =
   }
 
   function render() {
+    // Trends the state no longer holds come off first, before anything of the page is looked at.
+    try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
     const lab = $('lab-view');
     const status = $('lab-status');
-    // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw.
-    const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
-    const focused = active?.dataset?.labCell ?? null;
-    const toggled = active?.dataset?.labEdit ?? null;
     const box = $('range-editor');
     const wasBuilt = editorBuilt;
-    const inEditor = box.contains(doc.activeElement);
-    const loose = !doc.activeElement || doc.activeElement === doc.body;
+    // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw. Looking for it can fail:
+    // then the focus is not put back, and nothing else depends on it (what leaves the page below leaves all the same).
+    let focused = null;
+    let toggled = null;
+    let inEditor = false;
+    let loose = false;
+    try {
+      const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
+      focused = active?.dataset?.labCell ?? null;
+      toggled = active?.dataset?.labEdit ?? null;
+      inEditor = box.contains(doc.activeElement);
+      loose = !doc.activeElement || doc.activeElement === doc.body;
+    } catch { /* painted without putting the focus back */ }
     // The editor first, on its own: weights the grant no longer covers come off even when the rest of the paint fails.
-    // So do trends the state no longer holds.
-    try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
     try { renderEditor(); } finally {
       try { paint(lab, status); } finally {
         const control = (key) => [...lab.querySelectorAll('[data-lab-edit]')].find((node) => node.dataset.labEdit === key && !node.disabled) ?? null;
@@ -1500,7 +1511,7 @@ export function mountLab({ doc = document, location = window.location, history =
         el('p', `팟 ${bb(question.node.pot)}BB${question.node.toCall > 0 ? ` · 콜 ${bb(question.node.toCall)}BB` : ''}`));
       const choices = el('div', null, 'lab-choices');
       question.node.actions.forEach((action, a) => {
-        const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary');
+        const b = button(actionLabel(action, question.node), () => controller.answer(a, question), 'ui-btn ui-btn--secondary');
         b.disabled = Boolean(state.feedback) || state.grading || Boolean(state.questionClosed) || !asking;
         choices.append(b);
       });
@@ -1515,9 +1526,10 @@ export function mountLab({ doc = document, location = window.location, history =
         const node = el('div', null, 'lab-node');
         renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,
           select: (cls) => controller.selectFeedback(cls), key: 'feedback' });
-        // What happened to this answer, as the service said: kept, not kept (the banner above says so), or a service
-        // that keeps nothing.
-        const kept = state.recorded === true ? LAB_TRAINER_SAVED_KO : state.recorded === false || state.presets?.trainerLog === true ? LAB_WINDOW_ONLY_KO : LAB_SESSION_ONLY_KO;
+        // What happened to this answer, as the service said: kept, not kept (the banner above says so), not known (a
+        // service that keeps a record and said neither), or a service that keeps nothing.
+        const kept = state.recorded === true ? LAB_TRAINER_SAVED_KO : state.recorded === false ? LAB_WINDOW_ONLY_KO
+          : state.presets?.trainerLog === true ? LAB_RECORD_UNCONFIRMED_KO : LAB_SESSION_ONLY_KO;
         lab.append(node, next(), el('p', sessionSummary(state.results), 'ui-caption'), el('p', `${LAB_SAMPLING_KO} ${kept}`, 'ui-caption'));
       }
       if (records) lab.append(historyCard());

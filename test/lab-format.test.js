@@ -2223,7 +2223,11 @@ test('#363: the trends in words: what was compared, what was left out and why, t
   assert.equal(view.excluded, '기록된 답 3개 중 빠진 답: 직접 고친 레인지 1');
   assert.equal(view.kinds.length, 1);
   assert.match(view.kinds[0].text, /^답 3개, 견줄 수 있었던 답 2개 · /);
-  assert.match(view.retention, /^남아 있는 답 5개 · 오래되어 지운 답 2개 · 가장 오래된 답 2026-11-\d\d · 읽지 못한 행 1개$/);
+  // (Five rows kept, one of them unreadable: four answers. Without the service's date, the time's own.)
+  assert.match(view.retention, /^남아 있는 답 4개 · 오래되어 지운 답 2개 · 가장 오래된 답 2026-11-\d\d · 읽지 못한 행 1개$/);
+  // The service's local date when it gives one, whatever the browser's zone says of the time.
+  const dated = trainerHistoryView({ ...empty, retention: { kept: 1, dropped: 0, lastDroppedAt: null, oldestKeptAt: '2026-12-01T23:59:00.000Z', oldestKeptDate: '2026-12-01', skippedRows: 0 } });
+  assert.equal(dated.retention, '남아 있는 답 1개 · 가장 오래된 답 2026-12-01');
   assert.equal(trainerHistoryView({ ...empty, totals: { ...empty.totals, answers: 2 } }).headline, '이 기간에 견줄 수 있었던 답이 없습니다.');
   for (const reason of ['newer', 'corrupt', 'unavailable', 'something else']) assert.ok(trainerHistoryView({ available: false, reason }).unavailable.length > 0, reason);
   assert.notEqual(trainerHistoryView({ available: false, reason: 'newer' }).unavailable, trainerHistoryView({ available: false, reason: 'corrupt' }).unavailable);
@@ -3006,4 +3010,33 @@ test('#363 t2: a row is said to be saved only when the service says so; trends o
   await g.controller.setMode('trainer');
   await g.controller.loadHistory();
   assert.deepEqual([g.state.history, g.state.historyError], [null, 'LAB_HISTORY_MISMATCH']);
+});
+
+test('#363 t3: an answer goes to the question its choice was drawn for: once another question took its place, nothing is sent', async () => {
+  let deals = 0;
+  const h = await solvedPage(recording({ '/api/lab/deal': () => ({ ok: true, question: { ...QUESTION, questionId: `q-${(deals += 1)}` }, solve: done }) }), 'trainer');
+  const first = h.state.question;
+  await h.controller.deal();
+  await h.controller.settled();
+  const second = h.state.question;
+  assert.deepEqual([first.questionId, second.questionId], ['q-1', 'q-2']);
+  const before = h.posts('/api/lab/answer').length;
+  await h.controller.answer(1, first);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/answer').length, h.state.feedback, h.state.grading], [before, null, false]);
+  await h.controller.answer(1, second);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/answer').map((request) => request.body.questionId).slice(before), h.state.feedback?.action], [['q-2'], 1]);
+});
+
+test('#363 t3: an answer the service cannot take as it is is not offered again; a busy service\'s refusal is', async () => {
+  for (const [code, offered] of [['LAB_SPEC_INVALID', false], ['LAB_BUSY', true]]) {
+    for (const logged of [true, false]) {
+      const route = logged ? '/api/lab/answer' : '/api/lab/grade';
+      const h = await solvedPage((logged ? recording : editing)({ [route]: { ok: false, code } }), 'trainer');
+      await h.controller.answer(1);
+      await h.controller.settled();
+      assert.deepEqual([h.posts(route).length, h.state.readError, Boolean(h.state.retryContent), h.state.questionClosed ?? null, h.state.grading], [1, code, offered, null, false], `${code} ${route}`);
+    }
+  }
 });

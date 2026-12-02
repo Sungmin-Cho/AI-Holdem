@@ -16,6 +16,9 @@ import { normalizeTreeConfig } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS } from '../training/solver/solution.js';
 import { classOfCards } from '../shared/poker-eval.js';
 
+// The local date (of the zone the test runs in) of an instant, as the service writes dates.
+const localDay = (iso) => { const d = new Date(iso); return `${String(d.getFullYear()).padStart(4, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+
 const root = () => { const dir = path.join(createOwnedTempDir('lab-trainer'), '.training'); fs.mkdirSync(dir); return dir; };
 const file = (dir) => path.join(dir, TRAINER_FILE);
 const current = { chart: labChart };
@@ -70,7 +73,7 @@ test('#363 the bounds: the oldest rows go all at once, the new row always stays,
   assert.deepEqual(read.doc.rows.map((each) => each.question.depth), [2, 3, 4], 'arrival order, the newest last (a clock set back moves nothing)');
   assert.deepEqual([read.doc.dropped, read.doc.lastDroppedAt], [2, '2026-12-01T10:01:00.000Z'], 'the last row dropped in arrival order');
   const summary = summarizeTrainer(read, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: 'all', current });
-  assert.deepEqual(summary.retention, { kept: 3, dropped: 2, lastDroppedAt: '2026-12-01T10:01:00.000Z', oldestKeptAt: '2026-12-01T09:00:00.000Z', skippedRows: 0 });
+  assert.deepEqual(summary.retention, { kept: 3, dropped: 2, lastDroppedAt: '2026-12-01T10:01:00.000Z', oldestKeptAt: '2026-12-01T09:00:00.000Z', oldestKeptDate: localDay('2026-12-01T09:00:00.000Z'), skippedRows: 0 });
   // By bytes: a bound smaller than two rows keeps only the new one, however large it is.
   const small = root();
   const one = Buffer.byteLength(JSON.stringify(row()));
@@ -348,7 +351,7 @@ test('#363 the trends: local days, the period\'s bounds, the fixed tables, total
   assert.deepEqual(month.byTree.map((each) => [each.tree, each.answers]), [['light', 1], ['standard', 6], ['big', 0]]);
   const all = summarizeTrainer(read, { now, period: 'all', current });
   assert.deepEqual([all.byDay.length, all.totals.answers, all.byDay.reduce((sum, day) => sum + day.answers, 0)], [30, 9, 8], 'everything kept; the day table is still thirty days');
-  assert.deepEqual(all.retention, { kept: 9, dropped: 4, lastDroppedAt: local(2026, 11, 1), oldestKeptAt: rows[4].at, skippedRows: 0 });
+  assert.deepEqual(all.retention, { kept: 9, dropped: 4, lastDroppedAt: local(2026, 11, 1), oldestKeptAt: rows[4].at, oldestKeptDate: localDay(rows[4].at), skippedRows: 0 });
   // Totals add up: answers = comparable + every reason.
   for (const summary of [week, month, all]) {
     const { answers, comparable, excluded } = summary.totals;
@@ -513,6 +516,8 @@ test('#363 t2: a row JSON cannot write back as it was read stays a row that cann
   assert.deepEqual(counts(deep), [1, 1, 1]);
   appendTrainerRow(deep, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
   assert.deepEqual(counts(deep), [2, 2, 1]);
+  // The row added is the new one, last (not a second copy of the first).
+  assert.deepEqual(readTrainerLog(deep).doc.rows.filter((each) => each?.at).map((each) => each.at), ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z']);
 });
 
 test('#363 t2: a count of dropped rows the format cannot hold is not written: the file stays as it is', () => {
@@ -618,4 +623,110 @@ test('#363 only the lab service reads or writes the record: the module is import
   const listed = /'trainer-history': \[\{ period: \(value\) => (\[[^\]]*\])\.includes\(value\) \}/.exec(server);
   assert.ok(listed, 'the listener\'s period check');
   assert.deepEqual(JSON.parse(listed[1].replaceAll("'", '"')), TRAINER_PERIODS);
+});
+
+// fs functions replaced for the length of `run` (the modules call them through this same `fs` object).
+function patched(replacements, run) {
+  const was = {};
+  for (const [name, make] of Object.entries(replacements)) { was[name] = fs[name]; fs[name] = make(was[name]); }
+  try { return run(); } finally { Object.assign(fs, was); }
+}
+const isStaging = (target) => typeof target === 'string' && path.basename(target).startsWith(`.${TRAINER_FILE}.`) && target.endsWith('.tmp');
+const busy = () => Object.assign(new Error('busy'), { code: 'EBUSY' });
+
+test('#363 t3: a staging name that cannot be removed: synced before the last look, mended at once when it can be, never reported recorded when it cannot', () => {
+  // The staging unlink fails once: the record is mended right away and the row is reported recorded.
+  const once = root();
+  let failed = 0;
+  let syncs = 0;
+  let syncedAtLook = null;
+  patched({
+    unlinkSync: (real) => (target) => { if (isStaging(target) && failed === 0) { failed += 1; throw busy(); } return real(target); },
+    fsyncSync: (real) => (fd) => { syncs += 1; return real(fd); },
+  }, () => appendTrainerRow(once, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => { syncedAtLook = syncs; } }));
+  assert.deepEqual([failed, syncedAtLook], [1, 1], 'the staging unlink failed, and the bytes were synced before the last look');
+  assert.equal(fs.statSync(file(once)).nlink, 1);
+  assert.deepEqual(fs.readdirSync(once), [TRAINER_FILE]);
+  // Neither the unlink nor the move of the staging name can be made: the row is published but not confirmed.
+  const stuck = root();
+  assert.throws(() => patched({
+    unlinkSync: (real) => (target) => { if (isStaging(target)) throw busy(); return real(target); },
+    renameSync: (real) => (from, to) => { if (isStaging(from)) throw busy(); return real(from, to); },
+  }, () => appendTrainerRow(stuck, row(), at('2026-12-01T10:00:00.000Z'))), (error) => error.code === 'TRAINER_LINKED');
+  assert.equal(fs.statSync(file(stuck)).nlink, 2);
+  // The next row mends it, and both rows are there.
+  appendTrainerRow(stuck, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.deepEqual([fs.statSync(file(stuck)).nlink, readTrainerLog(stuck).doc.rows.map((each) => each.at)], [1, ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z']]);
+  assert.deepEqual(fs.readdirSync(stuck), [TRAINER_FILE]);
+});
+
+test('#363 t3: a first record replaced right after it was published is not this row: reported changed, the file put there left as it is', () => {
+  const dir = root();
+  const restored = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  assert.throws(() => patched({
+    unlinkSync: (real) => (target) => {
+      const done = real(target);
+      if (isStaging(target)) { fs.writeFileSync(path.join(dir, 'restore.part'), restored); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); }
+      return done;
+    },
+  }, () => appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'))), (error) => error.code === 'TRAINER_CHANGED');
+  assert.ok(fs.readFileSync(file(dir)).equals(restored));
+});
+
+test('#363 t3: the staging name changes hands while it is being mended: what is there now is not removed, and is back under its name', () => {
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const twin = path.join(dir, `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp`);
+  fs.linkSync(file(dir), twin);
+  const before = fs.readFileSync(file(dir));
+  let swapped = 0;
+  assert.throws(() => patched({
+    renameSync: (real) => (from, to) => {
+      // Between the look and the move, the twin is cleaned up by someone else and its name taken by another file.
+      if (from === twin && swapped === 0) { swapped += 1; fs.unlinkSync(twin); fs.writeFileSync(twin, 'someone else\'s'); }
+      return real(from, to);
+    },
+  }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'))), (error) => error.code === 'TRAINER_UNAVAILABLE');
+  assert.equal(swapped, 1);
+  assert.equal(fs.readFileSync(twin, 'utf8'), 'someone else\'s');
+  assert.deepEqual(fs.readdirSync(dir).sort(), [twin, file(dir)].map((each) => path.basename(each)).sort(), 'nothing left under another name');
+  assert.ok(fs.readFileSync(file(dir)).equals(before));
+});
+
+test('#363 t3: charts are looked up once per key, however many rows share it', () => {
+  const rows = [row(), row({ at: '2026-12-01T10:01:00.000Z' }), row({ at: '2026-12-01T10:02:00.000Z' })];
+  const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: rows[0].at, dropped: 0, lastDroppedAt: null, rows } };
+  const keys = new Set(rows.flatMap((each) => each.versions.charts.map((chart) => chart.spotKey)));
+  for (const found of [true, false]) {
+    const asked = [];
+    const summary = summarizeTrainer(read, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: 'all', current: { chart: (key) => { asked.push(key); return found ? labChart(key) : null; } } });
+    assert.equal(summary.totals.answers, 3);
+    // Found: every key once. Missing: the rows stop at their first missing key, still asked once.
+    if (found) assert.deepEqual(asked.sort(), [...keys].sort(), 'each key once');
+    else assert.deepEqual([asked.length, summary.totals.excluded.otherVersion], [1, 3], 'the missing key once');
+  }
+});
+
+test('#363 t3: a clock set back across midnight, both sides of it: the answer before the set-back is of the next date', (t) => {
+  // Newfoundland, 2010-11-07: 02:30:30Z was 00:00:30 NDT on November 7; at 02:31Z the clock went back to 23:01 NST on
+  // November 6, so 03:00Z was 23:30 on November 6. (A fixed UTC−3:30 zone puts both on November 6: skipped.)
+  const first = '2010-11-07T02:30:30.000Z';
+  const second = '2010-11-07T03:00:00.000Z';
+  inZone(t, 'America/St_Johns', () => { const a = new Date(first); const b = new Date(second); return a.getDate() === 7 && a.getHours() === 0 && b.getDate() === 6 && b.getHours() === 23; }, () => {
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: first, dropped: 0, lastDroppedAt: null, rows: [row({ at: first }), row({ at: second })] } };
+    const seventh = summarizeTrainer(read, { now: new Date(2010, 10, 7, 12).getTime(), period: '7d', current });
+    assert.deepEqual([seventh.totals.answers, seventh.byDay.at(-1).date, seventh.byDay.at(-1).answers, seventh.byDay.at(-2).date, seventh.byDay.at(-2).answers], [2, '2010-11-07', 1, '2010-11-06', 1]);
+    // On November 6 (a later instant of it): the answer of November 7 is not of this week yet.
+    const sixth = summarizeTrainer(read, { now: Date.parse('2010-11-07T03:10:00.000Z'), period: '7d', current });
+    assert.deepEqual([sixth.totals.answers, sixth.byDay.at(-1).date, sixth.byDay.at(-1).answers], [1, '2010-11-06', 1]);
+  });
+});
+
+test('#363 t3: the years 0–99 are years of their own in the day table', (t) => {
+  inZone(t, 'UTC', () => new Date('0099-12-15T10:00:00.000Z').getFullYear() === 99, () => {
+    const when = '0099-12-15T10:00:00.000Z';
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: when, dropped: 0, lastDroppedAt: null, rows: [row({ at: when })] } };
+    const week = summarizeTrainer(read, { now: Date.parse('0099-12-15T12:00:00.000Z'), period: '7d', current });
+    assert.deepEqual([week.totals.answers, week.byDay[0].date, week.byDay.at(-1).date, week.byDay.at(-1).answers, week.retention.oldestKeptDate], [1, '0099-12-09', '0099-12-15', 1, '0099-12-15']);
+  });
 });

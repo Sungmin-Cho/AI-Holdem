@@ -13,6 +13,7 @@ export const LAB_TRAINER_SAVED_KO = '"이 창의 연습"은 이 창에서만 셉
 export const LAB_SESSION_ONLY_KO = '"이 창의 연습"은 이 창에서만 셉니다. 이 학습 서비스는 답을 저장하지 않습니다.';
 export const LAB_WINDOW_ONLY_KO = '"이 창의 연습"은 이 창에서만 셉니다.';
 export const LAB_NOT_RECORDED_KO = '이 답은 트레이너 기록에 남기지 못했습니다(채점은 그대로입니다).';
+export const LAB_RECORD_UNCONFIRMED_KO = '"이 창의 연습"은 이 창에서만 셉니다. 이 답이 트레이너 기록에 남았는지는 확인하지 못했습니다.';
 export const LAB_TRAINER_HISTORY_NOTE_KO = '모델과의 비교(추정 레인지 기준 근사 균형)입니다. 실력·수익·GTO 정답의 증명이 아니며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 들어가지 않습니다. 답하지 않고 넘긴 문제는 기록되지 않습니다. 기록은 최대 약 40일치(하루 50문제 기준)가 남고, 실제로 남은 수를 아래에 적습니다.';
 export const TRAINER_PERIOD_LABELS = Object.freeze({ '7d': '최근 7일', '30d': '최근 30일', all: '남아 있는 전체' });
 
@@ -398,9 +399,11 @@ export function trainerHistoryView(summary) {
     .map((cell) => ({ label: `${streetLabel(cell.street)} · ${potTypeLabel(cell.potType)} · ${SEATS[cell.seat] ?? cell.seat}`, text: counted(cell) }));
   const trees = summary.byTree.filter((cell) => cell.answers > 0).map((cell) => ({ label: treeLabel(cell.tree), text: counted(cell) }));
   const days = summary.byDay.filter((cell) => cell.answers > 0).map((cell) => ({ label: cell.date, text: counted(cell) }));
-  const kept = [`남아 있는 답 ${retention.kept}개`];
+  // Rows that could not be read are counted apart, not as answers; dates are the service's (those of the day table).
+  const kept = [`남아 있는 답 ${Math.max(0, retention.kept - (retention.skippedRows || 0))}개`];
   if (retention.dropped) kept.push(`오래되어 지운 답 ${retention.dropped}개`);
-  if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
+  if (typeof retention.oldestKeptDate === 'string') kept.push(`가장 오래된 답 ${retention.oldestKeptDate}`);
+  else if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
   return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · ') };
 }

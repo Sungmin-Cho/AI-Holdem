@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -806,7 +806,7 @@ test('#364 a cover, practice that moves on meanwhile, the cover lifted, the edit
 });
 
 test('#363 t2: trends the authorization no longer covers leave the page even when the rest of it fails to paint; so does leaving the page', async (t) => {
-  for (const how of ['keepalive', 'pagehide']) {
+  for (const how of ['keepalive', 'pagehide', 'focus']) {
     const page = await open(t);
     const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
     page.click('tab-trainer');
@@ -815,8 +815,15 @@ test('#363 t2: trends the authorization no longer covers leave the page even whe
     await until(() => card()?.textContent.includes('남아 있는 답 0개'), 'the trends');
     const painted = card();
     const lab = page.$('lab-view');
-    lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
-    if (how === 'keepalive') {
+    // The redraw fails where it puts the page back together, or (`focus`) where it first looks at the page.
+    if (how === 'focus') lab.contains = function fail() { delete lab.contains; throw new Error('focus look failed'); };
+    else lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
+    if (how === 'focus') {
+      page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+      await bounded(page.beat(), 'the keepalive beat');
+      assert.equal(Object.hasOwn(lab, 'contains'), false, 'the look for the focus was made, and failed');
+      assert.equal(page.controller.state.history, null);
+    } else if (how === 'keepalive') {
       page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
       await bounded(page.beat(), 'the keepalive beat');
       assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed']);
@@ -877,4 +884,75 @@ test('#363 after a refused authorization the trends cannot be asked for: the but
   page.controller.loadHistory();
   await bounded(page.settled(), 'the queue is through');
   assert.deepEqual([page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length, page.controller.state.historyLoading], [before, false]);
+});
+
+test('#364 a redraw whose look for the focus fails still takes weights the grant no longer covers off the page, and paints the rest', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  assert.equal(cells(), 169);
+  const lab = page.$('lab-view');
+  let looked = 0;
+  lab.contains = function fail() { looked += 1; delete lab.contains; throw new Error('focus look failed'); };
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  assert.equal(looked, 1, 'the look for the focus failed at the redraw that withdrew the grant');
+  // The rest is painted: the notice of the refusal, and the editor's toggle is no longer offered.
+  assert.deepEqual([cells(), page.shown('range-editor'), page.text('lab-status'), inView('toggle')?.disabled ?? true], [0, false, labError('FORBIDDEN'), true]);
+});
+
+test('#363 t3: a choice a failed redraw left on the page answers nothing once another question took its place', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  page.click('tab-trainer');
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  await until(() => choices().length > 1 && !choices()[0].disabled, 'a question');
+  const first = page.controller.state.question;
+  assert.equal(typeof first.questionId, 'string');
+  const stale = choices()[0];
+  // Every redraw fails while the question on screen is not the first one: its choices stay on the page.
+  const lab = page.$('lab-view');
+  const own = Object.getPrototypeOf(lab).replaceChildren;
+  lab.replaceChildren = function maybeFail(...nodes) {
+    if (page.controller.state.question !== first) throw new Error('paint failed');
+    return own.apply(this, nodes);
+  };
+  page.controller.deal();
+  await until(() => page.controller.state.question && page.controller.state.question !== first, 'another question');
+  await bounded(page.settled(), 'the queue is through');
+  assert.ok(lab.contains(stale), 'the first question\'s choice is still on the page');
+  const answers = () => page.sent.filter((line) => line.endsWith(' /api/lab/answer')).length;
+  const before = answers();
+  stale.click();
+  await bounded(page.settled(), 'the queue is through');
+  await sleep(20);
+  assert.deepEqual([answers(), page.controller.state.feedback, page.controller.state.grading], [before, null, false]);
+  delete lab.replaceChildren;
+  assert.ok(page.paintErrors.splice(0).every((error) => error.message === 'paint failed'));
+});
+
+test('#363 t3: what the page says of an answer\'s row is what the service said: saved, not saved, or (anything else) not known', async (t) => {
+  for (const [said, expected] of [[true, 'saved'], [false, 'not saved'], [null, 'not known'], ['yes', 'not known'], ['absent', 'not known']]) {
+    const page = await open(t);
+    await riverSpot(page);
+    page.click('tab-trainer');
+    const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+    await until(() => choices().length > 1 && !choices()[0].disabled, 'a question');
+    page.faults.push({ match: (p) => p === '/api/lab/answer', answer: (body) => {
+      const { recorded: _recorded, ...rest } = body;
+      return said === 'absent' ? rest : { ...rest, recorded: said };
+    } });
+    choices()[0].click();
+    await until(() => page.controller.state.feedback !== null, 'the grade');
+    await bounded(page.settled(), 'the queue is through');
+    const view = page.view();
+    // (The caption "in this window only" begins the other two captions too: it is there in every case.)
+    const words = { saved: view.includes(LAB_TRAINER_SAVED_KO), banner: view.includes(LAB_NOT_RECORDED_KO), unconfirmed: view.includes(LAB_RECORD_UNCONFIRMED_KO), windowOnly: view.includes(LAB_WINDOW_ONLY_KO) };
+    const wanted = { saved: { saved: true, banner: false, unconfirmed: false, windowOnly: true }, 'not saved': { saved: false, banner: true, unconfirmed: false, windowOnly: true },
+      'not known': { saved: false, banner: false, unconfirmed: true, windowOnly: true } }[expected];
+    assert.deepEqual(words, wanted, String(said));
+  }
 });
