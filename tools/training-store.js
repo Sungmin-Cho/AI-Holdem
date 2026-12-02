@@ -366,7 +366,8 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
  * `create` uses link(tmp, dest) (EEXIST → EXISTS); `replace` uses rename.
  * Once the new bytes are staged and synced, the staged file is opened again by its name and read: it must be the file
  * written, with that one name and exactly the bytes written, unchanged while it was read. `beforeRename`, when given,
- * is called next (if it throws, nothing is published, the staged file is removed and its error is thrown); then,
+ * is called next (if it throws, nothing is published, the failed write is cleaned up as below and its error is
+ * thrown); then,
  * right before the link or the rename, the staging name must still be that very file, unchanged since it was read
  * (the ancestors looked at again, then one look at the name: not a link, same identity, one name, same size and
  * times). If not (`STAGING_CHANGED`), nothing is published. (So what `beforeRename` checks last is followed only by

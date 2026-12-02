@@ -745,6 +745,7 @@ function refusedWithUnremovableName(dir, { during = () => {}, lstatAs = null, on
       return lstatAs && target === staging ? lstatAs(st) : st;
     },
     ftruncateSync: (real) => (fd, ...rest) => { if (failed) events.push(fd === stagingFd ? 'truncate staged' : 'truncate'); return real(fd, ...rest); },
+    fsyncSync: (real) => (fd, ...rest) => { if (failed) events.push(fd === stagingFd ? 'fsync staged' : 'fsync'); return real(fd, ...rest); },
   }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { throw Object.assign(new Error('refused'), { code: 'REFUSED' }); } })),
   (error) => error.code === 'REFUSED');
   return { staging, failed, events };

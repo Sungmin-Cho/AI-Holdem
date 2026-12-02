@@ -21,6 +21,7 @@ function oversized(port, route) {
     const request = http.request({ hostname: '127.0.0.1', port, method: 'POST', path: route, agent: false,
       headers: { 'content-type': 'application/json', 'x-drill-token': TOKEN, 'content-length': String(70 * 1024) } }, (incoming) => {
       const chunks = [];
+      incoming.once('error', reject);
       incoming.on('data', (chunk) => chunks.push(chunk));
       incoming.on('end', () => {
         let json = null;
