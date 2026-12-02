@@ -1262,10 +1262,17 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
   }
   // The request itself is read the same way, on both editor routes: a revoked request, a field that is an accessor.
   const fieldGetter = (name, value) => Object.defineProperty({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, name, { get() { called += 1; return value; }, enumerable: true });
-  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), fieldGetter('ranges', [{ AA: 1 }, { KK: 1 }])].entries()) {
+  // A request that is a proxy whose descriptors hand back a value that is an accessor of its own.
+  const disguised = (fields) => new Proxy(fields, { getOwnPropertyDescriptor: (target, key) => {
+    called += 1;
+    const value = Reflect.get(target, key);
+    return { get value() { called += 1; return value; }, writable: true, enumerable: true, configurable: true };
+  } });
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), fieldGetter('ranges', [{ AA: 1 }, { KK: 1 }]),
+    disguised({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }), new Proxy({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, {})].entries()) {
     assert.equal(await codeOf(service.editSpot(input, () => {})), 'LAB_SPEC_INVALID', `editSpot request ${index}`);
   }
-  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId)].entries()) {
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), disguised({ spotId: base.spotId }), new Proxy({ spotId: base.spotId }, {})].entries()) {
     assert.equal(await codeOf(service.spotRanges(input, () => {})), 'LAB_SPEC_INVALID', `spotRanges request ${index}`);
   }
   assert.equal(called, 0, 'no accessor was run');
