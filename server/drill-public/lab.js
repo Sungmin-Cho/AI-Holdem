@@ -1124,12 +1124,21 @@ export function mountLab({ doc = document, location = window.location, history =
     board: $('f-board'), random: $('f-random'), tree: $('f-tree'), side: $('f-side') };
   const option = (value, text) => { const o = el('option', text); o.value = value; return o; };
   // The form is filled from the presets by the first paint after they arrive, and by every paint after it until a fill
-  // has gone through (a fill that fails is a paint that fails: it is reported, and made again next time).
+  // has gone through (a fill that fails is a paint that fails: it is reported, and made again next time). The links to
+  // played hands and the play record are put up the same way, on their own.
   let formFilled = false;
   function fillFormOnce() {
     if (formFilled || !state.presets) return;
     fillForm();
     formFilled = true;
+  }
+  let linksSet = false;
+  function linkReplayOnce() {
+    if (linksSet || !state.presets) return;
+    // Played hands and the play record exist only on a listener that serves the replay library.
+    $('tab-mine').hidden = !state.presets.replay;
+    if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
+    linksSet = true;
   }
   function fillForm() {
     const presets = state.presets;
@@ -1524,15 +1533,13 @@ export function mountLab({ doc = document, location = window.location, history =
   function renderOnce() {
     // Trends the state no longer holds come off first, before anything of the page is looked at.
     try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
-    // (A fill that fails does not keep the rest from being painted: it is thrown once the paint is done — or reported
-    // here, if the paint failed too and throws its own.)
-    let unfilled = null;
-    try { fillFormOnce(); } catch (error) { unfilled = { error }; }
-    try { paintPage(); } catch (error) {
-      if (unfilled) { try { reportPaintError(unfilled.error); } catch { /* reported as far as it can be */ } }
-      throw error;
-    }
-    if (unfilled) throw unfilled.error;
+    // (A fill that fails does not keep the rest from being painted: the first failure is thrown once the paint is done,
+    // and any other reported here.)
+    const failed = [];
+    for (const step of [fillFormOnce, linkReplayOnce]) { try { step(); } catch (error) { failed.push(error); } }
+    try { paintPage(); } catch (error) { failed.unshift(error); }
+    for (const error of failed.slice(1)) { try { reportPaintError(error); } catch { /* reported as far as it can be */ } }
+    if (failed.length > 0) throw failed[0];
   }
   function paintPage() {
     const wasBuilt = editorBuilt;
@@ -1735,15 +1742,10 @@ export function mountLab({ doc = document, location = window.location, history =
   // A page brought back from the back/forward cache has a controller that was closed and content nobody has checked
   // since: it starts over (as the play record page does).
   doc.defaultView?.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
-  // Once the presets are in: the replay links, then the played hand of the link opened or the page painted (which
-  // fills the form) — each whatever the one before it did.
+  // Once the presets are in: the played hand of the link opened, or the page painted (the paint fills the form and puts
+  // up the replay links).
   void controller.start().then(() => {
     if (left || !state.presets) return;
-    // Played hands and the play record exist only on a listener that serves the replay library.
-    try {
-      $('tab-mine').hidden = !state.presets.replay;
-      if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
-    } catch (error) { reportPaintError(error); }
     if (entry.game && entry.hand && state.presets.replay) void controller.openHand(entry.game, entry.hand);
     else controller.repaint();
   });
