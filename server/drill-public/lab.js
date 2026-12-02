@@ -5,7 +5,7 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel } from './lab-format.js';
 
@@ -94,13 +94,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // An answer that restricts the page further (a measurement run is open, the drill cannot be read, the gate says
   // "locked") takes effect even after the authorization was refused: the content has to come off all the same.
-  const restricts = (answer) => hidesContent(answer?.code) || (answer?.ok === true && answer.locked === true);
+  // ("Locked" as a successful answer is the gate's alone: on any other route such an answer is nothing of the kind.)
+  const GATE = '/api/lab/gate';
+  const restricts = (answer, route) => hidesContent(answer?.code) || (route === GATE && answer?.ok === true && answer.locked === true);
   // An answer as its caller uses it, looked at once more in the caller's own turn (the keepalive can be refused
   // between the answer's arrival and this turn): after the page was left nothing is used, and after a refused
   // authorization nothing but a restriction is.
-  function usable(answer) {
+  function usable(answer, route = null) {
     if (disposed || answer?.code === 'DISPOSED') return GONE;
-    if (authLost() && !restricts(answer)) return { ok: false, code: lostBy };
+    if (authLost() && !restricts(answer, route)) return { ok: false, code: lostBy };
     return answer;
   }
   // One request. After the page was left nothing is sent and no answer is used.
@@ -112,7 +114,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (disposed) return GONE;
     // Refused while this request was on its way (the keepalive, another request): final. The reply is not handed to
     // anyone, unless it restricts the page further. (Its caller looks again in its own turn: `usable`.)
-    if (authLost() && !restricts(answer)) return { ok: false, code: lostBy };
+    if (authLost() && !restricts(answer, path)) return { ok: false, code: lostBy };
     // The service answered: a connection that was lost is back, and the notice that said so goes with it.
     if (answer.code !== 'CONNECTION' && lostBy === 'CONNECTION') { lostBy = null; state.lost = false; for (const slot of ['error', 'readError', 'progressError']) if (state[slot] === 'CONNECTION') state[slot] = null; }
     // A lost authorization takes effect here, whoever asked and whether or not the answer is still wanted (a reply
@@ -189,7 +191,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // ---- changes: a spot, a solve --------------------------------------------------------------------------------
   // One change at a time, from the click on: a second click while one is under way does nothing.
   function change(premise, run) {
-    if (state.busy || disposed) return Promise.resolve();
+    // (After a refused authorization nothing is asked any more: a change would only take down what is on screen.)
+    if (state.busy || disposed || authLost()) return Promise.resolve();
     state.busy = true;
     // A change comes after every selection made before it: one still on its way is not shown.
     supersede();
@@ -370,9 +373,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /**
    * One read of content, inside an operation. Null when there is nothing to show: the page was left, the solve
    * moved on (it is then looked at again), a measurement run is open, or the request failed (`again` is kept for
-   * the retry button when the service was merely busy).
+   * the retry button when the service was merely busy). What it brings is put on screen by `install`, in the turn in
+   * which it is found usable and still `valid`.
    */
-  async function content(route, body, again, valid = () => true, { detail = false } = {}) {
+  async function content(route, body, again, valid, install, { detail = false } = {}) {
     const answer = usable(await ask(route, { method: 'POST', body }));
     if (answer.code === 'DISPOSED') return null;
     if (!answer.ok) {
@@ -422,6 +426,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!valid()) return null;
     state.retryContent = null;
     if (!state.stalled) state.readError = null;
+    // Put on screen in this very turn, the one in which it was found usable and still wanted: nothing (a refused
+    // keepalive, another tab, the page closing) can come in between.
+    install(answer);
     return answer;
   }
   // A selection: of those still waiting in the queue only the last one is made.
@@ -444,9 +451,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The combos of a class are read for the strategy view only: not asked for, and not shown, on the other one.
     if (detail && state.view !== 'strategy') return;
     const wanted = detail ? () => latest() && state.view === 'strategy' : latest;
-    const answer = await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail), wanted, { detail: Boolean(detail) });
-    if (!answer) return;
-    Object.assign(state, { node: answer.node, path, steps, detail });
+    await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail), wanted,
+      (answer) => { Object.assign(state, { node: answer.node, path, steps, detail }); }, { detail: Boolean(detail) });
   }
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
   const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest));
@@ -469,13 +475,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
     emit();
     const body = reading(state.side === null ? {} : { side: state.side });
-    const answer = await content('/api/lab/deal', body, () => deal(), latest);
-    if (!answer) return;
     // It remembers the solve and the revision it was dealt from.
-    state.question = { ...answer.question, solveId: body.solveId, revision: body.revision };
+    await content('/api/lab/deal', body, () => deal(), latest, (answer) => { state.question = { ...answer.question, solveId: body.solveId, revision: body.revision }; });
   }
   /** A new training question from the solved spot. The one on screen is over at the click. */
   function deal() {
+    // (After a refused authorization the question on screen stays: no next one can be asked for.)
+    if (authLost()) return Promise.resolve();
     gradingFor = null;
     Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false });
     emit();
@@ -499,12 +505,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       try {
         // Its question must still be the one on screen, unanswered, of the solve that stands there.
         if (state.question !== question || state.feedback || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
-        const graded = await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
-          hand: question.hand, action: index }, () => answer(index), () => state.question === question && !state.feedback);
-        if (!graded || state.question !== question) return;
-        state.feedback = graded.grade;
-        state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
-          converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
+        await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
+          hand: question.hand, action: index }, () => answer(index), () => state.question === question && !state.feedback, (graded) => {
+          state.feedback = graded.grade;
+          state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
+            converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
+        });
       } finally {
         if (gradingFor === question) { gradingFor = null; state.grading = false; }
       }
@@ -523,18 +529,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const current = () => ticket === detailing && state.question === question && state.feedback === feedback && state.view === 'strategy';
     return enqueue(async () => {
       if (!current() || !readable() || !visible()) return;
-      const answered = await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
-        () => selectFeedback(cls), current, { detail: true });
-      if (!answered || !current()) return;
-      Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null });
+      await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
+        () => selectFeedback(cls), current, (answered) => { Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null }); }, { detail: true });
     });
   }
   async function compareNow(latest = () => true) {
     const hero = state.spot.hero;
     if (!hero || state.mode !== 'mine') return;
-    const graded = await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest);
-    if (!graded) return;
-    Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null });
+    await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest,
+      (graded) => { Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null }); });
   }
 
   // ---- played hands ---------------------------------------------------------------------------------------------
@@ -657,9 +660,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       try {
         if (!holds(ticket)) return;
-        state.editor.error = null;
+        // Sent in the very turn its ticket was found to hold; the paint (which may run anything) comes after it.
+        const asked = ask('/api/lab/spot-ranges', { method: 'POST', body: { spotId: ticket.spotId } });
+        if (owns(ticket)) state.editor.error = null;
         emit();
-        const answer = usable(await ask('/api/lab/spot-ranges', { method: 'POST', body: { spotId: ticket.spotId } }));
+        const answer = usable(await asked);
         if (!answer.ok) { editorFailure(answer.code, ticket); return; }
         if (!holds(ticket)) return;
         // It came through the gate just now.
@@ -731,11 +736,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // (A change the service was too busy for keeps its retry and its notice: a refused edit changes nothing of the
       // spot on screen, so they still apply. A made spot replaces them.)
       state.busy = true;
-      if (owns(ticket)) state.editor.error = null;
-      emit();
       let readAgain = true;
       try {
-        const made = usable(await ask('/api/lab/spot-edit', { method: 'POST', body: { spotId: ticket.spotId, ranges } }));
+        // Sent in the very turn its ticket was found to hold; the paint (which may run anything) comes after it.
+        const asked = ask('/api/lab/spot-edit', { method: 'POST', body: { spotId: ticket.spotId, ranges } });
+        if (owns(ticket)) state.editor.error = null;
+        emit();
+        const made = usable(await asked);
         if (made.ok) {
           readAgain = false;
           Object.assign(state, { retry: null, error: null });
@@ -792,9 +799,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!state.spot && !state.veiled && !state.locked) return;
       // The view this check is for: an answer to a check sent before the page last came back does not uncover it.
       const period = gatePeriod;
-      const gate = usable(await ask('/api/lab/gate'));
+      const gate = usable(await ask(GATE), GATE);
       if (gate.code === 'DISPOSED') return;
+      // "Locked", or a failure that says the same (a measurement run is open, the drill's state cannot be read).
       if (gate.ok && gate.locked) { lockScreen(gate.code ?? 'GRID_LOCKED'); return; }
+      if (!gate.ok && hidesContent(gate.code)) { lockScreen(gate.code); return; }
       if (!gate.ok && serviceLost(gate.code)) failure(gate.code, 'readError');
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
@@ -1233,7 +1242,9 @@ export function mountLab({ doc = document, location = window.location, history =
     $('spot-form').hidden = state.mode === 'mine' || !state.presets;
     $('f-side-field').hidden = state.mode !== 'trainer';
     $('spot-submit').textContent = state.mode === 'trainer' ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
-    $('spot-submit').disabled = state.busy;
+    // After a refused authorization nothing more can be asked of the service from this page.
+    const asking = !controller.authLost();
+    $('spot-submit').disabled = state.busy || !asking;
     const said = [state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code));
     status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
@@ -1250,9 +1261,9 @@ export function mountLab({ doc = document, location = window.location, history =
     $('solve-note').textContent = solve ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = solve?.state !== 'running';
     $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
-    $('solve-more').disabled = state.busy;
-    $('solve-recheck').hidden = !state.stalled || controller.authLost();
-    $('occupied-replace').disabled = state.busy;
+    $('solve-more').disabled = state.busy || !asking;
+    $('solve-recheck').hidden = !state.stalled || !asking;
+    $('occupied-replace').disabled = state.busy || !asking;
     $('occupied').hidden = !state.occupied;
     // Played hand: its decisions.
     const handBox = $('hand-panel');
@@ -1284,12 +1295,14 @@ export function mountLab({ doc = document, location = window.location, history =
     // The content.
     lab.replaceChildren();
     if (state.locked) {
-      lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn'), button('지금 다시 확인', () => controller.checkGate()));
+      lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn'));
+      if (asking) lab.append(button('지금 다시 확인', () => controller.checkGate()));
       return;
     }
     if (state.veiled) {
-      lab.append(el('p', state.gateUnknown ? '내용을 보여도 되는지 확인하지 못했습니다. 잠시 뒤 자동으로 다시 확인합니다.' : '내용을 보여도 되는지 학습 서비스에 확인하고 있습니다.', 'ui-muted'),
-        button('지금 다시 확인', () => controller.checkGate()));
+      lab.append(el('p', !asking ? '내용을 보여도 되는지 확인할 수 없습니다. 학습실 링크를 다시 열어 주세요.'
+        : state.gateUnknown ? '내용을 보여도 되는지 확인하지 못했습니다. 잠시 뒤 자동으로 다시 확인합니다.' : '내용을 보여도 되는지 학습 서비스에 확인하고 있습니다.', 'ui-muted'));
+      if (asking) lab.append(button('지금 다시 확인', () => controller.checkGate()));
       return;
     }
     if (!state.spot) { lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted')); return; }
@@ -1316,7 +1329,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (state.mode === 'trainer' && !state.spot.hero) {
       const question = state.question;
       if (!question) {
-        const waiting = unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? LAB_STALLED_KO : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
+        const waiting = unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? (asking ? LAB_STALLED_KO : LAB_STALLED_LOST_KO) : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
         if (waiting) lab.append(el('p', waiting, 'ui-muted'));
         return;
       }
@@ -1351,7 +1364,7 @@ export function mountLab({ doc = document, location = window.location, history =
       lab.append(el('p', LAB_FOCUS_MENU_KO, 'ui-caption'));
     }
     if (!state.node) {
-      if (state.stalled) lab.append(el('p', LAB_STALLED_KO, 'ui-muted'));
+      if (state.stalled) lab.append(el('p', asking ? LAB_STALLED_KO : LAB_STALLED_LOST_KO, 'ui-muted'));
       else if (solve?.state === 'done' && !unread && !state.starting && !state.readError) lab.append(el('p', '풀이를 불러오고 있습니다.', 'ui-muted'));
       return;
     }

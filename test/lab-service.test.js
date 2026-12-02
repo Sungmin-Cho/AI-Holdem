@@ -1214,10 +1214,22 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
     // A key that is listed but has no property behind it.
     [new Proxy({}, { ownKeys: () => ['AA'], getOwnPropertyDescriptor: () => undefined }), { KK: 1 }],
     // Reading that throws by itself: a revoked proxy (as a range and as the pair), keys listed twice.
-    [revoked({}), { KK: 1 }], revoked([{ AA: 1 }, { KK: 1 }]), [new Proxy({ AA: 1 }, { ownKeys: () => ['AA', 'AA'] }), { KK: 1 }]];
+    [revoked({}), { KK: 1 }], revoked([{ AA: 1 }, { KK: 1 }]), [new Proxy({ AA: 1 }, { ownKeys: () => ['AA', 'AA'] }), { KK: 1 }],
+    // A trap that throws something that is itself unreadable: a revoked proxy, an error whose code is an accessor
+    // that throws (what was thrown is never looked at).
+    [new Proxy({ AA: 1 }, { ownKeys: () => { throw revoked({}); } }), { KK: 1 }],
+    [new Proxy({ AA: 1 }, { ownKeys: () => { const error = new Error('x'); Object.defineProperty(error, 'code', { get() { called += 1; throw new Error('code'); } }); throw error; } }), { KK: 1 }]];
   for (const [index, ranges] of refused.entries()) {
     // (The message names the case by its place: turning the case into text would run its accessors.)
     assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);
+  }
+  // The request itself is read the same way, on both editor routes: a revoked request, a field that is an accessor.
+  const fieldGetter = (name, value) => Object.defineProperty({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, name, { get() { called += 1; return value; }, enumerable: true });
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), fieldGetter('ranges', [{ AA: 1 }, { KK: 1 }])].entries()) {
+    assert.equal(await codeOf(service.editSpot(input, () => {})), 'LAB_SPEC_INVALID', `editSpot request ${index}`);
+  }
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId)].entries()) {
+    assert.equal(await codeOf(service.spotRanges(input, () => {})), 'LAB_SPEC_INVALID', `spotRanges request ${index}`);
   }
   assert.equal(called, 0, 'no accessor was run');
 });

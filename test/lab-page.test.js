@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_STALLED_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_STALLED_KO, LAB_STALLED_LOST_KO, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -543,6 +543,8 @@ test('#364 a lost authorization told by the keepalive takes the weights off at o
   await bounded(page.settled(), 'the queue is through');
   await sleep(20);
   assert.deepEqual([cells(), page.shown('range-editor'), page.$('range-editor').children.length], [0, false, 0]);
+  // What cannot be answered any more is not on offer, and the solution on screen stays.
+  assert.deepEqual([page.$('solve-more').disabled, page.$('spot-submit').disabled, page.has('.lab-matrix')], [true, true, true]);
   // Nothing more is sent with the same credentials: not the gate check, not another open, not the keepalive.
   const before = page.sent.length;
   page.repeatGate();
@@ -623,4 +625,90 @@ test('#364 the editor\'s weights leave the page even when emptying the card itse
     assert.deepEqual([cells(), page.shown('range-editor'), box.hidden], [0, false, true], how);
     await bounded(page.settled(), 'the queue is through');
   }
+});
+
+test('#364 a solve the page stopped following, then a refused authorization: no way to look again is offered, and the hint says to open the link again', async (t) => {
+  const page = await open(t);
+  page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'running' } }) });
+  page.faults.push({ match: (p) => p.startsWith('/api/lab/solve?id='), answer: 'throw', keep: true });
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('solve-recheck'), 'the page stopped following the solve');
+  assert.ok(page.view().includes(LAB_STALLED_KO));
+  const line = page.text('solve-line');
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.shown('solve-recheck'), page.view().includes(LAB_STALLED_KO), page.view().includes(LAB_STALLED_LOST_KO)], [false, false, true]);
+  assert.equal(page.text('solve-line'), line, 'the solve is still described as it was');
+  // Asked to look again all the same: nothing is sent, and the page still says it stopped.
+  const before = page.sent.length;
+  page.controller.recheck();
+  await bounded(page.settled(), 'the queue is through');
+  await sleep(20);
+  assert.deepEqual([page.sent.length, page.controller.state.stalled, page.view().includes(LAB_STALLED_LOST_KO)], [before, true, true]);
+});
+
+test('#364 the editor\'s card is emptied by the next way when the first keeps failing: one child at a time, or its text', async (t) => {
+  for (const how of ['removeChild', 'textContent']) {
+    const page = await open(t);
+    await riverSpot(page);
+    const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const inEditor = (key) => [...page.$('range-editor').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+    inView('toggle').click();
+    await until(() => page.shown('range-editor'), 'the editor is open');
+    assert.equal(cells(), 169);
+    // A card whose `replaceChildren` always throws, with the child links a browser has (the small DOM has none).
+    const box = page.$('range-editor');
+    const used = [];
+    box.replaceChildren = () => { used.push('replaceChildren'); throw new Error('emptying failed'); };
+    Object.defineProperty(box, 'lastChild', { configurable: true, get: () => box.children.at(-1) ?? null });
+    Object.defineProperty(box, 'firstChild', { configurable: true, get: () => box.children[0] ?? null });
+    const remove = box.removeChild.bind(box);
+    box.removeChild = (child) => { used.push('removeChild'); if (how === 'textContent') throw new Error('removing failed'); return remove(child); };
+    // (A browser's text setter does not go through `replaceChildren`.)
+    if (how === 'textContent') {
+      Object.defineProperty(box, 'textContent', { configurable: true, get: () => '', set: () => { used.push('textContent'); for (const child of box.children) child.parentNode = null; box.children = []; } });
+    }
+    inEditor('close').click();
+    assert.deepEqual([cells(), page.shown('range-editor'), box.hidden], [0, false, true], how);
+    assert.deepEqual([...new Set(used)], how === 'removeChild' ? ['replaceChildren', 'removeChild'] : ['replaceChildren', 'removeChild', 'textContent'], how);
+    await bounded(page.settled(), 'the queue is through');
+  }
+});
+
+test('#364 a cover, practice that moves on meanwhile, the cover lifted, the editor opened again: nothing of it comes back by itself, and its charts are on record under the new run before a weight is painted', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const ledger = path.join(page.storeDir, '.training', 'grid-exposure-log.json');
+  const rows = () => (fs.existsSync(ledger) ? JSON.parse(fs.readFileSync(ledger, 'utf8')).rows : []);
+  const keys = [...new Set(rows().map((row) => row.spotKey))].sort();
+  assert.ok(keys.length >= 2, 'the spot\'s charts were recorded when it was made');
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+  const opens = () => page.sent.filter((line) => line.endsWith(' /api/lab/spot-ranges')).length;
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  // The page comes back into view: covered, the weights leave at once.
+  const back = page.controller.resume();
+  assert.deepEqual([cells(), page.shown('range-editor')], [0, false]);
+  // Practice moves on meanwhile: a free run starts.
+  const before = rows().length;
+  fs.mkdirSync(path.dirname(ledger), { recursive: true });
+  fs.writeFileSync(path.join(page.storeDir, '.training', 'drill-session.json'), JSON.stringify({ sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null }));
+  const opened = opens();
+  await bounded(back, 'the gate check');
+  await bounded(page.settled(), 'the queue is through');
+  await until(() => page.has('.lab-matrix'), 'the solution is back');
+  assert.deepEqual([cells(), page.shown('range-editor'), opens()], [0, false, opened], 'lifting the cover opens nothing of the editor');
+  // Opened again by the user: when the service answers, the charts are on record under the new run and no weight
+  // has been painted.
+  let atAnswer = null;
+  page.faults.push({ match: (p) => p === '/api/lab/spot-ranges', answered: () => { atAnswer = { keys: rows().slice(before).map((row) => row.spotKey).sort(), cells: cells() }; } });
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open again');
+  assert.deepEqual(atAnswer, { keys, cells: 0 });
+  assert.equal(cells(), 169);
 });
