@@ -9,6 +9,7 @@
 // evaluation or play report reads.
 import path from 'node:path';
 import { randomBytes, randomInt } from 'node:crypto';
+import { types } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
@@ -109,15 +110,17 @@ function requestFields(input, names) {
 }
 function readRanges(ranges) {
   const refused = () => coded('LAB_SPEC_INVALID', 'ranges');
-  if (!Array.isArray(ranges)) throw refused();
-  // Its length read as data too (a proxy's `get` is not asked), and nothing past the second slot.
+  // A proxy is refused outright (it can report any shape it likes; the HTTP route never makes one), the pair and each
+  // range alike. (types.isProxy runs no trap.)
+  if (types.isProxy(ranges) || !Array.isArray(ranges)) throw refused();
+  // Its length read as data too, and nothing past the second slot.
   const length = Object.getOwnPropertyDescriptor(ranges, 'length');
   if (!length || !Object.hasOwn(length, 'value') || length.value !== 2 || Object.getOwnPropertyDescriptor(ranges, 2) !== undefined) throw refused();
   return [0, 1].map((index) => {
     const slot = Object.getOwnPropertyDescriptor(ranges, index);
     if (!slot || !Object.hasOwn(slot, 'value')) throw refused();
     const map = slot.value;
-    if (map === null || typeof map !== 'object' || Array.isArray(map)) throw refused();
+    if (map === null || typeof map !== 'object' || types.isProxy(map) || Array.isArray(map)) throw refused();
     const proto = Object.getPrototypeOf(map);
     if (proto !== Object.prototype && proto !== null) throw refused();
     const entries = [];

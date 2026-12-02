@@ -1249,7 +1249,16 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
     [new Proxy({ AA: 1 }, { ownKeys: () => { throw revoked({}); } }), { KK: 1 }],
     [new Proxy({ AA: 1 }, { ownKeys: () => { const error = new Error('x'); Object.defineProperty(error, 'code', { get() { called += 1; throw new Error('code'); } }); throw error; } }), { KK: 1 }],
     // Three ranges whose `length`, asked through `get`, says two: the length is read as data (the trap is not asked).
-    new Proxy([{ AA: 1 }, { KK: 1 }, { QQ: 1 }], { get: (target, key, receiver) => { if (key === 'length') { called += 1; return 2; } return Reflect.get(target, key, receiver); } })];
+    new Proxy([{ AA: 1 }, { KK: 1 }, { QQ: 1 }], { get: (target, key, receiver) => { if (key === 'length') { called += 1; return 2; } return Reflect.get(target, key, receiver); } }),
+    // Proxies that report a pair through their descriptors: three ranges with the third hidden, a sparse array whose
+    // fourth slot is there. And a range that is a proxy of a plain map.
+    new Proxy([{ AA: 1 }, { KK: 1 }, { QQ: 1 }], { getOwnPropertyDescriptor: (target, key) => {
+      called += 1;
+      if (key === 'length') return { value: 2, writable: true, enumerable: false, configurable: false };
+      return key === '2' ? undefined : Reflect.getOwnPropertyDescriptor(target, key);
+    } }),
+    (() => { const holes = [{ AA: 1 }, { KK: 1 }]; holes[3] = { QQ: 1 }; return new Proxy(holes, { getOwnPropertyDescriptor: (target, key) => { called += 1; return key === 'length' ? { value: 2, writable: true, enumerable: false, configurable: false } : Reflect.getOwnPropertyDescriptor(target, key); } }); })(),
+    [new Proxy({ AA: 1 }, {}), { KK: 1 }]];
   for (const [index, ranges] of refused.entries()) {
     // (The message names the case by its place: turning the case into text would run its accessors.)
     assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);
