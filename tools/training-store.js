@@ -300,9 +300,10 @@ export function openContained(root, segments, options = {}) {
 
 /**
  * `openContained`, with the identity of the very file the bytes came from: `{ bytes, stat }`, `stat` being the open
- * descriptor's exact stat (bigint `dev`, `ino`, times in ns).
+ * descriptor's exact stat (bigint `dev`, `ino`, times in ns). `whileOpen`, when given, is called once the bytes are
+ * read and before the descriptor is closed: while it runs, the file's identity cannot pass to another file.
  */
-export function readContained(root, segments, { maxBytes } = {}) {
+export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
     throw coded('BAD_SEGMENT', '경로 세그먼트가 비어 있습니다.');
   }
@@ -352,7 +353,9 @@ export function readContained(root, segments, { maxBytes } = {}) {
       if (n === 0) break;
       offset += n;
     }
-    return { bytes: buf.subarray(0, offset), stat: st };
+    const out = { bytes: buf.subarray(0, offset), stat: st };
+    whileOpen?.(out);
+    return out;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -363,8 +366,12 @@ export function readContained(root, segments, { maxBytes } = {}) {
  * `create` uses link(tmp, dest) (EEXIST → EXISTS); `replace` uses rename.
  * `beforeRename`, when given, is called once the new bytes are staged and synced, right before the link or the
  * rename: if it throws, nothing is published (the staged file is removed) and its error is thrown.
- * Right before the link or the rename the staging name must still be the file written, with that one name; if not
- * (`STAGING_CHANGED`), nothing is published. A staged file that has another name by then is closed, never emptied.
+ * Right before the link or the rename the staging name must still be the file written, with that one name and
+ * exactly the bytes written (it is opened again and read); if not (`STAGING_CHANGED`), nothing is published.
+ * A write that fails removes its staging name while the staged file is still open (so that its identity cannot have
+ * passed to another file), and only if the name is still that file's in an unchanged directory; the file is emptied
+ * when that removal failed or the directory was swapped, and only if it has no other name — never a file that has
+ * another name, nor one that someone else moved or renamed over in an unchanged directory.
  */
 export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
@@ -390,14 +397,32 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     try { fs.closeSync(fd); } catch { /* close best-effort */ }
     fd = undefined;
   };
-  const wipeOpenTmp = () => {
+  // A write that failed: the staged file, still open (so that its identity cannot have passed to another file), is
+  // removed by its own name if that name is still its own in an unchanged directory. It is emptied when it could not
+  // be removed that way — the removal failed, or the directory it was written in was swapped (its name can no longer
+  // be reached) — and has no other name. A staged file whose name, in an unchanged directory, is no longer its own
+  // (moved, renamed over, removed by someone else) is closed untouched, and so is one that has another name.
+  const cleanUp = () => {
     if (fd === undefined) return;
-    // (Emptied only while it is this write's alone: a file that has another name by then is somebody else's too.)
-    let alone = false;
-    try { alone = fstatExact(fd).nlink <= 1; } catch { /* left as it is */ }
-    if (!alone) { closeFd(); return; }
-    try { fs.ftruncateSync(fd, 0); } catch { /* best-effort neutralize */ }
-    try { fs.fsyncSync(fd); } catch { /* fsync may be the injected failure */ }
+    let directoryHolds = true;
+    try { reinspectAncestors(ancestors); } catch { directoryHolds = false; }
+    let ours = false;
+    if (tmpId && directoryHolds) {
+      try {
+        const st = lstatExact(tmpPath);
+        ours = !st.isSymbolicLink() && st.isFile() && st.dev === tmpId.dev && st.ino === tmpId.ino;
+      } catch { /* not its own any more */ }
+    }
+    let removed = false;
+    if (ours) { try { fs.unlinkSync(tmpPath); removed = true; } catch { /* emptied below */ } }
+    if (!removed && (ours || !directoryHolds)) {
+      let alone = false;
+      try { alone = fstatExact(fd).nlink === 1; } catch { /* left as it is */ }
+      if (alone) {
+        try { fs.ftruncateSync(fd, 0); } catch { /* best-effort neutralize */ }
+        try { fs.fsyncSync(fd); } catch { /* fsync may be the injected failure */ }
+      }
+    }
     closeFd();
   };
   try {
@@ -417,10 +442,7 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     fs.fsyncSync(fd);
     beforeRename?.();
     reinspectAncestors(ancestors);
-    const staged = lstatExact(tmpPath);
-    if (staged.isSymbolicLink() || !staged.isFile() || staged.dev !== tmpId.dev || staged.ino !== tmpId.ino || staged.nlink !== 1) {
-      throw coded('STAGING_CHANGED', `${tmpPath}가 쓴 파일이 아닙니다.`);
-    }
+    assertStaged(tmpPath, tmpId, buf);
     if (mode === 'replace') {
       fs.renameSync(tmpPath, destPath);
       published = true;
@@ -441,8 +463,33 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     closeFd();
   } catch (error) {
     if (published) closeFd();
-    else wipeOpenTmp();
-    if (!published && tmpId) unlinkTmpIfOurs(tmpPath, tmpId, ancestors);
+    else cleanUp();
     throw error;
+  }
+}
+
+// The staging name is still the file written — the same file, with that one name and exactly the bytes written: it is
+// opened again (not followed if it is a link) and read. Anything else is `STAGING_CHANGED`.
+function assertStaged(tmpPath, tmpId, bytes) {
+  const changed = (cause) => {
+    const error = coded('STAGING_CHANGED', `${tmpPath}가 쓴 파일이 아닙니다.`);
+    if (cause) error.cause = cause;
+    return error;
+  };
+  let fd;
+  try {
+    try { fd = openNoFollow(tmpPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)); } catch (error) { throw changed(error); }
+    const st = fstatExact(fd);
+    if (!st.isFile() || st.dev !== tmpId.dev || st.ino !== tmpId.ino || st.nlink !== 1 || st.size !== bytes.length) throw changed();
+    const read = Buffer.alloc(bytes.length + 1);
+    let offset = 0;
+    while (offset < read.length) {
+      const n = fs.readSync(fd, read, offset, read.length - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset !== bytes.length || !read.subarray(0, offset).equals(bytes)) throw changed();
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* close best-effort */ } }
   }
 }

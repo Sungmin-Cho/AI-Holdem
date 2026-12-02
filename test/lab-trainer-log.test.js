@@ -459,27 +459,26 @@ test('#363 t5: a record with a second name is neither read nor written, whatever
   }
 });
 
-// The descriptor the last look read the record through, the moment it is closed (the read is over and the record's
-// name has not been looked at since): `then` runs right after the close. Found by what it is (the record's own file,
-// opened after the new bytes were staged), not by where the code calls it, so a revision that reads the record any
-// other way is caught the same.
-function onLastReadClosed(dir, then) {
+// The read through which the last look reads the record, the moment its bytes are all in (before the name is looked at
+// again, by any revision): `then` runs right after that read. The descriptor is found by what it is (the record's own
+// file, read after the new bytes were staged), not by where the code reads it.
+function onLastReadDone(dir, then) {
   let armed = false;
   let done = 0;
-  const closeSync = (real) => (fd) => {
-    let theRecord = false;
+  const readSync = (real) => (fd, buffer, offset, length, position) => {
+    let size = null;
     if (armed && done === 0) {
       try {
         const open = fs.fstatSync(fd, { bigint: true });
         const named = fs.lstatSync(file(dir), { bigint: true });
-        theRecord = open.isFile() && open.dev === named.dev && open.ino === named.ino;
+        if (open.isFile() && open.dev === named.dev && open.ino === named.ino) size = Number(open.size);
       } catch { /* not the record */ }
     }
-    const out = real(fd);
-    if (theRecord) { done += 1; then(); }
-    return out;
+    const n = real(fd, buffer, offset, length, position);
+    if (size !== null && (n === 0 || position + n >= size)) { done += 1; then(); }
+    return n;
   };
-  return { arm: () => { armed = true; }, closeSync, ran: () => done };
+  return { arm: () => { armed = true; }, readSync, ran: () => done };
 }
 
 test('#363 t6: the last look sees a record put in place once it had opened the old one — renamed over it during or after the read, or written in place after it with the same length — and neither is written over', () => {
@@ -499,13 +498,13 @@ test('#363 t6: the last look sees a record put in place once it had opened the o
     fs.utimesSync(file(dir), past, past);
     let put = 0;
     const put1 = () => { put += 1; if (how.startsWith('written in place')) fs.writeFileSync(file(dir), newer); else restore(dir, newer); };
-    const last = onLastReadClosed(dir, put1);
+    const last = onLastReadDone(dir, put1);
     // The last look has opened the old record: the new one is renamed into place before its bytes are read.
     let armed = false;
     const during = { readSync: (real) => (fd, ...rest) => { if (armed && put === 0) put1(); return real(fd, ...rest); } };
     const options = { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { armed = true; last.arm(); } };
     let thrown = null;
-    try { patched(how === 'renamed during the read' ? during : { closeSync: last.closeSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), options)); } catch (error) { thrown = error; }
+    try { patched(how === 'renamed during the read' ? during : { readSync: last.readSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), options)); } catch (error) { thrown = error; }
     // (The record was put there first: whatever the outcome, it is one of a record changed under the last look.)
     assert.equal(put, 1, `${how}: the record was put there once`);
     assert.equal(thrown?.code, 'TRAINER_CHANGED', how);
@@ -528,14 +527,19 @@ test('#363 t6: bytes read through a directory put in the record\'s place for the
   let swapped = 0;
   const swapBack = () => { fs.renameSync(dir, decoy); fs.renameSync(aside, dir); };
   // The swap is made once the record's name has been looked at (the last look's first step), before the read starts
-  // (so the read finds one directory throughout), and undone once the read's descriptor is closed.
+  // (so the read finds one directory throughout), and undone once the read's bytes are all in, before the name is
+  // looked at again.
   const lstatSync = (real) => (target, ...rest) => {
     const out = real(target, ...rest);
     if (swapped === 1 && target === file(dir)) { swapped = 2; fs.renameSync(dir, aside); fs.renameSync(decoy, dir); }
     return out;
   };
-  const closeSync = (real) => (fd) => { const out = real(fd); if (swapped === 2) { swapped = 3; swapBack(); } return out; };
-  assert.throws(() => patched({ lstatSync, closeSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
+  const readSync = (real) => (fd, buffer, offset, length, position) => {
+    const n = real(fd, buffer, offset, length, position);
+    if (swapped === 2 && n > 0) { swapped = 3; swapBack(); }
+    return n;
+  };
+  assert.throws(() => patched({ lstatSync, readSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
     fs.writeFileSync(path.join(dir, 'restore.part'), newer);
     fs.renameSync(path.join(dir, 'restore.part'), file(dir));
     swapped = 1;
@@ -545,33 +549,78 @@ test('#363 t6: bytes read through a directory put in the record\'s place for the
   assert.deepEqual(fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry))), [], 'nothing staged is left');
 });
 
-test('#363 t6: a staged file that is no longer the one written is not put in place: the record stays as it was, and the file there stays', () => {
+test('#363 t7: a staged file that is no longer exactly what was written is not put in place, and nothing another name holds is emptied or removed', async (t) => {
+  // Each way, done once the new bytes are staged and synced (one subtest each: a revision that fails one still runs
+  // the others).
+  const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
+  const ways = {
+    'replaced (another file renamed onto its name)': (dir, name) => { fs.writeFileSync(path.join(dir, 'other.part'), foreign); fs.renameSync(path.join(dir, 'other.part'), path.join(dir, name)); },
+    'written in place, the same length': (dir, name) => { const was = fs.readFileSync(path.join(dir, name)); fs.writeFileSync(path.join(dir, name), Buffer.from(was.toString('utf8').replace('"schemaVersion":1', '"schemaVersion":2'))); },
+    'written in place, shorter': (dir, name) => { fs.writeFileSync(path.join(dir, name), foreign); },
+    'given a second name elsewhere': (dir, name) => { fs.linkSync(path.join(dir, name), path.join(dir, 'other.json')); },
+    'removed': (dir, name) => { fs.unlinkSync(path.join(dir, name)); },
+    'linked as the record': (dir, name) => { fs.linkSync(path.join(dir, name), file(dir)); },
+    'moved to the record\'s name': (dir, name) => { fs.renameSync(path.join(dir, name), file(dir)); },
+  };
   for (const kind of ['absent', 'good']) {
-    // Its name made another file's (renamed over it), or given a second name.
-    for (const how of ['replaced', 'linked as the record']) {
-      if (kind === 'good' && how === 'linked as the record') continue;
-      const dir = root();
-      if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
-      const before = fs.existsSync(file(dir)) ? fs.readFileSync(file(dir)) : null;
-      const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
-      let stagingName = null;
-      let staged = null;
-      assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
-        [stagingName] = fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry)));
-        staged = fs.readFileSync(path.join(dir, stagingName));
-        if (how === 'replaced') { fs.writeFileSync(path.join(dir, 'other.part'), foreign); fs.renameSync(path.join(dir, 'other.part'), path.join(dir, stagingName)); }
-        else fs.linkSync(path.join(dir, stagingName), file(dir));
-      } }), (error) => ['STAGING_CHANGED', 'TRAINER_CHANGED'].includes(error.code), `${kind}, ${how}`);
-      if (how === 'replaced') {
-        assert.deepEqual(before === null ? fs.existsSync(file(dir)) : fs.readFileSync(file(dir)).equals(before), before === null ? false : true, `${kind}, ${how}: the record is as it was`);
-        assert.ok(fs.readFileSync(path.join(dir, stagingName)).equals(foreign), `${kind}, ${how}: the file put under the staging name stays as it is`);
-      } else {
-        // The file now named as the record is the staged one, whole: nothing of it was emptied.
-        assert.ok(staged.length > 0 && fs.readFileSync(file(dir)).equals(staged), `${kind}, ${how}: the file linked as the record is not emptied`);
-        assert.equal(fs.existsSync(path.join(dir, stagingName)), false);
-      }
+    for (const [how, act] of Object.entries(ways)) {
+      // (A record that is there cannot be given the staged file's name without being written over: absent only.)
+      if (kind === 'good' && (how === 'linked as the record' || how === 'moved to the record\'s name')) continue;
+      await t.test(`${kind}, ${how}`, () => {
+        const dir = root();
+        if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+        const before = fs.existsSync(file(dir)) ? fs.readFileSync(file(dir)) : null;
+        let name = null;
+        let staged = null;
+        assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
+          [name] = fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry)));
+          staged = fs.readFileSync(path.join(dir, name));
+          act(dir, name);
+        } }), (error) => ['STAGING_CHANGED', 'TRAINER_CHANGED'].includes(error.code));
+        const record = fs.existsSync(file(dir)) ? fs.readFileSync(file(dir)) : null;
+        if (how === 'linked as the record' || how === 'moved to the record\'s name') {
+          // The file now named as the record is the staged one, whole: nothing of it was emptied.
+          assert.ok(staged.length > 0 && record?.equals(staged), 'the file named as the record is not emptied');
+        } else assert.ok(before === null ? record === null : record?.equals(before), 'the record is as it was');
+        if (how === 'replaced (another file renamed onto its name)') assert.ok(fs.readFileSync(path.join(dir, name)).equals(foreign), 'the file put under the staging name stays');
+        if (how === 'given a second name elsewhere') assert.ok(fs.readFileSync(path.join(dir, 'other.json')).equals(staged), 'the other name keeps the bytes, whole');
+        // The staging name is gone unless another file holds it.
+        if (how !== 'replaced (another file renamed onto its name)') assert.equal(fs.existsSync(path.join(dir, name)), false, 'the staging name is removed');
+      });
     }
   }
+});
+
+test('#363 t7: the record\'s name is looked at the second time while the file read is still open; a failed write removes its staging name while the staged file is still open', () => {
+  // (While a descriptor is open, the file's identity cannot pass to a file made meanwhile.)
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const events = [];
+  let armed = false;
+  const recordFds = new Set();
+  const stagingFds = new Set();
+  patched({
+    openSync: (real) => (target, ...rest) => {
+      const fd = real(target, ...rest);
+      if (armed && target === file(dir)) recordFds.add(fd);
+      if (isStaging(target) && (rest[0] & fs.constants.O_CREAT)) stagingFds.add(fd);
+      return fd;
+    },
+    lstatSync: (real) => (target, ...rest) => { if (armed && target === file(dir)) events.push('look at the record'); if (isStaging(target)) events.push('look at the staging name'); return real(target, ...rest); },
+    closeSync: (real) => (fd) => { if (recordFds.delete(fd)) events.push('close the record'); if (stagingFds.delete(fd)) events.push('close the staged file'); return real(fd); },
+    unlinkSync: (real) => (target) => { if (isStaging(target)) events.push('remove the staging name'); return real(target); },
+  }, () => {
+    appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { armed = true; } });
+    const last = events.lastIndexOf('look at the record');
+    assert.ok(last > 0 && events.indexOf('close the record', events.indexOf('look at the record')) > last, events.join(' / '));
+    events.length = 0;
+    armed = false;
+    assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:02:00.000Z' }), { at: '2026-12-01T10:02:00.000Z', beforePublish: () => { throw Object.assign(new Error('refused'), { code: 'REFUSED' }); } }),
+      (error) => error.code === 'REFUSED');
+    const removed = events.indexOf('remove the staging name');
+    assert.ok(removed >= 0 && removed < events.indexOf('close the staged file'), events.join(' / '));
+  });
+  assert.deepEqual(fs.readdirSync(dir), [TRAINER_FILE]);
 });
 
 test('#363 t5: the new bytes are synced in the very file that becomes the record, before the last look', () => {

@@ -987,6 +987,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     refusing, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod,
+    // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
+    repaint: () => emit(),
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
@@ -1693,7 +1695,7 @@ export function mountLab({ doc = document, location = window.location, history =
     $('tab-mine').hidden = !state.presets.replay;
     if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
     if (entry.game && entry.hand && state.presets.replay) void controller.openHand(entry.game, entry.hand);
-    else render();
+    else controller.repaint();
   });
   return controller;
 }

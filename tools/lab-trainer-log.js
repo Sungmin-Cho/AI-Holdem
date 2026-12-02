@@ -142,7 +142,9 @@ const changed = (message, cause) => coded('TRAINER_CHANGED', message, cause);
 // The last look, right before the rename: the record is still what the row was added to. A missing file is still
 // missing; an existing one is still the very bytes read, and the file they were read from is the one its name stood
 // for before the read and after it, unwritten, with that one name (a file renamed into place or written in place once
-// the read had the old one open, a directory swapped under the read, a second name made meanwhile: all seen).
+// the read had the old one open, a directory swapped under the read, a second name made meanwhile: all seen). The
+// name is looked at the second time while the file read is still open, so that its identity cannot have passed to
+// another file meanwhile.
 function lastLook(root, current, limits) {
   let before;
   try { before = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
@@ -151,11 +153,13 @@ function lastLook(root, current, limits) {
     return;
   }
   let now;
-  try { now = readContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
+  let after;
+  let afterError = null;
+  const lookAgain = () => { try { after = nameNow(root); } catch (error) { afterError = error; } };
+  try { now = readContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes, whileOpen: lookAgain }); } catch (error) {
     throw changed('the record changed while the row was being added', error);
   }
-  let after;
-  try { after = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
+  if (afterError) throw changed('the record could not be looked at again', afterError);
   if (!before || !after || !sameFile(before, now.stat) || !sameFile(after, now.stat) || after.nlink !== 1 || !now.bytes.equals(current.bytes)) {
     throw changed('the record changed while the row was being added');
   }

@@ -98,7 +98,7 @@ function buildPage() {
  * in order: the first whose `match(pathname, init)` holds answers instead of the service (once, unless `keep`);
  * `answer` is { status, body }, 'throw' (the connection fails), or a function of the service's own answer.
  */
-async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '', faults: early = [] } = {}) {
+async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '', faults: early = [], waitPresets = true } = {}) {
   const server = await startDrillServer({ storeDir, token: TOKEN });
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.port}`;
@@ -179,7 +179,7 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '',
     settled: () => controller.settled(),
   });
   // The form is filled once the presets have arrived (after the paint that shows it).
-  await until(() => page.$('f-seated').children.length > 0, 'the presets arrived');
+  if (waitPresets) await until(() => page.$('f-seated').children.length > 0, 'the presets arrived');
   return page;
 }
 
@@ -903,6 +903,33 @@ test('#363 t6: a refused authorization takes a trainer grade, a question\'s fina
     await bounded(page.settled(), 'the queue is through');
     assert.deepEqual(page.sent.slice(before).filter((line) => !line.endsWith(' /api/heartbeat')), [], `${what}: nothing sent after the refusal`);
   }
+});
+
+test('#363 t7: a refusal heard while the page is first painted after the presets (the trainer tab picked meanwhile) leaves no record card on the page', async (t) => {
+  const presets = deferred();
+  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  page.click('tab-trainer');
+  // Heard as that paint puts the record's card into the view; the paints that follow fail (so none of them clears
+  // what that paint goes on to put in).
+  const lab = page.$('lab-view');
+  const proto = Object.getPrototypeOf(lab);
+  const own = proto.append;
+  t.after(() => { proto.append = own; });
+  let heard = false;
+  proto.append = function hearing(...nodes) {
+    if (!heard && nodes.some((node) => node?.classList?.contains?.('lab-history'))) { heard = true; failPaints(page, 50); page.controller.heard('FORBIDDEN'); }
+    return own.apply(this, nodes);
+  };
+  presets.resolve();
+  await until(() => heard, 'the refusal is heard as the card goes in');
+  await bounded(page.settled(), 'the queue is through');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  proto.append = own;
+  const cards = [...lab.querySelectorAll('.lab-history')].filter((card) => !card.hidden);
+  delete page.$('tab-spot').setAttribute;
+  const failed = page.paintErrors.splice(0).map((error) => error.message);
+  assert.ok(failed.length > 0 && failed.every((message) => message === 'paint failed'), failed.join(' / '));
+  assert.deepEqual([cards.length, page.controller.authLost()], [0, true]);
 });
 
 test('#363 after a refused authorization the trends\' card comes off, and nothing asks for them: not its old button, not another period', async (t) => {

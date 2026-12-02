@@ -1702,31 +1702,38 @@ test('#363 t5: an answer is said saved when its row is in the record and not sav
   assert.equal(trainerRows(store).length, 2);
 });
 
-test('#363 t6: an answer whose staged row is no longer the file written (its name taken by another file) is said not saved, and so on its replay', async (t) => {
-  const { store, service } = lab(t, { dealSeed: () => 7 });
-  const spot = await service.spot(RIVER, () => {});
-  const done = await solved(service, spot.spotId);
-  const ask = async () => (await service.deal({ solveId: done.solveId, side: 1 }, () => {})).question.questionId;
-  const [zeroth, first] = [await ask(), await ask()];
-  assert.equal((await service.answer({ questionId: zeroth, action: 0 }, () => {})).recorded, true);
-  const before = fs.readFileSync(training(store, 'lab-trainer.json'));
-  // Once the row's bytes are staged and synced, another file is renamed onto the staging name.
-  const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
-  const staging = () => fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('.lab-trainer.json.') && name.endsWith('.tmp'));
-  let taken = null;
-  const realSync = fs.fsyncSync;
-  fs.fsyncSync = (fd) => {
-    const out = realSync(fd);
-    const [name] = taken === null ? staging() : [];
-    if (name) { taken = name; fs.writeFileSync(training(store, 'other.part'), foreign); fs.renameSync(training(store, 'other.part'), training(store, name)); }
-    return out;
-  };
-  t.after(() => { fs.fsyncSync = realSync; });
-  const answered = await service.answer({ questionId: first, action: 0 }, () => {});
-  fs.fsyncSync = realSync;
-  assert.ok(taken, 'the staging name was taken');
-  assert.equal(answered.recorded, false);
-  assert.equal((await service.answer({ questionId: first, action: 0 }, () => {})).recorded, false, 'the replay says the same');
-  assert.ok(fs.readFileSync(training(store, 'lab-trainer.json')).equals(before), 'the record is as it was');
-  assert.ok(fs.readFileSync(training(store, taken)).equals(foreign), 'the file under the staging name is left as it is');
+test('#363 t7: an answer whose staged row is no longer exactly what was written (its name taken by another file, or the file written in place) is said not saved, and so on its replay', async (t) => {
+  for (const how of ['replaced', 'written in place']) {
+    const { store, service } = lab(t, { dealSeed: () => 7 });
+    const spot = await service.spot(RIVER, () => {});
+    const done = await solved(service, spot.spotId);
+    const ask = async () => (await service.deal({ solveId: done.solveId, side: 1 }, () => {})).question.questionId;
+    const [zeroth, first] = [await ask(), await ask()];
+    assert.equal((await service.answer({ questionId: zeroth, action: 0 }, () => {})).recorded, true, how);
+    const before = fs.readFileSync(training(store, 'lab-trainer.json'));
+    // Once the row's bytes are staged and synced, another file is renamed onto the staging name, or the old record's
+    // bytes are written into the staged file itself.
+    const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
+    const staging = () => fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('.lab-trainer.json.') && name.endsWith('.tmp'));
+    let taken = null;
+    const realSync = fs.fsyncSync;
+    fs.fsyncSync = (fd) => {
+      const out = realSync(fd);
+      const [name] = taken === null ? staging() : [];
+      if (name) {
+        taken = name;
+        if (how === 'replaced') { fs.writeFileSync(training(store, 'other.part'), foreign); fs.renameSync(training(store, 'other.part'), training(store, name)); }
+        else fs.writeFileSync(training(store, name), before);
+      }
+      return out;
+    };
+    t.after(() => { fs.fsyncSync = realSync; });
+    const answered = await service.answer({ questionId: first, action: 0 }, () => {});
+    fs.fsyncSync = realSync;
+    assert.ok(taken, `${how}: the staged file was changed`);
+    assert.equal(answered.recorded, false, how);
+    assert.equal((await service.answer({ questionId: first, action: 0 }, () => {})).recorded, false, `${how}: the replay says the same`);
+    assert.ok(fs.readFileSync(training(store, 'lab-trainer.json')).equals(before), `${how}: the record is as it was`);
+    if (how === 'replaced') assert.ok(fs.readFileSync(training(store, taken)).equals(foreign), 'the file under the staging name is left as it is');
+  }
 });
