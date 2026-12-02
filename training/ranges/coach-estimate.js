@@ -400,6 +400,14 @@ export function reweightRange(range, actions, { dead = [] } = {}) {
   }
   if (!(top > 0)) return null;
   for (const cls of Object.keys(weights)) weights[cls] /= top;
+  // One strength table per board: a street's actions share it (a raise war on one street used to rebuild it
+  // for every raise, about 2 ms each, #360).
+  const tables = new Map();
+  const tableOf = (board) => {
+    const key = board.join(',');
+    if (!tables.has(key)) tables.set(key, strengthTable(board, dead));
+    return tables.get(key);
+  };
   for (const action of actions) {
     if (!isObject(action) || !['check', 'call', 'raise'].includes(action.action)) return null;
     const board = action.board;
@@ -416,7 +424,7 @@ export function reweightRange(range, actions, { dead = [] } = {}) {
       if (action.action === 'raise' && !(action.amount > 0)) return null;
       if (action.action === 'call' && !(action.callAmount > 0)) return null;
     }
-    const next = applyAction(weights, read, strengthTable(board, dead));
+    const next = applyAction(weights, read, tableOf(board));
     if (!next) return null;
     weights = next;
   }

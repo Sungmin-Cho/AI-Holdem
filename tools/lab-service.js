@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
-import { replayDecisions, replaySpot } from '../training/solver/from-replay.js';
+import { replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
@@ -67,13 +67,15 @@ function translate(error) {
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
- * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does).
+ * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
+ * `yieldTurn()` resolves once the listener has had its turn).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
-  createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot } = {}) {
+  createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
+  yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }) } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys }
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -354,7 +356,15 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (!readHand) throw coded('NOT_FOUND');
       const dto = await readHand(gameId, handNo);
       open();
-      return { gameId, handNo, bigBlind: Number.isInteger(dto.replay?.blinds?.[1]) ? dto.replay.blinds[1] : null, decisions: replayDecisions(dto.replay, chartOf) };
+      // The list is worked out on the listener's thread, one decision at a time, with a turn for everything else
+      // between two (#360): a decision costs at most its own ranges and tree.
+      const decisions = [];
+      for (const row of replayDecisionRows(dto.replay, chartOf)) {
+        decisions.push(row);
+        await yieldTurn();
+        open();
+      }
+      return { gameId, handNo, bigBlind: Number.isInteger(dto.replay?.blinds?.[1]) ? dto.replay.blinds[1] : null, decisions };
     },
 
     /** The spot of one played decision, or why there is none. */

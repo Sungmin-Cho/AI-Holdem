@@ -610,6 +610,26 @@ test('a random record whose rows contradict themselves does not replay, whicheve
   assert.ok(edits > 5000, String(edits));
 });
 
+test('#360: the actions of one street share its strength table, however many raises the street took', () => {
+  // A raise war on the turn rebuilt the turn's strength table for every raise (about 2 ms each), and the river
+  // decision after it reweighted both ranges through all of them: most of a long hand's list. The table is a
+  // function of the board alone, so one per board serves every action on it; forty actions now cost about one.
+  const range = Object.fromEntries(['AA', 'KK', 'QQ', 'JJ', 'TT', '99', '88', 'AKs', 'AKo', 'AQs', 'KQs', 'JTs', 'T9s', '98s', '76s', 'A5s'].map((cls) => [cls, 1]));
+  const board = [12, 25, 38, 5];
+  const raise = (k) => ({ action: 'raise', board, potTotal: 300 + 200 * k, callAmount: k ? 100 : 0, amount: 100 + 100 * k });
+  const one = [raise(0)];
+  const many = Array.from({ length: 40 }, (_, k) => raise(k));
+  const median = (actions) => {
+    const runs = [];
+    for (let k = 0; k < 7; k += 1) { const started = performance.now(); assert.ok(reweightRange(range, actions)); runs.push(performance.now() - started); }
+    return runs.sort((a, b) => a - b)[3];
+  };
+  median(many);
+  const [single, forty] = [median(one), median(many)];
+  // 40 times the single action before; about once now. Eight leaves room for a slow shared runner.
+  assert.ok(forty < 8 * single, `forty actions took ${forty.toFixed(2)} ms, one took ${single.toFixed(2)} ms`);
+});
+
 test('listing the decisions of a long hand replays it once', async (t) => {
   // Deep stacks and minimum raises back and forth on the turn: a legal hand with far more decisions than the model follows.
   const raises = (first, count) => Array.from({ length: count }, (_, k) => ['raise', first + 100 * k]);
@@ -637,6 +657,6 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   for (let k = 0; k < 5; k += 1) decisionsOf(replay);
   const each = (performance.now() - started) / 5;
   // The count above is the claim. The time is a coarse guard against the quadratic replay coming back (it was seconds
-  // on a hand like this), loose enough for a slow shared runner: 27 ms on the author's machine, 300 ms on CI Windows.
+  // on a hand like this), loose enough for a slow shared runner: tens of ms on the author's machine, 300 ms on CI Windows.
   assert.ok(each < 2000, `one listing took ${each.toFixed(1)} ms`);
 });

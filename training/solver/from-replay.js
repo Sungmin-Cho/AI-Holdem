@@ -433,13 +433,19 @@ function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null) {
  * it (judged with the lightest tree). `chartOf` is read to build the ranges
  * the check needs; no range leaves this function. The hand's chips are
  * replayed once for the whole list (`trace.replays` counts, for the tests);
- * each eligible decision still builds its tree here, which the hand records
- * the replay library serves (256 KiB at most) keep to tens of milliseconds,
- * about 130 ms measured on a hand at that limit.
+ * each eligible decision still builds its tree here. On a hand at the replay
+ * library's size limit (256 KiB) the whole list took about 125 ms (#360), so a
+ * caller that must stay responsive takes the rows one at a time from
+ * `replayDecisionRows` (the first row carries the hand's one replay, every
+ * other one at most one decision's tree).
  */
-export function replayDecisions(replay, chartOf, { trace = null } = {}) {
-  if (!isObject(replay) || !Array.isArray(replay.actions)) return [];
-  const rows = [];
+export function replayDecisions(replay, chartOf, options) {
+  return [...replayDecisionRows(replay, chartOf, options)];
+}
+
+/** The rows of `replayDecisions`, one at a time. */
+export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
+  if (!isObject(replay) || !Array.isArray(replay.actions)) return;
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
   // The longest prefix that can be cut at all (a damaged last row does not cost the rows before it their one replay).
@@ -451,10 +457,9 @@ export function replayDecisions(replay, chartOf, { trace = null } = {}) {
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
     let result;
     try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { result = refuse('evidence'); }
-    rows.push({ decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
-      eligible: result.eligible, reason: result.eligible ? null : result.reason });
+    yield { decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
+      eligible: result.eligible, reason: result.eligible ? null : result.reason };
   }
-  return rows;
 }
 
 /**
