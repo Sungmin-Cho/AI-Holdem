@@ -95,7 +95,7 @@ test('#361: a lab content release in a real service holds the drill lock for the
 });
 
 const TRAINER_SAMPLES = 3;
-const TRAINER_BUDGET = studyBudget({ coldStarts: 1, warmCalls: 4 * TRAINER_SAMPLES + 10, extraMs: 60_000 });
+const TRAINER_BUDGET = studyBudget({ coldStarts: 1, warmCalls: 6 * TRAINER_SAMPLES + 14, extraMs: 60_000 });
 const TRAINER_BOUND = 2 * 1024 * 1024;
 
 test('#363: an answer recorded against a full trainer record in a real service: which bound cuts it, and how long the record takes inside the drill lock', { timeout: TRAINER_BUDGET }, async (t) => {
@@ -135,44 +135,61 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     assert.ok(Date.parse(last.at) >= started - 1000 && Date.parse(last.at) <= ended + 1000);
     return { doc, event: events.at(-1) };
   };
-  // A real row of this service, the pattern of both fixtures.
-  const pattern = (await answerOne()).doc.rows[0];
+  // A real row of this service, the pattern of both fixtures. Its answer is the first record write since the service
+  // started (reported, not judged).
+  const first = await answerOne();
+  const pattern = first.doc.rows[0];
   const document = (list, dropped = 0) => Buffer.from(JSON.stringify({ schemaVersion: 1, kind: 'lab-trainer', createdAt: pattern.at, dropped, lastDroppedAt: null, rows: list }));
-  // ① Fewer than 2,000 rows, a byte or so under the 2 MiB bound: the new row is cut for by bytes. (Rows padded to that
-  // size: the record keeps rows as they are, and what costs is their bytes.)
-  const nearBytes = () => {
-    const room = TRAINER_BOUND - Buffer.byteLength(JSON.stringify(pattern)) / 2;
-    // As many rows as fit under the bound unpadded, a few less (a real row's size depends on the question dealt, about
-    // 1.1 KB: some 1,900 rows), and never 2,000: the rows bound must not be the one that cuts.
-    const count = Math.min(1990, Math.floor(room / (Buffer.byteLength(JSON.stringify({ ...pattern, pad: '' })) + 1)) - 8);
-    const base = document(Array.from({ length: count }, () => ({ ...pattern, pad: '' }))).length;
-    const each = Math.floor((room - base) / count);
-    const list = Array.from({ length: count }, () => ({ ...pattern, pad: 'x'.repeat(each) }));
-    list[0].pad += 'x'.repeat(Math.floor(room - document(list).length));
-    return list;
+  const rowBytes = Buffer.byteLength(JSON.stringify(pattern));
+  // ① Rows of this service as they are, as many as fit under the 2 MiB bound (a real row is about 1.1 KB: some 1,900
+  // rows, never 2,000): the next row is cut for by bytes.
+  const nearBytes = () => Array.from({ length: Math.floor((TRAINER_BOUND - document([]).length) / (rowBytes + 1)) }, () => structuredClone(pattern));
+  // ② Exactly 2,000 valid rows, under the byte bound by more than two rows: half of them this service's, half of them
+  // rows another build's rules could have written (no chart list: a format-valid row of other rules, counted as such).
+  // 2,000 rows of this service's alone would pass 2 MiB first.
+  const fullRows = () => Array.from({ length: 2000 }, (_, k) => (k % 2 ? structuredClone(pattern) : { ...structuredClone(pattern), versions: { ...pattern.versions, charts: [], rules: 'another' } }));
+  const history = async () => {
+    const started = performance.now();
+    const answer = await call('POST', '/api/lab/trainer-history', { period: 'all' });
+    return { answer, ms: performance.now() - started };
   };
-  // ② Exactly 2,000 small rows, well under the byte bound: the new row is cut for by rows.
-  const fullRows = () => { const { versions: _v, ...small } = pattern; return Array.from({ length: 2000 }, () => ({ ...small })); };
   const measured = { bytes: [], rows: [] };
+  const reads = [];
   for (const [name, make] of [['bytes', nearBytes], ['rows', fullRows]]) {
     for (let k = 0; k < TRAINER_SAMPLES; k += 1) {
       // A fixture of its own for every sample.
       const list = make();
       const before = document(list, 5);
-      if (name === 'bytes') assert.ok(list.length < 2000 && before.length <= TRAINER_BOUND && before.length > TRAINER_BOUND - Buffer.byteLength(JSON.stringify(pattern)), `${before.length} bytes, ${list.length} rows`);
-      else assert.ok(list.length === 2000 && before.length < TRAINER_BOUND - 2 * Buffer.byteLength(JSON.stringify(pattern)), `${before.length} bytes`);
+      if (name === 'bytes') assert.ok(list.length < 2000 && before.length <= TRAINER_BOUND && before.length + rowBytes + 1 > TRAINER_BOUND, `${before.length} bytes, ${list.length} rows`);
+      else assert.ok(list.length === 2000 && before.length < TRAINER_BOUND - 2 * rowBytes, `${before.length} bytes`);
       fs.writeFileSync(file, before);
+      // Every row of the fixture is one the record reads as a row (none skipped as malformed), as the service says.
+      const read = await history();
+      assert.equal(read.answer.status, 200, JSON.stringify(read.answer));
+      assert.deepEqual([read.answer.available, read.answer.retention.kept, read.answer.retention.skippedRows, read.answer.totals.answers], [true, list.length, 0, list.length]);
+      if (name === 'rows') assert.equal(read.answer.totals.excluded.otherVersion >= 1000, true);
+      reads.push(Math.round(read.ms));
       const { doc, event } = await answerOne();
       if (name === 'bytes') assert.ok(doc.rows.length < list.length + 1 && doc.dropped > 5 && fs.statSync(file).size <= TRAINER_BOUND, `${doc.rows.length} rows kept, ${doc.dropped} dropped`);
       else assert.deepEqual([doc.rows.length, doc.dropped], [2000, 6]);
       measured[name].push({ trainerMs: event.trainerMs, heldMs: event.heldMs, proofMs: event.proofMs, bytes: before.length, rows: list.length });
     }
   }
+  // A damaged file a little under the read bound: kept aside byte for byte, and a new record started (reported).
+  const damaged = Buffer.alloc(4 * 1024 * 1024 - 4096, 0x7b);
+  fs.writeFileSync(file, damaged);
+  const recovery = await answerOne();
+  assert.deepEqual([recovery.doc.rows.length, recovery.doc.dropped], [1, 0]);
+  const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('lab-trainer.corrupt-'));
+  assert.equal(kept.length, 1);
+  assert.ok(fs.readFileSync(path.join(path.dirname(file), kept[0])).equals(damaged));
   const line = (name) => `${name}: ${measured[name].map((m) => `trainer ${m.trainerMs} ms (held ${m.heldMs}, proof ${m.proofMs}; ${m.rows} rows, ${m.bytes} bytes)`).join(' | ')}`;
-  t.diagnostic(`#363 ${process.platform} node ${process.versions.node}: ${line('bytes')} || ${line('rows')}`);
-  // The bound the design set: the record's whole share of an answer's hold (read, check, cut, write, publish).
+  t.diagnostic(`#363 ${process.platform} node ${process.versions.node}: ${line('bytes')} || ${line('rows')}`
+    + ` || first write after the start ${first.event.trainerMs} ms || a damaged ${damaged.length}-byte file kept aside ${recovery.event.trainerMs} ms`
+    + ` || trends of the full record read and summed up (whole request) ${reads.join(', ')} ms`);
+  // The bound the design set, for every answer measured: the record's whole share of its hold (read, check, cut,
+  // write, publish).
   for (const name of ['bytes', 'rows']) {
-    const sorted = measured[name].map((m) => m.trainerMs).sort((a, b) => a - b);
-    assert.ok(sorted[Math.floor(sorted.length / 2)] <= 150, `${name}: median trainerMs ${sorted.join(', ')}`);
+    for (const m of measured[name]) assert.ok(m.trainerMs <= 150, `${name}: trainerMs ${measured[name].map((each) => each.trainerMs).join(', ')}`);
   }
 });

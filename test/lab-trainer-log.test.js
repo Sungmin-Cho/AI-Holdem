@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { LAB_TRAINER_RULES, TRAINER_FILE, TRAINER_LIMITS, TRAINER_PERIODS, TRAINER_ACTION_LIMIT, TRAINER_SCHEMA_VERSION,
   appendTrainerRow, classifyRow, readTrainerLog, summarizeTrainer, trainerRow } from '../tools/lab-trainer-log.js';
@@ -127,6 +128,92 @@ test('#363 reading, five ways; a newer or unreadable file is never written over;
   assert.deepEqual(TRAINER_PERIODS, ['7d', '30d', 'all']);
 });
 
+test('#363 a damaged byte is damage: strict UTF-8, and the bytes found corrupt are the bytes kept', () => {
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const good = fs.readFileSync(file(dir));
+  // One byte inside a quoted field turned into 0xff: still JSON once read loosely, not UTF-8.
+  const damaged = Buffer.from(good);
+  damaged[good.indexOf(Buffer.from('"BTN"')) + 1] = 0xff;
+  fs.writeFileSync(file(dir), damaged);
+  assert.deepEqual(readTrainerLog(dir), { status: 'corrupt', code: 'BAD_JSON' });
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.ok(fs.readFileSync(path.join(dir, 'lab-trainer.corrupt-2026-12-01T10-01-00-000Z.json')).equals(damaged), 'kept as found, 0xff and all');
+  assert.deepEqual(readTrainerLog(dir).doc.rows, [row({ at: '2026-12-01T10:01:00.000Z' })]);
+});
+
+test('#363 a file that changes between the read and the write is never written over: absent, good or corrupt', () => {
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  // Absent when read; a file put there before the row is published (create-only).
+  const absent = root();
+  assert.throws(() => appendTrainerRow(absent, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => fs.writeFileSync(file(absent), newer) }),
+    (error) => error.code === 'TRAINER_CHANGED');
+  assert.ok(fs.readFileSync(file(absent)).equals(newer));
+  // Good when read; replaced (a restore of a newer build's file) before the row is published.
+  const good = root();
+  appendTrainerRow(good, row(), at('2026-12-01T10:00:00.000Z'));
+  assert.throws(() => appendTrainerRow(good, row(), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => fs.writeFileSync(file(good), newer) }),
+    (error) => error.code === 'TRAINER_CHANGED');
+  assert.ok(fs.readFileSync(file(good)).equals(newer));
+  // Good when read, then removed: nothing is made in its place.
+  const gone = root();
+  appendTrainerRow(gone, row(), at('2026-12-01T10:00:00.000Z'));
+  assert.throws(() => appendTrainerRow(gone, row(), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => fs.rmSync(file(gone)) }),
+    (error) => error.code === 'TRAINER_CHANGED');
+  assert.equal(fs.existsSync(file(gone)), false);
+  // Corrupt when read: those bytes are kept aside; the file put there since is left as it is.
+  const corrupt = root();
+  const broken = Buffer.from('{"schemaVersion":1,');
+  fs.writeFileSync(file(corrupt), broken);
+  assert.throws(() => appendTrainerRow(corrupt, row(), { at: '2026-12-01T10:02:00.000Z', beforePublish: () => fs.writeFileSync(file(corrupt), newer) }),
+    (error) => error.code === 'TRAINER_CHANGED');
+  assert.ok(fs.readFileSync(path.join(corrupt, 'lab-trainer.corrupt-2026-12-01T10-02-00-000Z.json')).equals(broken));
+  assert.ok(fs.readFileSync(file(corrupt)).equals(newer));
+  // Unchanged: written as usual (the control).
+  const control = root();
+  appendTrainerRow(control, row(), at('2026-12-01T10:00:00.000Z'));
+  let called = 0;
+  appendTrainerRow(control, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { called += 1; } });
+  assert.deepEqual([called, readTrainerLog(control).doc.rows.length], [1, 2]);
+});
+
+test('#363 a directory or a link in the file\'s place is not read and not written over', (t) => {
+  const dir = root();
+  fs.mkdirSync(file(dir));
+  assert.equal(readTrainerLog(dir).status, 'unavailable');
+  assert.throws(() => appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE');
+  assert.ok(fs.statSync(file(dir)).isDirectory());
+  const linked = root();
+  const target = path.join(path.dirname(linked), 'elsewhere.json');
+  fs.writeFileSync(target, JSON.stringify({ schemaVersion: 1, kind: 'lab-trainer', createdAt: '2026-12-01T10:00:00.000Z', dropped: 0, lastDroppedAt: null, rows: [] }));
+  const before = fs.readFileSync(target);
+  try { fs.symlinkSync(target, file(linked)); } catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EACCES') { t.diagnostic(`symlink not allowed here (${error.code}); the directory case stands`); return; }
+    throw error;
+  }
+  assert.equal(readTrainerLog(linked).status, 'unavailable');
+  assert.throws(() => appendTrainerRow(linked, row(), at('2026-12-01T10:00:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE');
+  assert.ok(fs.readFileSync(target).equals(before));
+  assert.ok(fs.lstatSync(file(linked)).isSymbolicLink());
+});
+
+test('#363 the last row dropped is the last with a time: rows without one are passed over', () => {
+  const dir = root();
+  const limits = { ...TRAINER_LIMITS, rows: 2 };
+  // A file whose first rows (malformed, kept as they are) have no usable time.
+  const doc = { schemaVersion: 1, kind: 'lab-trainer', createdAt: '2026-12-01T09:00:00.000Z', dropped: 3, lastDroppedAt: '2026-11-30T10:00:00.000Z',
+    rows: [row({ at: '2026-12-01T09:30:00.000Z' }), { at: 'bad-date' }, { at: 7 }, row({ at: '2026-12-01T09:50:00.000Z' })] };
+  fs.writeFileSync(file(dir), JSON.stringify(doc));
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:00:00.000Z' }), { at: '2026-12-01T10:00:00.000Z', limits });
+  const read = readTrainerLog(dir, { limits }).doc;
+  assert.deepEqual([read.dropped, read.lastDroppedAt, read.rows.map((each) => each.at)], [6, '2026-12-01T09:30:00.000Z', ['2026-12-01T09:50:00.000Z', '2026-12-01T10:00:00.000Z']]);
+  // None of the rows dropped has a time: what the file said before stands.
+  const plainDir = root();
+  fs.writeFileSync(file(plainDir), JSON.stringify({ ...doc, rows: [{ at: 'bad-date' }, row({ at: '2026-12-01T09:50:00.000Z' })] }));
+  appendTrainerRow(plainDir, row({ at: '2026-12-01T10:00:00.000Z' }), { at: '2026-12-01T10:00:00.000Z', limits });
+  assert.equal(readTrainerLog(plainDir, { limits }).doc.lastDroppedAt, '2026-11-30T10:00:00.000Z');
+});
+
 // ---- a row ---------------------------------------------------------------------------------------------------------
 
 test('#363 a row is an allow-listed projection: the spot\'s kind, its versions, the question\'s own hand and the grade, with the unrounded gap', () => {
@@ -172,6 +259,13 @@ test('#363 a row these rules could not have written is skipped and counted as su
     'not comparable with a frequency': row({ answer: { frequency: 0.2 }, grade: { comparable: false, reason: 'action-not-supported', alternatives: null, gapShare: null } }),
     'a hand outside the ranges': row({ grade: { outside: true } }),
     'an action past what a node offers': row({ answer: { action: TRAINER_ACTION_LIMIT } }),
+    'an action past what this tree\'s nodes offer': row({ spot: { tree: 'light' }, versions: { tree: normalizeTreeConfig(TREE_PRESETS.light) }, answer: { action: 4 }, grade: { alternatives: 2 } }),
+    'more alternatives than this tree\'s nodes offer': row({ spot: { tree: 'light' }, versions: { tree: normalizeTreeConfig(TREE_PRESETS.light) }, grade: { alternatives: 5 } }),
+    'a tree setting of the wrong type': row({ versions: { tree: { bet: 'bad-type' } } }),
+    'a tree with a key of its own': row({ versions: { tree: { invalidKey: 'x' } } }),
+    'a tree with no bet size': row({ versions: { tree: { ...normalizeTreeConfig(TREE_PRESETS.standard), bet: [] } } }),
+    'a river solve with no turn line': row({ spot: { lines: [{ street: 'flop', line: 'xx' }] } }),
+    'a flop solve': row({ spot: { street: 'flop', lines: [] }, question: { street: 'flop' } }),
     'a class that is not the hand\'s': row({ question: { cls: 'AA' } }),
     'rules that are not a string': row({ versions: { rules: 1 } }),
     'empty rules': row({ versions: { rules: '' } }),
@@ -187,6 +281,14 @@ test('#363 a row these rules could not have written is skipped and counted as su
   const counting = { chart: (key) => { looked += 1; return labChart(key); } };
   assert.equal(classifyRow(row({ versions: { rules: '0' }, spot: { lines: [{ street: 'flop', line: 'xx' }, { street: 'turn', line: 'retired-line' }] } }), counting), 'otherVersion');
   assert.equal(looked, 0);
+  // But the format is the format whatever the rules: a malformed tree or no line before the street is skipped.
+  for (const malformed of [row({ versions: { rules: '0', tree: { bet: 'bad-type' } } }), row({ versions: { rules: '0' }, spot: { lines: [] } })]) assert.equal(classifyRow(malformed, counting), 'skip');
+  assert.equal(looked, 0);
+  // An action is an index in its node's menu, which may hold actions the solve does not support: a real answer can
+  // have an index as large as (or larger than) the count of supported actions.
+  assert.equal(classifyRow(row({ answer: { action: 2, kind: 'bet' }, grade: { alternatives: 2 } }), current), 'comparable');
+  assert.equal(classifyRow(row({ spot: { tree: 'big' }, versions: { tree: normalizeTreeConfig(TREE_PRESETS.big) }, answer: { action: 3 }, grade: { alternatives: 3 } }), current), 'comparable');
+  assert.equal(classifyRow(row({ spot: { tree: 'big' }, versions: { tree: normalizeTreeConfig(TREE_PRESETS.big) }, answer: { action: 4 }, grade: { alternatives: 5 } }), current), 'comparable');
   // What is fine: a turn solve's river question, a legitimate flop line, a defaults-only edit (not edited).
   assert.equal(classifyRow(row({ spot: { street: 'turn', lines: [{ street: 'flop', line: 'bet75-call' }] } }), current), 'comparable');
   // Summed next to good ones: the totals, the in/out-of-position split and the close share are exact.
@@ -254,10 +356,43 @@ test('#363 the trends: local days, the period\'s bounds, the fixed tables, total
   }
 });
 
+test('#363 a clock set back: `all` is everything kept, the other periods their days, and nothing breaks the day table', () => {
+  const local = (y, m, d, h = 12) => new Date(y, m - 1, d, h).toISOString();
+  const rows = [row({ at: local(2026, 12, 10) }), row({ at: local(2026, 12, 7) })];
+  const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: rows[0].at, dropped: 0, lastDroppedAt: null, rows } };
+  const now = new Date(2026, 11, 8, 9).getTime();
+  const all = summarizeTrainer(read, { now, period: 'all', current });
+  assert.deepEqual([all.totals.answers, all.metrics.answers, all.retention.kept, all.byDay.reduce((sum, day) => sum + day.answers, 0)], [2, 2, 2, 1]);
+  assert.equal(all.byKind.reduce((sum, each) => sum + each.answers, 0), 2);
+  for (const period of ['7d', '30d']) assert.equal(summarizeTrainer(read, { now, period, current }).totals.answers, 1, period);
+});
+
+test('#363 a day whose midnight is skipped (a clock change at 00:00) still starts the period: no answer of its first hour is lost', (t) => {
+  const was = process.env.TZ;
+  process.env.TZ = 'America/Santiago';
+  try {
+    // Chile moved its clocks from 00:00 to 01:00 on 2024-09-08. If this runtime cannot take the zone, there is nothing
+    // to show here (the rule itself is exercised by every other period test).
+    if (new Date(2024, 8, 8).getHours() !== 1 || new Date(2024, 8, 2).getHours() !== 0) { t.skip('the America/Santiago zone is not available to this runtime'); return; }
+    const now = new Date(2024, 8, 8, 12).getTime();
+    const first = new Date(2024, 8, 2, 0, 30).toISOString();   // the first half hour of the seventh day back
+    const today = new Date(2024, 8, 8, 1, 30).toISOString();   // today's first half hour (it starts at 01:00)
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: first, dropped: 0, lastDroppedAt: null, rows: [row({ at: first }), row({ at: today })] } };
+    const week = summarizeTrainer(read, { now, period: '7d', current });
+    assert.equal(week.totals.answers, 2);
+    assert.deepEqual([week.byDay[0].date, week.byDay[0].answers, week.byDay[6].date, week.byDay[6].answers], ['2024-09-02', 1, '2024-09-08', 1]);
+    // The same the other way: 2025-04-06 had 23:00–24:00 twice; its day is one day, and today's table ends with it.
+    const autumn = summarizeTrainer({ status: 'ok', doc: { ...read.doc, rows: [row({ at: new Date(2025, 3, 6, 0, 30).toISOString() })] } }, { now: new Date(2025, 3, 6, 12).getTime(), period: '7d', current });
+    assert.deepEqual([autumn.totals.answers, autumn.byDay.at(-1).date, autumn.byDay.at(-1).answers, autumn.byDay[0].date], [1, '2025-04-06', 1, '2025-03-31']);
+  } finally {
+    if (was === undefined) delete process.env.TZ; else process.env.TZ = was;
+  }
+});
+
 // ---- the boundary ------------------------------------------------------------------------------------------------------
 
 test('#363 only the lab service reads or writes the record: the module is imported there alone, the file named nowhere else, no ledger knows it', async () => {
-  const repo = new URL('..', import.meta.url).pathname;
+  const repo = fileURLToPath(new URL('..', import.meta.url));
   const sources = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

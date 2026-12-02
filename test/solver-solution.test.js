@@ -425,4 +425,9 @@ test('#363: a grade keeps its unrounded share for the trainer record, and its ba
   }
   // Not comparable: no share at all.
   assert.equal(Object.hasOwn(solved.solution.grade([1], { side: 1, hand: ['Ah', 'As'], action: 1 }), 'exact'), false);
+  // Just past the "close" bound: shown as 0.01, kept (and banded) as what it is.
+  const edge = solveSpot(RIVER, 350).solution.grade([0], { side: 1, hand: ['Ac', 'As'], action: 1, converged: true });
+  assert.equal(edge.gapShare, 0.01);
+  assert.ok(edge.exact.gapShare > DISPLAY_BANDS.close && edge.exact.gapShare < 0.0101, `${edge.exact.gapShare}`);
+  assert.equal(edge.band, 'clear');
 });

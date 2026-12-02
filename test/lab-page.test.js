@@ -575,19 +575,28 @@ test('#363 the trainer record on the page: its card on the trainer tab with or w
   await until(() => page.view().includes('고른 행동'), 'its feedback');
   assert.deepEqual([page.has('.lab-unrecorded'), rows(), page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, 1, true, false]);
   assert.ok(page.view().includes('별개의 집계'), 'where the answer went is said');
+  assert.deepEqual([page.shown('help-trainer-log'), page.shown('help-trainer-none')], [true, false], 'the help says this service keeps answers');
   load().click();
   await until(() => card()?.textContent.includes('남아 있는 답 1개'), 'the record holds the answer');
-  // A row the service could not keep is said under the feedback.
-  page.faults.push({ match: (p) => p === '/api/lab/answer', answer: (body) => ({ ...body, recorded: false }) });
+  // A record the service cannot write to (a newer build's file, put there by a restore): the service says the row was
+  // not kept, the page says so under the feedback (and does not say it was kept), and the record's card says why it
+  // cannot be read.
+  const file = path.join(page.storeDir, '.training', 'lab-trainer.json');
+  const newer = JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: [] });
+  fs.writeFileSync(file, newer);
   page.clickIn('lab-view', '다음 문제');
   await until(() => choices().length > 1 && !choices()[0].disabled, 'the next question');
   choices()[0].click();
   await until(() => page.has('.lab-unrecorded'), 'the notice');
-  // Leaving the page takes the trends off with the rest.
+  assert.equal(page.view().includes('별개의 집계'), false, 'nothing says this answer was kept');
+  assert.equal(fs.readFileSync(file, 'utf8'), newer, 'the newer file is left as it was');
   load().click();
-  await until(() => card()?.textContent.includes('남아 있는 답 2개'), 'loaded again');
+  await until(() => page.has('.lab-history-unavailable'), 'the reason the record cannot be read');
+  assert.match(card().textContent, /기록을 읽을 수 없습니다/);
+  assert.equal(card().textContent.includes('남아 있는 답'), false);
+  // Leaving the page takes the trends off with the rest.
   page.doc.defaultView.fire('pagehide', { persisted: true });
-  assert.equal(page.view().includes('남아 있는 답'), false);
+  assert.equal(page.view().includes('기록을 읽을 수 없습니다'), false);
 });
 
 test('#363 an older service that keeps no record: no card, and the answer is graded by the old route', async (t) => {
@@ -604,6 +613,7 @@ test('#363 an older service that keeps no record: no card, and the answer is gra
   await until(() => page.view().includes('고른 행동'), 'its feedback');
   assert.deepEqual([page.has('.lab-history'), page.sent.includes('POST /api/lab/grade'), page.sent.includes('POST /api/lab/answer')], [false, true, false]);
   assert.ok(page.view().includes('저장하지 않습니다'));
+  assert.deepEqual([page.shown('help-trainer-log'), page.shown('help-trainer-none')], [false, true], 'the help says this service keeps nothing');
   assert.equal(fs.existsSync(path.join(page.storeDir, '.training', 'lab-trainer.json')), false);
 });
 

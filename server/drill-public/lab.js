@@ -8,7 +8,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
-  LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, TRAINER_PERIOD_LABELS, trainerHistoryView } from './lab-format.js';
+  LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -517,7 +517,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       try {
         // Its question must still be the one on screen, unanswered, of the solve that stands there.
-        if (state.question !== question || state.feedback || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
+        // (A click queued while an earlier one was on its way finds the question closed if that one was refused for good.)
+        if (state.question !== question || state.feedback || state.questionClosed || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
         const logged = typeof question.questionId === 'string' && state.presets?.trainerLog === true;
         const graded = logged
           ? await content('/api/lab/answer', { questionId: question.questionId, action: index }, () => answer(index),
@@ -526,7 +527,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
             hand: question.hand, action: index }, () => answer(index), () => state.question === question && !state.feedback);
         if (!graded || state.question !== question) return;
         // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
-        if (graded.refused) { state.questionClosed = graded.refused; return; }
+        // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
+        if (graded.refused) { Object.assign(state, { questionClosed: graded.refused, retryContent: null, readError: null }); return; }
         state.feedback = graded.grade;
         state.recorded = logged ? graded.recorded !== false : null;
         state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
@@ -874,8 +876,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           return;
         }
         if (gen !== historyGen || state.mode !== 'trainer' || state.veiled || state.locked || state.historyPeriod !== period) return;
+        // Bound to the period it was asked for (an unreadable record's answer names no period of its own).
         const { ok: _ok, ...summary } = answer;
-        state.history = summary;
+        state.history = { ...summary, period };
         // They came through the gate just now (installed first: the minute is theirs).
         opened();
       } finally {
@@ -1365,6 +1368,9 @@ export function mountLab({ doc = document, location = window.location, history =
     $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
     $('solve-more').disabled = state.busy;
     $('solve-recheck').hidden = !state.stalled || controller.authLost();
+    // The help says what this service does with trainer answers (an older service, still running, keeps none).
+    const keeps = state.presets?.trainerLog === true;
+    for (const [id, shown] of [['help-trainer-log', keeps], ['help-trainer-none', !keeps]]) { const node = doc.getElementById(id); if (node) node.hidden = !shown; }
     $('occupied-replace').disabled = state.busy;
     $('occupied').hidden = !state.occupied;
     // Played hand: its decisions.
@@ -1464,8 +1470,10 @@ export function mountLab({ doc = document, location = window.location, history =
         const node = el('div', null, 'lab-node');
         renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,
           select: (cls) => controller.selectFeedback(cls), key: 'feedback' });
-        lab.append(node, next(), el('p', sessionSummary(state.results), 'ui-caption'),
-          el('p', `${LAB_SAMPLING_KO} ${state.presets?.trainerLog === true ? LAB_TRAINER_SAVED_KO : LAB_SESSION_ONLY_KO}`, 'ui-caption'));
+        // What happened to this answer, as the service said: kept, not kept (the banner above says so), or a service
+        // that keeps nothing.
+        const kept = state.recorded === true ? LAB_TRAINER_SAVED_KO : state.recorded === false || state.presets?.trainerLog === true ? LAB_WINDOW_ONLY_KO : LAB_SESSION_ONLY_KO;
+        lab.append(node, next(), el('p', sessionSummary(state.results), 'ui-caption'), el('p', `${LAB_SAMPLING_KO} ${kept}`, 'ui-caption'));
       }
       if (records) lab.append(historyCard());
       return;

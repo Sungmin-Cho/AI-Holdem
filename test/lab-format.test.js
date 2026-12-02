@@ -2655,3 +2655,51 @@ test('#364: a refused submit on a tab that has nothing to show reads it again by
   assert.equal(g.posts('/api/lab/node').length, reads + 1);
   assert.equal(g.state.node?.tag, '');
 });
+
+test('#363: a click queued behind an answer that is refused for good is not sent; a retry the question had goes with it', async () => {
+  // An answer on its way; a new spot is asked for (and fails), which lets the choices be pressed again; a second click
+  // waits behind the first. The first is refused for good: the second is not sent.
+  const held = deferred();
+  let first = true;
+  let busy = false;
+  const h = await solvedPage(recording({
+    '/api/lab/answer': async () => { if (first) { first = false; await held.promise; return { ok: false, code: 'LAB_ANSWERED' }; } return { ok: true, grade: graded({ action: 2 }), recorded: true, solve: done }; },
+    '/api/lab/spot': () => (busy ? { ok: false, code: 'LAB_BUSY' } : SPOT) }), 'trainer');
+  busy = true;
+  assert.ok(h.state.question);
+  const one = h.controller.answer(1);
+  await flush();
+  const building = h.controller.build({ seated: 6 });
+  await flush();
+  const two = h.controller.answer(2);
+  held.resolve();
+  await Promise.all([one, building, two]);
+  await h.controller.settled();
+  assert.equal(h.posts('/api/lab/answer').length, 1, `the queued click found its question closed: ${JSON.stringify(h.requests.map((r) => [r.path, r.body]))} ${JSON.stringify([h.state.question && 'q', h.state.mode, h.state.grading])}`);
+  assert.deepEqual([h.state.questionClosed, h.state.feedback], ['LAB_ANSWERED', null]);
+  // A busy service first (a retry on offer), then the question is gone: the retry goes with the question.
+  let reply = () => ({ ok: false, code: 'LOCKED' });
+  const g = await solvedPage(recording({ '/api/lab/answer': () => reply() }), 'trainer');
+  await g.controller.answer(1);
+  assert.deepEqual([g.state.readError, Boolean(g.state.retryContent)], ['LOCKED', true]);
+  reply = () => ({ ok: false, code: 'LAB_QUESTION_GONE' });
+  await g.controller.answer(1);
+  await g.controller.settled();
+  assert.deepEqual([g.state.questionClosed, g.state.readError, g.state.retryContent], ['LAB_QUESTION_GONE', null, null]);
+  const asked = g.posts('/api/lab/answer').length;
+  g.controller.retryRead();
+  await g.controller.settled();
+  assert.equal(g.posts('/api/lab/answer').length, asked);
+});
+
+test('#363: a record that cannot be read is said for the period asked about (its answer names no period of its own)', async () => {
+  for (const reason of ['newer', 'corrupt', 'unavailable']) {
+    const h = harness(recording({ '/api/lab/trainer-history': () => ({ ok: true, available: false, reason }) }));
+    await h.controller.start();
+    await h.controller.setMode('trainer');
+    await h.controller.setHistoryPeriod('30d');
+    await h.controller.settled();
+    assert.deepEqual(h.state.history, { available: false, reason, period: '30d' }, reason);
+    assert.equal(trainerHistoryView(h.state.history).unavailable.length > 0, true);
+  }
+});

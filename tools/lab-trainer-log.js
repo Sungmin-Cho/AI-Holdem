@@ -57,23 +57,31 @@ function documentOk(doc) {
     && doc.kind === KIND && isoOk(doc.createdAt) && int(doc.dropped, 0) && (doc.lastDroppedAt === null || isoOk(doc.lastDroppedAt)) && Array.isArray(doc.rows);
 }
 
-/**
- * The file as it is, one of five ways: `absent`; `ok` (with `doc`); `newer` (a later format, never read as this one);
- * `corrupt` (read within the bound, but not JSON or not this shape); `unavailable` (too large, an unsafe path, an
- * input error). Reading changes nothing. No copy is kept between calls: every caller sees the bytes on disk.
- */
-export function readTrainerLog(root, { limits = TRAINER_LIMITS } = {}) {
+// The file's bytes and what they are (the bytes go with every outcome that has them: a corrupt file is kept as it was
+// read, and a write first makes sure the file is still those bytes).
+function readRaw(root, limits) {
   let bytes;
   try { bytes = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
     if (error?.code === 'ENOENT') return { status: 'absent' };
     return { status: 'unavailable', code: typeof error?.code === 'string' ? error.code : 'READ_FAILED' };
   }
   let doc;
-  try { doc = JSON.parse(bytes.toString('utf8')); } catch { return { status: 'corrupt', code: 'BAD_JSON' }; }
+  // Strict UTF-8: a damaged byte is not read as U+FFFD (which a rewrite would then make permanent).
+  try { doc = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); } catch { return { status: 'corrupt', code: 'BAD_JSON', bytes }; }
   // The version before anything else: a later format is left to the build that knows it.
-  if (plain(doc) && typeof doc.schemaVersion === 'number' && doc.schemaVersion > TRAINER_SCHEMA_VERSION) return { status: 'newer' };
-  if (!documentOk(doc)) return { status: 'corrupt', code: 'BAD_SHAPE' };
-  return { status: 'ok', doc };
+  if (plain(doc) && typeof doc.schemaVersion === 'number' && doc.schemaVersion > TRAINER_SCHEMA_VERSION) return { status: 'newer', bytes };
+  if (!documentOk(doc)) return { status: 'corrupt', code: 'BAD_SHAPE', bytes };
+  return { status: 'ok', doc, bytes };
+}
+
+/**
+ * The file as it is, one of five ways: `absent`; `ok` (with `doc`); `newer` (a later format, never read as this one);
+ * `corrupt` (read within the bound, but not UTF-8 JSON or not this shape); `unavailable` (too large, an unsafe path,
+ * an input error). Reading changes nothing. No copy is kept between calls: every caller sees the bytes on disk.
+ */
+export function readTrainerLog(root, { limits = TRAINER_LIMITS } = {}) {
+  const { bytes: _bytes, ...read } = readRaw(root, limits);
+  return read;
 }
 
 const fresh = (at) => ({ schemaVersion: TRAINER_SCHEMA_VERSION, kind: KIND, createdAt: at, dropped: 0, lastDroppedAt: null, rows: [] });
@@ -85,10 +93,11 @@ function bounded(doc, limits) {
   const n = texts.length;
   const suffix = new Array(n + 1).fill(0);
   for (let i = n - 1; i >= 0; i -= 1) suffix[i] = suffix[i + 1] + Buffer.byteLength(texts[i]);
-  const lastDropped = (start) => {
-    for (let i = start - 1; i >= 0; i -= 1) if (isoOk(doc.rows[i]?.at)) return doc.rows[i].at;
-    return doc.lastDroppedAt;
-  };
+  // The time of the last row with one among the first `start` rows (one pass: each cut tried is looked up, not searched).
+  const lastAt = new Array(n + 1);
+  lastAt[0] = doc.lastDroppedAt;
+  for (let i = 0; i < n; i += 1) lastAt[i + 1] = isoOk(doc.rows[i]?.at) ? doc.rows[i].at : lastAt[i];
+  const lastDropped = (start) => lastAt[start];
   const head = (start) => `{"schemaVersion":${TRAINER_SCHEMA_VERSION},"kind":"${KIND}","createdAt":${JSON.stringify(doc.createdAt)},`
     + `"dropped":${doc.dropped + start},"lastDroppedAt":${JSON.stringify(start ? lastDropped(start) : doc.lastDroppedAt)},"rows":[`;
   const size = (start) => Buffer.byteLength(head(start)) + suffix[start] + Math.max(0, n - start - 1) + 2;
@@ -98,28 +107,44 @@ function bounded(doc, limits) {
 }
 
 /**
- * Adds one row, in one atomic replacement (called inside the drill lock, the file's only writer). A missing file is
- * made; a corrupt one is first kept byte for byte under another name (never over an existing file) and a new one is
- * started — if it cannot be kept, nothing is written. A newer or unreadable file is never written over. Throws with a
- * code when the row is not recorded; returns what the file now holds.
+ * Adds one row, in one atomic publication (called inside the drill lock, which every write of the lab's takes). A
+ * missing file is made, and only if it is still missing (create-only); a corrupt one is first kept, as the very bytes
+ * that were found corrupt, under another name (never over an existing file) and a new one is started — if it cannot be
+ * kept, nothing is written. A newer or unreadable file is never written over. Just before an existing file is replaced
+ * it is read again: if it is no longer the bytes this row was added to (another process put a file there — a restore,
+ * a newer build), nothing is written. (What a process outside the drill lock does between that look and the rename
+ * itself is beyond any check; a restore is done with the study service stopped.) Throws with a code when the row is
+ * not recorded; returns what the file now holds. `beforePublish` is a test seam, called once the new bytes are ready.
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS } = {}) {
+export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, beforePublish } = {}) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
-  const current = readTrainerLog(root, { limits });
+  const current = readRaw(root, limits);
   let doc;
   if (current.status === 'ok') doc = current.doc;
   else if (current.status === 'absent') doc = fresh(at);
   else if (current.status === 'corrupt') {
     const preservedAs = `lab-trainer.corrupt-${at.replace(/[:.]/g, '-')}.json`;
-    try {
-      const bytes = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes });
-      writeContained(root, [preservedAs], bytes, { mode: 'create' });
-    } catch (error) { throw coded('TRAINER_PRESERVE_FAILED', 'the record is damaged and could not be kept aside', error); }
+    try { writeContained(root, [preservedAs], current.bytes, { mode: 'create' }); } catch (error) {
+      throw coded('TRAINER_PRESERVE_FAILED', 'the record is damaged and could not be kept aside', error);
+    }
     doc = fresh(at);
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
   const next = bounded({ ...doc, rows: [...doc.rows, row] }, limits);
-  writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace' });
+  beforePublish?.();
+  if (current.status === 'absent') {
+    try { writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'create' }); } catch (error) {
+      if (error?.code === 'EXISTS') throw coded('TRAINER_CHANGED', 'a record appeared while the row was being added', error);
+      throw error;
+    }
+  } else {
+    let now;
+    try { now = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
+      throw coded('TRAINER_CHANGED', 'the record changed while the row was being added', error);
+    }
+    if (!now.equals(current.bytes)) throw coded('TRAINER_CHANGED', 'the record changed while the row was being added');
+    writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace' });
+  }
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
 }
 
@@ -156,6 +181,16 @@ export function trainerRow({ at, entry, question, grade, status, chartOf }) {
   };
 }
 
+const sizes = (value, least) => Array.isArray(value) && value.length >= least && value.every((size) => typeof size === 'number' && Number.isFinite(size) && size > 0);
+// A normalized tree configuration as v1 writes it (normalizeTreeConfig's shape): the five keys and their types.
+function treeOk(tree) {
+  return keysAre(tree, ['bet', 'raise', 'maxRaises', 'allInThreshold', 'allInMaxSpr']) && sizes(tree.bet, 1) && sizes(tree.raise, 0)
+    && int(tree.maxRaises, 0) && share(tree.allInThreshold, 1) && share(tree.allInMaxSpr, 100);
+}
+// The most actions a node of this tree offers: check, its bet sizes and all-in; or fold, call, its raise sizes and
+// all-in. (An answer's `action` is its index in the node's menu; `alternatives` counts the supported actions of it.)
+export const menuLimit = (tree) => Math.max(tree.bet.length + 2, tree.raise.length + 3);
+
 // 1. The v1 wire format, which no change of rules ever changes: the exact keys, the types, the ranges.
 function formatOk(row) {
   if (!keysAre(row, ['at', 'spot', 'versions', 'solve', 'question', 'answer', 'grade']) || !isoOk(row.at)) return false;
@@ -163,9 +198,14 @@ function formatOk(row) {
   if (!keysAre(spot, ['street', 'potType', 'seated', 'opener', 'positions', 'lines', 'tree', 'edited'])) return false;
   if (!text(spot.street) || !text(spot.potType) || !int(spot.seated, 0) || !text(spot.opener) || !text(spot.tree)) return false;
   if (!Array.isArray(spot.positions) || spot.positions.length !== 2 || !spot.positions.every(text)) return false;
-  if (!Array.isArray(spot.lines) || !spot.lines.every((line) => keysAre(line, ['street', 'line']) && text(line.street) && text(line.line))) return false;
+  // A turn solve has the flop's line before it, a river solve the flop's and the turn's (what a line is called is the
+  // rules' word; which streets came before is the format).
+  if (spot.street !== 'turn' && spot.street !== 'river') return false;
+  const before = spot.street === 'river' ? ['flop', 'turn'] : ['flop'];
+  if (!Array.isArray(spot.lines) || spot.lines.length !== before.length
+    || !spot.lines.every((line, at) => keysAre(line, ['street', 'line']) && line.street === before[at] && text(line.line))) return false;
   if (!Array.isArray(spot.edited) || spot.edited.length !== 2 || !spot.edited.every((value) => typeof value === 'boolean')) return false;
-  if (!keysAre(versions, ['charts', 'method', 'tree', 'rules']) || !text(versions.rules) || !plain(versions.tree)) return false;
+  if (!keysAre(versions, ['charts', 'method', 'tree', 'rules']) || !text(versions.rules) || !treeOk(versions.tree)) return false;
   if (!Array.isArray(versions.charts) || !versions.charts.every((chart) => keysAre(chart, ['spotKey', 'id', 'version', 'contentSha256'])
     && text(chart.spotKey) && text(chart.id) && text(chart.version) && text(chart.contentSha256))) return false;
   if (!keysAre(versions.method, ['id', 'version']) || !text(versions.method.id) || !int(versions.method.version, 0)) return false;
@@ -189,8 +229,7 @@ function formatOk(row) {
 function meaningOk(row) {
   const { spot, versions, question, answer, grade } = row;
   if (!PRESET_SEATED.includes(spot.seated) || !POT_TYPES.includes(spot.potType) || !STREET_KINDS.includes(spot.street) || !TREE_NAMES.includes(spot.tree)) return false;
-  const streets = spot.street === 'river' ? ['flop', 'turn'] : ['flop'];
-  if (spot.lines.length !== streets.length || spot.lines.some((line, at) => line.street !== streets[at] || !Object.hasOwn(STREET_LINES, line.line))) return false;
+  if (spot.lines.some((line) => !Object.hasOwn(STREET_LINES, line.line))) return false;
   const [first, second] = spot.positions;
   if (first === second || (spot.opener !== first && spot.opener !== second)) return false;
   const defender = spot.opener === first ? second : first;
@@ -202,11 +241,12 @@ function meaningOk(row) {
   if (question.position !== spot.positions[question.side] || question.inPosition !== (question.side === 1)) return false;
   if (spot.street === 'river' ? question.street !== 'river' : !STREET_KINDS.includes(question.street)) return false;
   if (question.cls !== classOfCards(question.hand)) return false;
-  if (!ACTION_KINDS.has(answer.kind) || answer.action >= TRAINER_ACTION_LIMIT) return false;
+  const menu = menuLimit(versions.tree);
+  if (!ACTION_KINDS.has(answer.kind) || answer.action >= menu) return false;
   // A trainer's question is drawn from the solved ranges: its hand is never outside them.
   if (grade.outside !== false) return false;
   if (grade.comparable) {
-    if (grade.reason !== null || answer.frequency === null || !int(grade.alternatives, 1, TRAINER_ACTION_LIMIT) || grade.gapShare === null) return false;
+    if (grade.reason !== null || answer.frequency === null || !int(grade.alternatives, 1, menu) || grade.gapShare === null) return false;
     if (grade.alternatives === 1 && grade.gapShare !== 0) return false;
   } else if (!REASONS.has(grade.reason) || answer.frequency !== null || grade.alternatives !== null || grade.gapShare !== null) return false;
   return versions.charts.length === keys.length && versions.charts.every((chart, at) => chart.spotKey === keys[at]);
@@ -242,8 +282,9 @@ const localDate = (ms) => {
   const day = new Date(ms);
   return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
 };
-// Local midnight `back` days before the day of `ms` (calendar days: a day with a clock change is still one day).
-const midnight = (ms, back = 0) => { const day = new Date(ms); day.setHours(0, 0, 0, 0); day.setDate(day.getDate() - back); return day.getTime(); };
+// The start of the local day `back` days before the day of `ms` (calendar days: a day with a clock change is still one
+// day). The date is chosen first and its start resolved after, so a day whose midnight is skipped starts when it does.
+const midnight = (ms, back = 0) => { const day = new Date(ms); return new Date(day.getFullYear(), day.getMonth(), day.getDate() - back).getTime(); };
 
 function tally() { return { answers: 0, comparable: 0, gaps: 0, close: 0 }; }
 function cell(t) {
@@ -260,9 +301,12 @@ export function summarizeTrainer(read, { now, period, current }) {
   if (read.status !== 'ok' && read.status !== 'absent') return { available: false, reason: read.status };
   const rows = read.status === 'ok' ? read.doc.rows : [];
   const days = DAY_TABLE[period];
-  const end = midnight(now, -1);
+  // `all` is everything kept, whatever its time says (a clock set back leaves rows "tomorrow"); the other periods are
+  // their days, today included. The day table is its own days in every period.
+  const end = period === 'all' ? Infinity : midnight(now, -1);
   const from = period === 'all' ? -Infinity : midnight(now, days - 1);
   const tableFrom = midnight(now, days - 1);
+  const tableEnd = midnight(now, -1);
   const totals = { answers: 0, comparable: 0, excluded: { otherVersion: 0, edited: 0, incomparable: 0, unconverged: 0 } };
   const overall = tally();
   const bands = { close: 0, clear: 0, wide: 0 };
@@ -284,7 +328,7 @@ export function summarizeTrainer(read, { now, period, current }) {
     // Where it falls: the day (any rules), and — for a row of this build's rules only, whose words they are and which
     // were checked against them — its kind of spot and its bet sizes.
     const counted = [];
-    if (ms >= tableFrom) counted.push(byDay.get(localDate(ms)));
+    if (ms >= tableFrom && ms < tableEnd) counted.push(byDay.get(localDate(ms)));
     if (row.versions.rules === rules) {
       counted.push(byKind.get(`${row.question.street}|${row.spot.potType}|${row.question.inPosition ? 'ip' : 'oop'}`), byTree.get(row.spot.tree));
     }

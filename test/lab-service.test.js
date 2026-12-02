@@ -1450,7 +1450,8 @@ test('#363: a row that cannot be written does not stop the reply, and the same a
 test('#363: the same answer again is the lab\'s own reply: a solver with a full queue is not asked; the trends read the record without recording a view', async (t) => {
   let free = null;
   const worker = scriptedWorker({ hold: (message) => (message.type === 'node' ? new Promise((resolve) => { free = resolve; }) : null) });
-  const { store, service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, pending: 1, replyMs: 60_000 } });
+  let clock = Date.parse('2026-12-01T10:00:00.000Z');
+  const { store, service } = lab(t, { createWorker: () => worker, now: () => clock, limits: { ...LAB_LIMITS, pending: 1, replyMs: 60_000 } });
   const spot = await service.spot(RIVER, () => {});
   const started = await service.solve({ spotId: spot.spotId });
   await sleep(5);
@@ -1464,7 +1465,9 @@ test('#363: the same answer again is the lab\'s own reply: a solver with a full 
   assert.equal(trainerRows(store).length, 1);
   free();
   await waiting;
-  // The trends: the unrounded share a little over 0.01 is "clear". Reading them records no chart view.
+  // The trends: the unrounded share a little over 0.01 is "clear". Reading them records no chart view (two hours on, when
+  // any release of chart content would write both view records again).
+  clock += 2 * 60 * 60_000;
   const mark = viewMark(store);
   const sink = collector();
   const history = await service.trainerHistory({ period: 'all' }, sink.send);
@@ -1538,4 +1541,67 @@ test('#363: what became of the solve says what an answer is told, and nothing is
   assert.equal(workers.at(-1).posted.at(-1).type, 'grade');
   workers.at(-1).emit('exit', 1);
   assert.equal(await ending, 'LAB_NOT_FOUND');
+});
+
+test('#363: the drill lock held by someone else: a measurement run that opens, or a client that leaves, while the answer waits for it writes nothing', async (t) => {
+  for (const what of ['a run opens', 'the client leaves']) {
+    const store = createOwnedTempDir('lab-service');
+    let refused = 0;
+    let onRefused = null;
+    // The real gate; a refusal for the held lock is counted (and acted on, once) before the answer tries again.
+    const gate = async (dir, options) => {
+      try { return await labGate(dir, options); } catch (error) {
+        if (error?.code === 'LOCKED') { refused += 1; const act = onRefused; onRefused = null; act?.(); }
+        throw error;
+      }
+    };
+    let clock = Date.parse('2026-12-01T10:00:00.000Z');
+    const { service } = lab(t, { store, gate, now: () => clock, createWorker: () => scriptedWorker(), limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 400 } });
+    const spot = await service.spot(RIVER, () => {});
+    const started = await service.solve({ spotId: spot.spotId });
+    await sleep(5);
+    const { question } = await service.deal({ solveId: started.solveId }, () => {});
+    clock += 2 * 60 * 60_000;
+    const mark = viewMark(store);
+    let free;
+    const holding = withDrillLock(store, () => new Promise((resolve) => { free = resolve; }));
+    await sleep(5);
+    let left = false;
+    const sent = [];
+    const send = Object.assign((payload) => sent.push(payload), { gone: () => left });
+    onRefused = what === 'a run opens'
+      ? () => writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null })
+      : () => { left = true; };
+    const answering = codeOf(service.answer({ questionId: question.questionId, action: 0 }, send));
+    while (refused === 0) await sleep(2);
+    free();
+    await holding;
+    assert.equal(await answering, what === 'a run opens' ? 'GRID_LOCKED' : 'CLIENT_GONE', what);
+    assert.ok(refused >= 1);
+    assert.deepEqual([sent.length, viewMark(store) === mark, trainerRows(store).length], [0, true, 0], what);
+  }
+});
+
+test('#363: an answer from an edited spot is kept as such and left out as edited; one from an edit back to the defaults is not edited', async (t) => {
+  const { store, service } = lab(t, { createWorker: () => scriptedWorker() });
+  const base = await service.spot(RIVER, () => {});
+  const { defaults } = await service.spotRanges({ spotId: base.spotId }, () => {});
+  const answerOn = async (spotId) => {
+    const started = await service.solve({ spotId, replace: answerOn.live });
+    answerOn.live = started.solveId;
+    await sleep(5);
+    const { question } = await service.deal({ solveId: started.solveId }, () => {});
+    return service.answer({ questionId: question.questionId, action: 1 }, () => {});
+  };
+  // One side's range changed: edited.
+  const changed = await service.editSpot({ spotId: base.spotId, ranges: [{ ...defaults[0], '22': 1 }, defaults[1]] }, () => {});
+  assert.deepEqual(changed.context.edited, [true, false]);
+  assert.equal((await answerOn(changed.spotId)).recorded, true);
+  // Edited back to what the preset starts from: not edited.
+  const restored = await service.editSpot({ spotId: changed.spotId, ranges: defaults }, () => {});
+  assert.deepEqual(restored.context.edited, [false, false]);
+  assert.equal((await answerOn(restored.spotId)).recorded, true);
+  assert.deepEqual(trainerRows(store).map((row) => row.spot.edited), [[true, false], [false, false]]);
+  const history = await service.trainerHistory({ period: 'all' }, () => {});
+  assert.deepEqual([history.totals.answers, history.totals.excluded.edited, history.totals.comparable], [2, 1, 1]);
 });

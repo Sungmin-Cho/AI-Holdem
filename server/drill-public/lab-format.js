@@ -11,6 +11,7 @@ export const LAB_SAMPLING_KO = '문제는 고른 자리(무작위면 두 자리 
 // What becomes of an answer: kept in the lab's trainer record (a service that says so), or nowhere but this window.
 export const LAB_TRAINER_SAVED_KO = '"이 창의 연습"은 이 창에서만 셉니다. 답은 학습 서비스의 연구실 트레이너 기록에도 남습니다 — 점수·목표·복습·학습 효과 평가·플레이 리포트와 별개의 집계입니다.';
 export const LAB_SESSION_ONLY_KO = '"이 창의 연습"은 이 창에서만 셉니다. 이 학습 서비스는 답을 저장하지 않습니다.';
+export const LAB_WINDOW_ONLY_KO = '"이 창의 연습"은 이 창에서만 셉니다.';
 export const LAB_NOT_RECORDED_KO = '이 답은 트레이너 기록에 남기지 못했습니다(채점은 그대로입니다).';
 export const LAB_TRAINER_HISTORY_NOTE_KO = '모델과의 비교(추정 레인지 기준 근사 균형)입니다. 실력·수익·GTO 정답의 증명이 아니며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 들어가지 않습니다. 답하지 않고 넘긴 문제는 기록되지 않습니다. 기록은 최대 약 40일치(하루 50문제 기준)가 남고, 실제로 남은 수를 아래에 적습니다.';
 export const TRAINER_PERIOD_LABELS = Object.freeze({ '7d': '최근 7일', '30d': '최근 30일', all: '남아 있는 전체' });
