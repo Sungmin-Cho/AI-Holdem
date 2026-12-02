@@ -1264,7 +1264,9 @@ test('#364 i10: a refusal or leaving the page sets the status line and turns the
     else page.doc.defaultView.fire('pagehide', { persisted: true });
     await bounded(page.settled(), 'the queue is through');
     await new Promise((resolve) => setTimeout(resolve, 10));
-    page.paintErrors.splice(0);
+    // Only the failures this test makes: an unrelated one fails it.
+    const failed = page.paintErrors.splice(0).map((error) => error.message);
+    assert.ok(failed.every((message) => message === 'text failed' || message === 'paint failed'), `${how}: ${failed.join(' / ')}`);
     restoreText();
     assert.deepEqual([page.text('lab-status'), retry.getAttribute('hidden'), submit.getAttribute('disabled')],
       [how === 'refusal' ? labError('FORBIDDEN') : '', '', ''], how);
@@ -1320,6 +1322,84 @@ test('#364 i10: a cover from inside an update of the editor\'s card in place lea
   await bounded(page.settled(), 'the queue is through');
   delete summary.textContent;
   assert.deepEqual([covered, page.paintErrors.splice(0).map((error) => error.message), box.querySelectorAll('.lab-cell').length], [true, [], 0]);
+});
+
+// A property of a node whose writes fail the next `times` times (then are written as usual).
+function failWrites(node, key, times) {
+  let value = node[key];
+  let left = times;
+  Object.defineProperty(node, key, { configurable: true, get: () => value,
+    set(next) { if (left > 0) { left -= 1; throw new Error('paint failed'); } value = next; } });
+  return () => { delete node[key]; node[key] = value; };
+}
+
+test('#364 i11: leaving the page hides the solve\'s panel, and a refusal hides the read\'s retry, even when the usual write fails once', async (t) => {
+  // The solve's panel (with its "solve more") on screen, the page left, the panel's `hidden` failing once.
+  const page = await open(t);
+  await riverSpot(page);
+  assert.ok(page.shown('solve-panel'), 'the solve\'s panel is on screen');
+  const panel = page.$('solve-panel');
+  const restorePanel = failWrites(panel, 'hidden', 1);
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  assert.equal(panel.getAttribute('hidden'), '', 'the panel is hidden by its attribute');
+  restorePanel();
+  assert.deepEqual(page.paintErrors.splice(0), []);
+  // The read's retry on screen, a refusal heard, the retry's `hidden` failing once.
+  const again = await open(t);
+  again.faults.push({ match: (p) => p === '/api/lab/node', answer: { status: 409, body: { ok: false, code: 'LAB_BUSY' } } });
+  again.$('f-street').value = 'river';
+  again.$('f-street').dispatch('change');
+  again.$('spot-form').dispatch('submit');
+  await until(() => again.shown('lab-retry'), 'the read can be tried again');
+  await bounded(again.settled(), 'the queue is through');
+  const retry = again.$('lab-retry');
+  const restoreRetry = failWrites(retry, 'hidden', 1);
+  again.controller.heard('FORBIDDEN');
+  assert.equal(retry.getAttribute('hidden'), '', 'the retry is hidden by its attribute');
+  await bounded(again.settled(), 'the queue is through');
+  restoreRetry();
+  const failed = again.paintErrors.splice(0).map((error) => error.message);
+  assert.ok(failed.every((message) => message === 'paint failed'), failed.join(' / '));
+});
+
+test('#364 i11: a fill of the form that fails is reported and made again by the next paint, and the played hand of the link is read once', async (t) => {
+  const storeDir = createOwnedTempDir('lab-page');
+  const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+  const played = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
+  const game = await playScriptedHands(storeDir, { hands: [played] });
+  const presets = deferred();
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1`, faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  // The pot type's options cannot be put in the first time.
+  const pot = page.$('f-pot');
+  const own = pot.replaceChildren;
+  let fails = 1;
+  pot.replaceChildren = function failing(...nodes) { if (fails > 0) { fails -= 1; throw new Error('fill failed'); } return own.apply(this, nodes); };
+  presets.resolve();
+  await until(() => page.listed(1), 'hand 1 is listed');
+  await bounded(page.settled(), 'the queue is through');
+  delete pot.replaceChildren;
+  assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['fill failed']);
+  assert.ok(pot.children.length > 0 && page.$('f-seated').children.length > 0 && page.$('f-tree').children.length > 0, 'the form is filled');
+  assert.equal(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).length, 1, 'the hand is read once');
+});
+
+test('#364 i11: after a refused authorization the status line keeps saying so, whatever tab is picked, and nothing is asked for', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  page.faults.push({ match: (p) => p === '/api/lab/gate', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  page.repeatGate();
+  await until(() => page.controller.authLost(), 'the refusal is heard');
+  await bounded(page.settled(), 'the queue is through');
+  assert.equal(page.text('lab-status'), labError('FORBIDDEN'));
+  const sent = page.sent.length;
+  for (const tab of ['tab-trainer', 'tab-spot']) {
+    page.click(tab);
+    await bounded(page.settled(), 'the queue is through');
+    assert.equal(page.text('lab-status'), labError('FORBIDDEN'), tab);
+  }
+  assert.deepEqual(page.sent.slice(sent).filter((line) => !line.endsWith(' /api/heartbeat')), []);
 });
 
 // The element's text, failing to be written the next `times` times (then written as usual).

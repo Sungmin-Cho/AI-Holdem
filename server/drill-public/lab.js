@@ -983,8 +983,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // Lost, or about to be: a refusal held during a paint counts (nothing may be sent meanwhile, a keepalive included).
   const refusing = () => authLost() || heldRefusal !== null;
+  // The refused authorization, while it holds (the status line says so whatever else was cleared since).
+  const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
-    refusing, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
+    refusing, refusal, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
@@ -1076,7 +1078,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
     const steps = [
-      () => { editorBox.hidden = true; },
+      () => hideNode(editorBox),
       () => { editorBuilt = null; editorControls = null; },
       () => emptyBox(editorBox),
       // (The trainer record's card on its own too, loaded or not: hidden and emptied even if the view cannot be.)
@@ -1085,10 +1087,10 @@ export function mountLab({ doc = document, location = window.location, history =
     ];
     if (rank >= SCRUB_RANK.lock) {
       steps.push(
-        () => { solveBoxes.panel.hidden = true; },
+        () => hideNode(solveBoxes.panel),
         () => emptyBox(solveBoxes.line),
         () => emptyBox(solveBoxes.note),
-        () => { solveBoxes.occupied.hidden = true; });
+        () => hideNode(solveBoxes.occupied));
     }
     if (rank >= SCRUB_RANK.withdraw) {
       steps.push(
@@ -1121,6 +1123,14 @@ export function mountLab({ doc = document, location = window.location, history =
   const form = { seated: $('f-seated'), potType: $('f-pot'), pair: $('f-pair'), street: $('f-street'), flopLine: $('f-flop'), turnLine: $('f-turn'),
     board: $('f-board'), random: $('f-random'), tree: $('f-tree'), side: $('f-side') };
   const option = (value, text) => { const o = el('option', text); o.value = value; return o; };
+  // The form is filled from the presets by the first paint after they arrive, and by every paint after it until a fill
+  // has gone through (a fill that fails is a paint that fails: it is reported, and made again next time).
+  let formFilled = false;
+  function fillFormOnce() {
+    if (formFilled || !state.presets) return;
+    fillForm();
+    formFilled = true;
+  }
   function fillForm() {
     const presets = state.presets;
     form.seated.replaceChildren(...presets.seated.map((n) => option(String(n), `${n}인`)));
@@ -1514,6 +1524,17 @@ export function mountLab({ doc = document, location = window.location, history =
   function renderOnce() {
     // Trends the state no longer holds come off first, before anything of the page is looked at.
     try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
+    // (A fill that fails does not keep the rest from being painted: it is thrown once the paint is done — or reported
+    // here, if the paint failed too and throws its own.)
+    let unfilled = null;
+    try { fillFormOnce(); } catch (error) { unfilled = { error }; }
+    try { paintPage(); } catch (error) {
+      if (unfilled) { try { reportPaintError(unfilled.error); } catch { /* reported as far as it can be */ } }
+      throw error;
+    }
+    if (unfilled) throw unfilled.error;
+  }
+  function paintPage() {
     const wasBuilt = editorBuilt;
     // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw. Looking for it can fail:
     // then the focus is not put back (nothing of a look that failed half-way is used), and nothing else depends on it.
@@ -1546,7 +1567,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
     $('spot-submit').disabled = state.busy || !asking;
-    const said = [state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code));
+    const said = [controller.refusal(), state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code));
     status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
     $('lab-retry-change').hidden = !state.retry || state.busy;
@@ -1714,12 +1735,15 @@ export function mountLab({ doc = document, location = window.location, history =
   // A page brought back from the back/forward cache has a controller that was closed and content nobody has checked
   // since: it starts over (as the play record page does).
   doc.defaultView?.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
+  // Once the presets are in: the replay links, then the played hand of the link opened or the page painted (which
+  // fills the form) — each whatever the one before it did.
   void controller.start().then(() => {
     if (left || !state.presets) return;
-    fillForm();
     // Played hands and the play record exist only on a listener that serves the replay library.
-    $('tab-mine').hidden = !state.presets.replay;
-    if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
+    try {
+      $('tab-mine').hidden = !state.presets.replay;
+      if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
+    } catch (error) { reportPaintError(error); }
     if (entry.game && entry.hand && state.presets.replay) void controller.openHand(entry.game, entry.hand);
     else controller.repaint();
   });
