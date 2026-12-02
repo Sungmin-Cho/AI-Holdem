@@ -368,8 +368,10 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
  * written, with that one name and exactly the bytes written, unchanged while it was read. `beforeRename`, when given,
  * is called next (if it throws, nothing is published, the staged file is removed and its error is thrown); then,
  * right before the link or the rename, the staging name must still be that very file, unchanged since it was read
- * (one look at the name: not a link, same identity, one name, same size and times). If not (`STAGING_CHANGED`),
- * nothing is published. (So what `beforeRename` checks last is followed only by that one look and the publication.)
+ * (the ancestors looked at again, then one look at the name: not a link, same identity, one name, same size and
+ * times). If not (`STAGING_CHANGED`), nothing is published. (So what `beforeRename` checks last is followed only by
+ * those lookups and the publication. A change to the staged file after its read-back that keeps its identity, size
+ * and both times — a tool that sets the times back, or a write within one tick of a coarse clock — is not seen.)
  * A write that fails removes its staging name while the staged file is still open (so that its identity cannot have
  * passed to another file), and only if the name is still that file's in an unchanged directory; the file is emptied
  * when that removal failed or the directory was swapped, and only if it has no other name — never a file that has
@@ -408,16 +410,18 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     if (fd === undefined) return;
     let directoryHolds = true;
     try { reinspectAncestors(ancestors); } catch { directoryHolds = false; }
-    let ours = false;
-    if (tmpId && directoryHolds) {
+    // (The name looked at again right before each step: a file moved away meanwhile is no longer this name's.)
+    const nameIsOurs = () => {
+      if (!tmpId || !directoryHolds) return false;
       try {
         const st = lstatExact(tmpPath);
-        ours = !st.isSymbolicLink() && st.isFile() && st.dev === tmpId.dev && st.ino === tmpId.ino;
-      } catch { /* not its own any more */ }
-    }
+        return !st.isSymbolicLink() && st.isFile() && st.dev === tmpId.dev && st.ino === tmpId.ino;
+      } catch { return false; }
+    };
     let removed = false;
-    if (ours) { try { fs.unlinkSync(tmpPath); removed = true; } catch { /* emptied below */ } }
-    if (!removed && (ours || !directoryHolds)) {
+    const ours = nameIsOurs();
+    if (ours) { try { fs.unlinkSync(tmpPath); removed = true; } catch { /* emptied below, if it is still there */ } }
+    if (!removed && ((ours && nameIsOurs()) || !directoryHolds)) {
       let alone = false;
       try { alone = fstatExact(fd).nlink === 1; } catch { /* left as it is */ }
       if (alone) {
