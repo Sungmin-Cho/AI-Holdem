@@ -77,6 +77,10 @@ const handed = (value) => structuredClone(value);
 // an index or a weight that is an accessor is refused, not called (what was checked is then what is used). Over
 // HTTP the body is parsed JSON and this changes nothing.
 function editedRanges(ranges) {
+  // (Reading a same-process object can itself throw — a revoked proxy, a proxy that lists a key twice: refused too.)
+  try { return readRanges(ranges); } catch (error) { throw error?.code === 'LAB_SPEC_INVALID' ? error : coded('LAB_SPEC_INVALID', 'ranges'); }
+}
+function readRanges(ranges) {
   const refused = () => coded('LAB_SPEC_INVALID', 'ranges');
   if (!Array.isArray(ranges) || ranges.length !== 2) throw refused();
   return [0, 1].map((index) => {

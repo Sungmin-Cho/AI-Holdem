@@ -546,7 +546,7 @@ test('#364 a lost authorization told by the keepalive takes the weights off at o
   // Nothing more is sent with the same credentials: not the gate check, not another open, not the keepalive.
   const before = page.sent.length;
   page.repeatGate();
-  inView('toggle')?.click();
+  assert.ok(inView('toggle') === null, 'no edit toggle is offered once the authorization was refused');
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
   await sleep(20);
@@ -581,8 +581,16 @@ test('#364 the keyboard keeps its place in the card: a reset or a submit that ca
   const inEditor = (key) => [...page.$('range-editor').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
   inView('toggle').click();
   await until(() => page.shown('range-editor'), 'the editor is open');
+  // (As a browser may: the focus leaves a control the moment it is disabled.)
+  const blurs = (node) => {
+    let value = node.disabled;
+    Object.defineProperty(node, 'disabled', { configurable: true, get: () => value,
+      set: (next) => { value = next; if (next && page.doc.activeElement === node) page.doc.activeElement = page.doc.body; } });
+  };
   inEditor('cell:72o').click();
   assert.equal(inEditor('reset-side').disabled, false);
+  blurs(inEditor('reset-side'));
+  blurs(inEditor('submit'));
   inEditor('reset-side').focus();
   inEditor('reset-side').click();
   assert.deepEqual([inEditor('reset-side').disabled, page.doc.activeElement === inEditor('title')], [true, true]);
@@ -595,4 +603,24 @@ test('#364 the keyboard keeps its place in the card: a reset or a submit that ca
   assert.deepEqual([inEditor('submit').disabled, page.doc.activeElement === inEditor('title')], [true, true]);
   held.resolve();
   await bounded(page.settled(), 'the queue is through');
+});
+
+test('#364 the editor\'s weights leave the page even when emptying the card itself fails: closing it, a cover, or the page left', async (t) => {
+  for (const how of ['close', 'cover', 'dispose']) {
+    const page = await open(t);
+    await riverSpot(page);
+    const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const inEditor = (key) => [...page.$('range-editor').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+    inView('toggle').click();
+    await until(() => page.shown('range-editor'), 'the editor is open');
+    assert.equal(cells(), 169);
+    const box = page.$('range-editor');
+    box.replaceChildren = function fail() { delete box.replaceChildren; throw new Error('emptying failed'); };
+    if (how === 'close') inEditor('close').click();
+    else if (how === 'cover') page.controller.resume();
+    else page.controller.dispose();
+    assert.deepEqual([cells(), page.shown('range-editor'), box.hidden], [0, false, true], how);
+    await bounded(page.settled(), 'the queue is through');
+  }
 });

@@ -1208,10 +1208,13 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
   Object.defineProperty(hiddenWeight, 'AA', { value: 1, enumerable: false });
   const sparse = [];
   sparse[1] = {};
+  const revoked = (target) => { const { proxy, revoke } = Proxy.revocable(target, {}); revoke(); return proxy; };
   const refused = [null, {}, [{}], [{}, {}, {}], sparse, withIndexGetter, [weightGetter, {}], [hiddenWeight, { KK: 1 }], [JSON.parse('{"__proto__":1,"AA":1}'), { KK: 1 }],
     [Object.create({ AA: 1 }), { KK: 1 }], [[], { KK: 1 }], [new Map(), { KK: 1 }], [{ [Symbol('x')]: 1, AA: 1 }, { KK: 1 }],
     // A key that is listed but has no property behind it.
-    [new Proxy({}, { ownKeys: () => ['AA'], getOwnPropertyDescriptor: () => undefined }), { KK: 1 }]];
+    [new Proxy({}, { ownKeys: () => ['AA'], getOwnPropertyDescriptor: () => undefined }), { KK: 1 }],
+    // Reading that throws by itself: a revoked proxy (as a range and as the pair), keys listed twice.
+    [revoked({}), { KK: 1 }], revoked([{ AA: 1 }, { KK: 1 }]), [new Proxy({ AA: 1 }, { ownKeys: () => ['AA', 'AA'] }), { KK: 1 }]];
   for (const [index, ranges] of refused.entries()) {
     // (The message names the case by its place: turning the case into text would run its accessors.)
     assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);
