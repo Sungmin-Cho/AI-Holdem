@@ -109,7 +109,10 @@ function requestFields(input, names) {
 }
 function readRanges(ranges) {
   const refused = () => coded('LAB_SPEC_INVALID', 'ranges');
-  if (!Array.isArray(ranges) || ranges.length !== 2) throw refused();
+  if (!Array.isArray(ranges)) throw refused();
+  // Its length read as data too (a proxy's `get` is not asked), and nothing past the second slot.
+  const length = Object.getOwnPropertyDescriptor(ranges, 'length');
+  if (!length || !Object.hasOwn(length, 'value') || length.value !== 2 || Object.getOwnPropertyDescriptor(ranges, 2) !== undefined) throw refused();
   return [0, 1].map((index) => {
     const slot = Object.getOwnPropertyDescriptor(ranges, index);
     if (!slot || !Object.hasOwn(slot, 'value')) throw refused();

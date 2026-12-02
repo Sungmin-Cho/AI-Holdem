@@ -30,8 +30,8 @@
 .lab-edited { justify-self: start; background: var(--c-info-soft); color: var(--c-info-text); }
 /* The weights stay readable: a column is never narrower than its widest label ("44.44%" in the 12px bold label is
    about 46px), and on a narrow screen the grid scrolls sideways inside the card instead of clipping them. (The
-   padding keeps the focus ring of an edge cell inside the scrolling box.) */
-.lab-range-grid { display: grid; grid-template-columns: repeat(13, minmax(52px, 1fr)); gap: 2px; max-width: 720px; overflow-x: auto; padding: 3px; }
+   padding keeps the focus ring of an edge cell, 2px wide 2px out, inside the scrolling box.) */
+.lab-range-grid { display: grid; grid-template-columns: repeat(13, minmax(52px, 1fr)); gap: 2px; max-width: 720px; overflow-x: auto; padding: 4px; }
 .lab-range-grid .lab-cell { font-size: var(--fs-12); line-height: 1.1; white-space: normal; background: var(--c-info-soft); }
 .lab-range-grid .lab-cell.is-absent { cursor: pointer; }
 .lab-summary, .lab-question, .lab-grade { display: grid; gap: var(--sp-2); padding: var(--sp-3); }

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_STALLED_KO, LAB_STALLED_LOST_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -779,6 +779,8 @@ test('#364 a cover, practice that moves on meanwhile, the cover lifted, the edit
   inView('toggle').click();
   await until(() => page.shown('range-editor'), 'the editor is open');
   // The page comes back into view: covered, the weights leave at once.
+  const nodeReads = () => page.sent.filter((line) => line.endsWith(' /api/lab/node')).length;
+  const readsBefore = nodeReads();
   const back = page.controller.resume();
   assert.deepEqual([cells(), page.shown('range-editor')], [0, false]);
   // Practice moves on meanwhile: a free run starts.
@@ -790,6 +792,9 @@ test('#364 a cover, practice that moves on meanwhile, the cover lifted, the edit
   await bounded(page.settled(), 'the queue is through');
   await until(() => page.has('.lab-matrix'), 'the solution is back');
   assert.deepEqual([cells(), page.shown('range-editor'), opens()], [0, false, opened], 'lifting the cover opens nothing of the editor');
+  // Nothing read while the cover was lifted put the charts on record under the new run (the solution shown is the
+  // one read before): what the reopening records below is its own.
+  assert.deepEqual([nodeReads(), rows().length], [readsBefore, before], 'no content read and no record while uncovering');
   // Opened again by the user: when the service answers, the charts are on record under the new run and no weight
   // has been painted.
   let atAnswer = null;
@@ -821,4 +826,55 @@ test('#363 t2: trends the authorization no longer covers leave the page even whe
     assert.equal(painted.parentNode === lab || painted.parentNode === null, true);
     assert.deepEqual([painted.hidden, painted.textContent.includes('남아 있는 답'), page.view().includes('남아 있는 답')], [true, false, false], how);
   }
+});
+
+test('#364 i5: after a refused authorization nothing on the page offers what cannot be asked: a trainer question\'s choices, "next question", the hand rows', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  page.click('tab-trainer');
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  const next = () => [...page.$('lab-view').querySelectorAll('button')].find((button) => button.textContent === '다음 문제') ?? null;
+  await until(() => choices().length > 1 && !choices()[0].disabled, 'a question');
+  choices()[0].click();
+  await until(() => next() !== null, 'its feedback and "next question"');
+  assert.equal(next().disabled, false);
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([next()?.disabled, choices().every((button) => button.disabled), page.$('solve-stop').disabled], [true, true, true]);
+  const before = page.sent.length;
+  next().click();
+  await bounded(page.settled(), 'the queue is through');
+  assert.equal(page.sent.length, before, 'nothing is sent');
+});
+
+test('#364 i5: a solve stopped before its first iteration, then a refused authorization: the hint no longer points at "more"', async (t) => {
+  const page = await open(t);
+  page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'done', running: false, iteration: 0, revision: 0, stopped: 'stopped' } }) });
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.text('solve-note') === LAB_NOTHING_SOLVED_KO, 'the hint to solve more');
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.text('solve-note'), page.view().includes(LAB_NOTHING_SOLVED_KO), page.$('solve-more').disabled], [LAB_NOTHING_SOLVED_LOST_KO, false, true]);
+});
+
+test('#363 after a refused authorization the trends cannot be asked for: the button is off, and a click sends nothing', async (t) => {
+  const page = await open(t);
+  const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+  const load = () => card()?.querySelectorAll('[data-history="load"]')[0] ?? null;
+  page.click('tab-trainer');
+  await until(() => load() !== null, 'the card');
+  assert.equal(load().disabled, false);
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  assert.equal(load().disabled, true);
+  const before = page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length;
+  load().click();
+  page.controller.loadHistory();
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length, page.controller.state.historyLoading], [before, false]);
 });

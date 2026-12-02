@@ -1247,7 +1247,9 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
     // A trap that throws something that is itself unreadable: a revoked proxy, an error whose code is an accessor
     // that throws (what was thrown is never looked at).
     [new Proxy({ AA: 1 }, { ownKeys: () => { throw revoked({}); } }), { KK: 1 }],
-    [new Proxy({ AA: 1 }, { ownKeys: () => { const error = new Error('x'); Object.defineProperty(error, 'code', { get() { called += 1; throw new Error('code'); } }); throw error; } }), { KK: 1 }]];
+    [new Proxy({ AA: 1 }, { ownKeys: () => { const error = new Error('x'); Object.defineProperty(error, 'code', { get() { called += 1; throw new Error('code'); } }); throw error; } }), { KK: 1 }],
+    // Three ranges whose `length`, asked through `get`, says two: the length is read as data (the trap is not asked).
+    new Proxy([{ AA: 1 }, { KK: 1 }, { QQ: 1 }], { get: (target, key, receiver) => { if (key === 'length') { called += 1; return 2; } return Reflect.get(target, key, receiver); } })];
   for (const [index, ranges] of refused.entries()) {
     // (The message names the case by its place: turning the case into text would run its accessors.)
     assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);

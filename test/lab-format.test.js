@@ -2831,6 +2831,129 @@ test('#364: after a refused authorization a click that can no longer be answered
   assert.deepEqual([t.requests.length, t.state.question === question], [before, true]);
 });
 
+test('#364 i5: what a read brings is painted in the turn it is installed: at a refusal heard in any later turn the screen already shows it, exactly', async () => {
+  // Five consumers of content reads. `open(over)` makes the page with the held route; `seen` reads a state or a
+  // painted snapshot alike; `after` is exactly what the read brings.
+  const kinds = [
+    { name: 'node', route: '/api/lab/node', open: (over) => solvedPage(editing(over), 'spot'), act: (g) => g.controller.descend(1),
+      seen: (state) => [state.node?.tag ?? null, state.path], before: ['', []], after: ['1', [1]] },
+    { name: 'deal', route: '/api/lab/deal', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.deal(),
+      give: () => ({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done }),
+      // (A deal takes the question that was there off at the click.)
+      seen: (state) => state.question?.hand ?? null, before: null, after: ['2c', '2d'] },
+    { name: 'grade', route: '/api/lab/grade', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.answer(1),
+      seen: (state) => [state.feedback?.action ?? null, state.results.length], before: [null, 0], after: [1, 1] },
+    { name: 'feedback', route: '/api/lab/node', open: async (over) => { const g = await solvedPage(editing(over), 'trainer'); await g.controller.answer(1); await g.controller.settled(); return g; },
+      act: (g) => g.controller.selectFeedback('AKs'), seen: (state) => [state.feedbackDetail, state.feedbackRows], before: [null, null], after: ['AKs', [{ cls: 'AKs' }]] },
+    { name: 'compare', route: '/api/lab/grade', open: async (over) => {
+      const g = harness(usual({ '/api/lab/hand': HAND, '/api/lab/hand-spot': { ok: true, eligible: true, ...SPOT, hero: HERO }, ...over }));
+      await g.controller.start();
+      await g.controller.openHand('g', 3);
+      await g.controller.pick('d1');
+      return g;
+    }, act: (g) => g.tick(), seen: (state) => [state.mine?.action ?? null, state.path], before: [null, []], after: [2, [0]] },
+  ];
+  for (const kind of kinds) {
+    const outcomes = new Set();
+    const usualAnswer = usual()[kind.route];
+    const give = kind.give ?? ((body) => (typeof usualAnswer === 'function' ? usualAnswer(body) : usualAnswer));
+    for (let k = 0; k <= 24; k += 1) {
+      const release = deferred();
+      const sent = deferred();
+      let hold = false;
+      const g = await kind.open({ [kind.route]: async (body) => { if (hold) { sent.resolve(); await release.promise; } return give(body); } });
+      hold = true;
+      const click = kind.act(g);
+      await sent.promise;
+      release.resolve();
+      for (let i = 0; i < k; i += 1) await null;
+      const atRefusal = structuredClone(kind.seen(g.state));
+      assert.deepEqual(kind.seen(g.states.at(-1)), atRefusal, `${kind.name}, turn ${k}: the state at the refusal is already painted`);
+      g.controller.heard('FORBIDDEN');
+      await click;
+      await g.controller.settled();
+      assert.deepEqual(kind.seen(g.state), atRefusal, `${kind.name}, turn ${k}`);
+      const used = JSON.stringify(atRefusal) !== JSON.stringify(kind.before);
+      if (used) assert.deepEqual(atRefusal, kind.after, `${kind.name}, turn ${k}: exactly what the read brought`);
+      outcomes.add(used ? 'used' : 'not yet');
+    }
+    assert.deepEqual([...outcomes].sort(), ['not yet', 'used'], `${kind.name}: both sides of the race were reached`);
+  }
+});
+
+test('#364 i5: a "more" queued behind a gate check is not made once the authorization was refused meanwhile: the solution stays, nothing is sent', async () => {
+  const gate = deferred();
+  const h = await solvedPage(editing({ '/api/lab/gate': () => gate.promise }));
+  const node = h.state.node;
+  assert.ok(node);
+  const checking = h.controller.checkGate();
+  await flush();
+  const before = h.requests.length;
+  const more = h.controller.more();
+  assert.equal(h.state.busy, true);
+  gate.resolve({ ok: false, code: 'FORBIDDEN' });
+  await Promise.all([checking, more]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.node === node, h.state.path, h.state.solve.state, h.state.busy, h.state.starting], [true, [], 'done', false, false]);
+  assert.deepEqual(h.requests.slice(before).map((request) => request.path), [], 'no solve, no node read');
+});
+
+test('#364 i5: after a refused authorization a success that carries a lock code is not a restriction; a failure that does is', async () => {
+  for (const [late, expected] of [[{ ok: true, code: 'GRID_LOCKED', node: { ...ROOT, tag: 'sneaked' }, solve: done }, ['', false]], [{ ok: false, code: 'GRID_LOCKED' }, [null, true]]]) {
+    const release = deferred();
+    const sent = deferred();
+    let hold = false;
+    const h = await solvedPage(editing({ '/api/lab/node': async (body) => { if (hold) { sent.resolve(); await release.promise; return late; } return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+    hold = true;
+    const going = h.controller.descend(1);
+    await sent.promise;
+    h.controller.heard('FORBIDDEN');
+    release.resolve();
+    await going;
+    await h.controller.settled();
+    assert.deepEqual([h.state.node?.tag ?? null, h.state.locked], expected, JSON.stringify(late));
+  }
+});
+
+test('#364 i5: a hand row clicked after a refused authorization keeps what it said, and nothing is asked', async () => {
+  const h = harness(usual({ '/api/lab/hand': HAND, '/api/lab/hand-spot': (body) => (body.decisionId === 'd2' ? { ok: true, eligible: false, reason: 'limit' } : { ok: true, eligible: true, ...SPOT, hero: HERO }) }));
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  await h.controller.pick('d2');
+  assert.deepEqual([h.state.hand.refusedAt, h.state.hand.refused], ['d2', 'limit']);
+  h.controller.heard('FORBIDDEN');
+  const before = h.requests.length;
+  await h.controller.pick('d1');
+  await h.controller.settled();
+  assert.deepEqual([h.state.hand.refusedAt, h.state.hand.refused, h.state.hand.attempt, h.requests.length], ['d2', 'limit', null, before]);
+});
+
+test('#364 i5: a paint that throws right after an editor request is sent: the request settles, and the next one runs', async () => {
+  // The open: the paint after its dispatch throws; the answer is used, and the editor can be closed and opened again.
+  const h = await solvedPage(editing());
+  h.painter.during = (state) => { if (state.editor?.waiting?.kind === 'open') { h.painter.during = null; h.painter.fail = new Error('paint after the open'); } };
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.deepEqual([h.paintErrors.splice(0).map((error) => error.message), h.state.editor.shown, h.state.editor.waiting], [['paint after the open'], true, null]);
+  h.controller.closeEditor();
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').length, h.state.editor.shown, h.state.busy], [2, true, false]);
+  // The submit: the same, and the next submit goes out too.
+  let edits = 0;
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': (body) => ((edits += 1) === 1 ? { ok: false, code: 'LAB_RANGE_EMPTY' }
+    : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }) }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  g.painter.during = (state) => { if (state.editor?.waiting?.kind === 'submit') { g.painter.during = null; g.painter.fail = new Error('paint after the submit'); } };
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.deepEqual([g.paintErrors.splice(0).map((error) => error.message), g.state.editor.error, g.state.editor.waiting, g.state.busy], [['paint after the submit'], 'LAB_RANGE_EMPTY', null, false]);
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.deepEqual([g.posts('/api/lab/spot-edit').length, g.state.spot.spotId], [2, E]);
+});
+
 test('#363: an answer by id is used in the turn it is found usable, and so is its final refusal: a refused authorization heard in any later turn changes nothing of it', async () => {
   const kinds = [
     { name: 'graded', give: (body) => ({ ok: true, grade: graded({ action: body.action }), recorded: true, solve: done }),
@@ -2851,6 +2974,7 @@ test('#363: an answer by id is used in the turn it is found usable, and so is it
       release.resolve();
       for (let i = 0; i < k; i += 1) await null;
       const atRefusal = structuredClone(kind.seen(g.state));
+      assert.deepEqual(kind.seen(g.states.at(-1)), atRefusal, `${kind.name}, turn ${k}: the state at the refusal is already painted`);
       g.controller.heard('FORBIDDEN');
       await click;
       await g.controller.settled();

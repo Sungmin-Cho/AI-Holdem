@@ -79,6 +79,7 @@ export const LAB_STALLED_KO = '풀이의 상태를 확인하지 못해 읽기를
 /** The same, once the authorization was refused: nothing more can be asked from this page. */
 export const LAB_STALLED_LOST_KO = '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다. 학습실 링크를 다시 열어 주세요.';
 export const LAB_NOTHING_SOLVED_KO = '한 번도 반복하지 않고 멈춘 풀이입니다. "더 풀기"를 누르면 이어서 풉니다.';
+export const LAB_NOTHING_SOLVED_LOST_KO = '한 번도 반복하지 않고 멈춘 풀이입니다. 접속이 끊겨 이어서 풀 수 없으니 학습실 링크를 다시 열어 주세요.';
 /** Errors that mean the service itself is gone (another address or token may be needed). */
 export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
 
