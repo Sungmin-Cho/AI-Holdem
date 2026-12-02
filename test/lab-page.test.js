@@ -799,3 +799,26 @@ test('#364 a cover, practice that moves on meanwhile, the cover lifted, the edit
   assert.deepEqual(atAnswer, { keys, cells: 0 });
   assert.equal(cells(), 169);
 });
+
+test('#363 t2: trends the authorization no longer covers leave the page even when the rest of it fails to paint; so does leaving the page', async (t) => {
+  for (const how of ['keepalive', 'pagehide']) {
+    const page = await open(t);
+    const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+    page.click('tab-trainer');
+    await until(() => card() !== null, 'the card');
+    card().querySelectorAll('[data-history="load"]')[0].click();
+    await until(() => card()?.textContent.includes('남아 있는 답 0개'), 'the trends');
+    const painted = card();
+    const lab = page.$('lab-view');
+    lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
+    if (how === 'keepalive') {
+      page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+      await bounded(page.beat(), 'the keepalive beat');
+      assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed']);
+      assert.equal(page.controller.state.history, null);
+    } else page.doc.defaultView.fire('pagehide', { persisted: true });
+    // The card the trends were painted on is still in the page (its paint failed), hidden and empty.
+    assert.equal(painted.parentNode === lab || painted.parentNode === null, true);
+    assert.deepEqual([painted.hidden, painted.textContent.includes('남아 있는 답'), page.view().includes('남아 있는 답')], [true, false, false], how);
+  }
+});

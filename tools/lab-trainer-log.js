@@ -8,7 +8,7 @@
 // What the trends compare is an answer with the model of a simplified game (estimated ranges, fixed bet sizes): an
 // approximate equilibrium, not a proof of skill, winnings or a GTO answer.
 import { isDeepStrictEqual } from 'node:util';
-import { openContained, writeContained } from './training-store.js';
+import { openContained, unlinkStagingTwin, writeContained } from './training-store.js';
 import { cardInt, classOfCards } from '../shared/poker-eval.js';
 import { PRESET_SEATED, STREET_LINES, TREE_PRESETS, postflopOrder } from '../training/solver/presets.js';
 import { POT_TYPES, situationKeys } from '../training/solver/preflop.js';
@@ -66,8 +66,10 @@ function readRaw(root, limits) {
     return { status: 'unavailable', code: typeof error?.code === 'string' ? error.code : 'READ_FAILED' };
   }
   let doc;
-  // Strict UTF-8: a damaged byte is not read as U+FFFD (which a rewrite would then make permanent).
-  try { doc = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); } catch { return { status: 'corrupt', code: 'BAD_JSON', bytes }; }
+  // Strict UTF-8: a damaged byte is not read as U+FFFD (which a rewrite would then make permanent). A leading UTF-8
+  // signature (an editor's BOM) is not part of the text: the version behind it is read as it is (the bytes, BOM and
+  // all, are what a write compares with and what a corrupt file is kept as).
+  try { doc = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { return { status: 'corrupt', code: 'BAD_JSON', bytes }; }
   // The version before anything else: a later format is left to the build that knows it.
   if (plain(doc) && typeof doc.schemaVersion === 'number' && doc.schemaVersion > TRAINER_SCHEMA_VERSION) return { status: 'newer', bytes };
   if (!documentOk(doc)) return { status: 'corrupt', code: 'BAD_SHAPE', bytes };
@@ -86,23 +88,41 @@ export function readTrainerLog(root, { limits = TRAINER_LIMITS } = {}) {
 
 const fresh = (at) => ({ schemaVersion: TRAINER_SCHEMA_VERSION, kind: KIND, createdAt: at, dropped: 0, lastDroppedAt: null, rows: [] });
 
+// A kept row as it is written again. One that JSON cannot write back as it was read — a number it cannot hold (1e400
+// reads as Infinity and would be written as null), a nesting too deep to write — is written as a marker no format
+// accepts: a rewrite never turns a row that was not counted into one that is, and one such row never stops the others
+// from being written. (It stays one of the rows that cannot be read.)
+const UNREADABLE_ROW = '{"unreadable":true}';
+const UNWRITABLE = new Error('a number JSON cannot hold');
+function keptText(row) {
+  try {
+    return JSON.stringify(row, (_key, value) => {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw UNWRITABLE;
+      return value;
+    });
+  } catch { return UNREADABLE_ROW; }
+}
+
 // The document with the oldest rows cut off, all at once, until it is within both bounds; the row just added always
 // stays. Rows keep the order they arrived in, whatever their times say (a clock set back does not move them).
-function bounded(doc, limits) {
-  const texts = doc.rows.map((row) => JSON.stringify(row));
+function bounded(doc, added, limits) {
+  const texts = [...doc.rows.map(keptText), JSON.stringify(added)];
+  const rows = [...doc.rows, added];
   const n = texts.length;
   const suffix = new Array(n + 1).fill(0);
   for (let i = n - 1; i >= 0; i -= 1) suffix[i] = suffix[i + 1] + Buffer.byteLength(texts[i]);
   // The time of the last row with one among the first `start` rows (one pass: each cut tried is looked up, not searched).
   const lastAt = new Array(n + 1);
   lastAt[0] = doc.lastDroppedAt;
-  for (let i = 0; i < n; i += 1) lastAt[i + 1] = isoOk(doc.rows[i]?.at) ? doc.rows[i].at : lastAt[i];
+  for (let i = 0; i < n; i += 1) lastAt[i + 1] = isoOk(rows[i]?.at) ? rows[i].at : lastAt[i];
   const lastDropped = (start) => lastAt[start];
   const head = (start) => `{"schemaVersion":${TRAINER_SCHEMA_VERSION},"kind":"${KIND}","createdAt":${JSON.stringify(doc.createdAt)},`
     + `"dropped":${doc.dropped + start},"lastDroppedAt":${JSON.stringify(start ? lastDropped(start) : doc.lastDroppedAt)},"rows":[`;
   const size = (start) => Buffer.byteLength(head(start)) + suffix[start] + Math.max(0, n - start - 1) + 2;
   let start = Math.max(0, n - limits.rows);
   while (start < n - 1 && size(start) > limits.bytes) start += 1;
+  // A count this format cannot hold is not written (the file would not read back): the file stays as it is.
+  if (!Number.isSafeInteger(doc.dropped + start)) throw coded('TRAINER_FULL', 'the count of dropped rows cannot be written');
   return { bytes: Buffer.from(`${head(start)}${texts.slice(start).join(',')}]}`), rows: n - start, dropped: doc.dropped + start, cut: start };
 }
 
@@ -110,15 +130,20 @@ function bounded(doc, limits) {
  * Adds one row, in one atomic publication (called inside the drill lock, which every write of the lab's takes). A
  * missing file is made, and only if it is still missing (create-only); a corrupt one is first kept, as the very bytes
  * that were found corrupt, under another name (never over an existing file) and a new one is started — if it cannot be
- * kept, nothing is written. A newer or unreadable file is never written over. Just before an existing file is replaced
- * it is read again: if it is no longer the bytes this row was added to (another process put a file there — a restore,
- * a newer build), nothing is written. (What a process outside the drill lock does between that look and the rename
- * itself is beyond any check; a restore is done with the study service stopped.) Throws with a code when the row is
- * not recorded; returns what the file now holds. `beforePublish` is a test seam, called once the new bytes are ready.
+ * kept, nothing is written. A newer or unreadable file is never written over. The new bytes are staged and synced
+ * first; then, right before the rename, the file is read again: if it is no longer the bytes this row was added to
+ * (another process put a file there — a restore, a newer build), nothing is written. (What a process outside the drill
+ * lock does between that look and the rename itself is beyond any check; a restore is done with the study service
+ * stopped.) A record left with its staging name still linked to it (a first publication whose clean-up failed, or a
+ * process that ended in between) has that name removed first, and a first publication is not reported until the file
+ * has a single link. Throws with a code when the row is not recorded; returns what the file now holds. `afterRead`
+ * and `beforePublish` are test seams: called once the file has been read, and once the new bytes are staged.
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, beforePublish } = {}) {
+export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = {}) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
-  const current = readRaw(root, limits);
+  let current = readRaw(root, limits);
+  if (current.status === 'unavailable' && current.code === 'UNSAFE_PATH' && twinRemoved(root)) current = readRaw(root, limits);
+  afterRead?.();
   let doc;
   if (current.status === 'ok') doc = current.doc;
   else if (current.status === 'absent') doc = fresh(at);
@@ -130,22 +155,28 @@ export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, befor
     doc = fresh(at);
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
-  const next = bounded({ ...doc, rows: [...doc.rows, row] }, limits);
-  beforePublish?.();
+  const next = bounded(doc, row, limits);
   if (current.status === 'absent') {
-    try { writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'create' }); } catch (error) {
+    try { writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'create', beforeRename: () => beforePublish?.() }); } catch (error) {
       if (error?.code === 'EXISTS') throw coded('TRAINER_CHANGED', 'a record appeared while the row was being added', error);
       throw error;
     }
+    if (!twinRemoved(root)) throw coded('TRAINER_LINKED', 'the new record keeps a second link');
   } else {
-    let now;
-    try { now = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
-      throw coded('TRAINER_CHANGED', 'the record changed while the row was being added', error);
-    }
-    if (!now.equals(current.bytes)) throw coded('TRAINER_CHANGED', 'the record changed while the row was being added');
-    writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace' });
+    writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
+      beforePublish?.();
+      let now;
+      try { now = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
+        throw coded('TRAINER_CHANGED', 'the record changed while the row was being added', error);
+      }
+      if (!now.equals(current.bytes)) throw coded('TRAINER_CHANGED', 'the record changed while the row was being added');
+    } });
   }
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
+}
+// Whether the record has a single link once a staging name left linked to it is removed (false when it cannot be).
+function twinRemoved(root) {
+  try { return unlinkStagingTwin(root, [TRAINER_FILE]); } catch { return false; }
 }
 
 // ---- a row -------------------------------------------------------------------------------------------------------
@@ -263,6 +294,10 @@ export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = CO
     // Other rules: not measured against this build's vocabulary at all (a line name may have been retired).
     if (row.versions.rules !== rules) return 'otherVersion';
     if (!meaningOk(row)) return 'skip';
+  } catch { return 'skip'; }
+  // The charts in use now. A chart that cannot be read is not the row's fault: that error is thrown (no row is counted
+  // as unreadable for it); a chart key this build does not have is another version.
+  {
     const charts = row.versions.charts.every((kept) => {
       const source = chart(kept.spotKey)?.source;
       return Boolean(source) && source.id === kept.id && source.version === kept.version && source.contentSha256 === kept.contentSha256;
@@ -273,18 +308,21 @@ export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = CO
     if (!row.grade.comparable || row.grade.outside || row.grade.alternatives < 2) return 'incomparable';
     if (row.solve.exploitabilityShare > CONVERGED_SHARE) return 'unconverged';
     return 'comparable';
-  } catch { return 'skip'; }
+  }
 }
 
 // ---- the trends ----------------------------------------------------------------------------------------------------
 
-const localDate = (ms) => {
+const dateText = (year, month, day) => `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+// The service's local date of an instant.
+const localDate = (ms) => { const day = new Date(ms); return dateText(day.getFullYear(), day.getMonth(), day.getDate()); };
+// The calendar date `back` days before the local date of `ms`, by calendar arithmetic alone: every date is one date
+// whatever the clock did on it (a midnight skipped or repeated, a clock set back across midnight, a date skipped whole).
+const dateBefore = (ms, back) => {
   const day = new Date(ms);
-  return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+  const date = new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate() - back));
+  return dateText(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 };
-// The start of the local day `back` days before the day of `ms` (calendar days: a day with a clock change is still one
-// day). The date is chosen first and its start resolved after, so a day whose midnight is skipped starts when it does.
-const midnight = (ms, back = 0) => { const day = new Date(ms); return new Date(day.getFullYear(), day.getMonth(), day.getDate() - back).getTime(); };
 
 function tally() { return { answers: 0, comparable: 0, gaps: 0, close: 0 }; }
 function cell(t) {
@@ -301,34 +339,41 @@ export function summarizeTrainer(read, { now, period, current }) {
   if (read.status !== 'ok' && read.status !== 'absent') return { available: false, reason: read.status };
   const rows = read.status === 'ok' ? read.doc.rows : [];
   const days = DAY_TABLE[period];
-  // `all` is everything kept, whatever its time says (a clock set back leaves rows "tomorrow"); the other periods are
-  // their days, today included. The day table is its own days in every period.
-  const end = period === 'all' ? Infinity : midnight(now, -1);
-  const from = period === 'all' ? -Infinity : midnight(now, days - 1);
-  const tableFrom = midnight(now, days - 1);
-  const tableEnd = midnight(now, -1);
+  // A row belongs to the local date of its time. `all` is everything kept, whatever its time says (a clock set back
+  // leaves rows "tomorrow"); the other periods are their dates, today included. The day table is its own dates in
+  // every period.
+  const dates = [];
+  for (let back = days - 1; back >= 0; back -= 1) dates.push(dateBefore(now, back));
   const totals = { answers: 0, comparable: 0, excluded: { otherVersion: 0, edited: 0, incomparable: 0, unconverged: 0 } };
   const overall = tally();
   const bands = { close: 0, clear: 0, wide: 0 };
-  const byDay = new Map();
-  for (let back = days - 1; back >= 0; back -= 1) byDay.set(localDate(midnight(now, back)), tally());
+  const byDay = new Map(dates.map((date) => [date, tally()]));
   const byKind = new Map(STREET_KINDS.flatMap((street) => POT_TYPES.flatMap((pot) => SEATS.map((seat) => [`${street}|${pot}|${seat}`, tally()]))));
   const byTree = new Map(TREE_NAMES.map((name) => [name, tally()]));
   const rules = current?.rules ?? LAB_TRAINER_RULES;
   let skippedRows = 0;
   let oldest = null;
+  // A chart that cannot be read is looked for once: the trends are then not available at all.
+  const charts = new Map();
+  const chart = (spotKey) => {
+    if (!charts.has(spotKey)) charts.set(spotKey, current.chart(spotKey));
+    return charts.get(spotKey);
+  };
+  const looking = { ...current, chart };
   for (const row of rows) {
-    const kind = classifyRow(row, current);
+    let kind;
+    try { kind = classifyRow(row, looking); } catch { return { available: false, reason: 'charts' }; }
     if (kind === 'skip') { skippedRows += 1; continue; }
     const ms = Date.parse(row.at);
     if (oldest === null || ms < oldest) oldest = ms;
-    if (!(ms >= from && ms < end)) continue;
+    const day = byDay.get(localDate(ms));
+    if (period !== 'all' && !day) continue;
     totals.answers += 1;
     if (kind !== 'comparable') totals.excluded[kind] += 1; else totals.comparable += 1;
     // Where it falls: the day (any rules), and — for a row of this build's rules only, whose words they are and which
     // were checked against them — its kind of spot and its bet sizes.
     const counted = [];
-    if (ms >= tableFrom && ms < tableEnd) counted.push(byDay.get(localDate(ms)));
+    if (day) counted.push(day);
     if (row.versions.rules === rules) {
       counted.push(byKind.get(`${row.question.street}|${row.spot.potType}|${row.question.inPosition ? 'ip' : 'oop'}`), byTree.get(row.spot.tree));
     }

@@ -138,7 +138,9 @@ test('#363: an answer recorded against a full trainer record in a real service: 
   // A real row of this service, the pattern of both fixtures. Its answer is the first record write since the service
   // started (reported, not judged).
   const first = await answerOne();
-  const pattern = first.doc.rows[0];
+  // Seeded rows carry a time no answer of this test has (same length, so the same bytes): the newest row is told
+  // from them by its time.
+  const pattern = { ...first.doc.rows[0], at: '2020-01-01T00:00:00.000Z' };
   const document = (list, dropped = 0) => Buffer.from(JSON.stringify({ schemaVersion: 1, kind: 'lab-trainer', createdAt: pattern.at, dropped, lastDroppedAt: null, rows: list }));
   const rowBytes = Buffer.byteLength(JSON.stringify(pattern));
   // ① Rows of this service as they are, as many as fit under the 2 MiB bound (a real row is about 1.1 KB: some 1,900
@@ -167,7 +169,7 @@ test('#363: an answer recorded against a full trainer record in a real service: 
       const read = await history();
       assert.equal(read.answer.status, 200, JSON.stringify(read.answer));
       assert.deepEqual([read.answer.available, read.answer.retention.kept, read.answer.retention.skippedRows, read.answer.totals.answers], [true, list.length, 0, list.length]);
-      if (name === 'rows') assert.equal(read.answer.totals.excluded.otherVersion >= 1000, true);
+      if (name === 'rows') assert.equal(read.answer.totals.excluded.otherVersion, 1000, 'exactly the half of other rules: no row of this service\'s rules is taken for another version');
       reads.push(Math.round(read.ms));
       const { doc, event } = await answerOne();
       if (name === 'bytes') assert.ok(doc.rows.length < list.length + 1 && doc.dropped > 5 && fs.statSync(file).size <= TRAINER_BOUND, `${doc.rows.length} rows kept, ${doc.dropped} dropped`);

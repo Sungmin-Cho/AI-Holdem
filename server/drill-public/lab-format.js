@@ -54,6 +54,7 @@ const ERRORS = {
   STUDY_BUSY: '학습실의 연습 상태를 확인할 수 없어 내용을 보여 주지 않았습니다. 학습실에서 현재 상태를 확인해 주세요.',
   LOCKED: '학습 서비스가 바쁩니다. 잠시 뒤 다시 시도해 주세요.',
   USAGE: '요청 형식이 올바르지 않습니다.',
+  LAB_HISTORY_MISMATCH: '요청한 기간과 다른 기록이 와서 보여 주지 않았습니다. 다시 불러와 주세요.',
   NOT_FOUND: '이 학습 서비스에서는 쓸 수 없는 기능입니다.',
   UNAUTHORIZED: '접속 토큰이 만료되었거나 유효하지 않습니다. 학습실 링크를 다시 열어 주세요.',
   FORBIDDEN: '이 주소에서는 연구실을 열 수 없습니다.',
@@ -371,6 +372,7 @@ const HISTORY_UNAVAILABLE = {
   newer: '더 새 버전의 학습 서비스가 쓴 기록이라 읽지 않았습니다.',
   corrupt: '기록 파일이 손상되어 읽을 수 없습니다. 다음 답을 기록할 때 원본을 따로 보관하고 새로 시작합니다.',
   unavailable: '기록 파일을 읽을 수 없습니다(너무 크거나 접근할 수 없습니다).',
+  charts: '지금 쓰는 기준표를 읽지 못해 답을 견줄 수 없습니다.',
 };
 const SEATS = { ip: '나중에 행동(IP)', oop: '먼저 행동(OOP)' };
 const day = (iso) => { const at = new Date(iso); return Number.isNaN(at.getTime()) ? '—' : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`; };

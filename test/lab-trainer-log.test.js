@@ -389,6 +389,210 @@ test('#363 a day whose midnight is skipped (a clock change at 00:00) still start
   }
 });
 
+test('#363 t2: the new bytes are staged and synced before the last look; a change during the staging is never written over', () => {
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  const staged = (dir) => fs.readdirSync(dir).filter((name) => name.startsWith(`.${TRAINER_FILE}.`) && name.endsWith('.tmp'));
+  for (const kind of ['absent', 'good']) {
+    const dir = root();
+    if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    let during = null;
+    assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
+      during = staged(dir).map((name) => fs.readFileSync(path.join(dir, name)).length);
+      fs.writeFileSync(file(dir), newer);
+    } }), (error) => error.code === 'TRAINER_CHANGED', kind);
+    assert.equal(during.length, 1, `${kind}: the new bytes were already staged when the file was looked at again`);
+    assert.ok(during[0] > 0);
+    assert.ok(fs.readFileSync(file(dir)).equals(newer), `${kind}: the file put there is left as it is`);
+    assert.deepEqual(staged(dir), [], `${kind}: nothing staged is left behind`);
+  }
+  // A corrupt file changed between the read and the keeping aside: the bytes kept are the bytes found corrupt, and the
+  // file put there since is not written over.
+  const dir = root();
+  const broken = Buffer.from('{"schemaVersion":1,');
+  fs.writeFileSync(file(dir), broken);
+  assert.throws(() => appendTrainerRow(dir, row(), { at: '2026-12-01T10:02:00.000Z', afterRead: () => fs.writeFileSync(file(dir), newer) }),
+    (error) => error.code === 'TRAINER_CHANGED');
+  assert.ok(fs.readFileSync(path.join(dir, 'lab-trainer.corrupt-2026-12-01T10-02-00-000Z.json')).equals(broken));
+  assert.ok(fs.readFileSync(file(dir)).equals(newer));
+});
+
+test('#363 t2: a first record left with its staging name still linked is mended by the next row; any other second link is not', () => {
+  // The process ended between the link and the unlink: the staging name is still there, linked to the record.
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const twin = path.join(dir, `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp`);
+  fs.linkSync(file(dir), twin);
+  assert.deepEqual(readTrainerLog(dir), { status: 'unavailable', code: 'UNSAFE_PATH' }, 'two links: refused, and reading mends nothing');
+  assert.equal(fs.existsSync(twin), true);
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.equal(fs.existsSync(twin), false);
+  assert.deepEqual(readTrainerLog(dir).doc.rows.map((each) => each.at), ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z']);
+  // A second link under any other name (a backup made with a hard link), or a staging name of another file: left as
+  // they are, and the record is not written.
+  for (const name of ['backup.json', `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp.old`, `.other.json.4242.1764583200000.9f3a.tmp`]) {
+    const other = root();
+    appendTrainerRow(other, row(), at('2026-12-01T10:00:00.000Z'));
+    const before = fs.readFileSync(file(other));
+    fs.linkSync(file(other), path.join(other, name));
+    assert.throws(() => appendTrainerRow(other, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE', name);
+    assert.equal(fs.existsSync(path.join(other, name)), true, name);
+    assert.ok(fs.readFileSync(file(other)).equals(before), name);
+  }
+  // A staging name of the record's pattern linked to another file: not removed either.
+  const elsewhere = root();
+  appendTrainerRow(elsewhere, row(), at('2026-12-01T10:00:00.000Z'));
+  fs.writeFileSync(path.join(elsewhere, 'other'), 'x');
+  fs.linkSync(file(elsewhere), path.join(elsewhere, 'backup.json'));
+  fs.linkSync(path.join(elsewhere, 'other'), path.join(elsewhere, `.${TRAINER_FILE}.1.2.ab.tmp`));
+  assert.throws(() => appendTrainerRow(elsewhere, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE');
+  assert.equal(fs.existsSync(path.join(elsewhere, `.${TRAINER_FILE}.1.2.ab.tmp`)), true);
+});
+
+test('#363 t2: a first publication is not reported until the record has a single link', () => {
+  const staging = (dir) => fs.readdirSync(dir).find((name) => name.startsWith(`.${TRAINER_FILE}.`) && name.endsWith('.tmp'));
+  // The staging name could not be removed (here: another name of the staging pattern stands for it): it is removed
+  // before the row is reported recorded.
+  const mended = root();
+  const left = path.join(mended, `.${TRAINER_FILE}.1.2.ab.tmp`);
+  appendTrainerRow(mended, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => fs.linkSync(path.join(mended, staging(mended)), left) });
+  assert.equal(fs.existsSync(left), false);
+  assert.equal(fs.statSync(file(mended)).nlink, 1);
+  assert.deepEqual(readTrainerLog(mended).doc.rows, [row()]);
+  // A second link that is no staging name: the row is not reported recorded (and the file is not touched).
+  const linked = root();
+  const other = path.join(linked, 'backup.json');
+  assert.throws(() => appendTrainerRow(linked, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => fs.linkSync(path.join(linked, staging(linked)), other) }),
+    (error) => error.code === 'TRAINER_LINKED');
+  assert.equal(fs.statSync(file(linked)).nlink, 2);
+});
+
+test('#363 t2: a UTF-8 signature is not part of the text: a newer file behind one stays newer; a v1 file behind one is read', () => {
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const newer = Buffer.concat([bom, Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: [] }))]);
+  const dir = root();
+  fs.writeFileSync(file(dir), newer);
+  assert.deepEqual(readTrainerLog(dir), { status: 'newer' });
+  assert.throws(() => appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z')), (error) => error.code === 'TRAINER_NEWER');
+  assert.ok(fs.readFileSync(file(dir)).equals(newer));
+  assert.deepEqual(fs.readdirSync(dir), [TRAINER_FILE], 'nothing kept aside, nothing started');
+  // A v1 file saved with a signature: read, and the next row is added to it.
+  const v1 = root();
+  appendTrainerRow(v1, row(), at('2026-12-01T10:00:00.000Z'));
+  fs.writeFileSync(file(v1), Buffer.concat([bom, fs.readFileSync(file(v1))]));
+  assert.equal(readTrainerLog(v1).status, 'ok');
+  appendTrainerRow(v1, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.equal(readTrainerLog(v1).doc.rows.length, 2);
+  // A damaged byte after a signature is still damage.
+  const damaged = root();
+  fs.writeFileSync(file(damaged), Buffer.concat([bom, Buffer.from('{"schemaVersion":1,"kind":"lab-'), Buffer.from([0xff]), Buffer.from('"}')]));
+  assert.deepEqual(readTrainerLog(damaged), { status: 'corrupt', code: 'BAD_JSON' });
+});
+
+test('#363 t2: a row JSON cannot write back as it was read stays a row that cannot be read, and never stops a row from being added', () => {
+  const now = Date.parse('2026-12-01T12:00:00.000Z');
+  const counts = (dir) => { const all = summarizeTrainer(readTrainerLog(dir), { now, period: 'all', current }); return [all.totals.answers, all.totals.comparable, all.retention.skippedRows]; };
+  // A good row whose `reason` reads as Infinity (1e400): not this format, so skipped; a rewrite would have made it null.
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const text = fs.readFileSync(file(dir), 'utf8');
+  const kept = JSON.parse(text);
+  const odd = JSON.stringify(row({ at: '2026-12-01T10:00:30.000Z' })).replace('"reason":null', '"reason":1e400');
+  fs.writeFileSync(file(dir), text.replace(/\]\}$/, `,${odd}]}`));
+  assert.equal(readTrainerLog(dir).doc.rows[1].grade.reason, Infinity);
+  assert.deepEqual(counts(dir), [1, 1, 1]);
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.deepEqual(counts(dir), [2, 2, 1], 'the skipped row is still skipped after the rewrite');
+  assert.deepEqual(readTrainerLog(dir).doc.rows[1], { unreadable: true });
+  assert.deepEqual(readTrainerLog(dir).doc.rows[0], kept.rows[0]);
+  // A row nested too deep for some runtimes to write (Node 22 cannot write it; later ones can): either way the row is
+  // added and the deep one stays uncounted.
+  const deep = root();
+  appendTrainerRow(deep, row(), at('2026-12-01T10:00:00.000Z'));
+  const nested = `${'['.repeat(50_000)}${']'.repeat(50_000)}`;
+  fs.writeFileSync(file(deep), fs.readFileSync(file(deep), 'utf8').replace(/\]\}$/, `,${nested}]}`));
+  assert.deepEqual(counts(deep), [1, 1, 1]);
+  appendTrainerRow(deep, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.deepEqual(counts(deep), [2, 2, 1]);
+});
+
+test('#363 t2: a count of dropped rows the format cannot hold is not written: the file stays as it is', () => {
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const doc = JSON.parse(fs.readFileSync(file(dir), 'utf8'));
+  const full = Buffer.from(JSON.stringify({ ...doc, dropped: Number.MAX_SAFE_INTEGER }));
+  fs.writeFileSync(file(dir), full);
+  assert.equal(readTrainerLog(dir).status, 'ok');
+  assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', limits: { ...TRAINER_LIMITS, rows: 1 } }),
+    (error) => error.code === 'TRAINER_FULL');
+  assert.ok(fs.readFileSync(file(dir)).equals(full));
+  // Without a cut the count does not grow: the row is added.
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  assert.equal(readTrainerLog(dir).doc.rows.length, 2);
+});
+
+test('#363 t2: a chart that cannot be read makes the trends unavailable, looked for once; a chart key this build lacks is another version', () => {
+  const rows = [row(), row({ at: '2026-12-01T10:01:00.000Z' })];
+  const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: rows[0].at, dropped: 0, lastDroppedAt: null, rows } };
+  let calls = 0;
+  const failing = { chart: () => { calls += 1; throw Object.assign(new Error('dataset unreadable'), { code: 'DATASET_INVALID' }); } };
+  assert.deepEqual(summarizeTrainer(read, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: 'all', current: failing }), { available: false, reason: 'charts' });
+  assert.equal(calls, 1);
+  const missing = summarizeTrainer(read, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: 'all', current: { chart: () => null } });
+  assert.deepEqual([missing.totals.answers, missing.totals.excluded.otherVersion, missing.retention.skippedRows], [2, 2, 0]);
+  // A row of other rules never asks for a chart.
+  assert.equal(classifyRow(row({ versions: { rules: '0' } }), failing), 'otherVersion');
+});
+
+// The service's zone for the length of `run`, when this runtime can take it (`proof` says the zone is in effect).
+function inZone(t, zone, proof, run) {
+  const was = process.env.TZ;
+  process.env.TZ = zone;
+  try {
+    if (!proof()) { t.skip(`the ${zone} zone is not available to this runtime`); return; }
+    run();
+  } finally {
+    if (was === undefined) delete process.env.TZ; else process.env.TZ = was;
+  }
+}
+
+test('#363 t2: a clock set back across midnight: a row belongs to the local date of its time, in its period and its day', (t) => {
+  // Newfoundland went from 00:01 NDT back to 23:01 NST on 2010-11-07: 03:00Z was 23:30 on November 6, after the first
+  // midnight of November 7.
+  inZone(t, 'America/St_Johns', () => { const d = new Date('2010-11-07T03:00:00.000Z'); return d.getDate() === 6 && d.getHours() === 23 && d.getMinutes() === 30; }, () => {
+    const back = '2010-11-07T03:00:00.000Z';
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: back, dropped: 0, lastDroppedAt: null, rows: [row({ at: back })] } };
+    // A week later: November 6 is out of the week (November 7–13), and nothing breaks.
+    const later = summarizeTrainer(read, { now: new Date(2010, 10, 13, 12).getTime(), period: '7d', current });
+    assert.deepEqual([later.totals.answers, later.byDay[0].date, later.byDay.reduce((sum, day) => sum + day.answers, 0)], [0, '2010-11-07', 0]);
+    // On November 6 itself: today's answer, in today's cell.
+    const same = summarizeTrainer(read, { now: new Date(2010, 10, 6, 12).getTime(), period: '7d', current });
+    assert.deepEqual([same.totals.answers, same.byDay.at(-1).date, same.byDay.at(-1).answers], [1, '2010-11-06', 1]);
+    const all = summarizeTrainer(read, { now: new Date(2010, 10, 13, 12).getTime(), period: 'all', current });
+    assert.deepEqual([all.totals.answers, all.byDay.find((day) => day.date === '2010-11-06').answers], [1, 1]);
+  });
+});
+
+test('#363 t2: a date skipped whole is still a date of the table: seven dates in a week', (t) => {
+  // Samoa skipped 2011-12-30 (from 23:59:59 on the 29th, UTC−10, to 00:00 on the 31st, UTC+14).
+  inZone(t, 'Pacific/Apia', () => new Date(Date.UTC(2011, 11, 30, 10)).getDate() === 31 && new Date(Date.UTC(2011, 11, 29, 12)).getDate() === 29, () => {
+    const at29 = new Date(2011, 11, 29, 12).toISOString();
+    const at31 = new Date(2011, 11, 31, 12).toISOString();
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: at29, dropped: 0, lastDroppedAt: null, rows: [row({ at: at29 }), row({ at: at31 })] } };
+    const week = summarizeTrainer(read, { now: new Date(2012, 0, 2, 12).getTime(), period: '7d', current });
+    assert.deepEqual(week.byDay.map((day) => day.date), ['2011-12-27', '2011-12-28', '2011-12-29', '2011-12-30', '2011-12-31', '2012-01-01', '2012-01-02']);
+    assert.deepEqual(week.byDay.map((day) => day.answers), [0, 0, 1, 0, 1, 0, 0]);
+  });
+});
+
+test('#363 t2: an hour that happens twice (Santiago, 2025-04-05 23:00–24:00): both of its answers are in that one day', (t) => {
+  inZone(t, 'America/Santiago', () => new Date('2025-04-06T02:30:00.000Z').getHours() === 23 && new Date('2025-04-06T03:30:00.000Z').getHours() === 23, () => {
+    const rows = [row({ at: '2025-04-06T02:30:00.000Z' }), row({ at: '2025-04-06T03:30:00.000Z' })];
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: rows[0].at, dropped: 0, lastDroppedAt: null, rows } };
+    const week = summarizeTrainer(read, { now: new Date(2025, 3, 6, 12).getTime(), period: '7d', current });
+    assert.deepEqual([week.totals.answers, week.byDay.at(-2).date, week.byDay.at(-2).answers, week.byDay.at(-1).answers], [2, '2025-04-05', 2, 0]);
+  });
+});
+
 // ---- the boundary ------------------------------------------------------------------------------------------------------
 
 test('#363 only the lab service reads or writes the record: the module is imported there alone, the file named nowhere else, no ledger knows it', async () => {

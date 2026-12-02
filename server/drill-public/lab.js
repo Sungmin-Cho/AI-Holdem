@@ -530,7 +530,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         const valid = () => state.question === question && !state.feedback;
         const install = (graded) => {
           state.feedback = graded.grade;
-          state.recorded = logged ? graded.recorded !== false : null;
+          // Three states: saved (the service said so), not saved, and not said (worded as neither).
+          state.recorded = logged ? (graded.recorded === true ? true : graded.recorded === false ? false : null) : null;
           state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
             converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
         };
@@ -888,9 +889,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           return;
         }
         if (gen !== historyGen || state.mode !== 'trainer' || state.veiled || state.locked || state.historyPeriod !== period) return;
-        // Bound to the period it was asked for (an unreadable record's answer names no period of its own).
+        // Bound to the period it was asked for: an unreadable record's answer names no period of its own (it is given
+        // the one asked for); trends of another period than the one asked for are not shown under it.
         const { ok: _ok, ...summary } = answer;
-        state.history = { ...summary, period };
+        if (summary.available !== false && summary.period !== period) { state.historyError = 'LAB_HISTORY_MISMATCH'; return; }
+        state.history = summary.available === false ? { ...summary, period } : summary;
         // They came through the gate just now (installed first: the minute is theirs).
         opened();
       } finally {
@@ -952,11 +955,13 @@ export function mountLab({ doc = document, location = window.location, history =
       return { ...body, ok: response.ok && body.ok === true };
     } finally { clearTimeout(timer); }
   }
+  // The trainer record's card last painted with trends on it, and those trends (see withdrawHistory).
+  let historyPainted = null;
   const controller = createLabController({ ...controllerOptions, api, onState: render });
   const { state } = controller;
-  // The editor's card emptied: by replacing its children, or (if that throws) by removing them one by one, or by
-  // clearing its text. Whichever works first; none of them throws past here.
-  function emptyEditor(box) {
+  // A card emptied (the editor's, or the trainer record's): by replacing its children, or (if that throws) by removing
+  // them one by one, or by clearing its text. Whichever works first; none of them throws past here.
+  function emptyNode(box) {
     try { box.replaceChildren(); return; } catch { /* the next way */ }
     try { while (box.lastChild) box.removeChild(box.lastChild); } catch { /* the next way */ }
     try { if (box.firstChild || box.children?.length) box.textContent = ''; } catch { /* nothing more to try */ }
@@ -973,7 +978,8 @@ export function mountLab({ doc = document, location = window.location, history =
     const steps = [
       () => { $('range-editor').hidden = true; },
       () => { editorBuilt = null; editorControls = null; },
-      () => emptyEditor($('range-editor')),
+      () => emptyNode($('range-editor')),
+      () => withdrawHistory(true),
       () => $('lab-view').replaceChildren(),
       () => $('hand-panel').replaceChildren(),
       () => { $('solve-panel').hidden = true; },
@@ -1187,7 +1193,7 @@ export function mountLab({ doc = document, location = window.location, history =
       box.hidden = true;
       editorBuilt = null;
       editorControls = null;
-      emptyEditor(box);
+      emptyNode(box);
       return;
     }
     const key = `${editor.spotId}:${editor.gen}`;
@@ -1275,6 +1281,16 @@ export function mountLab({ doc = document, location = window.location, history =
       renderDetail(box, node, picked);
     } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
   }
+  // Trends the state no longer holds (a lost authorization, a cover, a lock, another period, the tab left) come off
+  // the card last painted with them first, on their own, before the rest is painted again: a paint that fails after
+  // this leaves no withdrawn trends on screen. Leaving the page takes them off too.
+  function withdrawHistory(always = false) {
+    if (!historyPainted || (!always && historyPainted.summary === state.history)) return;
+    const { node } = historyPainted;
+    historyPainted = null;
+    try { node.hidden = true; } catch { /* emptied all the same */ }
+    emptyNode(node);
+  }
   // The trainer record's trends: three periods, a button that asks for them, and what came back for the period picked.
   function historyCard() {
     const card = el('section', null, 'lab-history ui-card');
@@ -1311,6 +1327,7 @@ export function mountLab({ doc = document, location = window.location, history =
       }
     }
     card.append(el('p', LAB_TRAINER_HISTORY_NOTE_KO, 'ui-caption'));
+    historyPainted = summary ? { node: card, summary } : null;
     return card;
   }
   function renderGrade(box, grade, own) {
@@ -1345,6 +1362,8 @@ export function mountLab({ doc = document, location = window.location, history =
     const inEditor = box.contains(doc.activeElement);
     const loose = !doc.activeElement || doc.activeElement === doc.body;
     // The editor first, on its own: weights the grant no longer covers come off even when the rest of the paint fails.
+    // So do trends the state no longer holds.
+    try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
     try { renderEditor(); } finally {
       try { paint(lab, status); } finally {
         const control = (key) => [...lab.querySelectorAll('[data-lab-edit]')].find((node) => node.dataset.labEdit === key && !node.disabled) ?? null;

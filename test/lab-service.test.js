@@ -1611,11 +1611,20 @@ test('#363: the drill lock held by someone else: a measurement run that opens, o
       ? () => writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null })
       : () => { left = true; };
     const answering = codeOf(service.answer({ questionId: question.questionId, action: 0 }, send));
-    while (refused === 0) await sleep(2);
-    free();
-    await holding;
+    // Waits for the first refusal of the held lock, for as long as the answer is still waiting and at most 10 s (an
+    // answer that settles without one, or never meets one, fails here instead of polling forever); the lock is let go
+    // whatever happened.
+    let settled = false;
+    void answering.then(() => { settled = true; });
+    const deadline = Date.now() + 10_000;
+    try {
+      while (refused === 0 && !settled && Date.now() < deadline) await sleep(2);
+      assert.ok(refused >= 1, `${what}: the held lock was refused before the answer settled`);
+    } finally {
+      free();
+      await holding;
+    }
     assert.equal(await answering, what === 'a run opens' ? 'GRID_LOCKED' : 'CLIENT_GONE', what);
-    assert.ok(refused >= 1);
     assert.deepEqual([sent.length, viewMark(store) === mark, trainerRows(store).length], [0, true, 0], what);
   }
 });

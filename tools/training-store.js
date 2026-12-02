@@ -353,8 +353,10 @@ export function openContained(root, segments, { maxBytes } = {}) {
 /**
  * Write `bytes` under `root` by single-component segments.
  * `create` uses link(tmp, dest) (EEXIST → EXISTS); `replace` uses rename.
+ * `beforeRename`, when given, is called once the new bytes are staged and synced, right before the link or the
+ * rename: if it throws, nothing is published (the staged file is removed) and its error is thrown.
  */
-export function writeContained(root, segments, bytes, { mode } = {}) {
+export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
     throw coded('BAD_SEGMENT', '경로 세그먼트가 비어 있습니다.');
   }
@@ -399,6 +401,7 @@ export function writeContained(root, segments, bytes, { mode } = {}) {
     fs.writeFileSync(fd, buf);
     fs.fchmodSync(fd, FILE_MODE);
     fs.fsyncSync(fd);
+    beforeRename?.();
     reinspectAncestors(ancestors);
     if (mode === 'replace') {
       fs.renameSync(tmpPath, destPath);
@@ -424,4 +427,40 @@ export function writeContained(root, segments, bytes, { mode } = {}) {
     if (!published && tmpId) unlinkTmpIfOurs(tmpPath, tmpId, ancestors);
     throw error;
   }
+}
+
+/**
+ * A file `writeContained(..., { mode: 'create' })` published whose staging name was not removed (the unlink failed, or
+ * the process ended between the link and the unlink): the file has two links, and every contained read refuses it.
+ * Removes that staging name — only a name of the staging pattern, in the same directory, linked to the very same file —
+ * and returns whether the file now has a single link. Any other second link is left as it is (and stays refused).
+ */
+export function unlinkStagingTwin(root, segments) {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    throw coded('BAD_SEGMENT', '경로 세그먼트가 비어 있습니다.');
+  }
+  for (const segment of segments) assertSafeSegment(segment);
+  const dirSegments = segments.slice(0, -1);
+  const ancestors = walkAncestors(root, dirSegments);
+  const dir = dirSegments.length === 0 ? root : path.join(root, ...dirSegments);
+  const name = segments[segments.length - 1];
+  const destPath = path.join(dir, name);
+  const dest = lstatExact(destPath);
+  if (dest.isSymbolicLink() || !dest.isFile()) return false;
+  if (dest.nlink === 1) return true;
+  if (dest.nlink !== 2) return false;
+  // uniqueTmpPath's names for this file: `.<name>.<pid>.<ms>.<hex>.tmp`.
+  const prefix = `.${name}.`;
+  const twins = fs.readdirSync(dir).filter((entry) => entry.startsWith(prefix) && /^\d+\.\d+\.[0-9a-f]*\.tmp$/.test(entry.slice(prefix.length)))
+    .filter((entry) => {
+      try {
+        const st = lstatExact(path.join(dir, entry));
+        return !st.isSymbolicLink() && st.isFile() && st.dev === dest.dev && st.ino === dest.ino;
+      } catch { return false; }
+    });
+  if (twins.length !== 1) return false;
+  reinspectAncestors(ancestors);
+  fs.unlinkSync(path.join(dir, twins[0]));
+  const after = lstatExact(destPath);
+  return !after.isSymbolicLink() && after.isFile() && after.dev === dest.dev && after.ino === dest.ino && after.nlink === 1;
 }

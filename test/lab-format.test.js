@@ -2694,7 +2694,7 @@ test('#363: a click queued behind an answer that is refused for good is not sent
 });
 
 test('#363: a record that cannot be read is said for the period asked about (its answer names no period of its own)', async () => {
-  for (const reason of ['newer', 'corrupt', 'unavailable']) {
+  for (const reason of ['newer', 'corrupt', 'unavailable', 'charts']) {
     const h = harness(recording({ '/api/lab/trainer-history': () => ({ ok: true, available: false, reason }) }));
     await h.controller.start();
     await h.controller.setMode('trainer');
@@ -2859,4 +2859,27 @@ test('#363: an answer by id is used in the turn it is found usable, and so is it
     }
     assert.deepEqual([...outcomes].sort(), ['not yet', 'used'], `${kind.name}: both sides of the race were reached`);
   }
+});
+
+test('#363 t2: a row is said to be saved only when the service says so; trends of another period than the one asked for are not shown', async () => {
+  // Three states: saved, not saved, and not said (an answer without `recorded` is worded as neither).
+  for (const [recorded, expected] of [[true, true], [false, false], [undefined, null], ['yes', null], [1, null]]) {
+    const h = await solvedPage(recording({ '/api/lab/answer': (body) => ({ ok: true, grade: graded({ action: body.action }), ...(recorded === undefined ? {} : { recorded }), solve: done }) }), 'trainer');
+    await h.controller.answer(1);
+    assert.equal(h.state.recorded, expected, String(recorded));
+  }
+  // Trends of 7d asked for, trends of 30d answered: neither shown under 7d nor under 30d.
+  const h = harness(recording({ '/api/lab/trainer-history': () => summaryOf('30d') }));
+  await h.controller.start();
+  await h.controller.setMode('trainer');
+  await h.controller.loadHistory();
+  assert.deepEqual([h.state.history, h.state.historyError, h.state.historyLoading, h.deadlines.size], [null, 'LAB_HISTORY_MISMATCH', false, 0]);
+  assert.match(labError('LAB_HISTORY_MISMATCH'), /기간/);
+  // An answer that names no period while it says the trends are there is not shown either.
+  const { period: _p, ...nameless } = summaryOf('7d');
+  const g = harness(recording({ '/api/lab/trainer-history': () => nameless }));
+  await g.controller.start();
+  await g.controller.setMode('trainer');
+  await g.controller.loadHistory();
+  assert.deepEqual([g.state.history, g.state.historyError], [null, 'LAB_HISTORY_MISMATCH']);
 });
