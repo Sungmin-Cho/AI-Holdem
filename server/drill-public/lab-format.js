@@ -7,7 +7,13 @@ import { chartClassAt } from './spot-chart.js';
 export const LAB_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음. 레인지 편집으로 고쳤다면 직접 고친 값), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
 export const LAB_CHIP_EV_KO = '값은 칩(BB) 기준입니다. 토너먼트 핸드에서도 상금 가치(ICM)는 반영하지 않습니다.';
 export const LAB_FOCUS_MENU_KO = '이 자리의 비교는 프리셋 벳 크기들과 실제로 쓴 크기 가운데서 한 것입니다(실제 크기가 프리셋과 거의 같으면 그 프리셋 자리를 대신합니다). 다른 크기는 이 풀이에 없고, 모델이 실제 크기를 거의 쓰지 않으면 값을 견줄 수 없습니다.';
-export const LAB_SAMPLING_KO = '문제는 고른 자리(무작위면 두 자리 중 하나를 반반으로)에서, 모델이 스스로 플레이할 때 그 자리의 결정이 나오는 빈도대로 뽑습니다. 요약은 이 창에서만 유지되고 저장되지 않습니다.';
+export const LAB_SAMPLING_KO = '문제는 고른 자리(무작위면 두 자리 중 하나를 반반으로)에서, 모델이 스스로 플레이할 때 그 자리의 결정이 나오는 빈도대로 뽑습니다.';
+// What becomes of an answer: kept in the lab's trainer record (a service that says so), or nowhere but this window.
+export const LAB_TRAINER_SAVED_KO = '"이 창의 연습"은 이 창에서만 셉니다. 답은 학습 서비스의 연구실 트레이너 기록에도 남습니다 — 점수·목표·복습·학습 효과 평가·플레이 리포트와 별개의 집계입니다.';
+export const LAB_SESSION_ONLY_KO = '"이 창의 연습"은 이 창에서만 셉니다. 이 학습 서비스는 답을 저장하지 않습니다.';
+export const LAB_NOT_RECORDED_KO = '이 답은 트레이너 기록에 남기지 못했습니다(채점은 그대로입니다).';
+export const LAB_TRAINER_HISTORY_NOTE_KO = '모델과의 비교(추정 레인지 기준 근사 균형)입니다. 실력·수익·GTO 정답의 증명이 아니며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 들어가지 않습니다. 답하지 않고 넘긴 문제는 기록되지 않습니다. 기록은 최대 약 40일치(하루 50문제 기준)가 남고, 실제로 남은 수를 아래에 적습니다.';
+export const TRAINER_PERIOD_LABELS = Object.freeze({ '7d': '최근 7일', '30d': '최근 30일', all: '남아 있는 전체' });
 
 const POT_TYPES = { srp: '싱글 레이즈 팟', '3bp': '3벳 팟' };
 const STREETS = { flop: '플랍', turn: '턴', river: '리버' };
@@ -38,6 +44,8 @@ const ERRORS = {
   LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
   LAB_STALE: '풀이가 더 진행되어 이전 내용과 맞지 않습니다. 다시 불러옵니다.',
   LAB_NO_QUESTION: '이번에는 그 자리의 결정이 뽑히지 않았습니다. 다시 시도해 주세요.',
+  LAB_QUESTION_GONE: '이 문제는 더 이상 답할 수 없습니다. 다음 문제를 눌러 주세요.',
+  LAB_ANSWERED: '이 문제의 답은 이미 받았습니다(다른 창이거나 응답이 끊겼습니다). 다음 문제로 넘어가 주세요.',
   LAB_OCCUPIED: '다른 창에서 연 풀이가 있습니다.',
   LAB_FAILED: '풀이가 실패했습니다. 다시 시도해 주세요.',
   LAB_RECORD_FAILED: '차트 열람 기록을 쓰지 못해 내용을 보여 주지 않았습니다. 잠시 뒤 다시 시도해 주세요.',
@@ -302,7 +310,7 @@ export function sessionSummary(results) {
   const comparable = results.filter((result) => result.comparable && result.converged);
   const loose = results.filter((result) => result.comparable && !result.converged).length;
   const mean = comparable.length ? comparable.reduce((sum, result) => sum + result.gapShare, 0) / comparable.length : null;
-  const parts = [`문제 ${results.length}개`];
+  const parts = [`이 창의 연습: 문제 ${results.length}개`];
   parts.push(`견줄 수 있었던 답 ${comparable.length}개`);
   if (mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(mean, 1)}`);
   if (loose) parts.push(`덜 풀린 풀이에서 답한 ${loose}개는 평균에서 뺐습니다`);
@@ -353,4 +361,40 @@ export function readLabEntry(location) {
     game: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(game ?? '') ? game : null,
     hand: /^[1-9][0-9]{0,8}$/.test(hand ?? '') ? Number(hand) : null,
   };
+}
+
+// ---- the trainer record's trends ---------------------------------------------------------------------------------
+const HISTORY_UNAVAILABLE = {
+  newer: '더 새 버전의 학습 서비스가 쓴 기록이라 읽지 않았습니다.',
+  corrupt: '기록 파일이 손상되어 읽을 수 없습니다. 다음 답을 기록할 때 원본을 따로 보관하고 새로 시작합니다.',
+  unavailable: '기록 파일을 읽을 수 없습니다(너무 크거나 접근할 수 없습니다).',
+};
+const SEATS = { ip: '나중에 행동(IP)', oop: '먼저 행동(OOP)' };
+const day = (iso) => { const at = new Date(iso); return Number.isNaN(at.getTime()) ? '—' : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`; };
+const counted = (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${cell.comparable}개${cell.comparable
+  ? ` · 평균 차이 팟의 ${pct(cell.meanGapShare, 1)} · 거의 같음 ${pct(cell.closeShare)}` : ''}`;
+
+/**
+ * The trends of the trainer record as lines of text: `unavailable` (why it cannot be read), or a headline, what was
+ * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds.
+ */
+export function trainerHistoryView(summary) {
+  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable };
+  const { totals, metrics, retention } = summary;
+  const headline = metrics.answers
+    ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 팟의 ${pct(metrics.meanGapShare, 1)} · 거의 같음(팟의 1% 이하) ${pct(metrics.closeShare)}`
+      + ` · 구간: 거의 같음 ${metrics.bands.close} · 차이 있음 ${metrics.bands.clear} · 큰 차이 ${metrics.bands.wide}`
+    : totals.answers ? '이 기간에 견줄 수 있었던 답이 없습니다.' : '이 기간에 기록된 답이 없습니다.';
+  const { otherVersion, edited, incomparable, unconverged } = totals.excluded;
+  const left = [['다른 버전', otherVersion], ['직접 고친 레인지', edited], ['견줄 수 없음', incomparable], ['덜 풀린 풀이', unconverged]].filter(([, n]) => n > 0);
+  const excluded = left.length ? `기록된 답 ${totals.answers}개 중 빠진 답: ${left.map(([name, n]) => `${name} ${n}`).join(' · ')}` : null;
+  const kinds = summary.byKind.filter((cell) => cell.answers > 0)
+    .map((cell) => ({ label: `${streetLabel(cell.street)} · ${potTypeLabel(cell.potType)} · ${SEATS[cell.seat] ?? cell.seat}`, text: counted(cell) }));
+  const trees = summary.byTree.filter((cell) => cell.answers > 0).map((cell) => ({ label: treeLabel(cell.tree), text: counted(cell) }));
+  const days = summary.byDay.filter((cell) => cell.answers > 0).map((cell) => ({ label: cell.date, text: counted(cell) }));
+  const kept = [`남아 있는 답 ${retention.kept}개`];
+  if (retention.dropped) kept.push(`오래되어 지운 답 ${retention.dropped}개`);
+  if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
+  if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
+  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · ') };
 }

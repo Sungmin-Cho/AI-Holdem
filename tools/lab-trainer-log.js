@@ -270,6 +270,7 @@ export function summarizeTrainer(read, { now, period, current }) {
   for (let back = days - 1; back >= 0; back -= 1) byDay.set(localDate(midnight(now, back)), tally());
   const byKind = new Map(STREET_KINDS.flatMap((street) => POT_TYPES.flatMap((pot) => SEATS.map((seat) => [`${street}|${pot}|${seat}`, tally()]))));
   const byTree = new Map(TREE_NAMES.map((name) => [name, tally()]));
+  const rules = current?.rules ?? LAB_TRAINER_RULES;
   let skippedRows = 0;
   let oldest = null;
   for (const row of rows) {
@@ -280,17 +281,14 @@ export function summarizeTrainer(read, { now, period, current }) {
     if (!(ms >= from && ms < end)) continue;
     totals.answers += 1;
     if (kind !== 'comparable') totals.excluded[kind] += 1; else totals.comparable += 1;
-    // Where it falls: the day (any rules), and — under this build's rules only, whose words they are — its kind of
-    // spot and its bet sizes.
+    // Where it falls: the day (any rules), and — for a row of this build's rules only, whose words they are and which
+    // were checked against them — its kind of spot and its bet sizes.
     const counted = [];
     if (ms >= tableFrom) counted.push(byDay.get(localDate(ms)));
-    if (kind !== 'otherVersion' || row.versions.rules === (current?.rules ?? LAB_TRAINER_RULES)) {
-      if (kind !== 'otherVersion' || isRulesKnown(row)) {
-        counted.push(byKind.get(`${row.question.street}|${row.spot.potType}|${row.question.inPosition ? 'ip' : 'oop'}`), byTree.get(row.spot.tree));
-      }
+    if (row.versions.rules === rules) {
+      counted.push(byKind.get(`${row.question.street}|${row.spot.potType}|${row.question.inPosition ? 'ip' : 'oop'}`), byTree.get(row.spot.tree));
     }
     for (const t of [overall, ...counted]) {
-      if (!t) continue;
       t.answers += 1;
       if (kind !== 'comparable') continue;
       t.comparable += 1;
@@ -309,5 +307,3 @@ export function summarizeTrainer(read, { now, period, current }) {
       oldestKeptAt: oldest === null ? null : new Date(oldest).toISOString(), skippedRows },
   };
 }
-// A row of these rules left out for its charts, method or tree still says what kind of spot it was.
-const isRulesKnown = (row) => row.versions.rules === LAB_TRAINER_RULES;
