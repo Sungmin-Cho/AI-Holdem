@@ -1133,9 +1133,13 @@ test('#364: an edit makes a spot of its own, through the gate, and the spot it c
 });
 
 test('#364: edits that cannot be solved, spots that are not edited and unknown spots are refused before anything is written or kept', async (t) => {
-  const { store, service } = lab(t);
+  // A table of two, both places taken, and a chart-view record due: a refusal that took a place in the table or
+  // passed the gate would show.
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const { store, service } = lab(t, { now: () => clock, limits: { ...LAB_LIMITS, spots: 2 } });
   const river = await service.spot(RIVER, () => {});
   const turn = await service.spot({ ...TURN, flopLine: 'xx' }, () => {});
+  clock += LAB_LIMITS.ledgerEveryMs;
   const rows = ledgerRows(store).length;
   const sink = collector();
   const all = Object.fromEntries(Object.keys(river.spec.ranges[0]).length ? [...new Set([...Object.keys(river.spec.ranges[0]), ...Object.keys(river.spec.ranges[1])])].map((cls) => [cls, 1]) : []);
@@ -1152,10 +1156,18 @@ test('#364: edits that cannot be solved, spots that are not edited and unknown s
     assert.equal(await codeOf(service.editSpot({ spotId, ranges }, sink.send)), code, JSON.stringify(ranges).slice(0, 60));
   }
   assert.equal(await codeOf(service.spotRanges({ spotId: 'f'.repeat(24) }, sink.send)), 'LAB_NOT_FOUND');
+  // A body that is not an object is refused as an omitted one is (a coded error, not a TypeError).
+  assert.equal(await codeOf(service.editSpot(null, sink.send)), await codeOf(service.editSpot(undefined, sink.send)));
+  assert.equal(await codeOf(service.editSpot(null, sink.send)), 'LAB_SPEC_INVALID');
+  assert.equal(await codeOf(service.editSpot(7, sink.send)), 'LAB_SPEC_INVALID');
+  assert.equal(await codeOf(service.spotRanges(null, sink.send)), await codeOf(service.spotRanges(undefined, sink.send)));
+  assert.match(String(await codeOf(service.spotRanges(null, sink.send))), /^LAB_/);
   assert.equal(sink.sent.length, 0);
-  assert.equal(ledgerRows(store).length, rows, 'a refused edit records nothing');
-  // A table of two: neither refused edit took a place in it (both spots made above are still there).
-  assert.equal((await service.spotRanges({ spotId: river.spotId }, () => {})).spotId, river.spotId);
+  assert.equal(ledgerRows(store).length, rows, 'a refused edit records nothing, though a record was due');
+  // Neither refusal took a place in the table of two: both spots made above are still there. And a read that does
+  // pass the gate is on record (the record was due all along).
+  for (const spot of [river, turn]) assert.equal((await service.spotRanges({ spotId: spot.spotId }, () => {})).spotId, spot.spotId);
+  assert.ok(ledgerRows(store).length > rows, 'the read that passed the gate is on record');
 });
 
 test('#364: what a caller in the same process passes or is handed cannot reach what the service keeps', async (t) => {
@@ -1220,20 +1232,29 @@ test('#364: the editor\'s reads and edits pass the gate of the spot they came fr
   clock += LAB_LIMITS.ledgerEveryMs;
   await service.editSpot({ spotId: edited.spotId, ranges: [{ QQ: 1 }, base.spec.ranges[1]] }, () => {});
   assert.deepEqual(ledgerRows(store).slice(6).map((row) => row.spotKey), keys, 'an edit of an edited spot records the charts it came from');
+  // Within the hour, a practice run that started meanwhile: the editor's next read records all three charts afresh;
+  // read again under the same run, nothing new.
+  clock += 5_000;
+  writeSession(store, { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null });
+  await service.spotRanges({ spotId: base.spotId }, () => {});
+  assert.deepEqual(ledgerRows(store).slice(9).map((row) => row.spotKey), keys, 'a run that started within the hour gets all three charts');
+  clock += 5_000;
+  await service.spotRanges({ spotId: edited.spotId }, () => {});
+  assert.equal(ledgerRows(store).length, 12, 'the same run: nothing new');
   // A measurement run that opened after the spot was made: nothing of it leaves.
   writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null });
   const sink = collector();
   assert.equal(await codeOf(service.spotRanges({ spotId: base.spotId }, sink.send)), 'GRID_LOCKED');
   assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, sink.send)), 'GRID_LOCKED');
   assert.equal(sink.sent.length, 0);
-  assert.equal(ledgerRows(store).length, 9);
+  assert.equal(ledgerRows(store).length, 12);
   // A client that hung up gets nothing and nothing is recorded for it.
   fs.rmSync(training(store, 'drill-session.json'));
   clock += LAB_LIMITS.ledgerEveryMs;
   const gone = Object.assign(() => { throw new Error('must not be sent'); }, { gone: () => true });
   assert.equal(await codeOf(service.spotRanges({ spotId: base.spotId }, gone)), 'CLIENT_GONE');
   assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, gone)), 'CLIENT_GONE');
-  assert.equal(ledgerRows(store).length, 9);
+  assert.equal(ledgerRows(store).length, 12);
 });
 
 test('#364: the spot of the live solve is edited after the spot table has let it go; an expired one is not, and a played hand\'s spot never is', async (t) => {
