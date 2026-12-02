@@ -773,3 +773,21 @@ test('#364 i5: a solve stopped before its first iteration, then a refused author
   await bounded(page.settled(), 'the queue is through');
   assert.deepEqual([page.text('solve-note'), page.view().includes(LAB_NOTHING_SOLVED_KO), page.$('solve-more').disabled], [LAB_NOTHING_SOLVED_LOST_KO, false, true]);
 });
+
+test('#364 a redraw whose look for the focus fails still takes weights the grant no longer covers off the page, and paints the rest', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  assert.equal(cells(), 169);
+  const lab = page.$('lab-view');
+  let looked = 0;
+  lab.contains = function fail() { looked += 1; delete lab.contains; throw new Error('focus look failed'); };
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  assert.equal(looked, 1, 'the look for the focus failed at the redraw that withdrew the grant');
+  // The rest is painted: the notice of the refusal, and the editor's toggle is no longer offered.
+  assert.deepEqual([cells(), page.shown('range-editor'), page.text('lab-status'), inView('toggle')?.disabled ?? true], [0, false, labError('FORBIDDEN'), true]);
+});

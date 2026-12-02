@@ -1222,14 +1222,21 @@ export function mountLab({ doc = document, location = window.location, history =
   function render() {
     const lab = $('lab-view');
     const status = $('lab-status');
-    // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw.
-    const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
-    const focused = active?.dataset?.labCell ?? null;
-    const toggled = active?.dataset?.labEdit ?? null;
     const box = $('range-editor');
     const wasBuilt = editorBuilt;
-    const inEditor = box.contains(doc.activeElement);
-    const loose = !doc.activeElement || doc.activeElement === doc.body;
+    // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw. Looking for it can fail:
+    // then the focus is not put back, and nothing else depends on it (what leaves the page below leaves all the same).
+    let focused = null;
+    let toggled = null;
+    let inEditor = false;
+    let loose = false;
+    try {
+      const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
+      focused = active?.dataset?.labCell ?? null;
+      toggled = active?.dataset?.labEdit ?? null;
+      inEditor = box.contains(doc.activeElement);
+      loose = !doc.activeElement || doc.activeElement === doc.body;
+    } catch { /* painted without putting the focus back */ }
     // The editor first, on its own: weights the grant no longer covers come off even when the rest of the paint fails.
     try { renderEditor(); } finally {
       try { paint(lab, status); } finally {
