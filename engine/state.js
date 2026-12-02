@@ -668,7 +668,9 @@ function prepareTmpDir(dir, content, state) {
   fs.mkdirSync(tmp);
   try {
     fs.writeFileSync(path.join(tmp, 'pid'), content, { mode: 0o600 });
-    state.mine = inodeKey(tmp);
+    // The directory and, inside it, the pid file this process wrote (#362: a release that has to be finished
+    // later removes only that very file). Renaming the directory keeps both.
+    state.mine = { ...inodeKey(tmp), pid: inodeKey(path.join(tmp, 'pid')) };
     state.tmp = tmp;
   } catch (error) {
     removeTmpDir(tmp);
@@ -700,18 +702,24 @@ function installMutex(dir, content, hooks, state) {
 }
 
 function acquireMutex(dir, ctx) {
-  // A lock this process released but could not dismantle (#362) is still its own: it is taken back as it is.
-  const left = unfinished.get(dir);
-  if (left) {
-    unfinished.delete(dir);
-    let same = false;
-    try { same = sameInode(left.mine, inodeKey(dir)); } catch { /* judged below like any other lock */ }
-    if (same) return left.mine;
-  }
   sweepDeadTmpDirs(dir);
   const state = { tmp: null, mine: null };
   try {
     for (;;) {
+      // A lock this process released but could not dismantle (#362) is still its own while both its directory and
+      // the pid file this process wrote in it are still there: it is taken back as it is. A lock found replaced or
+      // gone is forgotten; one that cannot be looked at just now is looked at again next round.
+      const left = unfinished.get(dir);
+      if (left && left.dirOnly === undefined) {
+        let found = 'unknown';
+        try { found = ownLock(dir, left.mine, left.hooks); } catch { /* looked at again next round */ }
+        if (found === 'mine') { unfinished.delete(dir); return left.mine; }
+        if (found === 'other' || found === 'gone') unfinished.delete(dir);
+        // Our directory without its pid file is only an empty directory, never taken back: it is removed.
+        if (found === 'pidGone') left.dirOnly = 0;
+      }
+      // (Here and not only on the timer: this wait is synchronous, so the timer cannot run while it lasts.)
+      if (left && left.dirOnly !== undefined && removeOwnEmptyDir(dir, left.mine, left.hooks)) unfinished.delete(dir);
       // A read of a name pending deletion (see readLockForWaiter) is judged again next round;
       // one that still answers EPERM at the deadline is thrown, as it always was.
       let pending = null;
@@ -720,10 +728,10 @@ function acquireMutex(dir, ctx) {
       // 판정한다 — 젊은 빈 디렉터리(legacy mkdir→pid 창)는 회수 대상이 아니므로 덮지 않는다.
       const present = readLockForWaiter(() => inodeKey(dir), onPending, true);
       let mine = present ? null : installMutex(dir, String(process.pid), ctx.hooks, state);
-      if (mine) return mine;
+      if (mine) { unfinished.delete(dir); return mine; }
       if (!pending && reclaimMutex(dir, ctx.hooks, onPending)) {
         mine = installMutex(dir, String(process.pid), ctx.hooks, state);
-        if (mine) return mine;
+        if (mine) { unfinished.delete(dir); return mine; }
       }
       if (Date.now() >= ctx.deadline) {
         if (pending) throw pending;
@@ -743,67 +751,113 @@ function acquireMutex(dir, ctx) {
 // of the process's life. Now the release waits for the holder, bounded as removeDeletedLockDir waits;
 // past that it is left for this process to finish later, and the critical section's outcome stands (it
 // is not replaced by the release's error). The lock is still this process's own meanwhile — its pid is
-// alive, so no reclaimer may touch it — and only this process finishes it:
+// alive, so no cooperating reclaimer may touch it — and only this process finishes it:
 // - its next acquire of the lock takes it back as it is (no wait, nothing removed);
 // - a timer tries the removal again meanwhile, so another process can have the lock once the holder lets go.
+// Whatever is removed later is removed only while the path still names the very directory and pid file
+// this process installed (both identities, looked at right before each attempt); a lock found replaced is
+// left alone, and one that cannot be looked at is looked at again. A directory whose pid file is gone is
+// never taken back: it is only removed, one short attempt per timer turn, a bounded number of turns.
 const RELEASE_HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const UNFINISHED_RETRY_MS = 250;
 const UNFINISHED_RETRY_MAX_MS = 5000;
-const unfinished = new Map(); // lock dir -> { mine, hooks }
+const DIR_ONLY_TURNS = 12;
+const unfinished = new Map(); // lock dir -> { mine, hooks, dirOnly: turns tried | undefined }
 let finishTimer = null;
 let finishDelay = UNFINISHED_RETRY_MS;
 
-// Removes our own pid file; throws while another program holds it. Gone already is removed.
-function unlinkOwnPid(dir, hooks) {
+// What the lock path names now, against what this process installed: 'mine' (both the directory and our pid
+// file), 'pidGone' (our directory, its pid file removed), 'other' (anything else there), 'gone'. Throws when
+// it cannot be looked at.
+function ownLock(dir, mine, hooks) {
+  const identity = hooks?.identity ?? inodeKey;
+  const here = identity(dir);
+  if (!here) return 'gone';
+  if (!sameInode(mine, here)) return 'other';
+  const pid = identity(path.join(dir, 'pid'));
+  if (!pid) return 'pidGone';
+  return sameInode(mine.pid, pid) ? 'mine' : 'other';
+}
+
+// One attempt at our own pid file: 'removed', 'pidGone' or 'other'/'gone' (nothing of ours to remove). Throws
+// when the file cannot be removed (or looked at) just now.
+function unlinkOwnPid(dir, mine, hooks) {
+  const found = ownLock(dir, mine, hooks);
+  if (found !== 'mine') return found;
   try { (hooks?.unlinkPid ?? fs.unlinkSync)(path.join(dir, 'pid')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return 'removed';
+}
+
+function scheduleFinish(first) {
+  if (finishTimer) return;
+  if (first) finishDelay = UNFINISHED_RETRY_MS;
+  finishTimer = setTimeout(finishUnfinished, finishDelay);
+  finishTimer.unref?.();
+}
+
+// One short attempt at our own empty directory (no wait: the timer never sleeps). True once it is gone or is
+// not ours; false to try again on a later turn.
+function removeOwnEmptyDir(dir, mine, hooks) {
+  let found;
+  try { found = ownLock(dir, mine, hooks); } catch { return false; }
+  if (found !== 'pidGone') return found !== 'mine';
+  try { return removeDeletedLockDir(dir, mine, { waitMs: 0, platform: hooks?.platform ?? process.platform }); } catch { return false; }
 }
 
 function finishUnfinished() {
   finishTimer = null;
-  for (const [dir, { mine, hooks }] of [...unfinished]) {
-    // Nothing thrown from a timer: whatever fails is tried again on the next round.
-    try {
-      if (!sameInode(mine, inodeKey(dir))) { unfinished.delete(dir); continue; }
-      unlinkOwnPid(dir, hooks);
-      unfinished.delete(dir);
-      removeDeletedLockDir(dir, mine);
-    } catch { /* still held */ }
+  for (const [dir, left] of [...unfinished]) {
+    // Nothing thrown from a timer: whatever fails is tried again on the next turn.
+    if (left.dirOnly === undefined) {
+      let done;
+      try { done = unlinkOwnPid(dir, left.mine, left.hooks); } catch { continue; }
+      if (done === 'other' || done === 'gone') { unfinished.delete(dir); continue; }
+      left.dirOnly = 0;
+    }
+    left.dirOnly += 1;
+    if (removeOwnEmptyDir(dir, left.mine, left.hooks) || left.dirOnly >= DIR_ONLY_TURNS) unfinished.delete(dir);
   }
   if (unfinished.size === 0) return;
   finishDelay = Math.min(finishDelay * 2, UNFINISHED_RETRY_MAX_MS);
-  finishTimer = setTimeout(finishUnfinished, finishDelay);
-  finishTimer.unref?.();
+  scheduleFinish(false);
 }
 
-function deferRelease(dir, mine, hooks) {
-  unfinished.set(dir, { mine, hooks });
-  if (finishTimer) return;
-  finishDelay = UNFINISHED_RETRY_MS;
-  finishTimer = setTimeout(finishUnfinished, finishDelay);
-  finishTimer.unref?.();
+function deferRelease(dir, mine, hooks, dirOnly) {
+  unfinished.set(dir, { mine, hooks, ...(dirOnly ? { dirOnly: 0 } : {}) });
+  scheduleFinish(true);
 }
 
 function releaseMutex(dir, mine, hooks) {
   unfinished.delete(dir);
-  // Our pid is alive, so no reclaimer may have deleted our lock: if the inode still
-  // matches the one rename installed, the lock is ours to dismantle — pid file first,
-  // then the (now empty) directory. Never recursive, never rename.
-  if (!sameInode(mine, inodeKey(dir))) return;
+  const windows = (hooks?.platform ?? process.platform) === 'win32';
+  // Our pid is alive, so no cooperating reclaimer may have deleted our lock: while the path still names the
+  // directory and pid file rename installed, the lock is ours to dismantle — pid file first, then the (now
+  // empty) directory. Never recursive, never rename. One wait bounds both.
   const deadline = performance.now() + DELETE_PENDING_WAIT_MS;
   for (;;) {
-    try { unlinkOwnPid(dir, hooks); break; }
+    let done;
+    try { done = unlinkOwnPid(dir, mine, hooks); }
     catch (error) {
-      if ((hooks?.platform ?? process.platform) !== 'win32' || !RELEASE_HELD.has(error.code)) throw error;
-      if (performance.now() >= deadline) { deferRelease(dir, mine, hooks); return; }
+      if (!windows || !RELEASE_HELD.has(error.code)) throw error;
+      if (performance.now() >= deadline) { deferRelease(dir, mine, hooks, false); return; }
       sleepSync(DELETE_PENDING_RETRY_MS);
+      continue;
     }
+    if (done === 'other' || done === 'gone') return;
+    break;
   }
   // Every waiter reads our pid file each round, so on Windows one often still has it open
   // here (#265): the directory then waits for that read instead of staying behind, empty,
   // as a lock no waiter may take for 6 s. ENOTEMPTY from anything else — foreign content in
   // our lock dir — leaves it to go stale rather than recursively deleting what we did not write.
-  removeDeletedLockDir(dir, mine);
+  // On Windows a removal still held past the wait is finished by the timer instead (#362).
+  const waitMs = Math.max(0, deadline - performance.now());
+  if (!windows) { removeDeletedLockDir(dir, mine, { waitMs: DELETE_PENDING_WAIT_MS }); return; }
+  let removed = false;
+  try { removed = removeDeletedLockDir(dir, mine, { waitMs, platform: 'win32' }); }
+  catch (error) { if (!RELEASE_HELD.has(error.code)) throw error; }
+  if (!removed) deferRelease(dir, mine, hooks, true);
 }
 
 export function withMutation(gameDir, fn, options) {

@@ -11,7 +11,7 @@ import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { skipOnWin32, spawnSleeper } from './helpers/platform.js';
-import { withNamedLock, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
+import { withNamedLock, runExclusive, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
 
 const STATE_HREF = new URL('../engine/state.js', import.meta.url).href;
 const NAME = 'drill.lock.d';
@@ -120,6 +120,105 @@ test('#362: only the very lock this process left is taken back: one replaced mea
   fs.renameSync(tmp, dir);
   await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 200 }), { code: 'LOCKED' });
   assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(sleeper.pid));
+});
+
+// The path's identity as the lock code reads it (directory or pid file), for hooks that alter one look.
+const identityOf = (file) => { try { const st = fs.statSync(file, { bigint: true }); return { dev: st.dev, ino: st.ino }; } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
+// Puts a lock owned by `pid` where the lock directory is, as another process's acquire would (directory renamed in).
+function replaceLock(dir, pid) {
+  fs.rmSync(dir, { recursive: true });
+  const tmp = `${dir}.${randomUUID()}`;
+  fs.mkdirSync(tmp);
+  fs.writeFileSync(path.join(tmp, 'pid'), String(pid));
+  fs.renameSync(tmp, dir);
+}
+
+test('#362: a look at the left lock that fails once does not lose it: the next round takes it back, and the timer still finishes it', async () => {
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  let failLooks = 0;
+  unlink.hooks.identity = (file) => { if (file === dir && failLooks > 0) { failLooks -= 1; throw coded('EPERM'); } return identityOf(file); };
+  await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+  // A single round that cannot look at it: not taken back this time (it names this live process)...
+  failLooks = 1;
+  await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 0 }), { code: 'LOCKED' });
+  // ...but not forgotten either: the next acquire takes it back, and one that may wait takes it at its next round.
+  assert.equal(await withNamedLock(root, NAME, () => 'back', { timeoutMs: 0 }), 'back');
+  failLooks = 1;
+  assert.equal(await withNamedLock(root, NAME, () => 'next round', { timeoutMs: 1000, retryMs: 20 }), 'next round');
+  // Left again (still held), the look fails once more, then the holder lets go: the timer finishes it.
+  failLooks = 1;
+  unlink.held = false;
+  const deadline = performance.now() + 10_000;
+  while (!absent(dir)) { assert.ok(performance.now() < deadline, 'the release was never finished'); await sleep(20); }
+  assert.equal(await takeFromAnotherProcess(root, 0), 'acquired');
+});
+
+test('#362: a lock replaced while the release waits for the holder is left to its new owner', async (t) => {
+  if (skipOnWin32(t, 'the replacement is made by hand inside a refused unlink')) return;
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  let refused = 0;
+  // The holder lets go, and before the next attempt another process has taken the lock (here: put in by hand).
+  const hooks = { platform: 'win32', unlinkPid() { refused += 1; if (refused === 1) replaceLock(dir, sleeper.pid); throw coded('EBUSY'); } };
+  const started = performance.now();
+  assert.equal(await withNamedLock(root, NAME, () => 'done', { hooks }), 'done');
+  assert.equal(refused, 1, 'the release tried to remove a pid file that is not its own');
+  assert.ok(performance.now() - started < DELETE_PENDING_WAIT_MS, 'it waited for a lock that is not its own');
+  assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(sleeper.pid));
+  await sleep(600);
+  assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(sleeper.pid), 'the timer touched the new owner\'s lock');
+  await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 200 }), { code: 'LOCKED' });
+});
+
+test('#362: a replacement that reuses the directory\'s identity is still not taken back: the pid file is not the one this process wrote', async (t) => {
+  if (skipOnWin32(t, 'the replacement is made by hand, removing a pid file the test itself holds refused')) return;
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+  const left = identityOf(dir);
+  replaceLock(dir, sleeper.pid);
+  // The directory reads as the very one this process installed (an inode number used again).
+  unlink.hooks.identity = (file) => (file === dir ? left : identityOf(file));
+  unlink.held = false;
+  await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 200 }), { code: 'LOCKED' });
+  await sleep(600);
+  assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(sleeper.pid));
+});
+
+test('#362: the left directory without its pid file is never taken back', async (t) => {
+  if (skipOnWin32(t, 'the pid file is removed by hand')) return;
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+  // Its pid file gone, something else in the directory: not a lock of this process any more.
+  fs.unlinkSync(path.join(dir, 'pid'));
+  fs.writeFileSync(path.join(dir, 'foreign'), 'x');
+  await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { timeoutMs: 200 }), { code: 'LOCKED' });
+  assert.equal(fs.readFileSync(path.join(dir, 'foreign'), 'utf8'), 'x');
+});
+
+test('#362: a release left for later keeps the critical section\'s own error, and a lock taken back stays held across the timer\'s turns', async () => {
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('the section failed'); }, { hooks: unlink.hooks }), /the section failed/);
+  assert.throws(() => runExclusive(root, () => { throw new Error('the sync section failed'); }, { hooks: unlink.hooks }), /the sync section failed/);
+  // Taken back and held across several turns of the timer: it is not finished under the holder's feet.
+  await withNamedLock(root, NAME, async () => {
+    await sleep(800);
+    assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(process.pid));
+    assert.equal(await takeFromAnotherProcess(root, 0), 'failed LOCKED');
+    unlink.held = false;
+  }, { hooks: unlink.hooks, timeoutMs: 0 });
+  assert.equal(absent(dir), true);
 });
 
 // The premise, for real: a program that opens the pid file without sharing delete (here PowerShell, through .NET)
