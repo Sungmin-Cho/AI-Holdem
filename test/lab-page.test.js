@@ -1194,12 +1194,41 @@ test('#364 i11: a fill of the form that fails is reported and made again by the 
   const own = pot.replaceChildren;
   let fails = 1;
   pot.replaceChildren = function failing(...nodes) { if (fails > 0) { fails -= 1; throw new Error('fill failed'); } return own.apply(this, nodes); };
+  // The paint that opens the hand (before its read is sent) is the next one: the form is filled when the read goes out.
+  const filledAtRead = [];
+  page.faults.push({ match: (p) => { if (p.startsWith('/api/lab/hand?')) filledAtRead.push(fails === 0 && pot.children.length > 0); return false; }, keep: true });
   presets.resolve();
   await until(() => page.listed(1), 'hand 1 is listed');
+  assert.deepEqual(filledAtRead, [true], 'the form is filled by the paint after the one that failed');
   await bounded(page.settled(), 'the queue is through');
   delete pot.replaceChildren;
   assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['fill failed']);
   assert.ok(pot.children.length > 0 && page.$('f-seated').children.length > 0 && page.$('f-tree').children.length > 0, 'the form is filled');
+  assert.equal(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).length, 1, 'the hand is read once');
+});
+
+test('#364 i12: a link to the play record that cannot be put up the first time is put up by the next paint, and the played hand of the link is read once', async (t) => {
+  const storeDir = createOwnedTempDir('lab-page');
+  const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+  const played = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
+  const game = await playScriptedHands(storeDir, { hands: [played] });
+  const presets = deferred();
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1`, faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  const link = page.$('to-replay');
+  const restore = failWrites(link, 'hidden', 1);
+  const shownAtRead = [];
+  page.faults.push({ match: (p) => { if (p.startsWith('/api/lab/hand?')) shownAtRead.push(link.hidden === false); return false; }, keep: true });
+  presets.resolve();
+  await until(() => page.listed(1), 'hand 1 is listed');
+  await bounded(page.settled(), 'the queue is through');
+  restore();
+  assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed']);
+  assert.deepEqual(shownAtRead, [true], 'the link is up by the paint after the one that failed');
+  assert.equal(link.hidden, false);
+  assert.equal(link.href, `/replay.html#${new URLSearchParams({ token: TOKEN })}`);
+  assert.equal(page.shown('tab-mine'), true);
   assert.equal(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).length, 1, 'the hand is read once');
 });
 
