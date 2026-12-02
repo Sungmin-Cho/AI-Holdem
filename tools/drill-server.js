@@ -149,12 +149,17 @@ const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(v
 const side = (value) => value === 0 || value === 1;
 const revision = (value) => Number.isInteger(value) && value >= 1 && value <= 1_000_000;
 const labPath = (value) => Array.isArray(value) && value.length <= 24 && value.every((step) => CARD(step) || (Number.isInteger(step) && step >= 0 && step < 16));
+// A starting range as the range editor sends it: hand class -> weight, a class at most once.
+const labRange = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length <= 169
+  && Object.entries(value).every(([cls, weight]) => Object.hasOwn(HAND_CLASS_INDEX, cls) && typeof weight === 'number' && Number.isFinite(weight) && weight >= 0 && weight <= 1);
 const LAB_FIELDS = {
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
     street: string(8), flopLine: string(16), turnLine: string(16), board: cards(4, 5), tree: string(16) },
   ['seated', 'potType', 'opener', 'defender', 'street', 'flopLine']],
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
     ['gameId', 'handNo', 'decisionId']],
+  'spot-edit': [{ spotId: labToken, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
+  'spot-ranges': [{ spotId: labToken }, ['spotId']],
   solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken }, ['spotId']],
   stop: [{ solveId: labToken }, ['solveId']],
   node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
@@ -262,6 +267,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         else if (route === 'stop') send({ solve: await service.stop(body.solveId) });
         else if (route === 'spot') await service.spot(body, send);
         else if (route === 'hand-spot') await service.handSpot(body, send);
+        else if (route === 'spot-edit') await service.editSpot(body, send);
+        else if (route === 'spot-ranges') await service.spotRanges(body, send);
         else await service[route](body, send);
         return;
       }
