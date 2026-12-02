@@ -459,27 +459,118 @@ test('#363 t5: a record with a second name is neither read nor written, whatever
   }
 });
 
-test('#363 t5: the last look sees a record put in place once it had opened the old one, renamed over it or written in place: neither is written over', () => {
-  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
-  const restore = (dir) => { fs.writeFileSync(path.join(dir, 'restore.part'), newer); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); };
+// The descriptor the last look read the record through, the moment it is closed (the read is over and the record's
+// name has not been looked at since): `then` runs right after the close. Found by what it is (the record's own file,
+// opened after the new bytes were staged), not by where the code calls it, so a revision that reads the record any
+// other way is caught the same.
+function onLastReadClosed(dir, then) {
+  let armed = false;
+  let done = 0;
+  const closeSync = (real) => (fd) => {
+    let theRecord = false;
+    if (armed && done === 0) {
+      try {
+        const open = fs.fstatSync(fd, { bigint: true });
+        const named = fs.lstatSync(file(dir), { bigint: true });
+        theRecord = open.isFile() && open.dev === named.dev && open.ino === named.ino;
+      } catch { /* not the record */ }
+    }
+    const out = real(fd);
+    if (theRecord) { done += 1; then(); }
+    return out;
+  };
+  return { arm: () => { armed = true; }, closeSync, ran: () => done };
+}
+
+test('#363 t6: the last look sees a record put in place once it had opened the old one — renamed over it during or after the read, or written in place after it with the same length — and neither is written over', () => {
+  const restore = (dir, bytes) => { fs.writeFileSync(path.join(dir, 'restore.part'), bytes); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); };
   // (Renaming over a file another handle has open is not something every Windows file system allows: that case is
   // taken where it is.)
-  const ways = ['renamed after the read', 'written in place after the read', ...(process.platform === 'win32' ? [] : ['renamed during the read'])];
+  const ways = ['renamed after the read', 'written in place after the read, the same length', ...(process.platform === 'win32' ? [] : ['renamed during the read'])];
   for (const how of ways) {
     const dir = root();
     appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    const old = fs.readFileSync(file(dir));
+    // Another version, of exactly the record's length (the in-place write changes neither the file nor its size).
+    const newer = Buffer.from(old.toString('utf8').replace('"schemaVersion":1', '"schemaVersion":2'));
+    assert.ok(newer.length === old.length && !newer.equals(old));
+    // (Its times are set back first, so that the write in place is told by its time on any file system's clock.)
+    const past = new Date('2026-11-01T00:00:00.000Z');
+    fs.utimesSync(file(dir), past, past);
     let put = 0;
-    let armed = false;
-    const options = { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { armed = true; } };
-    if (how === 'renamed after the read') options.afterLook = () => { put += 1; restore(dir); };
-    if (how === 'written in place after the read') options.afterLook = () => { put += 1; fs.writeFileSync(file(dir), newer); };
+    const put1 = () => { put += 1; if (how.startsWith('written in place')) fs.writeFileSync(file(dir), newer); else restore(dir, newer); };
+    const last = onLastReadClosed(dir, put1);
     // The last look has opened the old record: the new one is renamed into place before its bytes are read.
-    const during = { readSync: (real) => (fd, ...rest) => { if (armed && put === 0) { put += 1; restore(dir); } return real(fd, ...rest); } };
-    assert.throws(() => patched(how === 'renamed during the read' ? during : {}, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), options)),
-      (error) => error.code === 'TRAINER_CHANGED', how);
+    let armed = false;
+    const during = { readSync: (real) => (fd, ...rest) => { if (armed && put === 0) put1(); return real(fd, ...rest); } };
+    const options = { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { armed = true; last.arm(); } };
+    let thrown = null;
+    try { patched(how === 'renamed during the read' ? during : { closeSync: last.closeSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), options)); } catch (error) { thrown = error; }
+    // (The record was put there first: whatever the outcome, it is one of a record changed under the last look.)
     assert.equal(put, 1, `${how}: the record was put there once`);
+    assert.equal(thrown?.code, 'TRAINER_CHANGED', how);
     assert.ok(fs.readFileSync(file(dir)).equals(newer), `${how}: the record put there is left as it is`);
     assert.deepEqual(fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry))), [], `${how}: nothing staged is left`);
+  }
+});
+
+test('#363 t6: bytes read through a directory put in the record\'s place for the read alone are not taken for the record: it is not written over', () => {
+  // The record is restored (v2 renamed into place); for the last look's read alone, the directory is swapped for one
+  // holding a copy of the old record, and swapped back before the name is looked at again.
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const old = fs.readFileSync(file(dir));
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  const aside = `${dir}.real`;
+  const decoy = `${dir}.decoy`;
+  fs.mkdirSync(decoy);
+  fs.writeFileSync(path.join(decoy, TRAINER_FILE), old);
+  let swapped = 0;
+  const swapBack = () => { fs.renameSync(dir, decoy); fs.renameSync(aside, dir); };
+  // The swap is made once the record's name has been looked at (the last look's first step), before the read starts
+  // (so the read finds one directory throughout), and undone once the read's descriptor is closed.
+  const lstatSync = (real) => (target, ...rest) => {
+    const out = real(target, ...rest);
+    if (swapped === 1 && target === file(dir)) { swapped = 2; fs.renameSync(dir, aside); fs.renameSync(decoy, dir); }
+    return out;
+  };
+  const closeSync = (real) => (fd) => { const out = real(fd); if (swapped === 2) { swapped = 3; swapBack(); } return out; };
+  assert.throws(() => patched({ lstatSync, closeSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
+    fs.writeFileSync(path.join(dir, 'restore.part'), newer);
+    fs.renameSync(path.join(dir, 'restore.part'), file(dir));
+    swapped = 1;
+  } })), (error) => error.code === 'TRAINER_CHANGED');
+  assert.equal(swapped, 3, 'the directory was swapped for the read and back');
+  assert.ok(fs.readFileSync(file(dir)).equals(newer), 'the record put there is left as it is');
+  assert.deepEqual(fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry))), [], 'nothing staged is left');
+});
+
+test('#363 t6: a staged file that is no longer the one written is not put in place: the record stays as it was, and the file there stays', () => {
+  for (const kind of ['absent', 'good']) {
+    // Its name made another file's (renamed over it), or given a second name.
+    for (const how of ['replaced', 'linked as the record']) {
+      if (kind === 'good' && how === 'linked as the record') continue;
+      const dir = root();
+      if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+      const before = fs.existsSync(file(dir)) ? fs.readFileSync(file(dir)) : null;
+      const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
+      let stagingName = null;
+      let staged = null;
+      assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
+        [stagingName] = fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry)));
+        staged = fs.readFileSync(path.join(dir, stagingName));
+        if (how === 'replaced') { fs.writeFileSync(path.join(dir, 'other.part'), foreign); fs.renameSync(path.join(dir, 'other.part'), path.join(dir, stagingName)); }
+        else fs.linkSync(path.join(dir, stagingName), file(dir));
+      } }), (error) => ['STAGING_CHANGED', 'TRAINER_CHANGED'].includes(error.code), `${kind}, ${how}`);
+      if (how === 'replaced') {
+        assert.deepEqual(before === null ? fs.existsSync(file(dir)) : fs.readFileSync(file(dir)).equals(before), before === null ? false : true, `${kind}, ${how}: the record is as it was`);
+        assert.ok(fs.readFileSync(path.join(dir, stagingName)).equals(foreign), `${kind}, ${how}: the file put under the staging name stays as it is`);
+      } else {
+        // The file now named as the record is the staged one, whole: nothing of it was emptied.
+        assert.ok(staged.length > 0 && fs.readFileSync(file(dir)).equals(staged), `${kind}, ${how}: the file linked as the record is not emptied`);
+        assert.equal(fs.existsSync(path.join(dir, stagingName)), false);
+      }
+    }
   }
 });
 
@@ -489,16 +580,17 @@ test('#363 t5: the new bytes are synced in the very file that becomes the record
     if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
     const syncs = [];
     let staged = null;
-    patched({ fsyncSync: (real) => (fd) => { const st = fs.fstatSync(fd); syncs.push({ ino: st.ino, size: st.size }); return real(fd); } },
+    // (Identities as bigints: a file id rounded to a double is not exact on every file system.)
+    const idOf = (st) => ({ dev: st.dev, ino: st.ino, size: st.size });
+    patched({ fsyncSync: (real) => (fd) => { syncs.push(idOf(fs.fstatSync(fd, { bigint: true }))); return real(fd); } },
       () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
         const names = fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry)));
         assert.equal(names.length, 1);
-        const st = fs.statSync(path.join(dir, names[0]));
-        staged = { ino: st.ino, size: st.size, synced: syncs.length };
+        staged = { ...idOf(fs.statSync(path.join(dir, names[0]), { bigint: true })), synced: syncs.length };
       } }));
-    const record = fs.statSync(file(dir));
+    const record = idOf(fs.statSync(file(dir), { bigint: true }));
     assert.ok(staged.synced >= 1, `${kind}: synced before the last look`);
-    assert.deepEqual([syncs[staged.synced - 1], staged.ino, staged.size], [{ ino: record.ino, size: record.size }, record.ino, record.size], kind);
+    assert.deepEqual([syncs[staged.synced - 1], { dev: staged.dev, ino: staged.ino, size: staged.size }], [record, record], kind);
   }
 });
 

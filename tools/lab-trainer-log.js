@@ -7,10 +7,10 @@
 //
 // What the trends compare is an answer with the model of a simplified game (estimated ranges, fixed bet sizes): an
 // approximate equilibrium, not a proof of skill, winnings or a GTO answer.
-import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { openContained, writeContained } from './training-store.js';
+import { lstatExact } from '../shared/exact-stat.js';
+import { openContained, readContained, writeContained } from './training-store.js';
 import { cardInt, classOfCards } from '../shared/poker-eval.js';
 import { PRESET_SEATED, STREET_LINES, TREE_PRESETS, postflopOrder } from '../training/solver/presets.js';
 import { POT_TYPES, situationKeys } from '../training/solver/preflop.js';
@@ -130,19 +130,20 @@ function bounded(doc, added, limits) {
 
 // The record's name as it is now, not followed if it is a link: null when nothing is there.
 function nameNow(root) {
-  try { return fs.lstatSync(path.join(root, TRAINER_FILE), { bigint: true }); } catch (error) {
+  try { return lstatExact(path.join(root, TRAINER_FILE)); } catch (error) {
     if (error?.code === 'ENOENT') return null;
     throw error;
   }
 }
-// The same entry, unwritten: a file renamed into place or written in place changes one of these.
-const sameEntry = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+// The same file, unwritten: a file renamed into place or written in place changes one of these.
+const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 const changed = (message, cause) => coded('TRAINER_CHANGED', message, cause);
 
 // The last look, right before the rename: the record is still what the row was added to. A missing file is still
-// missing; an existing one is still the very bytes read, and its name stood for the same unwritten entry before the
-// read and after it (a file renamed into place, or written in place, once the read had opened the old one is seen).
-function lastLook(root, current, limits, afterLook) {
+// missing; an existing one is still the very bytes read, and the file they were read from is the one its name stood
+// for before the read and after it, unwritten, with that one name (a file renamed into place or written in place once
+// the read had the old one open, a directory swapped under the read, a second name made meanwhile: all seen).
+function lastLook(root, current, limits) {
   let before;
   try { before = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
   if (current.status === 'absent') {
@@ -150,13 +151,14 @@ function lastLook(root, current, limits, afterLook) {
     return;
   }
   let now;
-  try { now = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
+  try { now = readContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
     throw changed('the record changed while the row was being added', error);
   }
-  afterLook?.();
   let after;
   try { after = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
-  if (!before || !after || !sameEntry(before, after) || !now.equals(current.bytes)) throw changed('the record changed while the row was being added');
+  if (!before || !after || !sameFile(before, now.stat) || !sameFile(after, now.stat) || after.nlink !== 1 || !now.bytes.equals(current.bytes)) {
+    throw changed('the record changed while the row was being added');
+  }
 }
 
 /**
@@ -168,11 +170,13 @@ function lastLook(root, current, limits, afterLook) {
  * staged file. Right before the rename the record is looked at again (`lastLook`): if it is no longer what this row was
  * added to (another process put a file there — a restore, a newer build), nothing is written. What a process outside
  * the drill lock does between that look and the rename itself is beyond any check, and so is what it does to the
- * record afterwards: a restore is done with the study service stopped. Throws with a code when the row is not
- * recorded; returns what the file now holds (the row is in it). `afterRead`, `beforePublish` and `afterLook` are test
- * seams: called once the file has been read, once the new bytes are staged, and once the last look has read the file.
+ * record afterwards: a restore is done with the study service stopped. (Nor is a process that races this one inside
+ * the store directory — replacing its staged file, swapping directories — a case the record defends against: one that
+ * can do that can write the record itself. The checks fail closed where they see such a thing.) Throws with a code
+ * when the row is not recorded; returns what the file now holds (the row is in it). `afterRead` and `beforePublish`
+ * are test seams: called once the file has been read, and once the new bytes are staged.
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish, afterLook } = {}) {
+export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = {}) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
   const current = readRaw(root, limits);
   afterRead?.();
@@ -190,7 +194,7 @@ export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, after
   const next = bounded(doc, row, limits);
   writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
     beforePublish?.();
-    lastLook(root, current, limits, afterLook);
+    lastLook(root, current, limits);
   } });
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
 }

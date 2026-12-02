@@ -294,7 +294,15 @@ function unlinkTmpIfOurs(tmpPath, tmpId, ancestors) {
  * Read a file under `root` by single-component segments.
  * Inspect-open-reinspect is not complete containment (Node has no openat).
  */
-export function openContained(root, segments, { maxBytes } = {}) {
+export function openContained(root, segments, options = {}) {
+  return readContained(root, segments, options).bytes;
+}
+
+/**
+ * `openContained`, with the identity of the very file the bytes came from: `{ bytes, stat }`, `stat` being the open
+ * descriptor's exact stat (bigint `dev`, `ino`, times in ns).
+ */
+export function readContained(root, segments, { maxBytes } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
     throw coded('BAD_SEGMENT', '경로 세그먼트가 비어 있습니다.');
   }
@@ -344,7 +352,7 @@ export function openContained(root, segments, { maxBytes } = {}) {
       if (n === 0) break;
       offset += n;
     }
-    return buf.subarray(0, offset);
+    return { bytes: buf.subarray(0, offset), stat: st };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -355,6 +363,8 @@ export function openContained(root, segments, { maxBytes } = {}) {
  * `create` uses link(tmp, dest) (EEXIST → EXISTS); `replace` uses rename.
  * `beforeRename`, when given, is called once the new bytes are staged and synced, right before the link or the
  * rename: if it throws, nothing is published (the staged file is removed) and its error is thrown.
+ * Right before the link or the rename the staging name must still be the file written, with that one name; if not
+ * (`STAGING_CHANGED`), nothing is published. A staged file that has another name by then is closed, never emptied.
  */
 export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
@@ -382,6 +392,10 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
   };
   const wipeOpenTmp = () => {
     if (fd === undefined) return;
+    // (Emptied only while it is this write's alone: a file that has another name by then is somebody else's too.)
+    let alone = false;
+    try { alone = fstatExact(fd).nlink <= 1; } catch { /* left as it is */ }
+    if (!alone) { closeFd(); return; }
     try { fs.ftruncateSync(fd, 0); } catch { /* best-effort neutralize */ }
     try { fs.fsyncSync(fd); } catch { /* fsync may be the injected failure */ }
     closeFd();
@@ -403,6 +417,10 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     fs.fsyncSync(fd);
     beforeRename?.();
     reinspectAncestors(ancestors);
+    const staged = lstatExact(tmpPath);
+    if (staged.isSymbolicLink() || !staged.isFile() || staged.dev !== tmpId.dev || staged.ino !== tmpId.ino || staged.nlink !== 1) {
+      throw coded('STAGING_CHANGED', `${tmpPath}가 쓴 파일이 아닙니다.`);
+    }
     if (mode === 'replace') {
       fs.renameSync(tmpPath, destPath);
       published = true;
