@@ -1,6 +1,6 @@
 /** A very small DOM for rendering tests of modules that only build nodes with
  * createElement/createElementNS/append/textContent/attributes/classList and
- * look them up with simple `.class` or `tag` selectors. Not a browser: no
+ * look them up with simple `.class`, `tag` or `[attribute]` selectors. Not a browser: no
  * layout (offset/scroll sizes are 0), no event propagation beyond the target. */
 class MiniClassList {
   constructor(node) { this.node = node; }
@@ -74,7 +74,15 @@ class MiniNode {
   *walk() { for (const child of this.children) { if (!child.isText) { yield child; yield* child.walk(); } } }
   matches(selector) {
     return selector.split(',').map((part) => part.trim()).some((part) => {
-      const [tag, ...classes] = part.split('.');
+      // One trailing attribute test is understood: [name] or [name="value"] (a data-* name reads the dataset).
+      const attribute = /\[([a-z][a-z0-9-]*)(?:="([^"]*)")?\]$/.exec(part);
+      const base = attribute ? part.slice(0, attribute.index) : part;
+      const [tag, ...classes] = base.split('.');
+      if (attribute) {
+        const [, name, wanted] = attribute;
+        const value = name.startsWith('data-') ? this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] : this.attributes.get(name);
+        if (value === undefined || value === null || (wanted !== undefined && String(value) !== wanted)) return false;
+      }
       return (!tag || tag === this.localName) && classes.every((name) => this.classList.contains(name));
     });
   }

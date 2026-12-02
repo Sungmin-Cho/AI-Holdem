@@ -4,7 +4,7 @@
 // solve of a simplified game.
 import { chartClassAt } from './spot-chart.js';
 
-export const LAB_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
+export const LAB_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음. 레인지 편집으로 고쳤다면 직접 고친 값), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
 export const LAB_CHIP_EV_KO = '값은 칩(BB) 기준입니다. 토너먼트 핸드에서도 상금 가치(ICM)는 반영하지 않습니다.';
 export const LAB_FOCUS_MENU_KO = '이 자리의 비교는 프리셋 벳 크기들과 실제로 쓴 크기 가운데서 한 것입니다(실제 크기가 프리셋과 거의 같으면 그 프리셋 자리를 대신합니다). 다른 크기는 이 풀이에 없고, 모델이 실제 크기를 거의 쓰지 않으면 값을 견줄 수 없습니다.';
 export const LAB_SAMPLING_KO = '문제는 고른 자리(무작위면 두 자리 중 하나를 반반으로)에서, 모델이 스스로 플레이할 때 그 자리의 결정이 나오는 빈도대로 뽑습니다. 요약은 이 창에서만 유지되고 저장되지 않습니다.';
@@ -31,8 +31,8 @@ const INCOMPARABLE = {
 };
 const ERRORS = {
   LAB_SPEC_INVALID: '입력한 스팟을 만들 수 없습니다. 선택과 보드를 확인해 주세요.',
-  LAB_RANGE_EMPTY: '이 보드에서는 한쪽 레인지에 남는 패가 없습니다. 보드를 바꿔 주세요.',
-  LAB_TOO_LARGE: '이 스팟은 풀이 한도를 넘습니다. 더 가벼운 벳 크기 설정을 골라 주세요.',
+  LAB_RANGE_EMPTY: '이 보드에서는 두 레인지를 함께 나눠 줄 수 없습니다(한쪽에 남는 패가 없거나 서로 겹칩니다). 보드나 레인지를 바꿔 주세요.',
+  LAB_TOO_LARGE: '이 스팟은 풀이 한도를 넘습니다. 레인지를 줄이거나 더 가벼운 벳 크기 설정을 골라 주세요.',
   LAB_BUSY: '요청이 밀려 있습니다. 잠시 뒤 다시 시도해 주세요.',
   LAB_NOT_FOUND: '풀이가 만료되었습니다. 스팟을 다시 만들어 주세요.',
   LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
@@ -181,13 +181,63 @@ export function spotLines(spec, context) {
   lines.push(`${context.seated}인 · ${potTypeLabel(context.potType)} · ${where} · ${streetLabel(spec.street)}`);
   lines.push(`시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${treeLabel(context.tree)}`);
   if (context.origin === 'preset') lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
-  const notes = ['레인지: 기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)'];
+  const estimated = '기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)';
+  const edited = Array.isArray(context.edited) ? context.edited : [false, false];
+  const who = (side) => context.positions?.[side] ?? (side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽');
+  const notes = [edited[0] && edited[1] ? '레인지: 두 쪽 모두 직접 고침'
+    : edited[0] || edited[1] ? `레인지: ${[0, 1].map((side) => `${who(side)} ${edited[side] ? '직접 고침' : estimated}`).join(' · ')}`
+      : `레인지: ${estimated}`];
   const projection = context.ranges?.projection ?? [];
   if (projection.includes('depth')) notes.push(`스택 깊이 ${bb(context.ranges.depthBb)}BB는 기준표 범위(80~150BB) 밖이라 투영입니다`);
   if (projection.includes('open-size')) notes.push(`오픈 ${bb(context.openBb)}BB는 기준표 크기(2~3BB) 밖이라 투영입니다`);
   if (projection.includes('3bet-size')) notes.push(`3벳 ${bb(context.threeBetBb)}BB는 기준표 크기(6~12BB) 밖이라 투영입니다`);
   lines.push(notes.join(' · '));
   return lines;
+}
+
+// ---- the range editor -----------------------------------------------------------------------------------------
+export const LAB_EDITED_BADGE_KO = '직접 고친 레인지';
+export const LAB_EDITED_NOTE_KO = '이 풀이는 직접 고친 레인지 기준입니다. 기준표나 실제 상대의 레인지가 아닙니다.';
+export const LAB_EDIT_EXPIRED_KO = '이 스팟은 서비스에서 만료되어 고칠 수 없습니다. 스팟을 새로 만들어 주세요.';
+export const EDITOR_BRUSHES = Object.freeze([0, 0.25, 0.5, 0.75, 1]);
+/** A weight as the editor shows it: up to two decimals of a percent, so a small weight never reads as 0%. */
+export const weightLabel = (weight) => (weight > 0 ? `${Number((weight * 100).toFixed(2))}%` : '0%');
+// Combos of a hand class, counted from its name (no board): a pair 6, suited 4, offsuit 12.
+const combosOf = (cls) => (cls.length === 2 ? 6 : cls.endsWith('s') ? 4 : 12);
+/** A range as the service keeps it: weights to four decimals, zeros left out. */
+export function normalizeDraft(range) {
+  const out = {};
+  for (const [cls, weight] of Object.entries(range ?? {})) {
+    const kept = Math.round(Math.min(1, Math.max(0, Number(weight) || 0)) * 10000) / 10000;
+    if (kept > 0) out[cls] = kept;
+  }
+  return out;
+}
+/** Two ranges hold the same weights once normalized ("no key" and 0 are the same). */
+export function sameDraft(a, b) {
+  const x = normalizeDraft(a);
+  const y = normalizeDraft(b);
+  const keys = Object.keys(x);
+  return keys.length === Object.keys(y).length && keys.every((cls) => y[cls] === x[cls]);
+}
+/** The share of all 1,326 starting hands a range holds (the board left out). */
+export function rangeSize(range) {
+  let combos = 0;
+  for (const [cls, weight] of Object.entries(normalizeDraft(range))) combos += weight * combosOf(cls);
+  return combos / 1326;
+}
+/** The 169 cells of the editor's grid for one side, in the chart's order. */
+export function editorCells(range) {
+  const weights = normalizeDraft(range);
+  const cells = [];
+  for (let row = 0; row < 13; row += 1) {
+    for (let col = 0; col < 13; col += 1) {
+      const cls = chartClassAt(row, col);
+      const weight = weights[cls] ?? 0;
+      cells.push({ cls, weight, text: `${cls} ${weightLabel(weight)}`, label: `${cls}: 가중치 ${weightLabel(weight)}. 누르면 고른 붓 가중치로 바꿉니다.` });
+    }
+  }
+  return cells;
 }
 
 /** The play so far as text: "BB 체크, BTN 벳 3.3, 리버 7♥". */

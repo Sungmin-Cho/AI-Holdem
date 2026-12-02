@@ -6,9 +6,10 @@
 // estimated ranges. It is not written to any learning file: the only writes
 // are the chart-view records the study room's chart view already makes.
 import { randomBytes, randomInt } from 'node:crypto';
+import { types } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { labChart, labGate } from './drill-cli.js';
-import { normalizeSpec, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
+import { normalizeSpec, prepareSpot, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
 import { replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
@@ -62,6 +63,70 @@ function translate(error) {
   return error;
 }
 
+// What the service keeps of a spot is its own: a caller of these methods in the same process (a test, a host) that
+// changes what it was handed changes nothing kept here, and what is kept is never what is handed out.
+function frozenCopy(value) {
+  const freeze = (item) => {
+    if (item !== null && typeof item === 'object') { for (const inner of Object.values(item)) freeze(inner); Object.freeze(item); }
+    return item;
+  };
+  return freeze(structuredClone(value));
+}
+const handed = (value) => structuredClone(value);
+
+// The two ranges of an edit as plain objects of their own, read without running anything the caller put in them:
+// an index or a weight that is an accessor is refused, not called (what was checked is then what is used). Over
+// HTTP the body is parsed JSON and this changes nothing.
+function editedRanges(ranges) {
+  // (Reading a same-process object can itself throw — a revoked proxy, a proxy that lists a key twice, a trap that
+  // throws anything at all: refused too. What was thrown is not looked at; every refusal of `readRanges` is this one.)
+  try { return readRanges(ranges); } catch { throw coded('LAB_SPEC_INVALID', 'ranges'); }
+}
+// The fields of an editor request, read the same way: as data, without running anything the caller put in it.
+function requestFields(input, names) {
+  // A proxy is refused before anything of it is looked at (a descriptor it hands back can run code of its own), a
+  // callable one too.
+  if (types.isProxy(input)) throw coded('LAB_SPEC_INVALID', 'request');
+  if (input === null || typeof input !== 'object') return {};
+  try {
+    return Object.fromEntries(names.map((name) => {
+      const own = Object.getOwnPropertyDescriptor(input, name);
+      if (own && !Object.hasOwn(own, 'value')) throw new Error('accessor');
+      return [name, own?.value];
+    }));
+  } catch { throw coded('LAB_SPEC_INVALID', 'request'); }
+}
+function readRanges(ranges) {
+  const refused = () => coded('LAB_SPEC_INVALID', 'ranges');
+  // A proxy is refused outright (it can report any shape it likes; the HTTP route never makes one), the pair and each
+  // range alike. (types.isProxy runs no trap.)
+  if (types.isProxy(ranges) || !Array.isArray(ranges)) throw refused();
+  // Its length read as data too, and nothing past the second slot.
+  const length = Object.getOwnPropertyDescriptor(ranges, 'length');
+  if (!length || !Object.hasOwn(length, 'value') || length.value !== 2 || Object.getOwnPropertyDescriptor(ranges, 2) !== undefined) throw refused();
+  return [0, 1].map((index) => {
+    const slot = Object.getOwnPropertyDescriptor(ranges, index);
+    if (!slot || !Object.hasOwn(slot, 'value')) throw refused();
+    const map = slot.value;
+    if (map === null || typeof map !== 'object' || types.isProxy(map) || Array.isArray(map)) throw refused();
+    const proto = Object.getPrototypeOf(map);
+    if (proto !== Object.prototype && proto !== null) throw refused();
+    const entries = [];
+    for (const key of Reflect.ownKeys(map)) {
+      const own = Object.getOwnPropertyDescriptor(map, key);
+      if (typeof key !== 'string' || !own || !own.enumerable || !Object.hasOwn(own, 'value')) throw refused();
+      entries.push([key, own.value]);
+    }
+    // An own "__proto__" key stays an own key here, and the range check refuses it as no hand class.
+    return Object.fromEntries(entries);
+  });
+}
+// Two normalized ranges (class order, zeros dropped) hold the same weights.
+function sameRange(a, b) {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((cls) => Object.hasOwn(b, cls) && a[cls] === b[cls]);
+}
+
 /**
  * createLabService({ storeDir, readHand, proof })
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
@@ -76,7 +141,7 @@ function translate(error) {
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }) } = {}) {
-  const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys }
+  const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
   let chain = Promise.resolve();
@@ -169,9 +234,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // The hand-over the gate calls, keeping the caller's "is anybody still there" test.
   const handing = (send, run) => Object.assign(run, { gone: send?.gone });
 
+  // `defaults` are the ranges a preset spot was made with: what the range editor starts from and goes back to, kept
+  // through every edit of it. A spot of a played hand has none (it is not edited).
   function keep(entry) {
     const spotId = id();
-    spots.set(spotId, entry);
+    spots.set(spotId, Object.freeze({ spec: frozenCopy(entry.spec), digest: entry.digest, context: frozenCopy(entry.context), hero: frozenCopy(entry.hero),
+      spotKeys: Object.freeze([...entry.spotKeys]), defaults: entry.defaults ? frozenCopy(entry.defaults) : null }));
     while (spots.size > limits.spots) spots.delete(spots.keys().next().value);
     return spotId;
   }
@@ -180,6 +248,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (!entry) throw coded('LAB_NOT_FOUND', 'unknown spot');
     return entry;
   }
+  // The live solve's own spot is always known, however many spots were made since.
+  const spotFor = (spotId) => (solve && !solve.retired && solve.spotId === spotId ? solve.entry : spotOf(spotId));
+  const editable = (entry) => entry.hero === null && entry.context?.origin === 'preset' && entry.defaults !== null;
 
   function randomBoard(count) {
     const cards = [];
@@ -317,7 +388,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /** What the page needs to offer choices and to word its notices; no chart content. */
     presets() {
       open();
-      return { ...presetOptions(), boardCards: { ...BOARD_CARDS },
+      return { ...presetOptions(), boardCards: { ...BOARD_CARDS }, edit: true,
         limits: { maxIterations: limits.maxIterations, defaultIterations: { ...limits.defaultIterations }, goalShare: limits.goalShare,
           convergedShare: CONVERGED_SHARE, supportShare: SOLUTION_LIMITS.supportShare, reachShare: SOLUTION_LIMITS.reachShare, bands: { ...DISPLAY_BANDS },
           maxPotBb: SPOT_LIMITS.maxPotBb, deadlineMs: limits.deadlineMs },
@@ -347,7 +418,50 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       } catch (error) { throw translate(error); }
       let payload;
       await release(made.spotKeys, handing(send, () => {
-        payload = { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys }), spec, context: made.context };
+        payload = { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+          spec: handed(spec), context: handed(made.context) };
+        send(payload);
+      }));
+      return payload;
+    },
+
+    /**
+     * A new spot that is a preset spot with other starting ranges (the range editor). The spot asked about is never
+     * changed: an edit always makes a spot of its own, whose solve is a solve of its own. Its content passes the gate
+     * with the charts of the spot it came from (the editor starts from them).
+     */
+    async editSpot(input, send) {
+      open();
+      const { spotId, ranges } = requestFields(input, ['spotId', 'ranges']);
+      const copies = editedRanges(ranges);
+      const base = spotFor(spotId);
+      if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
+      let spec;
+      try {
+        spec = normalizeSpec({ ...base.spec, ranges: copies });
+        // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
+        // spot past the memory limit. The tree is built again when the solve starts.
+        prepareSpot(spec);
+      } catch (error) { throw translate(error); }
+      const context = { ...base.context, edited: spec.ranges.map((range, side) => !sameRange(range, base.defaults[side])) };
+      let payload;
+      await release(base.spotKeys, handing(send, () => {
+        payload = { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
+          spec: handed(spec), context: handed(context), defaults: handed(base.defaults) };
+        send(payload);
+      }));
+      return payload;
+    },
+
+    /** The two starting ranges of a preset spot and the ones it was made with, for the range editor. */
+    async spotRanges(input, send) {
+      open();
+      const { spotId } = requestFields(input, ['spotId']);
+      const entry = spotFor(spotId);
+      if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
+      let payload;
+      await release(entry.spotKeys, handing(send, () => {
+        payload = { spotId, ranges: handed(entry.spec.ranges), defaults: handed(entry.defaults) };
         send(payload);
       }));
       return payload;
@@ -389,7 +503,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let payload;
       await release(made.spotKeys, handing(send, () => {
         payload = { eligible: true, spotId: keep({ spec: made.spec, digest: specDigest(made.spec), context, hero: made.hero, spotKeys: made.spotKeys }),
-          spec: made.spec, context, hero: made.hero };
+          spec: handed(made.spec), context: handed(context), hero: handed(made.hero) };
         send(payload);
       }));
       return payload;
@@ -402,8 +516,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async solve({ spotId, iterations, replace = null }) {
       open();
-      // The live solve's own spot is always known, however many spots were made since.
-      const entry = solve && !solve.retired && solve.spotId === spotId ? solve.entry : spotOf(spotId);
+      const entry = spotFor(spotId);
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
       if (queued >= limits.queued) throw coded('LAB_BUSY', 'too many solve requests are waiting');
       queued += 1;

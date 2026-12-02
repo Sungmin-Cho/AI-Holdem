@@ -2,8 +2,9 @@
 // (createLabController in lab.js) against a scripted study service.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, gradeView, hidesContent, historyLine, labError, matrixModel,
-  parseBoard, readLabEntry, reasonText, serviceLost, sessionSummary, solveLine, spotLines, stepLabel } from '../server/drill-public/lab-format.js';
+import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  labError, matrixModel, normalizeDraft, parseBoard, rangeSize, readLabEntry, reasonText, sameDraft, serviceLost, sessionSummary, solveLine, spotLines, stepLabel,
+  weightLabel } from '../server/drill-public/lab-format.js';
 import { createLabController } from '../server/drill-public/lab.js';
 
 const NODE = { kind: 'decision', street: 'river', player: 1, pot: 12, toCall: 4, commit: [4, 0], board: ['Ks', '9d', '4c', '7h', '2s'], reached: true, lineShare: 0.4,
@@ -171,13 +172,14 @@ function harness(routes) {
   };
   let nextTimer = 0;
   const paintErrors = [];
-  const painter = { fail: null };
+  // `fail`: the next paint throws. `during`: runs inside every paint (a painter that does something, synchronously).
+  const painter = { fail: null, during: null };
   const clock = { now: 1_000_000 };
   // The cover's own timers: kept apart from the poll's. Every one that was armed and not cancelled is outstanding.
   const deadlines = new Set();
   const controller = createLabController({ api, onPaintError: (error) => paintErrors.push(error), now: () => clock.now,
     setDeadline: (fn, ms) => { const handle = { at: clock.now + ms, fn }; deadlines.add(handle); return handle; }, clearDeadline: (handle) => { deadlines.delete(handle); },
-    onState: (state) => { if (painter.fail) { const error = painter.fail; painter.fail = null; throw error; } states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry), retryContent: Boolean(state.retryContent) })); },
+    onState: (state) => { painter.during?.(state); if (painter.fail) { const error = painter.fail; painter.fail = null; throw error; } states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry), retryContent: Boolean(state.retryContent) })); },
     setTimer: (fn) => { nextTimer += 1; timers.push([nextTimer, fn]); return nextTimer; }, clearTimer: (id) => { const at = timers.findIndex(([timer]) => timer === id); if (at >= 0) timers.splice(at, 1); } });
   // Runs the oldest timer that was not cleared, to the end of everything it set going.
   const tick = async () => { const next = timers.shift(); if (next) await next[1](); await controller.settled(); };
@@ -1710,4 +1712,1211 @@ test('follow-ups of the last round: one request after a refused "next", a gate c
   assert.deepEqual([seen, t.state.question, t.timers.length, t.state.retryContent], [['more', 'status'], null, 1, null], 'no deal on a guess; the watch is armed');
   await t.tick();
   assert.deepEqual([seen, t.state.question !== null, t.state.retryContent], [['more', 'status', 'status', 'deal'], true, null], 'the poll heard the service, and the question is back without a click');
+});
+
+// ---- #364: the range editor -----------------------------------------------------------------------------------
+test('#364: the editor\'s weights, as they are shown and sent', () => {
+  assert.deepEqual([weightLabel(1), weightLabel(0.25), weightLabel(0.0046), weightLabel(0.0001), weightLabel(0)], ['100%', '25%', '0.46%', '0.01%', '0%']);
+  // What the service keeps: four decimals, zeros (and what rounds to zero) left out, nothing above 1.
+  assert.deepEqual(normalizeDraft({ AA: 1, KK: 0, QQ: 0.00004, JJ: 0.00005, TT: 0.123456, '99': 3 }), { AA: 1, JJ: 0.0001, TT: 0.1235, '99': 1 });
+  assert.equal(sameDraft({ AA: 1, KK: 0 }, { AA: 1 }), true);
+  assert.equal(sameDraft({ AA: 1 }, { AA: 0.5 }), false);
+  assert.equal(sameDraft({ AA: 1 }, { AA: 1, KK: 0.25 }), false);
+  assert.equal(rangeSize({ AA: 1, AKs: 1, AKo: 0.5 }), (6 + 4 + 6) / 1326);
+  const cells = editorCells({ AA: 1, AKs: 0.25 });
+  assert.equal(cells.length, 169);
+  assert.deepEqual([cells[0].cls, cells[1].cls, cells[13].cls, cells[168].cls], ['AA', 'AKs', 'AKo', '22']);
+  assert.deepEqual([cells[0].weight, cells[1].weight, cells[13].weight], [1, 0.25, 0]);
+  assert.equal(cells[1].text, 'AKs 25%');
+  assert.match(cells[1].label, /AKs: 가중치 25%/);
+  // The summary card says which side's range was edited by hand.
+  const lines = (edited) => spotLines({ street: 'river', pot: 5.5, stack: 97.5 }, { origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], tree: 'standard', lines: [], ranges: { projection: [] }, edited });
+  const estimated = '기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)';
+  assert.ok(lines(undefined).includes(`레인지: ${estimated}`));
+  assert.ok(lines([false, false]).includes(`레인지: ${estimated}`));
+  assert.ok(lines([true, false]).includes(`레인지: BB 직접 고침 · BTN ${estimated}`));
+  assert.ok(lines([false, true]).includes(`레인지: BB ${estimated} · BTN 직접 고침`));
+  assert.ok(lines([true, true]).includes('레인지: 두 쪽 모두 직접 고침'));
+  assert.match(labError('LAB_RANGE_EMPTY'), /레인지를 바꿔/);
+  assert.match(labError('LAB_TOO_LARGE'), /레인지를 줄이거나/);
+  assert.match(LAB_HONESTY_KO, /레인지 편집으로 고쳤다면 직접 고친 값/);
+});
+
+const R0 = { AA: 1, KK: 1, AKs: 0.5 };
+const R1 = { QQ: 1, AQs: 0.75 };
+const E = 'e'.repeat(24);
+// The usual service, its preset spot editable: the ranges read through the gate, an edit made a spot of its own.
+const editing = (over = {}) => usual({
+  '/api/lab/presets': { ok: true, seated: [6], limits: { maxIterations: 1000 }, replay: true, edit: true },
+  '/api/lab/spot-ranges': (body) => ({ ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }),
+  '/api/lab/spot-edit': (body) => ({ ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }),
+  '/api/lab/gate': { ok: true, locked: false },
+  ...over });
+
+test('#364: the editor is opened by one read through the gate; painting is the page\'s own; the draft is solved as a spot of its own', async () => {
+  const h = await solvedPage(editing());
+  assert.equal(h.controller.editorOffered(), true);
+  await h.controller.openEditor();
+  assert.deepEqual(h.posts('/api/lab/spot-ranges').map((request) => request.body), [{ spotId: SPOT.spotId }]);
+  assert.deepEqual([h.state.editor.open, h.state.editor.shown, h.state.editor.draft, h.state.editor.defaults], [true, true, [R0, R1], [R0, R1]]);
+  assert.equal(h.controller.draftChanged(), false);
+  const asked = h.requests.length;
+  h.controller.setBrush(0.5);
+  h.controller.paintClass('QQ');
+  h.controller.setEditorSide(1);
+  h.controller.setBrush(0);
+  h.controller.paintClass('AQs');
+  h.controller.paintClass('not a class');
+  h.controller.setBrush(0.3);
+  assert.equal(h.requests.length, asked, 'painting, the side and the brush ask nothing');
+  assert.deepEqual([h.state.editor.draft, h.state.editor.brush], [[{ ...R0, QQ: 0.5 }, { QQ: 1 }], 0], 'a brush outside the five is not taken');
+  h.controller.resetSide();
+  assert.deepEqual(h.state.editor.draft, [{ ...R0, QQ: 0.5 }, R1], 'this side back to its defaults');
+  assert.equal(h.controller.draftChanged(), true);
+  await h.controller.submitEdit();
+  assert.deepEqual(h.posts('/api/lab/spot-edit').map((request) => request.body), [{ spotId: SPOT.spotId, ranges: [{ ...R0, QQ: 0.5 }, R1] }]);
+  // The edit's spot takes the screen and its solve replaces the one that stood; the editor goes with the old spot.
+  assert.deepEqual([h.state.spot.spotId, h.state.spot.context.edited, h.state.editor, h.state.busy], [E, [true, false], null, false]);
+  assert.deepEqual(h.requests.at(-1), { path: '/api/lab/solve', method: 'POST', body: { spotId: E, replace: A } });
+  // A spot made by an edit is edited further from its own ranges.
+  assert.equal(h.controller.editorOffered(), true);
+  await h.controller.openEditor();
+  assert.deepEqual(h.posts('/api/lab/spot-ranges').at(-1).body, { spotId: E });
+});
+
+test('#364: an editor request is sent only while it is still the one wanted, and lets go only of its own wait', async () => {
+  const held = deferred();
+  let reads = 0;
+  let nodeHold = null;
+  let nodeEntered = null;
+  const h = await solvedPage(editing({
+    '/api/lab/spot-ranges': async (body) => { reads += 1; if (reads === 1) await held.promise; return { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }; },
+    '/api/lab/node': async (body) => { nodeEntered?.resolve(); if (nodeHold) await nodeHold.promise; return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+  // Opened twice while the first read waits: one read. Closed before its answer: the answer paints nothing.
+  const first = h.controller.openEditor();
+  void h.controller.openEditor();
+  await flush();
+  assert.equal(reads, 1);
+  h.controller.closeEditor();
+  held.resolve();
+  await first;
+  assert.deepEqual([h.state.editor.shown, h.state.editor.open, h.state.editor.draft, h.state.editor.waiting], [false, false, null, null]);
+  // Opened again: read again (a grant of its own).
+  await h.controller.openEditor();
+  assert.equal(reads, 2);
+  h.controller.paintClass('22');
+  // A submit queued behind a read the user asked for first (in flight: its request has reached the service), the
+  // editor closed before its turn: nothing is sent, and the read is the user's.
+  nodeHold = deferred();
+  nodeEntered = deferred();
+  const nodes = h.posts('/api/lab/node').length;
+  const read = h.controller.descend(1);
+  await nodeEntered.promise;
+  const submit = h.controller.submitEdit();
+  assert.equal(h.state.editor.waiting?.kind, 'submit');
+  // While it waits nothing in the editor changes what it will send.
+  h.controller.setEditorSide(1);
+  h.controller.setBrush(0.5);
+  h.controller.paintClass('33');
+  h.controller.resetAll();
+  assert.deepEqual([h.state.editor.side, h.state.editor.brush, h.state.editor.draft[0]['33'], h.state.editor.draft[0]['22']], [0, 1, undefined, 1]);
+  h.controller.closeEditor();
+  nodeHold.resolve();
+  nodeHold = null;
+  nodeEntered = null;
+  await Promise.all([read, submit]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/spot-edit').length, h.state.spot.spotId, h.state.busy], [0, SPOT.spotId, false]);
+  assert.deepEqual(h.posts('/api/lab/node').slice(nodes).map((request) => request.body.path), [[1]]);
+  assert.deepEqual([h.state.path, h.state.node.tag], [[1], '1']);
+  // The draft stays with its spot: opened again (read again), it is there.
+  await h.controller.openEditor();
+  assert.deepEqual([reads, h.state.editor.draft[0]['22']], [3, 1]);
+});
+
+test('#364: a refused edit, in order — the whole page first, then the spot, then the editor\'s own notice', async () => {
+  const cases = [
+    ['LAB_RANGE_EMPTY', (h) => {
+      assert.deepEqual([h.state.editor.error, h.state.editor.open, h.state.editor.shown, h.state.editor.draft[0]['22']], ['LAB_RANGE_EMPTY', true, true, 1], 'the notice, the draft kept');
+      assert.deepEqual([h.state.spot.spotId, h.state.solve.solveId], [SPOT.spotId, A]);
+    }, true],
+    ...['LAB_BUSY', 'LOCKED', 'LAB_RECORD_FAILED', 'CONNECTION', 'LAB_TOO_LARGE'].map((code) => [code, (h) => {
+      assert.deepEqual([h.state.editor.error, h.state.editor.waiting, h.state.editor.draft[0]['22'], h.state.error, h.state.retry], [code, null, 1, null, null], code);
+      assert.equal(h.controller.draftChanged(), true);
+    }, true]),
+    ['LAB_NOT_FOUND', (h) => {
+      // The spot is gone from the service: no editor for it any more; the solve on screen stays.
+      assert.deepEqual([h.state.editor, h.state.spot.editable, h.state.solve.solveId, h.controller.editorOffered()], [null, false, A, false]);
+    }, true],
+    ['GRID_LOCKED', (h) => assert.deepEqual([h.state.locked, h.state.spot, h.state.editor], [true, null, null]), false],
+    // A lost authorization: nothing the service gave stays (the spot, its solve, the editor), and no retry.
+    ['UNAUTHORIZED', (h) => assert.deepEqual([h.state.lost, h.state.editor, h.state.spot, h.state.solve, h.state.retryContent, h.state.error], [true, null, null, null, null, 'UNAUTHORIZED']), false],
+  ];
+  for (const [code, check, readAgain] of cases) {
+    // The tab's first read was refused as busy: a retry is on offer, and nothing of the solve is on screen.
+    let nodes = 0;
+    let refusing = true;
+    const h = await solvedPage(editing({ '/api/lab/spot-edit': (body) => (refusing ? { ok: false, code }
+      : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }),
+      '/api/lab/node': (body) => { nodes += 1; return nodes === 1 ? { ok: false, code: 'LAB_BUSY' } : { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+    assert.deepEqual([nodes, h.state.node, Boolean(h.state.retryContent)], [1, null, true]);
+    await h.controller.openEditor();
+    h.controller.paintClass('22');
+    await h.controller.submitEdit();
+    await h.controller.settled();
+    check(h);
+    assert.equal(h.state.busy, false, code);
+    // The submit took nothing from the tab: the read that failed still waits for its own button, and nothing is
+    // read behind the user's back; the button reads it while the page may still ask.
+    assert.equal(nodes, 1, code);
+    if (readAgain) {
+      assert.equal(Boolean(h.state.retryContent), true, code);
+      h.controller.retryRead();
+      await h.controller.settled();
+      assert.deepEqual([nodes, h.state.node !== null], [2, true], code);
+    }
+    // Where the editor is still there (every refusal but the spot's, a lock and a lost authorization), the same click
+    // again sends the same draft once more.
+    const stays = !['LAB_NOT_FOUND', 'GRID_LOCKED', 'UNAUTHORIZED'].includes(code);
+    assert.equal(Boolean(h.controller.editorOffered() && h.state.editor?.shown), stays, code);
+    if (stays) {
+      refusing = false;
+      await h.controller.submitEdit();
+      assert.deepEqual([h.posts('/api/lab/spot-edit').length, h.state.spot.spotId], [2, E], code);
+    }
+  }
+  // A lost authorization on the read that opens the editor: no weight is shown.
+  const h = await solvedPage(editing({ '/api/lab/spot-ranges': { ok: false, code: 'FORBIDDEN' } }));
+  await h.controller.openEditor();
+  assert.deepEqual([h.state.lost, h.state.editor, h.state.spot], [true, null, null]);
+  // And one on any other request takes the grant back too.
+  let reads = 0;
+  const g = await solvedPage(editing({ '/api/lab/node': (body) => { reads += 1; return reads === 1 ? { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done } : { ok: false, code: 'UNAUTHORIZED' }; } }));
+  await g.controller.openEditor();
+  assert.deepEqual([g.state.lost, g.state.editor.shown], [false, true]);
+  await g.controller.descend(1);
+  assert.equal(reads, 2);
+  assert.deepEqual([g.state.lost, g.state.editor, g.state.spot], [true, null, null]);
+});
+
+test('#364: leaving the tab, a cover or another spot takes the grant back; only the user opens the editor again', async () => {
+  let spots = 0;
+  const h = await solvedPage(editing({ '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : SPOT_B; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  await h.controller.setMode('trainer');
+  assert.deepEqual([h.state.editor.open, h.state.editor.shown, h.controller.editorOffered()], [false, false, false]);
+  h.controller.paintClass('33');
+  await h.controller.setMode('spot');
+  assert.equal(h.state.editor.shown, false, 'not opened again behind the user\'s back');
+  await h.controller.openEditor();
+  assert.equal(h.posts('/api/lab/spot-ranges').length, 2);
+  assert.deepEqual([h.state.editor.draft[0]['22'], h.state.editor.draft[0]['33']], [1, undefined], 'the draft stayed with its spot; nothing was painted closed');
+  // The minute the gate's answer covers is over: covered, and the grant goes with it.
+  h.elapse(61_000);
+  assert.deepEqual([h.state.veiled, h.state.editor.shown, h.controller.editorOffered()], [true, false, false]);
+  await h.controller.checkGate();
+  assert.deepEqual([h.state.veiled, h.state.editor.shown], [false, false]);
+  // Another spot: the editor and its draft belonged to the one before.
+  await h.controller.build({ seated: 6 });
+  assert.equal(h.state.editor, null);
+  await h.controller.openEditor();
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').at(-1).body, h.state.editor.draft], [{ spotId: SPOT_B.spotId }, [R0, R1]]);
+  // A played hand's spot is not edited, nor is anything while the service does not offer it.
+  const plain = await solvedPage(usual());
+  assert.equal(plain.controller.editorOffered(), false);
+  await plain.controller.openEditor();
+  assert.equal(plain.posts('/api/lab/spot-ranges').length, 0);
+});
+
+test('#364: an open whose ticket no longer holds at its turn is not sent (so no chart view is on record)', async () => {
+  // Behind a gate check: closed, or the tab left, before its turn.
+  for (const leave of [(h) => h.controller.closeEditor(), (h) => { void h.controller.setMode('trainer'); }]) {
+    const gate = deferred();
+    const h = await solvedPage(editing({ '/api/lab/gate': async () => { await gate.promise; return { ok: true, locked: false }; } }));
+    const check = h.controller.checkGate();
+    const open = h.controller.openEditor();
+    assert.equal(h.state.editor.waiting?.kind, 'open');
+    leave(h);
+    gate.resolve();
+    await Promise.all([check, open]);
+    await h.controller.settled();
+    assert.deepEqual([h.posts('/api/lab/spot-ranges').length, h.state.editor.waiting, h.state.editor.shown], [0, null, false]);
+  }
+  // Behind the making of another spot: the open was for the spot that went.
+  const made = deferred();
+  let spots = 0;
+  const h = await solvedPage(editing({ '/api/lab/spot': async () => { spots += 1; if (spots === 1) return SPOT; await made.promise; return SPOT_B; } }));
+  const building = h.controller.build({ seated: 6 });
+  const open = h.controller.openEditor();
+  made.resolve();
+  await Promise.all([building, open]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.spot.spotId, h.state.editor, h.posts('/api/lab/spot-ranges').length], [SPOT_B.spotId, null, 0]);
+  // Behind a read whose answer says the authorization is gone: the editor's wait is void with it.
+  const node = deferred();
+  let reads = 0;
+  const g = await solvedPage(editing({ '/api/lab/node': async (body) => {
+    reads += 1;
+    if (reads === 1) return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done };
+    await node.promise;
+    return { ok: false, code: 'UNAUTHORIZED' };
+  } }));
+  const read = g.controller.descend(1);
+  const opening = g.controller.openEditor();
+  node.resolve();
+  await Promise.all([read, opening]);
+  await g.controller.settled();
+  assert.deepEqual([g.state.lost, g.posts('/api/lab/spot-ranges').length, g.state.editor, g.state.spot], [true, 0, null, null]);
+});
+
+test('#364: a late answer to an open paints nothing once its grant is gone; a late lock still locks; a spot unknown to the service is not edited', async () => {
+  for (const between of ['tab', 'cover', 'close']) {
+    const held = deferred();
+    const h = await solvedPage(editing({ '/api/lab/spot-ranges': async (body) => { await held.promise; return { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }; } }));
+    const open = h.controller.openEditor();
+    await flush();
+    assert.equal(h.posts('/api/lab/spot-ranges').length, 1, between);
+    if (between === 'tab') { void h.controller.setMode('trainer'); void h.controller.setMode('spot'); }
+    else if (between === 'cover') h.elapse(61_000);
+    else h.controller.closeEditor();
+    held.resolve();
+    await open;
+    await h.controller.settled();
+    assert.deepEqual([h.state.editor.shown, h.state.editor.open, h.state.editor.draft, h.state.editor.installed], [false, false, null, null], between);
+  }
+  const held = deferred();
+  const h = await solvedPage(editing({ '/api/lab/spot-ranges': async () => { await held.promise; return { ok: false, code: 'GRID_LOCKED' }; } }));
+  const open = h.controller.openEditor();
+  await flush();
+  h.controller.closeEditor();
+  held.resolve();
+  await open;
+  assert.deepEqual([h.state.locked, h.state.spot, h.state.editor], [true, null, null]);
+  // The editor's read finds no such spot: no editor for it any more, and the solve and its node stay on screen.
+  const n = await solvedPage(editing({ '/api/lab/spot-ranges': { ok: false, code: 'LAB_NOT_FOUND' } }));
+  const root = n.state.node;
+  await n.controller.openEditor();
+  assert.deepEqual([n.state.editor, n.state.spot.editable, n.state.solve.solveId, n.state.node === root, n.state.error, n.controller.editorOffered()], [null, false, A, true, null, false]);
+  // Any other refusal of the read: a notice, closed, and the user opens it again.
+  let busy = true;
+  const b = await solvedPage(editing({ '/api/lab/spot-ranges': (body) => (busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }) }));
+  await b.controller.openEditor();
+  assert.deepEqual([b.state.editor.error, b.state.editor.open, b.state.editor.shown, b.state.editor.waiting, b.state.error], ['LAB_BUSY', false, false, null, null]);
+  busy = false;
+  await b.controller.openEditor();
+  assert.deepEqual([b.state.editor.error, b.state.editor.shown], [null, true]);
+});
+
+test('#364: another change that gets ahead of a submit leaves the editor and its draft for another try', async () => {
+  // A read held; the submit queued behind it; "more" clicked meanwhile takes `busy` at the click.
+  let hold = null;
+  let entered = null;
+  const h = await solvedPage(editing({ '/api/lab/node': async (body) => { entered?.resolve(); if (hold) await hold.promise; return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  hold = deferred();
+  entered = deferred();
+  const nodes = h.posts('/api/lab/node').length;
+  const read = h.controller.descend(1);
+  await entered.promise;
+  const submit = h.controller.submitEdit();
+  const more = h.controller.more();
+  assert.equal(h.state.busy, true, '"more" holds the change slot from its click, with the read still in flight');
+  const release = hold;
+  hold = null;
+  entered = null;
+  release.resolve();
+  await Promise.all([read, submit, more]);
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/node').slice(nodes, nodes + 1).map((request) => request.body.path), [[1]], 'the held read was the one clicked');
+  assert.deepEqual([h.posts('/api/lab/spot-edit').length, h.posts('/api/lab/solve').length], [0, 2], 'no edit; the solve went on');
+  assert.deepEqual([h.state.editor.waiting, h.state.editor.draft[0]['22'], h.state.busy, h.controller.draftChanged()], [null, 1, false, true]);
+  await h.tick();
+  await h.controller.submitEdit();
+  assert.deepEqual([h.posts('/api/lab/spot-edit').length, h.state.spot.spotId], [1, E]);
+  // A submit, then the making of a spot that is refused: no edit; the editor and the draft are still there.
+  let spots = 0;
+  const g = await solvedPage(editing({ '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : { ok: false, code: 'LOCKED' }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const sent = g.controller.submitEdit();
+  const building = g.controller.build({ seated: 6 });
+  await Promise.all([sent, building]);
+  await g.controller.settled();
+  assert.deepEqual([g.posts('/api/lab/spot-edit').length, g.state.error, g.state.editor.waiting, g.state.editor.shown, g.state.editor.draft[0]['22']], [0, 'LOCKED', null, true, 1]);
+  await g.controller.submitEdit();
+  assert.deepEqual([g.posts('/api/lab/spot-edit').length, g.state.spot.spotId], [1, E]);
+});
+
+test('#364: the answer to a submit sent before the editor was closed and opened again leaves the new open\'s wait alone', async () => {
+  const edit = deferred();
+  const second = deferred();
+  let reads = 0;
+  const h = await solvedPage(editing({ '/api/lab/spot-edit': async () => { await edit.promise; return { ok: false, code: 'LAB_RANGE_EMPTY' }; },
+    '/api/lab/spot-ranges': async (body) => { reads += 1; if (reads === 2) await second.promise; return { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  const submit = h.controller.submitEdit();
+  await flush();
+  assert.equal(h.posts('/api/lab/spot-edit').length, 1);
+  h.controller.closeEditor();
+  const reopen = h.controller.openEditor();
+  edit.resolve();
+  await submit;
+  await flush();
+  // The submit's refusal was for an editor that was closed: no notice, and the new open still waits for its answer.
+  assert.deepEqual([h.state.editor.error, h.state.editor.waiting?.kind, reads], [null, 'open', 2]);
+  second.resolve();
+  await reopen;
+  await h.controller.settled();
+  assert.deepEqual([h.state.editor.shown, h.state.editor.waiting, h.state.editor.draft[0]['22']], [true, null, 1]);
+});
+
+// ---- #364, implementation review round one ------------------------------------------------------------------------
+test('#364: a selection made after a submit was clicked is still made when the submit is refused', async () => {
+  const gate = deferred();
+  let holding = false;
+  const h = await solvedPage(editing({ '/api/lab/spot-edit': { ok: false, code: 'LAB_RANGE_EMPTY' },
+    '/api/lab/node': (body) => ({ ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }),
+    '/api/lab/gate': async () => { if (holding) await gate.promise; return { ok: true, locked: false }; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  const before = h.requests.length;
+  holding = true;
+  const check = h.controller.checkGate();
+  const submit = h.controller.submitEdit();
+  const click = h.controller.descend(1);
+  gate.resolve();
+  await Promise.all([check, submit, click]);
+  await h.controller.settled();
+  assert.deepEqual(h.requests.slice(before).map((request) => request.path), ['/api/lab/gate', '/api/lab/spot-edit', '/api/lab/node']);
+  assert.deepEqual(h.posts('/api/lab/node').at(-1).body.path, [1]);
+  assert.deepEqual([h.state.path, h.state.node.tag, h.state.editor.error, h.state.editor.shown, h.state.editor.draft[0]['22']], [[1], '1', 'LAB_RANGE_EMPTY', true, 1]);
+});
+
+test('#364: once an authorization is refused — by any answer, one its caller no longer wants, or the keepalive — the weights go and nothing more is sent', async () => {
+  // A submit refused, then a gate check queued behind it refused for its authorization: nothing is read after it.
+  let first = true;
+  let denied = false;
+  const held = deferred();
+  const h = await solvedPage(editing({
+    '/api/lab/node': (body) => { if (first) { first = false; return { ok: false, code: 'LAB_BUSY' }; } return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; },
+    '/api/lab/spot-edit': async () => { await held.promise; return { ok: false, code: 'LAB_RANGE_EMPTY' }; },
+    '/api/lab/gate': () => (denied ? { ok: false, code: 'UNAUTHORIZED' } : { ok: true, locked: false }) }));
+  assert.equal(Boolean(h.state.retryContent), true, 'the first read was refused as busy');
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  const before = h.requests.length;
+  const submit = h.controller.submitEdit();
+  await flush();
+  const check = h.controller.checkGate();
+  denied = true;
+  held.resolve();
+  await Promise.all([submit, check]);
+  await h.controller.settled();
+  assert.deepEqual(h.requests.slice(before).map((request) => request.path), ['/api/lab/spot-edit', '/api/lab/gate']);
+  assert.deepEqual([h.state.lost, h.state.editor, h.state.spot], [true, null, null]);
+  // Not a retry, a click, a check or an open: the same credentials would be refused again.
+  h.controller.retryRead();
+  await h.controller.checkGate();
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.equal(h.requests.length, before + 2);
+  assert.equal(h.state.editor, null);
+
+  // An answer its caller drops (the selection moved on while it was on its way) still takes the grant back.
+  const node = deferred();
+  let entered = null;
+  let reads = 0;
+  const g = await solvedPage(editing({ '/api/lab/node': async (body) => {
+    reads += 1;
+    if (reads === 1) return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done };
+    entered?.resolve();
+    await node.promise;
+    return { ok: false, code: 'FORBIDDEN' };
+  } }));
+  await g.controller.openEditor();
+  entered = deferred();
+  const read = g.controller.descend(1);
+  await entered.promise;
+  const back = g.controller.back(0);
+  const sent = g.requests.length;
+  node.resolve();
+  await Promise.all([read, back]);
+  await g.controller.settled();
+  assert.deepEqual([g.state.lost, g.state.editor, g.state.spot, g.requests.length], [true, null, null, sent]);
+
+  // The keepalive's refusal: at once, with no request of the lab's in flight. Its other failures change nothing.
+  const k = await solvedPage(editing());
+  await k.controller.openEditor();
+  k.controller.heard('CONNECTION');
+  k.controller.heard('NOT_FOUND');
+  assert.deepEqual([k.state.lost, k.state.editor.shown], [false, true]);
+  k.controller.heard('UNAUTHORIZED');
+  assert.deepEqual([k.state.lost, k.state.editor, k.state.spot], [true, null, null]);
+  const asked = k.requests.length;
+  await k.controller.descend(1);
+  await k.controller.openEditor();
+  await k.controller.settled();
+  assert.equal(k.requests.length, asked);
+});
+
+test('#364: a submit sent before the editor was closed still makes its spot once; disposing takes the grant and any wait back', async () => {
+  const edit = deferred();
+  const h = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => { await edit.promise; return { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  const submit = h.controller.submitEdit();
+  await flush();
+  assert.equal(h.posts('/api/lab/spot-edit').length, 1);
+  h.controller.closeEditor();
+  edit.resolve();
+  await submit;
+  await h.controller.settled();
+  assert.deepEqual([h.state.spot.spotId, h.state.editor, h.posts('/api/lab/spot-edit').length, h.posts('/api/lab/solve').filter((request) => request.body.spotId === E).length], [E, null, 1, 1]);
+  // Disposed while open: the grant goes with the page.
+  const d = await solvedPage(editing());
+  await d.controller.openEditor();
+  const gen = d.state.editor.gen;
+  d.controller.dispose();
+  assert.deepEqual([d.state.editor.open, d.state.editor.shown, d.state.editor.waiting, d.state.editor.gen > gen], [false, false, null, true]);
+  // Disposed with an open waiting in the queue: its wait goes too, and nothing is sent.
+  const gate = deferred();
+  let holding = false;
+  const w = await solvedPage(editing({ '/api/lab/gate': async () => { if (holding) await gate.promise; return { ok: true, locked: false }; } }));
+  holding = true;
+  const check = w.controller.checkGate();
+  const open = w.controller.openEditor();
+  assert.equal(w.state.editor.waiting?.kind, 'open');
+  w.controller.dispose();
+  assert.equal(w.state.editor.waiting, null);
+  gate.resolve();
+  await Promise.all([check, open]);
+  assert.deepEqual([w.posts('/api/lab/spot-ranges').length, w.state.editor.shown], [0, false]);
+});
+
+test('#364: a refused authorization heard while a request is on its way is final: neither that request\'s failure nor a late success undoes it', async () => {
+  // A node read is on its way when the keepalive is refused; the read then fails as a lost connection.
+  const read = deferred();
+  let holdRead = false;
+  const h = await solvedPage(editing({ '/api/lab/node': async (body) => {
+    if (holdRead) { await read.promise; return new Error('timed out'); }
+    return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done };
+  } }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.shown, true);
+  holdRead = true;
+  const click = h.controller.descend(1);
+  await flush();
+  h.controller.heard('UNAUTHORIZED');
+  assert.deepEqual([h.state.lost, h.state.editor, h.state.spot, h.state.node], [true, null, null, null]);
+  read.resolve();
+  await click;
+  await h.controller.settled();
+  assert.deepEqual([h.state.lost, h.state.retry, h.state.retryContent, h.controller.editorOffered()], [true, null, null, false], 'still lost for its authorization; no retry and no editor on offer');
+  // Nothing more is sent: not a retry, a check, an open or a click.
+  holdRead = false;
+  const before = h.requests.length;
+  h.controller.retryRead();
+  h.controller.retryChange();
+  await h.controller.checkGate();
+  await h.controller.openEditor();
+  await h.controller.descend(0);
+  await h.controller.settled();
+  assert.equal(h.requests.length, before);
+  assert.equal(h.state.editor?.shown ?? false, false);
+
+  // A submit on its way when the authorization is refused: its success is not used.
+  const edit = deferred();
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => { await edit.promise; return { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const solves = g.posts('/api/lab/solve').length;
+  const submit = g.controller.submitEdit();
+  await flush();
+  g.controller.heard('FORBIDDEN');
+  edit.resolve();
+  await submit;
+  await g.controller.settled();
+  assert.deepEqual([g.state.spot, g.state.lost, g.posts('/api/lab/solve').length], [null, true, solves], 'the made spot did not take the screen (nothing does, after a refusal)');
+});
+
+test('#364: a refused edit leaves the retry and the notice of the spot on screen as they were; a made spot replaces them', async () => {
+  const page = async () => {
+    const box = { busy: true, refuse: true };
+    const h = harness(editing({
+      '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: h.state.spot?.spotId === E ? { ...done, spotId: E } : done }
+        : box.busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, solve: body.spotId === E ? { ...running, spotId: E } : running }),
+      '/api/lab/spot-edit': (body) => (box.refuse ? { ok: false, code: 'LOCKED' }
+        : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }) }));
+    await h.controller.start();
+    await h.controller.build({ seated: 6 });
+    assert.deepEqual([h.state.error, Boolean(h.state.retry), h.state.solve], ['LAB_BUSY', true, null], 'the spot could not be solved just now');
+    await h.controller.openEditor();
+    h.controller.paintClass('22');
+    await h.controller.submitEdit();
+    await h.controller.settled();
+    assert.deepEqual([h.state.editor.error, h.state.error, Boolean(h.state.retry), h.state.spot.spotId], ['LOCKED', 'LAB_BUSY', true, SPOT.spotId], 'the refused edit left them');
+    return { h, box };
+  };
+  // The spot's retry still solves that spot.
+  const first = await page();
+  first.box.busy = false;
+  first.h.controller.retryChange();
+  await first.h.controller.settled();
+  assert.deepEqual(first.h.posts('/api/lab/solve').filter((request) => request.body).map((request) => request.body.spotId), [SPOT.spotId, SPOT.spotId]);
+  assert.deepEqual([first.h.state.error, first.h.state.retry, first.h.state.solve?.spotId], [null, null, SPOT.spotId]);
+  // A made spot replaces them.
+  const second = await page();
+  Object.assign(second.box, { busy: false, refuse: false });
+  await second.h.controller.submitEdit();
+  await second.h.controller.settled();
+  assert.deepEqual([second.h.state.spot.spotId, second.h.state.error, second.h.state.retry, second.h.state.solve?.spotId], [E, null, null, E]);
+});
+
+test('#364: a submit that is not sent leaves the editor\'s last notice standing; one that is sent takes it down', async () => {
+  let hold = null;
+  let entered = null;
+  let edits = 0;
+  const h = await solvedPage(editing({
+    '/api/lab/node': async (body) => { entered?.resolve(); if (hold) await hold.promise; return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; },
+    '/api/lab/spot-edit': (body) => { edits += 1; return edits === 1 ? { ok: false, code: 'LAB_RANGE_EMPTY' } : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  await h.controller.submitEdit();
+  assert.equal(h.state.editor.error, 'LAB_RANGE_EMPTY');
+  // Queued behind a read, then "more" takes the change slot: the submit is not sent, and its notice stays.
+  hold = deferred();
+  entered = deferred();
+  const read = h.controller.descend(1);
+  await entered.promise;
+  const submit = h.controller.submitEdit();
+  const more = h.controller.more();
+  const release = hold;
+  hold = null;
+  entered = null;
+  release.resolve();
+  await Promise.all([read, submit, more]);
+  await h.controller.settled();
+  assert.deepEqual([edits, h.state.editor.error], [1, 'LAB_RANGE_EMPTY']);
+  // Sent: the notice goes, and the made spot takes the screen.
+  await h.tick();
+  const sent = h.controller.submitEdit();
+  await flush();
+  assert.equal(edits, 2);
+  await sent;
+  assert.equal(h.state.spot.spotId, E);
+});
+
+test('#364: a refused authorization heard in any turn between an answer\'s arrival and its use: the answer is used whole or not at all', async () => {
+  // An edit the service made: either it took the screen and its solve was started before the refusal, or nothing of it
+  // was used. Every turn from its arrival to well past its use is tried.
+  const made = (body) => ({ ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] });
+  const outcomes = new Set();
+  for (let k = 0; k <= 24; k += 1) {
+    const edit = deferred();
+    const sent = deferred();
+    const g = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => { sent.resolve(); await edit.promise; return made(body); } }));
+    await g.controller.openEditor();
+    g.controller.paintClass('22');
+    const solves = g.posts('/api/lab/solve').length;
+    const submit = g.controller.submitEdit();
+    await sent.promise;
+    edit.resolve();
+    for (let i = 0; i < k; i += 1) await null;
+    const installed = g.state.spot?.spotId;
+    g.controller.heard('FORBIDDEN');
+    await submit;
+    await g.controller.settled();
+    const started = g.posts('/api/lab/solve').slice(solves).map((request) => request.body?.spotId);
+    // (Whichever it was, nothing of it stays after the refusal.)
+    const whole = started.length === 1 && started[0] === E;
+    const none = started.length === 0;
+    assert.ok(whole || none, `turn ${k}: solves started ${JSON.stringify(started)}`);
+    // The edited spot was on screen at the refusal exactly when its solve had been started: never one without the other.
+    assert.equal(installed === E, whole, `turn ${k}: installed ${installed}, solves started ${JSON.stringify(started)}`);
+    assert.deepEqual([g.state.spot, g.state.solve, g.state.editor], [null, null, null], `turn ${k}`);
+    outcomes.add(whole ? 'whole' : 'none');
+    assert.deepEqual([g.state.retry, g.state.retryContent, g.controller.editorOffered(), g.controller.authLost()], [null, null, false, true], `turn ${k}`);
+  }
+  assert.deepEqual([...outcomes].sort(), ['none', 'whole'], 'both sides of the race were reached');
+  // A read that fails as a lost connection: no retry is left on offer, whichever turn the refusal comes in.
+  for (let k = 0; k <= 24; k += 1) {
+    const read = deferred();
+    const sent = deferred();
+    let hold = false;
+    const g = await solvedPage(editing({ '/api/lab/node': async (body) => {
+      if (!hold) return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done };
+      sent.resolve();
+      await read.promise;
+      return new Error('timed out');
+    } }));
+    hold = true;
+    const click = g.controller.descend(1);
+    await sent.promise;
+    read.resolve();
+    for (let i = 0; i < k; i += 1) await null;
+    g.controller.heard('UNAUTHORIZED');
+    await click;
+    await g.controller.settled();
+    assert.deepEqual([g.state.retry, g.state.retryContent, g.controller.authLost()], [null, null, true], `read, turn ${k}`);
+    // Nor is anything asked again: a recheck or a retry sends nothing.
+    const before = g.requests.length;
+    g.controller.recheck();
+    g.controller.retryRead();
+    await g.controller.settled();
+    assert.equal(g.requests.length, before, `read, turn ${k}`);
+  }
+});
+
+test('#364: a measurement lock that answers after a refused authorization still takes the content off', async () => {
+  // A submit on its way, the keepalive refused, then the submit answered GRID_LOCKED.
+  const edit = deferred();
+  const sent = deferred();
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': async () => { sent.resolve(); await edit.promise; return { ok: false, code: 'GRID_LOCKED' }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const submit = g.controller.submitEdit();
+  await sent.promise;
+  g.controller.heard('UNAUTHORIZED');
+  edit.resolve();
+  await submit;
+  await g.controller.settled();
+  assert.deepEqual([g.state.locked, g.state.node, g.state.spot, g.controller.authLost()], [true, null, null, true]);
+  // A gate check on its way, the keepalive refused, then the gate says "locked".
+  const gate = deferred();
+  let hold = false;
+  const h = await solvedPage(editing({ '/api/lab/gate': async () => { if (hold) await gate.promise; return { ok: true, locked: true }; } }));
+  hold = true;
+  const check = h.controller.checkGate();
+  await flush();
+  h.controller.heard('FORBIDDEN');
+  assert.equal(h.state.locked, false);
+  gate.resolve();
+  await check;
+  await h.controller.settled();
+  assert.deepEqual([h.state.locked, h.state.node, h.controller.authLost()], [true, null, true]);
+  // A gate that says "open" after the refusal uncovers nothing.
+  const late = deferred();
+  let holdOpen = false;
+  const v = await solvedPage(editing({ '/api/lab/gate': async () => { if (holdOpen) await late.promise; return { ok: true, locked: false }; } }));
+  v.fireDeadlines();
+  assert.equal(v.state.veiled, true);
+  holdOpen = true;
+  const opening = v.controller.checkGate();
+  await flush();
+  v.controller.heard('UNAUTHORIZED');
+  late.resolve();
+  await opening;
+  await v.controller.settled();
+  assert.deepEqual([v.state.veiled, v.controller.authLost()], [true, true]);
+});
+
+test('#364: the editor\'s notice stays until a request of the editor is sent: an open called off leaves it, a submit sent takes it down at once', async () => {
+  let busy = true;
+  const gate = deferred();
+  let holdGate = false;
+  const h = await solvedPage(editing({
+    '/api/lab/spot-ranges': (body) => (busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }),
+    '/api/lab/gate': async () => { if (holdGate) await gate.promise; return { ok: true, locked: false }; } }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.error, 'LAB_BUSY');
+  // Another open queued behind a gate check, then called off: nothing is read, the notice stands.
+  holdGate = true;
+  const check = h.controller.checkGate();
+  const open = h.controller.openEditor();
+  assert.equal(h.state.editor.error, 'LAB_BUSY', 'not at the click');
+  h.controller.closeEditor();
+  holdGate = false;
+  gate.resolve();
+  await Promise.all([check, open]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').length, h.state.editor.error], [1, 'LAB_BUSY']);
+  // Opened: the notice goes.
+  busy = false;
+  await h.controller.openEditor();
+  assert.deepEqual([h.state.editor.shown, h.state.editor.error], [true, null]);
+  // A submit refused, then another sent and held: the notice is down while it is on its way.
+  let edits = 0;
+  const held = deferred();
+  const sent = deferred();
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => {
+    edits += 1;
+    if (edits === 1) return { ok: false, code: 'LAB_RANGE_EMPTY' };
+    sent.resolve();
+    await held.promise;
+    return { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] };
+  } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  await g.controller.submitEdit();
+  assert.equal(g.state.editor.error, 'LAB_RANGE_EMPTY');
+  const second = g.controller.submitEdit();
+  await sent.promise;
+  assert.equal(g.state.editor.error, null, 'down while the submit is on its way');
+  held.resolve();
+  await second;
+  assert.equal(g.state.spot.spotId, E);
+});
+
+test('#364: after a made spot, a selection queued for the old one is not read: the only reads are of the new solve\'s root', async () => {
+  const X = 'f'.repeat(24);
+  const runningX = { ...running, solveId: X, spotId: E };
+  const doneX = { ...done, solveId: X, spotId: E };
+  const held = deferred();
+  const sent = deferred();
+  const g = await solvedPage(editing({
+    '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? (path.includes(X) ? doneX : done) : body.spotId === E ? runningX : running }),
+    '/api/lab/spot-edit': async (body) => { sent.resolve(); await held.promise; return { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const reads = g.posts('/api/lab/node').length;
+  const submit = g.controller.submitEdit();
+  await sent.promise;
+  const click = g.controller.descend(1);
+  held.resolve();
+  await Promise.all([submit, click]);
+  await g.controller.settled();
+  await g.tick();
+  const after = g.posts('/api/lab/node').slice(reads).map((request) => request.body);
+  assert.deepEqual(after, [{ solveId: X, revision: 60, path: [] }], 'the new solve\'s root, once; nothing of the old spot');
+  assert.deepEqual([g.state.spot.spotId, g.state.solve.solveId, g.state.path], [E, X, []]);
+});
+
+test('#364: a refused submit on a tab that has nothing to show reads it again by itself', async () => {
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': () => ({ ok: false, code: 'LAB_RANGE_EMPTY' }) }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  // Nothing on screen and no retry on offer (as after content was taken off).
+  Object.assign(g.state, { node: null, retryContent: null, readError: null });
+  const reads = g.posts('/api/lab/node').length;
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.equal(g.posts('/api/lab/node').length, reads + 1);
+  assert.equal(g.state.node?.tag, '');
+});
+
+test('#364: a successful read is put on screen in the turn it is found usable; a refusal heard in any later turn takes it off', async () => {
+  // Each kind of content read, held by the service and then answered; the keepalive is refused in every turn from the
+  // answer's arrival to well past its use. Used or not yet, nothing of it is held after the refusal.
+  const kinds = [
+    { name: 'node', mode: 'spot', route: '/api/lab/node', give: (body) => ({ ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }),
+      act: (g) => g.controller.descend(1), seen: (state) => [state.node?.tag ?? null, state.path], before: ['', []], gone: [null, []] },
+    { name: 'deal', mode: 'trainer', route: '/api/lab/deal', give: () => ({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done }),
+      act: (g) => g.controller.deal(), seen: (state) => state.question?.hand ?? null, before: null, gone: null },
+    { name: 'grade', mode: 'trainer', route: '/api/lab/grade', give: (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }),
+      act: (g) => g.controller.answer(1), seen: (state) => [state.feedback?.action ?? null, state.results.length], before: [null, 0], gone: [null, 0] },
+    { name: 'feedback', mode: 'trainer', route: '/api/lab/node', give: (body) => ({ ok: true, node: { ...ROOT, detail: [{ cls: body.detail }] }, solve: done }),
+      prepare: (g) => g.controller.answer(1), act: (g) => g.controller.selectFeedback('AKs'), seen: (state) => [state.feedbackDetail, state.feedbackRows], before: [null, null], gone: [null, null] },
+  ];
+  for (const kind of kinds) {
+    const outcomes = new Set();
+    for (let k = 0; k <= 24; k += 1) {
+      const release = deferred();
+      const sent = deferred();
+      let hold = false;
+      const g = await solvedPage(editing({ [kind.route]: async (body) => { if (hold) { sent.resolve(); await release.promise; } return kind.give(body); } }), kind.mode);
+      if (kind.prepare) { await kind.prepare(g); await g.controller.settled(); }
+      hold = true;
+      const click = kind.act(g);
+      await sent.promise;
+      release.resolve();
+      for (let i = 0; i < k; i += 1) await null;
+      const atRefusal = structuredClone(kind.seen(g.state));
+      g.controller.heard('FORBIDDEN');
+      await click;
+      await g.controller.settled();
+      assert.deepEqual([kind.seen(g.state), g.state.spot, g.state.solve], [kind.gone, null, null], `${kind.name}, turn ${k}`);
+      outcomes.add(JSON.stringify(atRefusal) === JSON.stringify(kind.before) ? 'not yet' : 'used');
+    }
+    assert.deepEqual([...outcomes].sort(), ['not yet', 'used'], `${kind.name}: both sides of the race were reached`);
+  }
+});
+
+test('#364: an editor request is sent in the turn its ticket is checked: the paint that follows cannot call it off before it goes', async () => {
+  // An open after a busy service's notice; the paint at its turn (the notice down) closes the editor at once.
+  let busy = true;
+  const h = await solvedPage(editing({ '/api/lab/spot-ranges': (body) => (busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }) }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.error, 'LAB_BUSY');
+  busy = false;
+  let opensAtPaint = null;
+  h.painter.during = (state) => {
+    if (state.editor?.error !== null || state.editor?.waiting?.kind !== 'open') return;
+    h.painter.during = null;
+    opensAtPaint = h.posts('/api/lab/spot-ranges').length;
+    h.controller.closeEditor();
+  };
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.equal(opensAtPaint, 2, 'the open was already out when the paint after its check ran');
+  // Called off after it went: its answer paints nothing.
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').length, h.state.editor.open, h.state.editor.shown, h.state.editor.waiting], [2, false, false, null]);
+  // A submit after a refused one; the paint at its turn closes the editor.
+  let edits = 0;
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': (body) => ((edits += 1) === 1 ? { ok: false, code: 'LAB_RANGE_EMPTY' }
+    : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }) }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  await g.controller.submitEdit();
+  assert.equal(g.state.editor.error, 'LAB_RANGE_EMPTY');
+  let editsAtPaint = null;
+  g.painter.during = (state) => {
+    if (state.editor?.error !== null || state.editor?.waiting?.kind !== 'submit') return;
+    g.painter.during = null;
+    editsAtPaint = g.posts('/api/lab/spot-edit').length;
+    g.controller.closeEditor();
+  };
+  const solves = g.posts('/api/lab/solve').length;
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.equal(editsAtPaint, 2, 'the submit was already out when the paint after its check ran');
+  // Sent before the close, it goes on: the made spot takes the screen and is solved.
+  assert.deepEqual([g.state.spot.spotId, g.posts('/api/lab/solve').slice(solves).map((request) => request.body.spotId)], [E, [E]]);
+});
+
+test('#364: only the gate\'s own "locked" passes a refused authorization; a gate that fails as a measurement lock locks the screen', async () => {
+  // A submit on its way, the keepalive refused, then a made spot answered with `locked: true` on it: nothing of it is
+  // used (that shape means something on the gate's route only).
+  const edit = deferred();
+  const sent = deferred();
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => { sent.resolve(); await edit.promise;
+    return { ok: true, locked: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const solves = g.posts('/api/lab/solve').length;
+  const submit = g.controller.submitEdit();
+  await sent.promise;
+  g.controller.heard('FORBIDDEN');
+  edit.resolve();
+  await submit;
+  await g.controller.settled();
+  assert.deepEqual([g.state.spot, g.posts('/api/lab/solve').length - solves, g.state.locked, g.controller.authLost()], [null, 0, false, true]);
+  // The gate answers a check with a failure that says "a measurement run is open": the screen locks, the editor goes.
+  const h = await solvedPage(editing({ '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.shown, true);
+  await h.controller.checkGate();
+  await h.controller.settled();
+  assert.deepEqual([h.state.locked, h.state.error, h.state.node, h.state.spot, h.state.editor], [true, 'GRID_LOCKED', null, null, null]);
+});
+
+test('#364: after a refused authorization a click that can no longer be answered sends nothing', async () => {
+  const g = await solvedPage(editing());
+  const node = g.state.node;
+  assert.ok(node);
+  g.controller.heard('FORBIDDEN');
+  const asked = g.requests.length;
+  await g.controller.more();
+  await g.controller.solve();
+  await g.controller.settled();
+  assert.deepEqual([g.requests.length, g.state.node, g.state.solve], [asked, null, null]);
+  // Nor does a next question.
+  const t = await solvedPage(editing(), 'trainer');
+  const question = t.state.question;
+  assert.ok(question);
+  t.controller.heard('UNAUTHORIZED');
+  const before = t.requests.length;
+  await t.controller.deal();
+  await t.controller.settled();
+  assert.deepEqual([t.requests.length, t.state.question], [before, null]);
+});
+
+test('#364 i5: what a read brings is painted in the turn it is installed: at a refusal heard in any later turn the screen already shows it, exactly; then it comes off', async () => {
+  // Five consumers of content reads. `open(over)` makes the page with the held route; `seen` reads a state or a
+  // painted snapshot alike; `after` is exactly what the read brings.
+  const kinds = [
+    { name: 'node', route: '/api/lab/node', open: (over) => solvedPage(editing(over), 'spot'), act: (g) => g.controller.descend(1),
+      seen: (state) => [state.node?.tag ?? null, state.path], before: ['', []], after: ['1', [1]], gone: [null, []] },
+    { name: 'deal', route: '/api/lab/deal', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.deal(),
+      give: () => ({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done }),
+      // (A deal takes the question that was there off at the click.)
+      seen: (state) => state.question?.hand ?? null, before: null, after: ['2c', '2d'], gone: null },
+    { name: 'grade', route: '/api/lab/grade', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.answer(1),
+      seen: (state) => [state.feedback?.action ?? null, state.results.length], before: [null, 0], after: [1, 1], gone: [null, 0] },
+    { name: 'feedback', route: '/api/lab/node', open: async (over) => { const g = await solvedPage(editing(over), 'trainer'); await g.controller.answer(1); await g.controller.settled(); return g; },
+      act: (g) => g.controller.selectFeedback('AKs'), seen: (state) => [state.feedbackDetail, state.feedbackRows], before: [null, null], after: ['AKs', [{ cls: 'AKs' }]], gone: [null, null] },
+    { name: 'compare', route: '/api/lab/grade', open: async (over) => {
+      const g = harness(usual({ '/api/lab/hand': HAND, '/api/lab/hand-spot': { ok: true, eligible: true, ...SPOT, hero: HERO }, ...over }));
+      await g.controller.start();
+      await g.controller.openHand('g', 3);
+      await g.controller.pick('d1');
+      return g;
+    }, act: (g) => g.tick(), seen: (state) => [state.mine?.action ?? null, state.path], before: [null, []], after: [2, [0]], gone: [null, []] },
+  ];
+  for (const kind of kinds) {
+    const outcomes = new Set();
+    const usualAnswer = usual()[kind.route];
+    const give = kind.give ?? ((body) => (typeof usualAnswer === 'function' ? usualAnswer(body) : usualAnswer));
+    for (let k = 0; k <= 24; k += 1) {
+      const release = deferred();
+      const sent = deferred();
+      let hold = false;
+      const g = await kind.open({ [kind.route]: async (body) => { if (hold) { sent.resolve(); await release.promise; } return give(body); } });
+      hold = true;
+      const click = kind.act(g);
+      await sent.promise;
+      release.resolve();
+      for (let i = 0; i < k; i += 1) await null;
+      const atRefusal = structuredClone(kind.seen(g.state));
+      assert.deepEqual(kind.seen(g.states.at(-1)), atRefusal, `${kind.name}, turn ${k}: the state at the refusal is already painted`);
+      g.controller.heard('FORBIDDEN');
+      await click;
+      await g.controller.settled();
+      assert.deepEqual([kind.seen(g.state), g.state.spot, g.state.solve], [kind.gone, null, null], `${kind.name}, turn ${k}`);
+      const used = JSON.stringify(atRefusal) !== JSON.stringify(kind.before);
+      if (used) assert.deepEqual(atRefusal, kind.after, `${kind.name}, turn ${k}: exactly what the read brought`);
+      outcomes.add(used ? 'used' : 'not yet');
+    }
+    assert.deepEqual([...outcomes].sort(), ['not yet', 'used'], `${kind.name}: both sides of the race were reached`);
+  }
+});
+
+test('#364 i5: a "more" queued behind a gate check is not made once the authorization was refused meanwhile: nothing is sent, and the solution comes off', async () => {
+  const gate = deferred();
+  let holdGate = false;
+  const h = await solvedPage(editing({ '/api/lab/gate': () => (holdGate ? gate.promise : { ok: true, locked: false }) }));
+  // Below the root, so that a reset of the path alone would show too.
+  await h.controller.descend(1);
+  await h.controller.settled();
+  const node = h.state.node;
+  assert.deepEqual([node?.tag, h.state.path], ['1', [1]]);
+  holdGate = true;
+  const checking = h.controller.checkGate();
+  await flush();
+  const before = h.requests.length;
+  const more = h.controller.more();
+  assert.equal(h.state.busy, true);
+  gate.resolve({ ok: false, code: 'FORBIDDEN' });
+  await Promise.all([checking, more]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.node, h.state.path, h.state.solve, h.state.busy, h.state.starting], [null, [], null, false, false]);
+  assert.deepEqual(h.requests.slice(before).map((request) => request.path), [], 'no solve, no node read');
+});
+
+test('#364 i5: after a refused authorization a success that carries a lock code is not a restriction; a failure that does is', async () => {
+  for (const [late, expected] of [[{ ok: true, code: 'GRID_LOCKED', node: { ...ROOT, tag: 'sneaked' }, solve: done }, [null, false]], [{ ok: false, code: 'GRID_LOCKED' }, [null, true]]]) {
+    const release = deferred();
+    const sent = deferred();
+    let hold = false;
+    const h = await solvedPage(editing({ '/api/lab/node': async (body) => { if (hold) { sent.resolve(); await release.promise; return late; } return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+    hold = true;
+    const going = h.controller.descend(1);
+    await sent.promise;
+    h.controller.heard('FORBIDDEN');
+    release.resolve();
+    await going;
+    await h.controller.settled();
+    assert.deepEqual([h.state.node?.tag ?? null, h.state.locked], expected, JSON.stringify(late));
+  }
+});
+
+test('#364 i5: after a refused authorization the played hand\'s rows come off with what they said, and a pick asks nothing', async () => {
+  const h = harness(usual({ '/api/lab/hand': HAND, '/api/lab/hand-spot': (body) => (body.decisionId === 'd2' ? { ok: true, eligible: false, reason: 'limit' } : { ok: true, eligible: true, ...SPOT, hero: HERO }) }));
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  await h.controller.pick('d2');
+  assert.deepEqual([h.state.hand.refusedAt, h.state.hand.refused], ['d2', 'limit']);
+  h.controller.heard('FORBIDDEN');
+  assert.equal(h.state.hand, null);
+  const before = h.requests.length;
+  await h.controller.pick('d1');
+  await h.controller.settled();
+  assert.deepEqual([h.state.hand, h.state.busy, h.requests.length], [null, false, before]);
+});
+
+test('#364 i5: a paint that throws right after an editor request is sent: the request settles, and the next one runs', async () => {
+  // The open: the paint after its dispatch throws; the answer is used, and the editor can be closed and opened again.
+  const h = await solvedPage(editing());
+  // Armed only once the open is out (the paint at the click, before the dispatch, has `waiting` too).
+  let opensAtFault = null;
+  h.painter.during = (state) => { if (state.editor?.waiting?.kind === 'open' && h.posts('/api/lab/spot-ranges').length === 1) { h.painter.during = null; opensAtFault = 1; h.painter.fail = new Error('paint after the open'); } };
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.deepEqual([opensAtFault, h.paintErrors.splice(0).map((error) => error.message), h.state.editor.shown, h.state.editor.waiting], [1, ['paint after the open'], true, null]);
+  h.controller.closeEditor();
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').length, h.state.editor.shown, h.state.busy], [2, true, false]);
+  // The submit: the same, and the next submit goes out too.
+  let edits = 0;
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': (body) => ((edits += 1) === 1 ? { ok: false, code: 'LAB_RANGE_EMPTY' }
+    : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }) }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  let editsAtFault = null;
+  g.painter.during = (state) => { if (state.editor?.waiting?.kind === 'submit' && g.posts('/api/lab/spot-edit').length === 1) { g.painter.during = null; editsAtFault = 1; g.painter.fail = new Error('paint after the submit'); } };
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.deepEqual([editsAtFault, g.paintErrors.splice(0).map((error) => error.message), g.state.editor.error, g.state.editor.waiting, g.state.busy], [1, ['paint after the submit'], 'LAB_RANGE_EMPTY', null, false]);
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.deepEqual([g.posts('/api/lab/spot-edit').length, g.state.spot.spotId], [2, E]);
+});
+
+test('#364 i6: what a read brought is never first shown by the paint of a refusal: heard after its paint failed, or from inside its paint (held until that paint is over)', async () => {
+  // The five consumers of content reads, as in the round-5 sweep. Whatever the refusal finds, it takes off: each field
+  // the read filled is looked at on its own, and so are the spot, the solve and this window's practice.
+  const kinds = [
+    { name: 'node', route: '/api/lab/node', open: (over) => solvedPage(editing(over), 'spot'), act: (g) => g.controller.descend(1),
+      seen: (state) => [state.node?.tag ?? null, state.path], after: ['1', [1]] },
+    { name: 'deal', route: '/api/lab/deal', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.deal(),
+      give: () => ({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done }), seen: (state) => state.question?.hand ?? null, after: ['2c', '2d'] },
+    { name: 'grade', route: '/api/lab/grade', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.answer(1),
+      seen: (state) => state.feedback?.action ?? null, after: 1 },
+    { name: 'practice', route: '/api/lab/grade', open: (over) => solvedPage(editing(over), 'trainer'), act: (g) => g.controller.answer(1),
+      seen: (state) => state.results.length, after: 1 },
+    { name: 'feedback', route: '/api/lab/node', open: async (over) => { const g = await solvedPage(editing(over), 'trainer'); await g.controller.answer(1); await g.controller.settled(); return g; },
+      act: (g) => g.controller.selectFeedback('AKs'), seen: (state) => [state.feedbackDetail, state.feedbackRows], after: ['AKs', [{ cls: 'AKs' }]] },
+    { name: 'compare', route: '/api/lab/grade', open: async (over) => {
+      const g = harness(usual({ '/api/lab/hand': HAND, '/api/lab/hand-spot': { ok: true, eligible: true, ...SPOT, hero: HERO }, ...over }));
+      await g.controller.start();
+      await g.controller.openHand('g', 3);
+      await g.controller.pick('d1');
+      return g;
+    }, act: (g) => g.tick(), seen: (state) => [state.mine?.action ?? null, state.path], after: [2, [0]] },
+  ];
+  for (const kind of kinds) {
+    for (const how of ['after a failed paint', 'inside the paint']) {
+      const usualAnswer = usual()[kind.route];
+      const give = kind.give ?? ((body) => (typeof usualAnswer === 'function' ? usualAnswer(body) : usualAnswer));
+      const g = await kind.open({ [kind.route]: give });
+      const shown = (state) => JSON.stringify(kind.seen(state)) === JSON.stringify(kind.after);
+      // The paint at the install fails and the refusal is heard right after it, before the queue's own last paint; or
+      // the refusal is heard from inside that paint, before it has drawn anything: then that paint (the content's own,
+      // the refusal not yet in force) is finished first, and the refusal takes effect once it is over.
+      let at = null;
+      g.painter.during = (state) => {
+        if (!shown(state)) return;
+        g.painter.during = null;
+        at = g.states.length;
+        if (how === 'inside the paint') { g.controller.heard('FORBIDDEN'); return; }
+        g.painter.fail = new Error('paint failed');
+        queueMicrotask(() => g.controller.heard('FORBIDDEN'));
+      };
+      await kind.act(g);
+      await g.controller.settled();
+      const label = `${kind.name}, ${how}`;
+      assert.notEqual(at, null, `${label}: the install was painted`);
+      assert.deepEqual(g.paintErrors.splice(0).map((error) => error.message), how === 'inside the paint' ? [] : ['paint failed'], label);
+      if (how === 'inside the paint') assert.equal(shown(g.states[at]), true, `${label}: the paint in progress drew what it found`);
+      assert.equal(g.states.slice(how === 'inside the paint' ? at + 1 : at).some(shown), false, `${label}: never painted by the refusal or after it`);
+      assert.equal(shown(g.state), false, `${label}: and no longer held`);
+      assert.deepEqual([g.state.spot, g.state.solve, g.state.node, g.state.question, g.state.feedback, g.state.mine, g.state.results, g.state.editor],
+        [null, null, null, null, null, null, [], null], label);
+      assert.deepEqual([g.controller.authLost(), g.state.busy, g.state.grading], [true, false, false], label);
+    }
+  }
+});
+
+test('#364 i6: a hand row picked while a gate check is out, then a refused authorization: the pick is called off and the played hand comes off', async () => {
+  const gate = deferred();
+  let holdGate = false;
+  const h = harness(usual({ '/api/lab/hand': HAND, '/api/lab/hand-spot': (body) => (body.decisionId === 'd2' ? { ok: true, eligible: false, reason: 'limit' } : { ok: true, eligible: true, ...SPOT, hero: HERO }),
+    '/api/lab/gate': () => (holdGate ? gate.promise : { ok: true, locked: false }) }));
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  // A spot of d1 on screen, then d2 refused.
+  await h.controller.pick('d1');
+  await h.controller.settled();
+  assert.ok(h.state.spot);
+  await h.controller.pick('d2');
+  await h.controller.settled();
+  assert.deepEqual([h.state.hand.refusedAt, h.state.hand.refused], ['d2', 'limit']);
+  holdGate = true;
+  const checking = h.controller.checkGate();
+  await flush();
+  assert.equal(h.requests.at(-1).path, '/api/lab/gate', 'the gate check is out');
+  const spots = h.posts('/api/lab/hand-spot').length;
+  const picking = h.controller.pick('d1');
+  // The pick was taken: it waits in the queue behind the check.
+  assert.deepEqual([h.state.hand.attempt, h.state.busy], ['d1', true]);
+  gate.resolve({ ok: false, code: 'FORBIDDEN' });
+  await Promise.all([checking, picking]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.hand, h.state.spot, h.state.busy, h.posts('/api/lab/hand-spot').length], [null, null, false, spots]);
+});
+
+test('#364 i8: a hand row picked while an authorized gate check is out: another row\'s reason stays until the pick has its turn, and goes before its request', async () => {
+  const gate = deferred();
+  let holdGate = false;
+  let atRequest = null;
+  const h = harness(usual({ '/api/lab/hand': HAND,
+    '/api/lab/hand-spot': (body) => {
+      if (body.decisionId === 'd1') atRequest = [h.state.hand.refusedAt, h.state.hand.refused, h.state.hand.attempt];
+      return body.decisionId === 'd2' ? { ok: true, eligible: false, reason: 'limit' } : { ok: true, eligible: true, ...SPOT, hero: HERO };
+    },
+    '/api/lab/gate': () => (holdGate ? gate.promise : { ok: true, locked: false }) }));
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  // A spot of d1 on screen (the gate is checked for what is on screen), then d2 refused.
+  await h.controller.pick('d1');
+  await h.controller.settled();
+  await h.controller.pick('d2');
+  await h.controller.settled();
+  assert.deepEqual([h.state.hand.refusedAt, h.state.hand.refused], ['d2', 'limit']);
+  atRequest = null;
+  holdGate = true;
+  const checking = h.controller.checkGate();
+  await flush();
+  assert.equal(h.requests.at(-1).path, '/api/lab/gate', 'the gate check is out');
+  const picking = h.controller.pick('d1');
+  assert.deepEqual([h.state.hand.attempt, h.state.hand.refusedAt, h.state.hand.refused], ['d1', 'd2', 'limit'], 'the other row still says why while the pick waits');
+  gate.resolve({ ok: true, locked: false });
+  await Promise.all([checking, picking]);
+  await h.controller.settled();
+  assert.deepEqual(atRequest, [null, null, 'd1'], 'gone in the pick\'s turn, before its request');
+  assert.deepEqual([h.state.spot?.origin?.decisionId, h.state.hand.refusedAt, h.state.hand.attempt], ['d1', null, null]);
+});
+
+test('#364 i8: a refusal heard from inside a paint is held until that paint is over: what painted goes on without a fault and sends nothing, then everything comes off', async () => {
+  // The trainer tab opened on a solved spot: its first question is asked for right after a paint; the refusal is heard
+  // from inside that paint (the paint before the request, with the solve still there).
+  const g = await solvedPage({}, 'spot');
+  const deals = g.posts('/api/lab/deal').length;
+  let fired = null;
+  let trainerPaints = 0;
+  // (The first paint on the trainer tab is the tab change's own; the second is the one right before the request.)
+  g.painter.during = (state) => {
+    if (state.mode !== 'trainer' || (trainerPaints += 1) !== 2) return;
+    g.painter.during = null;
+    const requests = g.requests.length;
+    g.controller.heard('FORBIDDEN');
+    fired = { lostAtOnce: g.controller.authLost(), solve: Boolean(g.controller.state.solve), question: state.question, nothingSentYet: g.requests.length === requests && g.requests.at(-1)?.path !== '/api/lab/deal' };
+  };
+  const errors = [];
+  await g.controller.setMode('trainer').catch((error) => errors.push(error));
+  await g.controller.settled();
+  assert.deepEqual(errors, [], 'the tab change ends without a fault');
+  assert.deepEqual(fired, { lostAtOnce: false, solve: true, question: null, nothingSentYet: true }, 'heard inside the paint before the request, held until it was over');
+  assert.deepEqual([g.posts('/api/lab/deal').length, g.state.spot, g.state.solve, g.state.question, g.controller.authLost(), g.state.lost], [deals, null, null, null, true, true]);
+  assert.deepEqual(g.paintErrors, []);
+  // Held, it still takes effect on its own (the microtask after the paint) when nothing else comes first.
+  const h = await solvedPage({}, 'spot');
+  h.painter.during = () => { h.painter.during = null; h.controller.heard('UNAUTHORIZED'); };
+  h.controller.setSide(1);
+  assert.equal(h.controller.authLost(), false);
+  await null;
+  assert.deepEqual([h.controller.authLost(), h.state.spot, h.state.error], [true, null, 'UNAUTHORIZED']);
+});
+
+test('#364 i8: a refused authorization says only that: a change\'s busy notice before it goes with its retry, whichever request was refused', async () => {
+  for (const how of ['the gate', 'the keepalive']) {
+    let gate = { ok: true, locked: false };
+    let busy = false;
+    // The spot is made, its solve refused as busy: the spot stays on screen with the notice and a retry.
+    const g = await solvedPage({ '/api/lab/solve': (body, path) => (busy && !path.includes('?') ? { ok: false, code: 'LAB_BUSY' } : { ok: true, solve: path.includes('?') ? done : running }),
+      '/api/lab/gate': () => gate }, 'spot');
+    busy = true;
+    await g.controller.build({ seated: 6 });
+    await g.controller.settled();
+    assert.deepEqual([g.state.error, Boolean(g.state.retry), Boolean(g.state.spot)], ['LAB_BUSY', true, true], how);
+    gate = { ok: false, code: 'FORBIDDEN' };
+    if (how === 'the gate') await g.controller.checkGate();
+    else g.controller.heard('FORBIDDEN');
+    await g.controller.settled();
+    const said = [g.state.error, g.state.readError, g.state.progressError].filter(Boolean);
+    assert.deepEqual([said, g.state.retry, g.controller.authLost()], [['FORBIDDEN'], null, true], how);
+  }
 });

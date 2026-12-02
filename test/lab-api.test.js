@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
@@ -12,6 +13,25 @@ import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 const TOKEN = 'lab-api-token';
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A body too large, told by its length alone: the service refuses it by that header, before reading a byte, and closes
+// the connection. (Sending the bytes would race that close — on Windows the client can see the reset before the
+// answer — and so would a kept-alive socket reused after it: each request has a connection of its own.)
+function oversized(port, route) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ hostname: '127.0.0.1', port, method: 'POST', path: route, agent: false,
+      headers: { 'content-type': 'application/json', 'x-drill-token': TOKEN, 'content-length': String(70 * 1024) } }, (incoming) => {
+      const chunks = [];
+      incoming.on('data', (chunk) => chunks.push(chunk));
+      incoming.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* not JSON */ }
+        resolve({ status: incoming.statusCode, ...(json ?? {}) });
+      });
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
 
 async function serve(t, options = {}) {
   const storeDir = options.storeDir ?? createOwnedTempDir('lab-api');
@@ -278,4 +298,64 @@ test('closing the server ends a running solve: nothing keeps the process alive a
   assert.equal(started.solve.state, 'running');
   await close();
   await assert.rejects(fetch(`http://127.0.0.1:${port}/api/health`, { headers: { 'x-drill-token': TOKEN } }));
+});
+
+test('#364: the range editor\'s two routes over HTTP: offered together, closed bodies, the statuses of their refusals', async (t) => {
+  const { call, port, storeDir } = await serve(t);
+  assert.equal((await call('GET', '/api/lab/presets')).edit, true, 'presets offers both routes at once');
+  const base = await call('POST', '/api/lab/spot', RIVER);
+  for (const [route, body] of [['/api/lab/spot-ranges', { spotId: base.spotId }], ['/api/lab/spot-edit', { spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }]]) {
+    assert.equal((await call('POST', route, body, {})).status, 401, route);
+    assert.equal((await call('POST', route, body, { 'x-drill-token': TOKEN, origin: 'http://evil.invalid' })).status, 403, route);
+    assert.notEqual((await call('POST', route, body, { 'x-drill-token': TOKEN, origin: `http://127.0.0.1:${port}` })).status, 403, route);
+  }
+  const read = await call('POST', '/api/lab/spot-ranges', { spotId: base.spotId });
+  assert.deepEqual([read.status, read.spotId, read.ranges, read.defaults], [200, base.spotId, base.spec.ranges, base.spec.ranges]);
+  const full = Object.fromEntries(Object.keys(base.spec.ranges[0]).map((cls) => [cls, 1]));
+  // Weights are kept to four decimals: 0.00005 is still in the range, 0.00004 is not.
+  const made = await call('POST', '/api/lab/spot-edit', { spotId: base.spotId, ranges: [{ ...full, AA: 0.00005, KK: 0.00004 }, base.spec.ranges[1]] });
+  assert.equal(made.status, 200);
+  assert.equal(made.spec.ranges[0].AA, 0.0001);
+  assert.equal(Object.hasOwn(made.spec.ranges[0], 'KK'), false);
+  assert.deepEqual(made.context.edited, [true, false]);
+  assert.deepEqual(made.defaults, base.spec.ranges);
+  const solve = await call('POST', '/api/lab/solve', { spotId: made.spotId, iterations: 5 });
+  assert.equal(solve.solve.spotId, made.spotId);
+
+  const turn = await call('POST', '/api/lab/spot', { ...RIVER, street: 'turn', turnLine: undefined, board: ['Ks', '9d', '4c', '7h'], tree: 'standard' });
+  const every = Object.fromEntries((await import('../shared/poker-eval.js')).HAND_CLASSES.map((cls) => [cls, 1]));
+  for (const [body, status, code] of [
+    [{ spotId: base.spotId, ranges: [{ KK: 0.00004 }, { QQ: 1 }] }, 400, 'LAB_RANGE_EMPTY'],
+    [{ spotId: base.spotId, ranges: [{ KK: 1 }, { KK: 1 }] }, 400, 'LAB_RANGE_EMPTY'],
+    [{ spotId: turn.spotId, ranges: [every, every] }, 413, 'LAB_TOO_LARGE'],
+    [{ spotId: 'b'.repeat(24), ranges: [{ AA: 1 }, { KK: 1 }] }, 404, 'LAB_NOT_FOUND'],
+  ]) {
+    const answer = await call('POST', '/api/lab/spot-edit', body);
+    assert.deepEqual([answer.status, answer.code, answer.ok], [status, code, false], JSON.stringify(body).slice(0, 80));
+  }
+  assert.deepEqual([(await call('POST', '/api/lab/spot-ranges', { spotId: 'b'.repeat(24) })).status, (await call('POST', '/api/lab/spot-ranges', { spotId: 'b'.repeat(24) })).code], [404, 'LAB_NOT_FOUND']);
+  // Closed bodies: refused before any work.
+  for (const [route, body] of [
+    ['spot-edit', { spotId: base.spotId }], ['spot-edit', { ranges: [{}, {}] }], ['spot-edit', { spotId: base.spotId, ranges: [{}, {}], extra: 1 }],
+    ['spot-edit', { spotId: base.spotId, ranges: [{ AA: 1 }] }], ['spot-edit', { spotId: base.spotId, ranges: [{}, {}, {}] }], ['spot-edit', { spotId: base.spotId, ranges: [null, {}] }],
+    ['spot-edit', { spotId: base.spotId, ranges: [[], {}] }], ['spot-edit', { spotId: base.spotId, ranges: [{ AA: { w: 1 } }, {}] }], ['spot-edit', { spotId: base.spotId, ranges: [{ aks: 1 }, {}] }],
+    ['spot-edit', { spotId: base.spotId, ranges: [{ ZZ: 1 }, {}] }], ['spot-edit', { spotId: base.spotId, ranges: [{ AA: -0.1 }, {}] }], ['spot-edit', { spotId: base.spotId, ranges: [{ AA: 1.1 }, {}] }],
+    ['spot-edit', { spotId: base.spotId, ranges: [{ AA: '1' }, {}] }], ['spot-edit', { spotId: base.spotId, ranges: [JSON.parse('{"__proto__":1}'), {}] }], ['spot-edit', { spotId: 'short', ranges: [{}, {}] }],
+    ['spot-edit', { spotId: base.spotId, ranges: { 0: {}, 1: {} } }],
+    ['spot-ranges', {}], ['spot-ranges', { spotId: base.spotId, side: 0 }], ['spot-ranges', { spotId: 'x' }]]) {
+    const answer = await call('POST', `/api/lab/${route}`, body);
+    assert.deepEqual([answer.status, answer.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
+  }
+  for (const route of ['/api/lab/spot-edit', '/api/lab/spot-ranges']) {
+    const huge = await oversized(port, route);
+    assert.deepEqual([huge.status, huge.code], [413, 'PAYLOAD_TOO_LARGE'], route);
+  }
+  // (The service still answers afterwards.)
+  assert.equal((await call('POST', '/api/lab/spot-ranges', { spotId: base.spotId })).status, 200);
+  // A measurement run: neither route sends anything.
+  fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), JSON.stringify({ sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, pending: null }));
+  for (const [route, body] of [['spot-ranges', { spotId: base.spotId }], ['spot-edit', { spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }]]) {
+    const answer = await call('POST', `/api/lab/${route}`, body);
+    assert.deepEqual([answer.status, answer.code, answer.ranges, answer.spec], [409, 'GRID_LOCKED', undefined, undefined], route);
+  }
 });

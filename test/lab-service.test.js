@@ -13,6 +13,7 @@ import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 import { replayDecisions } from '../training/solver/from-replay.js';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
+import { specDigest } from '../training/solver/spot.js';
 
 // The lab keeps nothing in the event loop: its worker and its timers are unref'd, because in the study service the
 // listener is what keeps the process alive. A test process has no listener, so it holds the loop itself while it
@@ -1102,4 +1103,255 @@ test('a termination that never answers does not hold the lab for ever: an exit t
   const before = Date.now();
   assert.equal(await codeOf(silent.service.dispose()), 'LAB_FAILED');
   assert.ok(Date.now() - before < 2000);
+});
+
+// ---- #364: the range editor ----------------------------------------------------------------------------------------
+
+test('#364: an edit makes a spot of its own, through the gate, and the spot it came from stays as it was', async (t) => {
+  // No goal: a solve runs to its target, so two solves can be brought to the same revision.
+  const { store, service } = lab(t, { dealSeed: () => 3, limits: { ...LAB_LIMITS, goalShare: 0 } });
+  assert.equal(service.presets().edit, true, 'the service offers the editor');
+  const base = await service.spot(RIVER, () => {});
+  const original = structuredClone(base.spec.ranges);
+  const shown = collector();
+  let lockHeld = null;
+  const read = await service.spotRanges({ spotId: base.spotId }, (payload) => { lockHeld = fs.existsSync(training(store, 'drill.lock.d')); shown.send(payload); });
+  assert.equal(lockHeld, true, 'the ranges are handed over with the drill lock held');
+  assert.deepEqual(shown.sent, [read]);
+  assert.deepEqual(read, { spotId: base.spotId, ranges: original, defaults: original });
+
+  const sent = collector();
+  const edited = await service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, original[1]] }, sent.send);
+  assert.deepEqual(sent.sent, [edited]);
+  assert.match(edited.spotId, /^[0-9a-f]{24}$/);
+  assert.notEqual(edited.spotId, base.spotId);
+  assert.deepEqual(edited.spec.ranges, [{ AA: 1 }, original[1]]);
+  assert.deepEqual(edited.context.edited, [true, false]);
+  assert.equal(edited.context.origin, 'preset');
+  assert.deepEqual(edited.defaults, original);
+  assert.deepEqual({ ...edited.spec, ranges: null }, { ...base.spec, ranges: null }, 'only the ranges differ');
+  assert.notEqual(specDigest(edited.spec), specDigest(base.spec));
+  assert.deepEqual((await service.spotRanges({ spotId: base.spotId }, () => {})).ranges, original, 'the spot it came from is unchanged');
+
+  // An edit of the edited spot starts from the same defaults; back to them is the same content as the preset.
+  const back = await service.editSpot({ spotId: edited.spotId, ranges: original }, () => {});
+  assert.notEqual(back.spotId, base.spotId, 'every edit is a spot of its own');
+  assert.deepEqual(back.context.edited, [false, false]);
+  assert.deepEqual(back.defaults, original);
+  assert.equal(specDigest(back.spec), specDigest(base.spec), 'the same normalized content has the same digest');
+  assert.deepEqual((await service.spotRanges({ spotId: edited.spotId }, () => {})), { spotId: edited.spotId, ranges: [{ AA: 1 }, original[1]], defaults: original });
+
+  // The edited spot is solved with its own ranges: the first player to act holds aces only.
+  const done = await solved(service, edited.spotId, { iterations: 20 });
+  assert.equal(done.revision, 20);
+  const root = await service.node({ solveId: done.solveId, path: [] }, () => {});
+  assert.equal(root.node.player, 0);
+  assert.deepEqual(root.node.classes.map((row) => row.cls), ['AA']);
+  const dealt = await service.deal({ solveId: done.solveId, side: 0 }, () => {});
+  assert.equal(dealt.question.hand.every((card) => card[0] === 'A'), true);
+  const graded = await service.grade({ solveId: done.solveId, path: dealt.question.path, side: 0, hand: dealt.question.hand, action: 0, revision: dealt.solve.revision }, () => {});
+  assert.equal(graded.grade.comparable, true);
+  // Replaced by the preset's solve, the edited solve's id is refused even at the same revision number.
+  const replaced = await solved(service, base.spotId, { replace: done.solveId, iterations: 20 });
+  assert.equal(replaced.revision, done.revision);
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [], revision: done.revision }, () => {})), 'LAB_NOT_FOUND');
+  assert.equal(await codeOf(service.grade({ solveId: done.solveId, path: dealt.question.path, side: 0, hand: dealt.question.hand, action: 0, revision: done.revision }, () => {})), 'LAB_NOT_FOUND');
+});
+
+test('#364: edits that cannot be solved, spots that are not edited and unknown spots are refused before anything is written or kept', async (t) => {
+  // A table of two, both places taken, and a chart-view record due: a refusal that took a place in the table or
+  // passed the gate would show.
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const { store, service } = lab(t, { now: () => clock, limits: { ...LAB_LIMITS, spots: 2 } });
+  const river = await service.spot(RIVER, () => {});
+  const turn = await service.spot({ ...TURN, flopLine: 'xx' }, () => {});
+  clock += LAB_LIMITS.ledgerEveryMs;
+  const rows = ledgerRows(store).length;
+  const sink = collector();
+  const all = Object.fromEntries(Object.keys(river.spec.ranges[0]).length ? [...new Set([...Object.keys(river.spec.ranges[0]), ...Object.keys(river.spec.ranges[1])])].map((cls) => [cls, 1]) : []);
+  const full = (await import('../shared/poker-eval.js')).HAND_CLASSES.reduce((out, cls) => Object.assign(out, { [cls]: 1 }), {});
+  assert.equal(Object.keys(all).length > 0, true);
+  for (const [spotId, ranges, code] of [
+    [river.spotId, [{}, river.spec.ranges[1]], 'LAB_RANGE_EMPTY'],
+    [river.spotId, [{ KK: 1 }, { KK: 1 }], 'LAB_RANGE_EMPTY'],     // one pair of kings is on the board: no two hands of KK can be dealt together
+    [turn.spotId, [full, full], 'LAB_TOO_LARGE'],                   // a turn with the standard sizes and every hand on both sides
+    [river.spotId, [{ AA: 2 }, {}], 'LAB_SPEC_INVALID'],
+    [river.spotId, [{ XX: 1 }, {}], 'LAB_SPEC_INVALID'],
+    ['f'.repeat(24), [{ AA: 1 }, { KK: 1 }], 'LAB_NOT_FOUND'],
+  ]) {
+    assert.equal(await codeOf(service.editSpot({ spotId, ranges }, sink.send)), code, JSON.stringify(ranges).slice(0, 60));
+  }
+  assert.equal(await codeOf(service.spotRanges({ spotId: 'f'.repeat(24) }, sink.send)), 'LAB_NOT_FOUND');
+  // A body that is not an object is refused as an omitted one is (a coded error, not a TypeError).
+  assert.equal(await codeOf(service.editSpot(null, sink.send)), await codeOf(service.editSpot(undefined, sink.send)));
+  assert.equal(await codeOf(service.editSpot(null, sink.send)), 'LAB_SPEC_INVALID');
+  assert.equal(await codeOf(service.editSpot(7, sink.send)), 'LAB_SPEC_INVALID');
+  assert.equal(await codeOf(service.spotRanges(null, sink.send)), await codeOf(service.spotRanges(undefined, sink.send)));
+  assert.match(String(await codeOf(service.spotRanges(null, sink.send))), /^LAB_/);
+  assert.equal(sink.sent.length, 0);
+  assert.equal(ledgerRows(store).length, rows, 'a refused edit records nothing, though a record was due');
+  // Neither refusal took a place in the table of two: both spots made above are still there. And a read that does
+  // pass the gate is on record (the record was due all along).
+  for (const spot of [river, turn]) assert.equal((await service.spotRanges({ spotId: spot.spotId }, () => {})).spotId, spot.spotId);
+  assert.ok(ledgerRows(store).length > rows, 'the read that passed the gate is on record');
+});
+
+test('#364: what a caller in the same process passes or is handed cannot reach what the service keeps', async (t) => {
+  const { service } = lab(t);
+  const base = await service.spot(RIVER, () => {});
+  const original = structuredClone(base.spec.ranges);
+  // Handed objects are copies: changing them changes nothing kept.
+  base.spec.ranges[0].AA = 0.5;
+  base.spec.board[0] = '2c';
+  base.spec.ranges = [{}, {}];
+  base.context.positions = ['X', 'Y'];
+  const read = await service.spotRanges({ spotId: base.spotId }, () => {});
+  assert.deepEqual(read.ranges, original);
+  read.defaults[0] = { AA: 1 };
+  read.ranges[1].KK = 0;
+  const edit = await service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, original[1]] }, () => {});
+  assert.deepEqual(edit.defaults, original, 'the defaults are the kept ones');
+  assert.deepEqual(edit.context.edited, [true, false]);
+  edit.defaults[1] = {};
+  edit.spec.ranges[0].KK = 1;
+  // The edited spot itself, read again: what it was handed did not change it.
+  assert.deepEqual((await service.spotRanges({ spotId: edit.spotId }, () => {})).ranges, [{ AA: 1 }, original[1]]);
+  const again = await service.editSpot({ spotId: edit.spotId, ranges: [{ AA: 1 }, original[1]] }, () => {});
+  assert.deepEqual(again.defaults, original);
+  assert.deepEqual(again.spec.ranges, [{ AA: 1 }, original[1]]);
+  assert.equal(again.spec.board[0], RIVER.board[0]);
+  const done = await solved(service, again.spotId);
+  assert.deepEqual((await service.node({ solveId: done.solveId, path: [] }, () => {})).node.classes.map((row) => row.cls), ['AA'], 'the solve uses the kept ranges');
+
+  // Ranges given in the same process are read as plain data: an accessor is refused, never called.
+  let called = 0;
+  const getter = { get() { called += 1; return { AA: 1 }; }, enumerable: true, configurable: true };
+  const withIndexGetter = [undefined, {}];
+  Object.defineProperty(withIndexGetter, 0, getter);
+  const weightGetter = {};
+  Object.defineProperty(weightGetter, 'AA', { get() { called += 1; return 1; }, enumerable: true });
+  const hiddenWeight = {};
+  Object.defineProperty(hiddenWeight, 'AA', { value: 1, enumerable: false });
+  const sparse = [];
+  sparse[1] = {};
+  const revoked = (target) => { const { proxy, revoke } = Proxy.revocable(target, {}); revoke(); return proxy; };
+  const refused = [null, {}, [{}], [{}, {}, {}], sparse, withIndexGetter, [weightGetter, {}], [hiddenWeight, { KK: 1 }], [JSON.parse('{"__proto__":1,"AA":1}'), { KK: 1 }],
+    [Object.create({ AA: 1 }), { KK: 1 }], [[], { KK: 1 }], [new Map(), { KK: 1 }], [{ [Symbol('x')]: 1, AA: 1 }, { KK: 1 }],
+    // A key that is listed but has no property behind it.
+    [new Proxy({}, { ownKeys: () => ['AA'], getOwnPropertyDescriptor: () => undefined }), { KK: 1 }],
+    // Reading that throws by itself: a revoked proxy (as a range and as the pair), keys listed twice.
+    [revoked({}), { KK: 1 }], revoked([{ AA: 1 }, { KK: 1 }]), [new Proxy({ AA: 1 }, { ownKeys: () => ['AA', 'AA'] }), { KK: 1 }],
+    // A trap that throws something that is itself unreadable: a revoked proxy, an error whose code is an accessor
+    // that throws (what was thrown is never looked at).
+    [new Proxy({ AA: 1 }, { ownKeys: () => { throw revoked({}); } }), { KK: 1 }],
+    [new Proxy({ AA: 1 }, { ownKeys: () => { const error = new Error('x'); Object.defineProperty(error, 'code', { get() { called += 1; throw new Error('code'); } }); throw error; } }), { KK: 1 }],
+    // Three ranges whose `length`, asked through `get`, says two: the length is read as data (the trap is not asked).
+    new Proxy([{ AA: 1 }, { KK: 1 }, { QQ: 1 }], { get: (target, key, receiver) => { if (key === 'length') { called += 1; return 2; } return Reflect.get(target, key, receiver); } }),
+    // Proxies that report a pair through their descriptors: three ranges with the third hidden, a sparse array whose
+    // fourth slot is there. And a range that is a proxy of a plain map.
+    new Proxy([{ AA: 1 }, { KK: 1 }, { QQ: 1 }], { getOwnPropertyDescriptor: (target, key) => {
+      called += 1;
+      if (key === 'length') return { value: 2, writable: true, enumerable: false, configurable: false };
+      return key === '2' ? undefined : Reflect.getOwnPropertyDescriptor(target, key);
+    } }),
+    (() => { const holes = [{ AA: 1 }, { KK: 1 }]; holes[3] = { QQ: 1 }; return new Proxy(holes, { getOwnPropertyDescriptor: (target, key) => { called += 1; return key === 'length' ? { value: 2, writable: true, enumerable: false, configurable: false } : Reflect.getOwnPropertyDescriptor(target, key); } }); })(),
+    [new Proxy({ AA: 1 }, {}), { KK: 1 }]];
+  for (const [index, ranges] of refused.entries()) {
+    // (The message names the case by its place: turning the case into text would run its accessors.)
+    assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);
+  }
+  // The request itself is read the same way, on both editor routes: a revoked request, a field that is an accessor.
+  const fieldGetter = (name, value) => Object.defineProperty({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, name, { get() { called += 1; return value; }, enumerable: true });
+  // A request that is a proxy whose descriptors hand back a value that is an accessor of its own.
+  const disguised = (fields) => new Proxy(fields, { getOwnPropertyDescriptor: (target, key) => {
+    called += 1;
+    const value = Reflect.get(target, key);
+    return { get value() { called += 1; return value; }, writable: true, enumerable: true, configurable: true };
+  } });
+  // (A callable proxy too: one around a function carrying the fields.)
+  const callable = (fields) => new Proxy(Object.assign(function request() {}, fields), {});
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), fieldGetter('ranges', [{ AA: 1 }, { KK: 1 }]),
+    disguised({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }), new Proxy({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, {}),
+    callable({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] })].entries()) {
+    assert.equal(await codeOf(service.editSpot(input, () => {})), 'LAB_SPEC_INVALID', `editSpot request ${index}`);
+  }
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), disguised({ spotId: base.spotId }), new Proxy({ spotId: base.spotId }, {}),
+    callable({ spotId: base.spotId })].entries()) {
+    assert.equal(await codeOf(service.spotRanges(input, () => {})), 'LAB_SPEC_INVALID', `spotRanges request ${index}`);
+  }
+  assert.equal(called, 0, 'no accessor was run');
+  // A callable proxy is refused as a request, before any of it is looked at: not one of its traps runs (and so the
+  // refusal is not one of the ranges' checks further on, which would give the same code).
+  const reasonOf = async (promise) => { try { await promise; return null; } catch (error) { return [error.code, error.message]; } };
+  let trapped = 0;
+  const counting = (fields) => new Proxy(Object.assign(function request() {}, fields), Object.fromEntries(['get', 'has', 'ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'apply']
+    .map((trap) => [trap, (...args) => { trapped += 1; return Reflect[trap](...args); }])));
+  assert.deepEqual(await reasonOf(service.editSpot(counting({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }), () => {})), ['LAB_SPEC_INVALID', 'request'], 'editSpot');
+  assert.deepEqual(await reasonOf(service.spotRanges(counting({ spotId: base.spotId }), () => {})), ['LAB_SPEC_INVALID', 'request'], 'spotRanges');
+  assert.equal(trapped, 0, 'no trap of a callable proxy ran');
+});
+
+test('#364: the editor\'s reads and edits pass the gate of the spot they came from: blocked by a measurement run, on record once per interval', async (t) => {
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const { store, service } = lab(t, { now: () => clock });
+  const base = await service.spot({ seated: 6, potType: '3bp', opener: 'CO', defender: 'BTN', street: 'river', flopLine: 'bet33-call', turnLine: 'xx',
+    board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' }, () => {});
+  const keys = ['6max-100bb-co-rfi-v3', '6max-100bb-btn-vs-co-open-v3', '6max-100bb-co-vs-btn-3bet-v3'];
+  assert.deepEqual(ledgerRows(store).map((row) => row.spotKey), keys);
+  clock += 30_000;
+  await service.spotRanges({ spotId: base.spotId }, () => {});
+  const edited = await service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1, KK: 1 }, base.spec.ranges[1]] }, () => {});
+  assert.equal(ledgerRows(store).length, 3, 'within the interval nothing is written');
+  clock += LAB_LIMITS.ledgerEveryMs;
+  await service.spotRanges({ spotId: base.spotId }, () => {});
+  assert.deepEqual(ledgerRows(store).slice(3).map((row) => [row.spotKey, row.at]), keys.map((key) => [key, '2026-12-01T01:00:30.000Z']), 'the editor\'s read records all three charts');
+  clock += LAB_LIMITS.ledgerEveryMs;
+  await service.editSpot({ spotId: edited.spotId, ranges: [{ QQ: 1 }, base.spec.ranges[1]] }, () => {});
+  assert.deepEqual(ledgerRows(store).slice(6).map((row) => row.spotKey), keys, 'an edit of an edited spot records the charts it came from');
+  // Within the hour, a practice run that started meanwhile: the editor's next read records all three charts afresh;
+  // read again under the same run, nothing new.
+  clock += 5_000;
+  writeSession(store, { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null });
+  await service.spotRanges({ spotId: base.spotId }, () => {});
+  assert.deepEqual(ledgerRows(store).slice(9).map((row) => row.spotKey), keys, 'a run that started within the hour gets all three charts');
+  clock += 5_000;
+  await service.spotRanges({ spotId: edited.spotId }, () => {});
+  assert.equal(ledgerRows(store).length, 12, 'the same run: nothing new');
+  // A measurement run that opened after the spot was made: nothing of it leaves.
+  writeSession(store, { sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null });
+  const sink = collector();
+  assert.equal(await codeOf(service.spotRanges({ spotId: base.spotId }, sink.send)), 'GRID_LOCKED');
+  assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, sink.send)), 'GRID_LOCKED');
+  assert.equal(sink.sent.length, 0);
+  assert.equal(ledgerRows(store).length, 12);
+  // A client that hung up gets nothing and nothing is recorded for it.
+  fs.rmSync(training(store, 'drill-session.json'));
+  clock += LAB_LIMITS.ledgerEveryMs;
+  const gone = Object.assign(() => { throw new Error('must not be sent'); }, { gone: () => true });
+  assert.equal(await codeOf(service.spotRanges({ spotId: base.spotId }, gone)), 'CLIENT_GONE');
+  assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, gone)), 'CLIENT_GONE');
+  assert.equal(ledgerRows(store).length, 12);
+});
+
+test('#364: the spot of the live solve is edited after the spot table has let it go; an expired one is not, and a played hand\'s spot never is', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  const { service } = lab(t, { store, readHand: async (gameId, handNo) => ({ replay: game.replays[handNo - 1] }), limits: { ...LAB_LIMITS, spots: 2 } });
+  const listed = await service.hand({ gameId: game.gameId, handNo: 1 });
+  const played = await service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: listed.decisions[2].decisionId, tree: 'light' }, () => {});
+  assert.equal(await codeOf(service.spotRanges({ spotId: played.spotId }, () => {})), 'LAB_SPEC_INVALID');
+  assert.equal(await codeOf(service.editSpot({ spotId: played.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, () => {})), 'LAB_SPEC_INVALID');
+
+  const base = await service.spot(RIVER, () => {});
+  const done = await solved(service, base.spotId, { iterations: 20 });
+  const expired = await service.spot({ ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] }, () => {});
+  for (const board of [['Js', '8d', '3c', '6h', '2s'], ['Ts', '8d', '3c', '6h', '2s']]) await service.spot({ ...RIVER, board }, () => {});
+  assert.equal(await codeOf(service.spotRanges({ spotId: expired.spotId }, () => {})), 'LAB_NOT_FOUND', 'let go by the table and not the live solve\'s');
+  assert.equal(await codeOf(service.editSpot({ spotId: expired.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, () => {})), 'LAB_NOT_FOUND');
+  assert.equal(service.status(done.solveId).spotId, base.spotId);
+  assert.deepEqual((await service.spotRanges({ spotId: base.spotId }, () => {})).ranges, base.spec.ranges, 'the live solve\'s spot is still known');
+  assert.deepEqual((await service.editSpot({ spotId: base.spotId, ranges: [{ AA: 1 }, base.spec.ranges[1]] }, () => {})).context.edited, [true, false]);
 });
