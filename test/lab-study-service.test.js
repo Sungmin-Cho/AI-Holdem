@@ -141,8 +141,10 @@ test('#363: an answer recorded against a full trainer record in a real service: 
   // ① Fewer than 2,000 rows, a byte or so under the 2 MiB bound: the new row is cut for by bytes. (Rows padded to that
   // size: the record keeps rows as they are, and what costs is their bytes.)
   const nearBytes = () => {
-    const count = 1900;
     const room = TRAINER_BOUND - Buffer.byteLength(JSON.stringify(pattern)) / 2;
+    // As many rows as fit under the bound unpadded, a few less (a real row's size depends on the question dealt, about
+    // 1.1 KB: some 1,900 rows), and never 2,000: the rows bound must not be the one that cuts.
+    const count = Math.min(1990, Math.floor(room / (Buffer.byteLength(JSON.stringify({ ...pattern, pad: '' })) + 1)) - 8);
     const base = document(Array.from({ length: count }, () => ({ ...pattern, pad: '' }))).length;
     const each = Math.floor((room - base) / count);
     const list = Array.from({ length: count }, () => ({ ...pattern, pad: 'x'.repeat(each) }));
