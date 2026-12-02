@@ -1,6 +1,7 @@
 // A solver spot from one of the host's played decisions (training/solver/from-replay.js). Every hand is played by the
 // engine and read back through the replay library; a few refusals are provoked by editing a copy of a real record.
 import { test } from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { cardInt } from '../shared/poker-eval.js';
@@ -670,6 +671,10 @@ test('#360: a board whose iterator gives other cards than its indices is not ser
   const plainTwice = reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])]);
   assert.notDeepEqual(reweightRange(range, [raise([48, 49, 12]), raise(mapped)]), plainTwice, 'a caller that did not ask was served the kept table');
   assert.deepEqual(reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])], memo), plainTwice, 'the kept table is the table');
+  // Asked for is `true` itself: another truthy value is not an ask.
+  for (const value of ['false', 1, {}]) {
+    assert.notDeepEqual(reweightRange(range, [raise([48, 49, 12]), raise(mapped)], { memo: value }), plainTwice, `memo: ${JSON.stringify(value)} was taken as an ask`);
+  }
 });
 
 test('listing the decisions of a long hand replays it once', async (t) => {
@@ -701,4 +706,12 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   // The count above is the claim. The time is a coarse guard against the quadratic replay coming back (it was seconds
   // on a hand like this), loose enough for a slow shared runner: tens of ms on the author's machine, 300 ms on CI Windows.
   assert.ok(each < 2000, `one listing took ${each.toFixed(1)} ms`);
+});
+
+test('#360: the replay listing and the presets ask for one strength table per board (the opt-in is theirs to make)', () => {
+  for (const file of ['../training/solver/from-replay.js', '../training/solver/presets.js']) {
+    const calls = fs.readFileSync(new URL(file, import.meta.url), 'utf8').split('\n').filter((line) => line.includes('reweightRange('));
+    assert.ok(calls.length > 0, file);
+    for (const line of calls) assert.match(line, /\{ memo: true \}\)/, `${file}: ${line.trim()}`);
+  }
 });

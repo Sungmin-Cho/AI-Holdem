@@ -504,7 +504,8 @@ test('#360: a hand\'s decisions are listed one at a time, and whatever else the 
   assert.equal(lateDone, false, 'the second listing ended before its first turn');
   await service.dispose();
   turns.shift()();
-  assert.equal(await codeOf(late), 'LAB_NOT_FOUND');
+  // Bounded: a listing that went on after the close would wait for a turn nobody gives.
+  assert.equal(await Promise.race([codeOf(late), sleep(5_000).then(() => 'still listing')]), 'LAB_NOT_FOUND');
 });
 
 test('#360: a listing whose turn fails after its first row answers with that failure, never with the rows made so far', async (t) => {

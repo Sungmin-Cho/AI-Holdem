@@ -411,7 +411,7 @@ export function reweightRange(range, actions, { dead = [], memo = false } = {}) 
     // Kept only for an ordinary array, whose iterator (what the table is built from) gives the cards its indices
     // hold: the key, the array's own cards whatever its `join` says, must name exactly the board the table was
     // built for. Any other array is built for as it always was.
-    if (!memo || Object.getPrototypeOf(board) !== Array.prototype || board[Symbol.iterator] !== ARRAY_VALUES) return strengthTable(board, dead);
+    if (memo !== true || Object.getPrototypeOf(board) !== Array.prototype || board[Symbol.iterator] !== ARRAY_VALUES) return strengthTable(board, dead);
     const key = Array.prototype.join.call(board, ',');
     if (!tables.has(key)) tables.set(key, strengthTable(board, dead));
     return tables.get(key);

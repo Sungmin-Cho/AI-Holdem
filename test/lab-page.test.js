@@ -28,6 +28,8 @@ async function until(predicate, what, timeout = 20_000) {
     await sleep(5);
   }
 }
+// A node drawn by the page, and every node it was drawn into, not hidden (the static panels are judged by `shown`).
+const unhidden = (node) => { for (let at = node; at; at = at.parentNode) if (at.hidden) return false; return true; };
 const deferred = () => { let resolve; let reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 // `promise`, or a failure naming `what` once `ms` have passed without it.
 async function within(promise, ms, what) {
@@ -149,16 +151,16 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '' 
     text: (id) => $(id).textContent,
     view: () => $('lab-view').textContent,
     has: (selector) => $('lab-view').querySelectorAll(selector).length > 0,
-    // On screen: there, and the view it is in not hidden.
-    seen: (selector) => page.shown('lab-view') && page.has(selector),
+    // On screen: there, neither it nor anything it was drawn into hidden, and the view it is in not hidden.
+    seen: (selector) => page.shown('lab-view') && [...$('lab-view').querySelectorAll(selector)].some(unhidden),
     // A played hand's decisions, listed where the user can see them.
     listed: (hand) => page.shown('hand-panel') && page.text('hand-panel').includes(`핸드 ${hand}의 내 결정`),
     buttonsIn: (id) => [...$(id).querySelectorAll('button')].map((b) => b.textContent),
     click: (id) => { $(id).click(); },
     clickIn: (id, label) => {
       assert.ok(page.shown(id), `${id} is not on screen`);
-      const b = [...$(id).querySelectorAll('button')].find((node) => node.textContent === label);
-      assert.ok(b, `no "${label}" button in ${id}`);
+      const b = [...$(id).querySelectorAll('button')].find((node) => node.textContent === label && unhidden(node));
+      assert.ok(b, `no "${label}" button on screen in ${id}`);
       b.click();
     },
     // The gate check the page repeats every 30 s, now.

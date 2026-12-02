@@ -392,3 +392,52 @@ test('#362: a pid file gone by the time the timer removes it was not removed by 
   // The directory (empty now) was not removed by the timer: an empty directory is never ours to take apart later.
   assert.deepEqual([absent(path.join(dir, 'pid')), absent(dir)], [true, false]);
 });
+
+test('#362: a look at the pid file that fails after a refusal leaves the lock for later and keeps the outcome; the timer finishes it once the look works', async () => {
+  for (const throwing of [false, true]) {
+    const root = createOwnedTempDir('holdem-mutex-release');
+    const dir = path.join(root, NAME);
+    let refused = 0;
+    let failedReads = 0;
+    let unlinked = 0;
+    const hooks = { platform: 'win32',
+      unlinkPid(file) { if (refused === 0) { refused += 1; throw coded('EBUSY'); } fs.unlinkSync(file); unlinked += 1; },
+      readPid(file) { if (failedReads === 0) { failedReads += 1; throw coded('EMFILE'); } return fs.readFileSync(file, 'utf8'); } };
+    const section = () => { if (throwing) throw new Error('the section failed'); return 'done'; };
+    const started = performance.now();
+    if (throwing) await assert.rejects(withNamedLock(root, NAME, section, { hooks }), /the section failed/);
+    else assert.equal(await withNamedLock(root, NAME, section, { hooks }), 'done');
+    assert.ok(performance.now() - started < DELETE_PENDING_WAIT_MS, 'left at the failed look, not after the whole wait');
+    assert.deepEqual([refused, failedReads, unlinked], [1, 1, 0]);
+    // The timer looks again (the read works now) and finishes it: another process has the lock, this one not restarted.
+    const deadline = performance.now() + 10_000;
+    while (!absent(dir)) { assert.ok(performance.now() < deadline, 'the release was never finished'); await sleep(20); }
+    assert.equal(unlinked, 1);
+    assert.equal(await takeFromAnotherProcess(root, 0), 'acquired');
+  }
+  // The control: an unlink that fails otherwise after a refusal is still thrown, as before.
+  const root = createOwnedTempDir('holdem-mutex-release');
+  let tries = 0;
+  const hooks = { platform: 'win32', unlinkPid() { tries += 1; throw coded(tries === 1 ? 'EBUSY' : 'EIO'); } };
+  await assert.rejects(withNamedLock(root, NAME, () => 'done', { hooks }), (error) => error.code === 'EIO');
+});
+
+test('#362: the release of a lock that was taken away meanwhile leaves alone the record of the replacement this process left', async (t) => {
+  if (skipOnWin32(t, 'the first lock is moved away by hand while it is held')) return;
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  await withNamedLock(root, NAME, async () => {
+    // The first lock goes (moved away, as by hand); the same process takes the path again, and its release of that
+    // replacement is left for later (the pid file held).
+    fs.renameSync(dir, path.join(root, 'moved-away'));
+    assert.equal(await withNamedLock(root, NAME, () => 'replacement', { hooks: unlink.hooks }), 'replacement');
+    assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(process.pid));
+  });
+  // The first release found another lock at the path and left it — and its record: once the holder lets go, the
+  // timer finishes it, and another process has the lock.
+  unlink.held = false;
+  const deadline = performance.now() + 10_000;
+  while (!absent(dir)) { assert.ok(performance.now() < deadline, 'the replacement was never finished'); await sleep(20); }
+  assert.equal(await takeFromAnotherProcess(root, 0), 'acquired');
+});
