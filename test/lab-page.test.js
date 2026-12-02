@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -507,8 +507,9 @@ test('#364 the editor\'s weights leave the page whatever else happens: a paint t
   assert.equal(page.doc.activeElement?.dataset?.labEdit, 'title');
   // Closed while the rest of the page fails to paint: the weights come off all the same, and the focus that was in
   // the card goes to the toggle.
-  const lab = page.$('lab-view');
-  lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
+  // (The paint fails at its first step; a box that cannot be emptied one way is emptied another.)
+  const tab = page.$('tab-spot');
+  tab.setAttribute = function fail() { delete tab.setAttribute; throw new Error('paint failed'); };
   inEditor('close').focus();
   inEditor('close').click();
   assert.deepEqual([page.paintErrors.splice(0).map((error) => error.message), cells(), page.shown('range-editor')], [['paint failed'], 0, false]);
@@ -567,8 +568,8 @@ test('#364 a lost authorization told by the keepalive takes the weights off at o
   await bounded(page.settled(), 'the queue is through');
   await sleep(20);
   assert.deepEqual([cells(), page.shown('range-editor'), page.$('range-editor').children.length], [0, false, 0]);
-  // What cannot be answered any more is not on offer, and the solution on screen stays.
-  assert.deepEqual([page.$('solve-more').disabled, page.$('spot-submit').disabled, page.has('.lab-matrix')], [true, true, true]);
+  // What cannot be answered any more is not on offer, and nothing the service gave stays: the solution, its progress.
+  assert.deepEqual([page.shown('solve-more'), page.shown('solve-panel'), page.$('spot-submit').disabled, page.has('.lab-matrix'), page.has('.lab-summary')], [false, false, true, false, false]);
   // Nothing more is sent with the same credentials: not the gate check, not another open, not the keepalive.
   const before = page.sent.length;
   page.repeatGate();
@@ -658,6 +659,8 @@ test('#364 the page is left the same way whichever way it is left: closing its c
       page.doc.defaultView.fire('pagehide', { persisted: true });
     }
     assert.deepEqual([cells(), page.shown('range-editor'), page.controller.state.editor.shown], [0, false, false], how);
+    // The solution goes too, even when emptying the view the first way fails.
+    assert.deepEqual([page.$('lab-view').children.length, page.has('.lab-matrix')], [0, false], how);
     assert.deepEqual([page.heartbeatStopped, page.repeatsStopped.length], [true, 1], `${how}: everything stopped`);
     assert.equal(page.text('lab-status'), '');
   }
@@ -714,7 +717,7 @@ test('#364 the editor\'s weights leave the page even when emptying the card itse
   }
 });
 
-test('#364 a solve the page stopped following, then a refused authorization: no way to look again is offered, and the hint says to open the link again', async (t) => {
+test('#364 a solve the page stopped following, then a refused authorization: no way to look again is offered, and the solve comes off', async (t) => {
   const page = await open(t);
   page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'running' } }) });
   page.faults.push({ match: (p) => p.startsWith('/api/lab/solve?id='), answer: 'throw', keep: true });
@@ -723,18 +726,18 @@ test('#364 a solve the page stopped following, then a refused authorization: no 
   page.$('spot-form').dispatch('submit');
   await until(() => page.shown('solve-recheck'), 'the page stopped following the solve');
   assert.ok(page.view().includes(LAB_STALLED_KO));
-  const line = page.text('solve-line');
+  assert.ok(page.text('solve-line').length > 0);
   page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
-  assert.deepEqual([page.shown('solve-recheck'), page.view().includes(LAB_STALLED_KO), page.view().includes(LAB_STALLED_LOST_KO)], [false, false, true]);
-  assert.equal(page.text('solve-line'), line, 'the solve is still described as it was');
-  // Asked to look again all the same: nothing is sent, and the page still says it stopped.
+  assert.deepEqual([page.shown('solve-recheck'), page.view().includes(LAB_STALLED_KO), page.shown('solve-panel'), page.text('solve-line'), page.text('lab-status')],
+    [false, false, false, '', labError('FORBIDDEN')]);
+  // Asked to look again all the same: nothing is sent.
   const before = page.sent.length;
   page.controller.recheck();
   await bounded(page.settled(), 'the queue is through');
   await sleep(20);
-  assert.deepEqual([page.sent.length, page.controller.state.stalled, page.view().includes(LAB_STALLED_LOST_KO)], [before, true, true]);
+  assert.deepEqual([page.sent.length, page.controller.state.stalled, page.controller.state.solve], [before, false, null]);
 });
 
 test('#364 the editor\'s card is emptied by the next way when the first keeps failing: one child at a time, or its text', async (t) => {
@@ -815,8 +818,10 @@ test('#363 t2: trends the authorization no longer covers leave the page even whe
     await until(() => card()?.textContent.includes('남아 있는 답 0개'), 'the trends');
     const painted = card();
     const lab = page.$('lab-view');
-    // The redraw fails where it puts the page back together, or (`focus`) where it first looks at the page.
+    // The redraw fails where it puts the page back together (`keepalive`: the tabs; `pagehide`: the first way of
+    // emptying the view), or (`focus`) where it first looks at the page.
     if (how === 'focus') lab.contains = function fail() { delete lab.contains; throw new Error('focus look failed'); };
+    else if (how === 'keepalive') failPaints(page, 1);
     else lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
     if (how === 'focus') {
       page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
@@ -835,7 +840,7 @@ test('#363 t2: trends the authorization no longer covers leave the page even whe
   }
 });
 
-test('#364 i5: after a refused authorization nothing on the page offers what cannot be asked: a trainer question\'s choices, "next question", the hand rows', async (t) => {
+test('#364 i5: after a refused authorization a trainer question, its grade and "next question" come off; nothing is sent', async (t) => {
   const page = await open(t);
   await riverSpot(page);
   page.click('tab-trainer');
@@ -848,14 +853,15 @@ test('#364 i5: after a refused authorization nothing on the page offers what can
   page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
-  assert.deepEqual([next()?.disabled, choices().every((button) => button.disabled), page.$('solve-stop').disabled], [true, true, true]);
+  assert.deepEqual([next(), choices().length, page.has('.lab-grade'), page.shown('solve-panel'), page.text('lab-status')], [null, 0, false, false, labError('UNAUTHORIZED')]);
   const before = page.sent.length;
-  next().click();
+  await page.controller.deal();
+  await page.controller.answer(0);
   await bounded(page.settled(), 'the queue is through');
   assert.equal(page.sent.length, before, 'nothing is sent');
 });
 
-test('#364 i5: a solve stopped before its first iteration, then a refused authorization: the hint no longer points at "more"', async (t) => {
+test('#364 i5: a solve stopped before its first iteration, then a refused authorization: the solve and its hint come off', async (t) => {
   const page = await open(t);
   page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'done', running: false, iteration: 0, revision: 0, stopped: 'stopped' } }) });
   page.$('f-street').value = 'river';
@@ -865,25 +871,29 @@ test('#364 i5: a solve stopped before its first iteration, then a refused author
   page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
-  assert.deepEqual([page.text('solve-note'), page.view().includes(LAB_NOTHING_SOLVED_KO), page.$('solve-more').disabled], [LAB_NOTHING_SOLVED_LOST_KO, false, true]);
+  assert.deepEqual([page.text('solve-note'), page.view().includes(LAB_NOTHING_SOLVED_KO), page.shown('solve-more'), page.shown('solve-panel')], ['', false, false, false]);
 });
 
-test('#363 after a refused authorization the trends cannot be asked for: the button is off, and a click sends nothing', async (t) => {
+test('#363 after a refused authorization the trends\' card comes off, and nothing asks for them: not its old button, not another period', async (t) => {
   const page = await open(t);
   const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
   const load = () => card()?.querySelectorAll('[data-history="load"]')[0] ?? null;
   page.click('tab-trainer');
   await until(() => load() !== null, 'the card');
-  assert.equal(load().disabled, false);
+  const held = load();
+  const period = page.controller.state.historyPeriod;
+  assert.equal(held.disabled, false);
   page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
-  assert.equal(load().disabled, true);
+  assert.deepEqual([card(), page.view().includes('트레이너 기록'), page.text('lab-status')], [null, false, labError('FORBIDDEN')]);
   const before = page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length;
-  load().click();
+  held.click();
   page.controller.loadHistory();
+  page.controller.setHistoryPeriod(period === '7d' ? '30d' : '7d');
   await bounded(page.settled(), 'the queue is through');
-  assert.deepEqual([page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length, page.controller.state.historyLoading], [before, false]);
+  assert.deepEqual([page.sent.filter((line) => line.endsWith(' /api/lab/trainer-history')).length, page.controller.state.historyLoading, page.controller.state.history,
+    page.controller.state.historyPeriod], [before, false, null, period]);
 });
 
 test('#364 a redraw whose look for the focus fails still takes weights the grant no longer covers off the page, and paints the rest', async (t) => {
@@ -904,50 +914,46 @@ test('#364 a redraw whose look for the focus fails still takes weights the grant
   assert.deepEqual([cells(), page.shown('range-editor'), page.text('lab-status'), inView('toggle')?.disabled ?? true], [0, false, labError('FORBIDDEN'), true]);
 });
 
-const refuse = async (page) => {
-  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
+const refuse = async (page, code = 'FORBIDDEN') => {
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: code === 'UNAUTHORIZED' ? 401 : 403, body: { ok: false, code } } });
   await bounded(page.beat(), 'the keepalive beat');
   await bounded(page.settled(), 'the queue is through');
 };
+// The elements matching `inner` inside the first `selector` of the view (the small DOM has no descendant selectors).
+const inside = (page, selector, inner) => [...(page.$('lab-view').querySelectorAll(selector)[0]?.querySelectorAll(inner) ?? [])];
+// A paint that fails `times` times, at its first step (whatever it was about to draw is not drawn).
+const failPaints = (page, times) => {
+  const tab = page.$('tab-spot');
+  const set = tab.setAttribute;
+  let left = times;
+  tab.setAttribute = function failing(...args) { if (left > 0) { left -= 1; if (left === 0) delete tab.setAttribute; throw new Error('paint failed'); } return set.apply(this, args); };
+};
 
-test('#364 i6: after a refused authorization a solution offers no move that needs the service; what is on screen stays readable', async (t) => {
+test('#364 i7: after a refused authorization nothing the service gave stays on the page, whatever tab it was on: the solution, a question, a running solve, a played hand', async (t) => {
+  // The solution, with its path and moves.
   const page = await open(t);
   await riverSpot(page);
-  const lab = page.$('lab-view');
-  const after = () => [...lab.querySelectorAll('button')].filter((button) => button.textContent === '이 행동 뒤');
-  const within = (selector, inner) => [...(lab.querySelectorAll(selector)[0]?.querySelectorAll(inner) ?? [])];
-  const crumbs = () => within('.lab-crumbs', 'button');
-  const present = () => within('.lab-matrix', '.lab-cell').filter((cell) => !cell.classList.contains('is-absent'));
-  const view = (text) => within('.ui-segmented', 'button').find((button) => button.textContent === text);
-  assert.ok(after().length > 0 && after().every((button) => !button.disabled));
-  assert.ok(crumbs().length > 0 && crumbs().every((button) => !button.disabled));
-  assert.ok(present().length > 0 && present().every((cell) => cell.getAttribute('aria-disabled') !== 'true'));
+  await page.controller.descend(0);
+  await until(() => inside(page, '.lab-crumbs', 'button').length === 2, 'a step down the path');
+  const names = inside(page, '.lab-matrix', '.lab-cell').map((cell) => cell.getAttribute('aria-label'));
+  assert.ok(names.length === 169 && page.has('.lab-summary'));
   await refuse(page);
-  assert.deepEqual([after().every((button) => button.disabled), crumbs().every((button) => button.disabled), present().every((cell) => cell.getAttribute('aria-disabled') === 'true')], [true, true, true]);
-  // A cell clicked asks for nothing; the cells keep their names; the view switch (no request) still works.
+  assert.deepEqual([page.$('lab-view').children.length, page.shown('solve-panel'), page.text('lab-status')], [0, false, labError('FORBIDDEN')]);
   const before = page.sent.length;
-  present()[0].click();
+  await page.controller.descend(0);
+  await page.controller.back(0);
+  await page.controller.more();
   await bounded(page.settled(), 'the queue is through');
-  assert.equal(page.sent.length, before);
-  assert.ok(present()[0].getAttribute('aria-label').length > 0);
-  view('상대 레인지').click();
-  await bounded(page.settled(), 'the queue is through');
-  assert.deepEqual([view('상대 레인지').getAttribute('aria-pressed'), page.sent.length], ['true', before]);
-});
-
-test('#364 i6: after a refused authorization an unanswered question offers no choice, and a running solve no stop', async (t) => {
-  const page = await open(t);
-  await riverSpot(page);
-  page.click('tab-trainer');
-  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  assert.equal(page.sent.length, before, 'nothing is sent');
+  // An unanswered question.
+  const trainer = await open(t);
+  await riverSpot(trainer);
+  trainer.click('tab-trainer');
+  const choices = () => [...(trainer.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
   await until(() => choices().length > 1 && choices().every((button) => !button.disabled), 'an unanswered question');
-  await refuse(page);
-  assert.equal(choices().every((button) => button.disabled), true);
-  const answers = page.sent.filter((line) => line.endsWith(' /api/lab/answer') || line.endsWith(' /api/lab/grade')).length;
-  await page.controller.answer(0);
-  await bounded(page.settled(), 'the queue is through');
-  assert.equal(page.sent.filter((line) => line.endsWith(' /api/lab/answer') || line.endsWith(' /api/lab/grade')).length, answers, 'nothing is sent');
-  // A solve still running: its stop is offered until the authorization is refused.
+  await refuse(trainer, 'UNAUTHORIZED');
+  assert.deepEqual([choices().length, trainer.$('lab-view').children.length, trainer.text('lab-status')], [0, 0, labError('UNAUTHORIZED')]);
+  // A solve still running: its stop goes with it.
   const running = await open(t);
   running.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'running', running: true } }) });
   running.faults.push({ match: (p) => p.startsWith('/api/lab/solve?id='), answer: (body) => ({ ...body, solve: { ...body.solve, state: 'running', running: true } }), keep: true });
@@ -956,23 +962,21 @@ test('#364 i6: after a refused authorization an unanswered question offers no ch
   running.$('spot-form').dispatch('submit');
   await until(() => running.shown('solve-stop') && !running.$('solve-stop').disabled, 'the stop is offered');
   await refuse(running);
-  assert.equal(running.$('solve-stop').disabled, true);
+  assert.deepEqual([running.shown('solve-stop'), running.shown('solve-panel'), running.text('solve-line')], [false, false, '']);
+  // A solve stopped before its first iteration, seen from the trainer tab.
+  const zero = await open(t);
+  zero.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'done', running: false, iteration: 0, revision: 0, stopped: 'stopped' } }) });
+  zero.$('f-street').value = 'river';
+  zero.$('f-street').dispatch('change');
+  zero.$('spot-form').dispatch('submit');
+  await until(() => zero.text('solve-note') === LAB_NOTHING_SOLVED_KO, 'the hint to solve more');
+  zero.click('tab-trainer');
+  await until(() => zero.view().includes(LAB_NOTHING_SOLVED_KO), 'the trainer tab says so too');
+  await refuse(zero);
+  assert.deepEqual([zero.view().includes(LAB_NOTHING_SOLVED_KO), zero.text('solve-note'), zero.$('lab-view').children.length], [false, '', 0]);
 });
 
-test('#364 i6: a solve stopped before its first iteration: the trainer tab\'s hint also stops pointing at "more" after a refusal', async (t) => {
-  const page = await open(t);
-  page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'done', running: false, iteration: 0, revision: 0, stopped: 'stopped' } }) });
-  page.$('f-street').value = 'river';
-  page.$('f-street').dispatch('change');
-  page.$('spot-form').dispatch('submit');
-  await until(() => page.text('solve-note') === LAB_NOTHING_SOLVED_KO, 'the hint to solve more');
-  page.click('tab-trainer');
-  await until(() => page.view().includes(LAB_NOTHING_SOLVED_KO), 'the trainer tab says so too');
-  await refuse(page);
-  assert.deepEqual([page.view().includes(LAB_NOTHING_SOLVED_KO), page.view().includes(LAB_NOTHING_SOLVED_LOST_KO)], [false, true]);
-});
-
-test('#364 i6: after a refused authorization a played hand\'s rows offer nothing', async (t) => {
+test('#364 i7: after a refused authorization a played hand\'s decisions come off, and no hint points at another way in', async (t) => {
   const storeDir = createOwnedTempDir('lab-page');
   const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
   const played = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
@@ -984,7 +988,74 @@ test('#364 i6: after a refused authorization a played hand\'s rows offer nothing
   const rows = () => [...(page.$('hand-panel').querySelectorAll('.lab-decisions')[0]?.querySelectorAll('button') ?? [])];
   assert.ok(rows().some((button) => !button.disabled), 'an eligible row is offered');
   await refuse(page);
-  assert.equal(rows().every((button) => button.disabled), true);
+  assert.deepEqual([rows().length, page.$('hand-panel').children.length, page.text('lab-status')], [0, 0, labError('FORBIDDEN')]);
+});
+
+test('#364 i7: a node whose paints failed is not shown first by a paint after the refusal, even when another tab was painted in between', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const root = inside(page, '.lab-crumbs', 'button').length;
+  // The step down is read and installed, but neither its own paint nor the queue's last one draws it.
+  failPaints(page, 2);
+  await page.controller.descend(0);
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed', 'paint failed']);
+  assert.equal(inside(page, '.lab-crumbs', 'button').length, root, 'the step down was never drawn');
+  // Another tab is painted, then the authorization is refused, then the spot tab is opened again.
+  page.click('tab-mine');
+  await bounded(page.settled(), 'the queue is through');
+  await refuse(page);
+  page.click('tab-spot');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.has('.lab-matrix'), page.has('.lab-crumbs'), page.text('lab-status')], [false, false, labError('FORBIDDEN')]);
+});
+
+test('#364 i7: an edited spot whose first paint failed is not shown first by the paint of a refusal of its solve', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  page.controller.paintClass('22');
+  // Once the edit is made, the next paint fails, and the edited spot's solve is refused for its authorization.
+  page.faults.push({ match: (p) => p === '/api/lab/spot-edit', answered: () => failPaints(page, 1) });
+  page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
+  let badges = 0;
+  const watch = setInterval(() => { badges += page.$('lab-view').querySelectorAll('.lab-edited').length; }, 0);
+  t.after(() => clearInterval(watch));
+  await page.controller.submitEdit();
+  await bounded(page.settled(), 'the queue is through');
+  clearInterval(watch);
+  assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed']);
+  assert.deepEqual([page.has('.lab-edited'), page.has('.lab-summary'), badges, page.text('lab-status')], [false, false, 0, labError('UNAUTHORIZED')]);
+});
+
+test('#364 i7: the refusal takes the weights and the solution off even when a lookup, the hiding or the first way of emptying fails', async (t) => {
+  for (const fault of ['lookup', 'hidden', 'empty']) {
+    const page = await open(t);
+    await riverSpot(page);
+    const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const box = page.$('range-editor');
+    const lab = page.$('lab-view');
+    const cells = () => box.querySelectorAll('.lab-cell').length;
+    inView('toggle').click();
+    await until(() => !box.hidden, 'the editor is open');
+    assert.equal(cells(), 169);
+    const find = page.doc.getElementById;
+    let looked = 0;
+    if (fault === 'lookup') {
+      // Every lookup of the editor's card fails (the page has it from the start, and looks for it no more).
+      page.doc.getElementById = (id) => { if (id === 'range-editor') { looked += 1; throw new Error('lookup failed'); } return find(id); };
+    } else if (fault === 'hidden') {
+      Object.defineProperty(box, 'hidden', { configurable: true, get: () => false, set: () => { throw new Error('hiding failed'); } });
+    } else {
+      lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('emptying failed'); };
+    }
+    await refuse(page);
+    page.doc.getElementById = find;
+    if (fault === 'hidden') Object.defineProperty(box, 'hidden', { configurable: true, writable: true, value: true });
+    assert.deepEqual([cells(), box.children.length, page.has('.lab-matrix'), page.text('lab-status'), looked], [0, 0, false, labError('FORBIDDEN'), 0], fault);
+  }
 });
 
 test('#363 t3: a choice a failed redraw left on the page answers nothing once another question took its place', async (t) => {
@@ -1014,7 +1085,9 @@ test('#363 t3: a choice a failed redraw left on the page answers nothing once an
   await sleep(20);
   assert.deepEqual([answers(), page.controller.state.feedback, page.controller.state.grading], [before, null, false]);
   delete lab.replaceChildren;
-  assert.ok(page.paintErrors.splice(0).every((error) => error.message === 'paint failed'));
+  // (Every way of emptying the view goes through the failing call: the redraw is refused rather than drawn over it.)
+  const errors = page.paintErrors.splice(0).map((error) => error.message);
+  assert.ok(errors.length > 0 && errors.every((message) => message === 'paint failed' || message === 'the box could not be emptied'), errors.join());
 });
 
 test('#363 t3: what the page says of an answer\'s row is what the service said: saved, not saved, or (anything else) not known', async (t) => {

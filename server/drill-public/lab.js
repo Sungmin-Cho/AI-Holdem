@@ -5,7 +5,7 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView } from './lab-format.js';
@@ -75,12 +75,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
-  // would never be cleared). Whether the last paint went through is kept: content installed when it failed may never
-  // have been on screen (see failure()).
-  let unpainted = false;
+  // would never be cleared).
   const emit = () => {
     if (disposed) return;
-    try { onState(state); unpainted = false; } catch (error) { unpainted = true; onPaintError(error); }
+    try { onState(state); } catch (error) { onPaintError(error); }
   };
   const GONE = { ok: false, code: 'DISPOSED' };
   // Runs `op` after everything asked before it; an operation never overlaps another.
@@ -97,9 +95,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const authLost = () => lostBy === 'UNAUTHORIZED' || lostBy === 'FORBIDDEN';
   // The service is lost for `code`. Whatever goes wrong afterwards (a request that was on its way times out, say), a
   // refused authorization stays the reason: nothing turns it back into a connection that may come back.
+  // A refused authorization takes everything the service gave the page off it, in the very step in which the refusal
+  // becomes known (see withdraw()).
   function lose(code) {
     state.lost = true;
-    if (!authLost()) lostBy = code;
+    if (authLost()) return;
+    lostBy = code;
+    if (authLost()) withdraw();
   }
   // An answer that restricts the page further (a measurement run is open, the drill cannot be read, the gate says
   // "locked") takes effect even after the authorization was refused: the content has to come off all the same.
@@ -128,9 +130,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The service answered: a connection that was lost is back, and the notice that said so goes with it.
     if (answer.code !== 'CONNECTION' && lostBy === 'CONNECTION') { lostBy = null; state.lost = false; for (const slot of ['error', 'readError', 'progressError']) if (state[slot] === 'CONNECTION') state[slot] = null; }
     // A lost authorization takes effect here, whoever asked and whether or not the answer is still wanted (a reply
-    // that arrives after its request was superseded is dropped by its caller): the editor's weights come off, and
-    // the trainer record's trends come off, and nothing more is sent. The caller still puts up its own notice.
-    if (answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { revokeEditor(); clearHistory(); lose(answer.code); }
+    // that arrives after its request was superseded is dropped by its caller): everything the service gave comes off
+    // the page, and nothing more is sent. The caller still puts up its own notice.
+    if (answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') lose(answer.code);
     return answer;
   }
 
@@ -165,19 +167,26 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null, editor: null });
   }
+  // A refused authorization: the page keeps nothing the service gave it (the spot and its solve, what was read of
+  // them, a question and its grades, this window's practice, a played hand's decisions, the editor), and no retry,
+  // since asked again with the same credentials nothing can succeed. What is left is the preset list and the notice.
+  // Taken in the step in which the refusal becomes known, before anything is painted again: whatever the page held,
+  // painted or not, cannot be shown for the first time by the refusal's own paint, and nothing new is put in after it
+  // (`ask` sends nothing more, `usable` hands on only a restriction, and a restriction empties the screen too).
+  function withdraw() {
+    unwatch();
+    revokeEditor();
+    clearContent();
+    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, retryContent: null, results: [], hand: null,
+      notice: '', readError: null, progressError: null, editor: null });
+    clearHistory();
+  }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
-    // A lost authorization takes the editor's weights and the trainer record's trends off the screen at once, whoever
-    // asked, and the retries with them: asked again with the same credentials, nothing can succeed.
-    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
-      // If the last paint failed, what the state holds may never have been shown: the refusal's paint would be the
-      // first to show it. It comes off instead (with whatever was shown before it: the safe side).
-      if (unpainted) clearContent();
-      revokeEditor();
-      clearHistory();
-      Object.assign(state, { retry: null, retryContent: null });
-    }
     if (hidesContent(code)) { lockScreen(code); return; }
+    // Off the page already if the refusal came through `ask`, and taken off once more here, whatever a caller put in
+    // place meanwhile; then the notice that says so, in the caller's slot.
+    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { lose(code); withdraw(); state[slot] = code; return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
     if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error'; }
@@ -622,11 +631,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (After a refused authorization the row keeps what it said: nothing can be asked.)
     if (!hand || state.busy || authLost()) return Promise.resolve();
     // The row being tried is marked as such; the row whose spot is on screen stays the current one until it is replaced.
-    // (What another row said goes when this one is asked for, not at the click: a pick called off in the queue leaves
-    // it as it was.)
-    hand.attempt = decisionId;
+    Object.assign(hand, { attempt: decisionId, refusedAt: null, refused: null });
     return change(() => state.hand === hand, async () => {
-      Object.assign(hand, { refusedAt: null, refused: null });
       state.notice = '스팟을 만들고 있습니다.';
       emit();
       const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree } }));
@@ -927,7 +933,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   /** Picks a period: the trends of another one come off, and this one's are asked for. */
   function setHistoryPeriod(period) {
-    if (!Object.hasOwn(TRAINER_PERIOD_LABELS, period) || period === state.historyPeriod) return Promise.resolve();
+    // (After a refused authorization or once the page is left, nothing changes: no trends can be asked for.)
+    if (disposed || authLost() || !Object.hasOwn(TRAINER_PERIOD_LABELS, period) || period === state.historyPeriod) return Promise.resolve();
     clearHistory();
     state.historyPeriod = period;
     return loadHistory();
@@ -960,6 +967,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 export function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch,
   controllerOptions = {}, every = (fn, ms) => setInterval(fn, ms), stopEvery = (id) => clearInterval(id), heartbeat = startReplayHeartbeat } = {}) {
   const $ = (id) => doc.getElementById(id);
+  // The editor's card, looked up once: taking weights off the page never depends on finding it again.
+  const editorBox = $('range-editor');
   const entry = readLabEntry(location);
   history.replaceState(null, '', entry.cleanUrl);
   $('back-study').href = entry.studyUrl;
@@ -983,13 +992,16 @@ export function mountLab({ doc = document, location = window.location, history =
   let historyPainted = null;
   const controller = createLabController({ ...controllerOptions, api, onState: render });
   const { state } = controller;
-  // A card emptied (the editor's, or the trainer record's): by replacing its children, or (if that throws) by removing
-  // them one by one, or by clearing its text. Whichever works first; none of them throws past here.
-  function emptyNode(box) {
-    try { box.replaceChildren(); return; } catch { /* the next way */ }
+  // A box emptied: by replacing its children, or (if that throws) by removing them one by one, or by clearing its
+  // text. Whichever works first; none of them throws past here. True when the box is empty.
+  function emptyBox(box) {
+    try { box.replaceChildren(); return true; } catch { /* the next way */ }
     try { while (box.lastChild) box.removeChild(box.lastChild); } catch { /* the next way */ }
     try { if (box.firstChild || box.children?.length) box.textContent = ''; } catch { /* nothing more to try */ }
+    try { return !(box.firstChild || box.children?.length); } catch { return false; }
   }
+  // What is painted afresh goes into an empty box, or not at all.
+  const emptied = (box) => { if (!emptyBox(box)) throw new Error('the box could not be emptied'); };
   // Leaving the page, whichever way (pagehide, or a caller closing the page's controller): the editor's weights come
   // off first, then the rest of the content (a document kept in the back/forward cache keeps its DOM), then
   // everything stops. Every step is taken whatever an earlier one did.
@@ -1000,12 +1012,12 @@ export function mountLab({ doc = document, location = window.location, history =
     if (left) return;
     left = true;
     const steps = [
-      () => { $('range-editor').hidden = true; },
+      () => { editorBox.hidden = true; },
       () => { editorBuilt = null; editorControls = null; },
-      () => emptyNode($('range-editor')),
+      () => emptyBox(editorBox),
       () => withdrawHistory(true),
-      () => $('lab-view').replaceChildren(),
-      () => $('hand-panel').replaceChildren(),
+      () => emptyBox($('lab-view')),
+      () => emptyBox($('hand-panel')),
       () => { $('solve-panel').hidden = true; },
       () => { for (const id of ['solve-line', 'solve-note', 'lab-status']) $(id).textContent = ''; },
       close,
@@ -1080,8 +1092,7 @@ export function mountLab({ doc = document, location = window.location, history =
     grid.setAttribute('aria-label', `${view === 'opponent' ? '상대 레인지' : '행동하는 쪽의 레인지와 전략'}. 화살표 키로 칸을 옮깁니다.`);
     const cells = [];
     for (const cell of model.cells) {
-      // (A class's detail is read from the service: after a refused authorization the cell only names its hand.)
-      const act = cell.present && view === 'strategy' && select && !controller.authLost();
+      const act = cell.present && view === 'strategy' && select;
       const b = el('button', cell.cls, `lab-cell${cell.present ? '' : ' is-absent'}${cell.cls === picked && view === 'strategy' ? ' is-picked' : ''}`);
       b.type = 'button';
       b.title = cell.label;
@@ -1210,15 +1221,15 @@ export function mountLab({ doc = document, location = window.location, history =
     if (inCard && focused.disabled) at('title').focus();
   }
   function renderEditor() {
-    const box = $('range-editor');
+    const box = editorBox;
     const editor = state.editor;
     const granted = Boolean(editor && editor.open && editor.shown && editor.draft && editor.spotId === state.spot?.spotId && controller.editorOffered());
     if (!granted) {
-      // Hidden first, then emptied (by another way if the first throws): the weights leave the page whatever fails.
-      box.hidden = true;
+      // Hidden, forgotten and emptied, each whatever the others did: the weights leave the page whatever fails.
+      try { box.hidden = true; } catch { /* emptied all the same */ }
       editorBuilt = null;
       editorControls = null;
-      emptyNode(box);
+      emptyBox(box);
       return;
     }
     const key = `${editor.spotId}:${editor.gen}`;
@@ -1252,7 +1263,7 @@ export function mountLab({ doc = document, location = window.location, history =
       swatch.setAttribute('aria-hidden', 'true');
       item.append(swatch, el('span', row.label, 'lab-action-label'), el('span', row.share === null ? '—' : pct(row.share, 1), 'lab-action-share ui-num'));
       if (row.note) item.append(el('span', row.note, 'ui-caption'));
-      if (navigate) { const b = button('이 행동 뒤', () => controller.descend(row.index), 'ui-btn ui-btn--quiet'); b.disabled = controller.authLost(); item.append(b); }
+      if (navigate) item.append(button('이 행동 뒤', () => controller.descend(row.index), 'ui-btn ui-btn--quiet'));
       list.append(item);
     }
     box.append(list);
@@ -1281,7 +1292,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (node.kind === 'chance') {
       box.append(el('p', `${streetLabel(node.street)} 카드를 고르세요.`, 'lab-node-head'));
       const picker = el('div', null, 'lab-picker');
-      for (const card of node.cards) { const b = button('', () => controller.dealCard(card), 'lab-card-btn'); b.setAttribute('aria-label', `${card} 딜`); b.disabled = controller.authLost(); b.append(renderCard(card, { small: true, doc })); picker.append(b); }
+      for (const card of node.cards) { const b = button('', () => controller.dealCard(card), 'lab-card-btn'); b.setAttribute('aria-label', `${card} 딜`); b.append(renderCard(card, { small: true, doc })); picker.append(b); }
       box.append(picker);
       return;
     }
@@ -1314,7 +1325,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const { node } = historyPainted;
     historyPainted = null;
     try { node.hidden = true; } catch { /* emptied all the same */ }
-    emptyNode(node);
+    emptyBox(node);
   }
   // The trainer record's trends: three periods, a button that asks for them, and what came back for the period picked.
   function historyCard() {
@@ -1378,26 +1389,21 @@ export function mountLab({ doc = document, location = window.location, history =
   function render() {
     // Trends the state no longer holds come off first, before anything of the page is looked at.
     try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
-    const lab = $('lab-view');
-    const status = $('lab-status');
-    const box = $('range-editor');
     const wasBuilt = editorBuilt;
     // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw. Looking for it can fail:
-    // then the focus is not put back, and nothing else depends on it (what leaves the page below leaves all the same).
-    let focused = null;
-    let toggled = null;
-    let inEditor = false;
-    let loose = false;
+    // then the focus is not put back (nothing of a look that failed half-way is used), and nothing else depends on it.
+    let seen = null;
     try {
-      const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
-      focused = active?.dataset?.labCell ?? null;
-      toggled = active?.dataset?.labEdit ?? null;
-      inEditor = box.contains(doc.activeElement);
-      loose = !doc.activeElement || doc.activeElement === doc.body;
+      const active = doc.activeElement;
+      const inLab = $('lab-view').contains(active) ? active : null;
+      seen = { focused: inLab?.dataset?.labCell ?? null, toggled: inLab?.dataset?.labEdit ?? null, inEditor: editorBox.contains(active),
+        loose: !active || active === doc.body };
     } catch { /* painted without putting the focus back */ }
+    const { focused = null, toggled = null, inEditor = false, loose = false } = seen ?? {};
     // The editor first, on its own: weights the grant no longer covers come off even when the rest of the paint fails.
     try { renderEditor(); } finally {
-      try { paint(lab, status); } finally {
+      const lab = $('lab-view');
+      try { paint(lab, $('lab-status')); } finally {
         const control = (key) => [...lab.querySelectorAll('[data-lab-edit]')].find((node) => node.dataset.labEdit === key && !node.disabled) ?? null;
         if (focused) for (const cell of lab.querySelectorAll('[data-lab-cell]')) if (cell.dataset.labCell === focused) { cell.focus(); break; }
         if (editorBuilt && editorBuilt !== wasBuilt && (loose || toggled === 'toggle' || toggled === 'cancel')) editorControls?.get('title')?.focus();
@@ -1428,7 +1434,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const unread = solve?.state === 'done' && (solve.iteration ?? 0) < 1;
     $('solve-panel').hidden = !solve && !state.occupied;
     $('solve-line').textContent = solve ? solveLine(solve) : '';
-    $('solve-note').textContent = solve ? (unread ? (asking ? LAB_NOTHING_SOLVED_KO : LAB_NOTHING_SOLVED_LOST_KO) : EXPLOITABILITY_NOTE_KO) : '';
+    $('solve-note').textContent = solve ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = solve?.state !== 'running';
     $('solve-stop').disabled = !asking;
     $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
@@ -1442,9 +1448,9 @@ export function mountLab({ doc = document, location = window.location, history =
     // Played hand: its decisions.
     const handBox = $('hand-panel');
     handBox.hidden = state.mode !== 'mine';
-    handBox.replaceChildren();
+    emptied(handBox);
     if (state.mode === 'mine') {
-      if (!state.hand) handBox.append(el('p', '플레이 기록의 핸드 화면에서 "솔버 연구실에서 보기"를 눌러 들어오면 그 핸드의 내 결정을 풀 수 있습니다.', 'ui-muted'));
+      if (!state.hand) { if (asking) handBox.append(el('p', '플레이 기록의 핸드 화면에서 "솔버 연구실에서 보기"를 눌러 들어오면 그 핸드의 내 결정을 풀 수 있습니다.', 'ui-muted')); }
       else {
         handBox.append(el('h2', `핸드 ${state.hand.handNo}의 내 결정`, 'ui-h3'));
         const list = el('ul', null, 'lab-decisions');
@@ -1467,7 +1473,7 @@ export function mountLab({ doc = document, location = window.location, history =
       }
     }
     // The content.
-    lab.replaceChildren();
+    emptied(lab);
     if (state.locked) {
       lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn'));
       if (asking) lab.append(button('지금 다시 확인', () => controller.checkGate()));
@@ -1480,9 +1486,10 @@ export function mountLab({ doc = document, location = window.location, history =
       return;
     }
     // The trainer record's card: on the trainer tab of a service that keeps the record, with or without a spot.
-    const records = state.mode === 'trainer' && state.presets?.trainerLog === true;
+    // (After a refused authorization no spot can be made and nothing can be asked: the notice above says what to do.)
+    const records = state.mode === 'trainer' && state.presets?.trainerLog === true && asking;
     if (!state.spot) {
-      lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted'));
+      if (asking) lab.append(el('p', '스팟을 만들면 여기에 풀이가 나옵니다.', 'ui-muted'));
       if (records) lab.append(historyCard());
       return;
     }
@@ -1510,7 +1517,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (state.mode === 'trainer' && !state.spot.hero) {
       const question = state.question;
       if (!question) {
-        const waiting = unread ? (asking ? LAB_NOTHING_SOLVED_KO : LAB_NOTHING_SOLVED_LOST_KO) : state.stalled ? (asking ? LAB_STALLED_KO : LAB_STALLED_LOST_KO) : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
+        const waiting = unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? LAB_STALLED_KO : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
         if (waiting) lab.append(el('p', waiting, 'ui-muted'));
         if (records) lab.append(historyCard());
         return;
@@ -1558,16 +1565,14 @@ export function mountLab({ doc = document, location = window.location, history =
       lab.append(el('p', LAB_FOCUS_MENU_KO, 'ui-caption'));
     }
     if (!state.node) {
-      if (state.stalled) lab.append(el('p', asking ? LAB_STALLED_KO : LAB_STALLED_LOST_KO, 'ui-muted'));
+      if (state.stalled) lab.append(el('p', LAB_STALLED_KO, 'ui-muted'));
       else if (solve?.state === 'done' && !unread && !state.starting && !state.readError) lab.append(el('p', '풀이를 불러오고 있습니다.', 'ui-muted'));
       return;
     }
     const crumbs = el('nav', null, 'lab-crumbs');
     crumbs.setAttribute('aria-label', '행동 경로');
-    // (Moving along the path reads the node there: after a refused authorization it cannot be read.)
-    const crumb = (text, k) => { const b = button(text, () => controller.back(k), 'ui-btn ui-btn--quiet'); b.disabled = controller.authLost(); return b; };
-    crumbs.append(crumb('처음', 0));
-    state.steps.forEach((step, k) => crumbs.append(el('span', '›', 'lab-crumb-sep'), crumb(step, k + 1)));
+    crumbs.append(button('처음', () => controller.back(0), 'ui-btn ui-btn--quiet'));
+    state.steps.forEach((step, k) => crumbs.append(el('span', '›', 'lab-crumb-sep'), button(step, () => controller.back(k + 1), 'ui-btn ui-btn--quiet')));
     const node = el('div', null, 'lab-node');
     renderNode(node, state.node, { navigate: true });
     lab.append(crumbs, node);

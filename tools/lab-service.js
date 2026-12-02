@@ -100,6 +100,8 @@ function editedRanges(ranges) {
 // The fields of an editor request, read the same way: as data, without running anything the caller put in it.
 function requestFields(input, names) {
   if (input === null || typeof input !== 'object') return {};
+  // A proxy is refused before anything of it is looked at (a descriptor it hands back can run code of its own).
+  if (types.isProxy(input)) throw coded('LAB_SPEC_INVALID', 'request');
   try {
     return Object.fromEntries(names.map((name) => {
       const own = Object.getOwnPropertyDescriptor(input, name);
