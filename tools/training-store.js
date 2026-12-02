@@ -370,12 +370,13 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
  * right before the link or the rename, the staging name must still be that very file, unchanged since it was read
  * (the ancestors looked at again, then one look at the name: not a link, same identity, one name, same size and
  * times). If not (`STAGING_CHANGED`), nothing is published. (So what `beforeRename` checks last is followed only by
- * those lookups and the publication. A change to the staged file after its read-back that keeps its identity, size
- * and both times — a tool that sets the times back, or a write within one tick of a coarse clock — is not seen.)
+ * those lookups and the publication. A change to bytes of the staged file already read back that keeps its identity,
+ * size and both times — a tool that sets the times back, or a write within one tick of a coarse clock — is not seen.)
  * A write that fails removes its staging name while the staged file is still open (so that its identity cannot have
- * passed to another file), and only if the name is still that file's in an unchanged directory; the file is emptied
- * when that removal failed or the directory was swapped, and only if it has no other name — never a file that has
- * another name, nor one that someone else moved or renamed over in an unchanged directory.
+ * passed to another file), and only if the name is still that file's in an unchanged directory. If it was not removed,
+ * the file is emptied only on a new look: its directory swapped (through the descriptor, if it has one link), or its
+ * name still its own with one link — never a file that has another name, nor one that someone else moved or renamed
+ * over in an unchanged directory. Each removal or emptying follows right after the look it is taken on.
  */
 export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
@@ -401,30 +402,39 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     try { fs.closeSync(fd); } catch { /* close best-effort */ }
     fd = undefined;
   };
-  // A write that failed: the staged file, still open (so that its identity cannot have passed to another file), is
-  // removed by its own name if that name is still its own in an unchanged directory. It is emptied when it could not
-  // be removed that way — the removal failed, or the directory it was written in was swapped (its name can no longer
-  // be reached) — and has no other name. A staged file whose name, in an unchanged directory, is no longer its own
-  // (moved, renamed over, removed by someone else) is closed untouched, and so is one that has another name.
+  // A write that failed. The staged file stays open throughout (so that its identity cannot pass to another file), and
+  // each step that removes or empties is taken on a look made right before it — the ancestors, then the staging name —
+  // never on a look made before an earlier step:
+  // - the directory unchanged and the name still the staged file's → the name is removed;
+  // - not removed, and a new look finds the directory swapped (its name can no longer be reached, as on main) → the
+  //   file is emptied through its descriptor if that has one link, looked at right before;
+  // - not removed, and a new look finds the name still the staged file's with one link → emptied right after that look;
+  // - anything else (in an unchanged directory, a name that someone else moved, renamed over or removed; another name;
+  //   a look that cannot tell) → closed untouched.
+  const lookAtStaging = () => {
+    try { reinspectAncestors(ancestors); } catch (error) {
+      // (A directory that is not the one written in — replaced, moved away, no longer a directory — is a swap; a look
+      // that fails for another reason cannot tell.)
+      const swapped = error?.code === 'UNSAFE_PATH' || error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+      return swapped ? { swapped: true } : { unknown: true };
+    }
+    if (!tmpId) return { unknown: true };
+    try {
+      const st = lstatExact(tmpPath);
+      if (!st.isSymbolicLink() && st.isFile() && st.dev === tmpId.dev && st.ino === tmpId.ino) return { ours: true, alone: st.nlink === 1 };
+    } catch { /* not its own any more */ }
+    return { other: true };
+  };
   const cleanUp = () => {
     if (fd === undefined) return;
-    let directoryHolds = true;
-    try { reinspectAncestors(ancestors); } catch { directoryHolds = false; }
-    // (The name looked at again right before each step: a file moved away meanwhile is no longer this name's.)
-    const nameIsOurs = () => {
-      if (!tmpId || !directoryHolds) return false;
-      try {
-        const st = lstatExact(tmpPath);
-        return !st.isSymbolicLink() && st.isFile() && st.dev === tmpId.dev && st.ino === tmpId.ino;
-      } catch { return false; }
-    };
     let removed = false;
-    const ours = nameIsOurs();
-    if (ours) { try { fs.unlinkSync(tmpPath); removed = true; } catch { /* emptied below, if it is still there */ } }
-    if (!removed && ((ours && nameIsOurs()) || !directoryHolds)) {
-      let alone = false;
-      try { alone = fstatExact(fd).nlink === 1; } catch { /* left as it is */ }
-      if (alone) {
+    if (lookAtStaging().ours) { try { fs.unlinkSync(tmpPath); removed = true; } catch { /* looked at again below */ } }
+    if (!removed) {
+      const look = lookAtStaging();
+      let empty = false;
+      if (look.swapped) { try { empty = fstatExact(fd).nlink === 1; } catch { /* left as it is */ } }
+      else if (look.ours) empty = look.alone;
+      if (empty) {
         try { fs.ftruncateSync(fd, 0); } catch { /* best-effort neutralize */ }
         try { fs.fsyncSync(fd); } catch { /* fsync may be the injected failure */ }
       }
