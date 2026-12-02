@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -1078,13 +1078,21 @@ test('#363 t3: a choice a failed redraw left on the page answers nothing once an
   await until(() => page.controller.state.question && page.controller.state.question !== first, 'another question');
   await bounded(page.settled(), 'the queue is through');
   assert.ok(lab.contains(stale), 'the first question\'s choice is still on the page');
-  const answers = () => page.sent.filter((line) => line.endsWith(' /api/lab/answer')).length;
+  // Both ways of answering (by id, and the older grade route) are counted.
+  const answers = () => page.sent.filter((line) => line.endsWith(' /api/lab/answer') || line.endsWith(' /api/lab/grade')).length;
   const before = answers();
   stale.click();
   await bounded(page.settled(), 'the queue is through');
   await sleep(20);
   assert.deepEqual([answers(), page.controller.state.feedback, page.controller.state.grading], [before, null, false]);
   delete lab.replaceChildren;
+  // The question that took its place, once painted, is answered: one request, and its grade.
+  page.click('tab-spot');
+  page.click('tab-trainer');
+  await until(() => choices().length > 1 && !choices()[0].disabled && !lab.contains(stale), 'the question on screen');
+  choices()[0].click();
+  await until(() => page.controller.state.feedback !== null, 'its grade');
+  assert.equal(answers(), before + 1);
   // (Every way of emptying the view goes through the failing call: the redraw is refused rather than drawn over it.)
   const errors = page.paintErrors.splice(0).map((error) => error.message);
   assert.ok(errors.length > 0 && errors.every((message) => message === 'paint failed' || message === 'the box could not be emptied'), errors.join());
@@ -1104,11 +1112,10 @@ test('#363 t3: what the page says of an answer\'s row is what the service said: 
     choices()[0].click();
     await until(() => page.controller.state.feedback !== null, 'the grade');
     await bounded(page.settled(), 'the queue is through');
-    const view = page.view();
-    // (The caption "in this window only" begins the other two captions too: it is there in every case.)
-    const words = { saved: view.includes(LAB_TRAINER_SAVED_KO), banner: view.includes(LAB_NOT_RECORDED_KO), unconfirmed: view.includes(LAB_RECORD_UNCONFIRMED_KO), windowOnly: view.includes(LAB_WINDOW_ONLY_KO) };
-    const wanted = { saved: { saved: true, banner: false, unconfirmed: false, windowOnly: true }, 'not saved': { saved: false, banner: true, unconfirmed: false, windowOnly: true },
-      'not known': { saved: false, banner: false, unconfirmed: true, windowOnly: true } }[expected];
-    assert.deepEqual(words, wanted, String(said));
+    // The caption itself, whole (the three captions begin alike), and the banner on its own.
+    const captions = [...page.$('lab-view').querySelectorAll('.ui-caption')].map((node) => node.textContent).filter((line) => line.startsWith(LAB_SAMPLING_KO));
+    const banners = [...page.$('lab-view').querySelectorAll('.lab-unrecorded')].map((node) => node.textContent);
+    const caption = { saved: LAB_TRAINER_SAVED_KO, 'not saved': LAB_WINDOW_ONLY_KO, 'not known': LAB_RECORD_UNCONFIRMED_KO }[expected];
+    assert.deepEqual([captions, banners], [[`${LAB_SAMPLING_KO} ${caption}`], expected === 'not saved' ? [LAB_NOT_RECORDED_KO] : []], String(said));
   }
 });

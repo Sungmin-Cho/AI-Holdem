@@ -42,6 +42,12 @@ function row(over = {}) {
   return out;
 }
 const at = (iso) => ({ at: iso });
+function patched(replacements, run) {
+  const was = {};
+  for (const [name, make] of Object.entries(replacements)) { was[name] = fs[name]; fs[name] = make(was[name]); }
+  try { return run(); } finally { Object.assign(fs, was); }
+}
+const isStaging = (target) => typeof target === 'string' && path.basename(target).startsWith(`.${TRAINER_FILE}.`) && target.endsWith('.tmp');
 
 // ---- the file ------------------------------------------------------------------------------------------------------
 
@@ -419,54 +425,81 @@ test('#363 t2: the new bytes are staged and synced before the last look; a chang
   assert.ok(fs.readFileSync(file(dir)).equals(newer));
 });
 
-test('#363 t2: a first record left with its staging name still linked is mended by the next row; any other second link is not', () => {
-  // The process ended between the link and the unlink: the staging name is still there, linked to the record.
+test('#363 t5: every row is put in place by a rename, the first one too: no other name is ever linked to the record, and nothing staged is left', () => {
   const dir = root();
-  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
-  const twin = path.join(dir, `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp`);
-  fs.linkSync(file(dir), twin);
-  assert.deepEqual(readTrainerLog(dir), { status: 'unavailable', code: 'UNSAFE_PATH' }, 'two links: refused, and reading mends nothing');
-  assert.equal(fs.existsSync(twin), true);
-  appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
-  assert.equal(fs.existsSync(twin), false);
-  assert.deepEqual(readTrainerLog(dir).doc.rows.map((each) => each.at), ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z']);
-  // A second link under any other name (a backup made with a hard link), or a staging name of another file: left as
-  // they are, and the record is not written.
-  for (const name of ['backup.json', `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp.old`, `.other.json.4242.1764583200000.9f3a.tmp`]) {
-    const other = root();
-    appendTrainerRow(other, row(), at('2026-12-01T10:00:00.000Z'));
-    const before = fs.readFileSync(file(other));
-    fs.linkSync(file(other), path.join(other, name));
-    assert.throws(() => appendTrainerRow(other, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE', name);
-    assert.equal(fs.existsSync(path.join(other, name)), true, name);
-    assert.ok(fs.readFileSync(file(other)).equals(before), name);
-  }
-  // A staging name of the record's pattern linked to another file: not removed either.
-  const elsewhere = root();
-  appendTrainerRow(elsewhere, row(), at('2026-12-01T10:00:00.000Z'));
-  fs.writeFileSync(path.join(elsewhere, 'other'), 'x');
-  fs.linkSync(file(elsewhere), path.join(elsewhere, 'backup.json'));
-  fs.linkSync(path.join(elsewhere, 'other'), path.join(elsewhere, `.${TRAINER_FILE}.1.2.ab.tmp`));
-  assert.throws(() => appendTrainerRow(elsewhere, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE');
-  assert.equal(fs.existsSync(path.join(elsewhere, `.${TRAINER_FILE}.1.2.ab.tmp`)), true);
+  const links = [];
+  patched({ linkSync: (real) => (from, to) => { links.push(path.basename(to)); return real(from, to); } }, () => {
+    appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    assert.deepEqual([fs.statSync(file(dir)).nlink, fs.readdirSync(dir)], [1, [TRAINER_FILE]], 'the first record');
+    appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  });
+  assert.deepEqual(links, [], 'nothing was linked');
+  assert.deepEqual([fs.statSync(file(dir)).nlink, fs.readdirSync(dir)], [1, [TRAINER_FILE]]);
+  // A process that ended between the staging and the rename left a staged file of its own: it is not the record, the
+  // next row neither reads nor removes it, and it stops nothing.
+  const stray = path.join(dir, `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp`);
+  fs.writeFileSync(stray, 'half');
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:02:00.000Z' }), at('2026-12-01T10:02:00.000Z'));
+  assert.equal(fs.readFileSync(stray, 'utf8'), 'half');
+  assert.deepEqual([fs.statSync(file(dir)).nlink, readTrainerLog(dir).doc.rows.map((each) => each.at)],
+    [1, ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z', '2026-12-01T10:02:00.000Z']]);
 });
 
-test('#363 t2: a first publication is not reported until the record has a single link', () => {
-  const staging = (dir) => fs.readdirSync(dir).find((name) => name.startsWith(`.${TRAINER_FILE}.`) && name.endsWith('.tmp'));
-  // The staging name could not be removed (here: another name of the staging pattern stands for it): it is removed
-  // before the row is reported recorded.
-  const mended = root();
-  const left = path.join(mended, `.${TRAINER_FILE}.1.2.ab.tmp`);
-  appendTrainerRow(mended, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => fs.linkSync(path.join(mended, staging(mended)), left) });
-  assert.equal(fs.existsSync(left), false);
-  assert.equal(fs.statSync(file(mended)).nlink, 1);
-  assert.deepEqual(readTrainerLog(mended).doc.rows, [row()]);
-  // A second link that is no staging name: the row is not reported recorded (and the file is not touched).
-  const linked = root();
-  const other = path.join(linked, 'backup.json');
-  assert.throws(() => appendTrainerRow(linked, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => fs.linkSync(path.join(linked, staging(linked)), other) }),
-    (error) => error.code === 'TRAINER_LINKED');
-  assert.equal(fs.statSync(file(linked)).nlink, 2);
+test('#363 t5: a record with a second name is neither read nor written, whatever the name; nothing is removed', () => {
+  for (const name of ['backup.json', `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp`, `.${TRAINER_FILE}.1.2.ab.tmp.old`, `.other.json.4242.1764583200000.9f3a.tmp`]) {
+    const dir = root();
+    appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    const before = fs.readFileSync(file(dir));
+    fs.linkSync(file(dir), path.join(dir, name));
+    assert.deepEqual(readTrainerLog(dir), { status: 'unavailable', code: 'UNSAFE_PATH' }, name);
+    assert.throws(() => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z')), (error) => error.code === 'TRAINER_UNAVAILABLE', name);
+    assert.deepEqual([fs.existsSync(path.join(dir, name)), fs.statSync(file(dir)).nlink], [true, 2], name);
+    assert.ok(fs.readFileSync(file(dir)).equals(before), name);
+    assert.deepEqual(fs.readdirSync(dir).filter((entry) => entry !== name && isStaging(path.join(dir, entry))), [], `${name}: nothing staged is left`);
+  }
+});
+
+test('#363 t5: the last look sees a record put in place once it had opened the old one, renamed over it or written in place: neither is written over', () => {
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  const restore = (dir) => { fs.writeFileSync(path.join(dir, 'restore.part'), newer); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); };
+  // (Renaming over a file another handle has open is not something every Windows file system allows: that case is
+  // taken where it is.)
+  const ways = ['renamed after the read', 'written in place after the read', ...(process.platform === 'win32' ? [] : ['renamed during the read'])];
+  for (const how of ways) {
+    const dir = root();
+    appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    let put = 0;
+    let armed = false;
+    const options = { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { armed = true; } };
+    if (how === 'renamed after the read') options.afterLook = () => { put += 1; restore(dir); };
+    if (how === 'written in place after the read') options.afterLook = () => { put += 1; fs.writeFileSync(file(dir), newer); };
+    // The last look has opened the old record: the new one is renamed into place before its bytes are read.
+    const during = { readSync: (real) => (fd, ...rest) => { if (armed && put === 0) { put += 1; restore(dir); } return real(fd, ...rest); } };
+    assert.throws(() => patched(how === 'renamed during the read' ? during : {}, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), options)),
+      (error) => error.code === 'TRAINER_CHANGED', how);
+    assert.equal(put, 1, `${how}: the record was put there once`);
+    assert.ok(fs.readFileSync(file(dir)).equals(newer), `${how}: the record put there is left as it is`);
+    assert.deepEqual(fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry))), [], `${how}: nothing staged is left`);
+  }
+});
+
+test('#363 t5: the new bytes are synced in the very file that becomes the record, before the last look', () => {
+  for (const kind of ['absent', 'good']) {
+    const dir = root();
+    if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    const syncs = [];
+    let staged = null;
+    patched({ fsyncSync: (real) => (fd) => { const st = fs.fstatSync(fd); syncs.push({ ino: st.ino, size: st.size }); return real(fd); } },
+      () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => {
+        const names = fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry)));
+        assert.equal(names.length, 1);
+        const st = fs.statSync(path.join(dir, names[0]));
+        staged = { ino: st.ino, size: st.size, synced: syncs.length };
+      } }));
+    const record = fs.statSync(file(dir));
+    assert.ok(staged.synced >= 1, `${kind}: synced before the last look`);
+    assert.deepEqual([syncs[staged.synced - 1], staged.ino, staged.size], [{ ino: record.ino, size: record.size }, record.ino, record.size], kind);
+  }
 });
 
 test('#363 t2: a UTF-8 signature is not part of the text: a newer file behind one stays newer; a v1 file behind one is read', () => {
@@ -626,72 +659,6 @@ test('#363 only the lab service reads or writes the record: the module is import
 });
 
 // fs functions replaced for the length of `run` (the modules call them through this same `fs` object).
-function patched(replacements, run) {
-  const was = {};
-  for (const [name, make] of Object.entries(replacements)) { was[name] = fs[name]; fs[name] = make(was[name]); }
-  try { return run(); } finally { Object.assign(fs, was); }
-}
-const isStaging = (target) => typeof target === 'string' && path.basename(target).startsWith(`.${TRAINER_FILE}.`) && target.endsWith('.tmp');
-const busy = () => Object.assign(new Error('busy'), { code: 'EBUSY' });
-
-test('#363 t3: a staging name that cannot be removed: synced before the last look, mended at once when it can be, never reported recorded when it cannot', () => {
-  // The staging unlink fails once: the record is mended right away and the row is reported recorded.
-  const once = root();
-  let failed = 0;
-  let syncs = 0;
-  let syncedAtLook = null;
-  patched({
-    unlinkSync: (real) => (target) => { if (isStaging(target) && failed === 0) { failed += 1; throw busy(); } return real(target); },
-    fsyncSync: (real) => (fd) => { syncs += 1; return real(fd); },
-  }, () => appendTrainerRow(once, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => { syncedAtLook = syncs; } }));
-  assert.deepEqual([failed, syncedAtLook], [1, 1], 'the staging unlink failed, and the bytes were synced before the last look');
-  assert.equal(fs.statSync(file(once)).nlink, 1);
-  assert.deepEqual(fs.readdirSync(once), [TRAINER_FILE]);
-  // Neither the unlink nor the move of the staging name can be made: the row is published but not confirmed.
-  const stuck = root();
-  assert.throws(() => patched({
-    unlinkSync: (real) => (target) => { if (isStaging(target)) throw busy(); return real(target); },
-    renameSync: (real) => (from, to) => { if (isStaging(from)) throw busy(); return real(from, to); },
-  }, () => appendTrainerRow(stuck, row(), at('2026-12-01T10:00:00.000Z'))), (error) => error.code === 'TRAINER_LINKED');
-  assert.equal(fs.statSync(file(stuck)).nlink, 2);
-  // The next row mends it, and both rows are there.
-  appendTrainerRow(stuck, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
-  assert.deepEqual([fs.statSync(file(stuck)).nlink, readTrainerLog(stuck).doc.rows.map((each) => each.at)], [1, ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z']]);
-  assert.deepEqual(fs.readdirSync(stuck), [TRAINER_FILE]);
-});
-
-test('#363 t3: a first record replaced right after it was published is not this row: reported changed, the file put there left as it is', () => {
-  const dir = root();
-  const restored = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
-  assert.throws(() => patched({
-    unlinkSync: (real) => (target) => {
-      const done = real(target);
-      if (isStaging(target)) { fs.writeFileSync(path.join(dir, 'restore.part'), restored); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); }
-      return done;
-    },
-  }, () => appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'))), (error) => error.code === 'TRAINER_CHANGED');
-  assert.ok(fs.readFileSync(file(dir)).equals(restored));
-});
-
-test('#363 t3: the staging name changes hands while it is being mended: what is there now is not removed, and is back under its name', () => {
-  const dir = root();
-  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
-  const twin = path.join(dir, `.${TRAINER_FILE}.4242.1764583200000.9f3a.tmp`);
-  fs.linkSync(file(dir), twin);
-  const before = fs.readFileSync(file(dir));
-  let swapped = 0;
-  assert.throws(() => patched({
-    renameSync: (real) => (from, to) => {
-      // Between the look and the move, the twin is cleaned up by someone else and its name taken by another file.
-      if (from === twin && swapped === 0) { swapped += 1; fs.unlinkSync(twin); fs.writeFileSync(twin, 'someone else\'s'); }
-      return real(from, to);
-    },
-  }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'))), (error) => error.code === 'TRAINER_UNAVAILABLE');
-  assert.equal(swapped, 1);
-  assert.equal(fs.readFileSync(twin, 'utf8'), 'someone else\'s');
-  assert.deepEqual(fs.readdirSync(dir).sort(), [twin, file(dir)].map((each) => path.basename(each)).sort(), 'nothing left under another name');
-  assert.ok(fs.readFileSync(file(dir)).equals(before));
-});
 
 test('#363 t3: charts are looked up once per key, however many rows share it', () => {
   const rows = [row(), row({ at: '2026-12-01T10:01:00.000Z' }), row({ at: '2026-12-01T10:02:00.000Z' })];
@@ -728,5 +695,17 @@ test('#363 t3: the years 0–99 are years of their own in the day table', (t) =>
     const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: when, dropped: 0, lastDroppedAt: null, rows: [row({ at: when })] } };
     const week = summarizeTrainer(read, { now: Date.parse('0099-12-15T12:00:00.000Z'), period: '7d', current });
     assert.deepEqual([week.totals.answers, week.byDay[0].date, week.byDay.at(-1).date, week.byDay.at(-1).answers, week.retention.oldestKeptDate], [1, '0099-12-09', '0099-12-15', 1, '0099-12-15']);
+  });
+});
+
+test('#363 t5: a date before the year 0000 or after 9999 is written signed, as ISO 8601 writes it', (t) => {
+  inZone(t, 'UTC', () => new Date('0000-01-02T10:00:00.000Z').getFullYear() === 0, () => {
+    const when = '0000-01-02T10:00:00.000Z';
+    const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: when, dropped: 0, lastDroppedAt: null, rows: [row({ at: when })] } };
+    const week = summarizeTrainer(read, { now: Date.parse('0000-01-02T12:00:00.000Z'), period: '7d', current });
+    assert.deepEqual([week.byDay[0].date, week.byDay[4].date, week.byDay[5].date, week.byDay.at(-1).date, week.retention.oldestKeptDate],
+      ['-000001-12-27', '-000001-12-31', '0000-01-01', '0000-01-02', '0000-01-02']);
+    const late = summarizeTrainer({ status: 'ok', doc: { ...read.doc, rows: [] } }, { now: Date.parse('+010000-01-03T12:00:00.000Z'), period: '7d', current });
+    assert.deepEqual([late.byDay[0].date, late.byDay.at(-1).date], ['9999-12-28', '+010000-01-03']);
   });
 });

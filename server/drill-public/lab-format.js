@@ -398,7 +398,8 @@ export function trainerHistoryView(summary) {
   const days = summary.byDay.filter((cell) => cell.answers > 0).map((cell) => ({ label: cell.date, text: counted(cell) }));
   // Rows that could not be read are counted apart, not as answers; dates are the service's (those of the day table).
   const kept = [`남아 있는 답 ${Math.max(0, retention.kept - (retention.skippedRows || 0))}개`];
-  if (retention.dropped) kept.push(`오래되어 지운 답 ${retention.dropped}개`);
+  // (What was cut off is counted in rows: an unreadable row cut off with the oldest ones is one of them.)
+  if (retention.dropped) kept.push(`오래되어 지운 행 ${retention.dropped}개`);
   if (typeof retention.oldestKeptDate === 'string') kept.push(`가장 오래된 답 ${retention.oldestKeptDate}`);
   else if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);

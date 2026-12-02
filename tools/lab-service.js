@@ -398,9 +398,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     return questionId;
   }
   // One row of the trainer record, inside the drill lock, right before the reply leaves. A row that cannot be written
-  // does not stop the reply: the page is told (`recorded: false`) and a platform diagnostic names why. A row that was
-  // published but whose record still has a second link (`TRAINER_LINKED`) may yet be counted once that link is
-  // removed: neither is said (`recorded: null`).
+  // does not stop the reply: the page is told (`recorded: false`) and a platform diagnostic names why.
   function record(at, entry, asked, result) {
     try {
       if (typeof result.status?.exploitabilityShare !== 'number') throw coded('TRAINER_UNMEASURED', 'the solve has not been measured');
@@ -409,7 +407,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return true;
     } catch (error) {
       recordDiagnosticEvent('lab-trainer-failed', { code: typeof error?.code === 'string' ? error.code : 'FAILED' });
-      return error?.code === 'TRAINER_LINKED' ? null : false;
+      return false;
     }
   }
   async function content(solveId, type, body, shape, send) {

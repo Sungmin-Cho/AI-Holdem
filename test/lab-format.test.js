@@ -2225,10 +2225,11 @@ test('#363: the trends in words: what was compared, what was left out and why, t
   assert.equal(view.kinds.length, 1);
   assert.match(view.kinds[0].text, /^답 3개, 견줄 수 있었던 답 2개 · /);
   // (Five rows kept, one of them unreadable: four answers. Without the service's date, the time's own.)
-  assert.match(view.retention, /^남아 있는 답 4개 · 오래되어 지운 답 2개 · 가장 오래된 답 2026-11-\d\d · 읽지 못한 행 1개$/);
-  // The service's local date when it gives one, whatever the browser's zone says of the time.
-  const dated = trainerHistoryView({ ...empty, retention: { kept: 1, dropped: 0, lastDroppedAt: null, oldestKeptAt: '2026-12-01T23:59:00.000Z', oldestKeptDate: '2026-12-01', skippedRows: 0 } });
-  assert.equal(dated.retention, '남아 있는 답 1개 · 가장 오래된 답 2026-12-01');
+  assert.match(view.retention, /^남아 있는 답 4개 · 오래되어 지운 행 2개 · 가장 오래된 답 2026-11-\d\d · 읽지 못한 행 1개$/);
+  // The service's local date when it gives one, whatever the browser's zone says of the time (a date no zone gives this
+  // instant — every zone from -12:00 to +14:00 puts it on 12-01 or 12-02 — so the browser's own date cannot pass).
+  const dated = trainerHistoryView({ ...empty, retention: { kept: 1, dropped: 0, lastDroppedAt: null, oldestKeptAt: '2026-12-01T12:00:00.000Z', oldestKeptDate: '2026-11-30', skippedRows: 0 } });
+  assert.equal(dated.retention, '남아 있는 답 1개 · 가장 오래된 답 2026-11-30');
   assert.equal(trainerHistoryView({ ...empty, totals: { ...empty.totals, answers: 2 } }).headline, '이 기간에 견줄 수 있었던 답이 없습니다.');
   for (const reason of ['newer', 'corrupt', 'unavailable', 'something else']) assert.ok(trainerHistoryView({ available: false, reason }).unavailable.length > 0, reason);
   assert.notEqual(trainerHistoryView({ available: false, reason: 'newer' }).unavailable, trainerHistoryView({ available: false, reason: 'corrupt' }).unavailable);
@@ -3151,6 +3152,8 @@ test('#363: an answer by id whose first paint failed is never first shown by the
     await g.controller.settled();
     assert.notEqual(failedAt, null, name);
     assert.deepEqual(g.paintErrors.splice(0).map((error) => error.message), ['paint failed'], name);
+    assert.ok(g.states.length > failedAt, `${name}: the refusal was painted`);
     assert.equal(g.states.slice(failedAt).some(shown), false, `${name}: never painted after its first paint failed`);
+    assert.deepEqual([g.state.feedback, g.state.question, g.state.questionClosed, g.state.lost], [null, null, null, true], `${name}: withdrawn`);
   }
 });

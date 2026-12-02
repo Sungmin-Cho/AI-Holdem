@@ -7,8 +7,10 @@
 //
 // What the trends compare is an answer with the model of a simplified game (estimated ranges, fixed bet sizes): an
 // approximate equilibrium, not a proof of skill, winnings or a GTO answer.
+import fs from 'node:fs';
+import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { openContained, unlinkStagingTwin, writeContained } from './training-store.js';
+import { openContained, writeContained } from './training-store.js';
 import { cardInt, classOfCards } from '../shared/poker-eval.js';
 import { PRESET_SEATED, STREET_LINES, TREE_PRESETS, postflopOrder } from '../training/solver/presets.js';
 import { POT_TYPES, situationKeys } from '../training/solver/preflop.js';
@@ -126,23 +128,53 @@ function bounded(doc, added, limits) {
   return { bytes: Buffer.from(`${head(start)}${texts.slice(start).join(',')}]}`), rows: n - start, dropped: doc.dropped + start, cut: start };
 }
 
+// The record's name as it is now, not followed if it is a link: null when nothing is there.
+function nameNow(root) {
+  try { return fs.lstatSync(path.join(root, TRAINER_FILE), { bigint: true }); } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+// The same entry, unwritten: a file renamed into place or written in place changes one of these.
+const sameEntry = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+const changed = (message, cause) => coded('TRAINER_CHANGED', message, cause);
+
+// The last look, right before the rename: the record is still what the row was added to. A missing file is still
+// missing; an existing one is still the very bytes read, and its name stood for the same unwritten entry before the
+// read and after it (a file renamed into place, or written in place, once the read had opened the old one is seen).
+function lastLook(root, current, limits, afterLook) {
+  let before;
+  try { before = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
+  if (current.status === 'absent') {
+    if (before) throw changed('a record appeared while the row was being added');
+    return;
+  }
+  let now;
+  try { now = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
+    throw changed('the record changed while the row was being added', error);
+  }
+  afterLook?.();
+  let after;
+  try { after = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
+  if (!before || !after || !sameEntry(before, after) || !now.equals(current.bytes)) throw changed('the record changed while the row was being added');
+}
+
 /**
  * Adds one row, in one atomic publication (called inside the drill lock, which every write of the lab's takes). A
- * missing file is made, and only if it is still missing (create-only); a corrupt one is first kept, as the very bytes
- * that were found corrupt, under another name (never over an existing file) and a new one is started — if it cannot be
- * kept, nothing is written. A newer or unreadable file is never written over. The new bytes are staged and synced
- * first; then, right before the rename, the file is read again: if it is no longer the bytes this row was added to
- * (another process put a file there — a restore, a newer build), nothing is written. (What a process outside the drill
- * lock does between that look and the rename itself is beyond any check; a restore is done with the study service
- * stopped.) A record left with its staging name still linked to it (a first publication whose clean-up failed, or a
- * process that ended in between) has that name removed first, and a first publication is not reported until the file
- * has a single link. Throws with a code when the row is not recorded; returns what the file now holds. `afterRead`
- * and `beforePublish` are test seams: called once the file has been read, and once the new bytes are staged.
+ * corrupt file is first kept, as the very bytes that were found corrupt, under another name (never over an existing
+ * file) and a new one is started — if it cannot be kept, nothing is written. A newer or unreadable file is never
+ * written over. The new document is staged under a fresh name and synced, then put in place by a rename — a first
+ * record too: nothing but the record's own name is ever left linked to it, and nothing is removed but this row's own
+ * staged file. Right before the rename the record is looked at again (`lastLook`): if it is no longer what this row was
+ * added to (another process put a file there — a restore, a newer build), nothing is written. What a process outside
+ * the drill lock does between that look and the rename itself is beyond any check, and so is what it does to the
+ * record afterwards: a restore is done with the study service stopped. Throws with a code when the row is not
+ * recorded; returns what the file now holds (the row is in it). `afterRead`, `beforePublish` and `afterLook` are test
+ * seams: called once the file has been read, once the new bytes are staged, and once the last look has read the file.
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = {}) {
+export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish, afterLook } = {}) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
-  let current = readRaw(root, limits);
-  if (current.status === 'unavailable' && current.code === 'UNSAFE_PATH' && settle(root) === 'single') current = readRaw(root, limits);
+  const current = readRaw(root, limits);
   afterRead?.();
   let doc;
   if (current.status === 'ok') doc = current.doc;
@@ -156,32 +188,11 @@ export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, after
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
   const next = bounded(doc, row, limits);
-  if (current.status === 'absent') {
-    let published;
-    try { published = writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'create', beforeRename: () => beforePublish?.() }); } catch (error) {
-      if (error?.code === 'EXISTS') throw coded('TRAINER_CHANGED', 'a record appeared while the row was being added', error);
-      throw error;
-    }
-    // The record there now must be the file just published (a file put in its place since, a restore, is not this
-    // row), with a single link (its staging name gone).
-    const settled = settle(root, published);
-    if (settled === 'changed') throw coded('TRAINER_CHANGED', 'the record was replaced right after the row was added');
-    if (settled !== 'single') throw coded('TRAINER_LINKED', 'the new record keeps a second link');
-  } else {
-    writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
-      beforePublish?.();
-      let now;
-      try { now = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
-        throw coded('TRAINER_CHANGED', 'the record changed while the row was being added', error);
-      }
-      if (!now.equals(current.bytes)) throw coded('TRAINER_CHANGED', 'the record changed while the row was being added');
-    } });
-  }
+  writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
+    beforePublish?.();
+    lastLook(root, current, limits, afterLook);
+  } });
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
-}
-// The record once a staging name left linked to it is removed: 'single', 'changed' (not `expect`) or 'linked'.
-function settle(root, expect) {
-  try { return unlinkStagingTwin(root, [TRAINER_FILE], { expect }); } catch { return 'linked'; }
 }
 
 // ---- a row -------------------------------------------------------------------------------------------------------
@@ -318,7 +329,9 @@ export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = CO
 
 // ---- the trends ----------------------------------------------------------------------------------------------------
 
-const dateText = (year, month, day) => `${String(year).padStart(4, '0')}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+// (A year outside 0000–9999 is written as ISO 8601 writes it: signed, six digits.)
+const yearText = (year) => (year >= 0 && year <= 9999 ? String(year).padStart(4, '0') : `${year < 0 ? '-' : '+'}${String(Math.abs(year)).padStart(6, '0')}`);
+const dateText = (year, month, day) => `${yearText(year)}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 // The service's local date of an instant.
 const localDate = (ms) => { const day = new Date(ms); return dateText(day.getFullYear(), day.getMonth(), day.getDate()); };
 // The calendar date `back` days before the local date of `ms`, by calendar arithmetic alone: every date is one date

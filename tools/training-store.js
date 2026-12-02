@@ -356,7 +356,6 @@ export function openContained(root, segments, { maxBytes } = {}) {
  * `beforeRename`, when given, is called once the new bytes are staged and synced, right before the link or the
  * rename: if it throws, nothing is published (the staged file is removed) and its error is thrown.
  */
-/** Returns the identity (`dev`, `ino`) of the file it published. */
 export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
     throw coded('BAD_SEGMENT', '경로 세그먼트가 비어 있습니다.');
@@ -399,7 +398,6 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     }
     const opened = fstatExact(fd);
     tmpId = { dev: opened.dev, ino: opened.ino };
-    const written = { ...tmpId };
     fs.writeFileSync(fd, buf);
     fs.fchmodSync(fd, FILE_MODE);
     fs.fsyncSync(fd);
@@ -423,60 +421,10 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
       tmpId = undefined;
     }
     closeFd();
-    return written;
   } catch (error) {
     if (published) closeFd();
     else wipeOpenTmp();
     if (!published && tmpId) unlinkTmpIfOurs(tmpPath, tmpId, ancestors);
     throw error;
   }
-}
-
-/**
- * A file `writeContained(..., { mode: 'create' })` published whose staging name was not removed (the unlink failed, or
- * the process ended between the link and the unlink): the file has two links, and every contained read refuses it.
- * Removes that staging name — only a name of the staging pattern, in the same directory, linked to the very same file.
- * Whatever is at that name is first moved to a fresh staging name nobody else knows, and looked at there: only the
- * very file is removed; anything else is put back under its name (or, if that name was taken meanwhile, left under the
- * fresh one, where the next repair finds it if it is the file's).
- * Returns 'single' when the file has a single link (now), 'changed' when it is not a regular file or not `expect`
- * (the identity `writeContained` returned, when given), and 'linked' when a second link stays.
- */
-export function unlinkStagingTwin(root, segments, { expect } = {}) {
-  if (!Array.isArray(segments) || segments.length === 0) {
-    throw coded('BAD_SEGMENT', '경로 세그먼트가 비어 있습니다.');
-  }
-  for (const segment of segments) assertSafeSegment(segment);
-  const dirSegments = segments.slice(0, -1);
-  const ancestors = walkAncestors(root, dirSegments);
-  const dir = dirSegments.length === 0 ? root : path.join(root, ...dirSegments);
-  const name = segments[segments.length - 1];
-  const destPath = path.join(dir, name);
-  const dest = lstatExact(destPath);
-  if (dest.isSymbolicLink() || !dest.isFile()) return 'changed';
-  if (expect && (dest.dev !== expect.dev || dest.ino !== expect.ino)) return 'changed';
-  const same = (st) => !st.isSymbolicLink() && st.isFile() && st.dev === dest.dev && st.ino === dest.ino;
-  if (dest.nlink === 1) return 'single';
-  if (dest.nlink !== 2) return 'linked';
-  // uniqueTmpPath's names for this file: `.<name>.<pid>.<ms>.<hex>.tmp`.
-  const prefix = `.${name}.`;
-  const twins = fs.readdirSync(dir).filter((entry) => entry.startsWith(prefix) && /^\d+\.\d+\.[0-9a-f]*\.tmp$/.test(entry.slice(prefix.length)))
-    .filter((entry) => {
-      try { return same(lstatExact(path.join(dir, entry))); } catch { return false; }
-    });
-  if (twins.length !== 1) return 'linked';
-  reinspectAncestors(ancestors);
-  const twinPath = path.join(dir, twins[0]);
-  const aside = uniqueTmpPath(dir, name);
-  try { fs.renameSync(twinPath, aside); } catch { return 'linked'; }
-  let moved;
-  try { moved = lstatExact(aside); } catch { return 'linked'; }
-  if (!same(moved)) {
-    // Not the file's (the name changed hands between the look and the move): back under its name, never over another.
-    try { fs.linkSync(aside, twinPath); fs.unlinkSync(aside); } catch { /* left under the fresh name */ }
-    return 'linked';
-  }
-  try { fs.unlinkSync(aside); } catch { return 'linked'; }
-  const after = lstatExact(destPath);
-  return same(after) && after.nlink === 1 ? 'single' : 'linked';
 }
