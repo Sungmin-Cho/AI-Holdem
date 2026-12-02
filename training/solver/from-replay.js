@@ -356,7 +356,7 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null) {
         if (action.playerId !== pid) continue;
         seen.push({ action: action.action, board: action.board.map((card) => cardInt(card)), potTotal: action.potTotal, callAmount: action.callAmount, amount: action.amount });
       }
-      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen);
+      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen, { memo: true });
       if (!narrowed) return refuse('evidence');
       ranges.push(narrowed);
     }
@@ -433,28 +433,41 @@ function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null) {
  * it (judged with the lightest tree). `chartOf` is read to build the ranges
  * the check needs; no range leaves this function. The hand's chips are
  * replayed once for the whole list (`trace.replays` counts, for the tests);
- * each eligible decision still builds its tree here, which the hand records
- * the replay library serves (256 KiB at most) keep to tens of milliseconds,
- * about 130 ms measured on a hand at that limit.
+ * each eligible decision still builds its tree here. On a hand at the replay
+ * library's size limit (256 KiB) the whole list took about 125 ms (#360), so a
+ * caller that must stay responsive takes the rows one at a time from
+ * `replayDecisionRows` (the first row carries the hand's one replay, every
+ * other one at most one decision's tree).
  */
-export function replayDecisions(replay, chartOf, { trace = null } = {}) {
-  if (!isObject(replay) || !Array.isArray(replay.actions)) return [];
-  const rows = [];
+export function replayDecisions(replay, chartOf, options) {
+  return [...replayDecisionRows(replay, chartOf, options)];
+}
+
+/** The rows of `replayDecisions`, one at a time. */
+export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
+  if (!isObject(replay) || !Array.isArray(replay.actions)) return;
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
   // The longest prefix that can be cut at all (a damaged last row does not cost the rows before it their one replay).
+  // `replayPrefix` refuses a decision id the host used more than once, or a row of no street: those are passed over
+  // here without its scan of the whole hand, so a hand of many such rows still reaches its first row in one pass.
+  const uses = new Map();
+  for (const action of host) uses.set(action.decisionId, (uses.get(action.decisionId) ?? 0) + 1);
   let last = null;
-  for (let k = host.length - 1; k >= 0 && !last; k -= 1) last = replayPrefix(replay, host[k].decisionId);
+  for (let k = host.length - 1; k >= 0 && !last; k -= 1) {
+    if (uses.get(host[k].decisionId) !== 1 || !STREETS.includes(host[k].street)) continue;
+    last = replayPrefix(replay, host[k].decisionId);
+  }
   if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace) });
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
-    let result;
-    try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { result = refuse('evidence'); }
-    rows.push({ decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
-      eligible: result.eligible, reason: result.eligible ? null : result.reason });
+    // A decision id the host used more than once is refused as replayPrefix would refuse it, without its scan.
+    let result = refuse('evidence');
+    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { /* refused */ }
+    yield { decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
+      eligible: result.eligible, reason: result.eligible ? null : result.reason };
   }
-  return rows;
 }
 
 /**

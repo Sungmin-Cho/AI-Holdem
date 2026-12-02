@@ -1,6 +1,7 @@
 // A solver spot from one of the host's played decisions (training/solver/from-replay.js). Every hand is played by the
 // engine and read back through the replay library; a few refusals are provoked by editing a copy of a real record.
 import { test } from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { cardInt } from '../shared/poker-eval.js';
@@ -577,6 +578,23 @@ test('a random record with one action dropped, repeated or out of turn does not 
   assert.ok(dropped > 300 && repeated > 300 && swapped > 200, `${dropped} ${repeated} ${swapped}`);
 });
 
+test('#360: rows sharing one decision id are refused without a scan of the hand each', async (t) => {
+  const { replays } = await play(t, { hands: [SRP] });
+  const damaged = structuredClone(replays[0]);
+  const plain = replayDecisions(damaged, chartOf);
+  for (let k = 0; k < 100; k += 1) damaged.actions.push({ playerId: 'user', action: 'check', street: 'river', decisionId: 'd-1-river-dup' });
+  let reads = 0;
+  damaged.actions = new Proxy(damaged.actions, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1; return Reflect.get(target, key, receiver); } });
+  const rows = replayDecisions(damaged, chartOf);
+  // The rows before them are listed as before; each of the hundred is refused for its record.
+  assert.deepEqual(rows.slice(0, plain.length), plain);
+  assert.equal(rows.length, plain.length + 100);
+  assert.ok(rows.slice(plain.length).every((row) => row.eligible === false && row.reason === 'evidence'));
+  // A scan of the hand per damaged row was about 100 x 110 reads; what is left is the hand's few real decisions.
+  const n = damaged.actions.length;
+  assert.ok(reads < (plain.length + 4) * n, `${reads} reads of a hand of ${n} actions`);
+});
+
 test('a random record whose rows contradict themselves does not replay, whichever row and field', () => {
   const records = randomHands('replay-chips-fields', 60).filter((record) => record.actions.length >= 3);
   let edits = 0;
@@ -610,6 +628,55 @@ test('a random record whose rows contradict themselves does not replay, whicheve
   assert.ok(edits > 5000, String(edits));
 });
 
+test('#360: the actions of one street share its strength table, however many raises the street took', () => {
+  // A raise war on the turn rebuilt the turn's strength table for every raise (about 2 ms each), and the river
+  // decision after it reweighted both ranges through all of them: most of a long hand's list. The table is a
+  // function of the board alone, so one per board serves every action on it; forty actions now cost about one.
+  const range = Object.fromEntries(['AA', 'KK', 'QQ', 'JJ', 'TT', '99', '88', 'AKs', 'AKo', 'AQs', 'KQs', 'JTs', 'T9s', '98s', '76s', 'A5s'].map((cls) => [cls, 1]));
+  const board = [12, 25, 38, 5];
+  const raise = (k) => ({ action: 'raise', board, potTotal: 300 + 200 * k, callAmount: k ? 100 : 0, amount: 100 + 100 * k });
+  const one = [raise(0)];
+  const many = Array.from({ length: 40 }, (_, k) => raise(k));
+  const median = (actions) => {
+    const runs = [];
+    // As the lab's callers ask for it (their boards are arrays they built).
+    for (let k = 0; k < 7; k += 1) { const started = performance.now(); assert.ok(reweightRange(range, actions, { memo: true })); runs.push(performance.now() - started); }
+    return runs.sort((a, b) => a - b)[3];
+  };
+  median(many);
+  const [single, forty] = [median(one), median(many)];
+  // 40 times the single action before; about once now. Eight leaves room for a slow shared runner.
+  assert.ok(forty < 8 * single, `forty actions took ${forty.toFixed(2)} ms, one took ${single.toFixed(2)} ms`);
+});
+
+test('#360: a board whose iterator gives other cards than its indices is not served the table built for those indices', () => {
+  const range = Object.fromEntries(['AA', 'KK', 'QQ', 'JJ', 'TT', 'AKs', 'AQs', 'KQs', 'JTs', '98s'].map((cls) => [cls, 1]));
+  const raise = (board) => ({ action: 'raise', board, potTotal: 300, callAmount: 0, amount: 200 });
+  const memo = { memo: true };
+  const odd = [48, 49, 12];
+  odd[Symbol.iterator] = function* cards() { yield 45; yield 46; yield 13; };
+  // Alone, the odd board's table is built from it as it always was (its iterator's cards count): not the indices' table.
+  assert.notDeepEqual(reweightRange(range, [raise(odd)], memo), reweightRange(range, [raise([48, 49, 12])], memo));
+  // After a board of the same indices, it still gets its own table, not the one kept for those indices.
+  const twin = [48, 49, 12];
+  twin[Symbol.iterator] = odd[Symbol.iterator];
+  const mixed = reweightRange(range, [raise([48, 49, 12]), raise(odd)], memo);
+  assert.notDeepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])], memo), 'the odd board was served the kept table');
+  assert.deepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise(twin)], memo));
+  // The table is kept only when the caller asks (the lab's own callers, whose boards are arrays they built): any other
+  // caller is served as before, whatever its boards are — here one whose own `map` (what the draw reader calls) gives
+  // other cards than its indices, which the iterator check alone does not see.
+  const mapped = [48, 49, 12];
+  Object.defineProperty(mapped, 'map', { value(fn) { return [45, 46, 13].map(fn); } });
+  const plainTwice = reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])]);
+  assert.notDeepEqual(reweightRange(range, [raise([48, 49, 12]), raise(mapped)]), plainTwice, 'a caller that did not ask was served the kept table');
+  assert.deepEqual(reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])], memo), plainTwice, 'the kept table is the table');
+  // Asked for is `true` itself: another truthy value is not an ask.
+  for (const value of ['false', 1, {}]) {
+    assert.notDeepEqual(reweightRange(range, [raise([48, 49, 12]), raise(mapped)], { memo: value }), plainTwice, `memo: ${JSON.stringify(value)} was taken as an ask`);
+  }
+});
+
 test('listing the decisions of a long hand replays it once', async (t) => {
   // Deep stacks and minimum raises back and forth on the turn: a legal hand with far more decisions than the model follows.
   const raises = (first, count) => Array.from({ length: count }, (_, k) => ['raise', first + 100 * k]);
@@ -637,6 +704,14 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   for (let k = 0; k < 5; k += 1) decisionsOf(replay);
   const each = (performance.now() - started) / 5;
   // The count above is the claim. The time is a coarse guard against the quadratic replay coming back (it was seconds
-  // on a hand like this), loose enough for a slow shared runner: 27 ms on the author's machine, 300 ms on CI Windows.
+  // on a hand like this), loose enough for a slow shared runner: tens of ms on the author's machine, 300 ms on CI Windows.
   assert.ok(each < 2000, `one listing took ${each.toFixed(1)} ms`);
+});
+
+test('#360: the replay listing and the presets ask for one strength table per board (the opt-in is theirs to make)', () => {
+  for (const file of ['../training/solver/from-replay.js', '../training/solver/presets.js']) {
+    const calls = fs.readFileSync(new URL(file, import.meta.url), 'utf8').split('\n').filter((line) => line.includes('reweightRange('));
+    assert.ok(calls.length > 0, file);
+    for (const line of calls) assert.match(line, /\{ memo: true \}\)/, `${file}: ${line.trim()}`);
+  }
 });

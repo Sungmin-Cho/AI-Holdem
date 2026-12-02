@@ -11,6 +11,7 @@ import { chartForKey } from '../training/ranges/charts-v3.js';
 import { quantizeHand, UNITS } from '../training/ranges/charts-v3.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { replayDecisions } from '../training/solver/from-replay.js';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
 
 // The lab keeps nothing in the event loop: its worker and its timers are unref'd, because in the study service the
@@ -451,6 +452,72 @@ test('a played hand: its decisions are listed without touching the store, and a 
   assert.equal(bare.service.presets().replay, false);
   assert.equal(await codeOf(bare.service.hand({ gameId: game.gameId, handNo: 1 })), 'NOT_FOUND');
   assert.equal(await codeOf(bare.service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: 'd' }, () => {})), 'NOT_FOUND');
+});
+
+test('#360: a hand\'s decisions are listed one at a time, and whatever else the listener has to do gets a turn between two', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  const readHand = async () => ({ replay: game.replays[0] });
+  // Each turn the listing gives away is held until the test lets it go, and another request is answered meanwhile.
+  const turns = [];
+  let service;
+  // How many chart reads were made by each turn given away: a row's own work is done before its turn, not all at once.
+  const reads = [];
+  const readsAtTurn = [];
+  const chart = (spotKey) => { reads.push(spotKey); return labChart(spotKey); };
+  const yieldTurn = () => new Promise((resolve) => { readsAtTurn.push(reads.length); turns.push(resolve); });
+  ({ service } = lab(t, { store, readHand, yieldTurn, chart }));
+  // Each wait for a turn is bounded, and a listing that fails ends it (its failure is then what the test reports).
+  const nextTurn = async (done) => {
+    const deadline = Date.now() + 20_000;
+    while (turns.length === 0 && !done()) {
+      assert.ok(Date.now() < deadline, 'no turn was given away');
+      await new Promise((resolve) => { setImmediate(resolve); });
+    }
+  };
+  let listed = null;
+  let failed = null;
+  const listing = service.hand({ gameId: game.gameId, handNo: 1 }).then((answer) => { listed = answer; }, (error) => { failed = error; });
+  const answered = [];
+  for (let k = 0; ; k += 1) {
+    await nextTurn(() => listed !== null || failed !== null);
+    if (failed) throw failed;
+    if (listed !== null) break;
+    assert.ok(k < 10, 'the listing gives a turn per decision');
+    answered.push((await service.gate()).locked);
+    turns.shift()();
+  }
+  await listing;
+  assert.deepEqual(answered, [false, false, false], 'three decisions, and a request answered after each');
+  // The flop row (not solvable) reads no chart; the turn row's ranges are read after the first turn, not before it.
+  assert.equal(readsAtTurn[0], 0, `${readsAtTurn[0]} chart reads before the first turn`);
+  assert.ok(readsAtTurn[1] > 0, 'the turn row read its charts');
+  assert.deepEqual(listed.decisions, replayDecisions(game.replays[0], labChart), 'the same rows as the list made at once');
+  // Closing the lab while a list is under way ends it with the lab's own refusal.
+  let lateDone = false;
+  const late = service.hand({ gameId: game.gameId, handNo: 1 });
+  late.then(() => { lateDone = true; }, () => { lateDone = true; });
+  await nextTurn(() => lateDone);
+  assert.equal(lateDone, false, 'the second listing ended before its first turn');
+  await service.dispose();
+  turns.shift()();
+  // Bounded: a listing that went on after the close would wait for a turn nobody gives.
+  assert.equal(await Promise.race([codeOf(late), sleep(5_000).then(() => 'still listing')]), 'LAB_NOT_FOUND');
+});
+
+test('#360: a listing whose turn fails after its first row answers with that failure, never with the rows made so far', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  let given = 0;
+  const yieldTurn = async () => { given += 1; if (given === 2) throw Object.assign(new Error('the listener went away'), { code: 'SOME_TURN_FAILURE' }); };
+  const { service } = lab(t, { store, readHand: async () => ({ replay: game.replays[0] }), yieldTurn });
+  assert.equal(await codeOf(service.hand({ gameId: game.gameId, handNo: 1 })), 'SOME_TURN_FAILURE');
+  assert.equal(given, 2);
 });
 
 test('the service proves it still owns its store before content leaves', async (t) => {

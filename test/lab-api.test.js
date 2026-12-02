@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
+import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
+import { presetSpot } from '../training/solver/presets.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 
@@ -145,6 +147,36 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
   fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), '{broken');
   const busy = await call('POST', '/api/lab/node', { solveId: a.solveId, path: [] });
   assert.deepEqual([busy.status, busy.code], [409, 'STUDY_BUSY']);
+});
+
+test('#359: a deal whose draw finds no decision is a 409 LAB_NO_QUESTION over HTTP, records nothing, and leaves the solve readable', async (t) => {
+  // A spot with no chips behind: the river is checked down to the showdown with nobody to decide, so the real worker's
+  // draw runs out of tries. The presets never make one; the lab service's preset seam does.
+  const storeDir = createOwnedTempDir('lab-api');
+  // The service's clock is the test's: past both record intervals, any release would write both files again.
+  const clock = { ms: Date.now() };
+  const labService = createLabService({ storeDir, now: () => clock.ms,
+    preset: (input, chartOf) => { const made = presetSpot(input, chartOf); return { ...made, spec: { ...made.spec, stack: 0 } }; } });
+  const { call, solved } = await serve(t, { storeDir, labService });
+  const spot = await call('POST', '/api/lab/spot', RIVER);
+  assert.equal(spot.status, 200);
+  const done = await solved(spot.spotId);
+  assert.deepEqual([done.state, done.decisions], ['done', 0]);
+  const files = ['grid-exposure-log.json', 'grid-exposures.json'].map((name) => path.join(storeDir, '.training', name));
+  const read = () => files.map((file) => fs.readFileSync(file));
+  clock.ms += LAB_LIMITS.ledgerEveryMs + LAB_LIMITS.recentEveryMs + 1000;
+  const recorded = read();
+  for (const side of [0, 1]) {
+    const deal = await call('POST', '/api/lab/deal', { solveId: done.solveId, side });
+    assert.deepEqual([deal.status, deal.ok, deal.code, deal.question], [409, false, 'LAB_NO_QUESTION', undefined], `side ${side}`);
+  }
+  assert.deepEqual(read(), recorded, 'a refused deal released nothing, so it recorded nothing');
+  // The control: a release at the same moment does write both.
+  const node = await call('POST', '/api/lab/node', { solveId: done.solveId, path: [], revision: done.revision });
+  assert.deepEqual([node.status, node.node.kind], [200, 'showdown']);
+  const after = read();
+  assert.notDeepEqual(after[0], recorded[0], 'the node read recorded a ledger row');
+  assert.notDeepEqual(after[1], recorded[1], 'the node read refreshed the recent views');
 });
 
 test('played hands over HTTP: the list, a refusal as an ordinary answer, and a spot', async (t) => {
