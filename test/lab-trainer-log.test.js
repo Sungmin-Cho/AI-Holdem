@@ -713,45 +713,134 @@ test('#363 t10: a failed write whose staging name cannot be removed, and whose d
   assert.deepEqual(fs.readdirSync(dir), [], 'the new directory is left alone');
 });
 
-test('#363 t10: a failed write whose staging name cannot be removed empties the staged file right after looking at its name, and nothing it has not just looked at', () => {
-  // Removing the staging name fails (the name stays). If the clean-up looks at the staged file's descriptor, the file is
-  // moved aside right then: a file moved away is never emptied, and the emptying follows right after the look at the
-  // name. (A move inside the emptying call itself is the stated limit: a change between a check and the very next call.)
-  const dir = root();
-  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
-  const aside = path.join(dir, 'aside.part');
+// A refused write whose staging name cannot be removed (every removal of it fails), with `during` called on each
+// look the clean-up makes — the descriptor's stat, a name's lstat — once the removal has failed. Returns what was seen.
+function refusedWithUnremovableName(dir, { during = () => {}, lstatAs = null, onFailedRemoval = () => {} } = {}) {
   let stagingFd = null;
-  let failed = false;
-  let moved = null;
+  let staging = null;
+  let failed = 0;
   const events = [];
-  const unmovable = (fd) => {
-    if (failed && moved === null && fd === stagingFd) {
-      const name = fs.readdirSync(dir).map((entry) => path.join(dir, entry)).find(isStaging);
-      if (name) { moved = fs.readFileSync(name); fs.renameSync(name, aside); }
-    }
-  };
   assert.throws(() => patched({
     openSync: (real) => (target, flags, ...rest) => {
       const fd = real(target, flags, ...rest);
-      if (isStaging(target) && typeof flags === 'number' && (flags & fs.constants.O_CREAT)) stagingFd = fd;
+      if (isStaging(target) && typeof flags === 'number' && (flags & fs.constants.O_CREAT)) { stagingFd = fd; staging = target; }
       return fd;
     },
     unlinkSync: (real) => (target) => {
-      if (!failed && isStaging(target)) { failed = true; throw Object.assign(new Error('removal failed'), { code: 'EPERM' }); }
+      if (target === staging) {
+        failed += 1;
+        events.push('unlink staging name');
+        if (failed === 1) onFailedRemoval(staging);
+        throw Object.assign(new Error('removal failed'), { code: 'EPERM' });
+      }
       return real(target);
     },
-    fstatSync: (real) => (fd, ...rest) => { if (failed) { events.push(fd === stagingFd ? 'fstat staged' : 'fstat'); unmovable(fd); } return real(fd, ...rest); },
-    lstatSync: (real) => (target, ...rest) => { if (failed) events.push(isStaging(target) ? 'lstat staging name' : 'lstat'); return real(target, ...rest); },
+    fstatSync: (real) => (fd, ...rest) => {
+      if (failed) { events.push(fd === stagingFd ? 'fstat staged' : 'fstat'); if (fd === stagingFd) during('fstat', staging); }
+      return real(fd, ...rest);
+    },
+    lstatSync: (real) => (target, ...rest) => {
+      if (failed) { events.push(target === staging ? 'lstat staging name' : 'lstat'); during('lstat', staging, target); }
+      const st = real(target, ...rest);
+      return lstatAs && target === staging ? lstatAs(st) : st;
+    },
     ftruncateSync: (real) => (fd, ...rest) => { if (failed) events.push(fd === stagingFd ? 'truncate staged' : 'truncate'); return real(fd, ...rest); },
   }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', beforePublish: () => { throw Object.assign(new Error('refused'), { code: 'REFUSED' }); } })),
   (error) => error.code === 'REFUSED');
-  assert.equal(failed, true, 'the removal failed');
-  if (moved !== null) assert.ok(fs.readFileSync(aside).equals(moved), 'the moved file is whole');
-  const truncated = events.indexOf('truncate staged');
-  if (truncated >= 0) assert.equal(events[truncated - 1], 'lstat staging name', `emptied right after looking at the name: ${events.join(' → ')}`);
-  // (Either way, a staged file is left at most once: emptied in place, or moved and whole.)
-  const left = fs.readdirSync(dir).map((entry) => path.join(dir, entry)).filter(isStaging);
-  assert.ok(left.every((name) => fs.statSync(name).size === 0), 'a staged file left under its name is empty');
+  return { staging, failed, events };
+}
+
+test('#363 t10: a failed write whose staging name cannot be removed empties the staged file right after looking at its name, and nothing it has not just looked at', () => {
+  // Every removal of the staging name fails (the name stays). If the clean-up looks at the staged file's descriptor,
+  // the file is moved aside right then: one outcome or the other, never a moved file emptied — moved and whole, or
+  // emptied in place right after a look at the name. (A move inside the emptying call itself is the stated limit.)
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const aside = path.join(dir, 'aside.part');
+  let moved = null;
+  const seen = refusedWithUnremovableName(dir, { during: (kind, staging) => {
+    if (kind === 'fstat' && moved === null && fs.existsSync(staging)) { moved = fs.readFileSync(staging); fs.renameSync(staging, aside); }
+  } });
+  assert.ok(seen.failed >= 1, 'the removal failed');
+  const truncations = seen.events.filter((event) => event === 'truncate staged').length;
+  if (moved !== null) {
+    assert.ok(fs.readFileSync(aside).equals(moved) && moved.length > 0, 'the moved file is whole');
+    assert.equal(truncations, 0, `nothing emptied: ${seen.events.join(' → ')}`);
+    assert.equal(fs.existsSync(seen.staging), false);
+  } else {
+    assert.equal(truncations, 1, `emptied once: ${seen.events.join(' → ')}`);
+    const at = seen.events.indexOf('truncate staged');
+    assert.equal(seen.events[at - 1], 'lstat staging name', `emptied right after looking at the name: ${seen.events.join(' → ')}`);
+    assert.equal(fs.statSync(seen.staging).size, 0, 'the staged file under its name is empty');
+  }
+});
+
+test('#363 t11: a failed write whose directory is put back, with the staged file moved inside it, while the descriptor is looked at leaves the moved file whole', (t) => {
+  // (Renaming a directory while a file inside it is open is not something Windows allows.)
+  if (process.platform === 'win32') { t.skip('a directory with an open file inside cannot be renamed on Windows'); return; }
+  // The removal fails and the directory is swapped right then; while the clean-up looks at the descriptor, the
+  // original directory is put back and the staged file moved aside inside it.
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const asideDir = `${dir}-aside`;
+  const asideFile = path.join(dir, 'aside.part');
+  let moved = null;
+  const seen = refusedWithUnremovableName(dir, {
+    onFailedRemoval: () => { fs.renameSync(dir, asideDir); fs.mkdirSync(dir); },
+    during: (kind, staging) => {
+      if (kind !== 'fstat' || moved !== null) return;
+      fs.rmdirSync(dir);
+      fs.renameSync(asideDir, dir);
+      moved = fs.readFileSync(staging);
+      fs.renameSync(staging, asideFile);
+    },
+  });
+  assert.ok(seen.failed >= 1, 'the removal failed');
+  assert.ok(moved && moved.length > 0, `the directory was put back and the file moved: ${seen.events.join(' → ')}`);
+  assert.ok(fs.readFileSync(asideFile).equals(moved), 'the moved file is whole');
+});
+
+test('#363 t11: a failed write whose staged file has a second name keeps it whole, even when a name lookup reports one link', () => {
+  // The removal fails, and a second name (a backup's link) is made to the staged file right then; the lookup of the
+  // staging name reports one link (as a lookup may on some systems), the descriptor two.
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const backup = path.join(dir, 'backup.part');
+  let linked = null;
+  const seen = refusedWithUnremovableName(dir, {
+    onFailedRemoval: (staging) => { fs.linkSync(staging, backup); linked = fs.readFileSync(backup); },
+    lstatAs: (st) => { const one = Object.create(st); Object.defineProperty(one, 'nlink', { value: typeof st.nlink === 'bigint' ? 1n : 1 }); return one; },
+  });
+  assert.ok(seen.failed >= 1 && linked && linked.length > 0, 'the removal failed and the second name was made');
+  assert.ok(fs.readFileSync(backup).equals(linked), `the second name keeps its bytes: ${seen.events.join(' → ')}`);
+  assert.equal(seen.events.includes('truncate staged'), false);
+});
+
+test('#363 t11: a record read short by its last look (the file cut short for a moment) is not taken for what was first read', () => {
+  // The first read finds an empty, corrupt record (kept aside); before the last look a record of other bytes is put
+  // in place, and the last look's read of it ends at once (as if the file were cut short right then and put back).
+  const dir = root();
+  fs.writeFileSync(file(dir), '');
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  let armed = false;
+  let cut = false;
+  const readSync = (real) => (fd, buffer, offset, length, position) => {
+    if (armed && !cut) {
+      try {
+        const open = fs.fstatSync(fd, { bigint: true });
+        const named = fs.lstatSync(file(dir), { bigint: true });
+        if (open.dev === named.dev && open.ino === named.ino) { cut = true; return 0; }
+      } catch { /* not the record */ }
+    }
+    return real(fd, buffer, offset, length, position);
+  };
+  assert.throws(() => patched({ readSync }, () => appendTrainerRow(dir, row(), { at: '2026-12-01T10:00:00.000Z', beforePublish: () => {
+    fs.writeFileSync(path.join(dir, 'restore.part'), newer);
+    fs.renameSync(path.join(dir, 'restore.part'), file(dir));
+    armed = true;
+  } })), (error) => error.code === 'TRAINER_CHANGED');
+  assert.equal(cut, true, 'the last look\'s read was cut short');
+  assert.ok(fs.readFileSync(file(dir)).equals(newer), 'the record put in place is left as it is');
 });
 
 test('#363 t7: the record\'s name is looked at the second time while the file read is still open; a failed write removes its staging name while the staged file is still open', () => {

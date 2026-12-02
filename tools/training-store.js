@@ -376,7 +376,8 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
  * passed to another file), and only if the name is still that file's in an unchanged directory. If it was not removed,
  * the file is emptied only on a new look: its directory swapped (through the descriptor, if it has one link), or its
  * name still its own with one link — never a file that has another name, nor one that someone else moved or renamed
- * over in an unchanged directory. Each removal or emptying follows right after the look it is taken on.
+ * over in an unchanged directory. Each removal or emptying follows right after the look it is taken on (the looks and
+ * the emptying are separate calls: a change that lands once those looks have begun is not seen).
  */
 export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
@@ -403,14 +404,17 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     fd = undefined;
   };
   // A write that failed. The staged file stays open throughout (so that its identity cannot pass to another file), and
-  // each step that removes or empties is taken on a look made right before it — the ancestors, then the staging name —
-  // never on a look made before an earlier step:
+  // each step that removes or empties is taken on looks made right before it, never on a look made before an earlier
+  // step:
   // - the directory unchanged and the name still the staged file's → the name is removed;
-  // - not removed, and a new look finds the directory swapped (its name can no longer be reached, as on main) → the
-  //   file is emptied through its descriptor if that has one link, looked at right before;
-  // - not removed, and a new look finds the name still the staged file's with one link → emptied right after that look;
+  // - not removed: the descriptor's own link count first (a name lookup may report a made-up count on some systems),
+  //   then a new look at where the file is, and the emptying right after it — when the descriptor has one link and
+  //   either the directory has been swapped (its name can no longer be reached, as on main) or the name is still the
+  //   staged file's with one link;
   // - anything else (in an unchanged directory, a name that someone else moved, renamed over or removed; another name;
   //   a look that cannot tell) → closed untouched.
+  // (The looks and the emptying are separate calls: a change that lands once the looks it is decided on have begun —
+  // a second name, a move, a directory put back — and before the emptying is not seen.)
   const lookAtStaging = () => {
     try { reinspectAncestors(ancestors); } catch (error) {
       // (A directory that is not the one written in — replaced, moved away, no longer a directory — is a swap; a look
@@ -430,11 +434,10 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     let removed = false;
     if (lookAtStaging().ours) { try { fs.unlinkSync(tmpPath); removed = true; } catch { /* looked at again below */ } }
     if (!removed) {
-      const look = lookAtStaging();
-      let empty = false;
-      if (look.swapped) { try { empty = fstatExact(fd).nlink === 1; } catch { /* left as it is */ } }
-      else if (look.ours) empty = look.alone;
-      if (empty) {
+      let alone = false;
+      try { alone = fstatExact(fd).nlink === 1; } catch { /* left as it is */ }
+      const look = alone ? lookAtStaging() : null;
+      if (look && (look.swapped || (look.ours && look.alone))) {
         try { fs.ftruncateSync(fd, 0); } catch { /* best-effort neutralize */ }
         try { fs.fsyncSync(fd); } catch { /* fsync may be the injected failure */ }
       }

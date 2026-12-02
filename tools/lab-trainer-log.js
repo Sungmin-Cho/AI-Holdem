@@ -160,7 +160,9 @@ function lastLook(root, current, limits) {
     throw changed('the record changed while the row was being added', error);
   }
   if (afterError) throw changed('the record could not be looked at again', afterError);
-  if (!before || !after || !sameFile(before, now.stat) || !sameFile(after, now.stat) || after.nlink !== 1 || !now.bytes.equals(current.bytes)) {
+  // (All of the file is read: a read that ends before its size — the file cut short for a moment — compares nothing.)
+  if (!before || !after || !sameFile(before, now.stat) || !sameFile(after, now.stat) || after.nlink !== 1 || now.bytes.length !== now.stat.size
+    || !now.bytes.equals(current.bytes)) {
     throw changed('the record changed while the row was being added');
   }
 }
