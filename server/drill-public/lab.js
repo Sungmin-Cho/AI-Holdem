@@ -5,7 +5,7 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  LAB_NOTHING_SOLVED_KO, LAB_NOTHING_SOLVED_LOST_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_STALLED_LOST_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel } from './lab-format.js';
 
@@ -94,9 +94,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // An answer that restricts the page further (a measurement run is open, the drill cannot be read, the gate says
   // "locked") takes effect even after the authorization was refused: the content has to come off all the same.
-  // ("Locked" as a successful answer is the gate's alone: on any other route such an answer is nothing of the kind.)
+  // (A restricting code counts on a failure only; "locked" as a successful answer is the gate's alone: on any other
+  // route, or on a success, such an answer is nothing of the kind.)
   const GATE = '/api/lab/gate';
-  const restricts = (answer, route) => hidesContent(answer?.code) || (route === GATE && answer?.ok === true && answer.locked === true);
+  const restricts = (answer, route) => (answer?.ok === false && hidesContent(answer.code)) || (route === GATE && answer?.ok === true && answer.locked === true);
   // An answer as its caller uses it, looked at once more in the caller's own turn (the keepalive can be refused
   // between the answer's arrival and this turn): after the page was left nothing is used, and after a refused
   // authorization nothing but a restriction is.
@@ -199,7 +200,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
     return enqueue(async () => {
       try {
-        if (!premise()) return;
+        // Looked at again in its turn: an authorization refused while it waited leaves what is on screen as it is.
+        if (!premise() || authLost()) return;
         Object.assign(state, { retry: null, error: null });
         await run();
       } finally { state.busy = false; }
@@ -426,9 +428,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!valid()) return null;
     state.retryContent = null;
     if (!state.stalled) state.readError = null;
-    // Put on screen in this very turn, the one in which it was found usable and still wanted: nothing (a refused
-    // keepalive, another tab, the page closing) can come in between.
+    // Put on screen in this very turn, the one in which it was found usable and still wanted, and painted in it too:
+    // nothing (a refused keepalive, another tab, the page closing) can come in between, and a refusal heard later
+    // never paints it first.
     install(answer);
+    emit();
     return answer;
   }
   // A selection: of those still waiting in the queue only the last one is made.
@@ -568,7 +572,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Builds and solves the spot of one played decision, then compares what the host did with the solution. */
   function pick(decisionId, tree = 'standard') {
     const hand = state.hand;
-    if (!hand || state.busy) return Promise.resolve();
+    // (After a refused authorization the row keeps what it said: nothing can be asked.)
+    if (!hand || state.busy || authLost()) return Promise.resolve();
     // The row being tried is marked as such; the row whose spot is on screen stays the current one until it is replaced.
     Object.assign(hand, { attempt: decisionId, refusedAt: null, refused: null });
     return change(() => state.hand === hand, async () => {
@@ -1258,8 +1263,9 @@ export function mountLab({ doc = document, location = window.location, history =
     const unread = solve?.state === 'done' && (solve.iteration ?? 0) < 1;
     $('solve-panel').hidden = !solve && !state.occupied;
     $('solve-line').textContent = solve ? solveLine(solve) : '';
-    $('solve-note').textContent = solve ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
+    $('solve-note').textContent = solve ? (unread ? (asking ? LAB_NOTHING_SOLVED_KO : LAB_NOTHING_SOLVED_LOST_KO) : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = solve?.state !== 'running';
+    $('solve-stop').disabled = !asking;
     $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= (state.presets?.limits?.maxIterations ?? 1000);
     $('solve-more').disabled = state.busy || !asking;
     $('solve-recheck').hidden = !state.stalled || !asking;
@@ -1278,7 +1284,7 @@ export function mountLab({ doc = document, location = window.location, history =
           const row = decisionRow(raw, state.hand.bigBlind);
           const item = el('li');
           const b = button(row.text, () => controller.pick(row.decisionId, form.tree.value || 'standard'), 'ui-btn ui-btn--ghost');
-          b.disabled = !row.eligible || state.busy;
+          b.disabled = !row.eligible || state.busy || !asking;
           // The current row is the one whose spot is on screen, not the one being tried.
           const origin = state.spot?.origin;
           if (origin && origin.gameId === state.hand.gameId && origin.handNo === state.hand.handNo && origin.decisionId === row.decisionId) b.setAttribute('aria-current', 'true');
@@ -1329,7 +1335,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (state.mode === 'trainer' && !state.spot.hero) {
       const question = state.question;
       if (!question) {
-        const waiting = unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? (asking ? LAB_STALLED_KO : LAB_STALLED_LOST_KO) : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
+        const waiting = unread ? (asking ? LAB_NOTHING_SOLVED_KO : LAB_NOTHING_SOLVED_LOST_KO) : state.stalled ? (asking ? LAB_STALLED_KO : LAB_STALLED_LOST_KO) : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
         if (waiting) lab.append(el('p', waiting, 'ui-muted'));
         return;
       }
@@ -1341,7 +1347,7 @@ export function mountLab({ doc = document, location = window.location, history =
       card.append(table, el('p', question.history.length ? historyLine(question.history, state.spot.context.positions) : '첫 행동입니다.'),
         el('p', `팟 ${bb(question.node.pot)}BB${question.node.toCall > 0 ? ` · 콜 ${bb(question.node.toCall)}BB` : ''}`));
       const choices = el('div', null, 'lab-choices');
-      question.node.actions.forEach((action, a) => { const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary'); b.disabled = Boolean(state.feedback) || state.grading; choices.append(b); });
+      question.node.actions.forEach((action, a) => { const b = button(actionLabel(action, question.node), () => controller.answer(a), 'ui-btn ui-btn--secondary'); b.disabled = Boolean(state.feedback) || state.grading || !asking; choices.append(b); });
       card.append(choices);
       lab.append(card);
       if (state.feedback) {
@@ -1349,7 +1355,9 @@ export function mountLab({ doc = document, location = window.location, history =
         const node = el('div', null, 'lab-node');
         renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,
           select: (cls) => controller.selectFeedback(cls), key: 'feedback' });
-        lab.append(node, button('다음 문제', () => controller.deal(), 'ui-btn ui-btn--primary'), el('p', sessionSummary(state.results), 'ui-caption'),
+        const next = button('다음 문제', () => controller.deal(), 'ui-btn ui-btn--primary');
+        next.disabled = !asking;
+        lab.append(node, next, el('p', sessionSummary(state.results), 'ui-caption'),
           el('p', LAB_SAMPLING_KO, 'ui-caption'));
       }
       return;
