@@ -4,9 +4,10 @@
 // it without a document does nothing.
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
-import { EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows,
-  bb, cellBackground, decisionRow, gradeView, hidesContent, historyLine, labError, lineLabel, matrixModel, parseBoard, pct, potTypeLabel, readLabEntry,
-  reasonText, retryable, serviceLost, sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel } from './lab-format.js';
+import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
+  LAB_NOTHING_SOLVED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
+  sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -33,7 +34,8 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
  * does nothing if that has moved on.
  *
  * What the user changes at once, without the service, is small: the tab, the
- * seat, the matrix view. None of it decides whose content is shown.
+ * seat, the matrix view, and inside an open range editor the brush, the side
+ * and the draft. None of it decides whose content is shown.
  */
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   // `now` measures elapsed time: a clock that never goes back (a wall clock can be set back).
@@ -44,7 +46,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // Three notices, each cleared by its own kind of success: `error` is about a change (a spot, a solve, a hand,
     // the page as a whole), `readError` about a read of what the tab shows, `progressError` about the solve's
     // progress (it stays with the solve whatever tab is open).
-    notice: '', error: null, readError: null, progressError: null, lost: false, locked: false, veiled: false, gateUnknown: false, occupied: null, busy: false, retry: null, retryContent: null };
+    notice: '', error: null, readError: null, progressError: null, lost: false, locked: false, veiled: false, gateUnknown: false, occupied: null, busy: false, retry: null, retryContent: null,
+    // The range editor of the preset spot on screen, or null (see "the range editor" below).
+    editor: null };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -117,10 +121,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     unwatch();
     clearContent();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
-    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null });
+    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null, editor: null });
   }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
+    // A lost authorization takes the editor's weights off the screen at once, whoever asked.
+    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') revokeEditor();
     if (hidesContent(code)) { lockScreen(code); return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
@@ -175,7 +181,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     // The spot came through the gate just now.
     opened();
-    Object.assign(state, { spot, solve: null, starting: false, occupied: null, locked: false, notice: '', progressError: null });
+    Object.assign(state, { spot, solve: null, starting: false, occupied: null, locked: false, notice: '', progressError: null, editor: null });
   }
   /** Makes a preset spot and solves it. `form` holds the preset fields; `board` null draws a random one. */
   function build(form) {
@@ -547,6 +553,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // Another tab: what was being read for the one that is left is not shown, and a trainer question does not wait.
   function leaveTab(mode) {
     supersede();
+    revokeEditor();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
   }
   function setMode(mode) {
@@ -556,6 +563,157 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(show);
   }
   function setSide(side) { state.side = side; emit(); }
+
+  // ---- the range editor -------------------------------------------------------------------------------------
+  // The editor belongs to the preset spot on screen (`state.editor.spotId`) and lives on the spot tab. Its weights
+  // are painted only under a grant (`shown`) that one thing gives: an answer to `spot-ranges`, which came through
+  // the gate (with the chart views on record), for this opening of the editor (`gen`) and this view of the page
+  // (`gatePeriod`). A cover, a lock, leaving the tab, closing the editor, another spot and a lost authorization take
+  // the grant back, and only the user opens it again (with a new read). The draft stays with its spot.
+  // Painting, choosing a side and going back to the defaults are local and immediate: the one answer brings both
+  // sides and both defaults, as one node answer brings the acting range and the opponent's (`setView`).
+  // Every editor request carries a ticket; a request lets go only of its own wait, and is sent only while its
+  // ticket still holds. A submit changes the screen only at its turn in the queue (not at the click).
+  let editorSide = 0;
+  let editorBrush = 1;
+  let editorTokens = 0;
+  const editorOffered = () => Boolean(state.presets?.edit) && Boolean(state.spot) && !state.spot.hero && state.spot.context?.origin === 'preset'
+    && state.spot.editable !== false && state.mode === 'spot' && !state.veiled && !state.locked;
+  function revokeEditor() {
+    const editor = state.editor;
+    if (!editor) return;
+    editor.gen += 1;
+    Object.assign(editor, { open: false, shown: false, waiting: null });
+  }
+  function editorFor(spotId) {
+    if (state.editor?.spotId !== spotId) {
+      state.editor = { spotId, open: false, shown: false, side: editorSide, brush: editorBrush, draft: null, installed: null, defaults: null, gen: 0, waiting: null, error: null };
+    }
+    return state.editor;
+  }
+  const ticketOf = (kind) => ({ kind, token: (editorTokens += 1), spotId: state.editor.spotId, gen: state.editor.gen, period: gatePeriod });
+  const owns = (ticket) => state.editor?.spotId === ticket.spotId && state.editor.gen === ticket.gen && state.editor.waiting?.token === ticket.token;
+  // The request a ticket is for is still the one wanted: the same editor and opening, the same view, the spot tab.
+  const holds = (ticket) => owns(ticket) && state.spot?.spotId === ticket.spotId && gatePeriod === ticket.period && editorOffered();
+  const letGo = (ticket) => { if (state.editor?.waiting?.token === ticket.token) state.editor.waiting = null; };
+  // A failed editor request, in this order: a failure about the whole page (a measurement run, an unreadable
+  // drill state, a lost authorization) whoever asked; the spot unknown to the service (the solve on screen stays);
+  // anything else as the editor's own notice, while the request is still its editor's. False when nothing more may
+  // be asked of the service for the page as it is.
+  function editorFailure(code, ticket) {
+    if (code === 'DISPOSED') return false;
+    if (hidesContent(code) || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { failure(code); return false; }
+    if (code === 'LAB_NOT_FOUND') {
+      if (state.spot?.spotId === ticket.spotId) { state.spot.editable = false; state.editor = null; }
+      return true;
+    }
+    if (owns(ticket)) state.editor.error = code;
+    return true;
+  }
+  const editing = () => {
+    const editor = state.editor;
+    return editor && editor.open && editor.shown && !editor.waiting && editor.spotId === state.spot?.spotId && editorOffered() ? editor : null;
+  };
+  /** Opens the editor: its weights are read (through the gate) before anything of them is painted. */
+  function openEditor() {
+    if (disposed || !editorOffered()) return Promise.resolve();
+    const editor = editorFor(state.spot.spotId);
+    if (editor.waiting || (editor.open && editor.shown)) return Promise.resolve();
+    const ticket = ticketOf('open');
+    Object.assign(editor, { waiting: { kind: 'open', token: ticket.token }, error: null });
+    emit();
+    return enqueue(async () => {
+      try {
+        if (!holds(ticket)) return;
+        const answer = await ask('/api/lab/spot-ranges', { method: 'POST', body: { spotId: ticket.spotId } });
+        if (!answer.ok) { editorFailure(answer.code, ticket); return; }
+        if (!holds(ticket)) return;
+        // It came through the gate just now.
+        opened();
+        const copy = (ranges) => ranges.map((range) => ({ ...range }));
+        Object.assign(state.editor, { installed: copy(answer.ranges), defaults: copy(answer.defaults), open: true, shown: true, error: null });
+        if (!state.editor.draft) state.editor.draft = copy(answer.ranges);
+      } finally { letGo(ticket); }
+    });
+  }
+  /** Closes the editor, at any time; a submit not sent yet is not sent, one already sent goes on. */
+  function closeEditor() {
+    if (!state.editor) return;
+    revokeEditor();
+    state.editor.error = null;
+    emit();
+  }
+  function setEditorSide(side) {
+    const editor = editing();
+    if (!editor || (side !== 0 && side !== 1)) return;
+    editor.side = editorSide = side;
+    emit();
+  }
+  function setBrush(weight) {
+    const editor = editing();
+    if (!editor || !EDITOR_BRUSHES.includes(weight)) return;
+    editor.brush = editorBrush = weight;
+    emit();
+  }
+  function paintClass(cls) {
+    const editor = editing();
+    if (!editor || typeof cls !== 'string' || !/^[2-9TJQKA]{2}[so]?$/.test(cls)) return;
+    const range = { ...editor.draft[editor.side] };
+    if (editor.brush > 0) range[cls] = editor.brush; else delete range[cls];
+    editor.draft[editor.side] = range;
+    emit();
+  }
+  function resetSide() {
+    const editor = editing();
+    if (!editor) return;
+    editor.draft[editor.side] = { ...editor.defaults[editor.side] };
+    emit();
+  }
+  function resetAll() {
+    const editor = editing();
+    if (!editor) return;
+    editor.draft = editor.defaults.map((range) => ({ ...range }));
+    emit();
+  }
+  // The draft says something else than the ranges the spot on screen was made with.
+  const draftChanged = (editor = state.editor) => Boolean(editor?.draft && editor.installed)
+    && !(sameDraft(editor.draft[0], editor.installed[0]) && sameDraft(editor.draft[1], editor.installed[1]));
+  /** Solves the draft: a new spot from the one on screen, made by the service and then solved in its place. */
+  function submitEdit() {
+    const editor = editing();
+    if (!editor || state.busy || !draftChanged(editor)) return Promise.resolve();
+    // What is sent is the draft as it is at the click (nothing in the editor can change until the answer).
+    const ranges = editor.draft.map((range) => normalizeDraft(range));
+    const form = state.spot.form;
+    const ticket = ticketOf('submit');
+    Object.assign(editor, { waiting: { kind: 'submit', token: ticket.token }, error: null });
+    emit();
+    return enqueue(async () => {
+      // Looked at before anything is sent: a submit whose editor was closed or replaced, or that another change got
+      // ahead of, sends nothing, and having superseded nothing it leaves nothing to read again.
+      if (!holds(ticket) || state.busy) { letGo(ticket); return; }
+      state.busy = true;
+      supersede();
+      Object.assign(state, { retry: null, error: null });
+      emit();
+      let readAgain = true;
+      try {
+        const made = await ask('/api/lab/spot-edit', { method: 'POST', body: { spotId: ticket.spotId, ranges } });
+        if (made.ok) {
+          readAgain = false;
+          install({ spotId: made.spotId, spec: made.spec, context: made.context, defaults: made.defaults, hero: null, form });
+          await begin({});
+          return;
+        }
+        readAgain = editorFailure(made.code, ticket);
+      } finally {
+        state.busy = false;
+        letGo(ticket);
+      }
+      // The turn superseded what the tab was reading: it is read again, behind whatever waits (a gate check first).
+      if (readAgain) void enqueue(show);
+    });
+  }
   // Makes a request that failed with "try again" once more. The two kinds have a button each: a change (making a
   // spot, starting a solve) and a read of what is on screen.
   function again(slot) {
@@ -570,6 +728,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const retryRead = () => again('retryContent');
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   function cover() {
+    revokeEditor();
     if (!state.veiled) { state.veiled = true; emit(); }
   }
   // The gate let something through just now. A minute from now, unless it does again, the content is covered:
@@ -626,6 +785,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick,
     setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
+    openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged,
     dispose() { disposed = true; unwatch(); if (deadline !== null) { clearDeadline(deadline); deadline = null; } } };
 }
 
@@ -745,6 +905,11 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     const first = cells.find((b) => b.classList.contains('is-picked')) ?? cells.find((b) => !b.classList.contains('is-absent')) ?? cells[0];
     if (first) first.tabIndex = 0;
+    arrowKeys(grid, cells);
+    box.append(grid);
+  }
+  // A 13x13 grid is one tab stop: the arrow keys move inside it.
+  function arrowKeys(grid, cells) {
     grid.addEventListener('focusin', (event) => { for (const b of cells) b.tabIndex = b === event.target ? 0 : -1; });
     grid.addEventListener('keydown', (event) => {
       const at = cells.indexOf(event.target);
@@ -756,7 +921,115 @@ export function mountLab({ doc = document, location = window.location, history =
       event.preventDefault();
       cells[to].focus();
     });
-    box.append(grid);
+  }
+
+  // ---- the range editor's card ----------------------------------------------------------------------------
+  // Drawn outside the content area (which is drawn anew at every change, a progress poll included): the card is
+  // built when an opening of the editor is granted and otherwise brought up to date in place, so a click or the
+  // focus inside it survives. It holds weights only while the controller's grant holds.
+  let editorBuilt = null;
+  const positionsOf = () => state.spot?.context?.positions ?? ['먼저 행동하는 쪽', '나중에 행동하는 쪽'];
+  function buildEditor(box, editor) {
+    const positions = positionsOf();
+    const head = el('div', null, 'lab-editor-head');
+    head.append(el('h2', '레인지 편집', 'ui-h3'), button('닫기', () => controller.closeEditor(), 'ui-btn ui-btn--quiet'));
+    head.lastChild.dataset.labEdit = 'close';
+    const sides = el('div', null, 'ui-segmented');
+    sides.setAttribute('role', 'group');
+    sides.setAttribute('aria-label', '고칠 쪽');
+    for (const side of [0, 1]) {
+      const b = button(`${positions[side]}${side === 0 ? '(먼저 행동)' : ''}`, () => controller.setEditorSide(side), '');
+      b.dataset.labEdit = `side:${side}`;
+      sides.append(b);
+    }
+    const brushes = el('div', null, 'ui-segmented');
+    brushes.setAttribute('role', 'group');
+    brushes.setAttribute('aria-label', '붓 가중치');
+    for (const weight of EDITOR_BRUSHES) {
+      const b = button(weightLabel(weight), () => controller.setBrush(weight), '');
+      b.dataset.labEdit = `brush:${weight}`;
+      brushes.append(b);
+    }
+    const grid = el('div', null, 'lab-range-grid');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', '레인지 격자. 화살표 키로 칸을 옮기고 Enter나 Space로 칠합니다.');
+    const cells = editorCells(editor.draft[editor.side]).map((cell) => {
+      const b = el('button', null, 'lab-cell');
+      b.type = 'button';
+      b.tabIndex = -1;
+      b.dataset.labEdit = `cell:${cell.cls}`;
+      b.addEventListener('click', () => controller.paintClass(cell.cls));
+      grid.append(b);
+      return b;
+    });
+    cells[0].tabIndex = 0;
+    arrowKeys(grid, cells);
+    const summary = el('p', null, 'lab-editor-summary ui-caption');
+    summary.dataset.labEdit = 'summary';
+    const actions = el('div', null, 'lab-editor-actions');
+    for (const [key, text, run, cls] of [['reset-side', '이 쪽 기본값으로', () => controller.resetSide(), 'ui-btn ui-btn--ghost'],
+      ['reset-all', '모두 기본값으로', () => controller.resetAll(), 'ui-btn ui-btn--ghost'], ['submit', '고친 레인지로 풀기', () => controller.submitEdit(), 'ui-btn ui-btn--primary']]) {
+      const b = button(text, run, cls);
+      b.dataset.labEdit = key;
+      actions.append(b);
+    }
+    box.replaceChildren(head, el('p', '칸을 누르면 고른 붓 가중치로 바뀝니다. 고친 레인지로 풀면 그 레인지의 새 스팟이 화면을 대신합니다(원래 스팟은 바뀌지 않습니다).', 'ui-caption'),
+      sides, brushes, grid, summary, actions);
+  }
+  // Brings the card up to date in place: the cells of the side being edited, the pressed buttons, the summary and
+  // what can be pressed (while a submit waits, nothing but "close").
+  function syncEditor(box, editor) {
+    const at = (key) => [...box.querySelectorAll('[data-lab-edit]')].find((node) => node.dataset.labEdit === key);
+    const pending = Boolean(editor.waiting);
+    for (const side of [0, 1]) { const b = at(`side:${side}`); b.setAttribute('aria-pressed', String(editor.side === side)); b.disabled = pending; }
+    for (const weight of EDITOR_BRUSHES) { const b = at(`brush:${weight}`); b.setAttribute('aria-pressed', String(editor.brush === weight)); b.disabled = pending; }
+    for (const cell of editorCells(editor.draft[editor.side])) {
+      const b = at(`cell:${cell.cls}`);
+      b.textContent = cell.text;
+      b.title = cell.label;
+      b.setAttribute('aria-label', cell.label);
+      b.style.setProperty('--lab-weight', String(cell.weight));
+      b.classList.toggle('is-absent', cell.weight === 0);
+      b.disabled = pending;
+    }
+    const sideName = positionsOf()[editor.side];
+    const same = sameDraft(editor.draft[editor.side], editor.defaults[editor.side]);
+    at('summary').textContent = `${sideName} 레인지 크기 ${pct(rangeSize(editor.draft[editor.side]), 1)}(1,326 조합 대비, 보드 무시) · 기본값과 ${same ? '같음' : '다름'}`;
+    at('reset-side').disabled = pending || same;
+    at('reset-all').disabled = pending || (same && sameDraft(editor.draft[1 - editor.side], editor.defaults[1 - editor.side]));
+    at('submit').disabled = pending || state.busy || !controller.draftChanged(editor);
+    at('submit').textContent = editor.waiting?.kind === 'submit' ? '고친 레인지로 풀 준비를 하고 있습니다' : '고친 레인지로 풀기';
+  }
+  function renderEditor() {
+    const box = $('range-editor');
+    const editor = state.editor;
+    const granted = Boolean(editor && editor.open && editor.shown && editor.draft && editor.spotId === state.spot?.spotId && controller.editorOffered());
+    if (!granted) {
+      box.replaceChildren();
+      box.hidden = true;
+      editorBuilt = null;
+      return;
+    }
+    const key = `${editor.spotId}:${editor.gen}`;
+    if (key !== editorBuilt) { buildEditor(box, editor); editorBuilt = key; }
+    syncEditor(box, editor);
+    box.hidden = false;
+  }
+  // The toggle line under the spot's summary, with the editor's own notice beside it.
+  function editorToggle() {
+    const row = el('div', null, 'lab-edit-toggle');
+    if (state.spot.editable === false) { row.append(el('p', LAB_EDIT_EXPIRED_KO, 'ui-caption')); return row; }
+    const editor = state.editor?.spotId === state.spot.spotId ? state.editor : null;
+    const open = Boolean(editor?.open && editor.shown);
+    const loading = editor?.waiting?.kind === 'open';
+    const b = button(open ? '레인지 편집 닫기' : loading ? '레인지를 불러오고 있습니다' : '레인지 편집', () => (open ? controller.closeEditor() : controller.openEditor()), 'ui-btn ui-btn--ghost');
+    b.dataset.labEdit = 'toggle';
+    b.setAttribute('aria-expanded', String(open));
+    b.setAttribute('aria-controls', 'range-editor');
+    b.disabled = loading;
+    row.append(b);
+    if (editor?.error) row.append(el('p', labError(editor.error), 'ui-error'));
+    return row;
   }
   function renderLegend(box, node, { navigate }) {
     const list = el('ul', null, 'lab-actions');
@@ -843,10 +1116,13 @@ export function mountLab({ doc = document, location = window.location, history =
   function render() {
     const lab = $('lab-view');
     const status = $('lab-status');
-    // A matrix cell that had the focus gets it back after the redraw.
-    const focused = lab.contains(doc.activeElement) ? doc.activeElement.dataset?.labCell ?? null : null;
-    try { paint(lab, status); } finally {
+    // A matrix cell (or the editor's toggle) that had the focus gets it back after the redraw.
+    const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
+    const focused = active?.dataset?.labCell ?? null;
+    const toggled = active?.dataset?.labEdit ?? null;
+    try { paint(lab, status); renderEditor(); } finally {
       if (focused) for (const cell of lab.querySelectorAll('[data-lab-cell]')) if (cell.dataset.labCell === focused) { cell.focus(); break; }
+      if (toggled) for (const node of lab.querySelectorAll('[data-lab-edit]')) if (node.dataset.labEdit === toggled) { node.focus(); break; }
     }
   }
   function paint(lab, status) {
@@ -926,8 +1202,13 @@ export function mountLab({ doc = document, location = window.location, history =
       if (!listed) { lab.append(el('p', state.hand ? `지금 풀어 둔 것은 다른 핸드(핸드 ${origin?.handNo ?? '?'})의 결정입니다. 위에서 이 핸드의 결정을 고르면 그 스팟을 풉니다.` : '', 'ui-muted')); return; }
     }
     const summary = el('div', null, 'lab-summary ui-card');
+    const edited = Array.isArray(state.spot.context.edited) && state.spot.context.edited.some(Boolean);
+    if (edited) summary.append(el('span', LAB_EDITED_BADGE_KO, 'ui-pill lab-edited'));
     summary.append(cards(state.spot.spec.board));
     for (const line of spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));
+    // About the solve, not the spot: said only while the solve on screen is this spot's.
+    if (edited && state.solve?.spotId === state.spot.spotId) summary.append(el('p', LAB_EDITED_NOTE_KO, 'ui-caption'));
+    if (state.mode === 'spot' && !state.spot.hero && state.spot.context.origin === 'preset' && state.presets?.edit) summary.append(editorToggle());
     lab.append(summary);
     if (state.mode === 'trainer' && !state.spot.hero) {
       const question = state.question;
@@ -989,6 +1270,8 @@ export function mountLab({ doc = document, location = window.location, history =
   // everything stops.
   doc.defaultView?.addEventListener('pagehide', () => {
     $('lab-view').replaceChildren();
+    $('range-editor').replaceChildren();
+    $('range-editor').hidden = true;
     $('hand-panel').replaceChildren();
     $('solve-panel').hidden = true;
     for (const id of ['solve-line', 'solve-note', 'lab-status']) $(id).textContent = '';
