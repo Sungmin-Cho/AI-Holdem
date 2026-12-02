@@ -1703,7 +1703,9 @@ test('#363 t5: an answer is said saved when its row is in the record and not sav
 });
 
 test('#363 t7: an answer whose staged row is no longer exactly what was written (its name taken by another file, or the file written in place) is said not saved, and so on its replay', async (t) => {
-  for (const how of ['replaced', 'written in place']) {
+  // (Renaming another file onto the staging name while the staged file is open is not something every Windows file
+  // system allows a test: that case is taken where it is.)
+  for (const how of [...(process.platform === 'win32' ? [] : ['replaced']), 'written in place']) {
     const { store, service } = lab(t, { dealSeed: () => 7 });
     const spot = await service.spot(RIVER, () => {});
     const done = await solved(service, spot.spotId);
@@ -1721,9 +1723,10 @@ test('#363 t7: an answer whose staged row is no longer exactly what was written 
       const out = realSync(fd);
       const [name] = taken === null ? staging() : [];
       if (name) {
-        taken = name;
         if (how === 'replaced') { fs.writeFileSync(training(store, 'other.part'), foreign); fs.renameSync(training(store, 'other.part'), training(store, name)); }
         else fs.writeFileSync(training(store, name), before);
+        // (Marked once the change is made: a change that failed is not taken for one that was refused.)
+        taken = name;
       }
       return out;
     };

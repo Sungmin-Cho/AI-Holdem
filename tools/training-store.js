@@ -364,10 +364,12 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
 /**
  * Write `bytes` under `root` by single-component segments.
  * `create` uses link(tmp, dest) (EEXIST → EXISTS); `replace` uses rename.
- * `beforeRename`, when given, is called once the new bytes are staged and synced, right before the link or the
- * rename: if it throws, nothing is published (the staged file is removed) and its error is thrown.
- * Right before the link or the rename the staging name must still be the file written, with that one name and
- * exactly the bytes written (it is opened again and read); if not (`STAGING_CHANGED`), nothing is published.
+ * Once the new bytes are staged and synced, the staged file is opened again by its name and read: it must be the file
+ * written, with that one name and exactly the bytes written, unchanged while it was read. `beforeRename`, when given,
+ * is called next (if it throws, nothing is published, the staged file is removed and its error is thrown); then,
+ * right before the link or the rename, the staging name must still be that very file, unchanged since it was read
+ * (one look at the name: not a link, same identity, one name, same size and times). If not (`STAGING_CHANGED`),
+ * nothing is published. (So what `beforeRename` checks last is followed only by that one look and the publication.)
  * A write that fails removes its staging name while the staged file is still open (so that its identity cannot have
  * passed to another file), and only if the name is still that file's in an unchanged directory; the file is emptied
  * when that removal failed or the directory was swapped, and only if it has no other name — never a file that has
@@ -440,9 +442,12 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
     fs.writeFileSync(fd, buf);
     fs.fchmodSync(fd, FILE_MODE);
     fs.fsyncSync(fd);
+    // (A directory swapped meanwhile is told as such, before the staged file is looked for through it.)
+    reinspectAncestors(ancestors);
+    const read = assertStaged(tmpPath, tmpId, buf);
     beforeRename?.();
     reinspectAncestors(ancestors);
-    assertStaged(tmpPath, tmpId, buf);
+    assertStagedStill(tmpPath, read);
     if (mode === 'replace') {
       fs.renameSync(tmpPath, destPath);
       published = true;
@@ -468,19 +473,20 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
   }
 }
 
-// The staging name is still the file written — the same file, with that one name and exactly the bytes written: it is
-// opened again (not followed if it is a link) and read. Anything else is `STAGING_CHANGED`.
+const stagingChanged = (tmpPath, cause) => {
+  const error = coded('STAGING_CHANGED', `${tmpPath}가 쓴 파일이 아닙니다.`);
+  if (cause) error.cause = cause;
+  return error;
+};
+// The staging name is still the file written — the same file, with that one name and exactly the bytes written, not
+// changed while it was read: it is opened again (not followed if it is a link, where the platform can say so) and
+// read. Anything else is `STAGING_CHANGED`. Returns the file's exact stat once read.
 function assertStaged(tmpPath, tmpId, bytes) {
-  const changed = (cause) => {
-    const error = coded('STAGING_CHANGED', `${tmpPath}가 쓴 파일이 아닙니다.`);
-    if (cause) error.cause = cause;
-    return error;
-  };
   let fd;
   try {
-    try { fd = openNoFollow(tmpPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)); } catch (error) { throw changed(error); }
+    try { fd = openNoFollow(tmpPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)); } catch (error) { throw stagingChanged(tmpPath, error); }
     const st = fstatExact(fd);
-    if (!st.isFile() || st.dev !== tmpId.dev || st.ino !== tmpId.ino || st.nlink !== 1 || st.size !== bytes.length) throw changed();
+    if (!st.isFile() || st.dev !== tmpId.dev || st.ino !== tmpId.ino || st.nlink !== 1 || st.size !== bytes.length) throw stagingChanged(tmpPath);
     const read = Buffer.alloc(bytes.length + 1);
     let offset = 0;
     while (offset < read.length) {
@@ -488,8 +494,22 @@ function assertStaged(tmpPath, tmpId, bytes) {
       if (n === 0) break;
       offset += n;
     }
-    if (offset !== bytes.length || !read.subarray(0, offset).equals(bytes)) throw changed();
+    if (offset !== bytes.length || !read.subarray(0, offset).equals(bytes)) throw stagingChanged(tmpPath);
+    const after = fstatExact(fd);
+    if (!sameStaged(after, st)) throw stagingChanged(tmpPath);
+    return after;
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* close best-effort */ } }
   }
+}
+// The same file, unwritten: identity, one name, size and times.
+function sameStaged(now, read) {
+  return now.isFile() && now.dev === read.dev && now.ino === read.ino && now.nlink === 1 && now.size === read.size
+    && now.mtimeNs === read.mtimeNs && now.ctimeNs === read.ctimeNs;
+}
+// Right before the publication: one look at the staging name (not followed): still the file read, unchanged since.
+function assertStagedStill(tmpPath, read) {
+  let now;
+  try { now = lstatExact(tmpPath); } catch (error) { throw stagingChanged(tmpPath, error); }
+  if (now.isSymbolicLink() || !sameStaged(now, read)) throw stagingChanged(tmpPath);
 }

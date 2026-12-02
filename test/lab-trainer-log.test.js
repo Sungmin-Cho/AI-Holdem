@@ -483,9 +483,10 @@ function onLastReadDone(dir, then) {
 
 test('#363 t6: the last look sees a record put in place once it had opened the old one — renamed over it during or after the read, or written in place after it with the same length — and neither is written over', () => {
   const restore = (dir, bytes) => { fs.writeFileSync(path.join(dir, 'restore.part'), bytes); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); };
-  // (Renaming over a file another handle has open is not something every Windows file system allows: that case is
-  // taken where it is.)
-  const ways = ['renamed after the read', 'written in place after the read, the same length', ...(process.platform === 'win32' ? [] : ['renamed during the read'])];
+  // (Renaming over a file another handle has open is not something every Windows file system allows: both renames are
+  // made while the last look has the record open, and are taken where that is allowed. The write in place is taken
+  // everywhere.)
+  const ways = ['written in place after the read, the same length', ...(process.platform === 'win32' ? [] : ['renamed after the read', 'renamed during the read'])];
   for (const how of ways) {
     const dir = root();
     appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
@@ -553,8 +554,12 @@ test('#363 t7: a staged file that is no longer exactly what was written is not p
   // Each way, done once the new bytes are staged and synced (one subtest each: a revision that fails one still runs
   // the others).
   const foreign = Buffer.from('{"schemaVersion":1,"kind":"lab-trainer","rows":[]}');
+  // (Renaming another file onto the staging name while the staged file is open, and making a symbolic link, are not
+  // things every Windows file system allows a test: those two are taken where they are.)
+  const posix = process.platform !== 'win32';
   const ways = {
-    'replaced (another file renamed onto its name)': (dir, name) => { fs.writeFileSync(path.join(dir, 'other.part'), foreign); fs.renameSync(path.join(dir, 'other.part'), path.join(dir, name)); },
+    ...(posix ? { 'replaced (another file renamed onto its name)': (dir, name) => { fs.writeFileSync(path.join(dir, 'other.part'), foreign); fs.renameSync(path.join(dir, 'other.part'), path.join(dir, name)); } } : {}),
+    ...(posix ? { 'moved aside, a link to it put at its name': (dir, name) => { fs.renameSync(path.join(dir, name), path.join(dir, 'aside.part')); fs.symlinkSync(path.join(dir, 'aside.part'), path.join(dir, name)); } } : {}),
     'written in place, the same length': (dir, name) => { const was = fs.readFileSync(path.join(dir, name)); fs.writeFileSync(path.join(dir, name), Buffer.from(was.toString('utf8').replace('"schemaVersion":1', '"schemaVersion":2'))); },
     'written in place, shorter': (dir, name) => { fs.writeFileSync(path.join(dir, name), foreign); },
     'given a second name elsewhere': (dir, name) => { fs.linkSync(path.join(dir, name), path.join(dir, 'other.json')); },
@@ -584,10 +589,51 @@ test('#363 t7: a staged file that is no longer exactly what was written is not p
         } else assert.ok(before === null ? record === null : record?.equals(before), 'the record is as it was');
         if (how === 'replaced (another file renamed onto its name)') assert.ok(fs.readFileSync(path.join(dir, name)).equals(foreign), 'the file put under the staging name stays');
         if (how === 'given a second name elsewhere') assert.ok(fs.readFileSync(path.join(dir, 'other.json')).equals(staged), 'the other name keeps the bytes, whole');
-        // The staging name is gone unless another file holds it.
-        if (how !== 'replaced (another file renamed onto its name)') assert.equal(fs.existsSync(path.join(dir, name)), false, 'the staging name is removed');
+        if (how.startsWith('moved aside')) assert.ok(fs.lstatSync(path.join(dir, name)).isSymbolicLink() && fs.readFileSync(path.join(dir, 'aside.part')).equals(staged), 'the link and the file it points to stay');
+        // The staging name is gone unless another file (or a link) holds it.
+        if (how !== 'replaced (another file renamed onto its name)' && !how.startsWith('moved aside')) assert.equal(fs.existsSync(path.join(dir, name)), false, 'the staging name is removed');
       });
     }
+  }
+});
+
+test('#363 t8: a staged file changed while it is read back, or a record put in place meanwhile, is not published', async (t) => {
+  // While the staged file is read back (its second read, once the first has filled the buffer): the file is cut short,
+  // or a newer record is renamed into place (taken where renaming over a file another handle has open is allowed:
+  // the service has no handle on the record then, but the case is kept with its sibling).
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: ['restored'] }));
+  for (const how of ['cut short', 'a record put in place']) {
+    await t.test(how, () => {
+      const dir = root();
+      appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+      const before = fs.readFileSync(file(dir));
+      let done = false;
+      const readSync = (real) => (fd, buffer, offset, length, position) => {
+        const n = real(fd, buffer, offset, length, position);
+        if (!done && n > 0) {
+          let staging = null;
+          try {
+            const open = fs.fstatSync(fd, { bigint: true });
+            staging = fs.readdirSync(dir).map((entry) => path.join(dir, entry)).find((entry) => {
+              if (!isStaging(entry)) return false;
+              const named = fs.lstatSync(entry, { bigint: true });
+              return named.dev === open.dev && named.ino === open.ino;
+            }) ?? null;
+          } catch { /* not the staged file */ }
+          if (staging) {
+            done = true;
+            if (how === 'cut short') fs.truncateSync(staging, 0);
+            else { fs.writeFileSync(path.join(dir, 'restore.part'), newer); fs.renameSync(path.join(dir, 'restore.part'), file(dir)); }
+          }
+        }
+        return n;
+      };
+      assert.throws(() => patched({ readSync }, () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'))),
+        (error) => ['STAGING_CHANGED', 'TRAINER_CHANGED'].includes(error.code));
+      assert.equal(done, true, `${how}: the change was made while the staged file was read back`);
+      assert.ok(fs.readFileSync(file(dir)).equals(how === 'cut short' ? before : newer), `${how}: the record is the one that was there`);
+      assert.deepEqual(fs.readdirSync(dir).filter((entry) => isStaging(path.join(dir, entry))), [], `${how}: nothing staged is left`);
+    });
   }
 });
 
