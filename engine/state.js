@@ -766,17 +766,23 @@ const unfinished = new Map(); // lock dir -> { mine, hooks, dirOnly: turns tried
 let finishTimer = null;
 let finishDelay = UNFINISHED_RETRY_MS;
 
-// What the lock path names now, against what this process installed: 'mine' (both the directory and our pid
-// file), 'pidGone' (our directory, its pid file removed), 'other' (anything else there), 'gone'. Throws when
-// it cannot be looked at.
+// What the lock path names now, against what this process installed: 'mine' (the directory and our pid file,
+// still naming this process), 'pidGone' (our directory, its pid file removed), 'other' (anything else there),
+// 'gone'. Throws when it cannot be looked at. A file system can hand a freed inode number out again at once
+// (ext4 does, to a directory and a file made right after), so the pid file must also still read our pid.
 function ownLock(dir, mine, hooks) {
   const identity = hooks?.identity ?? inodeKey;
   const here = identity(dir);
   if (!here) return 'gone';
   if (!sameInode(mine, here)) return 'other';
-  const pid = identity(path.join(dir, 'pid'));
+  const file = path.join(dir, 'pid');
+  const pid = identity(file);
   if (!pid) return 'pidGone';
-  return sameInode(mine.pid, pid) ? 'mine' : 'other';
+  if (!sameInode(mine.pid, pid)) return 'other';
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return 'pidGone'; throw error; }
+  return text === String(process.pid) ? 'mine' : 'other';
 }
 
 // One attempt at our own pid file: 'removed', 'pidGone' or 'other'/'gone' (nothing of ours to remove). Throws

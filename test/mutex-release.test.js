@@ -174,7 +174,7 @@ test('#362: a lock replaced while the release waits for the holder is left to it
   await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 200 }), { code: 'LOCKED' });
 });
 
-test('#362: a replacement that reuses the directory\'s identity is still not taken back: the pid file is not the one this process wrote', async (t) => {
+test('#362: a replacement that reuses the identities of the directory and of the pid file is still not taken back: the file names another process', async (t) => {
   if (skipOnWin32(t, 'the replacement is made by hand, removing a pid file the test itself holds refused')) return;
   const root = createOwnedTempDir('holdem-mutex-release');
   const dir = path.join(root, NAME);
@@ -182,10 +182,10 @@ test('#362: a replacement that reuses the directory\'s identity is still not tak
   const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
   t.after(() => { sleeper.kill(); });
   await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
-  const left = identityOf(dir);
+  const left = { dir: identityOf(dir), pid: identityOf(path.join(dir, 'pid')) };
   replaceLock(dir, sleeper.pid);
-  // The directory reads as the very one this process installed (an inode number used again).
-  unlink.hooks.identity = (file) => (file === dir ? left : identityOf(file));
+  // Both read as the very ones this process installed (inode numbers used again at once, as ext4 does).
+  unlink.hooks.identity = (file) => (file === dir ? left.dir : file === path.join(dir, 'pid') ? left.pid : identityOf(file));
   unlink.held = false;
   await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 200 }), { code: 'LOCKED' });
   await sleep(600);
