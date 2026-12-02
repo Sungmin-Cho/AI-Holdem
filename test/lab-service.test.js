@@ -1268,11 +1268,15 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
     const value = Reflect.get(target, key);
     return { get value() { called += 1; return value; }, writable: true, enumerable: true, configurable: true };
   } });
+  // (A callable proxy too: one around a function carrying the fields.)
+  const callable = (fields) => new Proxy(Object.assign(function request() {}, fields), {});
   for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), fieldGetter('ranges', [{ AA: 1 }, { KK: 1 }]),
-    disguised({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }), new Proxy({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, {})].entries()) {
+    disguised({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }), new Proxy({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, {}),
+    callable({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] })].entries()) {
     assert.equal(await codeOf(service.editSpot(input, () => {})), 'LAB_SPEC_INVALID', `editSpot request ${index}`);
   }
-  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), disguised({ spotId: base.spotId }), new Proxy({ spotId: base.spotId }, {})].entries()) {
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), disguised({ spotId: base.spotId }), new Proxy({ spotId: base.spotId }, {}),
+    callable({ spotId: base.spotId })].entries()) {
     assert.equal(await codeOf(service.spotRanges(input, () => {})), 'LAB_SPEC_INVALID', `spotRanges request ${index}`);
   }
   assert.equal(called, 0, 'no accessor was run');

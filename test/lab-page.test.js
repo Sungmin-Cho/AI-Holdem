@@ -819,6 +819,7 @@ test('#364 i7: after a refused authorization nothing the service gave stays on t
   await until(() => inside(page, '.lab-crumbs', 'button').length === 2, 'a step down the path');
   const names = inside(page, '.lab-matrix', '.lab-cell').map((cell) => cell.getAttribute('aria-label'));
   assert.ok(names.length === 169 && page.has('.lab-summary'));
+  assert.equal(new Set(names.filter((name) => typeof name === 'string' && name.length > 0)).size, 169, 'every cell has a name of its own');
   await refuse(page);
   assert.deepEqual([page.$('lab-view').children.length, page.shown('solve-panel'), page.text('lab-status')], [0, false, labError('FORBIDDEN')]);
   const before = page.sent.length;
@@ -902,14 +903,95 @@ test('#364 i7: an edited spot whose first paint failed is not shown first by the
   // Once the edit is made, the next paint fails, and the edited spot's solve is refused for its authorization.
   page.faults.push({ match: (p) => p === '/api/lab/spot-edit', answered: () => failPaints(page, 1) });
   page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
+  // Every badge put into the view is recorded as it is put in (a badge added and taken off between two looks counts).
   let badges = 0;
-  const watch = setInterval(() => { badges += page.$('lab-view').querySelectorAll('.lab-edited').length; }, 0);
-  t.after(() => clearInterval(watch));
+  const lab = page.$('lab-view');
+  const own = Object.getPrototypeOf(lab).append;
+  const holds = (node) => node?.classList?.contains?.('lab-edited') || (node?.querySelectorAll?.('.lab-edited').length ?? 0) > 0;
+  lab.append = function counting(...nodes) { badges += nodes.filter(holds).length; return own.apply(this, nodes); };
+  t.after(() => { delete lab.append; });
   await page.controller.submitEdit();
   await bounded(page.settled(), 'the queue is through');
-  clearInterval(watch);
+  delete lab.append;
   assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed']);
   assert.deepEqual([page.has('.lab-edited'), page.has('.lab-summary'), badges, page.text('lab-status')], [false, false, 0, labError('UNAUTHORIZED')]);
+});
+
+test('#364 i8: a refusal heard from inside a paint takes nothing back with it: once that paint is over the editor\'s weights and the matrix are off, and nothing more is sent', async (t) => {
+  // Heard as the editor's card is filled with the weights; heard as the view is painted for a switch to the opponent's
+  // range (a paint of the page alone).
+  for (const where of ['editor', 'matrix']) {
+    const page = await open(t);
+    await riverSpot(page);
+    const box = page.$('range-editor');
+    const lab = page.$('lab-view');
+    const inView = (key) => [...lab.querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const cells = () => box.querySelectorAll('.lab-cell').length + inside(page, '.lab-matrix', '.lab-cell').length;
+    let heardInside = null;
+    const hear = () => {
+      page.controller.heard('FORBIDDEN');
+      heardInside = { held: !page.controller.authLost(), sent: page.sent.length };
+    };
+    if (where === 'editor') {
+      const own = Object.getPrototypeOf(box).replaceChildren;
+      page.faults.push({ match: (p) => p === '/api/lab/spot-ranges', answered: () => {
+        box.replaceChildren = function hearing(...nodes) { if (nodes.length) { delete box.replaceChildren; hear(); } return own.apply(this, nodes); };
+      } });
+      inView('toggle').click();
+    } else {
+      assert.equal(inside(page, '.lab-matrix', '.lab-cell').length, 169);
+      const own = Object.getPrototypeOf(lab).append;
+      lab.append = function hearing(...nodes) { delete lab.append; hear(); return own.apply(this, nodes); };
+      page.controller.setView('opponent');
+    }
+    await until(() => heardInside !== null, 'the refusal is heard inside the paint');
+    await bounded(page.settled(), 'the queue is through');
+    delete box.replaceChildren;
+    delete lab.append;
+    assert.equal(heardInside.held, true, `${where}: held while the paint was going on`);
+    assert.deepEqual([cells(), box.children.length, box.hidden, page.controller.state.editor, page.controller.authLost(), page.text('lab-status')],
+      [0, 0, true, null, true, labError('FORBIDDEN')], where);
+    assert.deepEqual(page.sent.slice(heardInside.sent).filter((line) => !line.endsWith(' /api/heartbeat')), [], `${where}: nothing sent after the refusal was heard`);
+  }
+});
+
+test('#364 i8: a refusal on an idle page takes the solution and its progress off the screen in its own step, even when the paint after it fails', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  assert.ok(page.has('.lab-matrix') && page.shown('solve-panel') && page.text('solve-line') !== '' && page.text('solve-note') !== '');
+  failPaints(page, 1);
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed'], 'the paint after the refusal failed');
+  assert.deepEqual([page.$('lab-view').children.length, page.shown('solve-panel'), page.text('solve-line'), page.text('solve-note'), page.shown('range-editor')],
+    [0, false, '', '', false]);
+});
+
+test('#364 i8: leaving the page empties the view and a played hand\'s decisions even when looking them up fails then', async (t) => {
+  // The view, with the solution on it.
+  const page = await open(t);
+  await riverSpot(page);
+  const lab = page.$('lab-view');
+  assert.ok(inside(page, '.lab-matrix', '.lab-cell').length === 169);
+  const find = page.doc.getElementById;
+  page.doc.getElementById = (id) => { if (id === 'lab-view' || id === 'hand-panel') throw new Error('lookup failed'); return find.call(page.doc, id); };
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  page.doc.getElementById = find;
+  assert.deepEqual([lab.children.length, lab.querySelectorAll('.lab-cell').length], [0, 0]);
+  // A played hand's decisions.
+  const storeDir = createOwnedTempDir('lab-page');
+  const played = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
+  const game = await playScriptedHands(storeDir, { hands: [played] });
+  const mine = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1` });
+  await until(() => mine.listed(1), 'hand 1 is listed');
+  const handBox = mine.$('hand-panel');
+  const listed = mine.doc.getElementById;
+  mine.doc.getElementById = (id) => { if (id === 'lab-view' || id === 'hand-panel') throw new Error('lookup failed'); return listed.call(mine.doc, id); };
+  mine.doc.defaultView.fire('pagehide', { persisted: true });
+  mine.doc.getElementById = listed;
+  assert.deepEqual([handBox.children.length, handBox.querySelectorAll('button').length], [0, 0]);
 });
 
 test('#364 i7: the refusal takes the weights and the solution off even when a lookup, the hiding or the first way of emptying fails', async (t) => {
