@@ -10,6 +10,7 @@ import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
 import { LAB_STALLED_KO, labError } from '../server/drill-public/lab-format.js';
+import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
@@ -118,7 +119,7 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '' 
   const doc = buildPage();
   const deadlines = [];
   const repeats = [];
-  const page = { reloads: 0, heartbeatStopped: false, repeatsStopped: [] };
+  const page = { reloads: 0, heartbeatStopped: false, repeatsStopped: [], paintErrors: [], beat: null };
   const location = { href: `${base}/lab.html${search}#token=${TOKEN}`, reload() { page.reloads += 1; } };
   const controller = mountLab({ doc, location, history: { replaceState() {} }, fetcher,
     controllerOptions: {
@@ -127,9 +128,12 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '' 
       // The minute a gate answer covers is the test's to end.
       setDeadline: (fn) => { const entry = { fn, live: true }; deadlines.push(entry); return entry; },
       clearDeadline: (entry) => { entry.live = false; },
+      // A paint that throws is the test's to see (the page reports it and goes on).
+      onPaintError: (error) => { page.paintErrors.push(error); },
     },
     every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery: (handle) => { page.repeatsStopped.push(handle); },
-    heartbeat: () => () => { page.heartbeatStopped = true; } });
+    // The page's own keepalive; its 30 s beat is the test's to give (`page.beat()`).
+    heartbeat: (options) => startReplayHeartbeat({ ...options, setInterval: (fn) => { page.beat = fn; return 'beat'; }, clearInterval: () => { page.heartbeatStopped = true; } }) });
   t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
   const $ = (id) => doc.getElementById(id);
   Object.assign(page, {
@@ -424,8 +428,9 @@ test('#364 the range editor: opened from the spot\'s card, painted in place, sol
   cell.focus();
   cell.click();
   await until(() => cell.textContent === `72o ${brush ? '100%' : '0%'}`, 'the cell is painted');
-  assert.equal(inEditor('cell:72o'), cell, 'brought up to date in place, not drawn anew');
-  assert.equal(page.doc.activeElement, cell, 'the focus stays on the cell');
+  // (Nodes are compared by identity as a truth value: a failed comparison of two nodes would print the whole page.)
+  assert.ok(inEditor('cell:72o') === cell, 'brought up to date in place, not drawn anew');
+  assert.ok(page.doc.activeElement === cell, 'the focus stays on the cell');
   assert.match(inEditor('summary').textContent, /기본값과 다름/);
   assert.equal(inEditor('submit').disabled, false);
   // Solved: a spot of its own takes the screen, with its badge and its note; the editor went with the spot it was for.
@@ -442,7 +447,7 @@ test('#364 the range editor: opened from the spot\'s card, painted in place, sol
   page.click('tab-trainer');
   await until(() => !page.shown('range-editor'), 'the editor leaves with the tab');
   assert.equal(page.$('range-editor').children.length, 0);
-  assert.equal(inView('toggle'), null, 'no toggle on the trainer tab');
+  assert.ok(inView('toggle') === null, 'no toggle on the trainer tab');
   page.click('tab-spot');
   await page.settled();
   assert.equal(page.shown('range-editor'), false, 'not opened again behind the user\'s back');
@@ -451,4 +456,92 @@ test('#364 the range editor: opened from the spot\'s card, painted in place, sol
   await until(() => page.shown('range-editor'), 'opened again');
   page.doc.defaultView.fire('pagehide', { persisted: true });
   assert.deepEqual([page.shown('range-editor'), page.$('range-editor').children.length], [false, 0]);
+});
+
+// A wait with an end: a promise that never settles fails the test where it waits, not at the file's timeout.
+function bounded(promise, what, ms = 20_000) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`never: ${what}`)), ms); })]).finally(() => clearTimeout(timer));
+}
+
+test('#364 the editor\'s weights leave the page whatever else happens: a paint that fails, an opening called off, the page left with one on its way', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const inEditor = (key) => [...page.$('range-editor').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+  const reads = () => page.sent.filter((line) => line === 'POST /api/lab/spot-ranges').length;
+  // Opened from the toggle: the focus goes into the card (which comes before the toggle in the page).
+  inView('toggle').focus();
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  assert.equal(cells(), 169);
+  assert.equal(page.doc.activeElement?.dataset?.labEdit, 'title');
+  // Closed while the rest of the page fails to paint: the weights come off all the same, and the focus that was in
+  // the card goes to the toggle.
+  const lab = page.$('lab-view');
+  lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
+  inEditor('close').focus();
+  inEditor('close').click();
+  assert.deepEqual([page.paintErrors.map((error) => error.message), cells(), page.shown('range-editor')], [['paint failed'], 0, false]);
+  assert.equal(page.doc.activeElement?.dataset?.labEdit, 'toggle');
+  // The next paint (after a gate check) draws the page as it is.
+  page.repeatGate();
+  await bounded(page.settled(), 'the queue is through');
+  assert.equal(inView('toggle').getAttribute('aria-expanded'), 'false');
+  // An opening waiting behind a gate check is called off from beside the toggle: the focus follows, nothing is read.
+  const gate = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/gate', hold: gate.promise });
+  page.repeatGate();
+  await until(() => page.sent.at(-1) === 'GET /api/lab/gate', 'the gate is asked');
+  const before = reads();
+  inView('toggle').focus();
+  inView('toggle').click();
+  assert.deepEqual([inView('toggle').disabled, inView('cancel')?.disabled], [true, false]);
+  assert.ok(page.doc.activeElement === inView('cancel'), 'the focus moves to "cancel" while the toggle cannot take it');
+  inView('cancel').click();
+  assert.deepEqual([inView('cancel') === null, inView('toggle').disabled, page.doc.activeElement === inView('toggle')], [true, false, true]);
+  gate.resolve();
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([reads(), cells(), page.shown('range-editor')], [before, 0, false]);
+  // Left with an opening's answer on its way (its request has reached the service): nothing of it reaches the page.
+  const held = deferred();
+  const entered = deferred();
+  page.faults.push({ match: (p) => { if (p !== '/api/lab/spot-ranges') return false; entered.resolve(); return true; }, hold: held.promise });
+  inView('toggle').click();
+  await bounded(entered.promise, 'the open\'s request reached the service');
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  held.resolve();
+  await bounded(page.settled(), 'the queue is through');
+  await sleep(20);
+  assert.deepEqual([cells(), page.shown('range-editor'), page.controller.state.editor.shown, page.controller.state.editor.waiting], [0, false, false, null]);
+});
+
+test('#364 a lost authorization told by the keepalive takes the weights off at once: an answer held past it paints nothing, and nothing more is sent', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+  const held = deferred();
+  const entered = deferred();
+  page.faults.push({ match: (p) => { if (p !== '/api/lab/spot-ranges') return false; entered.resolve(); return true; }, hold: held.promise });
+  inView('toggle').click();
+  await bounded(entered.promise, 'the open\'s request reached the service');
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  assert.equal(page.controller.state.lost, true);
+  assert.ok((page.text('lab-status') + page.view()).includes(labError('UNAUTHORIZED')), 'the page says so');
+  // The answer that was on its way (the service gave it: the weights are real) arrives: nothing is painted.
+  held.resolve();
+  await bounded(page.settled(), 'the queue is through');
+  await sleep(20);
+  assert.deepEqual([cells(), page.shown('range-editor'), page.$('range-editor').children.length], [0, false, 0]);
+  // Nothing more is sent with the same credentials: not the gate check, not another open, not the keepalive.
+  const before = page.sent.length;
+  page.repeatGate();
+  inView('toggle')?.click();
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  await sleep(20);
+  assert.equal(page.sent.length, before);
 });

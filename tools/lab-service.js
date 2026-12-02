@@ -443,8 +443,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      * changed: an edit always makes a spot of its own, whose solve is a solve of its own. Its content passes the gate
      * with the charts of the spot it came from (the editor starts from them).
      */
-    async editSpot({ spotId, ranges } = {}, send) {
+    async editSpot(input, send) {
       open();
+      const { spotId, ranges } = input !== null && typeof input === 'object' ? input : {};
       const copies = editedRanges(ranges);
       const base = spotFor(spotId);
       if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
@@ -466,8 +467,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     },
 
     /** The two starting ranges of a preset spot and the ones it was made with, for the range editor. */
-    async spotRanges({ spotId } = {}, send) {
+    async spotRanges(input, send) {
       open();
+      const { spotId } = input !== null && typeof input === 'object' ? input : {};
       const entry = spotFor(spotId);
       if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
       let payload;

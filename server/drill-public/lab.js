@@ -90,14 +90,22 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     queue = run.catch(() => {});
     return run;
   }
+  // A refused authorization is final for this page (the link has to be opened again): asking again with the same
+  // credentials changes nothing, so nothing more is sent.
+  const authLost = () => lostBy === 'UNAUTHORIZED' || lostBy === 'FORBIDDEN';
   // One request. After the page was left nothing is sent and no answer is used.
   async function ask(path, options) {
     if (disposed) return GONE;
+    if (authLost()) return { ok: false, code: lostBy };
     let answer;
     try { answer = await api(path, options); } catch { answer = { ok: false, code: 'CONNECTION' }; }
     if (disposed) return GONE;
     // The service answered: a connection that was lost is back, and the notice that said so goes with it.
     if (answer.code !== 'CONNECTION' && lostBy === 'CONNECTION') { lostBy = null; state.lost = false; for (const slot of ['error', 'readError', 'progressError']) if (state[slot] === 'CONNECTION') state[slot] = null; }
+    // A lost authorization takes effect here, whoever asked and whether or not the answer is still wanted (a reply
+    // that arrives after its request was superseded is dropped by its caller): the editor's weights come off, and
+    // the trainer record's trends come off, and nothing more is sent. The caller still puts up its own notice.
+    if (answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { revokeEditor(); clearHistory(); state.lost = true; lostBy = answer.code; }
     return answer;
   }
 
@@ -548,7 +556,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       if (ticket !== listing) return;
       const list = await ask(`/api/lab/hand?game=${encodeURIComponent(gameId)}&hand=${handNo}`);
-      // Another hand was asked for meanwhile: this answer is not its list.
+      // A lost authorization is acted on whoever asked; otherwise another hand asked for meanwhile makes this answer
+      // nobody's.
+      if (list.code === 'UNAUTHORIZED' || list.code === 'FORBIDDEN') { state.notice = ''; failure(list.code); return; }
       if (ticket !== listing) return;
       state.notice = '';
       if (!list.ok) { refuse(list.code, () => openHand(gameId, handNo), () => ticket === listing, 'hand'); return; }
@@ -718,10 +728,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
     return enqueue(async () => {
       // Looked at before anything is sent: a submit whose editor was closed or replaced, or that another change got
-      // ahead of, sends nothing, and having superseded nothing it leaves nothing to read again.
+      // ahead of, sends nothing.
       if (!holds(ticket) || state.busy) { letGo(ticket); return; }
+      // What the tab is reading, and what the user picked after the click, is left as it is: a made spot takes the
+      // screen (install supersedes it all), a refused one leaves it to go on.
       state.busy = true;
-      supersede();
       Object.assign(state, { retry: null, error: null });
       emit();
       let readAgain = true;
@@ -738,7 +749,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         state.busy = false;
         letGo(ticket);
       }
-      // The turn superseded what the tab was reading: it is read again, behind whatever waits (a gate check first).
+      // Refused: the tab is read again if it has nothing to show, behind whatever waits (a gate check, a later click).
       if (readAgain) void enqueue(show);
     });
   }
@@ -853,6 +864,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.historyPeriod = period;
     return loadHistory();
   }
+  /** The keepalive (not one of the lab's requests) was refused: a lost authorization takes effect at once. */
+  function heard(code) {
+    if (disposed || (code !== 'UNAUTHORIZED' && code !== 'FORBIDDEN')) return;
+    failure(code);
+    emit();
+  }
 
   /** Resolves when nothing is waiting in the queue any more (for tests and for an orderly close). */
   async function settled() {
@@ -861,9 +878,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick,
     setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
-    openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged,
+    openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod,
-    dispose() { disposed = true; unwatch(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; } } };
+    dispose() { disposed = true; unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; } } };
 }
 
 // ---- the page ------------------------------------------------------------------------------------------------
@@ -1005,13 +1022,18 @@ export function mountLab({ doc = document, location = window.location, history =
   // built when an opening of the editor is granted and otherwise brought up to date in place, so a click or the
   // focus inside it survives. It holds weights only while the controller's grant holds.
   let editorBuilt = null;
+  let editorControls = null; // the card's controls by key, for the opening it was built for
   const positionsOf = () => state.spot?.context?.positions ?? ['먼저 행동하는 쪽', '나중에 행동하는 쪽'];
   function buildEditor(box, editor) {
     const positions = positionsOf();
     const head = el('div', null, 'lab-editor-head');
     const close = button('닫기', () => controller.closeEditor(), 'ui-btn ui-btn--quiet');
     close.dataset.labEdit = 'close';
-    head.append(el('h2', '레인지 편집', 'ui-h3'), close);
+    // Where the focus goes when the card opens.
+    const title = el('h2', '레인지 편집', 'ui-h3');
+    title.tabIndex = -1;
+    title.dataset.labEdit = 'title';
+    head.append(title, close);
     const sides = el('div', null, 'ui-segmented');
     sides.setAttribute('role', 'group');
     sides.setAttribute('aria-label', '고칠 쪽');
@@ -1053,11 +1075,12 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     box.replaceChildren(head, el('p', '칸을 누르면 고른 붓 가중치로 바뀝니다. 고친 레인지로 풀면 그 레인지의 새 스팟이 화면을 대신합니다(원래 스팟은 바뀌지 않습니다).', 'ui-caption'),
       sides, brushes, grid, summary, actions);
+    return new Map([...box.querySelectorAll('[data-lab-edit]')].map((node) => [node.dataset.labEdit, node]));
   }
   // Brings the card up to date in place: the cells of the side being edited, the pressed buttons, the summary and
   // what can be pressed (while a submit waits, nothing but "close").
-  function syncEditor(box, editor) {
-    const at = (key) => [...box.querySelectorAll('[data-lab-edit]')].find((node) => node.dataset.labEdit === key);
+  function syncEditor(editor) {
+    const at = (key) => editorControls.get(key);
     const pending = Boolean(editor.waiting);
     for (const side of [0, 1]) { const b = at(`side:${side}`); b.setAttribute('aria-pressed', String(editor.side === side)); b.disabled = pending; }
     for (const weight of EDITOR_BRUSHES) { const b = at(`brush:${weight}`); b.setAttribute('aria-pressed', String(editor.brush === weight)); b.disabled = pending; }
@@ -1086,11 +1109,12 @@ export function mountLab({ doc = document, location = window.location, history =
       box.replaceChildren();
       box.hidden = true;
       editorBuilt = null;
+      editorControls = null;
       return;
     }
     const key = `${editor.spotId}:${editor.gen}`;
-    if (key !== editorBuilt) { buildEditor(box, editor); editorBuilt = key; }
-    syncEditor(box, editor);
+    if (key !== editorBuilt) { editorControls = buildEditor(box, editor); editorBuilt = key; }
+    syncEditor(editor);
     box.hidden = false;
   }
   // The toggle line under the spot's summary, with the editor's own notice beside it.
@@ -1106,6 +1130,8 @@ export function mountLab({ doc = document, location = window.location, history =
     b.setAttribute('aria-controls', 'range-editor');
     b.disabled = loading;
     row.append(b);
+    // An opening that is waiting can be called off from here (its card does not exist yet).
+    if (loading) { const cancel = button('취소', () => controller.closeEditor(), 'ui-btn ui-btn--quiet'); cancel.dataset.labEdit = 'cancel'; row.append(cancel); }
     if (editor?.error) row.append(el('p', labError(editor.error), 'ui-error'));
     return row;
   }
@@ -1236,9 +1262,20 @@ export function mountLab({ doc = document, location = window.location, history =
     const active = lab.contains(doc.activeElement) ? doc.activeElement : null;
     const focused = active?.dataset?.labCell ?? null;
     const toggled = active?.dataset?.labEdit ?? null;
-    try { paint(lab, status); renderEditor(); } finally {
-      if (focused) for (const cell of lab.querySelectorAll('[data-lab-cell]')) if (cell.dataset.labCell === focused) { cell.focus(); break; }
-      if (toggled) for (const node of lab.querySelectorAll('[data-lab-edit]')) if (node.dataset.labEdit === toggled) { node.focus(); break; }
+    const box = $('range-editor');
+    const wasBuilt = editorBuilt;
+    const inEditor = box.contains(doc.activeElement);
+    const loose = !doc.activeElement || doc.activeElement === doc.body;
+    // The editor first, on its own: weights the grant no longer covers come off even when the rest of the paint fails.
+    try { renderEditor(); } finally {
+      try { paint(lab, status); } finally {
+        const control = (key) => [...lab.querySelectorAll('[data-lab-edit]')].find((node) => node.dataset.labEdit === key && !node.disabled) ?? null;
+        if (focused) for (const cell of lab.querySelectorAll('[data-lab-cell]')) if (cell.dataset.labCell === focused) { cell.focus(); break; }
+        if (editorBuilt && editorBuilt !== wasBuilt && (loose || toggled === 'toggle' || toggled === 'cancel')) editorControls?.get('title')?.focus();
+        else if (!editorBuilt && wasBuilt && inEditor) control('toggle')?.focus();
+        // The toggle and "cancel" stand in for each other while one of them cannot take the focus.
+        else if (toggled) (control(toggled) ?? control(toggled === 'toggle' ? 'cancel' : toggled === 'cancel' ? 'toggle' : ''))?.focus();
+      }
     }
   }
   function paint(lab, status) {
@@ -1396,7 +1433,7 @@ export function mountLab({ doc = document, location = window.location, history =
   if (!entry.token) { $('lab-status').textContent = '접속 토큰이 없습니다. 학습실 링크를 다시 열어 주세요.'; return controller; }
   // The keepalive is the study service's own (it tells the service a page is open and carries no lab content); it
   // is not one of the lab's requests and does not wait in their queue.
-  const stopHeartbeat = heartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost });
+  const stopHeartbeat = heartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost, onError: (code) => controller.heard(code) });
   const gateTimer = every(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
   // Leaving: the content comes off the page first (a document kept in the back/forward cache keeps its DOM), then
   // everything stops.
