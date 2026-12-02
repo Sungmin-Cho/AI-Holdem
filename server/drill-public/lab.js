@@ -68,10 +68,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
-  // would never be cleared).
+  // would never be cleared). Whether the last paint went through is kept: content installed when it failed may never
+  // have been on screen (see failure()).
+  let unpainted = false;
   const emit = () => {
     if (disposed) return;
-    try { onState(state); } catch (error) { onPaintError(error); }
+    try { onState(state); unpainted = false; } catch (error) { unpainted = true; onPaintError(error); }
   };
   const GONE = { ok: false, code: 'DISPOSED' };
   // Runs `op` after everything asked before it; an operation never overlaps another.
@@ -158,7 +160,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (code === 'DISPOSED') return;
     // A lost authorization takes the editor's weights off the screen at once, whoever asked, and the retries with
     // them: asked again with the same credentials, nothing can succeed.
-    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { revokeEditor(); Object.assign(state, { retry: null, retryContent: null }); }
+    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
+      // If the last paint failed, what the state holds may never have been shown: the refusal's paint would be the
+      // first to show it. It comes off instead (with whatever was shown before it: the safe side).
+      if (unpainted) clearContent();
+      revokeEditor();
+      Object.assign(state, { retry: null, retryContent: null });
+    }
     if (hidesContent(code)) { lockScreen(code); return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
@@ -575,8 +583,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (After a refused authorization the row keeps what it said: nothing can be asked.)
     if (!hand || state.busy || authLost()) return Promise.resolve();
     // The row being tried is marked as such; the row whose spot is on screen stays the current one until it is replaced.
-    Object.assign(hand, { attempt: decisionId, refusedAt: null, refused: null });
+    // (What another row said goes when this one is asked for, not at the click: a pick called off in the queue leaves
+    // it as it was.)
+    hand.attempt = decisionId;
     return change(() => state.hand === hand, async () => {
+      Object.assign(hand, { refusedAt: null, refused: null });
       state.notice = '스팟을 만들고 있습니다.';
       emit();
       const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree } }));
@@ -974,7 +985,8 @@ export function mountLab({ doc = document, location = window.location, history =
     grid.setAttribute('aria-label', `${view === 'opponent' ? '상대 레인지' : '행동하는 쪽의 레인지와 전략'}. 화살표 키로 칸을 옮깁니다.`);
     const cells = [];
     for (const cell of model.cells) {
-      const act = cell.present && view === 'strategy' && select;
+      // (A class's detail is read from the service: after a refused authorization the cell only names its hand.)
+      const act = cell.present && view === 'strategy' && select && !controller.authLost();
       const b = el('button', cell.cls, `lab-cell${cell.present ? '' : ' is-absent'}${cell.cls === picked && view === 'strategy' ? ' is-picked' : ''}`);
       b.type = 'button';
       b.title = cell.label;
@@ -1145,7 +1157,7 @@ export function mountLab({ doc = document, location = window.location, history =
       swatch.setAttribute('aria-hidden', 'true');
       item.append(swatch, el('span', row.label, 'lab-action-label'), el('span', row.share === null ? '—' : pct(row.share, 1), 'lab-action-share ui-num'));
       if (row.note) item.append(el('span', row.note, 'ui-caption'));
-      if (navigate) item.append(button('이 행동 뒤', () => controller.descend(row.index), 'ui-btn ui-btn--quiet'));
+      if (navigate) { const b = button('이 행동 뒤', () => controller.descend(row.index), 'ui-btn ui-btn--quiet'); b.disabled = controller.authLost(); item.append(b); }
       list.append(item);
     }
     box.append(list);
@@ -1174,7 +1186,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (node.kind === 'chance') {
       box.append(el('p', `${streetLabel(node.street)} 카드를 고르세요.`, 'lab-node-head'));
       const picker = el('div', null, 'lab-picker');
-      for (const card of node.cards) { const b = button('', () => controller.dealCard(card), 'lab-card-btn'); b.setAttribute('aria-label', `${card} 딜`); b.append(renderCard(card, { small: true, doc })); picker.append(b); }
+      for (const card of node.cards) { const b = button('', () => controller.dealCard(card), 'lab-card-btn'); b.setAttribute('aria-label', `${card} 딜`); b.disabled = controller.authLost(); b.append(renderCard(card, { small: true, doc })); picker.append(b); }
       box.append(picker);
       return;
     }
@@ -1385,8 +1397,10 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     const crumbs = el('nav', null, 'lab-crumbs');
     crumbs.setAttribute('aria-label', '행동 경로');
-    crumbs.append(button('처음', () => controller.back(0), 'ui-btn ui-btn--quiet'));
-    state.steps.forEach((step, k) => crumbs.append(el('span', '›', 'lab-crumb-sep'), button(step, () => controller.back(k + 1), 'ui-btn ui-btn--quiet')));
+    // (Moving along the path reads the node there: after a refused authorization it cannot be read.)
+    const crumb = (text, k) => { const b = button(text, () => controller.back(k), 'ui-btn ui-btn--quiet'); b.disabled = controller.authLost(); return b; };
+    crumbs.append(crumb('처음', 0));
+    state.steps.forEach((step, k) => crumbs.append(el('span', '›', 'lab-crumb-sep'), crumb(step, k + 1)));
     const node = el('div', null, 'lab-node');
     renderNode(node, state.node, { navigate: true });
     lab.append(crumbs, node);
