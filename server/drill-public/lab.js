@@ -631,7 +631,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 
 // ---- the page ------------------------------------------------------------------------------------------------
 
-function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch } = {}) {
+/**
+ * Puts the page on `doc` and starts it; returns its controller. The options other than the document's own are
+ * seams for the page's DOM tests: the controller's timers, the repeat of the gate check and the keepalive.
+ */
+export function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch,
+  controllerOptions = {}, every = (fn, ms) => setInterval(fn, ms), stopEvery = (id) => clearInterval(id), heartbeat = startReplayHeartbeat } = {}) {
   const $ = (id) => doc.getElementById(id);
   const entry = readLabEntry(location);
   history.replaceState(null, '', entry.cleanUrl);
@@ -652,7 +657,7 @@ function mountLab({ doc = document, location = window.location, history = window
       return { ...body, ok: response.ok && body.ok === true };
     } finally { clearTimeout(timer); }
   }
-  const controller = createLabController({ api, onState: render });
+  const controller = createLabController({ ...controllerOptions, api, onState: render });
   const { state } = controller;
 
   // ---- the form -------------------------------------------------------------------------------------------
@@ -978,8 +983,8 @@ function mountLab({ doc = document, location = window.location, history = window
   if (!entry.token) { $('lab-status').textContent = '접속 토큰이 없습니다. 학습실 링크를 다시 열어 주세요.'; return controller; }
   // The keepalive is the study service's own (it tells the service a page is open and carries no lab content); it
   // is not one of the lab's requests and does not wait in their queue.
-  const stopHeartbeat = startReplayHeartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost });
-  const gateTimer = setInterval(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
+  const stopHeartbeat = heartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost });
+  const gateTimer = every(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
   // Leaving: the content comes off the page first (a document kept in the back/forward cache keeps its DOM), then
   // everything stops.
   doc.defaultView?.addEventListener('pagehide', () => {
@@ -989,7 +994,7 @@ function mountLab({ doc = document, location = window.location, history = window
     for (const id of ['solve-line', 'solve-note', 'lab-status']) $(id).textContent = '';
     controller.dispose();
     stopHeartbeat();
-    clearInterval(gateTimer);
+    stopEvery(gateTimer);
   }, { once: true });
   // Back in view after being hidden: nothing was checked meanwhile, so the content is covered until the gate is asked.
   doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') void controller.resume(); });

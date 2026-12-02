@@ -93,6 +93,8 @@ export function createMiniDocument() {
   };
   doc.body = new MiniNode(doc, 'body');
   doc.activeElement = doc.body;
+  // Elements are found by their `id` property (set it on a node to give it one).
+  doc.getElementById = (id) => { for (const node of doc.body.walk()) if (node.id === id) return node; return null; };
   return doc;
 }
 

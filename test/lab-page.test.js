@@ -1,0 +1,328 @@
+// #358: the solver lab page (server/drill-public/lab.js) as the user sees it. The page is mounted on a small DOM built
+// from the elements lab.html gives an id, and talks to a real study listener (real worker, real gate, real store)
+// through a fetch the test can make fail or hold. What is checked is what the paint puts on screen for the states
+// the controller reaches: the cover over content, the measurement-run lock, a solve the page stopped following, a
+// played hand's spot under the hand it came from, the page leaving and coming back, and the two retry buttons.
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { startDrillServer } from '../tools/drill-server.js';
+import { mountLab } from '../server/drill-public/lab.js';
+import { LAB_STALLED_KO, labError } from '../server/drill-public/lab-format.js';
+import { createMiniDocument } from './helpers/mini-dom.js';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+
+// The lab's worker is unref'd (the listener keeps a study service alive); the test holds the loop while it waits.
+const holdLoop = setInterval(() => {}, 1000);
+after(() => clearInterval(holdLoop));
+
+const TOKEN = 'lab-page-token';
+const HTML = fs.readFileSync(new URL('../server/drill-public/lab.html', import.meta.url), 'utf8');
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+async function until(predicate, what, timeout = 20_000) {
+  const deadline = Date.now() + timeout;
+  while (!predicate()) {
+    if (Date.now() > deadline) assert.fail(`never: ${what}`);
+    await sleep(5);
+  }
+}
+const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
+
+/** Every element lab.html gives an id, with its initial hidden/checked/disabled state, on a small DOM. */
+function buildPage() {
+  const doc = createMiniDocument();
+  for (const [, tag, attrs] of HTML.matchAll(/<([a-z][a-z0-9]*)\b([^>]*\bid="[^"]+"[^>]*)>/g)) {
+    const node = doc.createElement(tag);
+    node.id = /\bid="([^"]+)"/.exec(attrs)[1];
+    const flag = (name) => new RegExp(`(^|\\s)${name}(\\s|$)`).test(attrs);
+    node.hidden = flag('hidden');
+    node.checked = flag('checked');
+    node.disabled = flag('disabled');
+    doc.body.append(node);
+  }
+  const events = (target) => {
+    const handlers = new Map();
+    target.addEventListener = (type, handler, options) => { if (!handlers.has(type)) handlers.set(type, []); handlers.get(type).push({ handler, once: options?.once === true }); };
+    target.fire = (type, event = {}) => {
+      for (const entry of [...(handlers.get(type) ?? [])]) {
+        if (entry.once) handlers.set(type, handlers.get(type).filter((other) => other !== entry));
+        entry.handler({ type, ...event });
+      }
+    };
+    return target;
+  };
+  events(doc);
+  doc.visibilityState = 'visible';
+  doc.defaultView = events({});
+  return doc;
+}
+
+/**
+ * A real study listener on its own store, and the page mounted against it. `faults` are consulted for every request
+ * in order: the first whose `match(pathname, init)` holds answers instead of the service (once, unless `keep`);
+ * `answer` is { status, body }, 'throw' (the connection fails), or a function of the service's own answer.
+ */
+async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '' } = {}) {
+  const server = await startDrillServer({ storeDir, token: TOKEN });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.port}`;
+  const faults = [];
+  const sent = [];
+  const fetcher = async (pathname, init) => {
+    sent.push(`${init.method} ${pathname}`);
+    const at = faults.findIndex((fault) => fault.match(pathname, init));
+    const fault = at < 0 ? null : faults[at];
+    if (fault && !fault.keep) faults.splice(at, 1);
+    if (fault?.hold) await fault.hold;
+    if (fault?.answer === 'throw') throw new TypeError('fetch failed');
+    let status;
+    let body;
+    if (fault && typeof fault.answer === 'object') ({ status, body } = fault.answer);
+    else {
+      const response = await fetch(`${base}${pathname}`, { method: init.method, headers: init.headers, body: init.body });
+      status = response.status;
+      body = await response.json();
+      if (fault && typeof fault.answer === 'function') body = fault.answer(body);
+    }
+    return { ok: status >= 200 && status < 300, status, json: async () => body };
+  };
+  const doc = buildPage();
+  const deadlines = [];
+  const repeats = [];
+  const page = { reloads: 0, heartbeatStopped: false, repeatsStopped: 0 };
+  const location = { href: `${base}/lab.html${search}#token=${TOKEN}`, reload() { page.reloads += 1; } };
+  const controller = mountLab({ doc, location, history: { replaceState() {} }, fetcher,
+    controllerOptions: {
+      // Progress is polled at once rather than a second later.
+      setTimer: (fn) => setTimeout(fn, 5), clearTimer: (id) => clearTimeout(id),
+      // The minute a gate answer covers is the test's to end.
+      setDeadline: (fn) => { const entry = { fn, live: true }; deadlines.push(entry); return entry; },
+      clearDeadline: (entry) => { entry.live = false; },
+    },
+    every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery: () => { page.repeatsStopped += 1; },
+    heartbeat: () => () => { page.heartbeatStopped = true; } });
+  t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
+  const $ = (id) => doc.getElementById(id);
+  Object.assign(page, {
+    doc, $, controller, faults, sent, storeDir, server,
+    shown: (id) => !$(id).hidden,
+    text: (id) => $(id).textContent,
+    view: () => $('lab-view').textContent,
+    has: (selector) => $('lab-view').querySelectorAll(selector).length > 0,
+    buttonsIn: (id) => [...$(id).querySelectorAll('button')].map((b) => b.textContent),
+    click: (id) => { $(id).click(); },
+    clickIn: (id, label) => { const b = [...$(id).querySelectorAll('button')].find((node) => node.textContent === label); assert.ok(b, `no "${label}" button in ${id}`); b.click(); },
+    // The gate check the page repeats every 30 s, now.
+    repeatGate: () => { for (const fn of repeats) fn(); },
+    // The minute since the gate last said "open" is over.
+    endMinute: () => { const live = deadlines.filter((entry) => entry.live); assert.ok(live.length > 0, 'no minute is running'); for (const entry of live) { entry.live = false; entry.fn(); } },
+    settled: () => controller.settled(),
+  });
+  // The form is filled once the presets have arrived (after the paint that shows it).
+  await until(() => page.$('f-seated').children.length > 0, 'the presets arrived');
+  return page;
+}
+
+// Makes a river spot from the form (a random board) and waits for its solution to be on screen.
+async function riverSpot(page) {
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen');
+}
+
+test('#358 the cover: content leaves the screen while the gate has not said "open", and comes back when it does', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  assert.ok(page.shown('solve-panel'));
+  assert.ok(page.shown('solve-more'));
+  // The page comes back into view: covered at once, before the gate has answered.
+  const gate = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/gate', hold: gate.promise, answer: { status: 200, body: { ok: true, locked: false, retry: true } } });
+  page.doc.fire('visibilitychange');
+  await until(() => !page.has('.lab-matrix'), 'the content is covered');
+  assert.match(page.view(), /내용을 보여도 되는지 학습 서비스에 확인하고 있습니다/);
+  assert.deepEqual(page.buttonsIn('lab-view'), ['지금 다시 확인']);
+  assert.equal(page.shown('solve-more'), false, 'nothing of the covered solve is offered');
+  // The gate cannot say ("ask again"): still covered, and the page says it could not check.
+  gate.resolve();
+  await until(() => /확인하지 못했습니다/.test(page.view()), 'the page says it could not check');
+  assert.equal(page.has('.lab-matrix'), false);
+  // "Check now" asks the gate (open this time): the content is read again and shown.
+  page.clickIn('lab-view', '지금 다시 확인');
+  await until(() => page.has('.lab-matrix'), 'the content is back');
+  assert.ok(page.shown('solve-more'));
+  // A minute after the gate last said "open", the content is covered by itself, without a request.
+  const before = page.sent.length;
+  page.endMinute();
+  await until(() => !page.has('.lab-matrix'), 'the content is covered after the minute');
+  assert.equal(page.sent.length, before, 'covering asked nothing');
+  // The repeated check finds the gate open: back.
+  page.repeatGate();
+  await until(() => page.has('.lab-matrix'), 'the content is back after the next check');
+});
+
+test('#358 a measurement run: everything comes off the screen, and "check now" brings back an empty lab once it is over', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const session = path.join(page.storeDir, '.training', 'drill-session.json');
+  fs.writeFileSync(session, JSON.stringify({ sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null }));
+  page.repeatGate();
+  await until(() => page.view().includes(labError('GRID_LOCKED')), 'the lock is on screen');
+  assert.equal(page.has('.lab-matrix'), false);
+  assert.deepEqual(page.buttonsIn('lab-view'), ['지금 다시 확인']);
+  assert.equal(page.shown('solve-panel'), false, 'the solve is gone with the spot');
+  assert.equal(page.shown('lab-retry'), false);
+  assert.equal(page.shown('lab-retry-change'), false);
+  // Still running: still locked.
+  page.clickIn('lab-view', '지금 다시 확인');
+  await page.settled();
+  assert.ok(page.view().includes(labError('GRID_LOCKED')));
+  // Over: the lock goes, and what was on screen before it stays gone.
+  fs.rmSync(session);
+  page.clickIn('lab-view', '지금 다시 확인');
+  await until(() => page.view().includes('스팟을 만들면 여기에 풀이가 나옵니다.'), 'the lab is open again');
+  assert.equal(page.text('lab-status').includes(labError('GRID_LOCKED')), false);
+  await riverSpot(page);
+});
+
+test('#358 a solve the page stopped following: every tab says so, and "look again" is on offer until it is used', async (t) => {
+  const page = await open(t);
+  // The start is answered "running", and the progress cannot be read.
+  page.faults.push({ match: (p, init) => p === '/api/lab/solve' && init.method === 'POST', answer: (body) => ({ ...body, solve: { ...body.solve, state: 'running' } }) });
+  const unreadable = { match: (p) => p.startsWith('/api/lab/solve?id='), answer: 'throw', keep: true };
+  page.faults.push(unreadable);
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('solve-recheck'), 'the page stopped following the solve');
+  assert.ok(page.text('lab-status').includes(labError('CONNECTION')));
+  assert.ok(page.view().includes(LAB_STALLED_KO), 'the spot tab');
+  page.click('tab-trainer');
+  await until(() => page.view().includes(LAB_STALLED_KO), 'the trainer tab');
+  assert.ok(page.shown('solve-recheck'));
+  page.click('tab-mine');
+  await page.settled();
+  assert.ok(page.shown('solve-recheck'), 'the button stays with the solve on every tab');
+  assert.equal(page.view().includes(LAB_STALLED_KO), false, 'the played-hand tab does not show a preset spot');
+  page.click('tab-spot');
+  await page.settled();
+  assert.ok(page.view().includes(LAB_STALLED_KO));
+  // Looked at again, with the progress readable: the solution comes, the button goes.
+  page.faults.splice(page.faults.indexOf(unreadable), 1);
+  page.click('solve-recheck');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen');
+  assert.equal(page.shown('solve-recheck'), false);
+  assert.equal(page.view().includes(LAB_STALLED_KO), false);
+});
+
+test('#358 a played hand\'s spot is shown only under the hand it came from', async (t) => {
+  const storeDir = createOwnedTempDir('lab-page');
+  const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+  const played = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
+  const game = await playScriptedHands(storeDir, { hands: [played, played] });
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1` });
+  await until(() => page.text('hand-panel').includes('핸드 1의 내 결정'), 'hand 1 is listed');
+  assert.equal(page.$('tab-mine').getAttribute('aria-pressed'), 'true');
+  assert.equal(page.shown('spot-form'), false);
+  page.clickIn('hand-panel', page.buttonsIn('hand-panel').find((label) => label.includes('턴')));
+  await until(() => page.has('.lab-grade'), 'the decision is compared with the solution');
+  assert.match(page.view(), /내 패/);
+  const current = () => [...page.$('hand-panel').querySelectorAll('button')].filter((b) => b.getAttribute('aria-current') === 'true').map((b) => b.textContent);
+  assert.equal(current().length, 1);
+  assert.match(current()[0], /턴/);
+  // Another hand is listed: the spot on screen is not its own.
+  void page.controller.openHand(game.gameId, 2);
+  await until(() => page.text('hand-panel').includes('핸드 2의 내 결정'), 'hand 2 is listed');
+  assert.equal(page.has('.lab-grade'), false);
+  assert.match(page.view(), /다른 핸드\(핸드 1\)의 결정입니다/);
+  assert.deepEqual(current(), []);
+  // Back to the hand it came from: shown again.
+  void page.controller.openHand(game.gameId, 1);
+  await until(() => page.has('.lab-grade'), 'the comparison is back under hand 1');
+  assert.equal(current().length, 1);
+  // The preset tabs do not show a played hand's spot.
+  page.click('tab-spot');
+  await page.settled();
+  assert.equal(page.has('.lab-grade'), false);
+  assert.match(page.view(), /플레이한 핸드의 스팟입니다/);
+});
+
+test('#358 leaving the page takes the content off first and stops everything; a page restored from the back/forward cache starts over', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  assert.equal(page.$('lab-view').children.length, 0);
+  assert.equal(page.$('hand-panel').children.length, 0);
+  assert.equal(page.shown('solve-panel'), false);
+  for (const id of ['solve-line', 'solve-note', 'lab-status']) assert.equal(page.text(id), '', id);
+  assert.equal(page.heartbeatStopped, true);
+  assert.equal(page.repeatsStopped, 1);
+  // Nothing is asked or painted afterwards.
+  const before = page.sent.length;
+  await page.controller.checkGate();
+  page.repeatGate();
+  await sleep(50);
+  assert.equal(page.sent.length, before);
+  assert.equal(page.$('lab-view').children.length, 0);
+  // Shown again without the cache: nothing to do. From the cache: the page loads again.
+  page.doc.defaultView.fire('pageshow', { persisted: false });
+  assert.equal(page.reloads, 0);
+  page.doc.defaultView.fire('pageshow', { persisted: true });
+  assert.equal(page.reloads, 1);
+});
+
+test('#358 the two retry buttons: each shows only for a request of its own kind that still applies', async (t) => {
+  const page = await open(t);
+  assert.equal(page.shown('lab-retry'), false);
+  assert.equal(page.shown('lab-retry-change'), false);
+  // A read of the solution the service was too busy for.
+  page.faults.push({ match: (p) => p === '/api/lab/node', answer: { status: 409, body: { ok: false, code: 'LAB_BUSY' } } });
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('lab-retry'), 'the read can be tried again');
+  assert.equal(page.shown('lab-retry-change'), false);
+  assert.ok(page.text('lab-status').includes(labError('LAB_BUSY')));
+  // Covered: no read is offered; uncovered, the same retry is back (the read is not made behind the user's back).
+  const gate = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/gate', hold: gate.promise });
+  page.doc.fire('visibilitychange');
+  await until(() => /확인하고 있습니다/.test(page.view()), 'covered');
+  assert.equal(page.shown('lab-retry'), false);
+  gate.resolve();
+  await until(() => page.shown('lab-retry'), 'the retry is back');
+  assert.equal(page.has('.lab-matrix'), false);
+  page.click('lab-retry');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen');
+  assert.equal(page.shown('lab-retry'), false);
+  // A change (a new spot) the drill lock was too busy for: its own button, with its own words.
+  page.faults.push({ match: (p) => p === '/api/lab/spot', answer: { status: 409, body: { ok: false, code: 'LOCKED' } } });
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('lab-retry-change'), 'the change can be made again');
+  assert.equal(page.text('lab-retry-change'), '스팟 만들기·풀이 시작 다시 시도');
+  assert.equal(page.shown('lab-retry'), false);
+  assert.ok(page.has('.lab-matrix'), 'the solve that stands stays on screen');
+  page.click('lab-retry-change');
+  await until(() => !page.shown('lab-retry-change') && page.has('.lab-matrix') && page.sent.filter((line) => line === 'POST /api/lab/spot').length === 3, 'the change was made');
+});
+
+test('#358 a hand list the service was too busy for is retried by the change button, with its own words', async (t) => {
+  const storeDir = createOwnedTempDir('lab-page');
+  const game = await playScriptedHands(storeDir, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] } } }] });
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1` });
+  await until(() => page.text('hand-panel').includes('핸드 1의 내 결정'), 'hand 1 is listed');
+  // Ask for it again with the list refused once.
+  page.faults.push({ match: (p) => p.startsWith('/api/lab/hand?'), answer: { status: 409, body: { ok: false, code: 'LOCKED' } } });
+  void page.controller.openHand(game.gameId, 1);
+  await until(() => page.shown('lab-retry-change'), 'the list can be asked for again');
+  assert.equal(page.text('lab-retry-change'), '핸드 요청 다시 시도');
+  assert.equal(page.shown('lab-retry'), false);
+  page.click('lab-retry-change');
+  await until(() => page.text('hand-panel').includes('핸드 1의 내 결정') && !page.shown('lab-retry-change'), 'hand 1 is listed again');
+});
