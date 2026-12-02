@@ -71,8 +71,13 @@ test('#361: a lab content release in a real service holds the drill lock for the
     took.push(performance.now() - started);
     assert.equal(node.status, 200, JSON.stringify(node));
   }
-  // One event per release (the spot and every read), written by the service before it answers.
-  const gates = rows('events').filter((row) => row.kind === 'lab-gate' && row.pid === handle.pid);
+  // One event per release (the spot and every read). The service writes it once the drill lock is released, which
+  // is after the answer has gone out (the hold includes the release): the last one may come a moment after it.
+  const lockEvents = () => rows('events').filter((row) => row.kind === 'lab-gate' && row.pid === handle.pid);
+  let gates = lockEvents();
+  for (const until = performance.now() + 10_000; gates.length < READS + 1 && performance.now() < until; gates = lockEvents()) {
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
   assert.ok(gates.length >= READS + 1, `${gates.length} lab-gate events`);
   for (const row of gates) assert.ok(Number.isFinite(row.heldMs) && Number.isFinite(row.proofMs) && row.heldMs >= row.proofMs && row.proofMs >= 0, JSON.stringify(row));
   const summary = (values) => {

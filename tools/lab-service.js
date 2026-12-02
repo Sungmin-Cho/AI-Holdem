@@ -118,7 +118,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     open();
     let unproven = null;
     // How long the drill lock is held for one release, and how much of it is the ownership proof (on Windows the
-    // proof is PowerShell children). Kept as a platform diagnostic only (#361): nothing reads it back.
+    // proof is PowerShell children). Kept as a platform diagnostic only (#361): nothing reads it back. It is written once the
+    // lock is released (the hold includes the release), so after the answer has gone out.
     let lockedAt = null;
     let proofMs = null;
     try {
