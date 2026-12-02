@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
@@ -12,6 +13,25 @@ import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 const TOKEN = 'lab-api-token';
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A body too large, told by its length alone: the service refuses it by that header, before reading a byte, and closes
+// the connection. (Sending the bytes would race that close — on Windows the client can see the reset before the
+// answer — and so would a kept-alive socket reused after it: each request has a connection of its own.)
+function oversized(port, route) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ hostname: '127.0.0.1', port, method: 'POST', path: route, agent: false,
+      headers: { 'content-type': 'application/json', 'x-drill-token': TOKEN, 'content-length': String(70 * 1024) } }, (incoming) => {
+      const chunks = [];
+      incoming.on('data', (chunk) => chunks.push(chunk));
+      incoming.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* not JSON */ }
+        resolve({ status: incoming.statusCode, ...(json ?? {}) });
+      });
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
 
 async function serve(t, options = {}) {
   const storeDir = options.storeDir ?? createOwnedTempDir('lab-api');
@@ -326,8 +346,12 @@ test('#364: the range editor\'s two routes over HTTP: offered together, closed b
     const answer = await call('POST', `/api/lab/${route}`, body);
     assert.deepEqual([answer.status, answer.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
   }
-  const huge = await call('POST', '/api/lab/spot-edit', { spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }], pad: 'x'.repeat(70 * 1024) });
-  assert.deepEqual([huge.status, huge.code], [413, 'PAYLOAD_TOO_LARGE']);
+  for (const route of ['/api/lab/spot-edit', '/api/lab/spot-ranges']) {
+    const huge = await oversized(port, route);
+    assert.deepEqual([huge.status, huge.code], [413, 'PAYLOAD_TOO_LARGE'], route);
+  }
+  // (The service still answers afterwards.)
+  assert.equal((await call('POST', '/api/lab/spot-ranges', { spotId: base.spotId })).status, 200);
   // A measurement run: neither route sends anything.
   fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), JSON.stringify({ sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, pending: null }));
   for (const [route, body] of [['spot-ranges', { spotId: base.spotId }], ['spot-edit', { spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }]]) {
