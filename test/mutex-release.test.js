@@ -125,8 +125,10 @@ test('#362: only the very lock this process left is taken back: one replaced mea
 // The path's identity as the lock code reads it (directory or pid file), for hooks that alter one look.
 const identityOf = (file) => { try { const st = fs.statSync(file, { bigint: true }); return { dev: st.dev, ino: st.ino }; } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
 // Puts a lock owned by `pid` where the lock directory is, as another process's acquire would (directory renamed in).
-function replaceLock(dir, pid) {
-  fs.rmSync(dir, { recursive: true });
+// `keep` moves the old lock aside instead of removing it: its directory and pid file stay allocated, so the file
+// system cannot hand their identities to the new ones.
+function replaceLock(dir, pid, { keep = false } = {}) {
+  if (keep) fs.renameSync(dir, `${dir}.retired-${randomUUID()}`); else fs.rmSync(dir, { recursive: true });
   const tmp = `${dir}.${randomUUID()}`;
   fs.mkdirSync(tmp);
   fs.writeFileSync(path.join(tmp, 'pid'), String(pid));
@@ -228,7 +230,7 @@ test('#362: a lock replaced while the release waits for the holder is left to it
   t.after(() => { sleeper.kill(); });
   let refused = 0;
   // The holder lets go, and before the next attempt another process has taken the lock (here: put in by hand).
-  const hooks = { platform: 'win32', unlinkPid() { refused += 1; if (refused === 1) replaceLock(dir, sleeper.pid); throw coded('EBUSY'); } };
+  const hooks = { platform: 'win32', unlinkPid() { refused += 1; if (refused === 1) replaceLock(dir, sleeper.pid, { keep: true }); throw coded('EBUSY'); } };
   const started = performance.now();
   assert.equal(await withNamedLock(root, NAME, () => 'done', { hooks }), 'done');
   assert.equal(refused, 1, 'the release tried to remove a pid file that is not its own');
@@ -279,10 +281,13 @@ test('#362: a release left for later keeps the critical section\'s own error, an
   // Taken back, and the holder lets go at once: held across several turns of the timer, it is not finished
   // under the critical section's feet (the timer does finish the other lock, runExclusive's, meanwhile).
   const pidFile = path.join(dir, 'pid');
+  const other = path.join(root, '.mutex');
+  assert.equal(fs.readFileSync(path.join(other, 'pid'), 'utf8'), String(process.pid), 'runExclusive\'s release was left too');
   await withNamedLock(root, NAME, async () => {
     unlink.held = false;
     await sleep(800);
     assert.deepEqual(unlink.files.filter((file) => file === pidFile), [], 'the timer removed the pid file of a lock taken back');
+    assert.deepEqual([unlink.files.includes(path.join(other, 'pid')), absent(other)], [true, true], 'the timer did not finish the other lock meanwhile');
     assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(process.pid));
     assert.equal(await takeFromAnotherProcess(root, 0), 'failed LOCKED');
   }, { hooks: unlink.hooks, timeoutMs: 0 });
@@ -327,4 +332,63 @@ test('#362 Windows: a pid file held open without sharing delete refuses the rele
   const deadline = performance.now() + 15_000;
   while (!absent(dir)) { assert.ok(performance.now() < deadline, 'the release was never finished'); await sleep(50); }
   assert.equal(await takeFromAnotherProcess(root, 0), 'acquired');
+});
+
+test('#362: a lock that keeps being left again does not hold off the finishing of another one', async () => {
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const [a, b] = ['a.lock.d', 'b.lock.d'];
+  const ua = heldUnlink();
+  const ub = heldUnlink();
+  await withNamedLock(root, a, () => {}, { hooks: ua.hooks });
+  await withNamedLock(root, b, () => {}, { hooks: ub.hooks });
+  // A's holder lets go; B's keeps its file, and B is taken back and left again over and over, with only short turns
+  // of the event loop in between (each release of B waits for its holder first).
+  ua.held = false;
+  for (let round = 0; round < 3 && !absent(path.join(root, a)); round += 1) {
+    assert.equal(await withNamedLock(root, b, () => 'b', { hooks: ub.hooks, timeoutMs: 0 }), 'b');
+    await sleep(5);
+  }
+  assert.equal(absent(path.join(root, a)), true, 'A was never finished while B kept being left');
+  assert.equal(fs.readFileSync(path.join(root, b, 'pid'), 'utf8'), String(process.pid), 'B is still left, as its holder has the file');
+  ub.held = false;
+  const deadline = performance.now() + 10_000;
+  while (!absent(path.join(root, b))) { assert.ok(performance.now() < deadline, 'B was never finished'); await sleep(20); }
+});
+
+test('#362: a retry of the release reads the pid file: a lock replaced during the wait under both identities is left to its new owner', async (t) => {
+  if (skipOnWin32(t, 'the replacement is made by hand inside a refused unlink')) return;
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const pidFile = path.join(dir, 'pid');
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  let refused = 0;
+  let left = null;
+  const hooks = { platform: 'win32',
+    // Both read as the very ones this process installed, as if the file system had handed the numbers out again.
+    identity: (file) => (left && file === dir ? left.dir : left && file === pidFile ? left.pid : identityOf(file)),
+    unlinkPid(file) {
+      refused += 1;
+      if (refused === 1) { left = { dir: identityOf(dir), pid: identityOf(pidFile) }; replaceLock(dir, sleeper.pid); throw coded('EBUSY'); }
+      fs.unlinkSync(file);
+    } };
+  assert.equal(await withNamedLock(root, NAME, () => 'done', { hooks }), 'done');
+  assert.equal(refused, 1, 'the retry removed the new owner\'s pid file');
+  assert.equal(fs.readFileSync(pidFile, 'utf8'), String(sleeper.pid));
+});
+
+test('#362: a pid file gone by the time the timer removes it was not removed by this process: what is left at the path is not taken apart', async (t) => {
+  if (skipOnWin32(t, 'the pid file is removed by hand inside the timer\'s attempt')) return;
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+  // The timer's next attempt finds the file gone at the removal itself (removed by something else after the look).
+  let calls = 0;
+  unlink.hooks.unlinkPid = (file) => { calls += 1; fs.unlinkSync(file); fs.unlinkSync(file); };
+  const deadline = performance.now() + 5000;
+  while (calls === 0) { assert.ok(performance.now() < deadline, 'the timer never tried'); await sleep(10); }
+  await sleep(300);
+  // The directory (empty now) was not removed by the timer: an empty directory is never ours to take apart later.
+  assert.deepEqual([absent(path.join(dir, 'pid')), absent(dir)], [true, false]);
 });

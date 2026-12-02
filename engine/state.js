@@ -768,6 +768,7 @@ const UNFINISHED_RETRY_MAX_MS = 5000;
 const UNFINISHED_ODD_TURNS = 12;
 const unfinished = new Map(); // lock dir -> { mine, hooks, odd: turns failed otherwise, parked }
 let finishTimer = null;
+let finishAt = 0;
 let finishDelay = UNFINISHED_RETRY_MS;
 
 // What the lock path names now, against what this process installed: 'mine' (the directory and our pid file,
@@ -792,12 +793,13 @@ function ownLock(dir, mine, hooks, read = true) {
 }
 
 // One attempt at our own pid file: 'removed', 'pidGone' or 'other'/'gone' (nothing of ours to remove). Throws
-// when the file cannot be removed (or looked at) just now.
+// when the file cannot be removed (or looked at) just now. A file that is gone by the time it is removed was not
+// removed by us ('pidGone'): what is left at the path then is nothing this attempt may take apart.
 function unlinkOwnPid(dir, mine, hooks, read) {
   const found = ownLock(dir, mine, hooks, read);
   if (found !== 'mine') return found;
   try { (hooks?.unlinkPid ?? fs.unlinkSync)(path.join(dir, 'pid')); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  catch (error) { if (error.code === 'ENOENT') return 'pidGone'; throw error; }
   return 'removed';
 }
 
@@ -808,12 +810,17 @@ function installed(dir, mine) {
   return mine;
 }
 
+// One timer for every lock left for later. A lock newly left brings the next turn forward to its own first try, never
+// back: a turn that is already due (or due sooner) stays, so a lock that keeps being left again cannot hold off the
+// finishing of another one.
 function scheduleFinish(first) {
-  if (first) {
-    finishDelay = UNFINISHED_RETRY_MS;
-    if (finishTimer) { clearTimeout(finishTimer); finishTimer = null; }
+  if (first) finishDelay = UNFINISHED_RETRY_MS;
+  const at = performance.now() + finishDelay;
+  if (finishTimer) {
+    if (finishAt <= at) return;
+    clearTimeout(finishTimer);
   }
-  if (finishTimer) return;
+  finishAt = at;
   finishTimer = setTimeout(finishUnfinished, finishDelay);
   finishTimer.unref?.();
 }
@@ -849,9 +856,13 @@ function releaseMutex(dir, mine, hooks) {
   // directory and pid file rename installed, the lock is ours to dismantle — pid file first, then the (now
   // empty) directory. Never recursive, never rename. One wait bounds both.
   const deadline = performance.now() + DELETE_PENDING_WAIT_MS;
+  // The first attempt follows the critical section at once and looks at the identities only, as it always did.
+  // Once it has failed, the path is no longer known to be untouched: every further attempt also reads the pid file,
+  // as the timer does.
+  let read = false;
   for (;;) {
     let done;
-    try { done = unlinkOwnPid(dir, mine, hooks, false); }
+    try { done = unlinkOwnPid(dir, mine, hooks, read); }
     catch (error) {
       if (!windows || !RELEASE_HELD.has(error.code)) throw error;
       if (performance.now() >= deadline) {
@@ -860,6 +871,7 @@ function releaseMutex(dir, mine, hooks) {
         return;
       }
       sleepSync(DELETE_PENDING_RETRY_MS);
+      read = true;
       continue;
     }
     if (done === 'other' || done === 'gone') return;
