@@ -2359,3 +2359,116 @@ test('#363: a refused authorization takes the trends off at once, from an answer
   h.controller.dispose();
   assert.equal(h.state.history, null, 'closing the page');
 });
+
+test('#364: a refused authorization heard while a request is on its way is final: neither that request\'s failure nor a late success undoes it', async () => {
+  // A node read is on its way when the keepalive is refused; the read then fails as a lost connection.
+  const read = deferred();
+  let holdRead = false;
+  const h = await solvedPage(editing({ '/api/lab/node': async (body) => {
+    if (holdRead) { await read.promise; return new Error('timed out'); }
+    return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done };
+  } }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.shown, true);
+  holdRead = true;
+  const click = h.controller.descend(1);
+  await flush();
+  h.controller.heard('UNAUTHORIZED');
+  assert.deepEqual([h.state.lost, h.state.editor.shown], [true, false]);
+  read.resolve();
+  await click;
+  await h.controller.settled();
+  assert.deepEqual([h.state.lost, h.state.retry, h.state.retryContent, h.controller.editorOffered()], [true, null, null, false], 'still lost for its authorization; no retry and no editor on offer');
+  // Nothing more is sent: not a retry, a check, an open or a click.
+  holdRead = false;
+  const before = h.requests.length;
+  h.controller.retryRead();
+  h.controller.retryChange();
+  await h.controller.checkGate();
+  await h.controller.openEditor();
+  await h.controller.descend(0);
+  await h.controller.settled();
+  assert.equal(h.requests.length, before);
+  assert.equal(h.state.editor?.shown ?? false, false);
+
+  // A submit on its way when the authorization is refused: its success is not used.
+  const edit = deferred();
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => { await edit.promise; return { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const solves = g.posts('/api/lab/solve').length;
+  const submit = g.controller.submitEdit();
+  await flush();
+  g.controller.heard('FORBIDDEN');
+  edit.resolve();
+  await submit;
+  await g.controller.settled();
+  assert.deepEqual([g.state.spot?.spotId, g.state.lost, g.posts('/api/lab/solve').length], [SPOT.spotId, true, solves], 'the made spot did not take the screen');
+});
+
+test('#364: a refused edit leaves the retry and the notice of the spot on screen as they were; a made spot replaces them', async () => {
+  const page = async () => {
+    const box = { busy: true, refuse: true };
+    const h = harness(editing({
+      '/api/lab/solve': (body, path) => (path.includes('?') ? { ok: true, solve: h.state.spot?.spotId === E ? { ...done, spotId: E } : done }
+        : box.busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, solve: body.spotId === E ? { ...running, spotId: E } : running }),
+      '/api/lab/spot-edit': (body) => (box.refuse ? { ok: false, code: 'LOCKED' }
+        : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }) }));
+    await h.controller.start();
+    await h.controller.build({ seated: 6 });
+    assert.deepEqual([h.state.error, Boolean(h.state.retry), h.state.solve], ['LAB_BUSY', true, null], 'the spot could not be solved just now');
+    await h.controller.openEditor();
+    h.controller.paintClass('22');
+    await h.controller.submitEdit();
+    await h.controller.settled();
+    assert.deepEqual([h.state.editor.error, h.state.error, Boolean(h.state.retry), h.state.spot.spotId], ['LOCKED', 'LAB_BUSY', true, SPOT.spotId], 'the refused edit left them');
+    return { h, box };
+  };
+  // The spot's retry still solves that spot.
+  const first = await page();
+  first.box.busy = false;
+  first.h.controller.retryChange();
+  await first.h.controller.settled();
+  assert.deepEqual(first.h.posts('/api/lab/solve').filter((request) => request.body).map((request) => request.body.spotId), [SPOT.spotId, SPOT.spotId]);
+  assert.deepEqual([first.h.state.error, first.h.state.retry, first.h.state.solve?.spotId], [null, null, SPOT.spotId]);
+  // A made spot replaces them.
+  const second = await page();
+  Object.assign(second.box, { busy: false, refuse: false });
+  await second.h.controller.submitEdit();
+  await second.h.controller.settled();
+  assert.deepEqual([second.h.state.spot.spotId, second.h.state.error, second.h.state.retry, second.h.state.solve?.spotId], [E, null, null, E]);
+});
+
+test('#364: a submit that is not sent leaves the editor\'s last notice standing; one that is sent takes it down', async () => {
+  let hold = null;
+  let entered = null;
+  let edits = 0;
+  const h = await solvedPage(editing({
+    '/api/lab/node': async (body) => { entered?.resolve(); if (hold) await hold.promise; return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; },
+    '/api/lab/spot-edit': (body) => { edits += 1; return edits === 1 ? { ok: false, code: 'LAB_RANGE_EMPTY' } : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  await h.controller.submitEdit();
+  assert.equal(h.state.editor.error, 'LAB_RANGE_EMPTY');
+  // Queued behind a read, then "more" takes the change slot: the submit is not sent, and its notice stays.
+  hold = deferred();
+  entered = deferred();
+  const read = h.controller.descend(1);
+  await entered.promise;
+  const submit = h.controller.submitEdit();
+  const more = h.controller.more();
+  const release = hold;
+  hold = null;
+  entered = null;
+  release.resolve();
+  await Promise.all([read, submit, more]);
+  await h.controller.settled();
+  assert.deepEqual([edits, h.state.editor.error], [1, 'LAB_RANGE_EMPTY']);
+  // Sent: the notice goes, and the made spot takes the screen.
+  await h.tick();
+  const sent = h.controller.submitEdit();
+  await flush();
+  assert.equal(edits, 2);
+  await sent;
+  assert.equal(h.state.spot.spotId, E);
+});

@@ -113,8 +113,10 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '',
       body = await response.json();
       if (fault && typeof fault.answer === 'function') body = fault.answer(body);
     }
-    // The answer is handed to the page now (a fault's `answered` says when).
+    // The answer is handed to the page now (a fault's `answered` says when), or once `holdAnswer` lets it go: an
+    // answer the service has already given, kept from the page for a while.
     fault?.answered?.({ status, body });
+    if (fault?.holdAnswer) await fault.holdAnswer;
     return { ok: status >= 200 && status < 300, status, json: async () => body };
   };
   const doc = buildPage();
@@ -136,6 +138,8 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '',
     // The page's own keepalive; its 30 s beat is the test's to give (`page.beat()`).
     heartbeat: (options) => startReplayHeartbeat({ ...options, setInterval: (fn) => { page.beat = fn; return 'beat'; }, clearInterval: () => { page.heartbeatStopped = true; } }) });
   t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
+  // A paint that threw and that the test did not take (`page.paintErrors.splice(0)`) fails it.
+  t.after(() => assert.deepEqual(page.paintErrors.map((error) => error.message), [], 'no paint threw that the test did not expect'));
   const $ = (id) => doc.getElementById(id);
   Object.assign(page, {
     doc, $, controller, faults, sent, storeDir, server,
@@ -484,7 +488,7 @@ test('#364 the editor\'s weights leave the page whatever else happens: a paint t
   lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
   inEditor('close').focus();
   inEditor('close').click();
-  assert.deepEqual([page.paintErrors.map((error) => error.message), cells(), page.shown('range-editor')], [['paint failed'], 0, false]);
+  assert.deepEqual([page.paintErrors.splice(0).map((error) => error.message), cells(), page.shown('range-editor')], [['paint failed'], 0, false]);
   assert.equal(page.doc.activeElement?.dataset?.labEdit, 'toggle');
   // The next paint (after a gate check) draws the page as it is.
   page.repeatGate();
@@ -505,12 +509,14 @@ test('#364 the editor\'s weights leave the page whatever else happens: a paint t
   gate.resolve();
   await bounded(page.settled(), 'the queue is through');
   assert.deepEqual([reads(), cells(), page.shown('range-editor')], [before, 0, false]);
-  // Left with an opening's answer on its way (its request has reached the service): nothing of it reaches the page.
+  // Left with an opening's answer on its way (the service has given it, weights and all): nothing of it reaches the
+  // page.
   const held = deferred();
-  const entered = deferred();
-  page.faults.push({ match: (p) => { if (p !== '/api/lab/spot-ranges') return false; entered.resolve(); return true; }, hold: held.promise });
+  const given = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/spot-ranges', answered: (answer) => given.resolve(answer), holdAnswer: held.promise });
   inView('toggle').click();
-  await bounded(entered.promise, 'the open\'s request reached the service');
+  const answer = await bounded(given.promise, 'the service answered the open');
+  assert.deepEqual([answer.status, answer.body.ok, Object.keys(answer.body.ranges[0]).length > 0], [200, true, true], 'a real answer, with weights');
   page.doc.defaultView.fire('pagehide', { persisted: true });
   held.resolve();
   await bounded(page.settled(), 'the queue is through');
@@ -524,10 +530,11 @@ test('#364 a lost authorization told by the keepalive takes the weights off at o
   const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
   const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
   const held = deferred();
-  const entered = deferred();
-  page.faults.push({ match: (p) => { if (p !== '/api/lab/spot-ranges') return false; entered.resolve(); return true; }, hold: held.promise });
+  const given = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/spot-ranges', answered: (answer) => given.resolve(answer), holdAnswer: held.promise });
   inView('toggle').click();
-  await bounded(entered.promise, 'the open\'s request reached the service');
+  const answer = await bounded(given.promise, 'the service answered the open');
+  assert.deepEqual([answer.status, answer.body.ok, Object.keys(answer.body.ranges[0]).length > 0], [200, true, true], 'a real answer, with weights');
   page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 401, body: { ok: false, code: 'UNAUTHORIZED' } } });
   await bounded(page.beat(), 'the keepalive beat');
   assert.equal(page.controller.state.lost, true);
@@ -598,4 +605,48 @@ test('#363 an older service that keeps no record: no card, and the answer is gra
   assert.deepEqual([page.has('.lab-history'), page.sent.includes('POST /api/lab/grade'), page.sent.includes('POST /api/lab/answer')], [false, true, false]);
   assert.ok(page.view().includes('저장하지 않습니다'));
   assert.equal(fs.existsSync(path.join(page.storeDir, '.training', 'lab-trainer.json')), false);
+});
+
+test('#364 the page is left the same way whichever way it is left: closing its controller, or a pagehide whose paint fails', async (t) => {
+  for (const how of ['dispose', 'pagehide']) {
+    const page = await open(t);
+    await riverSpot(page);
+    const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+    const cells = () => page.$('range-editor').querySelectorAll('.lab-cell').length;
+    inView('toggle').click();
+    await until(() => page.shown('range-editor'), 'the editor is open');
+    assert.equal(cells(), 169);
+    if (how === 'dispose') page.controller.dispose();
+    else {
+      const lab = page.$('lab-view');
+      lab.replaceChildren = function fail() { delete lab.replaceChildren; throw new Error('paint failed'); };
+      page.doc.defaultView.fire('pagehide', { persisted: true });
+    }
+    assert.deepEqual([cells(), page.shown('range-editor'), page.controller.state.editor.shown], [0, false, false], how);
+    assert.deepEqual([page.heartbeatStopped, page.repeatsStopped.length], [true, 1], `${how}: everything stopped`);
+    assert.equal(page.text('lab-status'), '');
+  }
+});
+
+test('#364 the keyboard keeps its place in the card: a reset or a submit that cannot be used any more hands the focus to the title', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const inEditor = (key) => [...page.$('range-editor').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  inEditor('cell:72o').click();
+  assert.equal(inEditor('reset-side').disabled, false);
+  inEditor('reset-side').focus();
+  inEditor('reset-side').click();
+  assert.deepEqual([inEditor('reset-side').disabled, page.doc.activeElement === inEditor('title')], [true, true]);
+  // The submit, held while it is on its way.
+  inEditor('cell:72o').click();
+  const held = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/spot-edit', hold: held.promise });
+  inEditor('submit').focus();
+  inEditor('submit').click();
+  assert.deepEqual([inEditor('submit').disabled, page.doc.activeElement === inEditor('title')], [true, true]);
+  held.resolve();
+  await bounded(page.settled(), 'the queue is through');
 });

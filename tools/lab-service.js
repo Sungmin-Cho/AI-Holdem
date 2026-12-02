@@ -104,7 +104,7 @@ function editedRanges(ranges) {
     const entries = [];
     for (const key of Reflect.ownKeys(map)) {
       const own = Object.getOwnPropertyDescriptor(map, key);
-      if (typeof key !== 'string' || !own.enumerable || !Object.hasOwn(own, 'value')) throw refused();
+      if (typeof key !== 'string' || !own || !own.enumerable || !Object.hasOwn(own, 'value')) throw refused();
       entries.push([key, own.value]);
     }
     // An own "__proto__" key stays an own key here, and the range check refuses it as no hand class.
