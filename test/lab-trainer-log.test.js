@@ -1,0 +1,282 @@
+// #363: the solver lab's trainer record (tools/lab-trainer-log.js) — the file, a row, how a row is counted, and the
+// trends. The record is a tally of the lab's own: these tests also hold that only the lab service reads or writes it.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { LAB_TRAINER_RULES, TRAINER_FILE, TRAINER_LIMITS, TRAINER_PERIODS, TRAINER_ACTION_LIMIT, TRAINER_SCHEMA_VERSION,
+  appendTrainerRow, classifyRow, readTrainerLog, summarizeTrainer, trainerRow } from '../tools/lab-trainer-log.js';
+import { labChart } from '../tools/drill-cli.js';
+import { COACH_RANGE_METHOD } from '../training/ranges/coach-estimate.js';
+import { TREE_PRESETS } from '../training/solver/presets.js';
+import { situationKeys } from '../training/solver/preflop.js';
+import { normalizeTreeConfig } from '../training/solver/tree.js';
+import { CONVERGED_SHARE, DISPLAY_BANDS } from '../training/solver/solution.js';
+import { classOfCards } from '../shared/poker-eval.js';
+
+const root = () => { const dir = path.join(createOwnedTempDir('lab-trainer'), '.training'); fs.mkdirSync(dir); return dir; };
+const file = (dir) => path.join(dir, TRAINER_FILE);
+const current = { chart: labChart };
+const chartsOf = (keys) => keys.map((spotKey) => { const { id, version, contentSha256 } = labChart(spotKey).source; return { spotKey, id, version, contentSha256 }; });
+
+// A row the trainer could have written under these rules: a 6-handed single-raised pot, BTN's open called by BB,
+// solved on the river; BTN (in position, side 1) answered with a bet.
+function row(over = {}) {
+  const base = {
+    at: '2026-12-01T10:00:00.000Z',
+    spot: { street: 'river', potType: 'srp', seated: 6, opener: 'BTN', positions: ['BB', 'BTN'], lines: [{ street: 'flop', line: 'xx' }, { street: 'turn', line: 'bet33-call' }], tree: 'standard', edited: [false, false] },
+    versions: { charts: chartsOf(situationKeys({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB' })), method: { id: COACH_RANGE_METHOD.id, version: COACH_RANGE_METHOD.version },
+      tree: normalizeTreeConfig(TREE_PRESETS.standard), rules: LAB_TRAINER_RULES },
+    solve: { exploitabilityShare: 0.002, iteration: 300 },
+    question: { street: 'river', side: 1, position: 'BTN', inPosition: true, hand: ['As', 'Kd'], cls: classOfCards(['As', 'Kd']), depth: 0 },
+    answer: { action: 1, kind: 'bet', frequency: 0.4 },
+    grade: { comparable: true, reason: null, outside: false, alternatives: 3, gapShare: 0.004 },
+  };
+  const out = structuredClone(base);
+  for (const [key, value] of Object.entries(over)) out[key] = typeof value === 'function' ? value(out[key], out) : (value && typeof value === 'object' && !Array.isArray(value) ? { ...out[key], ...value } : value);
+  return out;
+}
+const at = (iso) => ({ at: iso });
+
+// ---- the file ------------------------------------------------------------------------------------------------------
+
+test('#363 the file: made by the first row, rows added at the end, read back as they were written', () => {
+  const dir = root();
+  assert.deepEqual(readTrainerLog(dir), { status: 'absent' });
+  const first = appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  assert.deepEqual([first.rows, first.dropped, first.cut], [1, 0, 0]);
+  appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), at('2026-12-01T10:01:00.000Z'));
+  const read = readTrainerLog(dir);
+  assert.equal(read.status, 'ok');
+  assert.deepEqual(Object.keys(read.doc), ['schemaVersion', 'kind', 'createdAt', 'dropped', 'lastDroppedAt', 'rows']);
+  assert.deepEqual([read.doc.schemaVersion, read.doc.kind, read.doc.createdAt, read.doc.dropped, read.doc.lastDroppedAt], [TRAINER_SCHEMA_VERSION, 'lab-trainer', '2026-12-01T10:00:00.000Z', 0, null]);
+  assert.deepEqual(read.doc.rows, [row(), row({ at: '2026-12-01T10:01:00.000Z' })]);
+  assert.throws(() => appendTrainerRow(dir, row(), at('yesterday')), (error) => error.code === 'TRAINER_BAD_TIME');
+  assert.deepEqual(TRAINER_LIMITS, { rows: 2000, bytes: 2 * 1024 * 1024, readBytes: 4 * 1024 * 1024 });
+});
+
+test('#363 the bounds: the oldest rows go all at once, the new row always stays, in arrival order whatever the clock says', () => {
+  // By rows.
+  const dir = root();
+  const limits = { ...TRAINER_LIMITS, rows: 3 };
+  const times = ['2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z', '2026-12-01T10:02:00.000Z', '2026-12-01T09:00:00.000Z', '2026-12-01T10:04:00.000Z'];
+  for (const [k, time] of times.entries()) {
+    const written = appendTrainerRow(dir, row({ at: time, question: { depth: k } }), { at: time, limits });
+    assert.equal(written.rows, Math.min(k + 1, 3));
+  }
+  const read = readTrainerLog(dir, { limits });
+  assert.deepEqual(read.doc.rows.map((each) => each.question.depth), [2, 3, 4], 'arrival order, the newest last (a clock set back moves nothing)');
+  assert.deepEqual([read.doc.dropped, read.doc.lastDroppedAt], [2, '2026-12-01T10:01:00.000Z'], 'the last row dropped in arrival order');
+  const summary = summarizeTrainer(read, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: 'all', current });
+  assert.deepEqual(summary.retention, { kept: 3, dropped: 2, lastDroppedAt: '2026-12-01T10:01:00.000Z', oldestKeptAt: '2026-12-01T09:00:00.000Z', skippedRows: 0 });
+  // By bytes: a bound smaller than two rows keeps only the new one, however large it is.
+  const small = root();
+  const one = Buffer.byteLength(JSON.stringify(row()));
+  const tight = { ...TRAINER_LIMITS, bytes: one + 200 };
+  appendTrainerRow(small, row(), { at: '2026-12-01T10:00:00.000Z', limits: tight });
+  const written = appendTrainerRow(small, row({ question: { depth: 9 } }), { at: '2026-12-01T10:01:00.000Z', limits: tight });
+  assert.deepEqual([written.rows, written.dropped, written.cut], [1, 1, 1]);
+  assert.ok(fs.statSync(file(small)).size <= tight.bytes);
+  assert.deepEqual(readTrainerLog(small).doc.rows.map((each) => each.question.depth), [9]);
+  const lone = root();
+  const alone = appendTrainerRow(lone, row(), { at: '2026-12-01T10:00:00.000Z', limits: { ...TRAINER_LIMITS, bytes: 10 } });
+  assert.deepEqual([alone.rows, alone.dropped], [1, 0], 'the new row stays even past the bound');
+});
+
+test('#363 reading, five ways; a newer or unreadable file is never written over; a corrupt one is kept aside first', () => {
+  // Newer (small, and past the read bound): read as such, never written over.
+  for (const size of [0, TRAINER_LIMITS.readBytes + 10]) {
+    const dir = root();
+    const bytes = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: [], pad: 'x'.repeat(size) }));
+    fs.writeFileSync(file(dir), bytes);
+    assert.equal(readTrainerLog(dir).status, size ? 'unavailable' : 'newer');
+    assert.throws(() => appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z')), (error) => error.code === (size ? 'TRAINER_UNAVAILABLE' : 'TRAINER_NEWER'));
+    assert.ok(fs.readFileSync(file(dir)).equals(bytes), 'byte for byte as it was');
+    assert.deepEqual(summarizeTrainer(readTrainerLog(dir), { now: Date.now(), period: 'all', current }), { available: false, reason: size ? 'unavailable' : 'newer' });
+  }
+  // Corrupt: not JSON, or not this shape.
+  for (const bytes of [Buffer.from('{"schemaVersion":1,'), Buffer.from(JSON.stringify({ schemaVersion: 1, kind: 'lab-trainer', rows: {} }))]) {
+    const dir = root();
+    fs.writeFileSync(file(dir), bytes);
+    assert.equal(readTrainerLog(dir).status, 'corrupt');
+    assert.deepEqual(summarizeTrainer(readTrainerLog(dir), { now: Date.now(), period: 'all', current }), { available: false, reason: 'corrupt' });
+    assert.ok(fs.readFileSync(file(dir)).equals(bytes), 'reading and summing up change nothing');
+    // Kept aside byte for byte (a name Windows can write), then a new record is started.
+    appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    const kept = path.join(dir, 'lab-trainer.corrupt-2026-12-01T10-00-00-000Z.json');
+    assert.ok(fs.readFileSync(kept).equals(bytes));
+    assert.deepEqual(readTrainerLog(dir).doc.rows, [row()]);
+    // Damaged again in the same millisecond: the name is taken, so nothing is written (never over a kept file).
+    fs.writeFileSync(file(dir), bytes);
+    assert.throws(() => appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z')), (error) => error.code === 'TRAINER_PRESERVE_FAILED');
+    assert.ok(fs.readFileSync(file(dir)).equals(bytes));
+  }
+  // Absent: nothing to count.
+  const empty = summarizeTrainer(readTrainerLog(root()), { now: Date.now(), period: '7d', current });
+  assert.deepEqual([empty.available, empty.totals.answers, empty.metrics.meanGapShare, empty.retention.kept], [true, 0, null, 0]);
+  // A summary of a good file changes nothing either.
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const before = fs.readFileSync(file(dir));
+  const mtime = fs.statSync(file(dir)).mtimeMs;
+  summarizeTrainer(readTrainerLog(dir), { now: Date.now(), period: 'all', current });
+  assert.ok(fs.readFileSync(file(dir)).equals(before));
+  assert.equal(fs.statSync(file(dir)).mtimeMs, mtime);
+  assert.throws(() => summarizeTrainer(readTrainerLog(dir), { now: Date.now(), period: '90d', current }), (error) => error.code === 'LAB_SPEC_INVALID');
+  assert.deepEqual(TRAINER_PERIODS, ['7d', '30d', 'all']);
+});
+
+// ---- a row ---------------------------------------------------------------------------------------------------------
+
+test('#363 a row is an allow-listed projection: the spot\'s kind, its versions, the question\'s own hand and the grade, with the unrounded gap', () => {
+  const keys = situationKeys({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB' });
+  const entry = {
+    spec: { street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 5.5, stack: 97.5, ranges: [{ AA: 1 }, { KK: 1 }], tree: normalizeTreeConfig(TREE_PRESETS.standard) },
+    context: { origin: 'preset', seated: 6, potType: 'srp', opener: 'BTN', positions: ['BB', 'BTN'], tree: 'standard', lines: [{ street: 'flop', line: 'xx', extra: 1 }, { street: 'turn', line: 'bet33-call' }], ranges: { projection: [] } },
+    spotKeys: keys,
+  };
+  const grade = { comparable: true, action: 1, frequency: 0.4, outside: false, alternatives: 3, gapShare: 0.0101, exact: { gapShare: 0.010_049 },
+    node: { actions: [{ kind: 'check' }, { kind: 'bet' }, { kind: 'allin' }], hand: { freq: [0.6, 0.4, 0] }, strategy: 'never stored' } };
+  const made = trainerRow({ at: '2026-12-01T10:00:00.000Z', entry, question: { street: 'river', side: 1, hand: ['As', 'Kd'], depth: 0, path: [0] }, grade,
+    status: { exploitabilityShare: 0.002, iteration: 300, running: false }, chartOf: labChart });
+  assert.deepEqual(made, row({ grade: { gapShare: 0.010_049 } }), 'exactly the allow-listed keys (no strategy, no range, no other hand)');
+  assert.equal(classifyRow(made, current), 'comparable');
+  // Not comparable: the reason only; no frequency, alternatives or gap. An edited side is said as such.
+  const incomparable = trainerRow({ at: '2026-12-01T10:00:00.000Z', entry: { ...entry, context: { ...entry.context, edited: [true, false] } }, question: { street: 'river', side: 0, hand: ['Qh', 'Qd'], depth: 2 },
+    grade: { comparable: false, reason: 'action-not-supported', action: 0, outside: false, frequency: 0.2, alternatives: 3, exact: { gapShare: 0.3 }, node: { actions: [{ kind: 'fold' }] } },
+    status: { exploitabilityShare: 0.004, iteration: 120 }, chartOf: labChart });
+  assert.deepEqual([incomparable.spot.edited, incomparable.answer, incomparable.grade, incomparable.question.inPosition, incomparable.question.position],
+    [[true, false], { action: 0, kind: 'fold', frequency: null }, { comparable: false, reason: 'action-not-supported', outside: false, alternatives: null, gapShare: null }, false, 'BB']);
+  assert.equal(classifyRow(incomparable, current), 'edited');
+});
+
+// ---- how a row is counted --------------------------------------------------------------------------------------------
+
+test('#363 a row these rules could not have written is skipped and counted as such, next to good ones', () => {
+  const threeBet = row({ spot: { potType: '3bp', opener: 'CO', positions: ['CO', 'BTN'] }, question: { position: 'BTN' },
+    versions: { charts: chartsOf(situationKeys({ seated: 6, potType: '3bp', opener: 'CO', defender: 'BTN' })) } });
+  assert.equal(classifyRow(threeBet, current), 'comparable', 'the 3-bet control');
+  const bad = {
+    'no charts': row({ versions: { charts: [] } }),
+    'a 3-bet row with its second key twice': row({ ...threeBet, versions: { ...threeBet.versions, charts: [threeBet.versions.charts[0], threeBet.versions.charts[1], threeBet.versions.charts[1]] } }),
+    'one edited flag': row({ spot: { edited: [false] } }),
+    'side 0 in position': row({ question: { side: 0, position: 'BB', inPosition: true } }),
+    'comparable with a reason': row({ grade: { reason: 'action-not-supported' } }),
+    'a huge gap': row({ grade: { gapShare: 1e308 } }),
+    'a date that does not exist': row({ at: '2026-02-30T10:00:00.000Z' }),
+    'not a date': row({ at: 'bad-date' }),
+    'positions the wrong way round': row({ spot: { positions: ['BTN', 'BB'] }, question: { side: 0, position: 'BTN', inPosition: false } }),
+    'two-handed': row({ spot: { seated: 2, opener: 'SB', positions: ['BB', 'SB'] }, question: { position: 'SB' }, versions: { charts: chartsOf(situationKeys({ seated: 2, potType: 'srp', opener: 'SB', defender: 'BB' }) ?? []) } }),
+    'comparable without a frequency': row({ answer: { frequency: null } }),
+    'not comparable with a frequency': row({ answer: { frequency: 0.2 }, grade: { comparable: false, reason: 'action-not-supported', alternatives: null, gapShare: null } }),
+    'a hand outside the ranges': row({ grade: { outside: true } }),
+    'an action past what a node offers': row({ answer: { action: TRAINER_ACTION_LIMIT } }),
+    'a class that is not the hand\'s': row({ question: { cls: 'AA' } }),
+    'rules that are not a string': row({ versions: { rules: 1 } }),
+    'empty rules': row({ versions: { rules: '' } }),
+    'one alternative with a gap': row({ grade: { alternatives: 1, gapShare: 0.01 } }),
+    'a key too many': row({ extra: true }),
+    'a turn solve with a flop question': row({ spot: { street: 'turn', lines: [{ street: 'flop', line: 'xx' }] }, question: { street: 'flop' } }),
+    'an unknown line': row({ spot: { lines: [{ street: 'flop', line: 'xx' }, { street: 'turn', line: 'bet50-call' }] } }),
+  };
+  for (const [what, each] of Object.entries(bad)) assert.equal(classifyRow(each, current), 'skip', what);
+  // Rows of other rules are not judged by this build's words at all (a line name may have been retired): no chart
+  // is looked up for them, and they count as another version.
+  let looked = 0;
+  const counting = { chart: (key) => { looked += 1; return labChart(key); } };
+  assert.equal(classifyRow(row({ versions: { rules: '0' }, spot: { lines: [{ street: 'flop', line: 'xx' }, { street: 'turn', line: 'retired-line' }] } }), counting), 'otherVersion');
+  assert.equal(looked, 0);
+  // What is fine: a turn solve's river question, a legitimate flop line, a defaults-only edit (not edited).
+  assert.equal(classifyRow(row({ spot: { street: 'turn', lines: [{ street: 'flop', line: 'bet75-call' }] } }), current), 'comparable');
+  // Summed next to good ones: the totals, the in/out-of-position split and the close share are exact.
+  const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: '2026-12-01T00:00:00.000Z', dropped: 0, lastDroppedAt: null,
+    rows: [row(), threeBet, row({ question: { side: 0, position: 'BB', inPosition: false }, grade: { gapShare: 0.02 } }), ...Object.values(bad)] } };
+  const summary = summarizeTrainer(read, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: 'all', current });
+  assert.deepEqual([summary.totals.answers, summary.totals.comparable, summary.retention.skippedRows, summary.retention.kept], [3, 3, Object.keys(bad).length, 3 + Object.keys(bad).length]);
+  const kind = (street, potType, seat) => summary.byKind.find((each) => each.street === street && each.potType === potType && each.seat === seat);
+  assert.deepEqual([kind('river', 'srp', 'ip').comparable, kind('river', 'srp', 'oop').comparable, kind('river', '3bp', 'ip').comparable], [1, 1, 1]);
+  assert.deepEqual([summary.metrics.answers, summary.metrics.closeShare, summary.metrics.bands], [3, 2 / 3, { close: 2, clear: 1, wide: 0 }]);
+});
+
+test('#363 each answer is left out for one reason only, in order: another version, an edited range, not comparable, not converged', () => {
+  const otherChart = { chart: (key) => ({ source: { ...labChart(key).source, contentSha256: 'f'.repeat(64) } }) };
+  // Another version: the chart's content, the method, the tree's settings now — before anything else.
+  assert.equal(classifyRow(row({ spot: { edited: [true, true] }, grade: { comparable: false, reason: 'line-not-reached', alternatives: null, gapShare: null }, answer: { frequency: null } }), otherChart), 'otherVersion');
+  assert.equal(classifyRow(row({ versions: { method: { id: COACH_RANGE_METHOD.id, version: COACH_RANGE_METHOD.version + 1 } } }), current), 'otherVersion');
+  assert.equal(classifyRow(row({ versions: { tree: { ...normalizeTreeConfig(TREE_PRESETS.standard), bet: [0.5] } } }), current), 'otherVersion');
+  assert.equal(classifyRow(row(), { chart: () => null }), 'otherVersion', 'a chart that is gone');
+  // Then an edited range, then not comparable (one alternative counts as not comparable), then not converged.
+  assert.equal(classifyRow(row({ spot: { edited: [false, true] }, solve: { exploitabilityShare: 0.9 } }), current), 'edited');
+  assert.equal(classifyRow(row({ grade: { alternatives: 1, gapShare: 0 }, solve: { exploitabilityShare: 0.9 } }), current), 'incomparable');
+  assert.equal(classifyRow(row({ solve: { exploitabilityShare: CONVERGED_SHARE + 0.0001 } }), current), 'unconverged');
+  assert.equal(classifyRow(row({ solve: { exploitabilityShare: CONVERGED_SHARE } }), current), 'comparable');
+});
+
+// ---- the trends ------------------------------------------------------------------------------------------------------
+
+test('#363 the trends: local days, the period\'s bounds, the fixed tables, totals that add up, nothing to divide by gives null', () => {
+  const local = (y, m, d, h = 12, min = 0) => new Date(y, m - 1, d, h, min).toISOString();
+  const now = new Date(2026, 11, 10, 9, 0).getTime();
+  const rows = [
+    row({ at: local(2026, 12, 10, 0, 1), grade: { gapShare: DISPLAY_BANDS.close } }),                 // today, just after midnight: close (the bound is ≤)
+    row({ at: local(2026, 12, 4, 0, 0), grade: { gapShare: DISPLAY_BANDS.clear } }),                  // six days back, at midnight: inside 7d, clear
+    row({ at: local(2026, 12, 3, 23, 59), grade: { gapShare: 0.2 } }),                                // seven days back: outside 7d, wide
+    row({ at: local(2026, 11, 11, 12), spot: { tree: 'light' }, versions: { tree: normalizeTreeConfig(TREE_PRESETS.light) } }), // the 30th day back
+    row({ at: local(2026, 11, 10, 12) }),                                                             // 31 days back: only in `all`
+    row({ at: local(2026, 12, 9), versions: { rules: '0' } }),                                        // other rules: counted, not compared
+    row({ at: local(2026, 12, 9), spot: { edited: [true, false] } }),
+    row({ at: local(2026, 12, 9), solve: { exploitabilityShare: 0.02 } }),
+    row({ at: local(2026, 12, 9), answer: { frequency: null }, grade: { comparable: false, reason: 'hand-not-possible', alternatives: null, gapShare: null } }),
+  ];
+  const read = { status: 'ok', doc: { schemaVersion: 1, kind: 'lab-trainer', createdAt: rows[4].at, dropped: 4, lastDroppedAt: local(2026, 11, 1), rows } };
+  const week = summarizeTrainer(read, { now, period: '7d', current });
+  assert.deepEqual(week.totals, { answers: 6, comparable: 2, excluded: { otherVersion: 1, edited: 1, incomparable: 1, unconverged: 1 } });
+  assert.equal(week.byDay.length, 7);
+  assert.deepEqual([week.byDay[0].date, week.byDay[6].date], ['2026-12-04', '2026-12-10']);
+  assert.deepEqual(week.byDay.map((day) => day.answers), [1, 0, 0, 0, 0, 4, 1]);
+  assert.equal(week.byDay[1].meanGapShare, null, 'an empty day has no figures');
+  assert.deepEqual([week.metrics.answers, week.metrics.meanGapShare, week.metrics.closeShare, week.metrics.bands], [2, (DISPLAY_BANDS.close + DISPLAY_BANDS.clear) / 2, 0.5, { close: 1, clear: 1, wide: 0 }]);
+  // The kinds and the trees count rows of these rules only; the other-rules row is in its day and in the totals.
+  assert.equal(week.byKind.length, 8);
+  assert.equal(week.byKind.reduce((sum, each) => sum + each.answers, 0), 5);
+  assert.deepEqual(week.byTree.map((each) => [each.tree, each.answers]), [['light', 0], ['standard', 5], ['big', 0]]);
+  const month = summarizeTrainer(read, { now, period: '30d', current });
+  assert.deepEqual([month.byDay.length, month.byDay[0].date, month.totals.answers], [30, '2026-11-11', 8]);
+  assert.deepEqual(month.byTree.map((each) => [each.tree, each.answers]), [['light', 1], ['standard', 6], ['big', 0]]);
+  const all = summarizeTrainer(read, { now, period: 'all', current });
+  assert.deepEqual([all.byDay.length, all.totals.answers, all.byDay.reduce((sum, day) => sum + day.answers, 0)], [30, 9, 8], 'everything kept; the day table is still thirty days');
+  assert.deepEqual(all.retention, { kept: 9, dropped: 4, lastDroppedAt: local(2026, 11, 1), oldestKeptAt: rows[4].at, skippedRows: 0 });
+  // Totals add up: answers = comparable + every reason.
+  for (const summary of [week, month, all]) {
+    const { answers, comparable, excluded } = summary.totals;
+    assert.equal(answers, comparable + Object.values(excluded).reduce((a, b) => a + b, 0));
+  }
+});
+
+// ---- the boundary ------------------------------------------------------------------------------------------------------
+
+test('#363 only the lab service reads or writes the record: the module is imported there alone, the file named nowhere else, no ledger knows it', async () => {
+  const repo = new URL('..', import.meta.url).pathname;
+  const sources = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (['node_modules', '.git', 'test', 'docs'].includes(entry.name) || entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(m?js)$/.test(entry.name)) sources.push(full);
+    }
+  };
+  walk(repo);
+  const using = sources.filter((full) => /lab-trainer-log(\.js)?['"]/.test(fs.readFileSync(full, 'utf8'))).map((full) => path.relative(repo, full));
+  assert.deepEqual(using, [path.join('tools', 'lab-service.js')]);
+  const naming = sources.filter((full) => fs.readFileSync(full, 'utf8').includes('lab-trainer.json')).map((full) => path.relative(repo, full));
+  assert.deepEqual(naming, [path.join('tools', 'lab-trainer-log.js')]);
+  const { LEDGERS } = await import('../tools/learning-ledgers.js');
+  assert.equal(JSON.stringify(Object.keys(LEDGERS)).includes('trainer'), false);
+  // The periods the HTTP listener lets through (written out there: it does not import the module) are the module's.
+  const server = fs.readFileSync(new URL('../tools/drill-server.js', import.meta.url), 'utf8');
+  const listed = /'trainer-history': \[\{ period: \(value\) => (\[[^\]]*\])\.includes\(value\) \}/.exec(server);
+  assert.ok(listed, 'the listener\'s period check');
+  assert.deepEqual(JSON.parse(listed[1].replaceAll("'", '"')), TRAINER_PERIODS);
+});

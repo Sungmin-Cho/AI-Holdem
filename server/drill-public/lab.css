@@ -70,6 +70,14 @@
 .lab-card-btn { min-height: var(--tap); padding: var(--sp-1); background: none; border: 1px solid var(--c-line); border-radius: var(--r-control); cursor: pointer; }
 .lab-card-btn:hover { border-color: var(--c-focus); }
 .lab-choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+/* The trainer record's card (#363): the period picked is pressed; the trends are lines of text. */
+.lab-history { display: grid; gap: var(--sp-2); padding: var(--sp-3); min-width: 0; }
+.lab-history-periods { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.lab-history-periods [aria-pressed="true"] { border-color: var(--c-focus); font-weight: 600; }
+.lab-history > [data-history="load"] { justify-self: start; }
+.lab-history-headline { font-weight: 600; }
+.lab-history-title { margin-bottom: 0; color: var(--c-text-2); }
+.lab-history-rows { margin: 0; padding-left: var(--sp-4); display: grid; gap: var(--sp-1); }
 .lab-band { justify-self: start; }
 .lab-band--close { background: var(--c-info-soft); color: var(--c-info-text); }
 .lab-band--clear { background: var(--c-surface-3); color: var(--c-text); }

@@ -93,3 +93,84 @@ test('#361: a lab content release in a real service holds the drill lock for the
     + ` | whole read ms ${summary(took)}`
     + (proofs.length ? ` | proof children ms ${summary(proofs.map((row) => row.ms))}` : ''));
 });
+
+const TRAINER_SAMPLES = 3;
+const TRAINER_BUDGET = studyBudget({ coldStarts: 1, warmCalls: 4 * TRAINER_SAMPLES + 10, extraMs: 60_000 });
+const TRAINER_BOUND = 2 * 1024 * 1024;
+
+test('#363: an answer recorded against a full trainer record in a real service: which bound cuts it, and how long the record takes inside the drill lock', { timeout: TRAINER_BUDGET }, async (t) => {
+  const { handle, token, rows, storeDir } = await launchWithDiagnostics(t);
+  const port = Number(new URL(handle.studyUrl).port);
+  const call = async (method, route, body) => {
+    const answer = await request(port, token, route, { method, body, headers: body ? { 'content-type': 'application/json' } : {} });
+    return { status: answer.status, ...answer.body };
+  };
+  const spot = await call('POST', '/api/lab/spot', RIVER);
+  assert.equal(spot.status, 200, JSON.stringify(spot));
+  let solve = (await call('POST', '/api/lab/solve', { spotId: spot.spotId })).solve;
+  for (let k = 0; solve.state === 'running'; k += 1) {
+    assert.ok(k < 600, 'the solve did not stand still');
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    solve = (await call('GET', `/api/lab/solve?id=${solve.solveId}`)).solve;
+  }
+  const file = path.join(storeDir, '.training', 'lab-trainer.json');
+  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const timed = () => rows('events').filter((row) => row.kind === 'lab-gate' && row.pid === handle.pid && Number.isFinite(row.trainerMs));
+  // One answer to a new question (a resend writes no row): its row, and the lab-gate event of its release.
+  const answerOne = async () => {
+    const deal = await call('POST', '/api/lab/deal', { solveId: solve.solveId });
+    assert.equal(deal.status, 200, JSON.stringify(deal));
+    const seen = timed().length;
+    const started = Date.now();
+    const answer = await call('POST', '/api/lab/answer', { questionId: deal.question.questionId, action: 0 });
+    const ended = Date.now();
+    assert.deepEqual([answer.status, answer.recorded], [200, true], JSON.stringify(answer));
+    // Written once the drill lock is released, after the reply: the last event may come a moment later.
+    let events = timed();
+    for (const until = performance.now() + 10_000; events.length <= seen && performance.now() < until; events = timed()) await new Promise((resolve) => { setTimeout(resolve, 20); });
+    assert.equal(events.length, seen + 1, 'one timed lab-gate event for the answer (the deal\'s carries no trainerMs)');
+    const doc = read();
+    const last = doc.rows.at(-1);
+    assert.deepEqual(last.question.hand, deal.question.hand, 'the newest row is this answer');
+    assert.ok(Date.parse(last.at) >= started - 1000 && Date.parse(last.at) <= ended + 1000);
+    return { doc, event: events.at(-1) };
+  };
+  // A real row of this service, the pattern of both fixtures.
+  const pattern = (await answerOne()).doc.rows[0];
+  const document = (list, dropped = 0) => Buffer.from(JSON.stringify({ schemaVersion: 1, kind: 'lab-trainer', createdAt: pattern.at, dropped, lastDroppedAt: null, rows: list }));
+  // ① Fewer than 2,000 rows, a byte or so under the 2 MiB bound: the new row is cut for by bytes. (Rows padded to that
+  // size: the record keeps rows as they are, and what costs is their bytes.)
+  const nearBytes = () => {
+    const count = 1900;
+    const room = TRAINER_BOUND - Buffer.byteLength(JSON.stringify(pattern)) / 2;
+    const base = document(Array.from({ length: count }, () => ({ ...pattern, pad: '' }))).length;
+    const each = Math.floor((room - base) / count);
+    const list = Array.from({ length: count }, () => ({ ...pattern, pad: 'x'.repeat(each) }));
+    list[0].pad += 'x'.repeat(Math.floor(room - document(list).length));
+    return list;
+  };
+  // ② Exactly 2,000 small rows, well under the byte bound: the new row is cut for by rows.
+  const fullRows = () => { const { versions: _v, ...small } = pattern; return Array.from({ length: 2000 }, () => ({ ...small })); };
+  const measured = { bytes: [], rows: [] };
+  for (const [name, make] of [['bytes', nearBytes], ['rows', fullRows]]) {
+    for (let k = 0; k < TRAINER_SAMPLES; k += 1) {
+      // A fixture of its own for every sample.
+      const list = make();
+      const before = document(list, 5);
+      if (name === 'bytes') assert.ok(list.length < 2000 && before.length <= TRAINER_BOUND && before.length > TRAINER_BOUND - Buffer.byteLength(JSON.stringify(pattern)), `${before.length} bytes, ${list.length} rows`);
+      else assert.ok(list.length === 2000 && before.length < TRAINER_BOUND - 2 * Buffer.byteLength(JSON.stringify(pattern)), `${before.length} bytes`);
+      fs.writeFileSync(file, before);
+      const { doc, event } = await answerOne();
+      if (name === 'bytes') assert.ok(doc.rows.length < list.length + 1 && doc.dropped > 5 && fs.statSync(file).size <= TRAINER_BOUND, `${doc.rows.length} rows kept, ${doc.dropped} dropped`);
+      else assert.deepEqual([doc.rows.length, doc.dropped], [2000, 6]);
+      measured[name].push({ trainerMs: event.trainerMs, heldMs: event.heldMs, proofMs: event.proofMs, bytes: before.length, rows: list.length });
+    }
+  }
+  const line = (name) => `${name}: ${measured[name].map((m) => `trainer ${m.trainerMs} ms (held ${m.heldMs}, proof ${m.proofMs}; ${m.rows} rows, ${m.bytes} bytes)`).join(' | ')}`;
+  t.diagnostic(`#363 ${process.platform} node ${process.versions.node}: ${line('bytes')} || ${line('rows')}`);
+  // The bound the design set: the record's whole share of an answer's hold (read, check, cut, write, publish).
+  for (const name of ['bytes', 'rows']) {
+    const sorted = measured[name].map((m) => m.trainerMs).sort((a, b) => a - b);
+    assert.ok(sorted[Math.floor(sorted.length / 2)] <= 150, `${name}: median trainerMs ${sorted.join(', ')}`);
+  }
+});

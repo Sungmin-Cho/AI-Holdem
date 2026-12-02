@@ -90,11 +90,12 @@ function buildPage() {
  * in order: the first whose `match(pathname, init)` holds answers instead of the service (once, unless `keep`);
  * `answer` is { status, body }, 'throw' (the connection fails), or a function of the service's own answer.
  */
-async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '' } = {}) {
+async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '', faults: early = [] } = {}) {
   const server = await startDrillServer({ storeDir, token: TOKEN });
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.port}`;
-  const faults = [];
+  // (Faults that must be in place before the page asks for anything: the presets are asked for at once.)
+  const faults = [...early];
   const sent = [];
   const fetcher = async (pathname, init) => {
     sent.push(`${init.method} ${pathname}`);
@@ -544,4 +545,57 @@ test('#364 a lost authorization told by the keepalive takes the weights off at o
   await bounded(page.settled(), 'the queue is through');
   await sleep(20);
   assert.equal(page.sent.length, before);
+});
+
+test('#363 the trainer record on the page: its card on the trainer tab with or without a spot, an answer sent by its id, a row not kept said, leaving the page takes it off', async (t) => {
+  const page = await open(t);
+  const card = () => page.$('lab-view').querySelectorAll('.lab-history')[0] ?? null;
+  const load = () => card().querySelectorAll('[data-history="load"]')[0];
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  const rows = () => { const file = path.join(page.storeDir, '.training', 'lab-trainer.json'); return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).rows.length : 0; };
+  page.click('tab-trainer');
+  await until(() => card() !== null, 'the card on the trainer tab, with no spot yet');
+  assert.match(card().textContent, /최근 7일/);
+  load().click();
+  await until(() => card()?.textContent.includes('이 기간에 기록된 답이 없습니다.'), 'an empty record');
+  assert.match(card().textContent, /남아 있는 답 0개/);
+  // A spot solved, a question on the trainer tab, answered: by its id, and kept.
+  page.click('tab-spot');
+  await riverSpot(page);
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  choices()[0].click();
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  assert.deepEqual([page.has('.lab-unrecorded'), rows(), page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, 1, true, false]);
+  assert.ok(page.view().includes('별개의 집계'), 'where the answer went is said');
+  load().click();
+  await until(() => card()?.textContent.includes('남아 있는 답 1개'), 'the record holds the answer');
+  // A row the service could not keep is said under the feedback.
+  page.faults.push({ match: (p) => p === '/api/lab/answer', answer: (body) => ({ ...body, recorded: false }) });
+  page.clickIn('lab-view', '다음 문제');
+  await until(() => choices().length > 1 && !choices()[0].disabled, 'the next question');
+  choices()[0].click();
+  await until(() => page.has('.lab-unrecorded'), 'the notice');
+  // Leaving the page takes the trends off with the rest.
+  load().click();
+  await until(() => card()?.textContent.includes('남아 있는 답 2개'), 'loaded again');
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  assert.equal(page.view().includes('남아 있는 답'), false);
+});
+
+test('#363 an older service that keeps no record: no card, and the answer is graded by the old route', async (t) => {
+  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', answer: (body) => { const { trainerLog: _kept, ...older } = body; return older; } }] });
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  page.click('tab-trainer');
+  await page.settled();
+  assert.equal(page.has('.lab-history'), false);
+  page.click('tab-spot');
+  await riverSpot(page);
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  choices()[0].click();
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  assert.deepEqual([page.has('.lab-history'), page.sent.includes('POST /api/lab/grade'), page.sent.includes('POST /api/lab/answer')], [false, true, false]);
+  assert.ok(page.view().includes('저장하지 않습니다'));
+  assert.equal(fs.existsSync(path.join(page.storeDir, '.training', 'lab-trainer.json')), false);
 });

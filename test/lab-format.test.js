@@ -4,8 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, matrixModel, normalizeDraft, parseBoard, rangeSize, readLabEntry, reasonText, sameDraft, serviceLost, sessionSummary, solveLine, spotLines, stepLabel,
-  weightLabel } from '../server/drill-public/lab-format.js';
+  weightLabel, trainerHistoryView, LAB_NOT_RECORDED_KO, LAB_TRAINER_SAVED_KO, LAB_SESSION_ONLY_KO } from '../server/drill-public/lab-format.js';
 import { createLabController } from '../server/drill-public/lab.js';
+import { summarizeTrainer } from '../tools/lab-trainer-log.js';
 
 const NODE = { kind: 'decision', street: 'river', player: 1, pot: 12, toCall: 4, commit: [4, 0], board: ['Ks', '9d', '4c', '7h', '2s'], reached: true, lineShare: 0.4,
   actions: [{ kind: 'fold', to: null, supported: true }, { kind: 'call', to: 4, supported: true }, { kind: 'raise', to: 14, supported: true }, { kind: 'allin', to: 60, supported: false }],
@@ -98,14 +99,14 @@ test('a graded action: what was compared, the gap, the model\'s frequency, and t
   }
 });
 
-test('a training session is summed over the answers that could be compared', () => {
-  assert.equal(sessionSummary([]), '문제 0개 · 견줄 수 있었던 답 0개');
+test('a training session is summed over the answers that could be compared, and named as this window\'s own', () => {
+  assert.equal(sessionSummary([]), '이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개');
   assert.equal(sessionSummary([{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: false, converged: true, gapShare: 0 }, { comparable: true, converged: true, gapShare: 0.04 }]),
-    '문제 3개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0%');
+    '이 창의 연습: 문제 3개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0%');
   // A gap on a solve that had not converged is not averaged with the others, however large it is.
   assert.equal(sessionSummary([{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: true, converged: false, gapShare: 0.25 }]),
-    '문제 2개 · 견줄 수 있었던 답 1개 · 그 답들의 평균 차이 팟의 2.0% · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
-  assert.equal(sessionSummary([{ comparable: true, converged: false, gapShare: 0.25 }]), '문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+    '이 창의 연습: 문제 2개 · 견줄 수 있었던 답 1개 · 그 답들의 평균 차이 팟의 2.0% · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+  assert.equal(sessionSummary([{ comparable: true, converged: false, gapShare: 0.25 }]), '이 창의 연습: 문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
 });
 
 test('spots, lines, reasons and errors have words; unknown codes fall back to a neutral sentence', () => {
@@ -446,7 +447,7 @@ test('an answer on a solve that had not converged is kept out of the mean', asyn
     '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action, band: null, gap: 3, gapShare: 0.25 }), solve: loose }) }, 'trainer');
   await h.controller.answer(1);
   assert.deepEqual(h.state.results, [{ comparable: true, converged: false, gapShare: 0.25 }]);
-  assert.equal(sessionSummary(h.state.results), '문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+  assert.equal(sessionSummary(h.state.results), '이 창의 연습: 문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
 });
 
 test('a solve stopped before its first iteration asks for nothing and can be continued', async () => {
@@ -2192,4 +2193,169 @@ test('#364: a submit sent before the editor was closed still makes its spot once
   gate.resolve();
   await Promise.all([check, open]);
   assert.deepEqual([w.posts('/api/lab/spot-ranges').length, w.state.editor.shown], [0, false]);
+});
+
+// ---- #363: the trainer record ------------------------------------------------------------------------------------
+const QID = 'f'.repeat(24);
+// The trends as the service sums them up (here: of an empty record).
+const summaryOf = (period) => ({ ok: true, ...summarizeTrainer({ status: 'absent' }, { now: Date.parse('2026-12-01T12:00:00.000Z'), period, current: { chart: () => null } }) });
+// The usual service, keeping the trainer record: its questions carry an id, answered by it.
+const recording = (over = {}) => usual({
+  '/api/lab/presets': { ok: true, seated: [6], limits: { maxIterations: 1000 }, replay: true, trainerLog: true },
+  '/api/lab/deal': { ok: true, question: { ...QUESTION, questionId: QID }, solve: done },
+  '/api/lab/answer': (body) => ({ ok: true, grade: graded({ action: body.action }), recorded: true, solve: done }),
+  '/api/lab/trainer-history': (body) => summaryOf(body.period),
+  '/api/lab/gate': { ok: true, locked: false },
+  ...over });
+
+test('#363: the trends in words: what was compared, what was left out and why, the rows with answers, what the record holds', () => {
+  const empty = summaryOf('7d');
+  assert.deepEqual(trainerHistoryView(empty), { unavailable: null, headline: '이 기간에 기록된 답이 없습니다.', excluded: null, kinds: [], trees: [], days: [], retention: '남아 있는 답 0개' });
+  const ipRiver = (cell) => cell.street === 'river' && cell.potType === 'srp' && cell.seat === 'ip';
+  const view = trainerHistoryView({ ...empty,
+    totals: { answers: 3, comparable: 2, excluded: { otherVersion: 0, edited: 1, incomparable: 0, unconverged: 0 } },
+    metrics: { answers: 2, meanGapShare: 0.02, closeShare: 0.5, bands: { close: 1, clear: 1, wide: 0 } },
+    byKind: empty.byKind.map((cell) => (ipRiver(cell) ? { ...cell, answers: 3, comparable: 2, closeShare: 0.5, meanGapShare: 0.02 } : cell)),
+    retention: { kept: 5, dropped: 2, lastDroppedAt: '2026-11-01T00:00:00.000Z', oldestKeptAt: '2026-11-20T03:00:00.000Z', skippedRows: 1 } });
+  assert.match(view.headline, /^견줄 수 있었던 답 2개 · /);
+  assert.match(view.headline, /거의 같음 1 · 차이 있음 1 · 큰 차이 0$/);
+  assert.equal(view.excluded, '기록된 답 3개 중 빠진 답: 직접 고친 레인지 1');
+  assert.equal(view.kinds.length, 1);
+  assert.match(view.kinds[0].text, /^답 3개, 견줄 수 있었던 답 2개 · /);
+  assert.match(view.retention, /^남아 있는 답 5개 · 오래되어 지운 답 2개 · 가장 오래된 답 2026-11-\d\d · 읽지 못한 행 1개$/);
+  assert.equal(trainerHistoryView({ ...empty, totals: { ...empty.totals, answers: 2 } }).headline, '이 기간에 견줄 수 있었던 답이 없습니다.');
+  for (const reason of ['newer', 'corrupt', 'unavailable', 'something else']) assert.ok(trainerHistoryView({ available: false, reason }).unavailable.length > 0, reason);
+  assert.notEqual(trainerHistoryView({ available: false, reason: 'newer' }).unavailable, trainerHistoryView({ available: false, reason: 'corrupt' }).unavailable);
+  // What the page says about where answers go.
+  assert.ok(LAB_TRAINER_SAVED_KO.includes('별개의 집계') && LAB_SESSION_ONLY_KO.includes('저장하지 않습니다') && LAB_NOT_RECORDED_KO.includes('채점은 그대로'));
+});
+
+test('#363: a service that keeps no record (an older one) offers no trends, and its questions are graded by the old route', async () => {
+  const h = await solvedPage({ '/api/lab/deal': { ok: true, question: { ...QUESTION, questionId: QID }, solve: done } }, 'trainer');
+  assert.ok(h.state.question);
+  await h.controller.answer(1);
+  assert.deepEqual([h.posts('/api/lab/answer').length, h.posts('/api/lab/grade').length, h.state.recorded, h.state.feedback?.action], [0, 1, null, 1]);
+  await h.controller.loadHistory();
+  assert.deepEqual([h.posts('/api/lab/trainer-history').length, h.state.history, h.state.historyLoading], [0, null, false]);
+});
+
+test('#363: an issued question is answered by its id alone; a row that was not kept is said; a refused answer closes the question and is not sent again', async () => {
+  let reply = (body) => ({ ok: true, grade: graded({ action: body.action }), recorded: true, solve: done });
+  const h = await solvedPage(recording({ '/api/lab/answer': (body) => reply(body) }), 'trainer');
+  await h.controller.answer(1);
+  assert.deepEqual(h.posts('/api/lab/answer').map((request) => request.body), [{ questionId: QID, action: 1 }]);
+  assert.deepEqual([h.posts('/api/lab/grade').length, h.state.recorded, h.state.feedback?.action, h.state.results.length], [0, true, 1, 1]);
+  await h.controller.deal();
+  reply = (body) => ({ ok: true, grade: graded({ action: body.action }), recorded: false, solve: done });
+  await h.controller.answer(0);
+  assert.deepEqual([h.state.recorded, h.state.feedback?.action, h.state.results.length], [false, 0, 2]);
+  for (const code of ['LAB_ANSWERED', 'LAB_QUESTION_GONE']) {
+    await h.controller.deal();
+    reply = () => ({ ok: false, code });
+    const asked = h.posts('/api/lab/answer').length;
+    await h.controller.answer(1);
+    await h.controller.settled();
+    assert.deepEqual([h.state.questionClosed, h.state.feedback, h.state.solve?.solveId, h.state.retryContent, h.state.locked], [code, null, A, null, false], code);
+    await h.controller.answer(2);
+    await h.controller.settled();
+    assert.equal(h.posts('/api/lab/answer').length, asked + 1, `${code}: asked once, and a closed question takes no answer`);
+    assert.ok(labError(code).length > 0);
+  }
+  // The next question is what is left, and it is answered as usual.
+  reply = (body) => ({ ok: true, grade: graded({ action: body.action }), recorded: true, solve: done });
+  await h.controller.deal();
+  assert.deepEqual([h.state.questionClosed, h.state.recorded, Boolean(h.state.question)], [null, null, true]);
+  await h.controller.answer(1);
+  assert.deepEqual([h.state.recorded, h.state.results.length], [true, 3]);
+});
+
+test('#363: the trends are asked for on the trainer tab with no spot, keep the gate\'s minute, and a late answer is never shown', async () => {
+  const held = [];
+  const h = harness(recording({ '/api/lab/trainer-history': (body) => { const wait = deferred(); held.push({ period: body.period, wait }); return wait.promise.then((answer) => answer ?? summaryOf(body.period)); } }));
+  await h.controller.start();
+  await h.controller.setMode('trainer');
+  assert.equal(h.state.spot, null);
+  const first = h.controller.loadHistory();
+  await flush();
+  assert.deepEqual([held.length, held[0].period, h.state.historyLoading], [1, '7d', true]);
+  held[0].wait.resolve();
+  await first;
+  assert.deepEqual([h.state.history?.period, h.state.historyLoading, h.deadlines.size], ['7d', false, 1]);
+  // With only the record on screen the page still asks the gate, and a minute without an "open" covers it.
+  await h.controller.checkGate();
+  assert.equal(h.posts('/api/lab/gate').length, 1);
+  h.elapse(61_000);
+  assert.deepEqual([h.state.history, h.state.veiled], [null, true]);
+  await h.controller.checkGate();
+  assert.deepEqual([h.state.veiled, h.state.history, held.length], [false, null, 1], 'uncovered, the trends are asked for again only by the user');
+  // Another period while an answer is on its way: the late answer is dropped, the period picked is shown.
+  const late = h.controller.loadHistory();
+  await flush();
+  const switching = h.controller.setHistoryPeriod('30d');
+  assert.deepEqual([h.state.history, h.state.historyPeriod], [null, '30d']);
+  held[1].wait.resolve();
+  await late;
+  await flush();
+  assert.deepEqual([h.state.history, held.length, held[2].period], [null, 3, '30d']);
+  held[2].wait.resolve();
+  await switching;
+  assert.equal(h.state.history?.period, '30d');
+  assert.ok(h.states.every((state) => state.history === null || state.history.period === state.historyPeriod), 'never the trends of a period not picked');
+  // A tab round trip while an answer is on its way: the late success is neither shown nor given the minute.
+  const armed = [...h.deadlines];
+  const pending = h.controller.loadHistory();
+  await flush();
+  const away = h.controller.setMode('spot');
+  const back = h.controller.setMode('trainer');
+  held[3].wait.resolve();
+  await Promise.all([pending, away, back]);
+  await h.controller.settled();
+  assert.equal(h.state.history, null);
+  assert.ok(h.deadlines.size === armed.length && armed.every((handle) => h.deadlines.has(handle)), 'no minute armed for it');
+  // The same with a late GRID_LOCKED: that is about the whole page, the new tab included.
+  const locking = h.controller.loadHistory();
+  await flush();
+  const away2 = h.controller.setMode('spot');
+  const back2 = h.controller.setMode('trainer');
+  held[4].wait.resolve({ ok: false, code: 'GRID_LOCKED' });
+  await Promise.all([locking, away2, back2]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.locked, h.state.error, h.state.history, h.state.mode], [true, 'GRID_LOCKED', null, 'trainer']);
+  await h.controller.loadHistory();
+  assert.equal(held.length, 5, 'nothing is asked for while locked');
+});
+
+test('#363: a refused authorization takes the trends off at once, from an answer or a deal; so do a cover, a lock and closing the page', async () => {
+  for (const [route, code] of [['/api/lab/answer', 'FORBIDDEN'], ['/api/lab/deal', 'UNAUTHORIZED']]) {
+    let refuse = false;
+    const routes = { '/api/lab/answer': (body) => (refuse ? { ok: false, code } : { ok: true, grade: graded({ action: body.action }), recorded: true, solve: done }),
+      '/api/lab/deal': () => (refuse ? { ok: false, code } : { ok: true, question: { ...QUESTION, questionId: QID }, solve: done }) };
+    const h = await solvedPage(recording({ [route]: routes[route] }), 'trainer');
+    await h.controller.loadHistory();
+    assert.equal(h.state.history?.period, '7d');
+    refuse = true;
+    if (route === '/api/lab/answer') await h.controller.answer(1); else await h.controller.deal();
+    await h.controller.settled();
+    assert.deepEqual([h.state.history, h.state.lost], [null, true], code);
+    await h.controller.loadHistory();
+    await h.controller.settled();
+    assert.deepEqual([h.posts('/api/lab/trainer-history').length, h.state.history], [1, null], `${code}: nothing more is asked`);
+  }
+  let locked = false;
+  const h = await solvedPage(recording({ '/api/lab/gate': () => (locked ? { ok: true, locked: true, code: 'GRID_LOCKED' } : { ok: true, locked: false }) }), 'trainer');
+  await h.controller.loadHistory();
+  h.fireDeadlines();
+  assert.deepEqual([h.state.history, h.state.veiled], [null, true], 'a cover');
+  await h.controller.checkGate();
+  await h.controller.loadHistory();
+  assert.equal(h.state.history?.period, '7d');
+  locked = true;
+  await h.controller.checkGate();
+  assert.deepEqual([h.state.history, h.state.locked], [null, true], 'a lock');
+  locked = false;
+  await h.controller.checkGate();
+  await h.controller.loadHistory();
+  assert.equal(h.state.history?.period, '7d');
+  h.controller.dispose();
+  assert.equal(h.state.history, null, 'closing the page');
 });
