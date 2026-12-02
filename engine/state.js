@@ -700,6 +700,14 @@ function installMutex(dir, content, hooks, state) {
 }
 
 function acquireMutex(dir, ctx) {
+  // A lock this process released but could not dismantle (#362) is still its own: it is taken back as it is.
+  const left = unfinished.get(dir);
+  if (left) {
+    unfinished.delete(dir);
+    let same = false;
+    try { same = sameInode(left.mine, inodeKey(dir)); } catch { /* judged below like any other lock */ }
+    if (same) return left.mine;
+  }
   sweepDeadTmpDirs(dir);
   const state = { tmp: null, mine: null };
   try {
@@ -728,15 +736,68 @@ function acquireMutex(dir, ctx) {
   }
 }
 
-function releaseMutex(dir, mine) {
+// #362: a release that cannot remove its own pid file. Node opens files sharing delete, but another
+// program on Windows (an antivirus scanner, a backup or indexing tool) can hold the file open without
+// sharing delete, and the unlink then fails (EBUSY, or EPERM) until that program lets go. The lock would
+// then name this live process: no other process may take it, nor (it used to be) this one, for the rest
+// of the process's life. Now the release waits for the holder, bounded as removeDeletedLockDir waits;
+// past that it is left for this process to finish later, and the critical section's outcome stands (it
+// is not replaced by the release's error). The lock is still this process's own meanwhile — its pid is
+// alive, so no reclaimer may touch it — and only this process finishes it:
+// - its next acquire of the lock takes it back as it is (no wait, nothing removed);
+// - a timer tries the removal again meanwhile, so another process can have the lock once the holder lets go.
+const RELEASE_HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const UNFINISHED_RETRY_MS = 250;
+const UNFINISHED_RETRY_MAX_MS = 5000;
+const unfinished = new Map(); // lock dir -> { mine, hooks }
+let finishTimer = null;
+let finishDelay = UNFINISHED_RETRY_MS;
+
+// Removes our own pid file; throws while another program holds it. Gone already is removed.
+function unlinkOwnPid(dir, hooks) {
+  try { (hooks?.unlinkPid ?? fs.unlinkSync)(path.join(dir, 'pid')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+function finishUnfinished() {
+  finishTimer = null;
+  for (const [dir, { mine, hooks }] of [...unfinished]) {
+    // Nothing thrown from a timer: whatever fails is tried again on the next round.
+    try {
+      if (!sameInode(mine, inodeKey(dir))) { unfinished.delete(dir); continue; }
+      unlinkOwnPid(dir, hooks);
+      unfinished.delete(dir);
+      removeDeletedLockDir(dir, mine);
+    } catch { /* still held */ }
+  }
+  if (unfinished.size === 0) return;
+  finishDelay = Math.min(finishDelay * 2, UNFINISHED_RETRY_MAX_MS);
+  finishTimer = setTimeout(finishUnfinished, finishDelay);
+  finishTimer.unref?.();
+}
+
+function deferRelease(dir, mine, hooks) {
+  unfinished.set(dir, { mine, hooks });
+  if (finishTimer) return;
+  finishDelay = UNFINISHED_RETRY_MS;
+  finishTimer = setTimeout(finishUnfinished, finishDelay);
+  finishTimer.unref?.();
+}
+
+function releaseMutex(dir, mine, hooks) {
+  unfinished.delete(dir);
   // Our pid is alive, so no reclaimer may have deleted our lock: if the inode still
   // matches the one rename installed, the lock is ours to dismantle — pid file first,
   // then the (now empty) directory. Never recursive, never rename.
   if (!sameInode(mine, inodeKey(dir))) return;
-  try {
-    fs.unlinkSync(path.join(dir, 'pid'));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+  const deadline = performance.now() + DELETE_PENDING_WAIT_MS;
+  for (;;) {
+    try { unlinkOwnPid(dir, hooks); break; }
+    catch (error) {
+      if ((hooks?.platform ?? process.platform) !== 'win32' || !RELEASE_HELD.has(error.code)) throw error;
+      if (performance.now() >= deadline) { deferRelease(dir, mine, hooks); return; }
+      sleepSync(DELETE_PENDING_RETRY_MS);
+    }
   }
   // Every waiter reads our pid file each round, so on Windows one often still has it open
   // here (#265): the directory then waits for that read instead of staying behind, empty,
@@ -755,7 +816,7 @@ export function withMutation(gameDir, fn, options) {
     saveState(gameDir, result.state);
     return result;
   } finally {
-    releaseMutex(dir, mine);
+    releaseMutex(dir, mine, options?.hooks);
   }
 }
 
@@ -768,7 +829,7 @@ export function runExclusive(gameDir, fn, options) {
   try {
     return fn();
   } finally {
-    releaseMutex(dir, mine);
+    releaseMutex(dir, mine, options?.hooks);
   }
 }
 
@@ -789,7 +850,7 @@ export async function withNamedLock(gameDir, name, fn, options) {
   try {
     return await fn();
   } finally {
-    releaseMutex(dir, mine);
+    releaseMutex(dir, mine, options?.hooks);
   }
 }
 
