@@ -722,7 +722,7 @@ function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -733,12 +733,17 @@ function optionsForChild(options) {
   // #347 C test seam (`clearHoldFile`): a service child about to clear dead reclaimers' names first
   // writes `<file>.<pid>.reached` and waits until the file exists, so a test can stop it there.
   const { reclaimHoldFile, clearHoldFile } = testOptions;
+  // #359 test seam (`closeFailure`): the listener's close rejects once the listener is closed, as it does when the
+  // solver lab cannot confirm its worker gone, so a test can see the stop clean up after it all the same.
+  const closeFailure = testOptions.closeFailure ?? false;
+  if (closeFailure !== false && closeFailure !== true) throw new TypeError('invalid study lifetime');
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 100 || idleTimeoutMs > 600000
     || !Number.isSafeInteger(checkpointMs) || checkpointMs < 25 || checkpointMs > 1000
     || !Number.isSafeInteger(publishDelayMs) || publishDelayMs < 0 || publishDelayMs > 5000
     || (reclaimHoldFile !== undefined && (typeof reclaimHoldFile !== 'string' || !path.isAbsolute(reclaimHoldFile)))
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
-  return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }) };
+  return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
+    ...(closeFailure && { closeFailure }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -1168,7 +1173,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     // The listener is closed either way; a solver lab worker that could not be confirmed gone is a thread of this
     // process and ends with it. Say so and go on: the descriptor and the lock must not be left behind for that.
     try { await server?.close(); } catch (error) {
-      try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'}\n`); } catch { /* closed stdio */ }
+      try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'} pid=${own.pid}\n`); } catch { /* closed stdio */ }
     }
     const cleanupDeadline = platformNow() + STOP_CLEANUP_MS;
     // Unsafe/foreign descriptor stays untouched; HTTP still closes.
@@ -1241,6 +1246,10 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
         },
       },
     });
+    if (config.closeFailure) {
+      const close = server.close;
+      server.close = async () => { await close(); throw Object.assign(new Error('the closeFailure test seam'), { code: 'LAB_FAILED' }); };
+    }
     health.port = server.port;
     value = { schemaVersion: 1, ...health, drillToken, controlToken };
     if (config.publishDelayMs) { await sleep(config.publishDelayMs); if (stopping) return; }

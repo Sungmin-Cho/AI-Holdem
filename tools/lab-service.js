@@ -13,6 +13,7 @@ import { presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/pres
 import { replayDecisions, replaySpot } from '../training/solver/from-replay.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { recordDiagnosticEvent } from '../shared/platform-files.js';
 
 export const LAB_LIMITS = Object.freeze({
   spots: 16,
@@ -66,13 +67,13 @@ function translate(error) {
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
- * The remaining options are seams for tests.
+ * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
-  createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null } = {}) {
+  createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys }
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -114,17 +115,23 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   async function pass(spotKeys, send, still) {
     open();
     let unproven = null;
+    // How long the drill lock is held for one release, and how much of it is the ownership proof (on Windows the
+    // proof is PowerShell children). Kept as a platform diagnostic only (#361): nothing reads it back.
+    let lockedAt = null;
+    let proofMs = null;
     try {
       await gate(storeDir, {
-        clock: () => new Date(now()).toISOString(),
+        clock: () => { lockedAt = performance.now(); return new Date(now()).toISOString(); },
         check() {
           open();
           if (send.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer');
           still();
+          const proving = performance.now();
           try {
             const proved = proof();
             if (typeof proved?.then === 'function') { proved.then(() => {}, () => {}); throw coded('LAB_FAILED', 'the ownership proof must answer at once'); }
           } catch (error) { unproven = error; throw error; }
+          finally { proofMs = performance.now() - proving; }
         },
         plan(session, at) {
           const ms = Date.parse(at);
@@ -146,6 +153,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         },
         deliver: send,
       });
+      recordDiagnosticEvent('lab-gate', { heldMs: Math.round(performance.now() - lockedAt), proofMs: Math.round(proofMs), keys: spotKeys.length });
     } catch (error) {
       // A failed proof is reported as what it is, whatever its code.
       if (error === unproven || (typeof error?.code === 'string' && PASSED.test(error.code))) throw error;
@@ -329,7 +337,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let made;
       let spec;
       try {
-        made = presetSpot({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
+        made = preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
         spec = normalizeSpec(made.spec);
       } catch (error) { throw translate(error); }
       let payload;

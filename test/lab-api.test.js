@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
+import { createLabService } from '../tools/lab-service.js';
+import { presetSpot } from '../training/solver/presets.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 
@@ -145,6 +147,27 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
   fs.writeFileSync(path.join(storeDir, '.training', 'drill-session.json'), '{broken');
   const busy = await call('POST', '/api/lab/node', { solveId: a.solveId, path: [] });
   assert.deepEqual([busy.status, busy.code], [409, 'STUDY_BUSY']);
+});
+
+test('#359: a deal whose draw finds no decision is a 409 LAB_NO_QUESTION over HTTP, records nothing, and leaves the solve readable', async (t) => {
+  // A spot with no chips behind: the river is checked down to the showdown with nobody to decide, so the real worker's
+  // draw runs out of tries. The presets never make one; the lab service's preset seam does.
+  const storeDir = createOwnedTempDir('lab-api');
+  const labService = createLabService({ storeDir, preset: (input, chartOf) => { const made = presetSpot(input, chartOf); return { ...made, spec: { ...made.spec, stack: 0 } }; } });
+  const { call, solved } = await serve(t, { storeDir, labService });
+  const spot = await call('POST', '/api/lab/spot', RIVER);
+  assert.equal(spot.status, 200);
+  const done = await solved(spot.spotId);
+  assert.deepEqual([done.state, done.decisions], ['done', 0]);
+  const ledger = path.join(storeDir, '.training', 'grid-exposure-log.json');
+  const recorded = fs.readFileSync(ledger);
+  for (const side of [0, 1]) {
+    const deal = await call('POST', '/api/lab/deal', { solveId: done.solveId, side });
+    assert.deepEqual([deal.status, deal.ok, deal.code, deal.question], [409, false, 'LAB_NO_QUESTION', undefined], `side ${side}`);
+  }
+  assert.deepEqual(fs.readFileSync(ledger), recorded, 'a refused deal released nothing, so it recorded nothing');
+  const node = await call('POST', '/api/lab/node', { solveId: done.solveId, path: [], revision: done.revision });
+  assert.deepEqual([node.status, node.node.kind], [200, 'showdown']);
 });
 
 test('played hands over HTTP: the list, a refusal as an ordinary answer, and a spot', async (t) => {
