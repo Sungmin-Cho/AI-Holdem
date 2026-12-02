@@ -2496,6 +2496,7 @@ test('#364: a refused authorization heard in any turn between an answer\'s arriv
     await sent.promise;
     edit.resolve();
     for (let i = 0; i < k; i += 1) await null;
+    const installed = g.state.spot?.spotId;
     g.controller.heard('FORBIDDEN');
     await submit;
     await g.controller.settled();
@@ -2504,6 +2505,8 @@ test('#364: a refused authorization heard in any turn between an answer\'s arriv
     const whole = started.length === 1 && started[0] === E;
     const none = started.length === 0;
     assert.ok(whole || none, `turn ${k}: solves started ${JSON.stringify(started)}`);
+    // The edited spot was on screen at the refusal exactly when its solve had been started: never one without the other.
+    assert.equal(installed === E, whole, `turn ${k}: installed ${installed}, solves started ${JSON.stringify(started)}`);
     assert.deepEqual([g.state.spot, g.state.solve, g.state.editor], [null, null, null], `turn ${k}`);
     outcomes.add(whole ? 'whole' : 'none');
     assert.deepEqual([g.state.retry, g.state.retryContent, g.controller.editorOffered(), g.controller.authLost()], [null, null, false, true], `turn ${k}`);
@@ -2971,7 +2974,7 @@ test('#364 i5: a paint that throws right after an editor request is sent: the re
   assert.deepEqual([g.posts('/api/lab/spot-edit').length, g.state.spot.spotId], [2, E]);
 });
 
-test('#364 i6: what a read brought is never first shown by the paint of a refusal: heard after its paint failed, or from inside its paint', async () => {
+test('#364 i6: what a read brought is never first shown by the paint of a refusal: heard after its paint failed, or from inside its paint (held until that paint is over)', async () => {
   // The five consumers of content reads, as in the round-5 sweep. Whatever the refusal finds, it takes off: each field
   // the read filled is looked at on its own, and so are the spot, the solve and this window's practice.
   const kinds = [
@@ -3000,7 +3003,8 @@ test('#364 i6: what a read brought is never first shown by the paint of a refusa
       const g = await kind.open({ [kind.route]: give });
       const shown = (state) => JSON.stringify(kind.seen(state)) === JSON.stringify(kind.after);
       // The paint at the install fails and the refusal is heard right after it, before the queue's own last paint; or
-      // the refusal is heard from inside that paint, before it has drawn anything.
+      // the refusal is heard from inside that paint, before it has drawn anything: then that paint (the content's own,
+      // the refusal not yet in force) is finished first, and the refusal takes effect once it is over.
       let at = null;
       g.painter.during = (state) => {
         if (!shown(state)) return;
@@ -3015,7 +3019,8 @@ test('#364 i6: what a read brought is never first shown by the paint of a refusa
       const label = `${kind.name}, ${how}`;
       assert.notEqual(at, null, `${label}: the install was painted`);
       assert.deepEqual(g.paintErrors.splice(0).map((error) => error.message), how === 'inside the paint' ? [] : ['paint failed'], label);
-      assert.equal(g.states.slice(at).some(shown), false, `${label}: never painted`);
+      if (how === 'inside the paint') assert.equal(shown(g.states[at]), true, `${label}: the paint in progress drew what it found`);
+      assert.equal(g.states.slice(how === 'inside the paint' ? at + 1 : at).some(shown), false, `${label}: never painted by the refusal or after it`);
       assert.equal(shown(g.state), false, `${label}: and no longer held`);
       assert.deepEqual([g.state.spot, g.state.solve, g.state.node, g.state.question, g.state.feedback, g.state.mine, g.state.results, g.state.editor],
         [null, null, null, null, null, null, [], null], label);
@@ -3155,5 +3160,88 @@ test('#363: an answer by id whose first paint failed is never first shown by the
     assert.ok(g.states.length > failedAt, `${name}: the refusal was painted`);
     assert.equal(g.states.slice(failedAt).some(shown), false, `${name}: never painted after its first paint failed`);
     assert.deepEqual([g.state.feedback, g.state.question, g.state.questionClosed, g.state.lost], [null, null, null, true], `${name}: withdrawn`);
+  }
+});
+
+test('#364 i8: a hand row picked while an authorized gate check is out: another row\'s reason stays until the pick has its turn, and goes before its request', async () => {
+  const gate = deferred();
+  let holdGate = false;
+  let atRequest = null;
+  const h = harness(usual({ '/api/lab/hand': HAND,
+    '/api/lab/hand-spot': (body) => {
+      if (body.decisionId === 'd1') atRequest = [h.state.hand.refusedAt, h.state.hand.refused, h.state.hand.attempt];
+      return body.decisionId === 'd2' ? { ok: true, eligible: false, reason: 'limit' } : { ok: true, eligible: true, ...SPOT, hero: HERO };
+    },
+    '/api/lab/gate': () => (holdGate ? gate.promise : { ok: true, locked: false }) }));
+  await h.controller.start();
+  await h.controller.openHand('g', 3);
+  // A spot of d1 on screen (the gate is checked for what is on screen), then d2 refused.
+  await h.controller.pick('d1');
+  await h.controller.settled();
+  await h.controller.pick('d2');
+  await h.controller.settled();
+  assert.deepEqual([h.state.hand.refusedAt, h.state.hand.refused], ['d2', 'limit']);
+  atRequest = null;
+  holdGate = true;
+  const checking = h.controller.checkGate();
+  await flush();
+  assert.equal(h.requests.at(-1).path, '/api/lab/gate', 'the gate check is out');
+  const picking = h.controller.pick('d1');
+  assert.deepEqual([h.state.hand.attempt, h.state.hand.refusedAt, h.state.hand.refused], ['d1', 'd2', 'limit'], 'the other row still says why while the pick waits');
+  gate.resolve({ ok: true, locked: false });
+  await Promise.all([checking, picking]);
+  await h.controller.settled();
+  assert.deepEqual(atRequest, [null, null, 'd1'], 'gone in the pick\'s turn, before its request');
+  assert.deepEqual([h.state.spot?.origin?.decisionId, h.state.hand.refusedAt, h.state.hand.attempt], ['d1', null, null]);
+});
+
+test('#364 i8: a refusal heard from inside a paint is held until that paint is over: what painted goes on without a fault and sends nothing, then everything comes off', async () => {
+  // The trainer tab opened on a solved spot: its first question is asked for right after a paint; the refusal is heard
+  // from inside that paint (the paint before the request, with the solve still there).
+  const g = await solvedPage({}, 'spot');
+  const deals = g.posts('/api/lab/deal').length;
+  let fired = null;
+  let trainerPaints = 0;
+  // (The first paint on the trainer tab is the tab change's own; the second is the one right before the request.)
+  g.painter.during = (state) => {
+    if (state.mode !== 'trainer' || (trainerPaints += 1) !== 2) return;
+    g.painter.during = null;
+    const requests = g.requests.length;
+    g.controller.heard('FORBIDDEN');
+    fired = { lostAtOnce: g.controller.authLost(), solve: Boolean(g.controller.state.solve), question: state.question, nothingSentYet: g.requests.length === requests && g.requests.at(-1)?.path !== '/api/lab/deal' };
+  };
+  const errors = [];
+  await g.controller.setMode('trainer').catch((error) => errors.push(error));
+  await g.controller.settled();
+  assert.deepEqual(errors, [], 'the tab change ends without a fault');
+  assert.deepEqual(fired, { lostAtOnce: false, solve: true, question: null, nothingSentYet: true }, 'heard inside the paint before the request, held until it was over');
+  assert.deepEqual([g.posts('/api/lab/deal').length, g.state.spot, g.state.solve, g.state.question, g.controller.authLost(), g.state.lost], [deals, null, null, null, true, true]);
+  assert.deepEqual(g.paintErrors, []);
+  // Held, it still takes effect on its own (the microtask after the paint) when nothing else comes first.
+  const h = await solvedPage({}, 'spot');
+  h.painter.during = () => { h.painter.during = null; h.controller.heard('UNAUTHORIZED'); };
+  h.controller.setSide(1);
+  assert.equal(h.controller.authLost(), false);
+  await null;
+  assert.deepEqual([h.controller.authLost(), h.state.spot, h.state.error], [true, null, 'UNAUTHORIZED']);
+});
+
+test('#364 i8: a refused authorization says only that: a change\'s busy notice before it goes with its retry, whichever request was refused', async () => {
+  for (const how of ['the gate', 'the keepalive']) {
+    let gate = { ok: true, locked: false };
+    let busy = false;
+    // The spot is made, its solve refused as busy: the spot stays on screen with the notice and a retry.
+    const g = await solvedPage({ '/api/lab/solve': (body, path) => (busy && !path.includes('?') ? { ok: false, code: 'LAB_BUSY' } : { ok: true, solve: path.includes('?') ? done : running }),
+      '/api/lab/gate': () => gate }, 'spot');
+    busy = true;
+    await g.controller.build({ seated: 6 });
+    await g.controller.settled();
+    assert.deepEqual([g.state.error, Boolean(g.state.retry), Boolean(g.state.spot)], ['LAB_BUSY', true, true], how);
+    gate = { ok: false, code: 'FORBIDDEN' };
+    if (how === 'the gate') await g.controller.checkGate();
+    else g.controller.heard('FORBIDDEN');
+    await g.controller.settled();
+    const said = [g.state.error, g.state.readError, g.state.progressError].filter(Boolean);
+    assert.deepEqual([said, g.state.retry, g.controller.authLost()], [['FORBIDDEN'], null, true], how);
   }
 });
