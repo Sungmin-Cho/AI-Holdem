@@ -86,6 +86,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // A refused authorization is final for this page (the link has to be opened again): asking again with the same
   // credentials changes nothing, so nothing more is sent.
   const authLost = () => lostBy === 'UNAUTHORIZED' || lostBy === 'FORBIDDEN';
+  // The service is lost for `code`. Whatever goes wrong afterwards (a request that was on its way times out, say), a
+  // refused authorization stays the reason: nothing turns it back into a connection that may come back.
+  function lose(code) {
+    state.lost = true;
+    if (!authLost()) lostBy = code;
+  }
   // One request. After the page was left nothing is sent and no answer is used.
   async function ask(path, options) {
     if (disposed) return GONE;
@@ -93,12 +99,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     let answer;
     try { answer = await api(path, options); } catch { answer = { ok: false, code: 'CONNECTION' }; }
     if (disposed) return GONE;
+    // Refused while this request was on its way (the keepalive, another request): final. The reply, whatever it
+    // says, is not handed to anyone.
+    if (authLost()) return { ok: false, code: lostBy };
     // The service answered: a connection that was lost is back, and the notice that said so goes with it.
     if (answer.code !== 'CONNECTION' && lostBy === 'CONNECTION') { lostBy = null; state.lost = false; for (const slot of ['error', 'readError', 'progressError']) if (state[slot] === 'CONNECTION') state[slot] = null; }
     // A lost authorization takes effect here, whoever asked and whether or not the answer is still wanted (a reply
     // that arrives after its request was superseded is dropped by its caller): the editor's weights come off, and
     // nothing more is sent. The caller still puts up its own notice.
-    if (answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { revokeEditor(); state.lost = true; lostBy = answer.code; }
+    if (answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { revokeEditor(); lose(answer.code); }
     return answer;
   }
 
@@ -133,14 +142,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
-    // A lost authorization takes the editor's weights off the screen at once, whoever asked.
-    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') revokeEditor();
+    // A lost authorization takes the editor's weights off the screen at once, whoever asked, and the retries with
+    // them: asked again with the same credentials, nothing can succeed.
+    if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { revokeEditor(); Object.assign(state, { retry: null, retryContent: null }); }
     if (hidesContent(code)) { lockScreen(code); return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
     if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error'; }
     state[slot] = code;
-    if (serviceLost(code)) { state.lost = true; lostBy = code; }
+    if (serviceLost(code)) lose(code);
   }
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
   function refuse(code, again, valid = () => true, about = 'spot') {
@@ -233,8 +243,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } else if (started.code === 'CONNECTION') {
         // The same for a first start, but there is no solve id to ask about: starting again finds the solve the
         // service may have started for this spot, or starts it.
-        Object.assign(state, { error: started.code, lost: true, retry: { again: () => solve({ iterations, replace }), valid: () => state.spot?.spotId === spotId, about: 'spot' } });
-        lostBy = started.code;
+        Object.assign(state, { error: started.code, retry: { again: () => solve({ iterations, replace }), valid: () => state.spot?.spotId === spotId, about: 'spot' } });
+        lose(started.code);
       } else refuse(started.code, () => solve({ iterations, replace }), () => state.spot?.spotId === spotId);
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
       // it), shown if it stands.
@@ -392,7 +402,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // Any other failure of a read can be tried again by the user.
       state.readError = answer.code;
       state.retryContent = { again, valid, detail };
-      if (serviceLost(answer.code)) { state.lost = true; lostBy = answer.code; }
+      if (serviceLost(answer.code)) lose(answer.code);
       return null;
     }
     staleRuns = 0;
@@ -588,7 +598,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let editorBrush = 1;
   let editorTokens = 0;
   const editorOffered = () => Boolean(state.presets?.edit) && Boolean(state.spot) && !state.spot.hero && state.spot.context?.origin === 'preset'
-    && state.spot.editable !== false && state.mode === 'spot' && !state.veiled && !state.locked;
+    && state.spot.editable !== false && state.mode === 'spot' && !state.veiled && !state.locked && !authLost();
   function revokeEditor() {
     const editor = state.editor;
     if (!editor) return;
@@ -696,7 +706,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const ranges = editor.draft.map((range) => normalizeDraft(range));
     const form = state.spot.form;
     const ticket = ticketOf('submit');
-    Object.assign(editor, { waiting: { kind: 'submit', token: ticket.token }, error: null });
+    // (The editor's last notice stays until the submit is sent: one that is not sent leaves it standing.)
+    editor.waiting = { kind: 'submit', token: ticket.token };
     emit();
     return enqueue(async () => {
       // Looked at before anything is sent: a submit whose editor was closed or replaced, or that another change got
@@ -704,14 +715,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!holds(ticket) || state.busy) { letGo(ticket); return; }
       // What the tab is reading, and what the user picked after the click, is left as it is: a made spot takes the
       // screen (install supersedes it all), a refused one leaves it to go on.
+      // (A change the service was too busy for keeps its retry and its notice: a refused edit changes nothing of the
+      // spot on screen, so they still apply. A made spot replaces them.)
       state.busy = true;
-      Object.assign(state, { retry: null, error: null });
+      if (owns(ticket)) state.editor.error = null;
       emit();
       let readAgain = true;
       try {
         const made = await ask('/api/lab/spot-edit', { method: 'POST', body: { spotId: ticket.spotId, ranges } });
         if (made.ok) {
           readAgain = false;
+          Object.assign(state, { retry: null, error: null });
           install({ spotId: made.spotId, spec: made.spec, context: made.context, defaults: made.defaults, hero: null, form });
           await begin({});
           return;
@@ -729,7 +743,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // spot, starting a solve) and a read of what is on screen.
   function again(slot) {
     const kept = state[slot];
-    if (!kept || state.busy) return;
+    if (!kept || state.busy || authLost()) return;
     state[slot] = null;
     state[slot === 'retry' ? 'error' : 'readError'] = null;
     emit();
@@ -837,6 +851,28 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   const controller = createLabController({ ...controllerOptions, api, onState: render });
   const { state } = controller;
+  // Leaving the page, whichever way (pagehide, or a caller closing the page's controller): the editor's weights come
+  // off first, then the rest of the content (a document kept in the back/forward cache keeps its DOM), then
+  // everything stops. Every step is taken whatever an earlier one did.
+  const close = controller.dispose;
+  const stopping = [];
+  let left = false;
+  controller.dispose = () => {
+    if (left) return;
+    left = true;
+    const steps = [
+      () => { $('range-editor').hidden = true; },
+      () => $('range-editor').replaceChildren(),
+      () => { editorBuilt = null; editorControls = null; },
+      () => $('lab-view').replaceChildren(),
+      () => $('hand-panel').replaceChildren(),
+      () => { $('solve-panel').hidden = true; },
+      () => { for (const id of ['solve-line', 'solve-note', 'lab-status']) $(id).textContent = ''; },
+      close,
+      ...stopping,
+    ];
+    for (const step of steps) { try { step(); } catch { /* the next step is taken all the same */ } }
+  };
 
   // ---- the form -------------------------------------------------------------------------------------------
   const form = { seated: $('f-seated'), potType: $('f-pot'), pair: $('f-pair'), street: $('f-street'), flopLine: $('f-flop'), turnLine: $('f-turn'),
@@ -1024,6 +1060,10 @@ export function mountLab({ doc = document, location = window.location, history =
     at('reset-all').disabled = pending || (same && sameDraft(editor.draft[1 - editor.side], editor.defaults[1 - editor.side]));
     at('submit').disabled = pending || state.busy || !controller.draftChanged(editor);
     at('submit').textContent = editor.waiting?.kind === 'submit' ? '고친 레인지로 풀 준비를 하고 있습니다' : '고친 레인지로 풀기';
+    // A control the focus is on that can no longer be used (a reset once its side is back to the defaults, the
+    // submit while it is on its way) hands the focus to the card's title: the keyboard keeps its place in the card.
+    const active = doc.activeElement;
+    if (active?.disabled && active.dataset?.labEdit && editorControls.get(active.dataset.labEdit) === active) at('title').focus();
   }
   function renderEditor() {
     const box = $('range-editor');
@@ -1305,19 +1345,8 @@ export function mountLab({ doc = document, location = window.location, history =
   // is not one of the lab's requests and does not wait in their queue.
   const stopHeartbeat = heartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost, onError: (code) => controller.heard(code) });
   const gateTimer = every(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
-  // Leaving: the content comes off the page first (a document kept in the back/forward cache keeps its DOM), then
-  // everything stops.
-  doc.defaultView?.addEventListener('pagehide', () => {
-    $('lab-view').replaceChildren();
-    $('range-editor').replaceChildren();
-    $('range-editor').hidden = true;
-    $('hand-panel').replaceChildren();
-    $('solve-panel').hidden = true;
-    for (const id of ['solve-line', 'solve-note', 'lab-status']) $(id).textContent = '';
-    controller.dispose();
-    stopHeartbeat();
-    stopEvery(gateTimer);
-  }, { once: true });
+  stopping.push(() => stopHeartbeat(), () => stopEvery(gateTimer));
+  doc.defaultView?.addEventListener('pagehide', () => controller.dispose(), { once: true });
   // Back in view after being hidden: nothing was checked meanwhile, so the content is covered until the gate is asked.
   doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') void controller.resume(); });
   // A page brought back from the back/forward cache has a controller that was closed and content nobody has checked

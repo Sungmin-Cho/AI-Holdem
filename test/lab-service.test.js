@@ -1188,6 +1188,8 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
   assert.deepEqual(edit.context.edited, [true, false]);
   edit.defaults[1] = {};
   edit.spec.ranges[0].KK = 1;
+  // The edited spot itself, read again: what it was handed did not change it.
+  assert.deepEqual((await service.spotRanges({ spotId: edit.spotId }, () => {})).ranges, [{ AA: 1 }, original[1]]);
   const again = await service.editSpot({ spotId: edit.spotId, ranges: [{ AA: 1 }, original[1]] }, () => {});
   assert.deepEqual(again.defaults, original);
   assert.deepEqual(again.spec.ranges, [{ AA: 1 }, original[1]]);
@@ -1207,7 +1209,9 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
   const sparse = [];
   sparse[1] = {};
   const refused = [null, {}, [{}], [{}, {}, {}], sparse, withIndexGetter, [weightGetter, {}], [hiddenWeight, { KK: 1 }], [JSON.parse('{"__proto__":1,"AA":1}'), { KK: 1 }],
-    [Object.create({ AA: 1 }), { KK: 1 }], [[], { KK: 1 }], [new Map(), { KK: 1 }], [{ [Symbol('x')]: 1, AA: 1 }, { KK: 1 }]];
+    [Object.create({ AA: 1 }), { KK: 1 }], [[], { KK: 1 }], [new Map(), { KK: 1 }], [{ [Symbol('x')]: 1, AA: 1 }, { KK: 1 }],
+    // A key that is listed but has no property behind it.
+    [new Proxy({}, { ownKeys: () => ['AA'], getOwnPropertyDescriptor: () => undefined }), { KK: 1 }]];
   for (const [index, ranges] of refused.entries()) {
     // (The message names the case by its place: turning the case into text would run its accessors.)
     assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);
