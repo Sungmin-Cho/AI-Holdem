@@ -356,7 +356,7 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null) {
         if (action.playerId !== pid) continue;
         seen.push({ action: action.action, board: action.board.map((card) => cardInt(card)), potTotal: action.potTotal, callAmount: action.callAmount, amount: action.amount });
       }
-      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen);
+      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen, { memo: true });
       if (!narrowed) return refuse('evidence');
       ranges.push(narrowed);
     }

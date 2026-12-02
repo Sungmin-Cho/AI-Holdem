@@ -386,11 +386,14 @@ export function coachEquityRanges(estimate) {
  *              A raise may give `share` (its size as a share of the pot) instead of potTotal and
  *              amount, so that a size meant to sit on a threshold is not moved off it by a division
  *   dead     card ints no hand of the range can hold besides the board (none for an observer-neutral range)
+ *   memo     one strength table per board for the whole call (#360): asked for by callers whose boards are
+ *            plain arrays of card ints they built themselves and whose `dead` does not change during the call
+ *            (the lab's presets and played hands); off by default, so that every other caller is served as before
  * Returns the reweighted range (largest weight 1) or null when no hand is left
  * or an action cannot be read. Uncalibrated, like everything in this module.
  */
 const ARRAY_VALUES = Array.prototype[Symbol.iterator];
-export function reweightRange(range, actions, { dead = [] } = {}) {
+export function reweightRange(range, actions, { dead = [], memo = false } = {}) {
   if (!isObject(range) || !Array.isArray(actions) || !Array.isArray(dead)) return null;
   let weights = {};
   let top = 0;
@@ -408,7 +411,7 @@ export function reweightRange(range, actions, { dead = [] } = {}) {
     // Kept only for an ordinary array, whose iterator (what the table is built from) gives the cards its indices
     // hold: the key, the array's own cards whatever its `join` says, must name exactly the board the table was
     // built for. Any other array is built for as it always was.
-    if (Object.getPrototypeOf(board) !== Array.prototype || board[Symbol.iterator] !== ARRAY_VALUES) return strengthTable(board, dead);
+    if (memo !== true || Object.getPrototypeOf(board) !== Array.prototype || board[Symbol.iterator] !== ARRAY_VALUES) return strengthTable(board, dead);
     const key = Array.prototype.join.call(board, ',');
     if (!tables.has(key)) tables.set(key, strengthTable(board, dead));
     return tables.get(key);

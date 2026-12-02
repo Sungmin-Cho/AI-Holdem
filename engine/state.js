@@ -768,6 +768,7 @@ const UNFINISHED_RETRY_MAX_MS = 5000;
 const UNFINISHED_ODD_TURNS = 12;
 const unfinished = new Map(); // lock dir -> { mine, hooks, odd: turns failed otherwise, parked }
 let finishTimer = null;
+let finishAt = 0;
 let finishDelay = UNFINISHED_RETRY_MS;
 
 // What the lock path names now, against what this process installed: 'mine' (the directory and our pid file,
@@ -786,18 +787,22 @@ function ownLock(dir, mine, hooks, read = true) {
   if (!sameInode(mine.pid, pid)) return 'other';
   if (!read) return 'mine';
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); }
+  try { text = (hooks?.readPid ?? ((name) => fs.readFileSync(name, 'utf8')))(file); }
   catch (error) { if (error.code === 'ENOENT') return 'pidGone'; throw error; }
   return text === String(process.pid) ? 'mine' : 'other';
 }
 
 // One attempt at our own pid file: 'removed', 'pidGone' or 'other'/'gone' (nothing of ours to remove). Throws
-// when the file cannot be removed (or looked at) just now.
+// when the file cannot be removed (or looked at) just now; an error of the look is marked `inconclusive` (the
+// lock may still be ours, nothing was tried on it). A file that is gone by the time it is removed was not removed
+// by us ('pidGone'): what is left at the path then is nothing this attempt may take apart.
 function unlinkOwnPid(dir, mine, hooks, read) {
-  const found = ownLock(dir, mine, hooks, read);
+  let found;
+  try { found = ownLock(dir, mine, hooks, read); }
+  catch (error) { throw Object.assign(new Error(`lock ${dir} could not be looked at (${error.code ?? error.message})`), { code: error.code, inconclusive: true, cause: error }); }
   if (found !== 'mine') return found;
   try { (hooks?.unlinkPid ?? fs.unlinkSync)(path.join(dir, 'pid')); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  catch (error) { if (error.code === 'ENOENT') return 'pidGone'; throw error; }
   return 'removed';
 }
 
@@ -808,12 +813,17 @@ function installed(dir, mine) {
   return mine;
 }
 
+// One timer for every lock left for later. A lock newly left brings the next turn forward to its own first try, never
+// back: a turn that is already due (or due sooner) stays, so a lock that keeps being left again cannot hold off the
+// finishing of another one.
 function scheduleFinish(first) {
-  if (first) {
-    finishDelay = UNFINISHED_RETRY_MS;
-    if (finishTimer) { clearTimeout(finishTimer); finishTimer = null; }
+  if (first) finishDelay = UNFINISHED_RETRY_MS;
+  const at = performance.now() + finishDelay;
+  if (finishTimer) {
+    if (finishAt <= at) return;
+    clearTimeout(finishTimer);
   }
-  if (finishTimer) return;
+  finishAt = at;
   finishTimer = setTimeout(finishUnfinished, finishDelay);
   finishTimer.unref?.();
 }
@@ -843,23 +853,33 @@ function finishUnfinished() {
 }
 
 function releaseMutex(dir, mine, hooks) {
-  unfinished.delete(dir);
+  // A record of this very lock (left by an earlier release of it) is ours to drop; one of another lock at the same
+  // path — a replacement this process installed and left meanwhile — is not.
+  if (sameInode(unfinished.get(dir)?.mine, mine)) unfinished.delete(dir);
   const windows = (hooks?.platform ?? process.platform) === 'win32';
   // Our pid is alive, so no cooperating reclaimer may have deleted our lock: while the path still names the
   // directory and pid file rename installed, the lock is ours to dismantle — pid file first, then the (now
   // empty) directory. Never recursive, never rename. One wait bounds both.
   const deadline = performance.now() + DELETE_PENDING_WAIT_MS;
+  // The first attempt follows the critical section at once and looks at the identities only, as it always did.
+  // Once it has failed, the path is no longer known to be untouched: every further attempt also reads the pid file,
+  // as the timer does.
+  let read = false;
   for (;;) {
     let done;
-    try { done = unlinkOwnPid(dir, mine, hooks, false); }
+    try { done = unlinkOwnPid(dir, mine, hooks, read); }
     catch (error) {
-      if (!windows || !RELEASE_HELD.has(error.code)) throw error;
-      if (performance.now() >= deadline) {
+      // After a sharing refusal the critical section's outcome is no longer this release's to change: a look that
+      // fails just now (too many open files, say) leaves the lock to the timer, which looks again.
+      const later = read && error.inconclusive;
+      if (!later && (!windows || !RELEASE_HELD.has(error.code))) throw error.inconclusive ? error.cause : error;
+      if (later || performance.now() >= deadline) {
         unfinished.set(dir, { mine, hooks });
         scheduleFinish(true);
         return;
       }
       sleepSync(DELETE_PENDING_RETRY_MS);
+      read = true;
       continue;
     }
     if (done === 'other' || done === 'gone') return;

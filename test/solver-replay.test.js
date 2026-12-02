@@ -1,6 +1,7 @@
 // A solver spot from one of the host's played decisions (training/solver/from-replay.js). Every hand is played by the
 // engine and read back through the replay library; a few refusals are provoked by editing a copy of a real record.
 import { test } from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { cardInt } from '../shared/poker-eval.js';
@@ -638,7 +639,8 @@ test('#360: the actions of one street share its strength table, however many rai
   const many = Array.from({ length: 40 }, (_, k) => raise(k));
   const median = (actions) => {
     const runs = [];
-    for (let k = 0; k < 7; k += 1) { const started = performance.now(); assert.ok(reweightRange(range, actions)); runs.push(performance.now() - started); }
+    // As the lab's callers ask for it (their boards are arrays they built).
+    for (let k = 0; k < 7; k += 1) { const started = performance.now(); assert.ok(reweightRange(range, actions, { memo: true })); runs.push(performance.now() - started); }
     return runs.sort((a, b) => a - b)[3];
   };
   median(many);
@@ -650,16 +652,29 @@ test('#360: the actions of one street share its strength table, however many rai
 test('#360: a board whose iterator gives other cards than its indices is not served the table built for those indices', () => {
   const range = Object.fromEntries(['AA', 'KK', 'QQ', 'JJ', 'TT', 'AKs', 'AQs', 'KQs', 'JTs', '98s'].map((cls) => [cls, 1]));
   const raise = (board) => ({ action: 'raise', board, potTotal: 300, callAmount: 0, amount: 200 });
+  const memo = { memo: true };
   const odd = [48, 49, 12];
   odd[Symbol.iterator] = function* cards() { yield 45; yield 46; yield 13; };
   // Alone, the odd board's table is built from it as it always was (its iterator's cards count): not the indices' table.
-  assert.notDeepEqual(reweightRange(range, [raise(odd)]), reweightRange(range, [raise([48, 49, 12])]));
+  assert.notDeepEqual(reweightRange(range, [raise(odd)], memo), reweightRange(range, [raise([48, 49, 12])], memo));
   // After a board of the same indices, it still gets its own table, not the one kept for those indices.
   const twin = [48, 49, 12];
   twin[Symbol.iterator] = odd[Symbol.iterator];
-  const mixed = reweightRange(range, [raise([48, 49, 12]), raise(odd)]);
-  assert.notDeepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])]), 'the odd board was served the kept table');
-  assert.deepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise(twin)]));
+  const mixed = reweightRange(range, [raise([48, 49, 12]), raise(odd)], memo);
+  assert.notDeepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])], memo), 'the odd board was served the kept table');
+  assert.deepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise(twin)], memo));
+  // The table is kept only when the caller asks (the lab's own callers, whose boards are arrays they built): any other
+  // caller is served as before, whatever its boards are — here one whose own `map` (what the draw reader calls) gives
+  // other cards than its indices, which the iterator check alone does not see.
+  const mapped = [48, 49, 12];
+  Object.defineProperty(mapped, 'map', { value(fn) { return [45, 46, 13].map(fn); } });
+  const plainTwice = reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])]);
+  assert.notDeepEqual(reweightRange(range, [raise([48, 49, 12]), raise(mapped)]), plainTwice, 'a caller that did not ask was served the kept table');
+  assert.deepEqual(reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])], memo), plainTwice, 'the kept table is the table');
+  // Asked for is `true` itself: another truthy value is not an ask.
+  for (const value of ['false', 1, {}]) {
+    assert.notDeepEqual(reweightRange(range, [raise([48, 49, 12]), raise(mapped)], { memo: value }), plainTwice, `memo: ${JSON.stringify(value)} was taken as an ask`);
+  }
 });
 
 test('listing the decisions of a long hand replays it once', async (t) => {
@@ -691,4 +706,12 @@ test('listing the decisions of a long hand replays it once', async (t) => {
   // The count above is the claim. The time is a coarse guard against the quadratic replay coming back (it was seconds
   // on a hand like this), loose enough for a slow shared runner: tens of ms on the author's machine, 300 ms on CI Windows.
   assert.ok(each < 2000, `one listing took ${each.toFixed(1)} ms`);
+});
+
+test('#360: the replay listing and the presets ask for one strength table per board (the opt-in is theirs to make)', () => {
+  for (const file of ['../training/solver/from-replay.js', '../training/solver/presets.js']) {
+    const calls = fs.readFileSync(new URL(file, import.meta.url), 'utf8').split('\n').filter((line) => line.includes('reweightRange('));
+    assert.ok(calls.length > 0, file);
+    for (const line of calls) assert.match(line, /\{ memo: true \}\)/, `${file}: ${line.trim()}`);
+  }
 });

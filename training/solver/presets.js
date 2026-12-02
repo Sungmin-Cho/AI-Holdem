@@ -128,7 +128,7 @@ export function presetSpot(input, chartOf) {
     pot = round4(pot + 2 * bet);
     stack = round4(stack - bet);
   }
-  const narrowed = bySide.map((range, side) => reweightRange(range, seen[side]));
+  const narrowed = bySide.map((range, side) => reweightRange(range, seen[side], { memo: true }));
   if (narrowed.some((range) => range === null)) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left after the line');
   const spec = { schemaVersion: SPOT_SCHEMA_VERSION, street, board: [...board], pot: round4(pot), stack: round4(stack), ranges: narrowed,
     tree, line: null, observed: null };
