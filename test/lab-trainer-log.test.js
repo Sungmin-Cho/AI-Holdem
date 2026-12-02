@@ -775,6 +775,18 @@ test('#363 t10: a failed write whose staging name cannot be removed empties the 
   }
 });
 
+test('#363 t12: a failed write whose staging name cannot be removed, and that nothing else touches, empties the staged file right after looking at its name', () => {
+  const dir = root();
+  appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+  const record = fs.readFileSync(file(dir));
+  const seen = refusedWithUnremovableName(dir);
+  assert.ok(seen.failed >= 1, 'the removal failed');
+  assert.equal(seen.events.filter((event) => event === 'truncate staged').length, 1, `emptied once: ${seen.events.join(' → ')}`);
+  assert.equal(seen.events[seen.events.indexOf('truncate staged') - 1], 'lstat staging name', `right after looking at the name: ${seen.events.join(' → ')}`);
+  assert.equal(fs.statSync(seen.staging).size, 0, 'the staged file under its name is empty');
+  assert.ok(fs.readFileSync(file(dir)).equals(record), 'the record is unchanged');
+});
+
 test('#363 t11: a failed write whose directory is put back, with the staged file moved inside it, while the descriptor is looked at leaves the moved file whole', (t) => {
   // (Renaming a directory while a file inside it is open is not something Windows allows.)
   if (process.platform === 'win32') { t.skip('a directory with an open file inside cannot be renamed on Windows'); return; }

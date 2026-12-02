@@ -377,7 +377,7 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
  * the file is emptied only on a new look: its directory swapped (through the descriptor, if it has one link), or its
  * name still its own with one link — never a file that has another name, nor one that someone else moved or renamed
  * over in an unchanged directory. Each removal or emptying follows right after the look it is taken on (the looks and
- * the emptying are separate calls: a change that lands once those looks have begun is not seen).
+ * the emptying are separate calls: a change that lands once those looks have begun may be missed).
  */
 export function writeContained(root, segments, bytes, { mode, beforeRename } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) {
@@ -414,7 +414,7 @@ export function writeContained(root, segments, bytes, { mode, beforeRename } = {
   // - anything else (in an unchanged directory, a name that someone else moved, renamed over or removed; another name;
   //   a look that cannot tell) → closed untouched.
   // (The looks and the emptying are separate calls: a change that lands once the looks it is decided on have begun —
-  // a second name, a move, a directory put back — and before the emptying is not seen.)
+  // a second name, a move, a directory put back — and before the emptying may be missed.)
   const lookAtStaging = () => {
     try { reinspectAncestors(ancestors); } catch (error) {
       // (A directory that is not the one written in — replaced, moved away, no longer a directory — is a swap; a look
