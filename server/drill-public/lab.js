@@ -894,6 +894,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     refusing, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
+    // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
+    repaint: () => emit(),
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
@@ -950,6 +952,20 @@ export function mountLab({ doc = document, location = window.location, history =
     try { if (box.firstChild || box.children?.length) box.textContent = ''; } catch { /* nothing more to try */ }
     try { return !(box.firstChild || box.children?.length); } catch { return false; }
   }
+  // A control hidden or turned off, and a line's text written: by the property, or (if that does not take) by the
+  // attribute it reflects / by emptying the line and putting the text in. None of them throws past here.
+  function hideNode(node) {
+    try { node.hidden = true; } catch { /* the next way */ }
+    try { if (node.hidden !== true) node.setAttribute('hidden', ''); } catch { /* nothing more to try */ }
+  }
+  function disableNode(node) {
+    try { node.disabled = true; } catch { /* the next way */ }
+    try { if (node.disabled !== true) node.setAttribute('disabled', ''); } catch { /* nothing more to try */ }
+  }
+  function writeText(node, text) {
+    try { node.textContent = text; return; } catch { /* the next way */ }
+    try { if (emptyBox(node)) node.append(text); } catch { /* nothing more to try */ }
+  }
   // What is painted afresh goes into an empty box, or not at all.
   const emptied = (box) => { if (!emptyBox(box)) throw new Error('the box could not be emptied'); };
   // What a step that takes content down takes off the screen, at once and each part on its own: none depends on
@@ -980,10 +996,10 @@ export function mountLab({ doc = document, location = window.location, history =
     if (rank >= SCRUB_RANK.withdraw) {
       steps.push(
         () => emptyBox(handBox),
-        () => { controlBoxes.retry.hidden = true; },
-        () => { controlBoxes.retryChange.hidden = true; },
-        () => { controlBoxes.submit.disabled = true; },
-        () => { if (kind === 'withdraw' && !left) controlBoxes.status.textContent = labError(code ?? 'FORBIDDEN'); else emptyBox(controlBoxes.status); });
+        () => hideNode(controlBoxes.retry),
+        () => hideNode(controlBoxes.retryChange),
+        () => disableNode(controlBoxes.submit),
+        () => { if (kind === 'withdraw' && !left) writeText(controlBoxes.status, labError(code ?? 'FORBIDDEN')); else emptyBox(controlBoxes.status); });
     }
     for (const step of steps) { try { step(); } catch { /* the next step is taken all the same */ } }
   }
@@ -1170,11 +1186,14 @@ export function mountLab({ doc = document, location = window.location, history =
   // Brings the card up to date in place: the cells of the side being edited, the pressed buttons, the summary and
   // what can be pressed (while a submit waits, nothing but "close").
   function syncEditor(editor) {
-    const at = (key) => editorControls.get(key);
+    // (The controls as they are now: a card whose controls were revoked meanwhile is left as it is.)
+    const controls = editorControls;
+    if (!controls) return;
+    const at = (key) => controls.get(key);
     // The card control the focus is on, taken before anything is disabled (a browser may move the focus away from a
     // control the moment it is disabled).
     const focused = doc.activeElement;
-    const inCard = Boolean(focused?.dataset?.labEdit) && editorControls.get(focused.dataset.labEdit) === focused;
+    const inCard = Boolean(focused?.dataset?.labEdit) && controls.get(focused.dataset.labEdit) === focused;
     const pending = Boolean(editor.waiting);
     for (const side of [0, 1]) { const b = at(`side:${side}`); b.setAttribute('aria-pressed', String(editor.side === side)); b.disabled = pending; }
     for (const weight of EDITOR_BRUSHES) { const b = at(`brush:${weight}`); b.setAttribute('aria-pressed', String(editor.brush === weight)); b.disabled = pending; }
@@ -1317,14 +1336,20 @@ export function mountLab({ doc = document, location = window.location, history =
 
   // A paint is never made inside another: one asked for while a paint is going on (by something that paint set off) is
   // made once that one is over. When something took content down while a paint was going on (a cover, a lock, a
-  // refusal's withdrawal, the page being left), whatever the paint put in after it comes off again once it is over,
-  // and the page as it now is is painted on a clean screen (unless it was left).
+  // refusal's withdrawal, the page being left), whatever the paint put in after it comes off again once it is over —
+  // always, however many paints were asked for meanwhile — and the page as it now is is painted on a clean screen
+  // (unless it was left). Once the page is left nothing is painted. Every paint that failed is reported: the first is
+  // thrown (to the controller, which reports it), the others reported here.
+  // (In a browser nothing of the page reaches the controller from inside a DOM call of a paint: see §15 of the
+  // design. This guards against it all the same.)
+  const reportPaintError = controllerOptions.onPaintError ?? ((error) => queueMicrotask(() => { throw error; }));
   function render() {
+    if (left) return;
     if (rendering) { renderAgain = true; return; }
-    let failed = null;
+    const failures = [];
     const once = () => {
       rendering = true;
-      try { renderOnce(); } catch (error) { failed ??= error; } finally { rendering = false; }
+      try { renderOnce(); } catch (error) { failures.push(error); } finally { rendering = false; }
     };
     once();
     for (let round = 0; round < 3 && (scrubbedDuring || renderAgain); round += 1) {
@@ -1335,7 +1360,10 @@ export function mountLab({ doc = document, location = window.location, history =
       if (left) break;
       once();
     }
-    if (failed) throw failed;
+    if (scrubbedDuring) { const taken = scrubbedDuring; scrubbedDuring = null; scrub(taken.kind, taken.code); }
+    renderAgain = false;
+    for (const error of failures.slice(1)) { try { reportPaintError(error); } catch { /* reported as far as it can be */ } }
+    if (failures.length > 0) throw failures[0];
   }
   function renderOnce() {
     const wasBuilt = editorBuilt;
@@ -1518,13 +1546,13 @@ export function mountLab({ doc = document, location = window.location, history =
   // since: it starts over (as the play record page does).
   doc.defaultView?.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
   void controller.start().then(() => {
-    if (!state.presets) return;
+    if (left || !state.presets) return;
     fillForm();
     // Played hands and the play record exist only on a listener that serves the replay library.
     $('tab-mine').hidden = !state.presets.replay;
     if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
     if (entry.game && entry.hand && state.presets.replay) void controller.openHand(entry.game, entry.hand);
-    else render();
+    else controller.repaint();
   });
   return controller;
 }
