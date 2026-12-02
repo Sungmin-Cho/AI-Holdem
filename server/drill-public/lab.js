@@ -932,8 +932,9 @@ export function mountLab({ doc = document, location = window.location, history =
   function buildEditor(box, editor) {
     const positions = positionsOf();
     const head = el('div', null, 'lab-editor-head');
-    head.append(el('h2', '레인지 편집', 'ui-h3'), button('닫기', () => controller.closeEditor(), 'ui-btn ui-btn--quiet'));
-    head.lastChild.dataset.labEdit = 'close';
+    const close = button('닫기', () => controller.closeEditor(), 'ui-btn ui-btn--quiet');
+    close.dataset.labEdit = 'close';
+    head.append(el('h2', '레인지 편집', 'ui-h3'), close);
     const sides = el('div', null, 'ui-segmented');
     sides.setAttribute('role', 'group');
     sides.setAttribute('aria-label', '고칠 쪽');

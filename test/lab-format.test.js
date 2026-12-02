@@ -2,8 +2,9 @@
 // (createLabController in lab.js) against a scripted study service.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, gradeView, hidesContent, historyLine, labError, matrixModel,
-  parseBoard, readLabEntry, reasonText, serviceLost, sessionSummary, solveLine, spotLines, stepLabel } from '../server/drill-public/lab-format.js';
+import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+  labError, matrixModel, normalizeDraft, parseBoard, rangeSize, readLabEntry, reasonText, sameDraft, serviceLost, sessionSummary, solveLine, spotLines, stepLabel,
+  weightLabel } from '../server/drill-public/lab-format.js';
 import { createLabController } from '../server/drill-public/lab.js';
 
 const NODE = { kind: 'decision', street: 'river', player: 1, pot: 12, toCall: 4, commit: [4, 0], board: ['Ks', '9d', '4c', '7h', '2s'], reached: true, lineShare: 0.4,
@@ -1710,4 +1711,183 @@ test('follow-ups of the last round: one request after a refused "next", a gate c
   assert.deepEqual([seen, t.state.question, t.timers.length, t.state.retryContent], [['more', 'status'], null, 1, null], 'no deal on a guess; the watch is armed');
   await t.tick();
   assert.deepEqual([seen, t.state.question !== null, t.state.retryContent], [['more', 'status', 'status', 'deal'], true, null], 'the poll heard the service, and the question is back without a click');
+});
+
+// ---- #364: the range editor -----------------------------------------------------------------------------------
+test('#364: the editor\'s weights, as they are shown and sent', () => {
+  assert.deepEqual([weightLabel(1), weightLabel(0.25), weightLabel(0.0046), weightLabel(0.0001), weightLabel(0)], ['100%', '25%', '0.46%', '0.01%', '0%']);
+  // What the service keeps: four decimals, zeros (and what rounds to zero) left out, nothing above 1.
+  assert.deepEqual(normalizeDraft({ AA: 1, KK: 0, QQ: 0.00004, JJ: 0.00005, TT: 0.123456, '99': 3 }), { AA: 1, JJ: 0.0001, TT: 0.1235, '99': 1 });
+  assert.equal(sameDraft({ AA: 1, KK: 0 }, { AA: 1 }), true);
+  assert.equal(sameDraft({ AA: 1 }, { AA: 0.5 }), false);
+  assert.equal(sameDraft({ AA: 1 }, { AA: 1, KK: 0.25 }), false);
+  assert.equal(rangeSize({ AA: 1, AKs: 1, AKo: 0.5 }), (6 + 4 + 6) / 1326);
+  const cells = editorCells({ AA: 1, AKs: 0.25 });
+  assert.equal(cells.length, 169);
+  assert.deepEqual([cells[0].cls, cells[1].cls, cells[13].cls, cells[168].cls], ['AA', 'AKs', 'AKo', '22']);
+  assert.deepEqual([cells[0].weight, cells[1].weight, cells[13].weight], [1, 0.25, 0]);
+  assert.equal(cells[1].text, 'AKs 25%');
+  assert.match(cells[1].label, /AKs: 가중치 25%/);
+  // The summary card says which side's range was edited by hand.
+  const lines = (edited) => spotLines({ street: 'river', pot: 5.5, stack: 97.5 }, { origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], tree: 'standard', lines: [], ranges: { projection: [] }, edited });
+  const estimated = '기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)';
+  assert.ok(lines(undefined).includes(`레인지: ${estimated}`));
+  assert.ok(lines([false, false]).includes(`레인지: ${estimated}`));
+  assert.ok(lines([true, false]).includes(`레인지: BB 직접 고침 · BTN ${estimated}`));
+  assert.ok(lines([false, true]).includes(`레인지: BB ${estimated} · BTN 직접 고침`));
+  assert.ok(lines([true, true]).includes('레인지: 두 쪽 모두 직접 고침'));
+  assert.match(labError('LAB_RANGE_EMPTY'), /레인지를 바꿔/);
+  assert.match(labError('LAB_TOO_LARGE'), /레인지를 줄이거나/);
+  assert.match(LAB_HONESTY_KO, /레인지 편집으로 고쳤다면 직접 고친 값/);
+});
+
+const R0 = { AA: 1, KK: 1, AKs: 0.5 };
+const R1 = { QQ: 1, AQs: 0.75 };
+const E = 'e'.repeat(24);
+// The usual service, its preset spot editable: the ranges read through the gate, an edit made a spot of its own.
+const editing = (over = {}) => usual({
+  '/api/lab/presets': { ok: true, seated: [6], limits: { maxIterations: 1000 }, replay: true, edit: true },
+  '/api/lab/spot-ranges': (body) => ({ ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }),
+  '/api/lab/spot-edit': (body) => ({ ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }),
+  '/api/lab/gate': { ok: true, locked: false },
+  ...over });
+
+test('#364: the editor is opened by one read through the gate; painting is the page\'s own; the draft is solved as a spot of its own', async () => {
+  const h = await solvedPage(editing());
+  assert.equal(h.controller.editorOffered(), true);
+  await h.controller.openEditor();
+  assert.deepEqual(h.posts('/api/lab/spot-ranges').map((request) => request.body), [{ spotId: SPOT.spotId }]);
+  assert.deepEqual([h.state.editor.open, h.state.editor.shown, h.state.editor.draft, h.state.editor.defaults], [true, true, [R0, R1], [R0, R1]]);
+  assert.equal(h.controller.draftChanged(), false);
+  const asked = h.requests.length;
+  h.controller.setBrush(0.5);
+  h.controller.paintClass('QQ');
+  h.controller.setEditorSide(1);
+  h.controller.setBrush(0);
+  h.controller.paintClass('AQs');
+  h.controller.paintClass('not a class');
+  h.controller.setBrush(0.3);
+  assert.equal(h.requests.length, asked, 'painting, the side and the brush ask nothing');
+  assert.deepEqual([h.state.editor.draft, h.state.editor.brush], [[{ ...R0, QQ: 0.5 }, { QQ: 1 }], 0], 'a brush outside the five is not taken');
+  h.controller.resetSide();
+  assert.deepEqual(h.state.editor.draft, [{ ...R0, QQ: 0.5 }, R1], 'this side back to its defaults');
+  assert.equal(h.controller.draftChanged(), true);
+  await h.controller.submitEdit();
+  assert.deepEqual(h.posts('/api/lab/spot-edit').map((request) => request.body), [{ spotId: SPOT.spotId, ranges: [{ ...R0, QQ: 0.5 }, R1] }]);
+  // The edit's spot takes the screen and its solve replaces the one that stood; the editor goes with the old spot.
+  assert.deepEqual([h.state.spot.spotId, h.state.spot.context.edited, h.state.editor, h.state.busy], [E, [true, false], null, false]);
+  assert.deepEqual(h.requests.at(-1), { path: '/api/lab/solve', method: 'POST', body: { spotId: E, replace: A } });
+  // A spot made by an edit is edited further from its own ranges.
+  assert.equal(h.controller.editorOffered(), true);
+  await h.controller.openEditor();
+  assert.deepEqual(h.posts('/api/lab/spot-ranges').at(-1).body, { spotId: E });
+});
+
+test('#364: an editor request is sent only while it is still the one wanted, and lets go only of its own wait', async () => {
+  const held = deferred();
+  let reads = 0;
+  let nodeHold = null;
+  const h = await solvedPage(editing({
+    '/api/lab/spot-ranges': async (body) => { reads += 1; if (reads === 1) await held.promise; return { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }; },
+    '/api/lab/node': async (body) => { if (nodeHold) await nodeHold.promise; return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+  // Opened twice while the first read waits: one read. Closed before its answer: the answer paints nothing.
+  const first = h.controller.openEditor();
+  void h.controller.openEditor();
+  await flush();
+  assert.equal(reads, 1);
+  h.controller.closeEditor();
+  held.resolve();
+  await first;
+  assert.deepEqual([h.state.editor.shown, h.state.editor.open, h.state.editor.draft, h.state.editor.waiting], [false, false, null, null]);
+  // Opened again: read again (a grant of its own).
+  await h.controller.openEditor();
+  assert.equal(reads, 2);
+  h.controller.paintClass('22');
+  // A submit queued behind a read the user asked for first, the editor closed before its turn: nothing is sent.
+  nodeHold = deferred();
+  const read = h.controller.descend(1);
+  const submit = h.controller.submitEdit();
+  assert.equal(h.state.editor.waiting?.kind, 'submit');
+  h.controller.closeEditor();
+  nodeHold.resolve();
+  nodeHold = null;
+  await Promise.all([read, submit]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/spot-edit').length, h.state.spot.spotId, h.state.busy], [0, SPOT.spotId, false]);
+  // The draft stays with its spot: opened again (read again), it is there.
+  await h.controller.openEditor();
+  assert.deepEqual([reads, h.state.editor.draft[0]['22']], [3, 1]);
+});
+
+test('#364: a refused edit, in order — the whole page first, then the spot, then the editor\'s own notice', async () => {
+  const cases = [
+    ['LAB_RANGE_EMPTY', (h) => {
+      assert.deepEqual([h.state.editor.error, h.state.editor.open, h.state.editor.shown, h.state.editor.draft[0]['22']], ['LAB_RANGE_EMPTY', true, true, 1], 'the notice, the draft kept');
+      assert.deepEqual([h.state.spot.spotId, h.state.solve.solveId], [SPOT.spotId, A]);
+    }, true],
+    ['LAB_BUSY', (h) => assert.equal(h.state.editor.error, 'LAB_BUSY'), true],
+    ['LAB_NOT_FOUND', (h) => {
+      // The spot is gone from the service: no editor for it any more; the solve on screen stays.
+      assert.deepEqual([h.state.editor, h.state.spot.editable, h.state.solve.solveId, h.controller.editorOffered()], [null, false, A, false]);
+    }, true],
+    ['GRID_LOCKED', (h) => assert.deepEqual([h.state.locked, h.state.spot, h.state.editor], [true, null, null]), false],
+    ['UNAUTHORIZED', (h) => assert.deepEqual([h.state.lost, h.state.editor.shown, h.state.editor.open], [true, false, false]), false],
+  ];
+  for (const [code, check, readAgain] of cases) {
+    // The tab's first read was refused as busy: a retry is on offer, and nothing of the solve is on screen.
+    let nodes = 0;
+    const h = await solvedPage(editing({ '/api/lab/spot-edit': { ok: false, code },
+      '/api/lab/node': (body) => { nodes += 1; return nodes === 1 ? { ok: false, code: 'LAB_BUSY' } : { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+    assert.deepEqual([nodes, h.state.node, Boolean(h.state.retryContent)], [1, null, true]);
+    await h.controller.openEditor();
+    h.controller.paintClass('22');
+    await h.controller.submitEdit();
+    await h.controller.settled();
+    check(h);
+    assert.equal(h.state.busy, false, code);
+    // The submit superseded that retry: what the tab shows is read again, but only while the page may still ask.
+    assert.deepEqual([nodes > 1, h.state.node !== null], [readAgain, readAgain], code);
+  }
+  // A lost authorization on the read that opens the editor: no weight is shown.
+  const h = await solvedPage(editing({ '/api/lab/spot-ranges': { ok: false, code: 'FORBIDDEN' } }));
+  await h.controller.openEditor();
+  assert.deepEqual([h.state.lost, h.state.editor.shown, h.state.editor.draft], [true, false, null]);
+  // And one on any other request takes the grant back too.
+  let reads = 0;
+  const g = await solvedPage(editing({ '/api/lab/node': (body) => { reads += 1; return reads === 1 ? { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done } : { ok: false, code: 'UNAUTHORIZED' }; } }));
+  await g.controller.openEditor();
+  assert.deepEqual([g.state.lost, g.state.editor.shown], [false, true]);
+  await g.controller.descend(1);
+  assert.equal(reads, 2);
+  assert.deepEqual([g.state.lost, g.state.editor.shown], [true, false]);
+});
+
+test('#364: leaving the tab, a cover or another spot takes the grant back; only the user opens the editor again', async () => {
+  let spots = 0;
+  const h = await solvedPage(editing({ '/api/lab/spot': () => { spots += 1; return spots === 1 ? SPOT : SPOT_B; } }));
+  await h.controller.openEditor();
+  h.controller.paintClass('22');
+  await h.controller.setMode('trainer');
+  assert.deepEqual([h.state.editor.open, h.state.editor.shown, h.controller.editorOffered()], [false, false, false]);
+  h.controller.paintClass('33');
+  await h.controller.setMode('spot');
+  assert.equal(h.state.editor.shown, false, 'not opened again behind the user\'s back');
+  await h.controller.openEditor();
+  assert.equal(h.posts('/api/lab/spot-ranges').length, 2);
+  assert.deepEqual([h.state.editor.draft[0]['22'], h.state.editor.draft[0]['33']], [1, undefined], 'the draft stayed with its spot; nothing was painted closed');
+  // The minute the gate's answer covers is over: covered, and the grant goes with it.
+  h.elapse(61_000);
+  assert.deepEqual([h.state.veiled, h.state.editor.shown, h.controller.editorOffered()], [true, false, false]);
+  await h.controller.checkGate();
+  assert.deepEqual([h.state.veiled, h.state.editor.shown], [false, false]);
+  // Another spot: the editor and its draft belonged to the one before.
+  await h.controller.build({ seated: 6 });
+  assert.equal(h.state.editor, null);
+  await h.controller.openEditor();
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').at(-1).body, h.state.editor.draft], [{ spotId: SPOT_B.spotId }, [R0, R1]]);
+  // A played hand's spot is not edited, nor is anything while the service does not offer it.
+  const plain = await solvedPage(usual());
+  assert.equal(plain.controller.editorOffered(), false);
+  await plain.controller.openEditor();
+  assert.equal(plain.posts('/api/lab/spot-ranges').length, 0);
 });

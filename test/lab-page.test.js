@@ -403,3 +403,52 @@ test('#358 a hand list the service was too busy for is retried by the change but
   page.click('lab-retry-change');
   await until(() => page.text('hand-panel').includes('핸드 1의 내 결정') && !page.shown('lab-retry-change'), 'hand 1 is listed again');
 });
+
+test('#364 the range editor: opened from the spot\'s card, painted in place, solved as a spot of its own under its badge', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const inView = (key) => [...page.$('lab-view').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  const inEditor = (key) => [...page.$('range-editor').querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+  assert.ok(inView('toggle'), 'the toggle is on the spot\'s card');
+  assert.equal(page.shown('range-editor'), false);
+  assert.equal(page.$('range-editor').children.length, 0, 'no weight is on the page before it is read');
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open');
+  assert.equal(page.$('range-editor').querySelectorAll('.lab-cell').length, 169);
+  assert.equal(inView('toggle').getAttribute('aria-expanded'), 'true');
+  // A cell painted with the brush: the same node, brought up to date in place, the focus where it was.
+  const cell = inEditor('cell:72o');
+  const brush = cell.textContent === '72o 100%' ? 0 : 1;
+  inEditor(`brush:${brush}`).click();
+  await until(() => inEditor(`brush:${brush}`).getAttribute('aria-pressed') === 'true', 'the brush is chosen');
+  cell.focus();
+  cell.click();
+  await until(() => cell.textContent === `72o ${brush ? '100%' : '0%'}`, 'the cell is painted');
+  assert.equal(inEditor('cell:72o'), cell, 'brought up to date in place, not drawn anew');
+  assert.equal(page.doc.activeElement, cell, 'the focus stays on the cell');
+  assert.match(inEditor('summary').textContent, /기본값과 다름/);
+  assert.equal(inEditor('submit').disabled, false);
+  // Solved: a spot of its own takes the screen, with its badge and its note; the editor went with the spot it was for.
+  inEditor('submit').click();
+  await until(() => page.view().includes('직접 고친 레인지') && page.has('.lab-matrix'), 'the edited spot is solved and on screen', 60_000);
+  assert.match(page.view(), /이 풀이는 직접 고친 레인지 기준입니다/);
+  assert.match(page.view(), /레인지: BB 직접 고침 · BTN 기준표 v3/);
+  assert.equal(page.shown('range-editor'), false);
+  assert.equal(page.$('range-editor').children.length, 0);
+  // The edited spot is edited further from its own ranges; another tab takes the editor off the page.
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'the editor is open on the edited spot');
+  assert.equal(inEditor('cell:72o').textContent, `72o ${brush ? '100%' : '0%'}`);
+  page.click('tab-trainer');
+  await until(() => !page.shown('range-editor'), 'the editor leaves with the tab');
+  assert.equal(page.$('range-editor').children.length, 0);
+  assert.equal(inView('toggle'), null, 'no toggle on the trainer tab');
+  page.click('tab-spot');
+  await page.settled();
+  assert.equal(page.shown('range-editor'), false, 'not opened again behind the user\'s back');
+  // Leaving the page takes the editor off with the rest.
+  inView('toggle').click();
+  await until(() => page.shown('range-editor'), 'opened again');
+  page.doc.defaultView.fire('pagehide', { persisted: true });
+  assert.deepEqual([page.shown('range-editor'), page.$('range-editor').children.length], [false, 0]);
+});
