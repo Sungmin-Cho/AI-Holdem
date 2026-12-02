@@ -92,8 +92,20 @@ const handed = (value) => structuredClone(value);
 // an index or a weight that is an accessor is refused, not called (what was checked is then what is used). Over
 // HTTP the body is parsed JSON and this changes nothing.
 function editedRanges(ranges) {
-  // (Reading a same-process object can itself throw — a revoked proxy, a proxy that lists a key twice: refused too.)
-  try { return readRanges(ranges); } catch (error) { throw error?.code === 'LAB_SPEC_INVALID' ? error : coded('LAB_SPEC_INVALID', 'ranges'); }
+  // (Reading a same-process object can itself throw — a revoked proxy, a proxy that lists a key twice, a trap that
+  // throws anything at all: refused too. What was thrown is not looked at; every refusal of `readRanges` is this one.)
+  try { return readRanges(ranges); } catch { throw coded('LAB_SPEC_INVALID', 'ranges'); }
+}
+// The fields of an editor request, read the same way: as data, without running anything the caller put in it.
+function requestFields(input, names) {
+  if (input === null || typeof input !== 'object') return {};
+  try {
+    return Object.fromEntries(names.map((name) => {
+      const own = Object.getOwnPropertyDescriptor(input, name);
+      if (own && !Object.hasOwn(own, 'value')) throw new Error('accessor');
+      return [name, own?.value];
+    }));
+  } catch { throw coded('LAB_SPEC_INVALID', 'request'); }
 }
 function readRanges(ranges) {
   const refused = () => coded('LAB_SPEC_INVALID', 'ranges');
@@ -449,7 +461,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async editSpot(input, send) {
       open();
-      const { spotId, ranges } = input !== null && typeof input === 'object' ? input : {};
+      const { spotId, ranges } = requestFields(input, ['spotId', 'ranges']);
       const copies = editedRanges(ranges);
       const base = spotFor(spotId);
       if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
@@ -473,7 +485,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /** The two starting ranges of a preset spot and the ones it was made with, for the range editor. */
     async spotRanges(input, send) {
       open();
-      const { spotId } = input !== null && typeof input === 'object' ? input : {};
+      const { spotId } = requestFields(input, ['spotId']);
       const entry = spotFor(spotId);
       if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
       let payload;

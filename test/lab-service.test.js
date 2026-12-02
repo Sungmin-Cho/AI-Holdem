@@ -474,11 +474,21 @@ test('#360: a hand\'s decisions are listed one at a time, and whatever else the 
   const chart = (spotKey) => { reads.push(spotKey); return labChart(spotKey); };
   const yieldTurn = () => new Promise((resolve) => { readsAtTurn.push(reads.length); turns.push(resolve); });
   ({ service } = lab(t, { store, readHand, yieldTurn, chart }));
+  // Each wait for a turn is bounded, and a listing that fails ends it (its failure is then what the test reports).
+  const nextTurn = async (done) => {
+    const deadline = Date.now() + 20_000;
+    while (turns.length === 0 && !done()) {
+      assert.ok(Date.now() < deadline, 'no turn was given away');
+      await new Promise((resolve) => { setImmediate(resolve); });
+    }
+  };
   let listed = null;
-  const listing = service.hand({ gameId: game.gameId, handNo: 1 }).then((answer) => { listed = answer; });
+  let failed = null;
+  const listing = service.hand({ gameId: game.gameId, handNo: 1 }).then((answer) => { listed = answer; }, (error) => { failed = error; });
   const answered = [];
   for (let k = 0; ; k += 1) {
-    while (turns.length === 0 && listed === null) await new Promise((resolve) => { setImmediate(resolve); });
+    await nextTurn(() => listed !== null || failed !== null);
+    if (failed) throw failed;
     if (listed !== null) break;
     assert.ok(k < 10, 'the listing gives a turn per decision');
     answered.push((await service.gate()).locked);
@@ -491,11 +501,27 @@ test('#360: a hand\'s decisions are listed one at a time, and whatever else the 
   assert.ok(readsAtTurn[1] > 0, 'the turn row read its charts');
   assert.deepEqual(listed.decisions, replayDecisions(game.replays[0], labChart), 'the same rows as the list made at once');
   // Closing the lab while a list is under way ends it with the lab's own refusal.
+  let lateDone = false;
   const late = service.hand({ gameId: game.gameId, handNo: 1 });
-  while (turns.length === 0) await new Promise((resolve) => { setImmediate(resolve); });
+  late.then(() => { lateDone = true; }, () => { lateDone = true; });
+  await nextTurn(() => lateDone);
+  assert.equal(lateDone, false, 'the second listing ended before its first turn');
   await service.dispose();
   turns.shift()();
-  assert.equal(await codeOf(late), 'LAB_NOT_FOUND');
+  // Bounded: a listing that went on after the close would wait for a turn nobody gives.
+  assert.equal(await Promise.race([codeOf(late), sleep(5_000).then(() => 'still listing')]), 'LAB_NOT_FOUND');
+});
+
+test('#360: a listing whose turn fails after its first row answers with that failure, never with the rows made so far', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  let given = 0;
+  const yieldTurn = async () => { given += 1; if (given === 2) throw Object.assign(new Error('the listener went away'), { code: 'SOME_TURN_FAILURE' }); };
+  const { service } = lab(t, { store, readHand: async () => ({ replay: game.replays[0] }), yieldTurn });
+  assert.equal(await codeOf(service.hand({ gameId: game.gameId, handNo: 1 })), 'SOME_TURN_FAILURE');
+  assert.equal(given, 2);
 });
 
 test('the service proves it still owns its store before content leaves', async (t) => {
@@ -1217,10 +1243,22 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
     // A key that is listed but has no property behind it.
     [new Proxy({}, { ownKeys: () => ['AA'], getOwnPropertyDescriptor: () => undefined }), { KK: 1 }],
     // Reading that throws by itself: a revoked proxy (as a range and as the pair), keys listed twice.
-    [revoked({}), { KK: 1 }], revoked([{ AA: 1 }, { KK: 1 }]), [new Proxy({ AA: 1 }, { ownKeys: () => ['AA', 'AA'] }), { KK: 1 }]];
+    [revoked({}), { KK: 1 }], revoked([{ AA: 1 }, { KK: 1 }]), [new Proxy({ AA: 1 }, { ownKeys: () => ['AA', 'AA'] }), { KK: 1 }],
+    // A trap that throws something that is itself unreadable: a revoked proxy, an error whose code is an accessor
+    // that throws (what was thrown is never looked at).
+    [new Proxy({ AA: 1 }, { ownKeys: () => { throw revoked({}); } }), { KK: 1 }],
+    [new Proxy({ AA: 1 }, { ownKeys: () => { const error = new Error('x'); Object.defineProperty(error, 'code', { get() { called += 1; throw new Error('code'); } }); throw error; } }), { KK: 1 }]];
   for (const [index, ranges] of refused.entries()) {
     // (The message names the case by its place: turning the case into text would run its accessors.)
     assert.equal(await codeOf(service.editSpot({ spotId: base.spotId, ranges }, () => {})), 'LAB_SPEC_INVALID', `case ${index}`);
+  }
+  // The request itself is read the same way, on both editor routes: a revoked request, a field that is an accessor.
+  const fieldGetter = (name, value) => Object.defineProperty({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }, name, { get() { called += 1; return value; }, enumerable: true });
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId), fieldGetter('ranges', [{ AA: 1 }, { KK: 1 }])].entries()) {
+    assert.equal(await codeOf(service.editSpot(input, () => {})), 'LAB_SPEC_INVALID', `editSpot request ${index}`);
+  }
+  for (const [index, input] of [revoked({}), fieldGetter('spotId', base.spotId)].entries()) {
+    assert.equal(await codeOf(service.spotRanges(input, () => {})), 'LAB_SPEC_INVALID', `spotRanges request ${index}`);
   }
   assert.equal(called, 0, 'no accessor was run');
 });

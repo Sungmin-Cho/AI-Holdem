@@ -173,13 +173,14 @@ function harness(routes) {
   };
   let nextTimer = 0;
   const paintErrors = [];
-  const painter = { fail: null };
+  // `fail`: the next paint throws. `during`: runs inside every paint (a painter that does something, synchronously).
+  const painter = { fail: null, during: null };
   const clock = { now: 1_000_000 };
   // The cover's own timers: kept apart from the poll's. Every one that was armed and not cancelled is outstanding.
   const deadlines = new Set();
   const controller = createLabController({ api, onPaintError: (error) => paintErrors.push(error), now: () => clock.now,
     setDeadline: (fn, ms) => { const handle = { at: clock.now + ms, fn }; deadlines.add(handle); return handle; }, clearDeadline: (handle) => { deadlines.delete(handle); },
-    onState: (state) => { if (painter.fail) { const error = painter.fail; painter.fail = null; throw error; } states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry), retryContent: Boolean(state.retryContent) })); },
+    onState: (state) => { painter.during?.(state); if (painter.fail) { const error = painter.fail; painter.fail = null; throw error; } states.push(structuredClone({ ...state, presets: undefined, retry: Boolean(state.retry), retryContent: Boolean(state.retryContent) })); },
     setTimer: (fn) => { nextTimer += 1; timers.push([nextTimer, fn]); return nextTimer; }, clearTimer: (id) => { const at = timers.findIndex(([timer]) => timer === id); if (at >= 0) timers.splice(at, 1); } });
   // Runs the oldest timer that was not cleared, to the end of everything it set going.
   const tick = async () => { const next = timers.shift(); if (next) await next[1](); await controller.settled(); };
@@ -2493,7 +2494,7 @@ test('#364: a refused authorization heard in any turn between an answer\'s arriv
     await submit;
     await g.controller.settled();
     const started = g.posts('/api/lab/solve').slice(solves).map((request) => request.body?.spotId);
-    const whole = g.state.spot.spotId === E && started.includes(E);
+    const whole = g.state.spot.spotId === E && started.length === 1 && started[0] === E;
     const none = g.state.spot.spotId === SPOT.spotId && started.length === 0;
     assert.ok(whole || none, `turn ${k}: spot ${g.state.spot.spotId === E ? 'edited' : 'original'}, solves started ${JSON.stringify(started)}`);
     outcomes.add(whole ? 'whole' : 'none');
@@ -2701,5 +2702,161 @@ test('#363: a record that cannot be read is said for the period asked about (its
     await h.controller.settled();
     assert.deepEqual(h.state.history, { available: false, reason, period: '30d' }, reason);
     assert.equal(trainerHistoryView(h.state.history).unavailable.length > 0, true);
+  }
+});
+
+test('#364: a successful read is put on screen in the turn it is found usable: a refusal heard in any later turn changes nothing of it', async () => {
+  // Each kind of content read, held by the service and then answered; the keepalive is refused in every turn from the
+  // answer's arrival to well past its use. What the screen holds at the refusal is what it holds at the end.
+  const kinds = [
+    { name: 'node', mode: 'spot', route: '/api/lab/node', give: (body) => ({ ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }),
+      act: (g) => g.controller.descend(1), seen: (state) => [state.node?.tag ?? null, state.path], before: ['', []] },
+    { name: 'deal', mode: 'trainer', route: '/api/lab/deal', give: () => ({ ok: true, question: { ...QUESTION, hand: ['2c', '2d'] }, solve: done }),
+      act: (g) => g.controller.deal(), seen: (state) => state.question?.hand ?? null, before: null },
+    { name: 'grade', mode: 'trainer', route: '/api/lab/grade', give: (body) => ({ ok: true, grade: graded({ action: body.action }), solve: done }),
+      act: (g) => g.controller.answer(1), seen: (state) => [state.feedback?.action ?? null, state.results.length], before: [null, 0] },
+    { name: 'feedback', mode: 'trainer', route: '/api/lab/node', give: (body) => ({ ok: true, node: { ...ROOT, detail: [{ cls: body.detail }] }, solve: done }),
+      prepare: (g) => g.controller.answer(1), act: (g) => g.controller.selectFeedback('AKs'), seen: (state) => [state.feedbackDetail, state.feedbackRows], before: [null, null] },
+  ];
+  for (const kind of kinds) {
+    const outcomes = new Set();
+    for (let k = 0; k <= 24; k += 1) {
+      const release = deferred();
+      const sent = deferred();
+      let hold = false;
+      const g = await solvedPage(editing({ [kind.route]: async (body) => { if (hold) { sent.resolve(); await release.promise; } return kind.give(body); } }), kind.mode);
+      if (kind.prepare) { await kind.prepare(g); await g.controller.settled(); }
+      hold = true;
+      const click = kind.act(g);
+      await sent.promise;
+      release.resolve();
+      for (let i = 0; i < k; i += 1) await null;
+      const atRefusal = structuredClone(kind.seen(g.state));
+      g.controller.heard('FORBIDDEN');
+      await click;
+      await g.controller.settled();
+      assert.deepEqual(kind.seen(g.state), atRefusal, `${kind.name}, turn ${k}`);
+      outcomes.add(JSON.stringify(atRefusal) === JSON.stringify(kind.before) ? 'not yet' : 'used');
+    }
+    assert.deepEqual([...outcomes].sort(), ['not yet', 'used'], `${kind.name}: both sides of the race were reached`);
+  }
+});
+
+test('#364: an editor request is sent in the turn its ticket is checked: the paint that follows cannot call it off before it goes', async () => {
+  // An open after a busy service's notice; the paint at its turn (the notice down) closes the editor at once.
+  let busy = true;
+  const h = await solvedPage(editing({ '/api/lab/spot-ranges': (body) => (busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, spotId: body.spotId, ranges: [R0, R1], defaults: [R0, R1] }) }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.error, 'LAB_BUSY');
+  busy = false;
+  let opensAtPaint = null;
+  h.painter.during = (state) => {
+    if (state.editor?.error !== null || state.editor?.waiting?.kind !== 'open') return;
+    h.painter.during = null;
+    opensAtPaint = h.posts('/api/lab/spot-ranges').length;
+    h.controller.closeEditor();
+  };
+  await h.controller.openEditor();
+  await h.controller.settled();
+  assert.equal(opensAtPaint, 2, 'the open was already out when the paint after its check ran');
+  // Called off after it went: its answer paints nothing.
+  assert.deepEqual([h.posts('/api/lab/spot-ranges').length, h.state.editor.open, h.state.editor.shown, h.state.editor.waiting], [2, false, false, null]);
+  // A submit after a refused one; the paint at its turn closes the editor.
+  let edits = 0;
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': (body) => ((edits += 1) === 1 ? { ok: false, code: 'LAB_RANGE_EMPTY' }
+    : { ok: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }) }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  await g.controller.submitEdit();
+  assert.equal(g.state.editor.error, 'LAB_RANGE_EMPTY');
+  let editsAtPaint = null;
+  g.painter.during = (state) => {
+    if (state.editor?.error !== null || state.editor?.waiting?.kind !== 'submit') return;
+    g.painter.during = null;
+    editsAtPaint = g.posts('/api/lab/spot-edit').length;
+    g.controller.closeEditor();
+  };
+  const solves = g.posts('/api/lab/solve').length;
+  await g.controller.submitEdit();
+  await g.controller.settled();
+  assert.equal(editsAtPaint, 2, 'the submit was already out when the paint after its check ran');
+  // Sent before the close, it goes on: the made spot takes the screen and is solved.
+  assert.deepEqual([g.state.spot.spotId, g.posts('/api/lab/solve').slice(solves).map((request) => request.body.spotId)], [E, [E]]);
+});
+
+test('#364: only the gate\'s own "locked" passes a refused authorization; a gate that fails as a measurement lock locks the screen', async () => {
+  // A submit on its way, the keepalive refused, then a made spot answered with `locked: true` on it: nothing of it is
+  // used (that shape means something on the gate's route only).
+  const edit = deferred();
+  const sent = deferred();
+  const g = await solvedPage(editing({ '/api/lab/spot-edit': async (body) => { sent.resolve(); await edit.promise;
+    return { ok: true, locked: true, spotId: E, spec: { ...SPOT.spec, ranges: body.ranges }, context: { ...SPOT.context, edited: [true, false] }, defaults: [R0, R1] }; } }));
+  await g.controller.openEditor();
+  g.controller.paintClass('22');
+  const solves = g.posts('/api/lab/solve').length;
+  const submit = g.controller.submitEdit();
+  await sent.promise;
+  g.controller.heard('FORBIDDEN');
+  edit.resolve();
+  await submit;
+  await g.controller.settled();
+  assert.deepEqual([g.state.spot.spotId, g.posts('/api/lab/solve').length - solves, g.state.locked, g.controller.authLost()], [SPOT.spotId, 0, false, true]);
+  // The gate answers a check with a failure that says "a measurement run is open": the screen locks, the editor goes.
+  const h = await solvedPage(editing({ '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } }));
+  await h.controller.openEditor();
+  assert.equal(h.state.editor.shown, true);
+  await h.controller.checkGate();
+  await h.controller.settled();
+  assert.deepEqual([h.state.locked, h.state.error, h.state.node, h.state.spot, h.state.editor], [true, 'GRID_LOCKED', null, null, null]);
+});
+
+test('#364: after a refused authorization a click that can no longer be answered takes nothing off the screen', async () => {
+  const g = await solvedPage(editing());
+  const node = g.state.node;
+  assert.ok(node);
+  g.controller.heard('FORBIDDEN');
+  const asked = g.requests.length;
+  await g.controller.more();
+  await g.controller.solve();
+  await g.controller.settled();
+  assert.deepEqual([g.requests.length, g.state.node === node, g.state.solve.state], [asked, true, 'done']);
+  // The question on screen stays when a next one is asked for.
+  const t = await solvedPage(editing(), 'trainer');
+  const question = t.state.question;
+  assert.ok(question);
+  t.controller.heard('UNAUTHORIZED');
+  const before = t.requests.length;
+  await t.controller.deal();
+  await t.controller.settled();
+  assert.deepEqual([t.requests.length, t.state.question === question], [before, true]);
+});
+
+test('#363: an answer by id is used in the turn it is found usable, and so is its final refusal: a refused authorization heard in any later turn changes nothing of it', async () => {
+  const kinds = [
+    { name: 'graded', give: (body) => ({ ok: true, grade: graded({ action: body.action }), recorded: true, solve: done }),
+      seen: (state) => [state.feedback?.action ?? null, state.recorded, state.results.length], before: [null, null, 0] },
+    { name: 'refused', give: () => ({ ok: false, code: 'LAB_ANSWERED' }), seen: (state) => state.questionClosed ?? null, before: null },
+  ];
+  for (const kind of kinds) {
+    const outcomes = new Set();
+    for (let k = 0; k <= 24; k += 1) {
+      const release = deferred();
+      const sent = deferred();
+      let hold = false;
+      const g = await solvedPage(recording({ '/api/lab/answer': async (body) => { if (hold) { sent.resolve(); await release.promise; } return kind.give(body); } }), 'trainer');
+      assert.equal(g.state.question?.questionId, QID);
+      hold = true;
+      const click = g.controller.answer(1);
+      await sent.promise;
+      release.resolve();
+      for (let i = 0; i < k; i += 1) await null;
+      const atRefusal = structuredClone(kind.seen(g.state));
+      g.controller.heard('FORBIDDEN');
+      await click;
+      await g.controller.settled();
+      assert.deepEqual(kind.seen(g.state), atRefusal, `${kind.name}, turn ${k}`);
+      outcomes.add(JSON.stringify(atRefusal) === JSON.stringify(kind.before) ? 'not yet' : 'used');
+    }
+    assert.deepEqual([...outcomes].sort(), ['not yet', 'used'], `${kind.name}: both sides of the race were reached`);
   }
 });
