@@ -42,9 +42,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // `now` measures elapsed time: a clock that never goes back (a wall clock can be set back).
   onPaintError = (error) => queueMicrotask(() => { throw error; }), now = () => performance.now(),
   setDeadline = (fn, ms) => setTimeout(fn, ms), clearDeadline = (id) => clearTimeout(id),
-  // Called in the step in which what the page shows has to come off it (a refused authorization withdraws everything,
-  // a lock takes the content down, a cover hides it): the page takes it off the screen there and then, without waiting
-  // for (or depending on) the next paint, which draws what is left.
+  // Called in the step in which what the page shows has to come off it, with what takes it off: `withdraw` (a refused
+  // authorization, with its code: everything the service gave), `lock` (a measurement run: the content and the solve),
+  // `cover` (the minute is over: the content). The page takes that off the screen there and then, without waiting for
+  // (or depending on) the next paint, which draws what is left.
   onWithdraw = () => {} }) {
   const state = { mode: 'spot', presets: null, spot: null, solve: null, starting: false, stalled: false, node: null, path: [], steps: [], view: 'strategy', detail: null,
     question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
@@ -185,9 +186,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearHistory();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null, editor: null });
-    offScreen();
+    offScreen('lock');
   }
-  function offScreen() { try { onWithdraw(); } catch (error) { onPaintError(error); } }
+  function offScreen(kind) { try { onWithdraw(kind, kind === 'withdraw' ? lostBy : null); } catch (error) { onPaintError(error); } }
   // A refused authorization: the page keeps nothing the service gave it (the spot and its solve, what was read of
   // them, a question and its grades, this window's practice, a played hand's decisions, the editor), and no retry,
   // since asked again with the same credentials nothing can succeed. What is left is the preset list and the notice.
@@ -201,7 +202,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, retryContent: null, results: [], hand: null,
       notice: '', error: null, readError: null, progressError: null, editor: null });
     clearHistory();
-    offScreen();
+    offScreen('withdraw');
   }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
@@ -861,7 +862,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function cover() {
     revokeEditor();
     clearHistory();
-    if (!state.veiled) { state.veiled = true; offScreen(); emit(); }
+    if (!state.veiled) { state.veiled = true; offScreen('cover'); emit(); }
   }
   // The gate let something through just now. A minute from now, unless it does again, the content is covered:
   // by a timer of its own, so that the minute does not depend on when the next check happens to come round.
@@ -980,11 +981,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     let seen;
     do { seen = queue; await seen; } while (seen !== queue);
   }
+  // Lost, or about to be: a refusal held during a paint counts (nothing may be sent meanwhile, a keepalive included).
+  const refusing = () => authLost() || heldRefusal !== null;
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
-    setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
+    refusing, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod,
-    dispose() { disposed = true; unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; } } };
+    dispose() {
+      // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
+      if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
+      disposed = true; unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+    } };
 }
 
 // ---- the page ------------------------------------------------------------------------------------------------
@@ -1002,6 +1009,11 @@ export function mountLab({ doc = document, location = window.location, history =
   const viewBox = $('lab-view');
   const handBox = $('hand-panel');
   const solveBoxes = { panel: $('solve-panel'), line: $('solve-line'), note: $('solve-note'), occupied: $('occupied') };
+  const controlBoxes = { status: $('lab-status'), retry: $('lab-retry'), retryChange: $('lab-retry-change'), submit: $('spot-submit') };
+  // A paint going on, one asked for meanwhile, and what was taken down meanwhile (see render()).
+  let rendering = false;
+  let renderAgain = false;
+  let scrubbedDuring = null;
   const entry = readLabEntry(location);
   history.replaceState(null, '', entry.cleanUrl);
   $('back-study').href = entry.studyUrl;
@@ -1023,7 +1035,7 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   // The trainer record's card last painted, and the trends on it if any (see withdrawHistory).
   let historyPainted = null;
-  const controller = createLabController({ ...controllerOptions, api, onState: render, onWithdraw: () => scrub() });
+  const controller = createLabController({ ...controllerOptions, api, onState: render, onWithdraw: (kind, code) => scrub(kind, code) });
   const { state } = controller;
   // A box emptied: by replacing its children, or (if that throws) by removing them one by one, or by clearing its
   // text. Whichever works first; none of them throws past here. True when the box is empty.
@@ -1035,11 +1047,18 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   // What is painted afresh goes into an empty box, or not at all.
   const emptied = (box) => { if (!emptyBox(box)) throw new Error('the box could not be emptied'); };
-  // Everything the service gave, off the screen at once — the editor's weights, the view, a played hand's decisions,
-  // the solve's progress, the trainer record's card — each part on its own: none depends on another being found, hidden
-  // or emptied, nor on the next paint (which may fail). Taken when the controller takes the content down (a refused
-  // authorization, a lock, a cover) and when the page is left.
-  function scrub() {
+  // What a step that takes content down takes off the screen, at once and each part on its own: none depends on
+  // another being found, hidden or emptied, nor on the next paint (which may fail).
+  // - `cover` (the minute is over): the content — the editor's weights, the view, the trainer record's card. The solve's progress and a played
+  //   hand's decisions are not content the gate lets through: they stay, as they always did.
+  // - `lock` (a measurement run): that, and the solve's progress (the solve is let go).
+  // - `withdraw` (a refused authorization) and `leave` (the page is left): everything the service gave — that, a played
+  //   hand's decisions, the retries — and nothing more can be asked for; the status says why (or, left, nothing).
+  // Taken while a paint is going on (by something that paint set off), it is taken again once that paint is over.
+  const SCRUB_RANK = { cover: 1, lock: 2, withdraw: 3, leave: 4 };
+  function scrub(kind = 'leave', code = null) {
+    const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
+    if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
     const steps = [
       () => { editorBox.hidden = true; },
       () => { editorBuilt = null; editorControls = null; },
@@ -1047,12 +1066,22 @@ export function mountLab({ doc = document, location = window.location, history =
       // (The trainer record's card on its own too, loaded or not: hidden and emptied even if the view cannot be.)
       () => withdrawHistory(true),
       () => emptyBox(viewBox),
-      () => emptyBox(handBox),
-      () => { solveBoxes.panel.hidden = true; },
-      () => { solveBoxes.line.textContent = ''; },
-      () => { solveBoxes.note.textContent = ''; },
-      () => { solveBoxes.occupied.hidden = true; },
     ];
+    if (rank >= SCRUB_RANK.lock) {
+      steps.push(
+        () => { solveBoxes.panel.hidden = true; },
+        () => emptyBox(solveBoxes.line),
+        () => emptyBox(solveBoxes.note),
+        () => { solveBoxes.occupied.hidden = true; });
+    }
+    if (rank >= SCRUB_RANK.withdraw) {
+      steps.push(
+        () => emptyBox(handBox),
+        () => { controlBoxes.retry.hidden = true; },
+        () => { controlBoxes.retryChange.hidden = true; },
+        () => { controlBoxes.submit.disabled = true; },
+        () => { if (kind === 'withdraw' && !left) controlBoxes.status.textContent = labError(code ?? 'FORBIDDEN'); else emptyBox(controlBoxes.status); });
+    }
     for (const step of steps) { try { step(); } catch { /* the next step is taken all the same */ } }
   }
   // Leaving the page, whichever way (pagehide, or a caller closing the page's controller): the editor's weights come
@@ -1065,8 +1094,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (left) return;
     left = true;
     const steps = [
-      scrub,
-      () => { $('lab-status').textContent = ''; },
+      () => scrub('leave'),
       close,
       ...stopping,
     ];
@@ -1433,7 +1461,29 @@ export function mountLab({ doc = document, location = window.location, history =
     box.append(card);
   }
 
+  // A paint is never made inside another: one asked for while a paint is going on (by something that paint set off) is
+  // made once that one is over. When something took content down while a paint was going on (a cover, a lock, a
+  // refusal's withdrawal, the page being left), whatever the paint put in after it comes off again once it is over,
+  // and the page as it now is is painted on a clean screen (unless it was left).
   function render() {
+    if (rendering) { renderAgain = true; return; }
+    let failed = null;
+    const once = () => {
+      rendering = true;
+      try { renderOnce(); } catch (error) { failed ??= error; } finally { rendering = false; }
+    };
+    once();
+    for (let round = 0; round < 3 && (scrubbedDuring || renderAgain); round += 1) {
+      const taken = scrubbedDuring;
+      scrubbedDuring = null;
+      renderAgain = false;
+      if (taken) scrub(taken.kind, taken.code);
+      if (left) break;
+      once();
+    }
+    if (failed) throw failed;
+  }
+  function renderOnce() {
     // Trends the state no longer holds come off first, before anything of the page is looked at.
     try { withdrawHistory(); } catch { /* the editor and the paint all the same */ }
     const wasBuilt = editorBuilt;
@@ -1627,7 +1677,7 @@ export function mountLab({ doc = document, location = window.location, history =
   if (!entry.token) { $('lab-status').textContent = '접속 토큰이 없습니다. 학습실 링크를 다시 열어 주세요.'; return controller; }
   // The keepalive is the study service's own (it tells the service a page is open and carries no lab content); it
   // is not one of the lab's requests and does not wait in their queue.
-  const stopHeartbeat = heartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost, onError: (code) => controller.heard(code) });
+  const stopHeartbeat = heartbeat({ api, visible: () => doc.visibilityState !== 'hidden' && !state.lost && !controller.refusing(), onError: (code) => controller.heard(code) });
   const gateTimer = every(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
   stopping.push(() => stopHeartbeat(), () => stopEvery(gateTimer));
   doc.defaultView?.addEventListener('pagehide', () => controller.dispose(), { once: true });

@@ -1283,6 +1283,15 @@ test('#364: what a caller in the same process passes or is handed cannot reach w
     assert.equal(await codeOf(service.spotRanges(input, () => {})), 'LAB_SPEC_INVALID', `spotRanges request ${index}`);
   }
   assert.equal(called, 0, 'no accessor was run');
+  // A callable proxy is refused as a request, before any of it is looked at: not one of its traps runs (and so the
+  // refusal is not one of the ranges' checks further on, which would give the same code).
+  const reasonOf = async (promise) => { try { await promise; return null; } catch (error) { return [error.code, error.message]; } };
+  let trapped = 0;
+  const counting = (fields) => new Proxy(Object.assign(function request() {}, fields), Object.fromEntries(['get', 'has', 'ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'apply']
+    .map((trap) => [trap, (...args) => { trapped += 1; return Reflect[trap](...args); }])));
+  assert.deepEqual(await reasonOf(service.editSpot(counting({ spotId: base.spotId, ranges: [{ AA: 1 }, { KK: 1 }] }), () => {})), ['LAB_SPEC_INVALID', 'request'], 'editSpot');
+  assert.deepEqual(await reasonOf(service.spotRanges(counting({ spotId: base.spotId }), () => {})), ['LAB_SPEC_INVALID', 'request'], 'spotRanges');
+  assert.equal(trapped, 0, 'no trap of a callable proxy ran');
 });
 
 test('#364: the editor\'s reads and edits pass the gate of the spot they came from: blocked by a measurement run, on record once per interval', async (t) => {

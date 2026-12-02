@@ -1066,61 +1066,168 @@ test('#364 i7: an edited spot whose first paint failed is not shown first by the
   assert.deepEqual([page.has('.lab-edited'), page.has('.lab-summary'), badges, page.text('lab-status')], [false, false, 0, labError('UNAUTHORIZED')]);
 });
 
-test('#364 i8: a refusal heard from inside a paint takes nothing back with it: once that paint is over the editor\'s weights and the matrix are off, and nothing more is sent', async (t) => {
-  // Heard as the editor's card is filled with the weights; heard as the view is painted for a switch to the opponent's
-  // range (a paint of the page alone).
-  for (const where of ['editor', 'matrix']) {
-    const page = await open(t);
-    await riverSpot(page);
-    const box = page.$('range-editor');
-    const lab = page.$('lab-view');
-    const inView = (key) => [...lab.querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
-    const cells = () => box.querySelectorAll('.lab-cell').length + inside(page, '.lab-matrix', '.lab-cell').length;
-    let heardInside = null;
-    const hear = () => {
-      page.controller.heard('FORBIDDEN');
-      heardInside = { held: !page.controller.authLost(), sent: page.sent.length };
-    };
-    if (where === 'editor') {
-      const own = Object.getPrototypeOf(box).replaceChildren;
-      page.faults.push({ match: (p) => p === '/api/lab/spot-ranges', answered: () => {
-        box.replaceChildren = function hearing(...nodes) { if (nodes.length) { delete box.replaceChildren; hear(); } return own.apply(this, nodes); };
-      } });
-      inView('toggle').click();
-    } else {
-      assert.equal(inside(page, '.lab-matrix', '.lab-cell').length, 169);
-      const own = Object.getPrototypeOf(lab).append;
-      lab.append = function hearing(...nodes) { delete lab.append; hear(); return own.apply(this, nodes); };
-      page.controller.setView('opponent');
+test('#364 i9: a refusal, a cover or leaving the page, from inside the very insertion of the editor\'s weights or of the matrix, takes nothing back with it: once that paint is over they are off, and nothing more is sent', async (t) => {
+  // Set off as the editor's card is filled with the weights (`replaceChildren` carrying them); as the matrix is put
+  // into the view for a switch to the opponent's range (the `append` carrying the grid, a paint of the page alone).
+  for (const how of ['refusal', 'cover', 'leave']) {
+    for (const where of ['editor', 'matrix']) {
+      const label = `${how}, ${where}`;
+      const page = await open(t);
+      await riverSpot(page);
+      const box = page.$('range-editor');
+      const lab = page.$('lab-view');
+      const inView = (key) => [...lab.querySelectorAll(`[data-lab-edit="${key}"]`)][0] ?? null;
+      const cells = () => box.querySelectorAll('.lab-cell').length + lab.querySelectorAll('.lab-cell').length;
+      let inside = null;
+      const act = () => {
+        if (how === 'refusal') page.controller.heard('FORBIDDEN');
+        else if (how === 'cover') page.endMinute();
+        else page.doc.defaultView.fire('pagehide', { persisted: true });
+        inside = { held: !page.controller.authLost(), sent: page.sent.length };
+      };
+      const proto = Object.getPrototypeOf(lab);
+      const own = { replaceChildren: proto.replaceChildren, append: proto.append };
+      const restore = () => Object.assign(proto, own);
+      t.after(restore);
+      let armed = false;
+      const carries = (nodes, cls) => nodes.some((node) => node?.classList?.contains?.(cls) || (node?.querySelectorAll?.(`.${cls}`).length ?? 0) > 0);
+      if (where === 'editor') {
+        proto.replaceChildren = function hearing(...nodes) { if (armed && this === box && carries(nodes, 'lab-cell')) { armed = false; act(); } return own.replaceChildren.apply(this, nodes); };
+        page.faults.push({ match: (p) => p === '/api/lab/spot-ranges', answered: () => { armed = true; } });
+        inView('toggle').click();
+      } else {
+        assert.equal(lab.querySelectorAll('.lab-matrix').length, 1, label);
+        proto.append = function hearing(...nodes) { if (armed && carries(nodes, 'lab-matrix')) { armed = false; act(); } return own.append.apply(this, nodes); };
+        armed = true;
+        page.controller.setView('opponent');
+      }
+      await until(() => inside !== null, `${label}: set off inside the insertion`);
+      await bounded(page.settled(), 'the queue is through');
+      restore();
+      if (how === 'refusal') {
+        assert.equal(inside.held, true, `${label}: held while the paint was going on`);
+        assert.deepEqual([page.controller.authLost(), page.text('lab-status')], [true, labError('FORBIDDEN')], label);
+      }
+      if (how === 'cover') assert.equal(page.controller.state.veiled, true, label);
+      // (A refusal drops the editor; a cover, or leaving, closes it: the weights come back only through a new read.)
+      const editor = page.controller.state.editor;
+      assert.deepEqual([cells(), box.children.length, box.hidden, how === 'refusal' ? editor : Boolean(editor?.open || editor?.shown)],
+        [0, 0, true, how === 'refusal' ? null : false], label);
+      if (how === 'leave') assert.equal(lab.children.length, 0, `${label}: the view is empty`);
+      assert.deepEqual(page.sent.slice(inside.sent).filter((line) => !line.endsWith(' /api/heartbeat')), [], `${label}: nothing sent after it`);
     }
-    await until(() => heardInside !== null, 'the refusal is heard inside the paint');
-    await bounded(page.settled(), 'the queue is through');
-    delete box.replaceChildren;
-    delete lab.append;
-    assert.equal(heardInside.held, true, `${where}: held while the paint was going on`);
-    assert.deepEqual([cells(), box.children.length, box.hidden, page.controller.state.editor, page.controller.authLost(), page.text('lab-status')],
-      [0, 0, true, null, true, labError('FORBIDDEN')], where);
-    assert.deepEqual(page.sent.slice(heardInside.sent).filter((line) => !line.endsWith(' /api/heartbeat')), [], `${where}: nothing sent after the refusal was heard`);
   }
 });
 
-test('#364 i8: a refusal, a lock or a cover on an idle page takes the solution and its progress off the screen in its own step, even when the paint after it fails', async (t) => {
-  for (const how of ['refusal', 'lock', 'cover']) {
+test('#364 i9: a refusal held during a paint keeps everything from being sent, the keepalive too, and still takes effect when the page is left before it did', async (t) => {
+  // A keepalive beat set off inside the paint, just before the refusal is heard there: it runs before the refusal's
+  // own turn, and sends nothing.
+  const page = await open(t);
+  await riverSpot(page);
+  const tab = page.$('tab-spot');
+  const set = tab.setAttribute;
+  let fired = false;
+  tab.setAttribute = function hearing(...args) {
+    delete tab.setAttribute;
+    fired = true;
+    queueMicrotask(() => { void page.beat(); });
+    page.controller.heard('FORBIDDEN');
+    return set.apply(this, args);
+  };
+  const before = page.sent.length;
+  page.controller.setView('opponent');
+  await bounded(page.settled(), 'the queue is through');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(fired, true);
+  assert.deepEqual([page.sent.slice(before), page.controller.authLost(), page.controller.state.spot], [[], true, null]);
+  // The page left right after a paint that heard a refusal, before the refusal's turn: it is withdrawn all the same.
+  const left = await open(t);
+  await riverSpot(left);
+  const tab2 = left.$('tab-spot');
+  const set2 = tab2.setAttribute;
+  tab2.setAttribute = function hearing(...args) { delete tab2.setAttribute; left.controller.heard('FORBIDDEN'); return set2.apply(this, args); };
+  left.controller.setView('opponent');
+  assert.equal(left.controller.refusing(), true, 'the refusal is held');
+  left.doc.defaultView.fire('pagehide', { persisted: true });
+  assert.deepEqual([left.controller.authLost(), left.controller.state.spot, left.controller.state.solve, left.controller.state.editor], [true, null, null, null]);
+});
+
+// The element's text, failing to be written the next `times` times (then written as usual).
+function failText(node, times) {
+  let proto = Object.getPrototypeOf(node);
+  while (proto && !Object.getOwnPropertyDescriptor(proto, 'textContent')) proto = Object.getPrototypeOf(proto);
+  const own = Object.getOwnPropertyDescriptor(proto, 'textContent');
+  let left = times;
+  Object.defineProperty(node, 'textContent', { configurable: true, get() { return own.get.call(this); },
+    set(value) { if (left > 0) { left -= 1; throw new Error('text failed'); } own.set.call(this, value); } });
+  return () => { delete node.textContent; };
+}
+
+test('#364 i9: the solve\'s progress comes off on a refusal and when the page is left even when its text cannot be written; after a refusal the busy notice, its retry and the submit button go too', async (t) => {
+  for (const how of ['refusal', 'leave']) {
     const page = await open(t);
     await riverSpot(page);
-    assert.ok(page.has('.lab-matrix') && page.shown('solve-panel') && page.text('solve-line') !== '' && page.text('solve-note') !== '', how);
-    failPaints(page, 1);
+    assert.ok(page.text('solve-line') !== '' && page.text('solve-note') !== '', how);
+    // (Writing the text fails every time: what takes it off has to empty the element another way.)
+    const undo = [failText(page.$('solve-line'), Infinity), failText(page.$('solve-note'), Infinity)];
     if (how === 'refusal') {
+      // (Every paint after the refusal fails: what is on screen is what the refusal's own step left.)
+      failPaints(page, 50);
       page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
       await bounded(page.beat(), 'the keepalive beat');
-    } else if (how === 'lock') {
-      page.faults.push({ match: (p) => p === '/api/lab/gate', answer: { status: 200, body: { ok: true, locked: true } } });
-      page.repeatGate();
-      await until(() => page.controller.state.locked, 'the page is locked');
-    } else page.endMinute();
-    assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['paint failed'], `${how}: the paint after it failed`);
-    assert.deepEqual([page.$('lab-view').children.length, page.shown('solve-panel'), page.text('solve-line'), page.text('solve-note'), page.shown('range-editor')],
-      [0, false, '', '', false], how);
+      await bounded(page.settled(), 'the queue is through');
+      const failed = page.paintErrors.splice(0).map((error) => error.message);
+      assert.ok(failed.length >= 1 && failed.every((message) => message === 'paint failed'), String(failed));
+    } else page.doc.defaultView.fire('pagehide', { persisted: true });
+    assert.deepEqual([page.text('solve-line'), page.text('solve-note'), page.shown('solve-panel')], ['', '', false], how);
+    for (const each of undo) each();
+  }
+  // A change refused as busy, with its retry on offer; then the keepalive is refused and the paint after it fails.
+  const page = await open(t);
+  page.faults.push({ match: (p, init) => p === '/api/lab/spot' && init.method === 'POST', answer: { status: 409, body: { ok: false, code: 'LAB_BUSY' } } });
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('lab-retry-change'), 'the retry on offer');
+  assert.ok(page.text('lab-status').includes(labError('LAB_BUSY')));
+  failPaints(page, 50);
+  page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+  await bounded(page.beat(), 'the keepalive beat');
+  await bounded(page.settled(), 'the queue is through');
+  const failed = page.paintErrors.splice(0).map((error) => error.message);
+  assert.ok(failed.length >= 1 && failed.every((message) => message === 'paint failed'), String(failed));
+  assert.deepEqual([page.shown('lab-retry-change'), page.shown('lab-retry'), page.$('spot-submit').disabled, page.text('lab-status')], [false, false, true, labError('FORBIDDEN')]);
+});
+
+test('#364 i9: a refusal, a lock or a cover on an idle page takes off what it takes in its own step, whether the paint after it fails or not; a cover lifted by the gate puts the content back', async (t) => {
+  // A refusal and a lock take the solve's progress with the content; a cover takes the content alone (the progress is
+  // not content the gate lets through, and stays under the cover as it always did).
+  for (const how of ['refusal', 'lock', 'cover']) {
+    for (const fails of [true, false]) {
+      const label = `${how}, the paint after it ${fails ? 'fails' : 'is made'}`;
+      const page = await open(t);
+      await riverSpot(page);
+      const cells = () => page.$('lab-view').querySelectorAll('.lab-cell').length;
+      assert.ok(cells() === 169 && page.shown('solve-panel') && page.text('solve-line') !== '' && page.text('solve-note') !== '', label);
+      if (fails) failPaints(page, 1);
+      if (how === 'refusal') {
+        page.faults.push({ match: (p) => p === '/api/heartbeat', answer: { status: 403, body: { ok: false, code: 'FORBIDDEN' } } });
+        await bounded(page.beat(), 'the keepalive beat');
+      } else if (how === 'lock') {
+        page.faults.push({ match: (p) => p === '/api/lab/gate', answer: { status: 200, body: { ok: true, locked: true } } });
+        page.repeatGate();
+        await until(() => page.controller.state.locked, 'the page is locked');
+      } else page.endMinute();
+      assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), fails ? ['paint failed'] : [], label);
+      const keeps = how === 'cover';
+      assert.deepEqual([cells(), page.shown('range-editor'), page.shown('solve-panel'), page.text('solve-line') !== '', page.text('solve-note') !== ''],
+        [0, false, keeps, keeps, keeps], label);
+      if (fails) assert.equal(page.$('lab-view').children.length, 0, `${label}: the view is empty`);
+      if (how === 'cover' && !fails) {
+        await bounded(page.settled(), 'the queue is through');
+        assert.equal(cells(), 0, `${label}: still covered once the queue is through`);
+        page.repeatGate();
+        await until(() => cells() === 169, 'the gate says open: the content is back');
+      }
+    }
   }
 });
 
