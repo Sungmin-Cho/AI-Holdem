@@ -404,7 +404,8 @@ export function reweightRange(range, actions, { dead = [] } = {}) {
   // for every raise, about 2 ms each, #360).
   const tables = new Map();
   const tableOf = (board) => {
-    const key = board.join(',');
+    // The array's own cards, whatever its `join` says (the key must name exactly the board it was built for).
+    const key = Array.prototype.join.call(board, ',');
     if (!tables.has(key)) tables.set(key, strengthTable(board, dead));
     return tables.get(key);
   };

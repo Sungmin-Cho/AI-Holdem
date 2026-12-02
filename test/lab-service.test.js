@@ -464,8 +464,12 @@ test('#360: a hand\'s decisions are listed one at a time, and whatever else the 
   // Each turn the listing gives away is held until the test lets it go, and another request is answered meanwhile.
   const turns = [];
   let service;
-  const yieldTurn = () => new Promise((resolve) => { turns.push(resolve); });
-  ({ service } = lab(t, { store, readHand, yieldTurn }));
+  // How many chart reads were made by each turn given away: a row's own work is done before its turn, not all at once.
+  const reads = [];
+  const readsAtTurn = [];
+  const chart = (spotKey) => { reads.push(spotKey); return labChart(spotKey); };
+  const yieldTurn = () => new Promise((resolve) => { readsAtTurn.push(reads.length); turns.push(resolve); });
+  ({ service } = lab(t, { store, readHand, yieldTurn, chart }));
   let listed = null;
   const listing = service.hand({ gameId: game.gameId, handNo: 1 }).then((answer) => { listed = answer; });
   const answered = [];
@@ -478,6 +482,9 @@ test('#360: a hand\'s decisions are listed one at a time, and whatever else the 
   }
   await listing;
   assert.deepEqual(answered, [false, false, false], 'three decisions, and a request answered after each');
+  // The flop row (not solvable) reads no chart; the turn row's ranges are read after the first turn, not before it.
+  assert.equal(readsAtTurn[0], 0, `${readsAtTurn[0]} chart reads before the first turn`);
+  assert.ok(readsAtTurn[1] > 0, 'the turn row read its charts');
   assert.deepEqual(listed.decisions, replayDecisions(game.replays[0], labChart), 'the same rows as the list made at once');
   // Closing the lab while a list is under way ends it with the lab's own refusal.
   const late = service.hand({ gameId: game.gameId, handNo: 1 });

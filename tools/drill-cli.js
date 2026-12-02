@@ -798,11 +798,13 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
  *                      state; it changes whenever a run starts or moves on
  *   recorded(wanted, at)  called once the views are on disk, before the release
  *   deliver()          hands the content over
+ *   entered()          called first thing with the drill lock in hand (a timing diagnostic)
  * `fault` is a test seam between the writes.
  */
 export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }), check = () => {}, recorded = () => {}, deliver = () => {},
-  clock = () => new Date().toISOString(), fault = () => {} } = {}) {
+  clock = () => new Date().toISOString(), fault = () => {}, entered = () => {} } = {}) {
   return withDrillLockNow(storeDir, () => {
+    entered();
     let session = null;
     let present = true;
     try {

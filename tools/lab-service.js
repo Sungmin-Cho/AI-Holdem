@@ -117,14 +117,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   async function pass(spotKeys, send, still) {
     open();
     let unproven = null;
-    // How long the drill lock is held for one release, and how much of it is the ownership proof (on Windows the
-    // proof is PowerShell children). Kept as a platform diagnostic only (#361): nothing reads it back. It is written once the
-    // lock is released (the hold includes the release), so after the answer has gone out.
+    // How long the drill lock is held for one release, from the moment it is in hand (the drill session is read
+    // inside), and how much of it is the ownership proof (on Windows the proof is PowerShell children). Kept as a
+    // platform diagnostic only (#361): nothing reads it back. It is written once the lock is released (the hold
+    // includes the release, unless the release is left for later, #362), so after the answer has gone out.
     let lockedAt = null;
     let proofMs = null;
     try {
       await gate(storeDir, {
-        clock: () => { lockedAt = performance.now(); return new Date(now()).toISOString(); },
+        entered: () => { lockedAt = performance.now(); },
+        clock: () => new Date(now()).toISOString(),
         check() {
           open();
           if (send.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer');

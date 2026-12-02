@@ -449,8 +449,15 @@ export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
   // The longest prefix that can be cut at all (a damaged last row does not cost the rows before it their one replay).
+  // `replayPrefix` refuses a decision id the host used more than once, or a row of no street: those are passed over
+  // here without its scan of the whole hand, so a hand of many such rows still reaches its first row in one pass.
+  const uses = new Map();
+  for (const action of host) uses.set(action.decisionId, (uses.get(action.decisionId) ?? 0) + 1);
   let last = null;
-  for (let k = host.length - 1; k >= 0 && !last; k -= 1) last = replayPrefix(replay, host[k].decisionId);
+  for (let k = host.length - 1; k >= 0 && !last; k -= 1) {
+    if (uses.get(host[k].decisionId) !== 1 || !STREETS.includes(host[k].street)) continue;
+    last = replayPrefix(replay, host[k].decisionId);
+  }
   if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace) });
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;

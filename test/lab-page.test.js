@@ -201,7 +201,9 @@ test('#358 a solve the page stopped following: every tab says so, and "look agai
   assert.ok(page.text('lab-status').includes(labError('CONNECTION')));
   assert.ok(page.view().includes(LAB_STALLED_KO), 'the spot tab');
   page.click('tab-trainer');
-  await until(() => page.view().includes(LAB_STALLED_KO), 'the trainer tab');
+  await until(() => page.$('tab-trainer').getAttribute('aria-pressed') === 'true', 'the trainer tab is open');
+  assert.equal(page.$('tab-spot').getAttribute('aria-pressed'), 'false');
+  assert.ok(page.view().includes(LAB_STALLED_KO), 'the trainer tab');
   assert.ok(page.shown('solve-recheck'));
   page.click('tab-mine');
   await page.settled();
@@ -225,6 +227,8 @@ test('#358 a played hand\'s spot is shown only under the hand it came from', asy
     script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
       turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
   const game = await playScriptedHands(storeDir, { hands: [played, played] });
+  // Another game, with a hand 1 of its own.
+  const other = await playScriptedHands(storeDir, { hands: [played] });
   const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1` });
   await until(() => page.text('hand-panel').includes('핸드 1의 내 결정'), 'hand 1 is listed');
   assert.equal(page.$('tab-mine').getAttribute('aria-pressed'), 'true');
@@ -241,6 +245,12 @@ test('#358 a played hand\'s spot is shown only under the hand it came from', asy
   assert.equal(page.has('.lab-grade'), false);
   assert.match(page.view(), /다른 핸드\(핸드 1\)의 결정입니다/);
   assert.deepEqual(current(), []);
+  // Hand 1 of another game is not the hand it came from either.
+  void page.controller.openHand(other.gameId, 1);
+  await until(() => page.controller.state.hand?.gameId === other.gameId && page.text('hand-panel').includes('핸드 1의 내 결정'), 'the other game\'s hand 1 is listed');
+  await page.settled();
+  assert.equal(page.has('.lab-grade'), false, 'shown under another game\'s hand of the same number');
+  assert.deepEqual(current(), []);
   // Back to the hand it came from: shown again.
   void page.controller.openHand(game.gameId, 1);
   await until(() => page.has('.lab-grade'), 'the comparison is back under hand 1');
@@ -253,8 +263,19 @@ test('#358 a played hand\'s spot is shown only under the hand it came from', asy
 });
 
 test('#358 leaving the page takes the content off first and stops everything; a page restored from the back/forward cache starts over', async (t) => {
-  const page = await open(t);
-  await riverSpot(page);
+  const storeDir = createOwnedTempDir('lab-page');
+  const game = await playScriptedHands(storeDir, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] } } }] });
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1` });
+  await until(() => page.text('hand-panel').includes('핸드 1의 내 결정'), 'hand 1 is listed');
+  page.clickIn('hand-panel', page.buttonsIn('hand-panel').find((label) => label.includes('턴')));
+  await until(() => page.has('.lab-grade'), 'the decision is compared with the solution');
+  assert.ok(page.$('hand-panel').children.length > 0, 'the hand panel has something to take off');
+  // An answer on its way when the page leaves: the gate, held.
+  const gate = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/gate', hold: gate.promise });
+  page.doc.fire('visibilitychange');
+  await until(() => page.sent.at(-1) === 'GET /api/lab/gate', 'the gate is asked');
   page.doc.defaultView.fire('pagehide', { persisted: true });
   assert.equal(page.$('lab-view').children.length, 0);
   assert.equal(page.$('hand-panel').children.length, 0);
@@ -262,6 +283,11 @@ test('#358 leaving the page takes the content off first and stops everything; a 
   for (const id of ['solve-line', 'solve-note', 'lab-status']) assert.equal(page.text(id), '', id);
   assert.equal(page.heartbeatStopped, true);
   assert.equal(page.repeatsStopped, 1);
+  // The held answer arrives ("open"): nothing comes back on screen.
+  gate.resolve();
+  await sleep(50);
+  assert.equal(page.$('lab-view').children.length, 0);
+  assert.equal(page.$('hand-panel').children.length, 0);
   // Nothing is asked or painted afterwards.
   const before = page.sent.length;
   await page.controller.checkGate();
@@ -307,8 +333,13 @@ test('#358 the two retry buttons: each shows only for a request of its own kind 
   assert.equal(page.text('lab-retry-change'), '스팟 만들기·풀이 시작 다시 시도');
   assert.equal(page.shown('lab-retry'), false);
   assert.ok(page.has('.lab-matrix'), 'the solve that stands stays on screen');
+  const standing = page.controller.state.spot.spotId;
   page.click('lab-retry-change');
-  await until(() => !page.shown('lab-retry-change') && page.has('.lab-matrix') && page.sent.filter((line) => line === 'POST /api/lab/spot').length === 3, 'the change was made');
+  // Made: another spot, its solve, and its solution on screen (not the old one left standing).
+  const { state } = page.controller;
+  await until(() => !page.shown('lab-retry-change') && state.spot?.spotId !== standing && state.solve?.spotId === state.spot?.spotId
+    && state.node !== null && page.has('.lab-matrix'), 'the change was made');
+  assert.equal(page.sent.filter((line) => line === 'POST /api/lab/spot').length, 3);
 });
 
 test('#358 a hand list the service was too busy for is retried by the change button, with its own words', async (t) => {
