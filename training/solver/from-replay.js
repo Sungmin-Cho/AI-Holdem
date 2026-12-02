@@ -462,8 +462,9 @@ export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
-    let result;
-    try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { result = refuse('evidence'); }
+    // A decision id the host used more than once is refused as replayPrefix would refuse it, without its scan.
+    let result = refuse('evidence');
+    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { /* refused */ }
     yield { decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
       eligible: result.eligible, reason: result.eligible ? null : result.reason };
   }

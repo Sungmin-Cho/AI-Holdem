@@ -389,6 +389,7 @@ export function coachEquityRanges(estimate) {
  * Returns the reweighted range (largest weight 1) or null when no hand is left
  * or an action cannot be read. Uncalibrated, like everything in this module.
  */
+const ARRAY_VALUES = Array.prototype[Symbol.iterator];
 export function reweightRange(range, actions, { dead = [] } = {}) {
   if (!isObject(range) || !Array.isArray(actions) || !Array.isArray(dead)) return null;
   let weights = {};
@@ -404,7 +405,10 @@ export function reweightRange(range, actions, { dead = [] } = {}) {
   // for every raise, about 2 ms each, #360).
   const tables = new Map();
   const tableOf = (board) => {
-    // The array's own cards, whatever its `join` says (the key must name exactly the board it was built for).
+    // Kept only for an ordinary array, whose iterator (what the table is built from) gives the cards its indices
+    // hold: the key, the array's own cards whatever its `join` says, must name exactly the board the table was
+    // built for. Any other array is built for as it always was.
+    if (Object.getPrototypeOf(board) !== Array.prototype || board[Symbol.iterator] !== ARRAY_VALUES) return strengthTable(board, dead);
     const key = Array.prototype.join.call(board, ',');
     if (!tables.has(key)) tables.set(key, strengthTable(board, dead));
     return tables.get(key);

@@ -577,6 +577,23 @@ test('a random record with one action dropped, repeated or out of turn does not 
   assert.ok(dropped > 300 && repeated > 300 && swapped > 200, `${dropped} ${repeated} ${swapped}`);
 });
 
+test('#360: rows sharing one decision id are refused without a scan of the hand each', async (t) => {
+  const { replays } = await play(t, { hands: [SRP] });
+  const damaged = structuredClone(replays[0]);
+  const plain = replayDecisions(damaged, chartOf);
+  for (let k = 0; k < 100; k += 1) damaged.actions.push({ playerId: 'user', action: 'check', street: 'river', decisionId: 'd-1-river-dup' });
+  let reads = 0;
+  damaged.actions = new Proxy(damaged.actions, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1; return Reflect.get(target, key, receiver); } });
+  const rows = replayDecisions(damaged, chartOf);
+  // The rows before them are listed as before; each of the hundred is refused for its record.
+  assert.deepEqual(rows.slice(0, plain.length), plain);
+  assert.equal(rows.length, plain.length + 100);
+  assert.ok(rows.slice(plain.length).every((row) => row.eligible === false && row.reason === 'evidence'));
+  // A scan of the hand per damaged row was about 100 x 110 reads; what is left is the hand's few real decisions.
+  const n = damaged.actions.length;
+  assert.ok(reads < (plain.length + 4) * n, `${reads} reads of a hand of ${n} actions`);
+});
+
 test('a random record whose rows contradict themselves does not replay, whichever row and field', () => {
   const records = randomHands('replay-chips-fields', 60).filter((record) => record.actions.length >= 3);
   let edits = 0;
@@ -628,6 +645,21 @@ test('#360: the actions of one street share its strength table, however many rai
   const [single, forty] = [median(one), median(many)];
   // 40 times the single action before; about once now. Eight leaves room for a slow shared runner.
   assert.ok(forty < 8 * single, `forty actions took ${forty.toFixed(2)} ms, one took ${single.toFixed(2)} ms`);
+});
+
+test('#360: a board whose iterator gives other cards than its indices is not served the table built for those indices', () => {
+  const range = Object.fromEntries(['AA', 'KK', 'QQ', 'JJ', 'TT', 'AKs', 'AQs', 'KQs', 'JTs', '98s'].map((cls) => [cls, 1]));
+  const raise = (board) => ({ action: 'raise', board, potTotal: 300, callAmount: 0, amount: 200 });
+  const odd = [48, 49, 12];
+  odd[Symbol.iterator] = function* cards() { yield 45; yield 46; yield 13; };
+  // Alone, the odd board's table is built from it as it always was (its iterator's cards count): not the indices' table.
+  assert.notDeepEqual(reweightRange(range, [raise(odd)]), reweightRange(range, [raise([48, 49, 12])]));
+  // After a board of the same indices, it still gets its own table, not the one kept for those indices.
+  const twin = [48, 49, 12];
+  twin[Symbol.iterator] = odd[Symbol.iterator];
+  const mixed = reweightRange(range, [raise([48, 49, 12]), raise(odd)]);
+  assert.notDeepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise([48, 49, 12])]), 'the odd board was served the kept table');
+  assert.deepEqual(mixed, reweightRange(range, [raise([48, 49, 12]), raise(twin)]));
 });
 
 test('listing the decisions of a long hand replays it once', async (t) => {
