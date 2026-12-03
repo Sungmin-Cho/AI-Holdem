@@ -252,7 +252,7 @@ async function outcomeWithin(pending, ms) {
   }
 }
 
-test('action post: the deadline and a cancel end the request and the body read themselves, even when the response ignores the abort (#374)', async () => {
+test('action post: the deadline and a cancel end the request and the body read themselves, even when the response ignores the abort (#374)', async (t) => {
   const never = () => new Promise(() => {});
   const signals = [];
   // A response whose body read never ends and never looks at the request signal: a stalled body
@@ -262,24 +262,34 @@ test('action post: the deadline and a cancel end the request and the body read t
     return stage === 'request' ? never() : { status: 200, text: never };
   };
   const access = { port: 1, sessionToken: 'tok' };
-  const timers = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
-  const describe = (outcome) => `${outcome.late ? 'still pending' : outcome.error?.name ?? 'resolved'} after ${outcome.elapsedMs} ms`;
+  // The deadline is boundedNetworkCall's named timer: follow it alone, every other timer passes untouched.
+  const nativeSetTimeout = globalThis.setTimeout;
+  const nativeClearTimeout = globalThis.clearTimeout;
+  const budgets = new Set();
+  let budgetsSeen = 0;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...rest) => {
+    const handle = nativeSetTimeout(callback, ms, ...rest);
+    if (callback?.name === 'expireNetworkBudget') { budgets.add(handle); budgetsSeen += 1; }
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (handle) => { budgets.delete(handle); return nativeClearTimeout(handle); });
+  const how = (outcome) => `${outcome.late ? 'still pending' : outcome.error?.name ?? 'resolved'} after ${outcome.elapsedMs} ms`;
 
   for (const stage of ['body', 'request']) {
     const outcome = await outcomeWithin(createActionPost({ fetchImpl: stalled(stage), requestTimeoutMs: 150 })(access, '{}'), 1500);
-    assert.equal(outcome.error?.name, 'TimeoutError', `a stalled ${stage} ends at the deadline (${describe(outcome)})`);
+    assert.equal(outcome.error?.name, 'TimeoutError', `a stalled ${stage} ends at the deadline (${how(outcome)})`);
     assert.equal(signals.at(-1).aborted, true, `the ${stage} request is told to stop at the deadline`);
   }
 
   const cancel = new AbortController();
-  const before = timers();
   setTimeout(() => cancel.abort(), 50);
   const cancelled = await outcomeWithin(createActionPost({ fetchImpl: stalled('body'), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
-  assert.equal(cancelled.error?.name, 'AbortError', `a cancel ends a stalled body read at once (${describe(cancelled)})`);
+  assert.equal(cancelled.error?.name, 'AbortError', `a cancel ends a stalled body read at once (${how(cancelled)})`);
   assert.equal(signals.at(-1).aborted, true, 'the cancelled request is told to stop');
-  assert.equal(timers(), before, 'the 60 s deadline timer does not outlive the cancelled call');
+  assert.equal(budgets.size, 0, 'no deadline timer (the 60 s one included) outlives its call');
+  assert.equal(budgetsSeen, 3, 'each call ran on its own deadline timer');
   const already = await outcomeWithin(createActionPost({ fetchImpl: stalled('request'), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
-  assert.equal(already.error?.name, 'AbortError', `a cancel that came first ends the call at once (${describe(already)})`);
+  assert.equal(already.error?.name, 'AbortError', `a cancel that came first ends the call at once (${how(already)})`);
 
   // The runner's cancel signal lives for the whole run: no call may leave a listener on it.
   const live = new AbortController();
@@ -289,8 +299,9 @@ test('action post: the deadline and a cancel end the request and the body read t
       { status: 409, body: { code: 'STALE_DECISION' } });
   }
   const timedOut = await outcomeWithin(createActionPost({ fetchImpl: stalled('body'), requestTimeoutMs: 150, cancel: live.signal })(access, '{}'), 1500);
-  assert.equal(timedOut.error?.name, 'TimeoutError', describe(timedOut));
+  assert.equal(timedOut.error?.name, 'TimeoutError', how(timedOut));
   assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
+  assert.equal(budgets.size, 0, 'every deadline timer was released');
 });
 
 test('relay guard: every send re-proves lock, loop state, listener and identity; a change during the listener probe refuses', async (t) => {
