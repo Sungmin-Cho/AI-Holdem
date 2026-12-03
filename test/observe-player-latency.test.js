@@ -394,6 +394,15 @@ test('action post: the deadline and a cancel end the request and the body read t
     const outcome = await outcomeWithin(createActionPost({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
     assert.equal(outcome.error, reason, `a ${where} stage that stops the call and throws ends with the stop's reason (${how(outcome)})`);
   }
+  // A fetch or a body read that aborts the stop itself and then never answers: the stop's reason at once, not at the deadline
+  // (the call listens before the stage starts).
+  for (const where of ['request', 'body']) {
+    const own = new AbortController();
+    const abortThenHang = () => { own.abort(reason); return never(); };
+    const fetchImpl = where === 'request' ? abortThenHang : () => Promise.resolve({ status: 200, text: abortThenHang });
+    const outcome = await outcomeWithin(createActionPost({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+    assert.equal(outcome.error, reason, `a ${where} stage that stops the call and hangs ends at once with the stop's reason (${how(outcome)})`);
+  }
   // A synthetic 'abort' event, on the cancel signal or on the signal fetch was given, is not a stop; the real abort that follows is.
   const real = new AbortController();
   let given = null;
