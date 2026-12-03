@@ -6,6 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { startAppService } from "../../tools/app-service.js";
+import { runExclusive, writeJsonAtomic } from "../../engine/state.js";
 import {
   inspectStudyService,
   stopStudyService,
@@ -44,6 +45,29 @@ export const requiredJourneyChecks = [
   "tournament-level-clock",
   "tournament-level-paused",
 ];
+// The host's own decision is open on the table. The action bar is shown only for it, and fold is
+// enabled only while no action of the host is pending (server/public/app.js paintActionBar). The
+// markup ships #btn-fold enabled and #action-status with text, and the hidden bar leaves both as
+// they are, so neither of them alone says whose turn it is (#367).
+const HOST_TURN_OPEN = "(()=>{const d=document.querySelector('#table')?.contentDocument;const bar=d?.querySelector('#action-bar'),fold=d?.querySelector('#btn-fold');return Boolean(bar&&!bar.hidden&&fold&&!fold.disabled);})()";
+// Press fold on that decision and record what the press sent: every action POST the table makes
+// until the first one (the fetch wrapper then removes itself). #320: the deal is random; with a
+// check available the first press only arms fold and sends nothing, so press again.
+const FOLD_PRESS = `(() => {
+  const w = document.querySelector('#table').contentWindow, d = w.document;
+  const fold = d.querySelector('#btn-fold'), bar = d.querySelector('#action-bar');
+  const posts = w.__faultPosts = [];
+  const original = w.fetch;
+  w.fetch = function (url, options) {
+    if (options?.method === 'POST' && /\\/action$/.test(String(url))) { posts.push(JSON.parse(options.body).action); w.fetch = original; }
+    return original.apply(this, arguments);
+  };
+  const seen = () => ({ bar: !bar.hidden, disabled: fold.disabled, armed: fold.classList.contains('is-armed'), check: !d.querySelector('#btn-check').hidden });
+  const before = seen();
+  fold.click();
+  if (fold.classList.contains('is-armed')) fold.click();
+  return JSON.stringify({ before, after: seen(), status: d.querySelector('#action-status').textContent });
+})()`;
 export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const workspace = createBrowserWorkspace(),
@@ -204,11 +228,6 @@ export async function runLobbyJourney(outDir) {
     );
     assert.equal(players.length, 6);
     check("mode-ai-selection");
-    await wait(() =>
-      evaluate(
-        "document.querySelector('#table').contentDocument.querySelector('#action-status')?.textContent.length>0",
-      ),
-    );
     // TEMP (#367): begin the fault step while an engine mutation holds its read→write window.
     for (const until = Date.now() + 20000; !fs.existsSync(`${hold367}.holding`);) {
       if (Date.now() > until) throw new Error("#367 injection: no engine mutation held its window");
@@ -217,21 +236,37 @@ export async function runLobbyJourney(outDir) {
     // Keep authentication identity valid so the action reaches the real loop.
     // Damage only this owned fixture while an actual user action is pending.
     // The real loop fails and cleans up; restore the bytes before ordinary resume.
-    await wait(()=>evaluate("document.querySelector('#table').contentDocument.querySelector('#btn-fold')?.disabled===false"));
+    // #367: wait for the host's own turn. Before it reaches the table a fold press finds no open
+    // decision and sends nothing. If no engine step then reads the damage (it went in after the
+    // last AI step, or an AI step that had already read state.json wrote the good bytes back over
+    // it), the loop waits on the host for good and the state wait below times out on playing.
+    await wait(()=>evaluate(HOST_TURN_OPEN));
     await evaluate("window.__recoveryDocument=document.querySelector('#table').contentDocument");
-    const engineFile=path.join(app.manager.current.sessionDir,'state.json');
-    const engineBeforeFault=fs.readFileSync(engineFile);
+    const sessionDir=app.manager.current.sessionDir,engineFile=path.join(sessionDir,'state.json');
+    let engineBeforeFault=null;
     const beforeFault=app.manager.snapshot();
     try {
-      fs.writeFileSync(engineFile,JSON.stringify({...JSON.parse(engineBeforeFault),seats:null}));
-      // #320: the deal is random; with a check available the first fold press only arms it and
-      // sends nothing, so the manager would stay playing until the state wait gives up. Press again.
-      await evaluate("(()=>{const fold=document.querySelector('#table').contentDocument.querySelector('#btn-fold');fold.click();if(fold.classList.contains('is-armed'))fold.click();})()");
-      await state('error');
+      // Under the engine's own mutex (engine/state.js), so no engine step can be between its
+      // read and its write of state.json while the damage goes in.
+      runExclusive(sessionDir,()=>{
+        engineBeforeFault=fs.readFileSync(engineFile);
+        writeJsonAtomic(engineFile,{...JSON.parse(engineBeforeFault),seats:null});
+      });
+      const pressed=await evaluate(FOLD_PRESS);
+      try {await state('error');}
+      catch (error) {
+        // Name the branch a recurrence took: what the press saw and sent, and whether the damage
+        // is still on disk.
+        let posts,damage;
+        try {posts=await evaluate("JSON.stringify(document.querySelector('#table').contentWindow.__faultPosts??null)");} catch (e) {posts=`unread: ${e.message}`;}
+        try {damage=JSON.parse(fs.readFileSync(engineFile)).seats===null?'present':'gone';} catch (e) {damage=`unreadable: ${e.code??e.message}`;}
+        throw new Error(`${error.message}; engine-fault fold ${pressed}, posts ${posts}, damage ${damage}`);
+      }
+      assert.deepEqual(JSON.parse(await evaluate("JSON.stringify(document.querySelector('#table').contentWindow.__faultPosts)")),['fold'],`the host fold reached the loop: ${pressed}`);
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
-    } finally {fs.rmSync(hold367,{force:true});fs.writeFileSync(engineFile,engineBeforeFault);} // TEMP (#367): rmSync
+    } finally {fs.rmSync(hold367,{force:true});if(engineBeforeFault)fs.writeFileSync(engineFile,engineBeforeFault);} // TEMP (#367): rmSync
     // The manager reaches error before the browser's polling render does. Wait
     // for the actual recovery control to own its click point after layout.
     await wait(()=>evaluate(`(() => {
@@ -241,7 +276,7 @@ export async function runLobbyJourney(outDir) {
       return r.width>0 && r.height>0 && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
     })()`));
     await click('#recover');await state('playing');
-    await wait(()=>evaluate("document.querySelector('#table').contentDocument.querySelector('#btn-fold')?.disabled===false"));
+    await wait(()=>evaluate(HOST_TURN_OPEN));
     assert.equal(app.manager.snapshot().gameId,beforeFault.gameId);
     assert.equal(await evaluate("document.querySelector('#table').contentDocument===window.__recoveryDocument && !document.querySelector('#game').hidden"),true);
     check('host-iframe-survives-error-resume');
