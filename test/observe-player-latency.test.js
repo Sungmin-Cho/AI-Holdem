@@ -403,6 +403,24 @@ test('action post: the deadline and a cancel end the request and the body read t
     const outcome = await outcomeWithin(createActionPost({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
     assert.equal(outcome.error, reason, `a ${where} stage that stops the call and hangs ends at once with the stop's reason (${how(outcome)})`);
   }
+  // A fetch or a body read that aborts the stop itself and then rejects: the stop's reason, and the stage's own rejection,
+  // which nobody awaits any more, is still handled.
+  const unhandled = [];
+  const onUnhandled = (error) => { unhandled.push(error); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    for (const where of ['request', 'body']) {
+      const own = new AbortController();
+      const abortThenReject = () => { own.abort(reason); return Promise.reject(new Error(`${where} transport`)); };
+      const fetchImpl = where === 'request' ? abortThenReject : () => Promise.resolve({ status: 200, text: abortThenReject });
+      const outcome = await outcomeWithin(createActionPost({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+      assert.equal(outcome.error, reason, `a ${where} stage that stops the call and rejects ends with the stop's reason (${how(outcome)})`);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  assert.deepEqual(unhandled.map(String), [], 'no stage rejection is left unhandled');
   // A synthetic 'abort' event, on the cancel signal or on the signal fetch was given, is not a stop; the real abort that follows is.
   const real = new AbortController();
   let given = null;
