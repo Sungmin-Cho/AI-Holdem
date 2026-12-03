@@ -243,8 +243,10 @@ export async function runLobbyJourney(outDir) {
     const beforeFault=app.manager.snapshot();
     try {
       // Under the engine's own mutex (engine/state.js), so no engine step can be between its
-      // read and its write of state.json while the damage goes in.
+      // read and its write of state.json while the damage goes in. The callback is synchronous,
+      // so the in-process loop cannot fail between the playing check and the write.
       runExclusive(sessionDir,()=>{
+        assert.equal(app.manager.snapshot().state,'playing','the loop is still playing when the engine damage goes in');
         engineBeforeFault=fs.readFileSync(engineFile);
         writeJsonAtomic(engineFile,{...JSON.parse(engineBeforeFault),seats:null});
       });
@@ -270,6 +272,10 @@ export async function runLobbyJourney(outDir) {
         await new Promise((r)=>setTimeout(r,100));
       }
       await evaluate("document.querySelector('#table').contentWindow.__faultRestore?.()");
+      // The error is the engine's: every engine command on seats: null answers code ERROR, which
+      // the manager reports as errorDetail.run. A relay fault that ends the run reports its own.
+      const faulted=app.manager.snapshot();
+      assert.equal(faulted.errorDetail?.run,'ERROR',`the loop failed on the damaged engine state: ${JSON.stringify({error:faulted.error,errorDetail:faulted.errorDetail,presses})}`);
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
