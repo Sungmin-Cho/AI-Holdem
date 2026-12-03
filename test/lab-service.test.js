@@ -1784,4 +1784,5 @@ test('#378: the record\'s timing is a diagnostic: a CPU clock that cannot be rea
   assert.ok(Number.isFinite(event.trainerCpuMs) && event.trainerCpuMs >= 0, JSON.stringify(event));
   const steps = Object.values(event.trainerSteps).reduce((sum, ms) => sum + ms, 0);
   assert.ok(event.trainerMs - steps < 250, `the CPU readings are outside the wall time: ${JSON.stringify(event)}`);
+  assert.ok(steps <= event.trainerMs + Object.keys(event.trainerSteps).length, `the steps are within the record call: ${JSON.stringify(event)}`);
 });

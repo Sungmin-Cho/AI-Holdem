@@ -158,6 +158,8 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     assert.ok(event.trainerSteps && typeof event.trainerSteps === 'object', JSON.stringify(event));
     assert.deepEqual(Object.keys(event.trainerSteps), steps, JSON.stringify(event));
     assert.ok(Object.values(event.trainerSteps).every(duration), JSON.stringify(event));
+    // The steps are within the record call (each value rounded: 1 ms a step).
+    assert.ok(Object.values(event.trainerSteps).reduce((sum, ms) => sum + ms, 0) <= event.trainerMs + steps.length, JSON.stringify(event));
     return { doc, event };
   };
   // A real row of this service, the pattern of both fixtures. Its answer is the first record write since the service
