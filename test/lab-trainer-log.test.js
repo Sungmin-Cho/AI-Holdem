@@ -1072,13 +1072,16 @@ test('#378 a write that fails keeps the time of the steps it began, the failing 
   let timing = {};
   assert.throws(() => appendTrainerRow(later, row(), { at: '2026-12-01T10:00:00.000Z', timing }), (error) => error.code === 'TRAINER_NEWER');
   timedOk(timing, ['read']);
-  // Changed under the last look.
+  // Changed under the last look: the look is the refusal alone, and the staged file's removal is a step of its own.
   const changed = root();
   appendTrainerRow(changed, row(), at('2026-12-01T10:00:00.000Z'));
   timing = {};
-  assert.throws(() => appendTrainerRow(changed, row(), { at: '2026-12-01T10:01:00.000Z', timing, beforePublish: () => fs.writeFileSync(file(changed), newer) }),
-    (error) => error.code === 'TRAINER_CHANGED');
-  timedOk(timing, ['read', 'build', 'stage', 'look']);
+  assert.throws(() => patched({ unlinkSync: (real) => (target) => { if (isStaging(target)) pause(60); return real(target); } },
+    () => appendTrainerRow(changed, row(), { at: '2026-12-01T10:01:00.000Z', timing, beforePublish: () => fs.writeFileSync(file(changed), newer) })),
+  (error) => error.code === 'TRAINER_CHANGED');
+  timedOk(timing, ['read', 'build', 'stage', 'look', 'cleanup']);
+  assert.ok(timing.cleanup >= 50 && timing.look < 50, JSON.stringify(timing));
+  assert.equal(fs.readdirSync(changed).filter((entry) => isStaging(path.join(changed, entry))).length, 0, 'the staged file is removed');
   // The sync fails: the staging is the step that failed, and its time is kept.
   const failing = root();
   timing = {};
@@ -1091,6 +1094,18 @@ test('#378 a write that fails keeps the time of the steps it began, the failing 
   assert.deepEqual(appendTrainerRow(frozen, row(), { at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }).rows, 1);
   assert.equal(readTrainerLog(frozen).doc.rows.length, 1);
   assert.throws(() => appendTrainerRow(later, row(), { at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }), (error) => error.code === 'TRAINER_NEWER');
+});
+
+test('#378 the options of a write are read as they were: inherited or not enumerable, and nothing else of the object', () => {
+  // Inherited.
+  const inherited = root();
+  appendTrainerRow(inherited, row(), Object.create({ at: '2026-12-01T10:00:00.000Z' }));
+  // Not enumerable, and an option this function does not take that throws when read.
+  const hidden = root();
+  const options = Object.defineProperty({}, 'at', { value: '2026-12-01T10:00:00.000Z', enumerable: false });
+  Object.defineProperty(options, 'other', { enumerable: true, get() { throw new Error('read'); } });
+  appendTrainerRow(hidden, row(), options);
+  assert.deepEqual([readTrainerLog(inherited).doc.rows.length, readTrainerLog(hidden).doc.rows.length], [1, 1]);
 });
 
 // ---- the boundary ------------------------------------------------------------------------------------------------------

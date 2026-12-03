@@ -1772,10 +1772,16 @@ test('#378: the record\'s timing is a diagnostic: a CPU clock that cannot be rea
     assert.equal(event.trainerCpuMs, null, `read ${failing}: ${JSON.stringify(event)}`);
     assert.deepEqual(Object.keys(event.trainerSteps), ['read', 'build', 'stage', 'look', 'publish'], JSON.stringify(event));
   }
-  // With the clock readable, the CPU time is there.
+  // With the clock readable, the CPU time is there; reading it, however slow, is not in the record's wall time (the
+  // record call alone, its steps and what builds the row).
   const { question } = await service.deal({ solveId: started.solveId }, () => {});
   const seen = events().length;
+  const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  t.mock.method(process, 'cpuUsage', (...args) => { pause(300); return real.apply(process, args); });
   await service.answer({ questionId: question.questionId, action: 0 }, () => {});
+  process.cpuUsage.mock.restore();
   const [event] = events().slice(seen);
   assert.ok(Number.isFinite(event.trainerCpuMs) && event.trainerCpuMs >= 0, JSON.stringify(event));
+  const steps = Object.values(event.trainerSteps).reduce((sum, ms) => sum + ms, 0);
+  assert.ok(event.trainerMs - steps < 250, `the CPU readings are outside the wall time: ${JSON.stringify(event)}`);
 });

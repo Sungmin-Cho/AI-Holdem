@@ -104,10 +104,12 @@ const TRAINER_BOUND = 2 * 1024 * 1024;
 // one-row file (#378): that is reported with every step, not judged against this budget.
 const TRAINER_CPU_MS = 150;
 // What the user waits on: a drill operation, or another release of the lab, waits about this long for the drill lock
-// (LAB_LIMITS: tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS for the drill's own
-// operations). Every answer, the ownership proof and the record included, is held to well under it — a bound on one
-// answer's hold (the gate's own interval), not a promise that a waiter gets its turn in time.
-const LOCK_WAIT_MS = LAB_LIMITS.lockRetries * LAB_LIMITS.lockRetryMs;
+// (the shorter of the two: LAB_LIMITS, tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS,
+// not exported, for the drill's own operations, checked in the test). Every answer, the ownership proof and the record
+// included, is held to well under it — a bound on one answer's hold (the gate's own interval), not a promise that a
+// waiter gets its turn in time.
+const DRILL_WAIT_MS = 3000;
+const LOCK_WAIT_MS = Math.min(LAB_LIMITS.lockRetries * LAB_LIMITS.lockRetryMs, DRILL_WAIT_MS);
 const HOLD_MARGIN_MS = 500;
 const WRITE_STEPS = ['read', 'build', 'stage', 'look', 'publish'];
 const KEPT_STEPS = ['read', 'keep', ...WRITE_STEPS.slice(1)];
@@ -157,7 +159,7 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     return { doc, event };
   };
   // A real row of this service, the pattern of both fixtures. Its answer is the first record write since the service
-  // started (reported, not judged).
+  // started: its record cost is reported, its hold bounded with every answer's.
   const first = await answerOne();
   // Seeded rows carry a time no answer of this test has (same length, so the same bytes): the newest row is told
   // from them by its time.
@@ -222,6 +224,7 @@ test('#363: an answer recorded against a full trainer record in a real service: 
   assert.ok(cpu.reduce((sum, ms) => sum + ms, 0) > 0, `trainer CPU ms ${cpu.join(', ')}`);
   // And for every answer of this test, the first and the damaged file's included: one answer's hold stays well under
   // what a waiting drill operation waits.
+  assert.match(fs.readFileSync(new URL('../engine/state.js', import.meta.url), 'utf8'), new RegExp(`const MUTEX_TIMEOUT_MS = ${DRILL_WAIT_MS};`));
   for (const m of [first.event, ...all, recovery.event]) {
     assert.ok(m.heldMs <= LOCK_WAIT_MS - HOLD_MARGIN_MS, `drill lock held ms ${[first.event, ...all, recovery.event].map((each) => each.heldMs).join(', ')} (wait ${LOCK_WAIT_MS})`);
   }

@@ -698,13 +698,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // What the record adds to the hold (#363), and of it (#378) the CPU time this process spent (the work that
         // grows with the record: read, check, cut, serialize, copy and compare; waiting on the disk is not in it) and
         // the wall time of each step of the write. Platform diagnostics only, like the hold itself: none of it can
-        // stop the reply (a CPU time that cannot be read is null).
+        // stop the reply (a CPU time that cannot be read is null). The wall time is the record call alone; the CPU is
+        // read just outside it.
         const timing = {};
-        const started = performance.now();
         const cpuBefore = cpuMs();
+        const started = performance.now();
         const recorded = record(at, entry, asked, result, timing);
-        const cpuAfter = cpuMs();
         deliver.trainerMs = performance.now() - started;
+        const cpuAfter = cpuMs();
         deliver.trainerCpuMs = cpuBefore === null || cpuAfter === null || cpuAfter < cpuBefore ? null : cpuAfter - cpuBefore;
         deliver.trainerSteps = timing;
         reply = { grade: publicGrade(result.grade), recorded, solve: progress(entry) };

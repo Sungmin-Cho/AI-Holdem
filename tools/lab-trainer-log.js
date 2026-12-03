@@ -200,15 +200,16 @@ function stopwatch(timing) {
  * are test seams: called once the file has been read, and once the new bytes are staged. `timing`, when given, is an
  * object the wall time of each step is added to, in ms (a platform diagnostic, #378; nothing the record does depends on
  * it): `read` (the file read and checked), `keep` (a corrupt file kept aside), `build` (cut and serialized), `stage`
- * (the staged file made, written, synced and read back), `look` (the last look) and `publish` (the staged file looked
- * at once more, renamed into place and closed). A write that fails has the steps it began, the failing one included;
- * the test seams run between steps and are not timed.
+ * (the staged file made, written, synced and read back), `look` (the last look), `publish` (the staged file looked
+ * at once more, renamed into place and closed) and, when the last look refuses the write, `cleanup` (the staged file
+ * removed). A write that fails has the steps it began, the failing one included; a staging or a publication that
+ * fails removes the staged file within its own step. The test seams run between steps and are not timed.
  */
-export function appendTrainerRow(root, row, { timing, ...options } = {}) {
+export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish, timing } = {}) {
   const clock = stopwatch(timing);
-  try { return appendRow(root, row, options, clock); } finally { clock.stop(); }
+  try { return appendRow(root, row, { at, limits, afterRead, beforePublish }, clock); } finally { clock.stop(); }
 }
-function appendRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish }, clock) {
+function appendRow(root, row, { at, limits, afterRead, beforePublish }, clock) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
   clock.start('read');
   const current = readRaw(root, limits);
@@ -231,9 +232,15 @@ function appendRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePu
   clock.start('stage');
   writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
     clock.stop();
-    beforePublish?.();
-    clock.start('look');
-    lastLook(root, current, limits);
+    try {
+      beforePublish?.();
+      clock.start('look');
+      lastLook(root, current, limits);
+    } catch (error) {
+      // Refused: what follows, until the refusal comes back, is the staged file's removal.
+      clock.start('cleanup');
+      throw error;
+    }
     clock.start('publish');
   } });
   clock.stop();
