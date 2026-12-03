@@ -103,12 +103,15 @@ const TRAINER_BOUND = 2 * 1024 * 1024;
 // adds what the disk takes to stage, sync and rename the file, which on some Windows runners is over 150 ms for a
 // one-row file (#378): that is reported with every step, not judged against this budget.
 const TRAINER_CPU_MS = 150;
-// What the user waits on instead: a drill operation, or another release of the lab, waits this long for the drill
-// lock (LAB_LIMITS: tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS for the drill's own
-// operations). One answer, the ownership proof and the record included, holds the lock well within it.
+// What the user waits on: a drill operation, or another release of the lab, waits about this long for the drill lock
+// (LAB_LIMITS: tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS for the drill's own
+// operations). Every answer, the ownership proof and the record included, is held to well under it — a bound on one
+// answer's hold (the gate's own interval), not a promise that a waiter gets its turn in time.
 const LOCK_WAIT_MS = LAB_LIMITS.lockRetries * LAB_LIMITS.lockRetryMs;
 const HOLD_MARGIN_MS = 500;
 const WRITE_STEPS = ['read', 'build', 'stage', 'look', 'publish'];
+const KEPT_STEPS = ['read', 'keep', ...WRITE_STEPS.slice(1)];
+const duration = (value) => Number.isFinite(value) && value >= 0;
 
 test('#363: an answer recorded against a full trainer record in a real service: which bound cuts it, and how long the record takes inside the drill lock', { timeout: TRAINER_BUDGET }, async (t) => {
   const { handle, token, rows, storeDir } = await launchWithDiagnostics(t);
@@ -128,8 +131,9 @@ test('#363: an answer recorded against a full trainer record in a real service: 
   const file = path.join(storeDir, '.training', 'lab-trainer.json');
   const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
   const timed = () => rows('events').filter((row) => row.kind === 'lab-gate' && row.pid === handle.pid && Number.isFinite(row.trainerMs));
-  // One answer to a new question (a resend writes no row): its row, and the lab-gate event of its release.
-  const answerOne = async () => {
+  // One answer to a new question (a resend writes no row): its row, and the lab-gate event of its release, every step
+  // of the write timed.
+  const answerOne = async (steps = WRITE_STEPS) => {
     const deal = await call('POST', '/api/lab/deal', { solveId: solve.solveId });
     assert.equal(deal.status, 200, JSON.stringify(deal));
     const seen = timed().length;
@@ -146,7 +150,10 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     assert.deepEqual(last.question.hand, deal.question.hand, 'the newest row is this answer');
     assert.ok(Date.parse(last.at) >= started - 1000 && Date.parse(last.at) <= ended + 1000);
     const event = events.at(-1);
-    assert.ok(Number.isFinite(event.trainerCpuMs) && event.trainerCpuMs >= 0 && event.trainerSteps && typeof event.trainerSteps === 'object', JSON.stringify(event));
+    assert.ok([event.heldMs, event.proofMs, event.trainerMs, event.trainerCpuMs].every(duration), JSON.stringify(event));
+    assert.ok(event.trainerSteps && typeof event.trainerSteps === 'object', JSON.stringify(event));
+    assert.deepEqual(Object.keys(event.trainerSteps), steps, JSON.stringify(event));
+    assert.ok(Object.values(event.trainerSteps).every(duration), JSON.stringify(event));
     return { doc, event };
   };
   // A real row of this service, the pattern of both fixtures. Its answer is the first record write since the service
@@ -188,20 +195,17 @@ test('#363: an answer recorded against a full trainer record in a real service: 
       const { doc, event } = await answerOne();
       if (name === 'bytes') assert.ok(doc.rows.length < list.length + 1 && doc.dropped > 5 && fs.statSync(file).size <= TRAINER_BOUND, `${doc.rows.length} rows kept, ${doc.dropped} dropped`);
       else assert.deepEqual([doc.rows.length, doc.dropped], [2000, 6]);
-      // Every step of the write was timed (the instrumentation the bound below reads is the one this answer went through).
-      assert.deepEqual(Object.keys(event.trainerSteps), WRITE_STEPS, JSON.stringify(event));
       measured[name].push({ ...event, bytes: before.length, rows: list.length });
     }
   }
   // A damaged file a little under the read bound: kept aside byte for byte, and a new record started (reported).
   const damaged = Buffer.alloc(4 * 1024 * 1024 - 4096, 0x7b);
   fs.writeFileSync(file, damaged);
-  const recovery = await answerOne();
+  const recovery = await answerOne(KEPT_STEPS);
   assert.deepEqual([recovery.doc.rows.length, recovery.doc.dropped], [1, 0]);
   const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('lab-trainer.corrupt-'));
   assert.equal(kept.length, 1);
   assert.ok(fs.readFileSync(path.join(path.dirname(file), kept[0])).equals(damaged));
-  assert.deepEqual(Object.keys(recovery.event.trainerSteps), ['read', 'keep', ...WRITE_STEPS.slice(1)], JSON.stringify(recovery.event));
   const steps = (m) => Object.entries(m.trainerSteps).map(([step, ms]) => `${step} ${ms}`).join(', ');
   const timing = (m) => `trainer ${m.trainerMs} ms (cpu ${m.trainerCpuMs}; ${steps(m)}; held ${m.heldMs}, proof ${m.proofMs})`;
   const line = (name) => `${name}: ${measured[name].map((m) => `${timing(m)} ${m.rows} rows, ${m.bytes} bytes`).join(' | ')}`;
@@ -209,14 +213,15 @@ test('#363: an answer recorded against a full trainer record in a real service: 
   t.diagnostic(`#363 ${process.platform} node ${process.versions.node}: ${line('bytes')} || ${line('rows')}`
     + ` || first write after the start ${timing(first.event)} || a damaged ${damaged.length}-byte file kept aside ${timing(recovery.event)}`
     + ` || trends of the full record read and summed up (whole request) ${reads.join(', ')} ms`
-    + ` || wall time over ${TRAINER_CPU_MS} ms (reported, #378): ${all.filter((m) => m.trainerMs > TRAINER_CPU_MS).length} of ${all.length}`);
-  // The budget the design set, for every answer measured against a full record, on the work that grows with it. (A
-  // measure that reads no CPU time at all for reading and writing 2 MiB measures nothing.)
-  for (const m of all) {
-    assert.ok(m.trainerCpuMs > 0 && m.trainerCpuMs <= TRAINER_CPU_MS, `trainer CPU ms ${all.map((each) => each.trainerCpuMs).join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
-  }
-  // And for every answer of this test, the first and the damaged file's included: the whole hold leaves a waiting
-  // drill operation its turn.
+    + ` || full-record answers whose wall time is over ${TRAINER_CPU_MS} ms (reported, #378): ${all.filter((m) => m.trainerMs > TRAINER_CPU_MS).length} of ${all.length}`);
+  // The budget the design set, for every answer measured against a full record, on the work that grows with it.
+  const cpu = all.map((m) => m.trainerCpuMs);
+  for (const m of all) assert.ok(m.trainerCpuMs <= TRAINER_CPU_MS, `trainer CPU ms ${cpu.join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
+  // The CPU clock moved for them: a measure that reads no CPU time at all for six reads and writes of 2 MiB measures
+  // nothing. (One answer alone may read 0 where the clock counts in ticks, as Windows does, about 15.6 ms.)
+  assert.ok(cpu.reduce((sum, ms) => sum + ms, 0) > 0, `trainer CPU ms ${cpu.join(', ')}`);
+  // And for every answer of this test, the first and the damaged file's included: one answer's hold stays well under
+  // what a waiting drill operation waits.
   for (const m of [first.event, ...all, recovery.event]) {
     assert.ok(m.heldMs <= LOCK_WAIT_MS - HOLD_MARGIN_MS, `drill lock held ms ${[first.event, ...all, recovery.event].map((each) => each.heldMs).join(', ')} (wait ${LOCK_WAIT_MS})`);
   }

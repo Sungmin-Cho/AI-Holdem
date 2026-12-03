@@ -24,6 +24,15 @@ import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER
 const QUESTIONS_PER_SOLVE = 64;
 // A grade as it leaves the service: without the unrounded share the trainer record keeps.
 const publicGrade = (grade) => { if (!grade || typeof grade !== 'object') return grade; const { exact: _exact, ...rest } = grade; return rest; };
+// The CPU time this process has used, in ms, or null when it cannot be read (#378: a diagnostic, never in the way of
+// an answer).
+function cpuMs() {
+  try {
+    const { user, system } = process.cpuUsage();
+    const ms = (user + system) / 1000;
+    return Number.isFinite(ms) ? ms : null;
+  } catch { return null; }
+}
 // How many actions came before the question on its own street (after the last card dealt).
 function depthOf(history) {
   let depth = 0;
@@ -240,7 +249,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         deliver: send,
       });
       recordDiagnosticEvent('lab-gate', { heldMs: Math.round(performance.now() - lockedAt), proofMs: Math.round(proofMs), keys: spotKeys.length,
-        ...(typeof send.trainerMs === 'number' ? { trainerMs: Math.round(send.trainerMs), trainerCpuMs: Math.round(send.trainerCpuMs),
+        ...(typeof send.trainerMs === 'number' ? { trainerMs: Math.round(send.trainerMs), trainerCpuMs: send.trainerCpuMs === null ? null : Math.round(send.trainerCpuMs),
           trainerSteps: Object.fromEntries(Object.entries(send.trainerSteps).map(([name, ms]) => [name, Math.round(ms)])) } : {}) });
     } catch (error) {
       // A failed proof is reported as what it is, whatever its code.
@@ -688,14 +697,15 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (asked.outcome) { reply = handed(asked.outcome.reply); send(reply); return; }
         // What the record adds to the hold (#363), and of it (#378) the CPU time this process spent (the work that
         // grows with the record: read, check, cut, serialize, copy and compare; waiting on the disk is not in it) and
-        // the wall time of each step of the write. Platform diagnostics only, like the hold itself.
-        const started = performance.now();
-        const cpu = process.cpuUsage();
+        // the wall time of each step of the write. Platform diagnostics only, like the hold itself: none of it can
+        // stop the reply (a CPU time that cannot be read is null).
         const timing = {};
+        const started = performance.now();
+        const cpuBefore = cpuMs();
         const recorded = record(at, entry, asked, result, timing);
-        const used = process.cpuUsage(cpu);
+        const cpuAfter = cpuMs();
         deliver.trainerMs = performance.now() - started;
-        deliver.trainerCpuMs = (used.user + used.system) / 1000;
+        deliver.trainerCpuMs = cpuBefore === null || cpuAfter === null || cpuAfter < cpuBefore ? null : cpuAfter - cpuBefore;
         deliver.trainerSteps = timing;
         reply = { grade: publicGrade(result.grade), recorded, solve: progress(entry) };
         asked.outcome = { action, reply: handed(reply) };

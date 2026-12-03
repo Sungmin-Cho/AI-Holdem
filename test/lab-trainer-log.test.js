@@ -1037,6 +1037,62 @@ test('#363 t2: an hour that happens twice (Santiago, 2025-04-05 23:00–24:00): 
   });
 });
 
+// #378: the wall time of each step of a write, a platform diagnostic of the lab service (the lab-gate event).
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const STEPS = ['read', 'build', 'stage', 'look', 'publish'];
+const timedOk = (timing, keys) => { assert.deepEqual(Object.keys(timing), keys); assert.ok(Object.values(timing).every((ms) => Number.isFinite(ms) && ms >= 0), JSON.stringify(timing)); };
+
+test('#378 the steps of a write are timed where they run: the sync in the staging, the rename in the publication, and not the test seams', () => {
+  for (const kind of ['absent', 'good']) {
+    const dir = root();
+    if (kind === 'good') appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z'));
+    const timing = {};
+    const started = performance.now();
+    patched({ fsyncSync: (real) => (fd) => { pause(40); return real(fd); }, renameSync: (real) => (from, to) => { if (isStaging(from)) pause(40); return real(from, to); } },
+      () => appendTrainerRow(dir, row({ at: '2026-12-01T10:01:00.000Z' }), { at: '2026-12-01T10:01:00.000Z', timing, afterRead: () => pause(40), beforePublish: () => pause(40) }));
+    const wall = performance.now() - started;
+    timedOk(timing, STEPS);
+    assert.ok(timing.stage >= 35 && timing.publish >= 35, `${kind}: ${JSON.stringify(timing)}`);
+    // The seams' 80 ms are in the wall time and in no step.
+    assert.ok(wall - Object.values(timing).reduce((sum, ms) => sum + ms, 0) >= 70, `${kind}: ${wall} ms, ${JSON.stringify(timing)}`);
+  }
+  // A corrupt file: keeping it aside is a step of its own.
+  const dir = root();
+  fs.writeFileSync(file(dir), '{"schemaVersion":1,');
+  const timing = {};
+  appendTrainerRow(dir, row(), { at: '2026-12-01T10:00:00.000Z', timing });
+  timedOk(timing, ['read', 'keep', ...STEPS.slice(1)]);
+});
+
+test('#378 a write that fails keeps the time of the steps it began, the failing one included; a timing object that cannot be written changes nothing', () => {
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: [] }));
+  // Refused once read.
+  const later = root();
+  fs.writeFileSync(file(later), newer);
+  let timing = {};
+  assert.throws(() => appendTrainerRow(later, row(), { at: '2026-12-01T10:00:00.000Z', timing }), (error) => error.code === 'TRAINER_NEWER');
+  timedOk(timing, ['read']);
+  // Changed under the last look.
+  const changed = root();
+  appendTrainerRow(changed, row(), at('2026-12-01T10:00:00.000Z'));
+  timing = {};
+  assert.throws(() => appendTrainerRow(changed, row(), { at: '2026-12-01T10:01:00.000Z', timing, beforePublish: () => fs.writeFileSync(file(changed), newer) }),
+    (error) => error.code === 'TRAINER_CHANGED');
+  timedOk(timing, ['read', 'build', 'stage', 'look']);
+  // The sync fails: the staging is the step that failed, and its time is kept.
+  const failing = root();
+  timing = {};
+  assert.throws(() => patched({ fsyncSync: () => () => { pause(20); throw Object.assign(new Error('EIO'), { code: 'EIO' }); } },
+    () => appendTrainerRow(failing, row(), { at: '2026-12-01T10:00:00.000Z', timing })), (error) => error.code === 'EIO');
+  timedOk(timing, ['read', 'build', 'stage']);
+  assert.ok(timing.stage >= 15, JSON.stringify(timing));
+  // A frozen object: the row is written as without it, and a refusal is the refusal.
+  const frozen = root();
+  assert.deepEqual(appendTrainerRow(frozen, row(), { at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }).rows, 1);
+  assert.equal(readTrainerLog(frozen).doc.rows.length, 1);
+  assert.throws(() => appendTrainerRow(later, row(), { at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }), (error) => error.code === 'TRAINER_NEWER');
+});
+
 // ---- the boundary ------------------------------------------------------------------------------------------------------
 
 test('#363 only the lab service reads or writes the record: the module is imported there alone, the file named nowhere else, no ledger knows it', async () => {

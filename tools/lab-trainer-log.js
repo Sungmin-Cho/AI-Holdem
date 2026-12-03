@@ -167,16 +167,21 @@ function lastLook(root, current, limits) {
   }
 }
 
-// Adds the wall time since the last call to `timing[name]`; a call without a name only restarts the count (the test
-// seams are not timed). Nothing is timed without a `timing` object.
+// The wall time of each step of a write, added to `timing[step]` in ms: `start(step)` ends the step in progress and
+// starts another, `stop()` ends it. A step that throws keeps the time it ran (appendTrainerRow stops the clock however
+// it ends). Writing to `timing` never throws into the write. Nothing is timed without a `timing` object.
 function stopwatch(timing) {
-  if (!timing) return () => {};
-  let last = performance.now();
-  return (name) => {
-    const now = performance.now();
-    if (name) timing[name] = (timing[name] ?? 0) + now - last;
-    last = now;
+  if (!timing) return { start() {}, stop() {} };
+  let step = null;
+  let since = 0;
+  const stop = () => {
+    if (step !== null) {
+      const ms = performance.now() - since;
+      try { timing[step] = (timing[step] ?? 0) + ms; } catch { /* a diagnostic never changes the record */ }
+    }
+    step = null;
   };
+  return { start(name) { stop(); step = name; since = performance.now(); }, stop };
 }
 
 /**
@@ -193,39 +198,45 @@ function stopwatch(timing) {
  * can do that can write the record itself. The checks fail closed where they see such a thing.) Throws with a code
  * when the row is not recorded; returns what the file now holds (the row is in it). `afterRead` and `beforePublish`
  * are test seams: called once the file has been read, and once the new bytes are staged. `timing`, when given, is an
- * object the wall time of each step is added to, in ms, as far as the write got (a platform diagnostic, #378; nothing
- * the record does depends on it): `read` (the file read and checked), `keep` (a corrupt file kept aside), `build`
- * (cut and serialized), `stage` (staged, synced and read back), `look` (the last look) and `publish` (the rename).
+ * object the wall time of each step is added to, in ms (a platform diagnostic, #378; nothing the record does depends on
+ * it): `read` (the file read and checked), `keep` (a corrupt file kept aside), `build` (cut and serialized), `stage`
+ * (the staged file made, written, synced and read back), `look` (the last look) and `publish` (the staged file looked
+ * at once more, renamed into place and closed). A write that fails has the steps it began, the failing one included;
+ * the test seams run between steps and are not timed.
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish, timing } = {}) {
+export function appendTrainerRow(root, row, { timing, ...options } = {}) {
+  const clock = stopwatch(timing);
+  try { return appendRow(root, row, options, clock); } finally { clock.stop(); }
+}
+function appendRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish }, clock) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
-  const step = stopwatch(timing);
+  clock.start('read');
   const current = readRaw(root, limits);
-  step('read');
+  clock.stop();
   afterRead?.();
-  step();
   let doc;
   if (current.status === 'ok') doc = current.doc;
   else if (current.status === 'absent') doc = fresh(at);
   else if (current.status === 'corrupt') {
     const preservedAs = `lab-trainer.corrupt-${at.replace(/[:.]/g, '-')}.json`;
+    clock.start('keep');
     try { writeContained(root, [preservedAs], current.bytes, { mode: 'create' }); } catch (error) {
       throw coded('TRAINER_PRESERVE_FAILED', 'the record is damaged and could not be kept aside', error);
     }
-    step('keep');
     doc = fresh(at);
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
+  clock.start('build');
   const next = bounded(doc, row, limits);
-  step('build');
+  clock.start('stage');
   writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
-    step('stage');
+    clock.stop();
     beforePublish?.();
-    step();
+    clock.start('look');
     lastLook(root, current, limits);
-    step('look');
+    clock.start('publish');
   } });
-  step('publish');
+  clock.stop();
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
 }
 
