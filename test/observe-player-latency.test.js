@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   OBSERVATION_CRITERIA,
+  OBSERVATION_LIMITS,
   checkTargets,
   claimTargets,
   createActionPost,
@@ -296,9 +297,10 @@ test('action post: the deadline and a cancel end the request and the body read t
   const nativeClearTimeout = globalThis.clearTimeout;
   const budgets = new Set();
   let budgetsSeen = 0;
+  let lastBudgetMs = null;
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...rest) => {
     const handle = nativeSetTimeout(callback, ms, ...rest);
-    if (callback?.name === 'expireNetworkBudget') { budgets.add(handle); budgetsSeen += 1; }
+    if (callback?.name === 'expireNetworkBudget') { budgets.add(handle); budgetsSeen += 1; lastBudgetMs = ms; }
     return handle;
   });
   let onRelease = null;
@@ -504,6 +506,28 @@ test('action post: the deadline and a cancel end the request and the body read t
   assert.deepEqual(sentInit.headers, { 'content-type': 'application/json' }, 'no header carries the token');
   assert.equal(sentInit.body, '{"x":1}');
   assert.equal(sentInit.redirect, 'error', 'redirects are refused');
+  assert.equal(lastBudgetMs, OBSERVATION_LIMITS.requestTimeoutMs, 'the default deadline is the observation limit');
+  // A completed response whose body is not JSON (empty, or anything else) is that status with a null body, not a failure.
+  for (const text of ['', 'not json']) {
+    assert.deepEqual(await createActionPost({ fetchImpl: async () => ({ status: 200, text: async () => text }) })(access, '{}'),
+      { status: 200, body: null }, `a body of ${JSON.stringify(text)} parses to null`);
+  }
+  // If combining the signals fails while the cancel is live, the call ends with that failure (after letting any abort
+  // dispatch finish), sends nothing and releases its deadline.
+  const combineFailure = new Error('cannot combine');
+  const combine = t.mock.method(AbortSignal, 'any', () => { throw combineFailure; });
+  let sentWhenUncombined = 0;
+  const uncombined = await outcomeWithin(createActionPost({ fetchImpl: async () => { sentWhenUncombined += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 60_000, cancel: new AbortController().signal })(access, '{}'), 1500);
+  combine.mock.restore();
+  assert.equal(uncombined.error, combineFailure, `a failure to combine with a live cancel is that failure (${how(uncombined)})`);
+  assert.equal(sentWhenUncombined, 0, 'and nothing is sent');
+  // A deadline the budget does not accept is refused before anything is sent or timed.
+  let sentWithBadBudget = 0;
+  const timedBeforeBadBudget = budgetsSeen;
+  const badBudget = await outcomeWithin(createActionPost({ fetchImpl: async () => { sentWithBadBudget += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 1.5 })(access, '{}'), 1500);
+  assert.equal(badBudget.error?.name, 'RangeError', `a fractional deadline is refused (${how(badBudget)})`);
+  assert.equal(sentWithBadBudget, 0, 'and nothing is sent');
+  assert.equal(budgetsSeen, timedBeforeBadBudget, 'and no deadline timer is started');
   // A falsy cancel is no cancel, as before.
   assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
     { status: 409, body: { code: 'STALE_DECISION' } });
