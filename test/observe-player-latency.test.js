@@ -420,9 +420,15 @@ test('action post: the deadline and a cancel end the request and the body read t
   assert.ok(reads > 0, 'some body reads began before the stop');
   assert.equal(readsAfterStop, 0, 'no body read begins once the stop has fired');
   // A truthy cancel that is not an AbortSignal is refused before anything is sent or timed, whatever it looks like
-  // (some Node versions' AbortSignal.any accept a lookalike object).
-  for (const notSignal of [true, { aborted: true, reason: 'x' }, { aborted: false }]) {
-    const label = JSON.stringify(notSignal);
+  // (some Node versions' AbortSignal.any accept a lookalike object; instanceof accepts one given the signal prototype).
+  const notSignals = [
+    ['true', true],
+    ['an aborted lookalike', { aborted: true, reason: 'x' }],
+    ['a live lookalike', { aborted: false }],
+    ['an aborted lookalike with the signal prototype', Object.setPrototypeOf({ aborted: true, reason: 'x' }, AbortSignal.prototype)],
+    ['a live lookalike with the signal prototype', Object.setPrototypeOf({ aborted: false }, AbortSignal.prototype)],
+  ];
+  for (const [label, notSignal] of notSignals) {
     const sentBefore = answeredSignals.length;
     const timedBefore = budgetsSeen;
     const refused = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: notSignal })(access, '{}'), 1500);

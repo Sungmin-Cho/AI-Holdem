@@ -444,6 +444,10 @@ export function createSeatDriver({ now = Date.now, attempts = OBSERVATION_LIMITS
   };
 }
 
+// `AbortSignal`의 브랜드 검사 겸 상태 판독 — 진짜 신호가 아니면 TypeError(ERR_INVALID_THIS).
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason').get;
+
 /**
  * relay `/api/action`에 본문을 보낸다. 재지정(redirect)은 따르지 않는다.
  * deadline(`requestTimeoutMs`)과 취소(`cancel`)는 요청과 응답 본문 읽기를 **직접** 끝낸다(#374). 결과를 정하는 것은 신호 하나다:
@@ -456,14 +460,15 @@ export function createSeatDriver({ now = Date.now, attempts = OBSERVATION_LIMITS
  * - 이미 취소됐으면 예산도 fetch도 시작하지 않는다.
  * Windows Node 22 CI에서 헤더 뒤 멈춘 본문 읽기가 신호만으로는 약 300초 뒤에야 끝났다. 원인은 확인하지 않았다.
  * `requestTimeoutMs`는 `boundedNetworkCall`이 받는 정수 ms(0 ~ 2^31−1)다. 거짓 값의 `cancel`은 취소 없음이고, 참 값이면서
- * `AbortSignal`이 아니면 아무것도 보내지 않고 TypeError로 거부한다(`AbortSignal.any`의 검증은 Node 버전마다 달라 거기에 맡기지 않는다).
+ * 진짜 `AbortSignal`이 아니면 아무것도 보내지 않고 TypeError로 거부한다. 판별은 `AbortSignal.prototype`의 `aborted` getter가 하는
+ * 플랫폼의 브랜드 검사다 — `instanceof`는 원형을 바꾼 객체에, `AbortSignal.any`의 검증은 Node 버전(20·22)에 따라 속는다.
  * 한계: abort가 닿지 않은 요청의 소켓은 상대가 닫을 때까지 남을 수 있다. 호출은 그것을 기다리지 않는다.
  */
 export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVATION_LIMITS.requestTimeoutMs, cancel = null } = {}) {
   const stop = cancel || null;
   return async ({ port, sessionToken }, body) => {
-    if (stop && !(stop instanceof AbortSignal)) throw new TypeError('cancel must be an AbortSignal');
-    if (stop?.aborted) throw stop.reason;
+    // 진짜 신호가 아니면 getter가 TypeError(ERR_INVALID_THIS)를 던진다 — 예산도 전송도 시작하기 전이다.
+    if (stop && signalAborted.call(stop)) throw signalReason.call(stop);
     const call = boundedNetworkCall(requestTimeoutMs);
     let signal = call.signal;
     let onEnd = null;
