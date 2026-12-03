@@ -259,7 +259,10 @@ export async function runLobbyJourney(outDir) {
       // extend it. Whichever engine call reads the damage first (the fold's step, or a recovery
       // read after a relay fault) is the error this step needs. On a timeout, name the branch a
       // recurrence took: what the presses did, what the table showed last (with the count of
-      // action POSTs), and whether the damage is still on disk.
+      // action POSTs), and whether the damage is still on disk. The manager's state decides the
+      // step, not the browser: a drive whose evaluation fails is recorded as the last observation
+      // and the loop keeps polling, so a browser hiccup after the fold went out cannot fail a
+      // fault that has succeeded.
       const presses=[];let last=null,foldAt=null;
       for (const started=Date.now(); !(app.manager.snapshot().state==='error' && !app.manager.snapshot().pendingRequestId);) {
         if (Date.now()>(foldAt??started)+20000) {
@@ -268,14 +271,20 @@ export async function runLobbyJourney(outDir) {
           throw new Error(`journey state timeout ${app.manager.snapshot().state}; engine-fault presses ${JSON.stringify(presses)} last ${last}, damage ${damage}`);
         }
         if (app.manager.snapshot().state==='playing') {
-          last=await evaluate(FOLD_DRIVE);
-          const {did}=JSON.parse(last);
-          if (did && presses.length<6) presses.push(last);
-          if (did==='fold') foldAt??=Date.now();
+          let drove=null;
+          try {drove=await evaluate(FOLD_DRIVE);} catch (error) {last=`evaluation failed: ${String(error?.message).slice(0,200)}`;}
+          if (drove!==null) {
+            last=drove;
+            const {did}=JSON.parse(drove);
+            if (did && presses.length<6) presses.push(drove);
+            if (did==='fold') foldAt??=Date.now();
+          }
         }
         await new Promise((r)=>setTimeout(r,100));
       }
-      await evaluate("document.querySelector('#table').contentWindow.__faultRestore?.()");
+      // Best effort: the wrapper only counts POSTs and passes every call through, so a table
+      // that keeps it changes nothing for the later steps.
+      await evaluate("document.querySelector('#table').contentWindow.__faultRestore?.()").catch(()=>{});
       // The error is the engine's: every engine command on seats: null answers code ERROR, which
       // the manager reports as both error and errorDetail.run. A relay fault that ends the run
       // reports its own code, and an uncoded exception reaches error as SESSION_FAILED.
