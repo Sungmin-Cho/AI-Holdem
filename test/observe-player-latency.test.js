@@ -3,7 +3,7 @@
 // 실제 실행과 SIGTERM 정지 계약은 POSIX 전용이라 가짜 loop를 띄우는 시험은 Windows에서 건너뛴다(러너도 Windows --live를 거부한다).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -209,20 +209,27 @@ async function relay(t, handler) {
 }
 
 test('action post: a deadline bounds a silent relay and a stalled body; cancel ends it at once; redirects are not followed', async (t) => {
+  // Each failure says how long the call took and how it ended, so a slow platform run (#374) can be told apart at a glance.
+  const timed = async (pending) => {
+    const started = Date.now();
+    const error = await pending.then(() => null, (failure) => failure);
+    const elapsedMs = Date.now() - started;
+    return { error, elapsedMs, note: `${error ? `${error.name}: ${error.message}` : 'resolved'} after ${elapsedMs} ms` };
+  };
   const silent = await relay(t, () => {});
   const post = createActionPost({ requestTimeoutMs: 150 });
-  let started = Date.now();
-  await assert.rejects(post({ port: silent.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(Date.now() - started < 1500, 'bounded by the request deadline');
+  let ended = await timed(post({ port: silent.port, sessionToken: 'tok' }, '{}'));
+  assert.ok(ended.error, `a silent relay is refused (${ended.note})`);
+  assert.ok(ended.elapsedMs < 1500, `bounded by the request deadline (${ended.note})`);
   const stalled = await relay(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"ok":'); });
-  started = Date.now();
-  await assert.rejects(post({ port: stalled.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(Date.now() - started < 1500, 'the body read shares the deadline');
+  ended = await timed(post({ port: stalled.port, sessionToken: 'tok' }, '{}'));
+  assert.ok(ended.error, `a stalled body is refused (${ended.note})`);
+  assert.ok(ended.elapsedMs < 1500, `the body read shares the deadline (${ended.note})`);
   const cancel = new AbortController();
   setTimeout(() => cancel.abort(), 50);
-  started = Date.now();
-  await assert.rejects(createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal })({ port: silent.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(Date.now() - started < 1500);
+  ended = await timed(createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal })({ port: silent.port, sessionToken: 'tok' }, '{}'));
+  assert.ok(ended.error, `a cancelled send is refused (${ended.note})`);
+  assert.ok(ended.elapsedMs < 1500, `a cancel ends it at once (${ended.note})`);
   const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${silent.port}/elsewhere` }); res.end(); });
   const before = silent.seen.length;
   await assert.rejects(post({ port: moved.port, sessionToken: 'tok' }, '{}'));
@@ -230,6 +237,60 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   const ok = await relay(t, (req, res) => { res.writeHead(409, { 'content-type': 'application/json' }); res.end('{"code":"STALE_DECISION"}'); });
   assert.deepEqual(await post({ port: ok.port, sessionToken: 'a b' }, '{"x":1}'), { status: 409, body: { code: 'STALE_DECISION' } });
   assert.equal(ok.seen[0].url, '/api/action?token=a%20b');
+});
+
+// #374: settles `pending` or gives up at `ms`, leaving no timer of its own behind.
+async function outcomeWithin(pending, ms) {
+  const started = Date.now();
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, ms, { late: true }); });
+  try {
+    const outcome = await Promise.race([pending.then((value) => ({ value }), (error) => ({ error })), late]);
+    return { ...outcome, elapsedMs: Date.now() - started };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('action post: the deadline and a cancel end the request and the body read themselves, even when the response ignores the abort (#374)', async () => {
+  const never = () => new Promise(() => {});
+  const signals = [];
+  // A response whose body read never ends and never looks at the request signal: a stalled body
+  // the abort does not reach. A request stage that never settles stands for the same thing one step earlier.
+  const stalled = (stage) => async (url, init) => {
+    signals.push(init.signal);
+    return stage === 'request' ? never() : { status: 200, text: never };
+  };
+  const access = { port: 1, sessionToken: 'tok' };
+  const timers = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  const describe = (outcome) => `${outcome.late ? 'still pending' : outcome.error?.name ?? 'resolved'} after ${outcome.elapsedMs} ms`;
+
+  for (const stage of ['body', 'request']) {
+    const outcome = await outcomeWithin(createActionPost({ fetchImpl: stalled(stage), requestTimeoutMs: 150 })(access, '{}'), 1500);
+    assert.equal(outcome.error?.name, 'TimeoutError', `a stalled ${stage} ends at the deadline (${describe(outcome)})`);
+    assert.equal(signals.at(-1).aborted, true, `the ${stage} request is told to stop at the deadline`);
+  }
+
+  const cancel = new AbortController();
+  const before = timers();
+  setTimeout(() => cancel.abort(), 50);
+  const cancelled = await outcomeWithin(createActionPost({ fetchImpl: stalled('body'), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
+  assert.equal(cancelled.error?.name, 'AbortError', `a cancel ends a stalled body read at once (${describe(cancelled)})`);
+  assert.equal(signals.at(-1).aborted, true, 'the cancelled request is told to stop');
+  assert.equal(timers(), before, 'the 60 s deadline timer does not outlive the cancelled call');
+  const already = await outcomeWithin(createActionPost({ fetchImpl: stalled('request'), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
+  assert.equal(already.error?.name, 'AbortError', `a cancel that came first ends the call at once (${describe(already)})`);
+
+  // The runner's cancel signal lives for the whole run: no call may leave a listener on it.
+  const live = new AbortController();
+  const answered = async () => ({ status: 409, text: async () => '{"code":"STALE_DECISION"}' });
+  for (let i = 0; i < 12; i += 1) {
+    assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: live.signal })(access, '{}'),
+      { status: 409, body: { code: 'STALE_DECISION' } });
+  }
+  const timedOut = await outcomeWithin(createActionPost({ fetchImpl: stalled('body'), requestTimeoutMs: 150, cancel: live.signal })(access, '{}'), 1500);
+  assert.equal(timedOut.error?.name, 'TimeoutError', describe(timedOut));
+  assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
 });
 
 test('relay guard: every send re-proves lock, loop state, listener and identity; a change during the listener probe refuses', async (t) => {
