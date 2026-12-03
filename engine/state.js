@@ -931,8 +931,9 @@ function releaseMutex(dir, mine, hooks) {
 // process.chdir. A move in the middle of a release can make it remove what the new path names. After a move made
 // before the release, the timer or a take-back looks, what they do under the old record reaches only the object the
 // new path names. Where that path can be looked at, another lock, or none, is left alone (identities, which this
-// module takes to be unique) and the record forgotten (where a component of it is now a file, the release throws
-// ENOTDIR instead and the timer keeps the record until it parks it); the lock in the old directory stays this
+// module takes to be unique) and the record forgotten (where a component of it is now a file and the lookup answers
+// ENOTDIR, the release throws that instead and the timer keeps the record until it parks it; Windows may answer
+// ENOENT, which reads as none); the lock in the old directory stays this
 // process's until it exits, then is a dead owner's to reclaim. A take-back that forgets the record goes on as an ordinary acquire of the new path. withMutation saves the
 // state file under the new directory. Anchoring the paths once was weighed and not done: it changes how every
 // relative caller's path is looked up (a working directory whose name is not valid UTF-8, a search permission taken
