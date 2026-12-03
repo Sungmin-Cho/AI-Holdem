@@ -394,6 +394,23 @@ test('action post: the deadline and a cancel end the request and the body read t
     assert.ok('error' in failed && failed.error === failure, `a ${where} that fails on its own with ${String(failure)} rejects with it (${how(failed)})`);
     assert.equal(getEventListeners(failedSignal, 'abort').length, 0, `no listener is left after the ${where} failure`);
   }
+  // While a call is in flight, its listener sits on the signal it made, never on the run-long one.
+  for (const stage of ['request', 'body']) {
+    let entered = null;
+    const entering = new Promise((resolve) => { entered = resolve; });
+    let inFlight = null;
+    const hanging = (url, init) => {
+      inFlight = init.signal;
+      if (stage === 'request') { entered(); return never(); }
+      return Promise.resolve({ status: 200, text: () => { entered(); return never(); } });
+    };
+    const pendingCall = outcomeWithin(createActionPost({ fetchImpl: hanging, requestTimeoutMs: 150, cancel: live.signal })(access, '{}'), 1500);
+    await entering;
+    assert.equal(getEventListeners(live.signal, 'abort').length, 0, `no listener sits on the run-long cancel signal during the ${stage} stage`);
+    assert.equal(getEventListeners(inFlight, 'abort').length, 1, `the call listens on its own signal during the ${stage} stage`);
+    const ended = await pendingCall;
+    assert.equal(ended.error?.name, 'TimeoutError', `the in-flight ${stage} stage then ends at its deadline (${how(ended)})`);
+  }
   assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
   assert.ok(answeredSignals.length === 12 && answeredSignals.every((signal) => getEventListeners(signal, 'abort').length === 0),
     'nor on the signal each call made (a listener would keep it alive)');
