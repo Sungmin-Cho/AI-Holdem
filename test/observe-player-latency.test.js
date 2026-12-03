@@ -382,6 +382,21 @@ test('action post: the deadline and a cancel end the request and the body read t
     }
   }
   assert.ok(decided.stopped > 0 && decided.answered > 0, `both sides of the release were exercised (${JSON.stringify(decided)})`);
+  // No stage starts once the stop has fired: a stop landing 0-8 hops after the headers never sees a body read begin.
+  let reads = 0;
+  let readsAfterStop = 0;
+  for (let hops = 0; hops <= 8; hops += 1) {
+    const own = new AbortController();
+    const fetchImpl = () => {
+      let chain = Promise.resolve();
+      for (let i = 0; i < hops; i += 1) chain = chain.then();
+      chain.then(() => own.abort(reason));
+      return Promise.resolve({ status: 200, text: async () => { reads += 1; if (own.signal.aborted) readsAfterStop += 1; return '{}'; } });
+    };
+    await outcomeWithin(createActionPost({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+  }
+  assert.ok(reads > 0, 'some body reads began before the stop');
+  assert.equal(readsAfterStop, 0, 'no body read begins once the stop has fired');
   // A falsy cancel is no cancel, as before.
   assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
     { status: 409, body: { code: 'STALE_DECISION' } });
