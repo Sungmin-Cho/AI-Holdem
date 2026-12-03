@@ -922,11 +922,12 @@ function within(promise, ms, what) {
 }
 
 // #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might) and
-// says so; once the test writes `go` it holds the file HOLD_MS more, then lets go and exits on its own (without `go`
-// within GATE_MS it lets go at once). The countdown waits for `go` because registering the holder runs a synchronous
-// identity probe on Windows (another PowerShell) that can take seconds, and the hold must not run out before the test
-// is ready. The waiter is this process (the acquire is synchronous, so nothing here needs to run while it waits). The
-// lock code's own refused opens are counted by wrapping fs.openSync for that file.
+// says so (or, if it cannot open it, exits 2 without saying so); once `go` exists it holds the file HOLD_MS more, then
+// lets go and exits on its own (without `go` within GATE_MS it lets go at once). The waiter is this process (the
+// acquire is synchronous, so nothing here needs to run while it waits). The lock code's own refused opens of the pid
+// file are recorded by wrapping fs.openSync, and the waiting attempt's first one writes `go`: the countdown starts
+// only once the refusal the test is about has been met, so neither the holder's registration (a synchronous identity
+// probe on Windows, another PowerShell, that can take seconds) nor a pause of this process can use up the hold first.
 test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holding it without sharing reads waits and reclaims the lock once it is let go; one that tries once fails EBUSY', async (t) => {
   if (process.platform !== 'win32') { t.skip('Windows sharing modes'); return; }
   const root = createOwnedTempDir('holdem-mutex-read-refused');
@@ -937,7 +938,8 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
   const HOLD_MS = 8000;
   const GATE_MS = 60_000;
   const quoted = (file) => file.replace(/'/g, "''");
-  const script = `$f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None'); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
+  const script = `try { $f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
+    + `[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
     + `$until = (Get-Date).AddMilliseconds(${GATE_MS}); `
     + `while (-not (Test-Path -LiteralPath '${quoted(go)}') -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 20 }; `
     + `if (Test-Path -LiteralPath '${quoted(go)}') { Start-Sleep -Milliseconds ${HOLD_MS} }; $f.Close(); [Console]::Out.WriteLine('closed')`;
@@ -948,8 +950,9 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
   const closed = new Promise((resolve) => { holder.on('close', (code) => resolve(code)); });
   const held = new Promise((resolve, reject) => {
     holder.on('error', (error) => { launchError = error; reject(error); });
-    holder.stdout.on('data', (chunk) => { out += chunk; if (out.includes('held')) resolve(); });
-    holder.stderr.on('data', (chunk) => { err += chunk; });
+    // A launch that fails for want of descriptors (EMFILE) has no output streams; its `error` is what the test reports.
+    holder.stdout?.on('data', (chunk) => { out += chunk; if (out.includes('held')) resolve(); });
+    holder.stderr?.on('data', (chunk) => { err += chunk; });
     closed.then((code) => reject(launchError ?? new Error(`the holder ended (${code}) before it held the pid file: ${out.trim()} ${err}`)));
   });
   held.catch(() => {}); // awaited below
@@ -958,28 +961,33 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     await within(held, 30_000, 'the holder to hold the pid file');
     // The premise: Node's own open of the file is refused with EBUSY while the program holds it.
     assert.throws(() => fs.readFileSync(pidFile), { code: 'EBUSY' });
-    fs.writeFileSync(go, ''); // the holder's countdown starts now
     const refusals = [];
+    let waiting = false, started = false;
     const open = fs.openSync;
     fs.openSync = (file, ...rest) => {
       try { return open(file, ...rest); }
       catch (error) {
-        if (error.code === 'EBUSY' && path.resolve(String(file)) === path.resolve(pidFile)) refusals.push(error);
+        if (error.code === 'EBUSY' && path.resolve(String(file)) === path.resolve(pidFile)) {
+          refusals.push(error);
+          if (waiting && !started) { started = true; fs.closeSync(open(go, 'w')); } // the holder's countdown starts now
+        }
         throw error;
       }
     };
-    const attempt = (timeoutMs) => withNamedLock(root, NAME, ownPid(root), { timeoutMs, retryMs: 20 }).catch((error) => `failed ${error.code ?? error.message}`);
     let once, waited, refusedOnce;
     try {
-      once = await attempt(0);
+      // Trying once: it must fail with the refusal it met, without entering.
+      once = await withNamedLock(root, NAME, () => { throw new Error('entered without the lock'); }, { timeoutMs: 0, retryMs: 20 })
+        .then(() => 'returned', (error) => error);
       refusedOnce = refusals.length;
-      waited = await attempt(15_000);
+      waiting = true;
+      waited = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 15_000, retryMs: 20 }).catch((error) => `failed ${error.code ?? error.message}`);
     } finally {
       fs.openSync = open;
     }
-    t.diagnostic(`node ${process.versions.node}: once ${once}; waiting ${waited} after ${refusals.length - refusedOnce} refused opens`);
-    assert.equal(once, 'failed EBUSY');
+    t.diagnostic(`node ${process.versions.node}: once ${once?.code ?? once?.message ?? once}; waiting ${waited} after ${refusals.length - refusedOnce} refused opens`);
     assert.ok(refusedOnce >= 1, 'the attempt that tries once did not meet the refusal');
+    assert.equal(once, refusals[refusedOnce - 1], 'the attempt that tries once did not fail with the refusal it met');
     assert.equal(waited, String(process.pid), 'the waiting attempt did not hold the lock it entered');
     assert.ok(refusals.length > refusedOnce, 'the waiting attempt never met the refusal');
     assert.equal(await within(closed, 30_000, 'the holder to exit'), 0, err);
