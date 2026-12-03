@@ -153,6 +153,8 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     assert.ok(Date.parse(last.at) >= started - 1000 && Date.parse(last.at) <= ended + 1000);
     const event = events.at(-1);
     assert.ok([event.heldMs, event.proofMs, event.trainerMs, event.trainerCpuMs].every(duration), JSON.stringify(event));
+    // The hold is the gate's interval, from the lock taken: the proof and the record are within it (each value rounded).
+    assert.ok(event.heldMs + 2 >= event.proofMs + event.trainerMs, JSON.stringify(event));
     assert.ok(event.trainerSteps && typeof event.trainerSteps === 'object', JSON.stringify(event));
     assert.deepEqual(Object.keys(event.trainerSteps), steps, JSON.stringify(event));
     assert.ok(Object.values(event.trainerSteps).every(duration), JSON.stringify(event));

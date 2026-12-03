@@ -169,15 +169,33 @@ function lastLook(root, current, limits) {
 
 // The wall time of each step of a write, added to `steps[step]` in ms (an object of the write's own): `start(step)`
 // ends the step in progress and starts another, `stop()` ends it. A step that throws keeps the time it ran
-// (appendTrainerRow stops the clock however the write ends).
+// (appendTrainerRow stops the clock however the write ends). A clock that cannot be read never throws into the write:
+// it stops for good, and the write reports no step at all (`failed`).
 function stopwatch(steps) {
   let step = null;
   let since = 0;
+  let failed = false;
+  const now = () => {
+    if (failed) return null;
+    try {
+      const ms = performance.now();
+      if (Number.isFinite(ms)) return ms;
+    } catch { /* below */ }
+    failed = true;
+    return null;
+  };
   const stop = () => {
-    if (step !== null) steps[step] = (steps[step] ?? 0) + performance.now() - since;
+    if (step !== null) {
+      const ms = now();
+      if (ms !== null) steps[step] = (steps[step] ?? 0) + ms - since;
+    }
     step = null;
   };
-  return { start(name) { stop(); step = name; since = performance.now(); }, stop };
+  return {
+    start(name) { stop(); const ms = now(); if (ms !== null) { step = name; since = ms; } },
+    stop,
+    failed: () => failed,
+  };
 }
 // The step times, handed to the caller's `timing` once the write is over: nothing of it is read or written before,
 // and a `timing` that cannot be read or written, or that is the row or the options themselves, gets nothing.
@@ -217,7 +235,7 @@ export function appendTrainerRow(root, row, options = {}) {
   const clock = stopwatch(steps);
   try { return appendRow(root, row, { at, limits, afterRead, beforePublish }, clock); } finally {
     clock.stop();
-    report(options, row, steps);
+    if (!clock.failed()) report(options, row, steps);
   }
 }
 function appendRow(root, row, { at, limits, afterRead, beforePublish }, clock) {

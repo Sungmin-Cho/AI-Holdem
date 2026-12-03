@@ -1111,6 +1111,47 @@ test('#378 a write that fails keeps the time of the steps it began, the failing 
   assert.equal(readTrainerLog(self).doc.rows.length, 2);
 });
 
+test('#378 a clock that cannot be read, at any step of a write, changes neither the write nor its refusal: the write reports no step', () => {
+  const real = performance.now.bind(performance);
+  // The clock reads of one write, counted; then every one of them made to fail in turn (and every one after it).
+  const reads = (run) => {
+    let calls = 0;
+    performance.now = () => { calls += 1; return real(); };
+    try { run(); } catch { /* counted */ } finally { delete performance.now; }
+    return calls;
+  };
+  const failingFrom = (from, run) => {
+    let calls = 0;
+    performance.now = () => { calls += 1; if (calls >= from) throw new Error('no clock'); return real(); };
+    try { return run(); } finally { delete performance.now; }
+  };
+  const newer = Buffer.from(JSON.stringify({ schemaVersion: 2, kind: 'lab-trainer', rows: [] }));
+  const later = root();
+  fs.writeFileSync(file(later), newer);
+  const cases = {
+    written: { make: () => { const dir = root(); appendTrainerRow(dir, row(), at('2026-12-01T10:00:00.000Z')); return dir; }, at: '2026-12-01T10:01:00.000Z' },
+    newer: { make: () => later, at: '2026-12-01T10:00:00.000Z' },
+  };
+  for (const [name, { make, at: when }] of Object.entries(cases)) {
+    const target = make();
+    const count = reads(() => appendTrainerRow(target, row({ at: when }), { at: when, timing: {} }));
+    assert.ok(count >= (name === 'written' ? 10 : 2), `${name}: ${count} clock reads`);
+    for (let from = 1; from <= count; from += 1) {
+      const dir = make();
+      const timing = {};
+      if (name === 'newer') {
+        assert.throws(() => failingFrom(from, () => appendTrainerRow(dir, row({ at: when }), { at: when, timing })), (error) => error.code === 'TRAINER_NEWER', `read ${from}`);
+        assert.ok(fs.readFileSync(file(dir)).equals(newer));
+      } else {
+        // The last read is the one right after the publication.
+        assert.equal(failingFrom(from, () => appendTrainerRow(dir, row({ at: when }), { at: when, timing })).rows, 2, `read ${from}`);
+        assert.equal(readTrainerLog(dir).doc.rows.length, 2, `read ${from}`);
+      }
+      assert.deepEqual(timing, {}, `${name}, read ${from}: no step at all`);
+    }
+  }
+});
+
 test('#378 the options of a write are read as they were: inherited or not enumerable, and nothing else of the object', () => {
   // Inherited.
   const inherited = root();
