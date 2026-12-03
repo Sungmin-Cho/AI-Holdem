@@ -11,11 +11,11 @@ export const requiredJourneyChecks=['jev-selection','soft-cancel','retry-no-fres
 export async function runJevJourney(outDir){
  const workspace=createBrowserWorkspace(),root=workspace.root,userStore=path.resolve('game'),before=hashTree(userStore),checks=[];
  const session=`jev-recovery-${randomUUID()}`,originalFetch=globalThis.fetch,originalKey=process.env.TYPESAFE_API_KEY;let app,failure,calls=0;
- // Milliseconds since the journey started, per browser command and cancel step: the evidence that
- // places a failed cancel (result.json, and the cancel assertions' messages).
- const started=Date.now(),timeline=[],mark=(event,detail={})=>timeline.push({ms:Date.now()-started,event,...detail});
+ // Milliseconds since the journey started (monotonic), per browser command and cancel step, and the
+ // state at a failure: the evidence that places a failed cancel (result.json, the cancel assertion).
+ const started=performance.now(),since=at=>Math.round(performance.now()-at),timeline=[],mark=(event,detail={})=>timeline.push({ms:since(started),event,...detail});
  fs.mkdirSync(outDir,{recursive:true});
- const browser=async args=>{const at=Date.now(),r=await runOwnedCommand('npx',['--yes','--prefer-offline','agent-browser@0.36.0','--session',session,'--json',...args],{timeoutMs:45000});mark('browser',{cmd:args[0],...(args[0]==='click'?{target:args[1]}:{}),tookMs:Date.now()-at,exitCode:r.exitCode});assert.equal(r.exitCode,0,`browser ${args[0]} failed`);const d=JSON.parse(r.stdout);assert.notEqual(d.success,false);return d.data;};
+ const browser=async args=>{const at=performance.now(),r=await runOwnedCommand('npx',['--yes','--prefer-offline','agent-browser@0.36.0','--session',session,'--json',...args],{timeoutMs:45000});mark('browser',{cmd:args[0],...(args[0]==='click'?{target:args[1]}:{}),tookMs:since(at),exitCode:r.exitCode});assert.equal(r.exitCode,0,`browser ${args[0]} failed`);const d=JSON.parse(r.stdout);assert.notEqual(d.success,false);return d.data;};
  const evaluate=async expr=>{const d=await browser(['eval',expr]);return d?.result??d;};
  const wait=async(fn,label)=>{const end=Date.now()+20000;while(Date.now()<end){if(await fn())return;await new Promise(r=>setTimeout(r,80));}throw new Error(`JEV recovery browser timeout: ${label}`);};
  // agent-browser 0.36 clicks a CSS selector without waiting for it to show: a hidden element's empty
@@ -27,6 +27,7 @@ export async function runJevJourney(outDir){
  // The check is the user's cancel; the decision's hard deadline is kept well clear of it, so a slow
  // runner cannot turn the cancel into JEV_TIMEOUT. No step of this journey waits for that deadline.
  const hardMs=60000;
+ // Evidence only: the record's startedAt is wall-clock while the loop's deadline timer is monotonic.
  const deadlineLeftMs=()=>{const p=app.manager.session?.loop?.pendingDecision;return p?.startedAt&&Number.isFinite(p.budget?.hardMs)?Date.parse(p.startedAt)+p.budget.hardMs-Date.now():null;};
  process.env.TYPESAFE_API_KEY='synthetic-browser-test';
  globalThis.fetch=async(url,options)=>{
@@ -44,9 +45,7 @@ export async function runJevJourney(outDir){
   await evaluate("window.__jevDriver=setInterval(()=>{const d=document.querySelector('#table')?.contentDocument;const b=d?.getElementById('btn-call');const c=d?.getElementById('btn-check');for(const x of [c,b])if(x&&!x.disabled&&!x.hidden&&x.getClientRects().length){x.click();break;}},100)");
   await wait(()=>app.manager.snapshot().pendingDecision?.softWait&&calls===1,'soft wait');mark('soft-wait',{deadlineLeftMs:deadlineLeftMs()});await evaluate('clearInterval(window.__jevDriver)');await browser(['snapshot','-i']);
   await wait(()=>shown('#interrupt-decision'),'#interrupt-decision shown');
-  const leftAtClick=deadlineLeftMs();mark('cancel-click',{deadlineLeftMs:leftAtClick});
-  assert.ok(leftAtClick>=5000,`cancel click too close to the decision deadline: ${JSON.stringify(timeline)}`);
-  await browser(['click','#interrupt-decision']);
+  mark('cancel-click',{deadlineLeftMs:deadlineLeftMs()});await browser(['click','#interrupt-decision']);
   await wait(()=>app.manager.snapshot().state==='paused','paused after cancel');mark('paused',{code:app.manager.snapshot().pendingDecision?.code});
   assert.equal(app.manager.snapshot().pendingDecision.code,'INTERRUPTED',`cancel did not end the decision: ${JSON.stringify(timeline)}`);checks.push('soft-cancel');await wait(()=>evaluate("document.querySelector('#status').textContent.includes('일시정지')"),'paused status');await browser(['snapshot','-i']);await click('#menu');
   assert.equal(await evaluate("document.querySelector('#retry-fresh-session').hidden"),true);await browser(['screenshot',path.join(outDir,'jev-recovery.png')]);
@@ -55,7 +54,13 @@ export async function runJevJourney(outDir){
   delete process.env.TYPESAFE_API_KEY;await browser(['snapshot','-i']);await click('#end');await browser(['snapshot','-i']);
   // The existing end dialog uses a separate confirmation button.
   await click('#confirm-yes');await wait(()=>app.manager.snapshot().state==='ended','ended');checks.push('end-without-key');
- }catch(error){failure=error;try{await browser(['screenshot',path.join(outDir,'failure.png')]);}catch{}}
+ }catch(error){failure=error;
+  // The decision's state when the journey failed, and whether the lobby's cancel handler ran: it
+  // disables the button while its request is out and writes #error whatever the outcome, so an empty
+  // #error with the button enabled means the click never reached it.
+  try{const s=app?.manager.snapshot(),p=s?.pendingDecision;mark('failed',{message:String(error?.message).slice(0,200),state:s?.state??null,decision:p?{status:p.status,code:p.code,softWait:p.softWait}:null});}catch{}
+  try{mark('failed-page',{lobby:await evaluate("(()=>{const b=document.querySelector('#interrupt-decision');return {status:document.querySelector('#status')?.textContent??null,error:document.querySelector('#error')?.textContent??null,interruptShown:!!b&&!b.hidden&&b.getClientRects().length>0,interruptDisabled:!!b?.disabled};})()")});}catch{}
+  try{await browser(['screenshot',path.join(outDir,'failure.png')]);}catch{}}
  finally{
   const cleanup=await cleanupJourney({failure,steps:[()=>browser(['close']),()=>app?.close(),async()=>{const study=await inspectStudyService(root);if(study.status==='running')await stopStudyService(root,{expectedInstanceId:study.instanceId});},()=>{assert.equal(hashTree(userStore),before);checks.push('user-store-unchanged');},()=>workspace.close()]});
   failure=cleanup.failure;if(!cleanup.errors.length)checks.push('owned-cleanup');globalThis.fetch=originalFetch;if(originalKey===undefined)delete process.env.TYPESAFE_API_KEY;else process.env.TYPESAFE_API_KEY=originalKey;
