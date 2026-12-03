@@ -74,8 +74,9 @@ const FOLD_DRIVE = `(() => {
   return JSON.stringify({ did, bar: !bar.hidden, fold: fold.disabled ? 'disabled' : fold.classList.contains('is-armed') ? 'armed' : 'enabled',
     posts: w.__faultPosts.length, status: d.querySelector('#action-status').textContent });
 })()`;
-// Press the action's retry if the table offers one; the table's status text when pressed, else ''.
-const RETRY_OFFERED = "(()=>{const d=document.querySelector('#table').contentDocument,r=d.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return '';r.click();return d.querySelector('#action-status').textContent||'(no status)';})()";
+// One poll after resume, in a single evaluation: 'open' if the host's decision is open, else press
+// the action's retry if the table offers one ('retry: <status>'), else 'waiting'.
+const RESUME_POLL = `(()=>{if(${HOST_TURN_OPEN})return 'open';const d=document.querySelector('#table')?.contentDocument,r=d?.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return 'waiting';r.click();return 'retry: '+(d.querySelector('#action-status')?.textContent??'');})()`;
 export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const workspace = createBrowserWorkspace(),
@@ -307,12 +308,18 @@ export async function runLobbyJourney(outDir) {
     // find the damage before the fold arrives) leaves the restored decision holding the host's
     // fold as an intent the relay never received: the table offers only its retry and fold stays
     // disabled. Press that retry, so the fold reaches the resumed loop and the host's next
-    // decision opens.
-    const resumeRetries=[];
-    for (const deadline=Date.now()+60000; !(await evaluate(HOST_TURN_OPEN));) {
-      if (Date.now()>deadline) throw new Error(`journey state timeout ${app.manager.snapshot().state}; after resume, retries ${JSON.stringify(resumeRetries)}`);
-      const retried=await evaluate(RETRY_OFFERED);
-      if (retried && resumeRetries.length<4) resumeRetries.push(retried);
+    // decision opens. As in the fault loop, an evaluation that fails is recorded and polling goes
+    // on, since this loop issues evaluations the step before #367 did not.
+    const resumeRetries=[];let resumeLast=null;
+    for (const deadline=Date.now()+60000;;) {
+      let seen=null;
+      try {seen=await evaluate(RESUME_POLL);} catch (error) {resumeLast=`evaluation failed: ${String(error?.message).slice(0,200)}`;}
+      if (seen==='open') break;
+      if (seen!==null) {
+        resumeLast=seen;
+        if (seen.startsWith('retry') && resumeRetries.length<4) resumeRetries.push(seen);
+      }
+      if (Date.now()>deadline) throw new Error(`journey state timeout ${app.manager.snapshot().state}; after resume, retries ${JSON.stringify(resumeRetries)} last ${resumeLast}`);
       await new Promise((r)=>setTimeout(r,100));
     }
     assert.equal(app.manager.snapshot().gameId,beforeFault.gameId);
