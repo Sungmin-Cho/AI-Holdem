@@ -48,6 +48,10 @@ export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const workspace = createBrowserWorkspace(),
     root = workspace.root;
+  // TEMP (#367 deterministic reproduction; reverted before merge): engine mutations hold
+  // their read→write window open while this file exists (engine/cli.js holdFor367).
+  const hold367 = path.join(root, "hold-367");
+  process.env.HOLDEM_TEST_367_HOLD = hold367;
   const userStore = path.resolve("game"),
     before = hashTree(userStore),
     session = `lobby-${randomUUID()}`;
@@ -188,6 +192,7 @@ export async function runLobbyJourney(outDir) {
     check("training-preset-selection");
     assert.equal(await evaluate("document.querySelector('[name=dealBias]').value"), "off");
     await browser(["select", "[name=dealBias]", "strong"]);
+    fs.writeFileSync(hold367, ""); // TEMP (#367)
     await click("#start");
     await state("playing");
     assert.equal(readEngine().config.dealBias, "strong");
@@ -204,6 +209,11 @@ export async function runLobbyJourney(outDir) {
         "document.querySelector('#table').contentDocument.querySelector('#action-status')?.textContent.length>0",
       ),
     );
+    // TEMP (#367): begin the fault step while an engine mutation holds its read→write window.
+    for (const until = Date.now() + 20000; !fs.existsSync(`${hold367}.holding`);) {
+      if (Date.now() > until) throw new Error("#367 injection: no engine mutation held its window");
+      await new Promise((r) => setTimeout(r, 50));
+    }
     // Keep authentication identity valid so the action reaches the real loop.
     // Damage only this owned fixture while an actual user action is pending.
     // The real loop fails and cleans up; restore the bytes before ordinary resume.
@@ -221,7 +231,7 @@ export async function runLobbyJourney(outDir) {
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
-    } finally {fs.writeFileSync(engineFile,engineBeforeFault);}
+    } finally {fs.rmSync(hold367,{force:true});fs.writeFileSync(engineFile,engineBeforeFault);} // TEMP (#367): rmSync
     // The manager reaches error before the browser's polling render does. Wait
     // for the actual recovery control to own its click point after layout.
     await wait(()=>evaluate(`(() => {

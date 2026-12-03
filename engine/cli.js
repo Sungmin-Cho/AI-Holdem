@@ -168,8 +168,20 @@ function applyEnvelope(state, events) {
   return response;
 }
 
+// TEMP (#367 deterministic reproduction; reverted before merge). While the file that
+// HOLDEM_TEST_367_HOLD names exists, every engine mutation holds 5 s between reading
+// state.json and writing it back, and marks that window with <file>.holding.
+function holdFor367() {
+  const marker = process.env.HOLDEM_TEST_367_HOLD;
+  if (!marker || !fs.existsSync(marker)) return;
+  fs.writeFileSync(`${marker}.holding`, String(process.pid));
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000); }
+  finally { fs.rmSync(`${marker}.holding`, { force: true }); }
+}
+
 function mutate(gameDir, fn) {
   const result = withMutation(gameDir, (state) => {
+    holdFor367();
     const beforeHandNo = state?.lastHand?.handNo ?? null;
     const inner = fn(state);
     return { state: inner.state, response: inner.response, beforeHandNo };
