@@ -28,8 +28,14 @@ export async function runJevJourney(outDir){
   await browser(['open',app.url]);await browser(['snapshot','-i']);await wait(()=>evaluate("document.querySelector('#status').textContent==='로비'"));
   await evaluate("document.querySelector('details').open=true");await browser(['snapshot','-i']);await browser(['select','[name=opponentRuntime]','jev']);await browser(['click','#start']);
   await wait(()=>app.manager.snapshot().state==='playing');checks.push('jev-selection');await browser(['snapshot','-i']);
+  // TEMPORARY #370 reproduction (removed before merge): hold the lobby's /api/app polls for 8 s from
+  // here, so the cancel click below comes before the lobby has drawn #interrupt-decision.
+  await evaluate("(()=>{const f=window.fetch;window.__lagUntil=Date.now()+8000;window.fetch=async(u,o)=>{if(String(u)==='/api/app'){const w=window.__lagUntil-Date.now();if(w>0)await new Promise(r=>setTimeout(r,w));}return f(u,o);};return true;})()");
   await evaluate("window.__jevDriver=setInterval(()=>{const d=document.querySelector('#table')?.contentDocument;const b=d?.getElementById('btn-call');const c=d?.getElementById('btn-check');for(const x of [c,b])if(x&&!x.disabled&&!x.hidden&&x.getClientRects().length){x.click();break;}},100)");
-  await wait(()=>app.manager.snapshot().pendingDecision?.softWait&&calls===1);await evaluate('clearInterval(window.__jevDriver)');await browser(['snapshot','-i']);await browser(['click','#interrupt-decision']);
+  await wait(()=>app.manager.snapshot().pendingDecision?.softWait&&calls===1);await evaluate('clearInterval(window.__jevDriver)');await browser(['snapshot','-i']);
+  // TEMPORARY #370 diagnostics: the button's state and the element at (0,0) when the click is sent.
+  console.log('370-RED before click',JSON.stringify(await evaluate("(()=>{const b=document.querySelector('#interrupt-decision'),h=document.elementFromPoint(0,0);return {hidden:b.hidden,rects:b.getClientRects().length,status:document.querySelector('#status').textContent,at00:h?h.tagName.toLowerCase()+(h.id?'#'+h.id:'')+(typeof h.className==='string'&&h.className?'.'+h.className.split(' ')[0]:''):null,headerHoldsButton:!!h&&h.contains(b)};})()")));
+  console.log('370-RED click',JSON.stringify(await browser(['click','#interrupt-decision'])));
   await wait(()=>app.manager.snapshot().state==='paused');assert.equal(app.manager.snapshot().pendingDecision.code,'INTERRUPTED');checks.push('soft-cancel');await wait(()=>evaluate("document.querySelector('#status').textContent.includes('일시정지')"));await browser(['snapshot','-i']);await browser(['click','#menu']);
   assert.equal(await evaluate("document.querySelector('#retry-fresh-session').hidden"),true);await browser(['screenshot',path.join(outDir,'jev-recovery.png')]);
   await browser(['snapshot','-i']);await browser(['click','#retry-decision']);await wait(()=>calls>=2);await browser(['click','#menu']);await wait(()=>app.manager.snapshot().state==='paused');checks.push('retry-no-fresh-session');
