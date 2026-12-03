@@ -393,6 +393,19 @@ test('action post: the deadline and a cancel end the request and the body read t
     const nested = await outcomeWithin(pendingStop, 1500);
     assert.equal(nested.error, reason, `a combined cancel ends the ${stage} stage with its own reason (${how(nested)})`);
   }
+  // A post started from inside the abort dispatch of the cancel's own source ends with the cancel's reason and sends
+  // nothing (Node 20 fails to combine signals at that moment).
+  const source = new AbortController();
+  const derived = AbortSignal.any([source.signal]);
+  let fromListener = null;
+  const sentBeforeDispatch = answeredSignals.length;
+  source.signal.addEventListener('abort', () => {
+    fromListener = createActionPost({ fetchImpl: answered, requestTimeoutMs: 60_000, cancel: derived })(access, '{}');
+  });
+  source.abort(reason);
+  const inDispatch = await outcomeWithin(fromListener, 1500);
+  assert.equal(inDispatch.error, reason, `a post started while the cancel's source dispatches its abort ends with the cancel's reason (${how(inDispatch)})`);
+  assert.equal(answeredSignals.length, sentBeforeDispatch, 'and nothing is sent');
   // When the deadline ends the call first, a stop that fires before the release does not replace its TimeoutError.
   const lateStop = new AbortController();
   const stopOnDeadline = (url, init) => { init.signal.addEventListener('abort', () => lateStop.abort(reason)); return never(); };

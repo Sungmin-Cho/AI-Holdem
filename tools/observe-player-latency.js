@@ -481,7 +481,16 @@ export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVA
     let failure = null;
     let result = null;
     try {
-      if (stop) signal = AbortSignal.any([call.signal, stop]);
+      if (stop) {
+        try {
+          signal = AbortSignal.any([call.signal, stop]);
+        } catch (error) {
+          // Node 20은 취소 신호의 출처가 'abort'를 전달하는 도중(그 리스너 안)에 결합하면 내부 단언으로 실패한다. 그 전달이 끝나면
+          // 취소 신호도 abort되므로, 한 번 양보한 뒤 그렇다면 취소 사유로, 아니면 원래 오류로 끝낸다(둘 다 아래 해제 단계를 거친다).
+          await null;
+          throw signalAborted.call(stop) ? signalReason.call(stop) : error;
+        }
+      }
       // 합성 'abort' 이벤트는 무시한다 — 끝은 신호가 실제로 abort된 것뿐이다(그래서 once도 쓰지 않는다).
       const ended = new Promise((_, reject) => { onEnd = () => { if (signal.aborted) reject(signal.reason); }; });
       ended.catch(() => {});
