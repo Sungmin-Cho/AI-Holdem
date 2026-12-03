@@ -41,9 +41,6 @@ export async function runJevJourney(outDir){
   await browser(['open',app.url]);await browser(['snapshot','-i']);await wait(()=>evaluate("document.querySelector('#status').textContent==='로비'"),'lobby');
   await evaluate("document.querySelector('details').open=true");await browser(['snapshot','-i']);await browser(['select','[name=opponentRuntime]','jev']);await click('#start');
   await wait(()=>app.manager.snapshot().state==='playing','playing');checks.push('jev-selection');await browser(['snapshot','-i']);
-  // TEMPORARY #370 reproduction (removed before merge): hold the lobby's /api/app polls for 8 s from
-  // here, so the cancel click below comes before the lobby has drawn #interrupt-decision.
-  await evaluate("(()=>{const f=window.fetch;window.__lagUntil=Date.now()+8000;window.fetch=async(u,o)=>{if(String(u)==='/api/app'){const w=window.__lagUntil-Date.now();if(w>0)await new Promise(r=>setTimeout(r,w));}return f(u,o);};return true;})()");
   await evaluate("window.__jevDriver=setInterval(()=>{const d=document.querySelector('#table')?.contentDocument;const b=d?.getElementById('btn-call');const c=d?.getElementById('btn-check');for(const x of [c,b])if(x&&!x.disabled&&!x.hidden&&x.getClientRects().length){x.click();break;}},100)");
   await wait(()=>app.manager.snapshot().pendingDecision?.softWait&&calls===1,'soft wait');mark('soft-wait',{deadlineLeftMs:deadlineLeftMs()});await evaluate('clearInterval(window.__jevDriver)');await browser(['snapshot','-i']);
   await wait(()=>shown('#interrupt-decision'),'#interrupt-decision shown');
