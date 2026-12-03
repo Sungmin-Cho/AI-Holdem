@@ -243,10 +243,12 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   }
   assert.ok(cancel.signal.aborted && ended.error === cancel.signal.reason, `a cancelled send is refused with the stop's reason (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `a cancel ends it at once (${ended.note})`);
-  const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${silent.port}/elsewhere` }); res.end(); });
-  const before = silent.seen.length;
-  await assert.rejects(post({ port: moved.port, sessionToken: 'tok' }, '{}'));
-  assert.equal(silent.seen.length, before, 'the token never follows a redirect');
+  // The redirect is refused as such, not by the deadline (a generous one), and its own destination sees nothing.
+  const elsewhere = await relay(t, () => {});
+  const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${elsewhere.port}/elsewhere` }); res.end(); });
+  await assert.rejects(createActionPost({ requestTimeoutMs: 5_000 })({ port: moved.port, sessionToken: 'tok' }, '{}'),
+    (error) => error?.name !== 'TimeoutError', 'a redirect is refused, not timed out');
+  assert.equal(elsewhere.seen.length, 0, 'the token never follows a redirect');
   const ok = await relay(t, (req, res) => { res.writeHead(409, { 'content-type': 'application/json' }); res.end('{"code":"STALE_DECISION"}'); });
   assert.deepEqual(await post({ port: ok.port, sessionToken: 'a b' }, '{"x":1}'), { status: 409, body: { code: 'STALE_DECISION' } });
   assert.equal(ok.seen[0].url, '/api/action?token=a%20b');
@@ -472,6 +474,15 @@ test('action post: the deadline and a cancel end the request and the body read t
     assert.equal(answeredSignals.length, sentBefore, `nothing is sent with a cancel of ${label}`);
     assert.equal(budgetsSeen, timedBefore, `no deadline timer is started with a cancel of ${label}`);
   }
+  // The request itself: a POST of the body to the action path, the token only in the query, redirects refused.
+  let sentInit = null;
+  let sentUrl = null;
+  await createActionPost({ fetchImpl: async (url, init) => { sentUrl = url; sentInit = init; return { status: 200, text: async () => '{}' }; } })(
+    { port: 4321, sessionToken: 'a b' }, '{"x":1}');
+  assert.equal(sentUrl, 'http://127.0.0.1:4321/api/action?token=a%20b');
+  assert.equal(sentInit.method, 'POST');
+  assert.equal(sentInit.body, '{"x":1}');
+  assert.equal(sentInit.redirect, 'error', 'redirects are refused');
   // A falsy cancel is no cancel, as before.
   assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
     { status: 409, body: { code: 'STALE_DECISION' } });
