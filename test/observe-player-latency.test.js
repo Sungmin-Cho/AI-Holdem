@@ -211,30 +211,33 @@ async function relay(t, handler) {
 // A watchdog well under the 300 s a stalled body once took (#374), so a hang reads as this test's own timeout.
 test('action post: a deadline bounds a silent relay and a stalled body; cancel ends it at once; redirects are not followed', { timeout: 30_000 }, async (t) => {
   // Each failure says how long the call took and how it ended, so a slow platform run (#374) can be told apart at a glance.
-  const timed = async (pending) => {
+  // The clock starts before the call, so the request's synchronous setup counts too.
+  const timed = async (send) => {
     const started = Date.now();
-    const error = await pending.then(() => null, (failure) => failure);
+    const error = await send().then(() => null, (failure) => failure);
     const elapsedMs = Date.now() - started;
     return { error, elapsedMs, note: `${error ? `${error.name}: ${error.message}` : 'resolved'} after ${elapsedMs} ms` };
   };
   const silent = await relay(t, () => {});
   const post = createActionPost({ requestTimeoutMs: 150 });
-  let ended = await timed(post({ port: silent.port, sessionToken: 'tok' }, '{}'));
+  let ended = await timed(() => post({ port: silent.port, sessionToken: 'tok' }, '{}'));
   assert.equal(ended.error?.name, 'TimeoutError', `a silent relay is refused at the deadline (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `bounded by the request deadline (${ended.note})`);
   const stalled = await relay(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"ok":'); });
   // Real fetch, timed at the headers: the message says which stage the deadline met (the body read is meant).
   let headersMs = null;
-  const startedAt = Date.now();
+  let startedAt = null;
   const seeHeaders = async (...args) => { const response = await fetch(...args); headersMs = Date.now() - startedAt; return response; };
-  ended = await timed(createActionPost({ fetchImpl: seeHeaders, requestTimeoutMs: 150 })({ port: stalled.port, sessionToken: 'tok' }, '{}'));
+  const stalledPost = createActionPost({ fetchImpl: seeHeaders, requestTimeoutMs: 150 });
+  ended = await timed(() => { startedAt = Date.now(); return stalledPost({ port: stalled.port, sessionToken: 'tok' }, '{}'); });
   ended.note += headersMs === null ? ', no headers' : `, headers after ${headersMs} ms`;
   assert.equal(ended.error?.name, 'TimeoutError', `a stalled body is refused at the deadline (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `the body read shares the deadline (${ended.note})`);
   const cancel = new AbortController();
   const stopTimer = setTimeout(() => cancel.abort(), 50);
   try {
-    ended = await timed(createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal })({ port: silent.port, sessionToken: 'tok' }, '{}'));
+    const cancelledPost = createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal });
+    ended = await timed(() => cancelledPost({ port: silent.port, sessionToken: 'tok' }, '{}'));
   } finally {
     clearTimeout(stopTimer);
   }
