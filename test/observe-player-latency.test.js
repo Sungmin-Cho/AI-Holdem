@@ -419,11 +419,17 @@ test('action post: the deadline and a cancel end the request and the body read t
   }
   assert.ok(reads > 0, 'some body reads began before the stop');
   assert.equal(readsAfterStop, 0, 'no body read begins once the stop has fired');
-  // A truthy cancel that is not a signal fails as it did before, and still releases its budget.
-  const invalid = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: true })(access, '{}'), 1500);
-  assert.equal(invalid.error?.name, 'TypeError', `a cancel that is not a signal is refused (${how(invalid)})`);
-  const lookalike = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: { aborted: true, reason: 'x' } })(access, '{}'), 1500);
-  assert.equal(lookalike.error?.name, 'TypeError', `so is an object that only looks aborted (${how(lookalike)})`);
+  // A truthy cancel that is not an AbortSignal is refused before anything is sent or timed, whatever it looks like
+  // (some Node versions' AbortSignal.any accept a lookalike object).
+  for (const notSignal of [true, { aborted: true, reason: 'x' }, { aborted: false }]) {
+    const label = JSON.stringify(notSignal);
+    const sentBefore = answeredSignals.length;
+    const timedBefore = budgetsSeen;
+    const refused = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: notSignal })(access, '{}'), 1500);
+    assert.equal(refused.error?.name, 'TypeError', `a cancel of ${label} is refused (${how(refused)})`);
+    assert.equal(answeredSignals.length, sentBefore, `nothing is sent with a cancel of ${label}`);
+    assert.equal(budgetsSeen, timedBefore, `no deadline timer is started with a cancel of ${label}`);
+  }
   // A falsy cancel is no cancel, as before.
   assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
     { status: 409, body: { code: 'STALE_DECISION' } });

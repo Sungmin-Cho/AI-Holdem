@@ -455,14 +455,15 @@ export function createSeatDriver({ now = Date.now, attempts = OBSERVATION_LIMITS
  * - 리스너는 우리가 만든 `signal`에만, fetch가 보기 전에 단다. 취소 신호 자체의 합성 이벤트나 전파 중단은 `signal`에 닿지 않는다.
  * - 이미 취소됐으면 예산도 fetch도 시작하지 않는다.
  * Windows Node 22 CI에서 헤더 뒤 멈춘 본문 읽기가 신호만으로는 약 300초 뒤에야 끝났다. 원인은 확인하지 않았다.
- * `requestTimeoutMs`는 `boundedNetworkCall`이 받는 정수 ms(0 ~ 2^31−1)다. 거짓 값의 `cancel`은 취소 없음이다.
+ * `requestTimeoutMs`는 `boundedNetworkCall`이 받는 정수 ms(0 ~ 2^31−1)다. 거짓 값의 `cancel`은 취소 없음이고, 참 값이면서
+ * `AbortSignal`이 아니면 아무것도 보내지 않고 TypeError로 거부한다(`AbortSignal.any`의 검증은 Node 버전마다 달라 거기에 맡기지 않는다).
  * 한계: abort가 닿지 않은 요청의 소켓은 상대가 닫을 때까지 남을 수 있다. 호출은 그것을 기다리지 않는다.
  */
 export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVATION_LIMITS.requestTimeoutMs, cancel = null } = {}) {
   const stop = cancel || null;
   return async ({ port, sessionToken }, body) => {
-    // 신호가 아닌 값은 아래 `AbortSignal.any`가 예전처럼 TypeError로 거부한다.
-    if (stop instanceof AbortSignal && stop.aborted) throw stop.reason;
+    if (stop && !(stop instanceof AbortSignal)) throw new TypeError('cancel must be an AbortSignal');
+    if (stop?.aborted) throw stop.reason;
     const call = boundedNetworkCall(requestTimeoutMs);
     let signal = call.signal;
     let onEnd = null;
