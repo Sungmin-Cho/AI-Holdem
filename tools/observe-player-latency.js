@@ -27,6 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { ownedIdentityStatus, serverProcessStartTime } from '../engine/state.js';
 import { boundedNetworkCall } from './bounded-network-call.js';
@@ -448,31 +449,45 @@ export function createSeatDriver({ now = Date.now, attempts = OBSERVATION_LIMITS
  * relay `/api/action`에 본문을 보낸다. 재지정(redirect)은 따르지 않는다.
  * deadline(`requestTimeoutMs`)과 취소(`cancel`)는 요청과 응답 본문 읽기를 **직접** 끝낸다(#374): `boundedNetworkCall`의
  * ref된 예산 타이머와 취소가 fetch·`text()`와 경주하므로, abort가 본문 스트림에 닿지 않아도 호출은 그 시각에
- * TimeoutError(deadline) 또는 취소 사유(AbortError)로 거부된다. 같은 신호를 fetch에도 넘겨 실제 요청에 멈추라고 알린다.
+ * TimeoutError(deadline) 또는 취소 사유(`cancel.reason`)로 거부된다. 같은 신호를 fetch에도 넘겨 실제 요청에 멈추라고 알린다.
+ * 한 단계가 끝났을 때 deadline이나 취소가 이미 울렸으면, 그 단계가 무엇으로 끝났든 그 신호의 사유로 거부한다(abort에 반응해
+ * 다른 오류로 거부하거나 값을 내는 요청·본문이 사유를 바꾸지 못한다). 이미 취소됐으면 아무것도 보내지 않는다.
  * Windows Node 22 CI에서 헤더 뒤 멈춘 본문 읽기가 신호만으로는 약 300초 뒤에야 끝났다. 원인은 확인하지 않았다.
+ * `requestTimeoutMs`는 `boundedNetworkCall`이 받는 정수 ms(0 ~ 2^31−1)다. 거짓 값의 `cancel`은 취소 없음이다.
  * 한계: abort가 닿지 않은 요청의 소켓은 상대가 닫을 때까지 남을 수 있다. 호출은 그것을 기다리지 않는다.
  */
 export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVATION_LIMITS.requestTimeoutMs, cancel = null } = {}) {
+  const stop = cancel || null;
   return async ({ port, sessionToken }, body) => {
+    if (stop?.aborted) throw stop.reason;
     const call = boundedNetworkCall(requestTimeoutMs);
-    let onCancel = null;
-    const cancelled = cancel ? new Promise((_, reject) => { onCancel = () => reject(cancel.reason); }) : null;
-    cancelled?.catch(() => {});
-    if (cancel?.aborted) onCancel();
-    else cancel?.addEventListener('abort', onCancel, { once: true });
-    const bounded = (pending) => call.settle(cancelled ? Promise.race([pending, cancelled]) : pending);
+    let registration = null;
     try {
-      const signal = cancel ? AbortSignal.any([call.signal, cancel]) : call.signal;
-      const response = await bounded(fetchImpl(`http://127.0.0.1:${port}/api/action?token=${encodeURIComponent(sessionToken)}`, {
+      const signal = stop ? AbortSignal.any([call.signal, stop]) : call.signal;
+      let onStop = null;
+      const stopped = stop ? new Promise((_, reject) => { onStop = () => reject(stop.reason); }) : null;
+      stopped?.catch(() => {});
+      // 다른 리스너가 전파를 멈춰도 울린다(addAbortListener). 취소 신호는 실행 내내 살므로 호출이 끝나면 바로 뗀다.
+      if (stop) registration = addAbortListener(stop, onStop);
+      const stage = async (pending) => {
+        let value;
+        try {
+          value = await call.settle(stopped ? Promise.race([pending, stopped]) : pending);
+        } catch (error) {
+          throw signal.aborted ? signal.reason : error;
+        }
+        if (signal.aborted) throw signal.reason;
+        return value;
+      };
+      const response = await stage(fetchImpl(`http://127.0.0.1:${port}/api/action?token=${encodeURIComponent(sessionToken)}`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body, redirect: 'error', signal,
       }));
-      const text = await bounded(response.text());
+      const text = await stage(response.text());
       let parsed = null;
       try { parsed = JSON.parse(text); } catch { parsed = null; }
       return { status: response.status, body: parsed };
     } finally {
-      // 취소 신호는 실행 내내 산다. 호출마다 단 리스너와 예산 타이머를 호출이 끝나면 바로 거둔다.
-      cancel?.removeEventListener('abort', onCancel);
+      registration?.[Symbol.dispose]();
       call.release();
     }
   };
