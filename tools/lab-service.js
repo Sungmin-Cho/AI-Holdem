@@ -24,6 +24,15 @@ import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER
 const QUESTIONS_PER_SOLVE = 64;
 // A grade as it leaves the service: without the unrounded share the trainer record keeps.
 const publicGrade = (grade) => { if (!grade || typeof grade !== 'object') return grade; const { exact: _exact, ...rest } = grade; return rest; };
+// The CPU time this process has used, in ms, or null when it cannot be read (#378: a diagnostic, never in the way of
+// an answer).
+function cpuMs() {
+  try {
+    const { user, system } = process.cpuUsage();
+    const ms = (user + system) / 1000;
+    return Number.isFinite(ms) ? ms : null;
+  } catch { return null; }
+}
 // How many actions came before the question on its own street (after the last card dealt).
 function depthOf(history) {
   let depth = 0;
@@ -240,7 +249,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         deliver: send,
       });
       recordDiagnosticEvent('lab-gate', { heldMs: Math.round(performance.now() - lockedAt), proofMs: Math.round(proofMs), keys: spotKeys.length,
-        ...(typeof send.trainerMs === 'number' ? { trainerMs: Math.round(send.trainerMs) } : {}) });
+        ...(typeof send.trainerMs === 'number' ? { trainerMs: Math.round(send.trainerMs), trainerCpuMs: send.trainerCpuMs === null ? null : Math.round(send.trainerCpuMs),
+          trainerSteps: Object.fromEntries(Object.entries(send.trainerSteps).map(([name, ms]) => [name, Math.round(ms)])) } : {}) });
     } catch (error) {
       // A failed proof is reported as what it is, whatever its code.
       if (error === unproven || (typeof error?.code === 'string' && PASSED.test(error.code))) throw error;
@@ -399,12 +409,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     return questionId;
   }
   // One row of the trainer record, inside the drill lock, right before the reply leaves. A row that cannot be written
-  // does not stop the reply: the page is told (`recorded: false`) and a platform diagnostic names why.
-  function record(at, entry, asked, result) {
+  // does not stop the reply: the page is told (`recorded: false`) and a platform diagnostic names why. `timing`
+  // collects the wall time of the write's steps (appendTrainerRow).
+  function record(at, entry, asked, result, timing) {
     try {
       if (typeof result.status?.exploitabilityShare !== 'number') throw coded('TRAINER_UNMEASURED', 'the solve has not been measured');
       const row = trainerRow({ at, entry: entry.entry, question: asked, grade: result.grade, status: result.status, chartOf });
-      appendTrainerRow(trainerRoot, row, { at, limits: trainerLimits });
+      appendTrainerRow(trainerRoot, row, { at, limits: trainerLimits, timing });
       return true;
     } catch (error) {
       recordDiagnosticEvent('lab-trainer-failed', { code: typeof error?.code === 'string' ? error.code : 'FAILED' });
@@ -684,9 +695,19 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let reply;
       const deliver = handing(send, (at) => {
         if (asked.outcome) { reply = handed(asked.outcome.reply); send(reply); return; }
+        // What the record adds to the hold (#363), and of it (#378) the CPU time this process spent (the work that
+        // grows with the record: read, check, cut, serialize, copy and compare; waiting on the disk is not in it) and
+        // the wall time of each step of the write. Platform diagnostics only, like the hold itself: none of it can
+        // stop the reply (a CPU time that cannot be read is null). The wall time is the record call alone; the CPU is
+        // read just outside it.
+        const timing = {};
+        const cpuBefore = cpuMs();
         const started = performance.now();
-        const recorded = record(at, entry, asked, result);
+        const recorded = record(at, entry, asked, result, timing);
         deliver.trainerMs = performance.now() - started;
+        const cpuAfter = cpuMs();
+        deliver.trainerCpuMs = cpuBefore === null || cpuAfter === null || cpuAfter < cpuBefore ? null : cpuAfter - cpuBefore;
+        deliver.trainerSteps = timing;
         reply = { grade: publicGrade(result.grade), recorded, solve: progress(entry) };
         asked.outcome = { action, reply: handed(reply) };
         send(reply);

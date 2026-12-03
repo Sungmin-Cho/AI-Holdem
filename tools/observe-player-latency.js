@@ -29,6 +29,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ownedIdentityStatus, serverProcessStartTime } from '../engine/state.js';
+import { boundedNetworkCall } from './bounded-network-call.js';
 import { createListenerOwnedBy } from './listener-ownership.js';
 import { buildLatencyReport, formatSignature, projectCallCategory, projectCallCode, projectTiming, WARMUP_PURPOSES } from './player-latency-report.js';
 import { RUNTIME_TABLE } from './player-runtime.js';
@@ -443,17 +444,85 @@ export function createSeatDriver({ now = Date.now, attempts = OBSERVATION_LIMITS
   };
 }
 
-/** relay `/api/action`에 본문을 보낸다. 응답 본문 읽기까지 deadline과 취소를 적용하고, 재지정(redirect)은 따르지 않는다. */
+// `AbortSignal`의 브랜드 검사 겸 상태 판독 — 진짜 신호가 아니면 TypeError(ERR_INVALID_THIS).
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason').get;
+
+/**
+ * relay `/api/action`에 본문을 보낸다. 재지정(redirect)은 따르지 않는다.
+ * deadline(`requestTimeoutMs`)과 취소(`cancel`)는 요청과 응답 본문 읽기를 **직접** 끝낸다(#374). 결과를 정하는 것은 신호 하나다:
+ * `boundedNetworkCall`의 ref된 예산 타이머가 abort하는 `call.signal`과 취소 신호를 `AbortSignal.any`로 묶은 `signal`.
+ * - 각 단계(fetch, `text()`)는 `signal`의 abort(그리고 예산 자체의 거부)와 경주하므로, abort가 본문 스트림에 닿지 않아도
+ *   호출은 그 시각에 끝난다. 같은 `signal`을 fetch에 넘겨 실제 요청에도 멈추라고 알린다.
+ * - 결과는 예산·리스너를 거두는 동기 단계 하나에서 정한다: 그때 `signal`이 abort돼 있으면 단계가 무엇으로 끝났든(값, 다른 오류,
+ *   동기 throw) 그 사유 — deadline이 먼저면 TimeoutError, 아니면 `cancel.reason`(취소 신호 자신의 사유) — 로 거부한다.
+ *   그 뒤에 울린 취소는 결과를 바꾸지 않는다.
+ * - 리스너는 우리가 만든 `signal`에만, fetch가 보기 전에 단다. 취소 신호 자체의 합성 이벤트나 전파 중단은 `signal`에 닿지 않는다.
+ * - 이미 취소됐으면 예산도 fetch도 시작하지 않는다.
+ * Windows Node 22 CI에서 헤더 뒤 멈춘 본문 읽기가 신호만으로는 약 300초 뒤에야 끝났다. 원인은 확인하지 않았다.
+ * `requestTimeoutMs`는 `boundedNetworkCall`이 받는 정수 ms(0 ~ 2^31−1)다. 거짓 값의 `cancel`은 취소 없음이고, 참 값이면서
+ * 진짜 `AbortSignal`이 아니면 아무것도 보내지 않고 TypeError로 거부한다. 판별은 `AbortSignal.prototype`의 `aborted` getter가 하는
+ * 플랫폼의 브랜드 검사다 — `instanceof`는 원형을 바꾼 객체에, `AbortSignal.any`의 검증은 Node 버전(20·22)에 따라 속는다.
+ * 한계: abort가 닿지 않은 요청의 소켓은 상대가 닫을 때까지 남을 수 있다. 호출은 그것을 기다리지 않는다.
+ */
 export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVATION_LIMITS.requestTimeoutMs, cancel = null } = {}) {
+  const stop = cancel || null;
   return async ({ port, sessionToken }, body) => {
-    const signal = cancel ? AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), cancel]) : AbortSignal.timeout(requestTimeoutMs);
-    const response = await fetchImpl(`http://127.0.0.1:${port}/api/action?token=${encodeURIComponent(sessionToken)}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body, redirect: 'error', signal,
-    });
-    const text = await response.text();
-    let parsed = null;
-    try { parsed = JSON.parse(text); } catch { parsed = null; }
-    return { status: response.status, body: parsed };
+    // 진짜 신호가 아니면 getter가 TypeError(ERR_INVALID_THIS)를 던진다 — 예산도 전송도 시작하기 전이다. getter가 던지는 다른
+    // 예외(속성 읽기가 던지는 Proxy 등)도 같은 TypeError로 바꾼다. 진짜 신호의 사전 취소 사유는 이 변환 밖에서 던진다.
+    let stopAborted = false;
+    if (stop) {
+      try { stopAborted = signalAborted.call(stop); } catch (error) { throw new TypeError('cancel must be an AbortSignal', { cause: error }); }
+    }
+    if (stopAborted) throw signalReason.call(stop);
+    const call = boundedNetworkCall(requestTimeoutMs);
+    let signal = call.signal;
+    let onEnd = null;
+    let failure = null;
+    let result = null;
+    try {
+      if (stop) {
+        try {
+          signal = AbortSignal.any([call.signal, stop]);
+        } catch (error) {
+          // Node 20은 취소 신호의 출처가 'abort'를 전달하는 도중(그 리스너 안)에 결합하면 내부 단언으로 실패한다. 그 전달이 끝나면
+          // 취소 신호도 abort되므로, 한 번 양보한 뒤 그렇다면 취소 사유로, 아니면 원래 오류로 끝낸다(둘 다 아래 해제 단계를 거친다).
+          await null;
+          throw signalAborted.call(stop) ? signalReason.call(stop) : error;
+        }
+      }
+      // 합성 'abort' 이벤트는 무시한다 — 끝은 신호가 실제로 abort된 것뿐이다(그래서 once도 쓰지 않는다).
+      const ended = new Promise((_, reject) => { onEnd = () => { if (signal.aborted) reject(signal.reason); }; });
+      ended.catch(() => {});
+      signal.addEventListener('abort', onEnd);
+      // 이미 끝났으면 다음 단계를 시작하지 않는다. 단계의 동기 throw는 아래 catch가 받아 같은 판정을 거친다.
+      // `ended`가 예산 만료도 받지만(`call.signal`이 abort된다) 예산 자체의 거부(`settle`)도 둔다 — 이벤트 전달에 기대지 않는 한도다.
+      const step = (invoke) => {
+        if (signal.aborted) throw signal.reason;
+        return call.settle(Promise.race([invoke(), ended]));
+      };
+      const response = await step(() => fetchImpl(`http://127.0.0.1:${port}/api/action?token=${encodeURIComponent(sessionToken)}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body, redirect: 'error', signal,
+      }));
+      const text = await step(() => response.text());
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { parsed = null; }
+      result = { status: response.status, body: parsed };
+    } catch (error) {
+      failure = { error };
+    }
+    // 여기부터 반환까지 동기다: 거두는 단계와 결과를 정하는 단계가 같다.
+    signal.removeEventListener('abort', onEnd);
+    call.release();
+    if (signal.aborted) {
+      // 예산이 먼저 끝냈으면 그 TimeoutError다. 아니면 취소가 끝낸 것이고, 사유는 취소 신호 자신의 것이다 — Node 20은 결합 신호의
+      // 출처를 펼쳐 두므로, 취소 신호가 결합 신호이고 그 리스너가 다른 출처를 abort하면 `signal`이 그 다른 사유를 받을 수 있다.
+      const deadlineFirst = call.signal.aborted && signal.reason === call.signal.reason;
+      if (!deadlineFirst && stop && signalAborted.call(stop)) throw signalReason.call(stop);
+      throw signal.reason;
+    }
+    if (failure) throw failure.error;
+    return result;
   };
 }
 
