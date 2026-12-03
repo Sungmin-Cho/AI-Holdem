@@ -923,7 +923,7 @@ function within(promise, ms, what) {
 
 // #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might) and
 // says so (or, if it cannot open it, exits 2 without saying so); once `go` exists it holds the file HOLD_MS more, then
-// lets go and exits on its own (without `go` within GATE_MS it lets go at once and exits 3). The waiter is this process (the
+// lets go and exits on its own (if no poll within GATE_MS of `held` sees `go`, it lets go and exits 3). The waiter is this process (the
 // acquire is synchronous, so nothing here needs to run while it waits). The lock code's own refused opens of the pid
 // file are recorded by wrapping fs.openSync, and the waiting attempt's first one writes `go`: the countdown starts
 // only once the refusal the test is about has been met, so neither the holder's registration (a synchronous identity
@@ -944,9 +944,10 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
   const quoted = (file) => file.replace(/'/g, "''");
   const script = `try { $f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
     + `[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
-    + `$until = (Get-Date).AddMilliseconds(${GATE_MS}); `
-    + `while (-not (Test-Path -LiteralPath '${quoted(go)}') -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 20 }; `
-    + `if (-not (Test-Path -LiteralPath '${quoted(go)}')) { $f.Close(); exit 3 }; `
+    // `go` counts only if the poll that sees it ends within the gate (timed after that poll).
+    + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); $seen = $false; `
+    + `while ($gate.ElapsedMilliseconds -lt ${GATE_MS}) { if (Test-Path -LiteralPath '${quoted(go)}') { $seen = $gate.ElapsedMilliseconds -lt ${GATE_MS}; break }; Start-Sleep -Milliseconds 20 }; `
+    + `if (-not $seen) { $f.Close(); exit 3 }; `
     + `Start-Sleep -Milliseconds ${HOLD_MS}; $f.Close(); [Console]::Out.WriteLine('closed')`;
   const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -998,11 +999,13 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     const count = (seq, event) => seq.filter((e) => e === event).length;
     t.diagnostic(`node ${process.versions.node}: once ${once?.code ?? once?.message ?? once} (${onceEvents.join(' ')}); `
       + `waiting ${waited} after ${refusals.length - refusedOnce} refused opens in ${count(waitEvents, 'present')} rounds`);
+    // Every refused open is a judging read of the pid file of its own (`decided` or `confirmed`, right before it).
+    const ownReads = (seq) => seq.every((e, i) => e !== 'refused' || ['decided', 'confirmed'].includes(seq[i - 1]));
     // One round, one refused read: the read is not retried within the round.
     assert.deepEqual([count(onceEvents, 'present'), count(onceEvents, 'refused')], [1, 1], `the attempt that tries once: ${onceEvents.join(' ')}`);
-    // Every refused open is a judging read of its own, and the lock is judged again in a new round after the first.
-    assert.ok(waitEvents.every((e, i) => e !== 'refused' || ['decided', 'confirmed'].includes(waitEvents[i - 1])),
-      'a refused open of the waiting attempt was not a judging read of its own');
+    assert.ok(ownReads(onceEvents), `a refused open of the attempt that tries once was not a judging read of its own: ${onceEvents.join(' ')}`);
+    // The lock is judged again in a new round after the first refusal.
+    assert.ok(ownReads(waitEvents), 'a refused open of the waiting attempt was not a judging read of its own');
     assert.ok(waitEvents.indexOf('present', waitEvents.indexOf('refused')) > waitEvents.indexOf('refused'),
       'the waiting attempt did not start a new round after the refusal');
     assert.equal(once?.code, 'EBUSY', 'the attempt that tries once did not fail EBUSY');
