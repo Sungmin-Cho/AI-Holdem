@@ -98,7 +98,7 @@ function buildPage() {
  * in order: the first whose `match(pathname, init)` holds answers instead of the service (once, unless `keep`);
  * `answer` is { status, body }, 'throw' (the connection fails), or a function of the service's own answer.
  */
-async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '', faults: early = [], waitPresets = true } = {}) {
+async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '', faults: early = [], waitPresets = true, hidden = false } = {}) {
   const server = await startDrillServer({ storeDir, token: TOKEN });
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.port}`;
@@ -132,6 +132,8 @@ async function open(t, { storeDir = createOwnedTempDir('lab-page'), search = '',
     return { ok: status >= 200 && status < 300, status, json: async () => body };
   };
   const doc = buildPage();
+  // (A page opened in a tab that is not in view: mounted out of view.)
+  if (hidden) doc.visibilityState = 'hidden';
   const deadlines = [];
   const repeats = [];
   const page = { reloads: 0, heartbeatStopped: false, repeatsStopped: [], paintErrors: [], beat: null };
@@ -1625,4 +1627,108 @@ test('#363 t3: what the page says of an answer\'s row is what the service said: 
     const caption = { saved: LAB_TRAINER_SAVED_KO, 'not saved': LAB_WINDOW_ONLY_KO, 'not known': LAB_RECORD_UNCONFIRMED_KO }[expected];
     assert.deepEqual([captions, banners], [[`${LAB_SAMPLING_KO} ${caption}`], expected === 'not saved' ? [LAB_NOT_RECORDED_KO] : []], String(said));
   }
+});
+
+// ---- #371: what a read brings is shown only if no cover came while it was on its way --------------------------------
+// The page goes out of view, or comes back into it, the way a browser tells it.
+const goAway = (page) => { page.doc.visibilityState = 'hidden'; page.doc.fire('visibilitychange'); };
+const comeBack = (page) => { page.doc.visibilityState = 'visible'; page.doc.fire('visibilitychange'); };
+// Practice moves on to another run (a free run starts): the gate's session changes.
+const nextRun = (page, id) => {
+  fs.mkdirSync(path.join(page.storeDir, '.training'), { recursive: true });
+  fs.writeFileSync(path.join(page.storeDir, '.training', 'drill-session.json'), JSON.stringify({ sessionId: id, mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null }));
+};
+const ledgerOf = (page) => {
+  const file = path.join(page.storeDir, '.training', 'grid-exposure-log.json');
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).rows : [];
+};
+
+test('#371 a step down answered while the page is out of view, practice moving on meanwhile: it is drawn only by a read made once the page is back, and that read is on record under the new run', async (t) => {
+  const page = await open(t);
+  await riverSpot(page);
+  const steps = () => inside(page, '.lab-crumbs', 'button').length;
+  const nodeReads = () => page.sent.filter((line) => line === 'POST /api/lab/node').length;
+  const root = steps();
+  const reads = nodeReads();
+  // The spot's chart views, as the root's read put them on record.
+  const keys = new Set(ledgerOf(page).map((row) => row.spotKey));
+  assert.ok(keys.size > 0, 'the root\'s read is on record');
+  // The service answers the step down; the page gets the answer only when the test lets it.
+  const served = deferred();
+  const held = deferred();
+  page.faults.push({ match: (p) => p === '/api/lab/node', answered: () => served.resolve(), holdAnswer: held.promise });
+  const going = page.controller.descend(0);
+  await bounded(served.promise, 'the service answered');
+  goAway(page);
+  nextRun(page, '33333333-3333-4333-8333-333333333333');
+  const before = ledgerOf(page).length;
+  held.resolve();
+  await bounded(going, 'the answer reached the page');
+  await bounded(page.settled(), 'the queue is through');
+  assert.notEqual(steps(), root + 1, 'the step down is not drawn out of view');
+  assert.equal(nodeReads(), reads + 1, 'nothing more is read out of view');
+  // Back in view: the step down is read again, and on record under the new run by the time the service answers.
+  let atAnswer = null;
+  page.faults.push({ match: (p) => p === '/api/lab/node', answered: () => { atAnswer = { rows: ledgerOf(page).slice(before), steps: steps() }; } });
+  comeBack(page);
+  await until(() => steps() === root + 1, 'the step down is on screen');
+  await bounded(page.settled(), 'the queue is through');
+  assert.equal(nodeReads(), reads + 2, 'read once more');
+  assert.ok(atAnswer, 'the read made on return was answered');
+  assert.deepEqual(new Set(atAnswer.rows.map((row) => row.spotKey)), keys, 'the read made on return is on record, for the spot\'s charts, under the new run');
+  assert.notEqual(atAnswer.steps, root + 1, 'and nothing of the step was drawn before it');
+});
+
+test('#371 a trainer answer whose reply reaches the page while it is out of view: sent again once it is back, the first reply comes back, and the record keeps one row', async (t) => {
+  const page = await open(t);
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  const file = path.join(page.storeDir, '.training', 'lab-trainer.json');
+  const rows = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).rows.length : 0);
+  const answers = () => page.sent.filter((line) => line === 'POST /api/lab/answer');
+  await riverSpot(page);
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  const served = deferred();
+  const held = deferred();
+  const bodies = [];
+  const replies = [];
+  page.faults.push({ match: (p, init) => { if (p === '/api/lab/answer') bodies.push(init.body); return p === '/api/lab/answer'; }, keep: true,
+    answered: ({ body }) => { replies.push(body); served.resolve(); }, holdAnswer: held.promise });
+  choices()[0].click();
+  await bounded(served.promise, 'the service answered');
+  assert.equal(rows(), 1, 'the row is written as the reply leaves');
+  goAway(page);
+  held.resolve();
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.view().includes('고른 행동'), answers().length], [false, 1], 'no feedback drawn, nothing sent, out of view');
+  comeBack(page);
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([answers().length, rows(), bodies.length, bodies[1]], [2, 1, 2, bodies[0]], 'the same answer sent again, no second row');
+  assert.equal(replies[0].recorded, true, 'the first reply says the answer was kept');
+  assert.deepEqual([replies[1].grade, replies[1].recorded], [replies[0].grade, replies[0].recorded], 'the reply to the answer sent again is the first one');
+  assert.ok(page.view().includes('별개의 집계'), 'kept, as the first reply said');
+  assert.equal(page.controller.state.results.length, 1, 'counted once in this window\'s practice');
+});
+
+test('#371 a page opened out of view starts covered, and reads nothing for the screen until it is in view: then the gate is asked and the cover lifted', async (t) => {
+  const page = await open(t, { hidden: true });
+  assert.equal(page.controller.state.veiled, true, 'covered from the start');
+  // A spot made out of view is solved, but nothing of its solution is read meanwhile.
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.controller.state.solve?.state === 'done', 'the solve is done');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual([page.sent.filter((line) => line === 'POST /api/lab/node').length, page.has('.lab-matrix')], [0, false], 'nothing read out of view');
+  // What happens once it is in view, in order: a gate answer, then the root's read.
+  const order = [];
+  page.faults.push({ match: (p) => p === '/api/lab/gate', keep: true, answered: () => order.push('gate answered') },
+    { match: (p) => { if (p === '/api/lab/node') order.push('node sent'); return false; } });
+  comeBack(page);
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen');
+  assert.equal(page.controller.state.veiled, false);
+  assert.ok(page.sent.includes('GET /api/lab/gate'), 'by the gate');
+  assert.equal(page.sent.filter((line) => line === 'POST /api/lab/node').length, 1, 'its root read once');
+  assert.equal(order.find((event) => event === 'gate answered' || event === 'node sent'), 'gate answered', 'the gate answered before the root was read');
 });
