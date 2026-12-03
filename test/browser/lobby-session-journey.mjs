@@ -55,7 +55,8 @@ const HOST_TURN_OPEN = "(()=>{const d=document.querySelector('#table')?.contentD
 // of the POST), else fold if the host's decision is open. Sending disables fold at once, so a
 // repeated drive does not send twice. #320: the deal is random; with a check available the first
 // press only arms fold and sends nothing, so press again. A fetch wrapper in the table frame
-// records the action POSTs (__faultPosts) until __faultRestore() puts fetch back.
+// counts the action POSTs (__faultPosts, for a timeout's report) until __faultRestore() puts
+// fetch back.
 const FOLD_DRIVE = `(() => {
   const w = document.querySelector('#table').contentWindow, d = w.document;
   if (!w.__faultPosts) {
@@ -247,24 +248,28 @@ export async function runLobbyJourney(outDir) {
         engineBeforeFault=fs.readFileSync(engineFile);
         writeJsonAtomic(engineFile,{...JSON.parse(engineBeforeFault),seats:null});
       });
-      // Drive the fold until the loop fails into error. On a timeout, name the branch a
-      // recurrence took: what the presses did, what the table showed last, and whether the
-      // damage is still on disk.
-      const presses=[];let last=null;
-      for (const deadline=Date.now()+20000; !(app.manager.snapshot().state==='error' && !app.manager.snapshot().pendingRequestId);) {
-        if (Date.now()>deadline) {
+      // Drive the fold until the loop fails into error: 20 s for a fold press, then 20 s from the
+      // first one, so a slow browser evaluation does not use up the loop's time. Retries do not
+      // extend it. Whichever engine call reads the damage first (the fold's step, or a recovery
+      // read after a relay fault) is the error this step needs. On a timeout, name the branch a
+      // recurrence took: what the presses did, what the table showed last (with the count of
+      // action POSTs), and whether the damage is still on disk.
+      const presses=[];let last=null,foldAt=null;
+      for (const started=Date.now(); !(app.manager.snapshot().state==='error' && !app.manager.snapshot().pendingRequestId);) {
+        if (Date.now()>(foldAt??started)+20000) {
           let damage;
           try {damage=JSON.parse(fs.readFileSync(engineFile)).seats===null?'present':'gone';} catch (e) {damage=`unreadable: ${e.code??e.message}`;}
           throw new Error(`journey state timeout ${app.manager.snapshot().state}; engine-fault presses ${JSON.stringify(presses)} last ${last}, damage ${damage}`);
         }
         if (app.manager.snapshot().state==='playing') {
           last=await evaluate(FOLD_DRIVE);
-          if (JSON.parse(last).did && presses.length<6) presses.push(last);
+          const {did}=JSON.parse(last);
+          if (did && presses.length<6) presses.push(last);
+          if (did==='fold') foldAt??=Date.now();
         }
         await new Promise((r)=>setTimeout(r,100));
       }
-      const posts=JSON.parse(await evaluate("(()=>{const w=document.querySelector('#table').contentWindow;w.__faultRestore?.();return JSON.stringify(w.__faultPosts??null);})()"));
-      assert.ok(Array.isArray(posts) && posts.length>0 && posts.every((action)=>action==='fold'),`the host fold was sent before the error: ${JSON.stringify(posts)} ${JSON.stringify(presses)}`);
+      await evaluate("document.querySelector('#table').contentWindow.__faultRestore?.()");
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
