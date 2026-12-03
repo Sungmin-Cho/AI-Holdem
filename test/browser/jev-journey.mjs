@@ -42,6 +42,10 @@ export async function runJevJourney(outDir){
  try {
   app=await startAppService(root,{resolver:async()=>({player:null,upper:null,notices:[]})});app.manager.setPrefill({aiCount:2,hands:2,pace:'instant',playerSoftMs:100,playerHardMs:hardMs});
   await browser(['open',app.url]);await browser(['snapshot','-i']);await wait(()=>evaluate("document.querySelector('#status').textContent==='로비'"),'lobby');
+  // TEMPORARY #370 reproduction (removed before merge): until the journey lifts it, the lobby's
+  // /api/app replies hide the decision's soft wait, so the lobby keeps #interrupt-decision hidden
+  // whoever acts first, the state a fast runner can reach before the lobby's next poll.
+  await evaluate("(()=>{const f=window.fetch;window.__hideSoftWait=true;window.fetch=async(u,o)=>{const r=await f(u,o);if(String(u)!=='/api/app'||!window.__hideSoftWait)return r;const d=await r.clone().json();if(d?.pendingDecision)d.pendingDecision={...d.pendingDecision,softWait:false};return new Response(JSON.stringify(d),{status:r.status,headers:{'content-type':'application/json'}});};return true;})()");
   await evaluate("document.querySelector('details').open=true");await browser(['snapshot','-i']);await browser(['select','[name=opponentRuntime]','jev']);await click('#start');
   await wait(()=>app.manager.snapshot().state==='playing','playing');checks.push('jev-selection');await browser(['snapshot','-i']);
   // Whether a cancel reached the loop's handler and what the handler returned (a request the server
@@ -50,7 +54,15 @@ export async function runJevJourney(outDir){
   loop.interruptDecision=async(...request)=>{mark('interrupt-handler-entered');const reply=await interrupt(...request);mark('interrupt-handler-returned',{interrupted:reply?.interrupted===true});return reply;};
   await evaluate("window.__jevDriver=setInterval(()=>{const d=document.querySelector('#table')?.contentDocument;const b=d?.getElementById('btn-call');const c=d?.getElementById('btn-check');for(const x of [c,b])if(x&&!x.disabled&&!x.hidden&&x.getClientRects().length){x.click();break;}},100)");
   await wait(()=>app.manager.snapshot().pendingDecision?.softWait&&calls===1,'soft wait');mark('soft-wait',{deadlineLeftMs:deadlineLeftMs()});await evaluate('clearInterval(window.__jevDriver)');await browser(['snapshot','-i']);
+  // TEMPORARY #370 reproduction: the click the journey made before the fix, on the hidden button.
+  const hiddenAtFirstCheck=!(await shown('#interrupt-decision'));
+  const blind=await browser(['click','#interrupt-decision']);await new Promise(r=>setTimeout(r,1500));
+  const blindReached=timeline.some(e=>e.event==='interrupt-handler-entered'),blindState=app.manager.snapshot().pendingDecision?.status;
+  console.log('370-GREEN blind click',JSON.stringify({hiddenAtFirstCheck,clicked:blind?.clicked??null,reachedHandler:blindReached,decision:blindState}));
+  assert.equal(hiddenAtFirstCheck,true,'370-GREEN: the lobby must still hide the button');assert.equal(blindReached,false,'370-GREEN: the blind click must not reach the loop');assert.equal(blindState,'running');
+  await evaluate('window.__hideSoftWait=false');const waitFrom=timeline.length;
   await wait(()=>shown('#interrupt-decision'),'#interrupt-decision shown');
+  console.log('370-GREEN shown after',JSON.stringify({hiddenChecks:timeline.slice(waitFrom).filter(e=>e.cmd==='eval').length-1}));
   mark('cancel-click',{deadlineLeftMs:deadlineLeftMs()});await browser(['click','#interrupt-decision']);
   await wait(()=>app.manager.snapshot().state==='paused','paused after cancel');const code=app.manager.snapshot().pendingDecision.code;mark('paused',{code});
   assert.equal(code,'INTERRUPTED',`cancel did not end the decision: ${JSON.stringify(timeline)}`);checks.push('soft-cancel');await wait(()=>evaluate("document.querySelector('#status').textContent.includes('일시정지')"),'paused status');await browser(['snapshot','-i']);await click('#menu');
