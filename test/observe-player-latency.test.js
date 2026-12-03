@@ -300,6 +300,7 @@ test('action post: the deadline and a cancel end the request and the body read t
     assert.equal(outcome.error?.name, 'TimeoutError', `the ${stage} stage ends at the deadline with its TimeoutError (${how(outcome)})`);
     assert.ok(outcome.error instanceof DOMException, 'the same DOMException AbortSignal.timeout gives');
     assert.equal(signals.at(-1).aborted, true, `the ${stage} request is told to stop at the deadline`);
+    if (!stage.includes('-')) assert.equal(getEventListeners(signals.at(-1), 'abort').length, 0, `no listener is left after the ${stage} deadline`);
   }
 
   // A cancel ends the call with its own reason, also when an earlier listener stops the event's propagation.
@@ -311,6 +312,7 @@ test('action post: the deadline and a cancel end the request and the body read t
     const cancelled = await outcomeWithin(createActionPost({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
     assert.equal(cancelled.error, reason, `a cancel ends the ${stage} stage at once with its reason (${how(cancelled)})`);
     assert.equal(signals.at(-1).aborted, true, `the cancelled ${stage} request is told to stop`);
+    if (stage === 'body') assert.equal(getEventListeners(signals.at(-1), 'abort').length, 0, 'no listener is left after a stop');
   }
   assert.equal(lateReads, 0, 'no body read starts once the deadline has fired');
   assert.equal(budgets.size, 0, 'no deadline timer (the 60 s ones included) outlives its call');
@@ -339,8 +341,11 @@ test('action post: the deadline and a cancel end the request and the body read t
   }
   const timedOut = await outcomeWithin(createActionPost({ fetchImpl: respond('body'), requestTimeoutMs: 150, cancel: live.signal })(access, '{}'), 1500);
   assert.equal(timedOut.error?.name, 'TimeoutError', how(timedOut));
-  const thrown = await outcomeWithin(createActionPost({ fetchImpl: () => { throw new TypeError('no fetch'); }, cancel: live.signal })(access, '{}'), 1500);
+  let thrownSignal = null;
+  const throwing = (url, init) => { thrownSignal = init.signal; throw new TypeError('no fetch'); };
+  const thrown = await outcomeWithin(createActionPost({ fetchImpl: throwing, cancel: live.signal })(access, '{}'), 1500);
   assert.equal(thrown.error?.name, 'TypeError', `a fetch that throws at once is that failure (${how(thrown)})`);
+  assert.equal(getEventListeners(thrownSignal, 'abort').length, 0, 'no listener is left after a synchronous throw');
   assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
   assert.ok(answeredSignals.length === 12 && answeredSignals.every((signal) => getEventListeners(signal, 'abort').length === 0),
     'nor on the signal each call made (a listener would keep it alive)');
@@ -354,10 +359,16 @@ test('action post: the deadline and a cancel end the request and the body read t
   }
   // A synthetic 'abort' event, on the cancel signal or on the signal fetch was given, is not a stop; the real abort that follows is.
   const real = new AbortController();
-  setTimeout(() => real.signal.dispatchEvent(new Event('abort')), 20);
-  setTimeout(() => real.abort(reason), 120);
-  const dispatching = (url, init) => { setTimeout(() => init.signal.dispatchEvent(new Event('abort')), 10); return never(); };
-  const synthetic = await outcomeWithin(createActionPost({ fetchImpl: dispatching, requestTimeoutMs: 60_000, cancel: real.signal })(access, '{}'), 1500);
+  let given = null;
+  const pendingSend = createActionPost({ fetchImpl: (url, init) => { given = init.signal; return never(); }, requestTimeoutMs: 60_000, cancel: real.signal })(access, '{}');
+  let early = null;
+  pendingSend.then((value) => { early = { value }; }, (error) => { early = { error }; });
+  real.signal.dispatchEvent(new Event('abort'));
+  given.dispatchEvent(new Event('abort'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(early, null, `a synthetic abort event ends nothing (${early ? how({ ...early, elapsedMs: 0 }) : ''})`);
+  real.abort(reason);
+  const synthetic = await outcomeWithin(pendingSend, 1500);
   assert.equal(synthetic.error, reason, `only the real abort ends the call (${how(synthetic)})`);
   // The outcome is decided where the call releases its budget: a stop that fired by then decides it, a later one does not.
   const decided = { stopped: 0, answered: 0 };
@@ -398,6 +409,9 @@ test('action post: the deadline and a cancel end the request and the body read t
   }
   assert.ok(reads > 0, 'some body reads began before the stop');
   assert.equal(readsAfterStop, 0, 'no body read begins once the stop has fired');
+  // A truthy cancel that is not a signal fails as it did before, and still releases its budget.
+  const invalid = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: true })(access, '{}'), 1500);
+  assert.equal(invalid.error?.name, 'TypeError', `a cancel that is not a signal is refused (${how(invalid)})`);
   // A falsy cancel is no cancel, as before.
   assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
     { status: 409, body: { code: 'STALE_DECISION' } });
