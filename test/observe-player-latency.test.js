@@ -368,6 +368,19 @@ test('action post: the deadline and a cancel end the request and the body read t
   const thrown = await outcomeWithin(createActionPost({ fetchImpl: throwing, cancel: live.signal })(access, '{}'), 1500);
   assert.equal(thrown.error?.name, 'TypeError', `a fetch that throws at once is that failure (${how(thrown)})`);
   assert.equal(getEventListeners(thrownSignal, 'abort').length, 0, 'no listener is left after a synchronous throw');
+  // A request or a body read that fails on its own (a reset, say), with nothing aborted, is that failure: never a result.
+  for (const where of ['request', 'body']) {
+    const failure = new Error(`${where} reset`);
+    let failedSignal = null;
+    const failing = async (url, init) => {
+      failedSignal = init.signal;
+      if (where === 'request') throw failure;
+      return { status: 200, text: async () => { throw failure; } };
+    };
+    const failed = await outcomeWithin(createActionPost({ fetchImpl: failing, requestTimeoutMs: 60_000, cancel: live.signal })(access, '{}'), 1500);
+    assert.equal(failed.error, failure, `a ${where} that fails on its own rejects with that failure (${how(failed)})`);
+    assert.equal(getEventListeners(failedSignal, 'abort').length, 0, `no listener is left after the ${where} failure`);
+  }
   assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
   assert.ok(answeredSignals.length === 12 && answeredSignals.every((signal) => getEventListeners(signal, 'abort').length === 0),
     'nor on the signal each call made (a listener would keep it alive)');
