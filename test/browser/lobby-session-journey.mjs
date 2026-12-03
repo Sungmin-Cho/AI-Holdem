@@ -6,6 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { startAppService } from "../../tools/app-service.js";
+import { runExclusive, writeJsonAtomic } from "../../engine/state.js";
 import {
   inspectStudyService,
   stopStudyService,
@@ -44,6 +45,38 @@ export const requiredJourneyChecks = [
   "tournament-level-clock",
   "tournament-level-paused",
 ];
+// The host's own decision is open on the table. The action bar is shown only for it, and fold is
+// enabled only while no action of the host is pending (server/public/app.js paintActionBar). The
+// markup ships #btn-fold enabled and #action-status with text, and the hidden bar leaves both as
+// they are, so neither of them alone says whose turn it is (#367).
+const HOST_TURN_OPEN = "(()=>{const d=document.querySelector('#table')?.contentDocument;const bar=d?.querySelector('#action-bar'),fold=d?.querySelector('#btn-fold');return Boolean(bar&&!bar.hidden&&fold&&!fold.disabled);})()";
+// One drive of the engine-fault fold, checked and pressed in the same evaluation so the decision
+// cannot close in between: press the action's retry if the table offers one (a transient refusal
+// of the POST), else fold if the host's decision is open. Sending disables fold at once, so a
+// repeated drive does not send twice. #320: the deal is random; with a check available the first
+// press only arms fold and sends nothing, so press again. A fetch wrapper in the table frame
+// counts the action POSTs (__faultPosts, for a timeout's report) until __faultRestore() puts
+// fetch back.
+const FOLD_DRIVE = `(() => {
+  const w = document.querySelector('#table').contentWindow, d = w.document;
+  if (!w.__faultPosts) {
+    const posts = w.__faultPosts = [], original = w.fetch;
+    w.__faultRestore = () => { w.fetch = original; };
+    w.fetch = function (url, options) {
+      if (options?.method === 'POST' && /\\/action$/.test(String(url))) posts.push(JSON.parse(options.body).action);
+      return original.apply(this, arguments);
+    };
+  }
+  const fold = d.querySelector('#btn-fold'), bar = d.querySelector('#action-bar'), retry = d.querySelector('#action-retry');
+  let did = null;
+  if (retry && !retry.hidden && !retry.disabled) { retry.click(); did = 'retry'; }
+  else if (!bar.hidden && !fold.disabled) { fold.click(); if (fold.classList.contains('is-armed')) fold.click(); did = 'fold'; }
+  return JSON.stringify({ did, bar: !bar.hidden, fold: fold.disabled ? 'disabled' : fold.classList.contains('is-armed') ? 'armed' : 'enabled',
+    posts: w.__faultPosts.length, status: d.querySelector('#action-status').textContent });
+})()`;
+// One poll after resume, in a single evaluation: 'open' if the host's decision is open, else press
+// the action's retry if the table offers one ('retry: <status>'), else 'waiting'.
+const RESUME_POLL = `(()=>{if(${HOST_TURN_OPEN})return 'open';const d=document.querySelector('#table')?.contentDocument,r=d?.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return 'waiting';r.click();return 'retry: '+(d.querySelector('#action-status')?.textContent??'');})()`;
 export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const workspace = createBrowserWorkspace(),
@@ -199,29 +232,69 @@ export async function runLobbyJourney(outDir) {
     );
     assert.equal(players.length, 6);
     check("mode-ai-selection");
-    await wait(() =>
-      evaluate(
-        "document.querySelector('#table').contentDocument.querySelector('#action-status')?.textContent.length>0",
-      ),
-    );
     // Keep authentication identity valid so the action reaches the real loop.
     // Damage only this owned fixture while an actual user action is pending.
     // The real loop fails and cleans up; restore the bytes before ordinary resume.
-    await wait(()=>evaluate("document.querySelector('#table').contentDocument.querySelector('#btn-fold')?.disabled===false"));
+    // #367: wait for the host's own turn. Before it reaches the table a fold press finds no open
+    // decision and sends nothing. If no engine step then reads the damage (it went in after the
+    // last AI step, or an AI step that had already read state.json wrote the good bytes back over
+    // it), the loop waits on the host for good and the state wait below times out on playing.
+    // Up to five AI seats can act before the host's first decision; give that its own 60 s,
+    // apart from the fault's budgets below.
+    await wait(()=>evaluate(HOST_TURN_OPEN), 60000);
     await evaluate("window.__recoveryDocument=document.querySelector('#table').contentDocument");
-    const engineFile=path.join(app.manager.current.sessionDir,'state.json');
-    const engineBeforeFault=fs.readFileSync(engineFile);
+    const sessionDir=app.manager.current.sessionDir,engineFile=path.join(sessionDir,'state.json');
+    let engineBeforeFault=null;
     const beforeFault=app.manager.snapshot();
     try {
-      fs.writeFileSync(engineFile,JSON.stringify({...JSON.parse(engineBeforeFault),seats:null}));
-      // #320: the deal is random; with a check available the first fold press only arms it and
-      // sends nothing, so the manager would stay playing until the state wait gives up. Press again.
-      await evaluate("(()=>{const fold=document.querySelector('#table').contentDocument.querySelector('#btn-fold');fold.click();if(fold.classList.contains('is-armed'))fold.click();})()");
-      await state('error');
+      // Under the engine's own mutex (engine/state.js), so no engine step can be between its
+      // read and its write of state.json while the damage goes in. The callback is synchronous,
+      // so the in-process loop cannot fail between the playing check and the write.
+      runExclusive(sessionDir,()=>{
+        assert.equal(app.manager.snapshot().state,'playing','the loop is still playing when the engine damage goes in');
+        engineBeforeFault=fs.readFileSync(engineFile);
+        writeJsonAtomic(engineFile,{...JSON.parse(engineBeforeFault),seats:null});
+      });
+      // Drive the fold until the loop fails into error: 20 s for a fold press, then 20 s from the
+      // first one, so a slow browser evaluation does not use up the loop's time. Retries do not
+      // extend it. Whichever engine call reads the damage first (the fold's step, or a recovery
+      // read after a relay fault) is the error this step needs. On a timeout, name the branch a
+      // recurrence took: what the presses did, what the table showed last (with the count of
+      // action POSTs), and whether the damage is still on disk. The manager's state decides the
+      // step, not the browser: a drive whose evaluation fails is recorded as the last observation
+      // and the loop keeps polling, so a browser hiccup after the fold went out cannot fail a
+      // fault that has succeeded.
+      const presses=[];let last=null,foldAt=null;
+      for (const started=Date.now(); !(app.manager.snapshot().state==='error' && !app.manager.snapshot().pendingRequestId);) {
+        if (Date.now()>(foldAt??started)+20000) {
+          let damage;
+          try {damage=JSON.parse(fs.readFileSync(engineFile)).seats===null?'present':'gone';} catch (e) {damage=`unreadable: ${e.code??e.message}`;}
+          throw new Error(`journey state timeout ${app.manager.snapshot().state}; engine-fault presses ${JSON.stringify(presses)} last ${last}, damage ${damage}`);
+        }
+        if (app.manager.snapshot().state==='playing') {
+          let drove=null;
+          try {drove=await evaluate(FOLD_DRIVE);} catch (error) {last=`evaluation failed: ${String(error?.message).slice(0,200)}`;}
+          if (drove!==null) {
+            last=drove;
+            const {did}=JSON.parse(drove);
+            if (did && presses.length<6) presses.push(drove);
+            if (did==='fold') foldAt??=Date.now();
+          }
+        }
+        await new Promise((r)=>setTimeout(r,100));
+      }
+      // Best effort: the wrapper only counts POSTs and passes every call through, so a table
+      // that keeps it changes nothing for the later steps.
+      await evaluate("document.querySelector('#table').contentWindow.__faultRestore?.()").catch(()=>{});
+      // The error is the engine's: every engine command on seats: null answers code ERROR, which
+      // the manager reports as both error and errorDetail.run. A relay fault that ends the run
+      // reports its own code, and an uncoded exception reaches error as SESSION_FAILED.
+      const faulted=app.manager.snapshot();
+      assert.deepEqual({error:faulted.error,run:faulted.errorDetail?.run},{error:'ERROR',run:'ERROR'},`the loop failed on the damaged engine state: ${JSON.stringify({error:faulted.error,errorDetail:faulted.errorDetail,presses})}`);
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
-    } finally {fs.writeFileSync(engineFile,engineBeforeFault);}
+    } finally {if(engineBeforeFault)fs.writeFileSync(engineFile,engineBeforeFault);}
     // The manager reaches error before the browser's polling render does. Wait
     // for the actual recovery control to own its click point after layout.
     await wait(()=>evaluate(`(() => {
@@ -231,7 +304,24 @@ export async function runLobbyJourney(outDir) {
       return r.width>0 && r.height>0 && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
     })()`));
     await click('#recover');await state('playing');
-    await wait(()=>evaluate("document.querySelector('#table').contentDocument.querySelector('#btn-fold')?.disabled===false"));
+    // A press the relay refused while the loop was stopping (a relay fault's recovery read can
+    // find the damage before the fold arrives) leaves the restored decision holding the host's
+    // fold as an intent the relay never received: the table offers only its retry and fold stays
+    // disabled. Press that retry, so the fold reaches the resumed loop and the host's next
+    // decision opens. As in the fault loop, an evaluation that fails is recorded and polling goes
+    // on, since this loop issues evaluations the step before #367 did not.
+    const resumeRetries=[];let resumeLast=null;
+    for (const deadline=Date.now()+60000;;) {
+      let seen=null;
+      try {seen=await evaluate(RESUME_POLL);} catch (error) {resumeLast=`evaluation failed: ${String(error?.message).slice(0,200)}`;}
+      if (seen==='open') break;
+      if (seen!==null) {
+        resumeLast=seen;
+        if (seen.startsWith('retry') && resumeRetries.length<4) resumeRetries.push(seen);
+      }
+      if (Date.now()>deadline) throw new Error(`journey state timeout ${app.manager.snapshot().state}; after resume, retries ${JSON.stringify(resumeRetries)} last ${resumeLast}`);
+      await new Promise((r)=>setTimeout(r,100));
+    }
     assert.equal(app.manager.snapshot().gameId,beforeFault.gameId);
     assert.equal(await evaluate("document.querySelector('#table').contentDocument===window.__recoveryDocument && !document.querySelector('#game').hidden"),true);
     check('host-iframe-survives-error-resume');

@@ -167,6 +167,47 @@ function lastLook(root, current, limits) {
   }
 }
 
+// The wall time of each step of a write, added to `steps[step]` in ms (an object of the write's own): `start(step)`
+// ends the step in progress and starts another, `stop()` ends it. A step that throws keeps the time it ran
+// (appendTrainerRow stops the clock however the write ends). A clock that cannot be read never throws into the write:
+// it stops for good, and the write reports no step at all (`failed`).
+function stopwatch(steps) {
+  let step = null;
+  let since = 0;
+  let failed = false;
+  const now = () => {
+    if (failed) return null;
+    try {
+      const ms = performance.now();
+      if (Number.isFinite(ms)) return ms;
+    } catch { /* below */ }
+    failed = true;
+    return null;
+  };
+  const stop = () => {
+    if (step !== null) {
+      const ms = now();
+      if (ms !== null) steps[step] = (steps[step] ?? 0) + ms - since;
+    }
+    step = null;
+  };
+  return {
+    start(name) { stop(); const ms = now(); if (ms !== null) { step = name; since = ms; } },
+    stop,
+    failed: () => failed,
+  };
+}
+// The step times, handed to the caller's `timing` once the write is over: nothing of it is read or written before,
+// and a `timing` that cannot be read or written, or that is the row or the options themselves, gets nothing.
+function report(options, row, steps) {
+  let out;
+  try { out = options.timing; } catch { return; }
+  if (out === null || typeof out !== 'object' || out === row || out === options) return;
+  for (const [step, ms] of Object.entries(steps)) {
+    try { out[step] = (out[step] ?? 0) + ms; } catch { /* a diagnostic never changes the record */ }
+  }
+}
+
 /**
  * Adds one row, in one atomic publication (called inside the drill lock, which every write of the lab's takes). A
  * corrupt file is first kept, as the very bytes that were found corrupt, under another name (never over an existing
@@ -180,28 +221,58 @@ function lastLook(root, current, limits) {
  * the store directory — replacing its staged file, swapping directories — a case the record defends against: one that
  * can do that can write the record itself. The checks fail closed where they see such a thing.) Throws with a code
  * when the row is not recorded; returns what the file now holds (the row is in it). `afterRead` and `beforePublish`
- * are test seams: called once the file has been read, and once the new bytes are staged.
+ * are test seams: called once the file has been read, and once the new bytes are staged. `timing`, when given, is an
+ * object the wall time of each step is added to, in ms, once the write is over (a platform diagnostic, #378; nothing the
+ * record does depends on it, and it is never read before): `read` (the file read and checked), `keep` (a corrupt file kept aside), `build` (cut and serialized), `stage`
+ * (the staged file made, written, synced and read back), `look` (the last look), `publish` (the staged file looked
+ * at once more, renamed into place and closed) and, when the last look refuses the write, `cleanup` (the staged file
+ * removed). A write that fails has the steps it began, the failing one included; a staging or a publication that
+ * fails removes the staged file within its own step. The test seams run between steps and are not timed.
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = {}) {
+export function appendTrainerRow(root, row, options = {}) {
+  const { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = options;
+  const steps = {};
+  const clock = stopwatch(steps);
+  try { return appendRow(root, row, { at, limits, afterRead, beforePublish }, clock); } finally {
+    clock.stop();
+    if (!clock.failed()) report(options, row, steps);
+  }
+}
+function appendRow(root, row, { at, limits, afterRead, beforePublish }, clock) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
+  clock.start('read');
   const current = readRaw(root, limits);
+  clock.stop();
   afterRead?.();
   let doc;
   if (current.status === 'ok') doc = current.doc;
   else if (current.status === 'absent') doc = fresh(at);
   else if (current.status === 'corrupt') {
     const preservedAs = `lab-trainer.corrupt-${at.replace(/[:.]/g, '-')}.json`;
+    clock.start('keep');
     try { writeContained(root, [preservedAs], current.bytes, { mode: 'create' }); } catch (error) {
       throw coded('TRAINER_PRESERVE_FAILED', 'the record is damaged and could not be kept aside', error);
     }
     doc = fresh(at);
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
+  clock.start('build');
   const next = bounded(doc, row, limits);
+  clock.start('stage');
   writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
-    beforePublish?.();
-    lastLook(root, current, limits);
+    clock.stop();
+    try {
+      beforePublish?.();
+      clock.start('look');
+      lastLook(root, current, limits);
+    } catch (error) {
+      // Refused: what follows, until the refusal comes back, is the staged file's removal.
+      clock.start('cleanup');
+      throw error;
+    }
+    clock.start('publish');
   } });
+  clock.stop();
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
 }
 

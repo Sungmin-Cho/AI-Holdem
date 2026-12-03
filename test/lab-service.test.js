@@ -1740,3 +1740,49 @@ test('#363 t7: an answer whose staged row is no longer exactly what was written 
     if (how === 'replaced') assert.ok(fs.readFileSync(training(store, taken)).equals(foreign), 'the file under the staging name is left as it is');
   }
 });
+
+test('#378: the record\'s timing is a diagnostic: a CPU clock that cannot be read, before the row or after it, changes no reply and no row', async (t) => {
+  // The service writes its lab-gate events to the platform diagnostics directory, read back here.
+  const before = process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS;
+  const diagnostics = createOwnedTempDir('lab-diagnostics');
+  process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = diagnostics;
+  t.after(() => { if (before === undefined) delete process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS; else process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = before; });
+  const events = () => (fs.existsSync(path.join(diagnostics, 'events.jsonl')) ? fs.readFileSync(path.join(diagnostics, 'events.jsonl'), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [])
+    .filter((row) => row.kind === 'lab-gate' && row.pid === process.pid && typeof row.trainerMs === 'number');
+  const { store, service } = lab(t, { createWorker: () => scriptedWorker() });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId });
+  await sleep(5);
+  const real = process.cpuUsage;
+  for (const failing of [1, 2]) {
+    const { question } = await service.deal({ solveId: started.solveId }, () => {});
+    // The failing read: the first (before the row is written) or the second (once it is).
+    let calls = 0;
+    t.mock.method(process, 'cpuUsage', (...args) => { calls += 1; if (calls >= failing) throw new Error('no CPU time'); return real.apply(process, args); });
+    const rows = trainerRows(store).length;
+    const seen = events().length;
+    const answered = await service.answer({ questionId: question.questionId, action: 0 }, () => {});
+    process.cpuUsage.mock.restore();
+    assert.equal(answered.recorded, true, `read ${failing}`);
+    assert.equal(trainerRows(store).length, rows + 1, `read ${failing}: one row`);
+    // The same answer again is the same reply and writes nothing.
+    assert.deepEqual(await service.answer({ questionId: question.questionId, action: 0 }, () => {}), answered);
+    assert.equal(trainerRows(store).length, rows + 1, `read ${failing}: still one row`);
+    const [event] = events().slice(seen);
+    assert.equal(event.trainerCpuMs, null, `read ${failing}: ${JSON.stringify(event)}`);
+    assert.deepEqual(Object.keys(event.trainerSteps), ['read', 'build', 'stage', 'look', 'publish'], JSON.stringify(event));
+  }
+  // With the clock readable, the CPU time is there; reading it, however slow, is not in the record's wall time (the
+  // record call alone, its steps and what builds the row).
+  const { question } = await service.deal({ solveId: started.solveId }, () => {});
+  const seen = events().length;
+  const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  t.mock.method(process, 'cpuUsage', (...args) => { pause(300); return real.apply(process, args); });
+  await service.answer({ questionId: question.questionId, action: 0 }, () => {});
+  process.cpuUsage.mock.restore();
+  const [event] = events().slice(seen);
+  assert.ok(Number.isFinite(event.trainerCpuMs) && event.trainerCpuMs >= 0, JSON.stringify(event));
+  const steps = Object.values(event.trainerSteps).reduce((sum, ms) => sum + ms, 0);
+  assert.ok(event.trainerMs - steps < 250, `the CPU readings are outside the wall time: ${JSON.stringify(event)}`);
+  assert.ok(steps <= event.trainerMs + Object.keys(event.trainerSteps).length, `the steps are within the record call: ${JSON.stringify(event)}`);
+});

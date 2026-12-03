@@ -37,6 +37,18 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
  * What the user changes at once, without the service, is small: the tab, the
  * seat, the matrix view, and inside an open range editor the brush, the side
  * and the draft. None of it decides whose content is shown.
+ *
+ * A cover (the end of the minute since the gate last said "open", the page
+ * going out of view, the page coming back) takes the content off the screen
+ * until a check made for the view the page is in says "open" while the page is
+ * in view (#371). What a content read brings back under a cover (its content,
+ * or a refusal that closes a trainer question) is not put in place: if what it
+ * was read for is still wanted, it is owed, and the first turn that fills the
+ * tab once the cover is lifted reads it again (a read sent meanwhile replaces
+ * it; an owed answer is left to a click on its question that waits behind that
+ * turn, and stays owed if that click's turn finds the page covered again).
+ * Other failures are dealt with as before. What was put in place before a
+ * cover stays and is not read again.
  */
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   // `now` measures elapsed time: a clock that never goes back (a wall clock can be set back).
@@ -73,10 +85,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let turn = 0;          // the selection made last: an earlier one still waiting in the queue is skipped
   let detailing = 0;     // the class picked last in a trainer answer
   let listing = 0;       // the hand asked for last
-  let gradingFor = null; // the question being graded
+  let gradingFor = null; // the reservation of the answer being graded: a mark ({ question }) of its own (#371)
   let staleRuns = 0;     // reads answered "the solve moved on" in a row
   let lostBy = null;
   let historyGen = 0;    // moves whenever the trainer record's trends on screen (or on their way) stop applying
+  // Covers and what came back under one (#371): the page is out of view (`hide`, until `resume`); the one content
+  // read whose answer came after a cover and is still wanted, made again by the next `show()` that sends it; the
+  // action a service that keeps the trainer record is known to have taken for a question (it graded it); and the
+  // clicks on a choice that wait for their turn (a change takes their reservation, not their place in the queue).
+  let away = false;
+  let owed = null;
+  let took = null;
+  const clicks = new Set();
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
@@ -171,6 +191,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function clearContent() {
     supersede();
     Object.assign(state, NO_CONTENT);
+    owed = null;
   }
   const unwatch = () => { watching += 1; if (poller) { clearTimer(poller); poller = null; } };
   // The page stops asking about the solve by itself (progress could not be read, or its reads keep being answered
@@ -415,6 +436,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!readable() || !visible() || state.stalled) return;
     // A read that failed and waits for the user is not made again behind their back.
     if (state.retryContent) return;
+    // A read whose answer came after a cover, and is still wanted, is made now, in place of the tab's own. Only a turn
+    // that sends it takes it: one that finds the page covered (returned above) leaves it for the next.
+    if (owed) {
+      const debt = owed;
+      // (An answer owed for a question that a click, waiting behind this turn, is to answer is left to that click.)
+      if (debt.valid() && debt.waiting?.()) return;
+      owed = null;
+      if (debt.valid()) { await debt.redo(); return; }
+    }
     // What is read for the tab as it is now is not shown if the tab is left meanwhile.
     const mine = turn;
     const latest = () => mine === turn;
@@ -426,18 +456,34 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * One read of content, inside an operation. Null when there is nothing to show: the page was left, the solve
    * moved on (it is then looked at again), a measurement run is open, or the request failed (`again` is kept for
    * the retry button when the service was merely busy). What it brings is put on screen by `install`, in the turn in
-   * which it is found usable and still `valid`.
+   * which it is found usable and still `valid`, and only if no cover came while it was on its way: then, if still
+   * wanted, it is owed, and `redo` makes it again once the cover is lifted (#371). `arrived` hears every success;
+   * `waiting` says whether the read, owed, is to be left to a click that is waiting its turn. `grading` is the answer
+   * reservation this read may release.
    */
-  async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {}, final = [] } = {}) {
+  async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {}, final = [], redo, arrived = () => {}, waiting = null, grading = null } = {}) {
+    // A read sent now is newer than the one owed, if any: that one was sent before the cover, and whatever has its
+    // turn since queued after it (or is the owed read itself, made again).
+    owed = null;
     const answer = usable(await ask(route, { method: 'POST', body }));
+    const release = () => { if (grading && gradingFor === grading) { gradingFor = null; state.grading = false; } };
     if (answer.code === 'DISPOSED') return null;
+    // Content reads are sent only on an uncovered page, and nothing lifts a cover while one is on its way (only a gate
+    // check's own turn does): an answer that finds the page covered was asked for in a view that has ended since.
+    // It is not put in place. If it is still wanted, it is owed, and its retry and notice go (the read went through).
+    const owe = () => {
+      state.retryContent = null;
+      if (!state.stalled) state.readError = null;
+      owed = { valid, redo, waiting };
+    };
     if (!answer.ok) {
       // A failure that is about the whole page is acted on whoever asked.
       if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(answer.code, 'readError'); return null; }
       // A refusal the caller answers itself (no retry: asking again gets the same answer), in this same turn.
       if (own.includes(answer.code)) {
         staleRuns = 0;
-        if (gradingFor) { gradingFor = null; state.grading = false; }
+        release();
+        if (state.veiled) { if (valid()) owe(); return null; }
         if (valid()) refuse(answer.code);
         // Painted in this turn too, like content that is installed: a refusal heard later never paints it first.
         emit();
@@ -474,7 +520,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         void enqueue(show);
         return null;
       }
-      if (gradingFor) { gradingFor = null; state.grading = false; }
+      release();
       // Any other failure of a read can be tried again by the user (unless asking again cannot change the answer).
       state.readError = answer.code;
       state.retryContent = final.includes(answer.code) ? null : { again, valid, detail };
@@ -482,9 +528,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return null;
     }
     staleRuns = 0;
+    arrived(answer);
     // It came through the gate just now.
     opened();
     if (!valid()) return null;
+    if (state.veiled) { owe(); return null; }
     state.retryContent = null;
     if (!state.stalled) state.readError = null;
     // Put on screen in this very turn, the one in which it was found usable and still wanted, and painted in it too:
@@ -515,7 +563,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (detail && state.view !== 'strategy') return;
     const wanted = detail ? () => latest() && state.view === 'strategy' : latest;
     await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}) }), () => go(path, steps, detail), wanted,
-      (answer) => { Object.assign(state, { node: answer.node, path, steps, detail }); }, { detail: Boolean(detail) });
+      (answer) => { Object.assign(state, { node: answer.node, path, steps, detail }); }, { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest) });
   }
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
   const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest));
@@ -539,7 +587,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
     const body = reading(state.side === null ? {} : { side: state.side });
     // It remembers the solve and the revision it was dealt from.
-    await content('/api/lab/deal', body, () => deal(), latest, (answer) => { state.question = { ...answer.question, solveId: body.solveId, revision: body.revision }; });
+    // (Owed, it is dealt again as the tab stands then: a question that was never on screen, for the seat chosen now.)
+    await content('/api/lab/deal', body, () => deal(), latest, (answer) => { state.question = { ...answer.question, solveId: body.solveId, revision: body.revision }; },
+      { redo: () => dealNow(latest) });
   }
   /** A new training question from the solved spot. The one on screen is over at the click. */
   function deal() {
@@ -567,37 +617,55 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function answer(index, asked = state.question) {
     const question = state.question;
     if (!question || question !== asked || state.feedback || state.grading || state.questionClosed) return Promise.resolve();
-    gradingFor = question;
+    // The click's reservation, its own: no other answer releases it (only its own, or whatever supersedes the tab's
+    // reads or takes the question away).
+    const mark = { question };
+    gradingFor = mark;
     state.grading = true;
+    clicks.add(mark);
     emit();
-    return enqueue(async () => {
-      try {
-        // Its question must still be the one on screen, unanswered, of the solve that stands there.
-        // (A click queued while an earlier one was on its way finds the question closed if that one was refused for good.)
-        if (state.question !== question || state.feedback || state.questionClosed || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
-        const logged = typeof question.questionId === 'string' && state.presets?.trainerLog === true;
-        const valid = () => state.question === question && !state.feedback;
-        const install = (graded) => {
-          state.feedback = graded.grade;
-          // Three states: saved (the service said so), not saved, and not said (worded as neither).
-          state.recorded = logged ? (graded.recorded === true ? true : graded.recorded === false ? false : null) : null;
-          state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
-            converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
-        };
-        // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
-        // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
-        const refuse = (code) => { Object.assign(state, { questionClosed: code, retryContent: null, readError: null }); };
-        // An answer the service cannot take as it is (an action outside the question's menu) is not offered again.
-        const final = ['LAB_SPEC_INVALID'];
-        if (logged) await content('/api/lab/answer', { questionId: question.questionId, action: index }, () => answer(index, question), valid, install, { own: ['LAB_ANSWERED', 'LAB_QUESTION_GONE'], refuse, final });
-        else {
-          await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
-            hand: question.hand, action: index }, () => answer(index, question), valid, install, { final });
-        }
-      } finally {
-        if (gradingFor === question) { gradingFor = null; state.grading = false; }
+    return enqueue(() => answerNow(question, index, mark));
+  }
+  // An answer in its turn (also an owed one, made again by show()). The question is being graded until its turn is over:
+  // under the click's reservation, or, when it has none (a change took it, or it is an owed answer made again), under
+  // one of its own, painted before the answer is awaited; not over another click's.
+  async function answerNow(question, index, mark = { question }) {
+    clicks.delete(mark);
+    try {
+      // Its question must still be the one on screen, unanswered, of the solve that stands there.
+      // (A click queued while an earlier one was on its way finds the question closed if that one was refused for good.)
+      if (state.question !== question || state.feedback || state.questionClosed || !readable() || !visible() || state.solve.solveId !== question.solveId || state.solve.revision !== question.revision) return;
+      if (!gradingFor) { gradingFor = mark; state.grading = true; emit(); }
+      const logged = typeof question.questionId === 'string' && state.presets?.trainerLog === true;
+      // A service that keeps the record keeps the first action it takes for a question and answers another
+      // "answered": once it is known to have taken one (it graded it), that is the action the question is answered
+      // with, whatever was clicked since. (A refusal says nothing of which one it took; one that keeps nothing grades
+      // whatever it is sent.)
+      const sent = logged && took?.question === question ? took.index : index;
+      const valid = () => state.question === question && !state.feedback;
+      const install = (graded) => {
+        state.feedback = graded.grade;
+        // Three states: saved (the service said so), not saved, and not said (worded as neither).
+        state.recorded = logged ? (graded.recorded === true ? true : graded.recorded === false ? false : null) : null;
+        state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
+          converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
+      };
+      // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
+      // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
+      const refuse = (code) => { Object.assign(state, { questionClosed: code, retryContent: null, readError: null }); };
+      // An answer the service cannot take as it is (an action outside the question's menu) is not offered again.
+      const final = ['LAB_SPEC_INVALID'];
+      const owing = { redo: () => answerNow(question, sent), waiting: () => [...clicks].some((click) => click.question === question), grading: mark };
+      if (logged) {
+        await content('/api/lab/answer', { questionId: question.questionId, action: sent }, () => answer(sent, question), valid, install,
+          { own: ['LAB_ANSWERED', 'LAB_QUESTION_GONE'], refuse, final, ...owing, arrived: () => { took = { question, index: sent }; } });
+      } else {
+        await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
+          hand: question.hand, action: sent }, () => answer(sent, question), valid, install, { final, ...owing });
       }
-    });
+    } finally {
+      if (gradingFor === mark) { gradingFor = null; state.grading = false; }
+    }
   }
   /** The combos of one hand class at the node of the answered question (the feedback's own node, not the browser's). */
   function selectFeedback(cls) {
@@ -610,17 +678,20 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!state.stalled) state.readError = null;
     if (cls === state.feedbackDetail) { Object.assign(state, { feedbackDetail: null, feedbackRows: null }); emit(); return Promise.resolve(); }
     const current = () => ticket === detailing && state.question === question && state.feedback === feedback && state.view === 'strategy';
-    return enqueue(async () => {
-      if (!current() || !readable() || !visible()) return;
-      await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
-        () => selectFeedback(cls), current, (answered) => { Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null }); }, { detail: true });
-    });
+    return enqueue(() => feedbackNow(question, cls, current));
+  }
+  async function feedbackNow(question, cls, current) {
+    if (!current() || !readable() || !visible()) return;
+    await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, detail: cls },
+      () => selectFeedback(cls), current, (answered) => { Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null }); },
+      { detail: true, redo: () => feedbackNow(question, cls, current) });
   }
   async function compareNow(latest = () => true) {
     const hero = state.spot.hero;
     if (!hero || state.mode !== 'mine') return;
     await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest,
-      (graded) => { Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null }); });
+      (graded) => { Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null }); },
+      { redo: () => compareNow(latest) });
   }
 
   // ---- played hands ---------------------------------------------------------------------------------------------
@@ -850,7 +921,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // spot, starting a solve) and a read of what is on screen.
   function again(slot) {
     const kept = state[slot];
-    if (!kept || state.busy || authLost()) return;
+    // (A read is not made while the page is covered: its retry is kept for when the cover is lifted.)
+    if (!kept || state.busy || authLost() || (slot === 'retryContent' && state.veiled)) return;
     state[slot] = null;
     state[slot === 'retry' ? 'error' : 'readError'] = null;
     emit();
@@ -895,7 +967,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!gate.ok && serviceLost(gate.code)) failure(gate.code, 'readError');
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
-      if (!open || period !== gatePeriod) return;
+      // (Nor does any answer while the page is out of view: nobody would see what it shows.)
+      if (!open || period !== gatePeriod || away) return;
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).
       if (state.locked) { state.locked = false; if (hidesContent(state.error)) state.error = null; }
@@ -907,10 +980,19 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   /** The page comes back into view after a while unseen: whatever it shows is covered until the gate has been asked. */
   function resume() {
+    away = false;
     gatePeriod += 1;
     state.gateUnknown = false;
     cover();
     return checkGate();
+  }
+  /**
+   * The page goes out of view: what it shows is covered at once, like the minute's cover, so that nothing is read for
+   * the screen, and nothing read before is put on it, until it is back in view and the gate says "open" (#371).
+   */
+  function hide() {
+    away = true;
+    cover();
   }
 
   // ---- the trainer record -------------------------------------------------------------------------------------
@@ -986,7 +1068,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The refused authorization, while it holds (the status line says so whatever else was cleared since).
   const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
-    refusing, refusal, setMode, setSide, more, stop, checkGate, resume, settled, onItsTab,
+    refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
@@ -994,7 +1076,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
-      disposed = true; unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+      disposed = true; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
     } };
 }
 
@@ -1737,8 +1819,10 @@ export function mountLab({ doc = document, location = window.location, history =
   const gateTimer = every(() => { if (doc.visibilityState !== 'hidden') void controller.checkGate(); }, GATE_MS);
   stopping.push(() => stopHeartbeat(), () => stopEvery(gateTimer));
   doc.defaultView?.addEventListener('pagehide', () => controller.dispose(), { once: true });
-  // Back in view after being hidden: nothing was checked meanwhile, so the content is covered until the gate is asked.
-  doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') void controller.resume(); });
+  // Out of view the content is covered (#371); back in view after being hidden, it stays covered until a check made
+  // since says "open" (one answered while it was out of view lifts nothing). A page opened out of view starts covered.
+  doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') void controller.resume(); else if (doc.visibilityState === 'hidden') controller.hide(); });
+  if (doc.visibilityState === 'hidden') controller.hide();
   // A page brought back from the back/forward cache has a controller that was closed and content nobody has checked
   // since: it starts over (as the play record page does).
   doc.defaultView?.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
