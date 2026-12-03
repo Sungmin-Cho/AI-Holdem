@@ -50,23 +50,28 @@ export const requiredJourneyChecks = [
 // markup ships #btn-fold enabled and #action-status with text, and the hidden bar leaves both as
 // they are, so neither of them alone says whose turn it is (#367).
 const HOST_TURN_OPEN = "(()=>{const d=document.querySelector('#table')?.contentDocument;const bar=d?.querySelector('#action-bar'),fold=d?.querySelector('#btn-fold');return Boolean(bar&&!bar.hidden&&fold&&!fold.disabled);})()";
-// Press fold on that decision and record what the press sent: every action POST the table makes
-// until the first one (the fetch wrapper then removes itself). #320: the deal is random; with a
-// check available the first press only arms fold and sends nothing, so press again.
-const FOLD_PRESS = `(() => {
+// One drive of the engine-fault fold, checked and pressed in the same evaluation so the decision
+// cannot close in between: press the action's retry if the table offers one (a transient refusal
+// of the POST), else fold if the host's decision is open. Sending disables fold at once, so a
+// repeated drive does not send twice. #320: the deal is random; with a check available the first
+// press only arms fold and sends nothing, so press again. A fetch wrapper in the table frame
+// records the action POSTs (__faultPosts) until __faultRestore() puts fetch back.
+const FOLD_DRIVE = `(() => {
   const w = document.querySelector('#table').contentWindow, d = w.document;
-  const fold = d.querySelector('#btn-fold'), bar = d.querySelector('#action-bar');
-  const posts = w.__faultPosts = [];
-  const original = w.fetch;
-  w.fetch = function (url, options) {
-    if (options?.method === 'POST' && /\\/action$/.test(String(url))) { posts.push(JSON.parse(options.body).action); w.fetch = original; }
-    return original.apply(this, arguments);
-  };
-  const seen = () => ({ bar: !bar.hidden, disabled: fold.disabled, armed: fold.classList.contains('is-armed'), check: !d.querySelector('#btn-check').hidden });
-  const before = seen();
-  fold.click();
-  if (fold.classList.contains('is-armed')) fold.click();
-  return JSON.stringify({ before, after: seen(), status: d.querySelector('#action-status').textContent });
+  if (!w.__faultPosts) {
+    const posts = w.__faultPosts = [], original = w.fetch;
+    w.__faultRestore = () => { w.fetch = original; };
+    w.fetch = function (url, options) {
+      if (options?.method === 'POST' && /\\/action$/.test(String(url))) posts.push(JSON.parse(options.body).action);
+      return original.apply(this, arguments);
+    };
+  }
+  const fold = d.querySelector('#btn-fold'), bar = d.querySelector('#action-bar'), retry = d.querySelector('#action-retry');
+  let did = null;
+  if (retry && !retry.hidden && !retry.disabled) { retry.click(); did = 'retry'; }
+  else if (!bar.hidden && !fold.disabled) { fold.click(); if (fold.classList.contains('is-armed')) fold.click(); did = 'fold'; }
+  return JSON.stringify({ did, bar: !bar.hidden, fold: fold.disabled ? 'disabled' : fold.classList.contains('is-armed') ? 'armed' : 'enabled',
+    posts: w.__faultPosts.length, status: d.querySelector('#action-status').textContent });
 })()`;
 export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
@@ -242,17 +247,24 @@ export async function runLobbyJourney(outDir) {
         engineBeforeFault=fs.readFileSync(engineFile);
         writeJsonAtomic(engineFile,{...JSON.parse(engineBeforeFault),seats:null});
       });
-      const pressed=await evaluate(FOLD_PRESS);
-      try {await state('error');}
-      catch (error) {
-        // Name the branch a recurrence took: what the press saw and sent, and whether the damage
-        // is still on disk.
-        let posts,damage;
-        try {posts=await evaluate("JSON.stringify(document.querySelector('#table').contentWindow.__faultPosts??null)");} catch (e) {posts=`unread: ${e.message}`;}
-        try {damage=JSON.parse(fs.readFileSync(engineFile)).seats===null?'present':'gone';} catch (e) {damage=`unreadable: ${e.code??e.message}`;}
-        throw new Error(`${error.message}; engine-fault fold ${pressed}, posts ${posts}, damage ${damage}`);
+      // Drive the fold until the loop fails into error. On a timeout, name the branch a
+      // recurrence took: what the presses did, what the table showed last, and whether the
+      // damage is still on disk.
+      const presses=[];let last=null;
+      for (const deadline=Date.now()+20000; !(app.manager.snapshot().state==='error' && !app.manager.snapshot().pendingRequestId);) {
+        if (Date.now()>deadline) {
+          let damage;
+          try {damage=JSON.parse(fs.readFileSync(engineFile)).seats===null?'present':'gone';} catch (e) {damage=`unreadable: ${e.code??e.message}`;}
+          throw new Error(`journey state timeout ${app.manager.snapshot().state}; engine-fault presses ${JSON.stringify(presses)} last ${last}, damage ${damage}`);
+        }
+        if (app.manager.snapshot().state==='playing') {
+          last=await evaluate(FOLD_DRIVE);
+          if (JSON.parse(last).did && presses.length<6) presses.push(last);
+        }
+        await new Promise((r)=>setTimeout(r,100));
       }
-      assert.deepEqual(JSON.parse(await evaluate("JSON.stringify(document.querySelector('#table').contentWindow.__faultPosts)")),['fold'],`the host fold reached the loop: ${pressed}`);
+      const posts=JSON.parse(await evaluate("(()=>{const w=document.querySelector('#table').contentWindow;w.__faultRestore?.();return JSON.stringify(w.__faultPosts??null);})()"));
+      assert.ok(Array.isArray(posts) && posts.length>0 && posts.every((action)=>action==='fold'),`the host fold was sent before the error: ${JSON.stringify(posts)} ${JSON.stringify(presses)}`);
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
