@@ -923,12 +923,14 @@ function within(promise, ms, what) {
 
 // #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might) and
 // says so (or, if it cannot open it, exits 2 without saying so); once `go` exists it holds the file HOLD_MS more, then
-// lets go and exits on its own (without `go` within GATE_MS it lets go at once). The waiter is this process (the
+// lets go and exits on its own (without `go` within GATE_MS it lets go at once and exits 3). The waiter is this process (the
 // acquire is synchronous, so nothing here needs to run while it waits). The lock code's own refused opens of the pid
 // file are recorded by wrapping fs.openSync, and the waiting attempt's first one writes `go`: the countdown starts
 // only once the refusal the test is about has been met, so neither the holder's registration (a synchronous identity
 // probe on Windows, another PowerShell, that can take seconds) nor a pause of this process can use up the hold first.
-// The waiting attempt's budget (WAIT_MS) covers the hold with room for a pause of this process within it.
+// The waiting attempt's budget (WAIT_MS) covers the hold with room for a pause of this process within it. A
+// `judgeRead` hook that only records lets the test see the rounds: each starts with a `present` read, and the pid file
+// is opened only within a `decided` or `confirmed` read.
 test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holding it without sharing reads waits and reclaims the lock once it is let go; one that tries once fails EBUSY', async (t) => {
   if (process.platform !== 'win32') { t.skip('Windows sharing modes'); return; }
   const root = createOwnedTempDir('holdem-mutex-read-refused');
@@ -944,7 +946,8 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     + `[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
     + `$until = (Get-Date).AddMilliseconds(${GATE_MS}); `
     + `while (-not (Test-Path -LiteralPath '${quoted(go)}') -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 20 }; `
-    + `if (Test-Path -LiteralPath '${quoted(go)}') { Start-Sleep -Milliseconds ${HOLD_MS} }; $f.Close(); [Console]::Out.WriteLine('closed')`;
+    + `if (-not (Test-Path -LiteralPath '${quoted(go)}')) { $f.Close(); exit 3 }; `
+    + `Start-Sleep -Milliseconds ${HOLD_MS}; $f.Close(); [Console]::Out.WriteLine('closed')`;
   const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   // Listen before anything can fail: a launch that fails reports `error` (and no pid).
@@ -964,6 +967,8 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     // The premise: Node's own open of the file is refused with EBUSY while the program holds it.
     assert.throws(() => fs.readFileSync(pidFile), { code: 'EBUSY' });
     const refusals = [];
+    const events = []; // judging reads (by stage) and refused opens of the pid file, in order
+    const hooks = { judgeRead: (stage) => { events.push(stage); } };
     let waiting = false, started = false;
     const open = fs.openSync;
     fs.openSync = (file, ...rest) => {
@@ -971,24 +976,35 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
       catch (error) {
         if (error.code === 'EBUSY' && path.resolve(String(file)) === path.resolve(pidFile)) {
           refusals.push(error);
+          events.push('refused');
           if (waiting && !started) { started = true; fs.closeSync(open(go, 'w')); } // the holder's countdown starts now
         }
         throw error;
       }
     };
-    let once, waited, refusedOnce;
+    let once, waited, refusedOnce, onceEvents, waitEvents;
     try {
       // Trying once: it must fail with the refusal it met, without entering.
-      once = await withNamedLock(root, NAME, () => { throw new Error('entered without the lock'); }, { timeoutMs: 0, retryMs: 20 })
+      once = await withNamedLock(root, NAME, () => { throw new Error('entered without the lock'); }, { timeoutMs: 0, retryMs: 20, hooks })
         .then(() => 'returned', (error) => error);
       refusedOnce = refusals.length;
+      onceEvents = events.splice(0);
       waiting = true;
-      waited = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: WAIT_MS, retryMs: 20 }).catch((error) => `failed ${error.code ?? error.message}`);
+      waited = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: WAIT_MS, retryMs: 20, hooks }).catch((error) => `failed ${error.code ?? error.message}`);
+      waitEvents = events.splice(0);
     } finally {
       fs.openSync = open;
     }
-    t.diagnostic(`node ${process.versions.node}: once ${once?.code ?? once?.message ?? once}; waiting ${waited} after ${refusals.length - refusedOnce} refused opens`);
-    assert.ok(refusedOnce >= 1, 'the attempt that tries once did not meet the refusal');
+    const count = (seq, event) => seq.filter((e) => e === event).length;
+    t.diagnostic(`node ${process.versions.node}: once ${once?.code ?? once?.message ?? once} (${onceEvents.join(' ')}); `
+      + `waiting ${waited} after ${refusals.length - refusedOnce} refused opens in ${count(waitEvents, 'present')} rounds`);
+    // One round, one refused read: the read is not retried within the round.
+    assert.deepEqual([count(onceEvents, 'present'), count(onceEvents, 'refused')], [1, 1], `the attempt that tries once: ${onceEvents.join(' ')}`);
+    // Every refused open is a judging read of its own, and the lock is judged again in a new round after the first.
+    assert.ok(waitEvents.every((e, i) => e !== 'refused' || ['decided', 'confirmed'].includes(waitEvents[i - 1])),
+      'a refused open of the waiting attempt was not a judging read of its own');
+    assert.ok(waitEvents.indexOf('present', waitEvents.indexOf('refused')) > waitEvents.indexOf('refused'),
+      'the waiting attempt did not start a new round after the refusal');
     assert.equal(once?.code, 'EBUSY', 'the attempt that tries once did not fail EBUSY');
     assert.equal(once, refusals[refusedOnce - 1], 'the attempt that tries once did not fail with the refusal it met');
     assert.equal(waited, String(process.pid), 'the waiting attempt did not hold the lock it entered');
