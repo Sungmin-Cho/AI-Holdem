@@ -74,6 +74,8 @@ const FOLD_DRIVE = `(() => {
   return JSON.stringify({ did, bar: !bar.hidden, fold: fold.disabled ? 'disabled' : fold.classList.contains('is-armed') ? 'armed' : 'enabled',
     posts: w.__faultPosts.length, status: d.querySelector('#action-status').textContent });
 })()`;
+// Press the action's retry if the table offers one; the table's status text when pressed, else ''.
+const RETRY_OFFERED = "(()=>{const d=document.querySelector('#table').contentDocument,r=d.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return '';r.click();return d.querySelector('#action-status').textContent||'(no status)';})()";
 export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const workspace = createBrowserWorkspace(),
@@ -236,7 +238,9 @@ export async function runLobbyJourney(outDir) {
     // decision and sends nothing. If no engine step then reads the damage (it went in after the
     // last AI step, or an AI step that had already read state.json wrote the good bytes back over
     // it), the loop waits on the host for good and the state wait below times out on playing.
-    await wait(()=>evaluate(HOST_TURN_OPEN));
+    // Up to five AI seats can act before the host's first decision; give that its own 60 s,
+    // apart from the fault's budgets below.
+    await wait(()=>evaluate(HOST_TURN_OPEN), 60000);
     await evaluate("window.__recoveryDocument=document.querySelector('#table').contentDocument");
     const sessionDir=app.manager.current.sessionDir,engineFile=path.join(sessionDir,'state.json');
     let engineBeforeFault=null;
@@ -273,9 +277,10 @@ export async function runLobbyJourney(outDir) {
       }
       await evaluate("document.querySelector('#table').contentWindow.__faultRestore?.()");
       // The error is the engine's: every engine command on seats: null answers code ERROR, which
-      // the manager reports as errorDetail.run. A relay fault that ends the run reports its own.
+      // the manager reports as both error and errorDetail.run. A relay fault that ends the run
+      // reports its own code, and an uncoded exception reaches error as SESSION_FAILED.
       const faulted=app.manager.snapshot();
-      assert.equal(faulted.errorDetail?.run,'ERROR',`the loop failed on the damaged engine state: ${JSON.stringify({error:faulted.error,errorDetail:faulted.errorDetail,presses})}`);
+      assert.deepEqual({error:faulted.error,run:faulted.errorDetail?.run},{error:'ERROR',run:'ERROR'},`the loop failed on the damaged engine state: ${JSON.stringify({error:faulted.error,errorDetail:faulted.errorDetail,presses})}`);
       assert.equal(app.manager.session,null);
       const unavailable=await fetch(`${app.origin}/api/game/${beforeFault.gameId}/events`,{headers:{authorization:`Bearer ${app.token}`,'x-game-epoch':beforeFault.gameEpoch}});
       assert.equal(unavailable.status,503);assert.equal((await unavailable.json()).code,'SESSION_UNAVAILABLE');
@@ -289,7 +294,18 @@ export async function runLobbyJourney(outDir) {
       return r.width>0 && r.height>0 && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
     })()`));
     await click('#recover');await state('playing');
-    await wait(()=>evaluate(HOST_TURN_OPEN));
+    // A press the relay refused while the loop was stopping (a relay fault's recovery read can
+    // find the damage before the fold arrives) leaves the restored decision holding the host's
+    // fold as an intent the relay never received: the table offers only its retry and fold stays
+    // disabled. Press that retry, so the fold reaches the resumed loop and the host's next
+    // decision opens.
+    const resumeRetries=[];
+    for (const deadline=Date.now()+60000; !(await evaluate(HOST_TURN_OPEN));) {
+      if (Date.now()>deadline) throw new Error(`journey state timeout ${app.manager.snapshot().state}; after resume, retries ${JSON.stringify(resumeRetries)}`);
+      const retried=await evaluate(RETRY_OFFERED);
+      if (retried && resumeRetries.length<4) resumeRetries.push(retried);
+      await new Promise((r)=>setTimeout(r,100));
+    }
     assert.equal(app.manager.snapshot().gameId,beforeFault.gameId);
     assert.equal(await evaluate("document.querySelector('#table').contentDocument===window.__recoveryDocument && !document.querySelector('#game').hidden"),true);
     check('host-iframe-survives-error-resume');
