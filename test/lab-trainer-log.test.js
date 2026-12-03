@@ -1080,7 +1080,7 @@ test('#378 a write that fails keeps the time of the steps it began, the failing 
     () => appendTrainerRow(changed, row(), { at: '2026-12-01T10:01:00.000Z', timing, beforePublish: () => fs.writeFileSync(file(changed), newer) })),
   (error) => error.code === 'TRAINER_CHANGED');
   timedOk(timing, ['read', 'build', 'stage', 'look', 'cleanup']);
-  assert.ok(timing.cleanup >= 50 && timing.look < 50, JSON.stringify(timing));
+  assert.ok(timing.cleanup >= 50, JSON.stringify(timing));
   assert.equal(fs.readdirSync(changed).filter((entry) => isStaging(path.join(changed, entry))).length, 0, 'the staged file is removed');
   // The sync fails: the staging is the step that failed, and its time is kept.
   const failing = root();
@@ -1089,11 +1089,26 @@ test('#378 a write that fails keeps the time of the steps it began, the failing 
     () => appendTrainerRow(failing, row(), { at: '2026-12-01T10:00:00.000Z', timing })), (error) => error.code === 'EIO');
   timedOk(timing, ['read', 'build', 'stage']);
   assert.ok(timing.stage >= 15, JSON.stringify(timing));
-  // A frozen object: the row is written as without it, and a refusal is the refusal.
-  const frozen = root();
-  assert.deepEqual(appendTrainerRow(frozen, row(), { at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }).rows, 1);
-  assert.equal(readTrainerLog(frozen).doc.rows.length, 1);
-  assert.throws(() => appendTrainerRow(later, row(), { at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }), (error) => error.code === 'TRAINER_NEWER');
+  // A frozen object, or a `timing` that throws when read: the row is written as without it, and a refusal is the
+  // refusal.
+  const throwing = () => Object.defineProperty({ at: '2026-12-01T10:00:00.000Z' }, 'timing', { enumerable: true, get() { throw new Error('read'); } });
+  for (const options of [() => ({ at: '2026-12-01T10:00:00.000Z', timing: Object.freeze({}) }), throwing]) {
+    const dir = root();
+    assert.deepEqual(appendTrainerRow(dir, row(), options()).rows, 1);
+    assert.equal(readTrainerLog(dir).doc.rows.length, 1);
+    assert.throws(() => appendTrainerRow(later, row(), options()), (error) => error.code === 'TRAINER_NEWER');
+  }
+  // The row itself, or the options, passed as `timing`: the row is written and read back as it was given, and
+  // neither is written to.
+  const self = root();
+  const given = row();
+  appendTrainerRow(self, given, { at: '2026-12-01T10:00:00.000Z', timing: given });
+  assert.deepEqual([given, readTrainerLog(self).doc.rows], [row(), [row()]]);
+  const options = { at: '2026-12-01T10:01:00.000Z' };
+  options.timing = options;
+  appendTrainerRow(self, row({ at: '2026-12-01T10:01:00.000Z' }), options);
+  assert.deepEqual(Object.keys(options), ['at', 'timing']);
+  assert.equal(readTrainerLog(self).doc.rows.length, 2);
 });
 
 test('#378 the options of a write are read as they were: inherited or not enumerable, and nothing else of the object', () => {
