@@ -380,6 +380,25 @@ test('action post: the deadline and a cancel end the request and the body read t
   real.abort(reason);
   const synthetic = await outcomeWithin(pendingSend, 1500);
   assert.equal(synthetic.error, reason, `only the real abort ends the call (${how(synthetic)})`);
+  // A cancel that is itself a combined signal ends the call with its own reason, even when its listener aborts another of its
+  // sources first (Node 20 flattens the sources of combined signals, so the call's signal can receive the other reason).
+  for (const stage of ['request', 'body']) {
+    const first = new AbortController();
+    const other = new AbortController();
+    const combined = AbortSignal.any([first.signal, other.signal]);
+    combined.addEventListener('abort', () => other.abort(new Error('other source')));
+    const pendingStop = createActionPost({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: combined })(access, '{}');
+    await new Promise((resolve) => setImmediate(resolve));
+    first.abort(reason);
+    const nested = await outcomeWithin(pendingStop, 1500);
+    assert.equal(nested.error, reason, `a combined cancel ends the ${stage} stage with its own reason (${how(nested)})`);
+  }
+  // When the deadline ends the call first, a stop that fires before the release does not replace its TimeoutError.
+  const lateStop = new AbortController();
+  const stopOnDeadline = (url, init) => { init.signal.addEventListener('abort', () => lateStop.abort(reason)); return never(); };
+  const deadlineFirst = await outcomeWithin(createActionPost({ fetchImpl: stopOnDeadline, requestTimeoutMs: 100, cancel: lateStop.signal })(access, '{}'), 1500);
+  assert.equal(lateStop.signal.aborted, true, 'the stop fired before the release');
+  assert.equal(deadlineFirst.error?.name, 'TimeoutError', `the deadline that came first decides the outcome (${how(deadlineFirst)})`);
   // The outcome is decided where the call releases its budget: a stop that fired by then decides it, a later one does not.
   const decided = { stopped: 0, answered: 0 };
   for (let hops = 0; hops <= 12; hops += 1) {
@@ -427,6 +446,7 @@ test('action post: the deadline and a cancel end the request and the body read t
     ['a live lookalike', { aborted: false }],
     ['an aborted lookalike with the signal prototype', Object.setPrototypeOf({ aborted: true, reason: 'x' }, AbortSignal.prototype)],
     ['a live lookalike with the signal prototype', Object.setPrototypeOf({ aborted: false }, AbortSignal.prototype)],
+    ['an object whose property reads throw', new Proxy({}, { get() { throw new Error('property read failed'); } })],
   ];
   for (const [label, notSignal] of notSignals) {
     const sentBefore = answeredSignals.length;

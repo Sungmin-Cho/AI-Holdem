@@ -455,7 +455,8 @@ const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'rea
  * - 각 단계(fetch, `text()`)는 `signal`의 abort(그리고 예산 자체의 거부)와 경주하므로, abort가 본문 스트림에 닿지 않아도
  *   호출은 그 시각에 끝난다. 같은 `signal`을 fetch에 넘겨 실제 요청에도 멈추라고 알린다.
  * - 결과는 예산·리스너를 거두는 동기 단계 하나에서 정한다: 그때 `signal`이 abort돼 있으면 단계가 무엇으로 끝났든(값, 다른 오류,
- *   동기 throw) 그 사유 — deadline은 TimeoutError, 취소는 `cancel.reason` — 로 거부한다. 그 뒤에 울린 취소는 결과를 바꾸지 않는다.
+ *   동기 throw) 그 사유 — deadline이 먼저면 TimeoutError, 아니면 `cancel.reason`(취소 신호 자신의 사유) — 로 거부한다.
+ *   그 뒤에 울린 취소는 결과를 바꾸지 않는다.
  * - 리스너는 우리가 만든 `signal`에만, fetch가 보기 전에 단다. 취소 신호 자체의 합성 이벤트나 전파 중단은 `signal`에 닿지 않는다.
  * - 이미 취소됐으면 예산도 fetch도 시작하지 않는다.
  * Windows Node 22 CI에서 헤더 뒤 멈춘 본문 읽기가 신호만으로는 약 300초 뒤에야 끝났다. 원인은 확인하지 않았다.
@@ -467,8 +468,13 @@ const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'rea
 export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVATION_LIMITS.requestTimeoutMs, cancel = null } = {}) {
   const stop = cancel || null;
   return async ({ port, sessionToken }, body) => {
-    // 진짜 신호가 아니면 getter가 TypeError(ERR_INVALID_THIS)를 던진다 — 예산도 전송도 시작하기 전이다.
-    if (stop && signalAborted.call(stop)) throw signalReason.call(stop);
+    // 진짜 신호가 아니면 getter가 TypeError(ERR_INVALID_THIS)를 던진다 — 예산도 전송도 시작하기 전이다. getter가 던지는 다른
+    // 예외(속성 읽기가 던지는 Proxy 등)도 같은 TypeError로 바꾼다. 진짜 신호의 사전 취소 사유는 이 변환 밖에서 던진다.
+    let stopAborted = false;
+    if (stop) {
+      try { stopAborted = signalAborted.call(stop); } catch (error) { throw new TypeError('cancel must be an AbortSignal', { cause: error }); }
+    }
+    if (stopAborted) throw signalReason.call(stop);
     const call = boundedNetworkCall(requestTimeoutMs);
     let signal = call.signal;
     let onEnd = null;
@@ -499,7 +505,13 @@ export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVA
     // 여기부터 반환까지 동기다: 거두는 단계와 결과를 정하는 단계가 같다.
     signal.removeEventListener('abort', onEnd);
     call.release();
-    if (signal.aborted) throw signal.reason;
+    if (signal.aborted) {
+      // 예산이 먼저 끝냈으면 그 TimeoutError다. 아니면 취소가 끝낸 것이고, 사유는 취소 신호 자신의 것이다 — Node 20은 결합 신호의
+      // 출처를 펼쳐 두므로, 취소 신호가 결합 신호이고 그 리스너가 다른 출처를 abort하면 `signal`이 그 다른 사유를 받을 수 있다.
+      const deadlineFirst = call.signal.aborted && signal.reason === call.signal.reason;
+      if (!deadlineFirst && stop && signalAborted.call(stop)) throw signalReason.call(stop);
+      throw signal.reason;
+    }
     if (failure) throw failure.error;
     return result;
   };
