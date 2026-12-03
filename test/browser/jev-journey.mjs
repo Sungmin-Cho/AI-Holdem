@@ -15,7 +15,7 @@ export async function runJevJourney(outDir){
  // state at a failure: the evidence that places a failed cancel (result.json, the cancel assertion).
  const started=performance.now(),since=at=>Math.round(performance.now()-at),timeline=[],mark=(event,detail={})=>timeline.push({ms:since(started),event,...detail});
  fs.mkdirSync(outDir,{recursive:true});
- const browser=async args=>{const at=performance.now(),r=await runOwnedCommand('npx',['--yes','--prefer-offline','agent-browser@0.36.0','--session',session,'--json',...args],{timeoutMs:45000});mark('browser',{cmd:args[0],...(args[0]==='click'?{target:args[1]}:{}),tookMs:since(at),exitCode:r.exitCode});assert.equal(r.exitCode,0,`browser ${args[0]} failed`);const d=JSON.parse(r.stdout);assert.notEqual(d.success,false);return d.data;};
+ const browser=async(args,{timeoutMs=45000}={})=>{const at=performance.now(),r=await runOwnedCommand('npx',['--yes','--prefer-offline','agent-browser@0.36.0','--session',session,'--json',...args],{timeoutMs});mark('browser',{cmd:args[0],...(args[0]==='click'?{target:args[1]}:{}),tookMs:since(at),exitCode:r.exitCode});assert.equal(r.exitCode,0,`browser ${args[0]} failed`);const d=JSON.parse(r.stdout);assert.notEqual(d.success,false);return d.data;};
  const evaluate=async expr=>{const d=await browser(['eval',expr]);return d?.result??d;};
  const wait=async(fn,label)=>{const end=Date.now()+20000;while(Date.now()<end){if(await fn())return;await new Promise(r=>setTimeout(r,80));}throw new Error(`JEV recovery browser timeout: ${label}`);};
  // agent-browser 0.36 clicks a CSS selector without waiting for it to show: a hidden element's empty
@@ -24,11 +24,13 @@ export async function runJevJourney(outDir){
  // its controls from a 1 s poll, so click a control only once the page shows and enables it (#370).
  const shown=selector=>evaluate(`(()=>{const n=document.querySelector(${JSON.stringify(selector)});return !!n&&!n.hidden&&!n.disabled&&n.getClientRects().length>0;})()`);
  const click=async selector=>{await wait(()=>shown(selector),`${selector} shown`);await browser(['click',selector]);};
- // The check is the user's cancel; the decision's hard deadline is kept well clear of it, so a slow
- // runner cannot turn the cancel into JEV_TIMEOUT. No step of this journey waits for that deadline.
- const hardMs=60000;
+ // The check is the user's cancel, so the decision's hard deadline is the budget's maximum (1 h,
+ // shared/player-budget.js), past the UI job's 30-minute limit: however slow the runner, the deadline
+ // cannot end the decision before the cancel does. No step waits for it; closing the app aborts the
+ // held request.
+ const hardMs=3600000;
  // Evidence only: the record's startedAt is wall-clock while the loop's deadline timer is monotonic.
- const deadlineLeftMs=()=>{const p=app.manager.session?.loop?.pendingDecision;return p?.startedAt&&Number.isFinite(p.budget?.hardMs)?Date.parse(p.startedAt)+p.budget.hardMs-Date.now():null;};
+ const deadlineLeftMs=()=>{try{const p=app.manager.session?.loop?.pendingDecision;return p?.startedAt&&Number.isFinite(p.budget?.hardMs)?Date.parse(p.startedAt)+p.budget.hardMs-Date.now():null;}catch{return null;}};
  process.env.TYPESAFE_API_KEY='synthetic-browser-test';
  globalThis.fetch=async(url,options)=>{
   if(!String(url).startsWith('https://api.typesafe.ai/'))return originalFetch(url,options);
@@ -42,6 +44,9 @@ export async function runJevJourney(outDir){
   await browser(['open',app.url]);await browser(['snapshot','-i']);await wait(()=>evaluate("document.querySelector('#status').textContent==='로비'"),'lobby');
   await evaluate("document.querySelector('details').open=true");await browser(['snapshot','-i']);await browser(['select','[name=opponentRuntime]','jev']);await click('#start');
   await wait(()=>app.manager.snapshot().state==='playing','playing');checks.push('jev-selection');await browser(['snapshot','-i']);
+  // Whether a cancel reached the server and what it answered: the lobby's POST lands here.
+  const loop=app.manager.session.loop,interrupt=loop.interruptDecision;
+  loop.interruptDecision=async(...request)=>{mark('cancel-request');const reply=await interrupt(...request);mark('cancel-reply',{interrupted:reply?.interrupted===true});return reply;};
   await evaluate("window.__jevDriver=setInterval(()=>{const d=document.querySelector('#table')?.contentDocument;const b=d?.getElementById('btn-call');const c=d?.getElementById('btn-check');for(const x of [c,b])if(x&&!x.disabled&&!x.hidden&&x.getClientRects().length){x.click();break;}},100)");
   await wait(()=>app.manager.snapshot().pendingDecision?.softWait&&calls===1,'soft wait');mark('soft-wait',{deadlineLeftMs:deadlineLeftMs()});await evaluate('clearInterval(window.__jevDriver)');await browser(['snapshot','-i']);
   await wait(()=>shown('#interrupt-decision'),'#interrupt-decision shown');
@@ -55,11 +60,12 @@ export async function runJevJourney(outDir){
   // The existing end dialog uses a separate confirmation button.
   await click('#confirm-yes');await wait(()=>app.manager.snapshot().state==='ended','ended');checks.push('end-without-key');
  }catch(error){failure=error;
-  // The decision's state when the journey failed, and whether the lobby's cancel handler ran: it
-  // disables the button while its request is out and writes #error whatever the outcome, so an empty
-  // #error with the button enabled means the click never reached it.
+  // The failure is on the log first, whatever the diagnostics below take.
+  console.error(`JEV recovery browser journey failed: ${error?.message}`);
+  // The decision's state when the journey failed, then the lobby's current state (not a history): a
+  // briefly bounded probe, so an unresponsive browser cannot hold up the screenshot and cleanup.
   try{const s=app?.manager.snapshot(),p=s?.pendingDecision;mark('failed',{message:String(error?.message).slice(0,200),state:s?.state??null,decision:p?{status:p.status,code:p.code,softWait:p.softWait}:null});}catch{}
-  try{mark('failed-page',{lobby:await evaluate("(()=>{const b=document.querySelector('#interrupt-decision');return {status:document.querySelector('#status')?.textContent??null,error:document.querySelector('#error')?.textContent??null,interruptShown:!!b&&!b.hidden&&b.getClientRects().length>0,interruptDisabled:!!b?.disabled};})()")});}catch{}
+  try{const d=await browser(['eval',"(()=>{const b=document.querySelector('#interrupt-decision');return {status:document.querySelector('#status')?.textContent??null,error:document.querySelector('#error')?.textContent??null,interruptShown:!!b&&!b.hidden&&b.getClientRects().length>0,interruptDisabled:!!b?.disabled};})()"],{timeoutMs:5000});mark('page-at-failure',{lobby:d?.result??d});}catch{}
   try{await browser(['screenshot',path.join(outDir,'failure.png')]);}catch{}}
  finally{
   const cleanup=await cleanupJourney({failure,steps:[()=>browser(['close']),()=>app?.close(),async()=>{const study=await inspectStudyService(root);if(study.status==='running')await stopStudyService(root,{expectedInstanceId:study.instanceId});},()=>{assert.equal(hashTree(userStore),before);checks.push('user-store-unchanged');},()=>workspace.close()]});
