@@ -921,20 +921,26 @@ function within(promise, ms, what) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-// #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might), says
-// so, holds it for HOLD_MS and then lets go and exits on its own. The waiter is this process (the acquire is
-// synchronous, so nothing here needs to run while it waits). The lock code's own refused opens are counted by wrapping
-// fs.openSync for that file.
+// #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might) and
+// says so; once the test writes `go` it holds the file HOLD_MS more, then lets go and exits on its own (without `go`
+// within GATE_MS it lets go at once). The countdown waits for `go` because registering the holder runs a synchronous
+// identity probe on Windows (another PowerShell) that can take seconds, and the hold must not run out before the test
+// is ready. The waiter is this process (the acquire is synchronous, so nothing here needs to run while it waits). The
+// lock code's own refused opens are counted by wrapping fs.openSync for that file.
 test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holding it without sharing reads waits and reclaims the lock once it is let go; one that tries once fails EBUSY', async (t) => {
   if (process.platform !== 'win32') { t.skip('Windows sharing modes'); return; }
   const root = createOwnedTempDir('holdem-mutex-read-refused');
   deadLock(root);
   const dir = path.join(root, NAME);
   const pidFile = path.join(dir, 'pid');
+  const go = path.join(root, 'go');
   const HOLD_MS = 8000;
+  const GATE_MS = 60_000;
   const quoted = (file) => file.replace(/'/g, "''");
   const script = `$f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None'); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
-    + `Start-Sleep -Milliseconds ${HOLD_MS}; $f.Close(); [Console]::Out.WriteLine('closed')`;
+    + `$until = (Get-Date).AddMilliseconds(${GATE_MS}); `
+    + `while (-not (Test-Path -LiteralPath '${quoted(go)}') -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 20 }; `
+    + `if (Test-Path -LiteralPath '${quoted(go)}') { Start-Sleep -Milliseconds ${HOLD_MS} }; $f.Close(); [Console]::Out.WriteLine('closed')`;
   const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   // Listen before anything can fail: a launch that fails reports `error` (and no pid).
@@ -952,6 +958,7 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     await within(held, 30_000, 'the holder to hold the pid file');
     // The premise: Node's own open of the file is refused with EBUSY while the program holds it.
     assert.throws(() => fs.readFileSync(pidFile), { code: 'EBUSY' });
+    fs.writeFileSync(go, ''); // the holder's countdown starts now
     const refusals = [];
     const open = fs.openSync;
     fs.openSync = (file, ...rest) => {
