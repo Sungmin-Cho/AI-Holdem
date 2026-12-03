@@ -240,7 +240,7 @@ export async function runLobbyJourney(outDir) {
     // decision and sends nothing. If no engine step then reads the damage (it went in after the
     // last AI step, or an AI step that had already read state.json wrote the good bytes back over
     // it), the loop waits on the host for good and the state wait below times out on playing.
-    await wait(()=>evaluate(HOST_TURN_OPEN));
+    await wait(()=>evaluate(HOST_TURN_OPEN), 90000); // TEMP (#367): 90 s while each injected engine step holds 5 s
     await evaluate("window.__recoveryDocument=document.querySelector('#table').contentDocument");
     const sessionDir=app.manager.current.sessionDir,engineFile=path.join(sessionDir,'state.json');
     let engineBeforeFault=null;
