@@ -167,6 +167,18 @@ function lastLook(root, current, limits) {
   }
 }
 
+// Adds the wall time since the last call to `timing[name]`; a call without a name only restarts the count (the test
+// seams are not timed). Nothing is timed without a `timing` object.
+function stopwatch(timing) {
+  if (!timing) return () => {};
+  let last = performance.now();
+  return (name) => {
+    const now = performance.now();
+    if (name) timing[name] = (timing[name] ?? 0) + now - last;
+    last = now;
+  };
+}
+
 /**
  * Adds one row, in one atomic publication (called inside the drill lock, which every write of the lab's takes). A
  * corrupt file is first kept, as the very bytes that were found corrupt, under another name (never over an existing
@@ -180,12 +192,18 @@ function lastLook(root, current, limits) {
  * the store directory — replacing its staged file, swapping directories — a case the record defends against: one that
  * can do that can write the record itself. The checks fail closed where they see such a thing.) Throws with a code
  * when the row is not recorded; returns what the file now holds (the row is in it). `afterRead` and `beforePublish`
- * are test seams: called once the file has been read, and once the new bytes are staged.
+ * are test seams: called once the file has been read, and once the new bytes are staged. `timing`, when given, is an
+ * object the wall time of each step is added to, in ms, as far as the write got (a platform diagnostic, #378; nothing
+ * the record does depends on it): `read` (the file read and checked), `keep` (a corrupt file kept aside), `build`
+ * (cut and serialized), `stage` (staged, synced and read back), `look` (the last look) and `publish` (the rename).
  */
-export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = {}) {
+export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, afterRead, beforePublish, timing } = {}) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
+  const step = stopwatch(timing);
   const current = readRaw(root, limits);
+  step('read');
   afterRead?.();
+  step();
   let doc;
   if (current.status === 'ok') doc = current.doc;
   else if (current.status === 'absent') doc = fresh(at);
@@ -194,14 +212,20 @@ export function appendTrainerRow(root, row, { at, limits = TRAINER_LIMITS, after
     try { writeContained(root, [preservedAs], current.bytes, { mode: 'create' }); } catch (error) {
       throw coded('TRAINER_PRESERVE_FAILED', 'the record is damaged and could not be kept aside', error);
     }
+    step('keep');
     doc = fresh(at);
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
   const next = bounded(doc, row, limits);
+  step('build');
   writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
+    step('stage');
     beforePublish?.();
+    step();
     lastLook(root, current, limits);
+    step('look');
   } });
+  step('publish');
   return { rows: next.rows, dropped: next.dropped, cut: next.cut, bytes: next.bytes.length };
 }
 

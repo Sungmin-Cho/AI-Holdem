@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { studyBudget } from './helpers/platform.js';
 import { descriptorPath, lockPath, launch, request } from './helpers/study-service-fixtures.mjs';
+import { LAB_LIMITS } from '../tools/lab-service.js';
 
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
 const READS = 12;
@@ -97,6 +98,17 @@ test('#361: a lab content release in a real service holds the drill lock for the
 const TRAINER_SAMPLES = 3;
 const TRAINER_BUDGET = studyBudget({ coldStarts: 1, warmCalls: 6 * TRAINER_SAMPLES + 14, extraMs: 60_000 });
 const TRAINER_BOUND = 2 * 1024 * 1024;
+// The design's budget for one answer against a full record (150 ms), on the share of it that grows with the record:
+// the CPU time the service spends reading, checking, cutting, serializing, copying and comparing it. The wall time
+// adds what the disk takes to stage, sync and rename the file, which on some Windows runners is over 150 ms for a
+// one-row file (#378): that is reported with every step, not judged against this budget.
+const TRAINER_CPU_MS = 150;
+// What the user waits on instead: a drill operation, or another release of the lab, waits this long for the drill
+// lock (LAB_LIMITS: tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS for the drill's own
+// operations). One answer, the ownership proof and the record included, holds the lock well within it.
+const LOCK_WAIT_MS = LAB_LIMITS.lockRetries * LAB_LIMITS.lockRetryMs;
+const HOLD_MARGIN_MS = 500;
+const WRITE_STEPS = ['read', 'build', 'stage', 'look', 'publish'];
 
 test('#363: an answer recorded against a full trainer record in a real service: which bound cuts it, and how long the record takes inside the drill lock', { timeout: TRAINER_BUDGET }, async (t) => {
   const { handle, token, rows, storeDir } = await launchWithDiagnostics(t);
@@ -133,7 +145,9 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     const last = doc.rows.at(-1);
     assert.deepEqual(last.question.hand, deal.question.hand, 'the newest row is this answer');
     assert.ok(Date.parse(last.at) >= started - 1000 && Date.parse(last.at) <= ended + 1000);
-    return { doc, event: events.at(-1) };
+    const event = events.at(-1);
+    assert.ok(Number.isFinite(event.trainerCpuMs) && event.trainerCpuMs >= 0 && event.trainerSteps && typeof event.trainerSteps === 'object', JSON.stringify(event));
+    return { doc, event };
   };
   // A real row of this service, the pattern of both fixtures. Its answer is the first record write since the service
   // started (reported, not judged).
@@ -174,7 +188,9 @@ test('#363: an answer recorded against a full trainer record in a real service: 
       const { doc, event } = await answerOne();
       if (name === 'bytes') assert.ok(doc.rows.length < list.length + 1 && doc.dropped > 5 && fs.statSync(file).size <= TRAINER_BOUND, `${doc.rows.length} rows kept, ${doc.dropped} dropped`);
       else assert.deepEqual([doc.rows.length, doc.dropped], [2000, 6]);
-      measured[name].push({ trainerMs: event.trainerMs, heldMs: event.heldMs, proofMs: event.proofMs, bytes: before.length, rows: list.length });
+      // Every step of the write was timed (the instrumentation the bound below reads is the one this answer went through).
+      assert.deepEqual(Object.keys(event.trainerSteps), WRITE_STEPS, JSON.stringify(event));
+      measured[name].push({ ...event, bytes: before.length, rows: list.length });
     }
   }
   // A damaged file a little under the read bound: kept aside byte for byte, and a new record started (reported).
@@ -185,13 +201,23 @@ test('#363: an answer recorded against a full trainer record in a real service: 
   const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('lab-trainer.corrupt-'));
   assert.equal(kept.length, 1);
   assert.ok(fs.readFileSync(path.join(path.dirname(file), kept[0])).equals(damaged));
-  const line = (name) => `${name}: ${measured[name].map((m) => `trainer ${m.trainerMs} ms (held ${m.heldMs}, proof ${m.proofMs}; ${m.rows} rows, ${m.bytes} bytes)`).join(' | ')}`;
+  assert.deepEqual(Object.keys(recovery.event.trainerSteps), ['read', 'keep', ...WRITE_STEPS.slice(1)], JSON.stringify(recovery.event));
+  const steps = (m) => Object.entries(m.trainerSteps).map(([step, ms]) => `${step} ${ms}`).join(', ');
+  const timing = (m) => `trainer ${m.trainerMs} ms (cpu ${m.trainerCpuMs}; ${steps(m)}; held ${m.heldMs}, proof ${m.proofMs})`;
+  const line = (name) => `${name}: ${measured[name].map((m) => `${timing(m)} ${m.rows} rows, ${m.bytes} bytes`).join(' | ')}`;
+  const all = [...measured.bytes, ...measured.rows];
   t.diagnostic(`#363 ${process.platform} node ${process.versions.node}: ${line('bytes')} || ${line('rows')}`
-    + ` || first write after the start ${first.event.trainerMs} ms || a damaged ${damaged.length}-byte file kept aside ${recovery.event.trainerMs} ms`
-    + ` || trends of the full record read and summed up (whole request) ${reads.join(', ')} ms`);
-  // The bound the design set, for every answer measured: the record's whole share of its hold (read, check, cut,
-  // write, publish).
-  for (const name of ['bytes', 'rows']) {
-    for (const m of measured[name]) assert.ok(m.trainerMs <= 150, `${name}: trainerMs ${measured[name].map((each) => each.trainerMs).join(', ')}`);
+    + ` || first write after the start ${timing(first.event)} || a damaged ${damaged.length}-byte file kept aside ${timing(recovery.event)}`
+    + ` || trends of the full record read and summed up (whole request) ${reads.join(', ')} ms`
+    + ` || wall time over ${TRAINER_CPU_MS} ms (reported, #378): ${all.filter((m) => m.trainerMs > TRAINER_CPU_MS).length} of ${all.length}`);
+  // The budget the design set, for every answer measured against a full record, on the work that grows with it. (A
+  // measure that reads no CPU time at all for reading and writing 2 MiB measures nothing.)
+  for (const m of all) {
+    assert.ok(m.trainerCpuMs > 0 && m.trainerCpuMs <= TRAINER_CPU_MS, `trainer CPU ms ${all.map((each) => each.trainerCpuMs).join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
+  }
+  // And for every answer of this test, the first and the damaged file's included: the whole hold leaves a waiting
+  // drill operation its turn.
+  for (const m of [first.event, ...all, recovery.event]) {
+    assert.ok(m.heldMs <= LOCK_WAIT_MS - HOLD_MARGIN_MS, `drill lock held ms ${[first.event, ...all, recovery.event].map((each) => each.heldMs).join(', ')} (wait ${LOCK_WAIT_MS})`);
   }
 });
