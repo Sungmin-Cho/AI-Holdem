@@ -358,6 +358,11 @@ test('action post: the deadline and a cancel end the request and the body read t
   plain.abort();
   const runnerStop = await outcomeWithin(createActionPost({ fetchImpl: respond('request'), cancel: plain.signal })(access, '{}'), 1500);
   assert.equal(runnerStop.error?.name, 'AbortError', `the runner's own stop reads as an AbortError (${how(runnerStop)})`);
+  // A stop's reason is kept as given, a null one too, on every path that decides by it.
+  const nullStop = new AbortController();
+  nullStop.abort(null);
+  const nullFirst = await outcomeWithin(createActionPost({ fetchImpl: respond('request'), cancel: nullStop.signal })(access, '{}'), 1500);
+  assert.ok('error' in nullFirst && nullFirst.error === null, `a cancel that came first with a null reason rejects with null (${how(nullFirst)})`);
   assert.equal(signals.length, sent, 'nothing is sent once the stop has begun');
   assert.equal(budgetsSeen, 8, 'and no deadline timer is started');
 
@@ -440,10 +445,17 @@ test('action post: the deadline and a cancel end the request and the body read t
     combined.addEventListener('abort', () => other.abort(new Error('other source')));
     const pendingStop = createActionPost({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: combined })(access, '{}');
     await new Promise((resolve) => setImmediate(resolve));
-    first.abort(reason);
+    const own = stage === 'body' ? null : reason;
+    first.abort(own);
     const nested = await outcomeWithin(pendingStop, 1500);
-    assert.equal(nested.error, reason, `a combined cancel ends the ${stage} stage with its own reason (${how(nested)})`);
+    assert.ok('error' in nested && nested.error === own, `a combined cancel ends the ${stage} stage with its own reason, ${String(own)} (${how(nested)})`);
   }
+  const nullDuring = new AbortController();
+  const pendingNull = createActionPost({ fetchImpl: respond('body'), requestTimeoutMs: 60_000, cancel: nullDuring.signal })(access, '{}');
+  await new Promise((resolve) => setImmediate(resolve));
+  nullDuring.abort(null);
+  const nullStopped = await outcomeWithin(pendingNull, 1500);
+  assert.ok('error' in nullStopped && nullStopped.error === null, `a stop with a null reason during the body read rejects with null (${how(nullStopped)})`);
   // A post started from inside the abort dispatch of the cancel's own source ends with the cancel's reason and sends
   // nothing (Node 20 fails to combine signals at that moment).
   const source = new AbortController();
@@ -544,6 +556,13 @@ test('action post: the deadline and a cancel end the request and the body read t
   const uncombined = await outcomeWithin(createActionPost({ fetchImpl: async () => { sentWhenUncombined += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 60_000, cancel: new AbortController().signal })(access, '{}'), 1500);
   combine.mock.restore();
   assert.equal(uncombined.error, combineFailure, `a failure to combine with a live cancel is that failure (${how(uncombined)})`);
+  assert.equal(sentWhenUncombined, 0, 'and nothing is sent');
+  // ...and if the cancel aborted (here with a null reason) by the time the call has yielded, the cancel's reason.
+  const abortingCancel = new AbortController();
+  const combineAborts = t.mock.method(AbortSignal, 'any', () => { abortingCancel.abort(null); throw combineFailure; });
+  const uncombinedStopped = await outcomeWithin(createActionPost({ fetchImpl: async () => { sentWhenUncombined += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 60_000, cancel: abortingCancel.signal })(access, '{}'), 1500);
+  combineAborts.mock.restore();
+  assert.ok('error' in uncombinedStopped && uncombinedStopped.error === null, `a failure to combine with a cancel that has stopped is the cancel's reason (${how(uncombinedStopped)})`);
   assert.equal(sentWhenUncombined, 0, 'and nothing is sent');
   // A deadline the budget does not accept is refused before anything is sent or timed.
   let sentWithBadBudget = 0;
