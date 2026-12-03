@@ -469,9 +469,10 @@ export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVA
     let result = null;
     try {
       if (stop) signal = AbortSignal.any([call.signal, stop]);
-      const ended = new Promise((_, reject) => { onEnd = () => reject(signal.reason); });
+      // 합성 'abort' 이벤트는 무시한다 — 끝은 신호가 실제로 abort된 것뿐이다(그래서 once도 쓰지 않는다).
+      const ended = new Promise((_, reject) => { onEnd = () => { if (signal.aborted) reject(signal.reason); }; });
       ended.catch(() => {});
-      signal.addEventListener('abort', onEnd, { once: true });
+      signal.addEventListener('abort', onEnd);
       // 이미 끝났으면 다음 단계를 시작하지 않는다. 단계의 동기 throw는 아래 catch가 받아 같은 판정을 거친다.
       // `ended`가 예산 만료도 받지만(`call.signal`이 abort된다) 예산 자체의 거부(`settle`)도 둔다 — 이벤트 전달에 기대지 않는 한도다.
       const step = (invoke) => {

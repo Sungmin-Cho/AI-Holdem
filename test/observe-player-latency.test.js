@@ -352,11 +352,12 @@ test('action post: the deadline and a cancel end the request and the body read t
     const outcome = await outcomeWithin(createActionPost({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
     assert.equal(outcome.error, reason, `a ${where} stage that stops the call and throws ends with the stop's reason (${how(outcome)})`);
   }
-  // A synthetic 'abort' event on the cancel signal is not a stop; the real abort that follows is.
+  // A synthetic 'abort' event, on the cancel signal or on the signal fetch was given, is not a stop; the real abort that follows is.
   const real = new AbortController();
   setTimeout(() => real.signal.dispatchEvent(new Event('abort')), 20);
   setTimeout(() => real.abort(reason), 120);
-  const synthetic = await outcomeWithin(createActionPost({ fetchImpl: respond('request'), requestTimeoutMs: 60_000, cancel: real.signal })(access, '{}'), 1500);
+  const dispatching = (url, init) => { setTimeout(() => init.signal.dispatchEvent(new Event('abort')), 10); return never(); };
+  const synthetic = await outcomeWithin(createActionPost({ fetchImpl: dispatching, requestTimeoutMs: 60_000, cancel: real.signal })(access, '{}'), 1500);
   assert.equal(synthetic.error, reason, `only the real abort ends the call (${how(synthetic)})`);
   // The outcome is decided where the call releases its budget: a stop that fired by then decides it, a later one does not.
   const decided = { stopped: 0, answered: 0 };
