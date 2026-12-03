@@ -243,15 +243,20 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   }
   assert.ok(cancel.signal.aborted && ended.error === cancel.signal.reason, `a cancelled send is refused with the stop's reason (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `a cancel ends it at once (${ended.note})`);
-  // The redirect is refused as such, not by the deadline (a generous one), and its own destination sees nothing.
+  // The cases below are not about the deadline: each has its own relay and a generous deadline, and checks that its relay
+  // really handled the request, so a slow runner or a dropped connection cannot pass them by another route.
+  const generous = createActionPost({ requestTimeoutMs: 5_000 });
+  // A redirect is refused as such (not timed out), and the token never reaches where it points.
   const elsewhere = await relay(t, () => {});
   const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${elsewhere.port}/elsewhere` }); res.end(); });
-  await assert.rejects(createActionPost({ requestTimeoutMs: 5_000 })({ port: moved.port, sessionToken: 'tok' }, '{}'),
+  await assert.rejects(generous({ port: moved.port, sessionToken: 'tok' }, '{}'),
     (error) => error?.name !== 'TimeoutError', 'a redirect is refused, not timed out');
+  assert.equal(moved.seen.length, 1, 'the relay answered with the redirect');
   assert.equal(elsewhere.seen.length, 0, 'the token never follows a redirect');
+  // A completed response is returned as status and parsed body.
   const ok = await relay(t, (req, res) => { res.writeHead(409, { 'content-type': 'application/json' }); res.end('{"code":"STALE_DECISION"}'); });
-  assert.deepEqual(await post({ port: ok.port, sessionToken: 'a b' }, '{"x":1}'), { status: 409, body: { code: 'STALE_DECISION' } });
-  assert.equal(ok.seen[0].url, '/api/action?token=a%20b');
+  assert.deepEqual(await generous({ port: ok.port, sessionToken: 'a b' }, '{"x":1}'), { status: 409, body: { code: 'STALE_DECISION' } });
+  assert.deepEqual(ok.seen, [{ method: 'POST', url: '/api/action?token=a%20b' }]);
 });
 
 // #374: settles `pending` or gives up at `ms`, leaving no timer of its own behind.
@@ -481,6 +486,7 @@ test('action post: the deadline and a cancel end the request and the body read t
     { port: 4321, sessionToken: 'a b' }, '{"x":1}');
   assert.equal(sentUrl, 'http://127.0.0.1:4321/api/action?token=a%20b');
   assert.equal(sentInit.method, 'POST');
+  assert.deepEqual(sentInit.headers, { 'content-type': 'application/json' }, 'no header carries the token');
   assert.equal(sentInit.body, '{"x":1}');
   assert.equal(sentInit.redirect, 'error', 'redirects are refused');
   // A falsy cancel is no cancel, as before.
