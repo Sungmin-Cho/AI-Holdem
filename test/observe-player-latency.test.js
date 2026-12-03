@@ -3,7 +3,7 @@
 // 실제 실행과 SIGTERM 정지 계약은 POSIX 전용이라 가짜 loop를 띄우는 시험은 Windows에서 건너뛴다(러너도 Windows --live를 거부한다).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   OBSERVATION_CRITERIA,
+  OBSERVATION_LIMITS,
   checkTargets,
   claimTargets,
   createActionPost,
@@ -208,28 +209,405 @@ async function relay(t, handler) {
   return { port: server.address().port, seen };
 }
 
-test('action post: a deadline bounds a silent relay and a stalled body; cancel ends it at once; redirects are not followed', async (t) => {
+// A watchdog well under the 300 s a stalled body once took (#374), so a hang reads as this test's own timeout.
+test('action post: a deadline bounds a silent relay and a stalled body; cancel ends it at once; redirects are not followed', { timeout: 30_000 }, async (t) => {
+  // Each failure says how long the call took and how it ended, so a slow platform run (#374) can be told apart at a glance.
+  // The clock starts before the call, so the request's synchronous setup counts too.
+  const timed = async (send) => {
+    const started = Date.now();
+    const error = await send().then(() => null, (failure) => failure);
+    const elapsedMs = Date.now() - started;
+    return { error, elapsedMs, note: `${error ? `${error.name}: ${error.message}` : 'resolved'} after ${elapsedMs} ms` };
+  };
   const silent = await relay(t, () => {});
   const post = createActionPost({ requestTimeoutMs: 150 });
-  let started = Date.now();
-  await assert.rejects(post({ port: silent.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(Date.now() - started < 1500, 'bounded by the request deadline');
+  let ended = await timed(() => post({ port: silent.port, sessionToken: 'tok' }, '{}'));
+  assert.equal(ended.error?.name, 'TimeoutError', `a silent relay is refused at the deadline (${ended.note})`);
+  assert.ok(ended.elapsedMs < 1500, `bounded by the request deadline (${ended.note})`);
   const stalled = await relay(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"ok":'); });
-  started = Date.now();
-  await assert.rejects(post({ port: stalled.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(Date.now() - started < 1500, 'the body read shares the deadline');
+  // Real fetch, timed at the headers: the message says which stage the deadline met (the body read is meant).
+  let headersMs = null;
+  let startedAt = null;
+  const seeHeaders = async (...args) => { const response = await fetch(...args); headersMs = Date.now() - startedAt; return response; };
+  const stalledPost = createActionPost({ fetchImpl: seeHeaders, requestTimeoutMs: 150 });
+  ended = await timed(() => { startedAt = Date.now(); return stalledPost({ port: stalled.port, sessionToken: 'tok' }, '{}'); });
+  ended.note += headersMs === null ? ', no headers' : `, headers after ${headersMs} ms`;
+  assert.equal(ended.error?.name, 'TimeoutError', `a stalled body is refused at the deadline (${ended.note})`);
+  assert.ok(ended.elapsedMs < 1500, `the body read shares the deadline (${ended.note})`);
   const cancel = new AbortController();
-  setTimeout(() => cancel.abort(), 50);
-  started = Date.now();
-  await assert.rejects(createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal })({ port: silent.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(Date.now() - started < 1500);
-  const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${silent.port}/elsewhere` }); res.end(); });
-  const before = silent.seen.length;
-  await assert.rejects(post({ port: moved.port, sessionToken: 'tok' }, '{}'));
-  assert.equal(silent.seen.length, before, 'the token never follows a redirect');
+  const stopTimer = setTimeout(() => cancel.abort(), 50);
+  try {
+    const cancelledPost = createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal });
+    ended = await timed(() => cancelledPost({ port: silent.port, sessionToken: 'tok' }, '{}'));
+  } finally {
+    clearTimeout(stopTimer);
+  }
+  assert.ok(cancel.signal.aborted && ended.error === cancel.signal.reason, `a cancelled send is refused with the stop's reason (${ended.note})`);
+  assert.ok(ended.elapsedMs < 1500, `a cancel ends it at once (${ended.note})`);
+  // The cases below are not about the deadline: each has its own relay and a generous deadline, and checks that its relay
+  // really handled the request, so a slow runner or a dropped connection cannot pass them by another route.
+  const generous = createActionPost({ requestTimeoutMs: 5_000 });
+  // A redirect is refused as such (not timed out), and the token never reaches where it points.
+  const elsewhere = await relay(t, () => {});
+  const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${elsewhere.port}/elsewhere` }); res.end(); });
+  // fetch reports a refused redirect as a TypeError whose cause names it (Node 20, 22, 26), unlike a timeout or a reset.
+  const refusal = await generous({ port: moved.port, sessionToken: 'tok' }, '{}').then(() => null, (error) => error);
+  assert.ok(refusal?.name === 'TypeError' && /redirect/i.test(String(refusal.cause?.message)),
+    `a redirect is refused as a redirect (${refusal ? `${refusal.name}: ${refusal.message}; cause ${refusal.cause?.code ?? ''} ${refusal.cause?.message ?? ''}` : 'resolved'})`);
+  assert.equal(moved.seen.length, 1, 'the relay answered with the redirect');
+  assert.equal(elsewhere.seen.length, 0, 'the token never follows a redirect');
+  // A completed response is returned as status and parsed body.
   const ok = await relay(t, (req, res) => { res.writeHead(409, { 'content-type': 'application/json' }); res.end('{"code":"STALE_DECISION"}'); });
-  assert.deepEqual(await post({ port: ok.port, sessionToken: 'a b' }, '{"x":1}'), { status: 409, body: { code: 'STALE_DECISION' } });
-  assert.equal(ok.seen[0].url, '/api/action?token=a%20b');
+  assert.deepEqual(await generous({ port: ok.port, sessionToken: 'a b' }, '{"x":1}'), { status: 409, body: { code: 'STALE_DECISION' } });
+  assert.deepEqual(ok.seen, [{ method: 'POST', url: '/api/action?token=a%20b' }]);
+});
+
+// #374: settles `pending` or gives up at `ms`, leaving no timer of its own behind.
+async function outcomeWithin(pending, ms) {
+  const started = Date.now();
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, ms, { late: true }); });
+  try {
+    const outcome = await Promise.race([pending.then((value) => ({ value }), (error) => ({ error })), late]);
+    return { ...outcome, elapsedMs: Date.now() - started };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('action post: the deadline and a cancel end the request and the body read themselves, even when the response ignores the abort (#374)', async (t) => {
+  const never = () => new Promise(() => {});
+  const signals = [];
+  // 'request' and 'body' never settle and never look at the signal: the abort does not reach them.
+  // '<stage>-rejects' and '<stage>-resolves' settle from their own abort listener, ahead of the deadline's own rejection.
+  let lateReads = 0;
+  const reacting = (signal, outcome, value) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => (outcome === 'rejects' ? reject(new Error('stream failed')) : resolve(value)), { once: true });
+  });
+  // Not an async function: its promise settles in the abort listener's own turn, with no extra tick before the race sees it.
+  const respond = (stage) => (url, init) => {
+    signals.push(init.signal);
+    const [where, outcome] = stage.split('-');
+    if (where === 'request') return outcome ? reacting(init.signal, outcome, { status: 200, text: async () => { lateReads += 1; return '{}'; } }) : never();
+    return Promise.resolve({ status: 200, text: () => (outcome ? reacting(init.signal, outcome, '{}') : never()) });
+  };
+  const access = { port: 1, sessionToken: 'tok' };
+  // Every signal a call hands to fetch is kept, to check at the end that no call left a listener on it (the stubs'
+  // own listeners are once-only, so only the call's could remain). The wrapper returns the stub's own value, unchanged.
+  const callSignals = new Set();
+  const post = (options) => createActionPost({
+    ...options,
+    fetchImpl: (url, init) => { callSignals.add(init.signal); return options.fetchImpl(url, init); },
+  });
+  // The deadline is boundedNetworkCall's named timer: follow it alone, every other timer passes untouched.
+  const nativeSetTimeout = globalThis.setTimeout;
+  const nativeClearTimeout = globalThis.clearTimeout;
+  const budgets = new Set();
+  let budgetsSeen = 0;
+  let lastBudgetMs = null;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...rest) => {
+    const handle = nativeSetTimeout(callback, ms, ...rest);
+    if (callback?.name === 'expireNetworkBudget') { budgets.add(handle); budgetsSeen += 1; lastBudgetMs = ms; }
+    return handle;
+  });
+  let onRelease = null;
+  t.mock.method(globalThis, 'clearTimeout', (handle) => {
+    if (budgets.has(handle)) onRelease?.();
+    budgets.delete(handle);
+    return nativeClearTimeout(handle);
+  });
+  // A failed assertion must not leave a 60 s budget holding the test process.
+  t.after(() => { for (const handle of budgets) nativeClearTimeout(handle); });
+  // A promise the call abandons (a stage it stopped waiting for, its own abort watcher) must never reject unhandled;
+  // checked for every case below, at the end of the test.
+  const unhandled = [];
+  const onUnhandled = (error) => { unhandled.push(error); };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const how = (outcome) => `${outcome.late ? 'still pending' : 'error' in outcome ? `rejected with ${outcome.error?.name ?? String(outcome.error)}: ${outcome.error?.message ?? ''}` : 'resolved'} after ${outcome.elapsedMs} ms`;
+
+  for (const stage of ['request', 'body', 'request-rejects', 'request-resolves', 'body-rejects', 'body-resolves']) {
+    const outcome = await outcomeWithin(post({ fetchImpl: respond(stage), requestTimeoutMs: 150 })(access, '{}'), 1500);
+    assert.equal(outcome.error?.name, 'TimeoutError', `the ${stage} stage ends at the deadline with its TimeoutError (${how(outcome)})`);
+    assert.ok(outcome.error instanceof DOMException, 'the same DOMException AbortSignal.timeout gives');
+    assert.equal(outcome.error, signals.at(-1).reason, 'the very reason the request signal was aborted with');
+    assert.equal(signals.at(-1).aborted, true, `the ${stage} request is told to stop at the deadline`);
+    if (!stage.includes('-')) assert.equal(getEventListeners(signals.at(-1), 'abort').length, 0, `no listener is left after the ${stage} deadline`);
+  }
+
+  // A cancel ends the call with its own reason, also when an earlier listener stops the event's propagation.
+  const reason = new Error('operator stop');
+  for (const stage of ['body', 'request-rejects']) {
+    const cancel = new AbortController();
+    cancel.signal.addEventListener('abort', (event) => event.stopImmediatePropagation());
+    const stopTimer = setTimeout(() => cancel.abort(reason), 50);
+    let cancelled;
+    try {
+      cancelled = await outcomeWithin(post({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
+    } finally {
+      clearTimeout(stopTimer);
+    }
+    assert.equal(cancelled.error, reason, `a cancel ends the ${stage} stage at once with its reason (${how(cancelled)})`);
+    assert.equal(signals.at(-1).aborted, true, `the cancelled ${stage} request is told to stop`);
+    if (stage === 'body') assert.equal(getEventListeners(signals.at(-1), 'abort').length, 0, 'no listener is left after a stop');
+  }
+  assert.equal(lateReads, 0, 'no body read starts once the deadline has fired');
+  assert.equal(budgets.size, 0, 'no deadline timer (the 60 s ones included) outlives its call');
+  assert.equal(budgetsSeen, 8, 'each call ran on its own deadline timer');
+
+  // A cancel that came first sends nothing and starts no timer.
+  const sent = signals.length;
+  const stopped = new AbortController();
+  stopped.abort(reason);
+  const first = await outcomeWithin(post({ fetchImpl: respond('request'), cancel: stopped.signal })(access, '{}'), 1500);
+  assert.equal(first.error, reason, `a cancel that came first ends the call at once (${how(first)})`);
+  const plain = new AbortController();
+  plain.abort();
+  const runnerStop = await outcomeWithin(post({ fetchImpl: respond('request'), cancel: plain.signal })(access, '{}'), 1500);
+  assert.equal(runnerStop.error?.name, 'AbortError', `the runner's own stop reads as an AbortError (${how(runnerStop)})`);
+  // A stop's reason is kept as given, a null one too, on every path that decides by it.
+  const nullStop = new AbortController();
+  nullStop.abort(null);
+  const nullFirst = await outcomeWithin(post({ fetchImpl: respond('request'), cancel: nullStop.signal })(access, '{}'), 1500);
+  assert.ok('error' in nullFirst && nullFirst.error === null, `a cancel that came first with a null reason rejects with null (${how(nullFirst)})`);
+  assert.equal(signals.length, sent, 'nothing is sent once the stop has begun');
+  assert.equal(budgetsSeen, 8, 'and no deadline timer is started');
+
+  // The runner's cancel signal lives for the whole run: no call may leave a listener or a timer, whatever its end.
+  const live = new AbortController();
+  const answeredSignals = [];
+  const answered = async (url, init) => { answeredSignals.push(init.signal); return { status: 409, text: async () => '{"code":"STALE_DECISION"}' }; };
+  for (let i = 0; i < 12; i += 1) {
+    assert.deepEqual(await post({ fetchImpl: answered, requestTimeoutMs: 150, cancel: live.signal })(access, '{}'),
+      { status: 409, body: { code: 'STALE_DECISION' } });
+  }
+  const timedOut = await outcomeWithin(post({ fetchImpl: respond('body'), requestTimeoutMs: 150, cancel: live.signal })(access, '{}'), 1500);
+  assert.equal(timedOut.error?.name, 'TimeoutError', how(timedOut));
+  let thrownSignal = null;
+  const throwing = (url, init) => { thrownSignal = init.signal; throw new TypeError('no fetch'); };
+  const thrown = await outcomeWithin(post({ fetchImpl: throwing, cancel: live.signal })(access, '{}'), 1500);
+  assert.equal(thrown.error?.name, 'TypeError', `a fetch that throws at once is that failure (${how(thrown)})`);
+  assert.equal(getEventListeners(thrownSignal, 'abort').length, 0, 'no listener is left after a synchronous throw');
+  // A request or a body read that fails on its own (a reset, say), with nothing aborted, is that failure: never a result,
+  // whatever the rejection carries (a falsy reason too).
+  for (const [where, failure] of [['request', new Error('request reset')], ['body', new Error('body reset')], ['request', false], ['body', undefined]]) {
+    let failedSignal = null;
+    const failing = async (url, init) => {
+      failedSignal = init.signal;
+      if (where === 'request') throw failure;
+      return { status: 200, text: async () => { throw failure; } };
+    };
+    const failed = await outcomeWithin(post({ fetchImpl: failing, requestTimeoutMs: 60_000, cancel: live.signal })(access, '{}'), 1500);
+    assert.ok('error' in failed && failed.error === failure, `a ${where} that fails on its own with ${String(failure)} rejects with it (${how(failed)})`);
+    assert.equal(getEventListeners(failedSignal, 'abort').length, 0, `no listener is left after the ${where} failure`);
+  }
+  // While a call is in flight, its listener sits on the signal it made, never on the run-long one.
+  for (const stage of ['request', 'body']) {
+    let entered = null;
+    const entering = new Promise((resolve) => { entered = resolve; });
+    let inFlight = null;
+    const hanging = (url, init) => {
+      inFlight = init.signal;
+      if (stage === 'request') { entered(); return never(); }
+      return Promise.resolve({ status: 200, text: () => { entered(); return never(); } });
+    };
+    const pendingCall = outcomeWithin(post({ fetchImpl: hanging, requestTimeoutMs: 150, cancel: live.signal })(access, '{}'), 1500);
+    let ended = null;
+    try {
+      await entering;
+      assert.equal(getEventListeners(live.signal, 'abort').length, 0, `no listener sits on the run-long cancel signal during the ${stage} stage`);
+      assert.equal(getEventListeners(inFlight, 'abort').length, 1, `the call listens on its own signal during the ${stage} stage`);
+    } finally {
+      ended = await pendingCall;
+    }
+    assert.equal(ended.error?.name, 'TimeoutError', `the in-flight ${stage} stage then ends at its deadline (${how(ended)})`);
+    assert.equal(getEventListeners(inFlight, 'abort').length, 0, `and its listener is gone once the ${stage} stage's deadline ends it`);
+  }
+  assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
+  assert.ok(answeredSignals.length === 12 && answeredSignals.every((signal) => getEventListeners(signal, 'abort').length === 0),
+    'nor on the signal each call made (a listener would keep it alive)');
+  // A fetch or a body read that aborts the stop itself and then throws at once: the stop's reason, not the throw.
+  for (const where of ['request', 'body']) {
+    const own = new AbortController();
+    const abortThenThrow = () => { own.abort(reason); throw new Error('transport'); };
+    const fetchImpl = where === 'request' ? abortThenThrow : () => Promise.resolve({ status: 200, text: abortThenThrow });
+    const outcome = await outcomeWithin(post({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+    assert.equal(outcome.error, reason, `a ${where} stage that stops the call and throws ends with the stop's reason (${how(outcome)})`);
+  }
+  // A fetch or a body read that aborts the stop itself and then never answers: the stop's reason at once, not at the deadline
+  // (the call listens before the stage starts).
+  for (const where of ['request', 'body']) {
+    const own = new AbortController();
+    const abortThenHang = () => { own.abort(reason); return never(); };
+    const fetchImpl = where === 'request' ? abortThenHang : () => Promise.resolve({ status: 200, text: abortThenHang });
+    const outcome = await outcomeWithin(post({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+    assert.equal(outcome.error, reason, `a ${where} stage that stops the call and hangs ends at once with the stop's reason (${how(outcome)})`);
+  }
+  // A fetch or a body read that aborts the stop itself and then rejects: the stop's reason, and the stage's own rejection,
+  // which nobody awaits any more, is still handled (checked at the end of the test).
+  for (const where of ['request', 'body']) {
+    const own = new AbortController();
+    const abortThenReject = () => { own.abort(reason); return Promise.reject(new Error(`${where} transport`)); };
+    const fetchImpl = where === 'request' ? abortThenReject : () => Promise.resolve({ status: 200, text: abortThenReject });
+    const outcome = await outcomeWithin(post({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+    assert.equal(outcome.error, reason, `a ${where} stage that stops the call and rejects ends with the stop's reason (${how(outcome)})`);
+  }
+  // A synthetic 'abort' event, on the cancel signal or on the signal fetch was given, is not a stop; the real abort that follows is.
+  const real = new AbortController();
+  let given = null;
+  const pendingSend = post({ fetchImpl: (url, init) => { given = init.signal; return never(); }, requestTimeoutMs: 60_000, cancel: real.signal })(access, '{}');
+  let early = null;
+  pendingSend.then((value) => { early = { value }; }, (error) => { early = { error }; });
+  real.signal.dispatchEvent(new Event('abort'));
+  given.dispatchEvent(new Event('abort'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(early, null, `a synthetic abort event ends nothing (${early ? how({ ...early, elapsedMs: 0 }) : ''})`);
+  real.abort(reason);
+  const synthetic = await outcomeWithin(pendingSend, 1500);
+  assert.equal(synthetic.error, reason, `only the real abort ends the call (${how(synthetic)})`);
+  // A cancel that is itself a combined signal ends the call with its own reason, even when its listener aborts another of its
+  // sources first (Node 20 flattens the sources of combined signals, so the call's signal can receive the other reason).
+  for (const stage of ['request', 'body']) {
+    const first = new AbortController();
+    const other = new AbortController();
+    const combined = AbortSignal.any([first.signal, other.signal]);
+    combined.addEventListener('abort', () => other.abort(new Error('other source')));
+    const pendingStop = post({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: combined })(access, '{}');
+    await new Promise((resolve) => setImmediate(resolve));
+    const own = stage === 'body' ? null : reason;
+    first.abort(own);
+    const nested = await outcomeWithin(pendingStop, 1500);
+    assert.ok('error' in nested && nested.error === own, `a combined cancel ends the ${stage} stage with its own reason, ${String(own)} (${how(nested)})`);
+  }
+  const nullDuring = new AbortController();
+  const pendingNull = post({ fetchImpl: respond('body'), requestTimeoutMs: 60_000, cancel: nullDuring.signal })(access, '{}');
+  await new Promise((resolve) => setImmediate(resolve));
+  nullDuring.abort(null);
+  const nullStopped = await outcomeWithin(pendingNull, 1500);
+  assert.ok('error' in nullStopped && nullStopped.error === null, `a stop with a null reason during the body read rejects with null (${how(nullStopped)})`);
+  // A post started from inside the abort dispatch of the cancel's own source ends with the cancel's reason and sends
+  // nothing (Node 20 fails to combine signals at that moment).
+  const source = new AbortController();
+  const derived = AbortSignal.any([source.signal]);
+  let fromListener = null;
+  const sentBeforeDispatch = answeredSignals.length;
+  source.signal.addEventListener('abort', () => {
+    fromListener = post({ fetchImpl: answered, requestTimeoutMs: 60_000, cancel: derived })(access, '{}');
+  });
+  source.abort(reason);
+  const inDispatch = await outcomeWithin(fromListener, 1500);
+  assert.equal(inDispatch.error, reason, `a post started while the cancel's source dispatches its abort ends with the cancel's reason (${how(inDispatch)})`);
+  assert.equal(answeredSignals.length, sentBeforeDispatch, 'and nothing is sent');
+  // When the deadline ends the call first, a stop that fires before the release does not replace its TimeoutError.
+  const lateStop = new AbortController();
+  const stopOnDeadline = (url, init) => { init.signal.addEventListener('abort', () => lateStop.abort(reason), { once: true }); return never(); };
+  const deadlineFirst = await outcomeWithin(post({ fetchImpl: stopOnDeadline, requestTimeoutMs: 100, cancel: lateStop.signal })(access, '{}'), 1500);
+  assert.equal(lateStop.signal.aborted, true, 'the stop fired before the release');
+  assert.equal(deadlineFirst.error?.name, 'TimeoutError', `the deadline that came first decides the outcome (${how(deadlineFirst)})`);
+  // The outcome is decided where the call releases its budget: a stop that fired by then decides it, a later one does not.
+  const decided = { stopped: 0, answered: 0 };
+  for (let hops = 0; hops <= 12; hops += 1) {
+    const late = new AbortController();
+    let abortedAtRelease = null;
+    onRelease = () => { abortedAtRelease = late.signal.aborted; };
+    const text = () => {
+      let chain = Promise.resolve();
+      for (let i = 0; i < hops; i += 1) chain = chain.then();
+      chain.then(() => late.abort(reason));
+      return Promise.resolve('{}');
+    };
+    const outcome = await outcomeWithin(post({ fetchImpl: () => Promise.resolve({ status: 200, text }), requestTimeoutMs: 60_000, cancel: late.signal })(access, '{}'), 1500);
+    onRelease = null;
+    assert.notEqual(abortedAtRelease, null, `hops ${hops}: the budget was released`);
+    if (abortedAtRelease) {
+      assert.equal(outcome.error, reason, `hops ${hops}: a stop before the release decides the outcome (${how(outcome)})`);
+      decided.stopped += 1;
+    } else {
+      assert.deepEqual(outcome.value, { status: 200, body: {} }, `hops ${hops}: a stop after the release does not change it (${how(outcome)})`);
+      decided.answered += 1;
+    }
+  }
+  assert.ok(decided.stopped > 0 && decided.answered > 0, `both sides of the release were exercised (${JSON.stringify(decided)})`);
+  // No stage starts once the stop has fired: a stop landing 0-8 hops after the headers never sees a body read begin.
+  let reads = 0;
+  let readsAfterStop = 0;
+  for (let hops = 0; hops <= 8; hops += 1) {
+    const own = new AbortController();
+    const fetchImpl = () => {
+      let chain = Promise.resolve();
+      for (let i = 0; i < hops; i += 1) chain = chain.then();
+      chain.then(() => own.abort(reason));
+      return Promise.resolve({ status: 200, text: async () => { reads += 1; if (own.signal.aborted) readsAfterStop += 1; return '{}'; } });
+    };
+    await outcomeWithin(post({ fetchImpl, requestTimeoutMs: 60_000, cancel: own.signal })(access, '{}'), 1500);
+  }
+  assert.ok(reads > 0, 'some body reads began before the stop');
+  assert.equal(readsAfterStop, 0, 'no body read begins once the stop has fired');
+  // A truthy cancel that is not an AbortSignal is refused before anything is sent or timed, whatever it looks like
+  // (some Node versions' AbortSignal.any accept a lookalike object; instanceof accepts one given the signal prototype).
+  const notSignals = [
+    ['true', true],
+    ['an aborted lookalike', { aborted: true, reason: 'x' }],
+    ['a live lookalike', { aborted: false }],
+    ['an aborted lookalike with the signal prototype', Object.setPrototypeOf({ aborted: true, reason: 'x' }, AbortSignal.prototype)],
+    ['a live lookalike with the signal prototype', Object.setPrototypeOf({ aborted: false }, AbortSignal.prototype)],
+    ['an object whose property reads throw', new Proxy({}, { get() { throw new Error('property read failed'); } })],
+  ];
+  for (const [label, notSignal] of notSignals) {
+    const sentBefore = answeredSignals.length;
+    const timedBefore = budgetsSeen;
+    const refused = await outcomeWithin(post({ fetchImpl: answered, requestTimeoutMs: 150, cancel: notSignal })(access, '{}'), 1500);
+    assert.equal(refused.error?.name, 'TypeError', `a cancel of ${label} is refused (${how(refused)})`);
+    assert.equal(answeredSignals.length, sentBefore, `nothing is sent with a cancel of ${label}`);
+    assert.equal(budgetsSeen, timedBefore, `no deadline timer is started with a cancel of ${label}`);
+  }
+  // The request itself: a POST of the body to the action path, the token only in the query, redirects refused.
+  let sentInit = null;
+  let sentUrl = null;
+  await post({ fetchImpl: async (url, init) => { sentUrl = url; sentInit = init; return { status: 200, text: async () => '{}' }; } })(
+    { port: 4321, sessionToken: 'a b' }, '{"x":1}');
+  assert.equal(sentUrl, 'http://127.0.0.1:4321/api/action?token=a%20b');
+  assert.equal(sentInit.method, 'POST');
+  assert.deepEqual(sentInit.headers, { 'content-type': 'application/json' }, 'no header carries the token');
+  assert.equal(sentInit.body, '{"x":1}');
+  assert.equal(sentInit.redirect, 'error', 'redirects are refused');
+  assert.equal(lastBudgetMs, OBSERVATION_LIMITS.requestTimeoutMs, 'the default deadline is the observation limit');
+  // A completed response whose body is not JSON (empty, or anything else) is that status with a null body, not a failure.
+  for (const [status, text] of [[200, ''], [200, 'not json'], [503, ''], [409, 'not json']]) {
+    assert.deepEqual(await post({ fetchImpl: async () => ({ status, text: async () => text }) })(access, '{}'),
+      { status, body: null }, `a ${status} with a body of ${JSON.stringify(text)} keeps its status and parses to null`);
+  }
+  // If combining the signals fails while the cancel is live, the call ends with that failure (after letting any abort
+  // dispatch finish), sends nothing and releases its deadline.
+  const combineFailure = new Error('cannot combine');
+  const combine = t.mock.method(AbortSignal, 'any', () => { throw combineFailure; });
+  let sentWhenUncombined = 0;
+  const uncombined = await outcomeWithin(post({ fetchImpl: async () => { sentWhenUncombined += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 60_000, cancel: new AbortController().signal })(access, '{}'), 1500);
+  combine.mock.restore();
+  assert.equal(uncombined.error, combineFailure, `a failure to combine with a live cancel is that failure (${how(uncombined)})`);
+  assert.equal(sentWhenUncombined, 0, 'and nothing is sent');
+  // ...and if the cancel aborted (here with a null reason) by the time the call has yielded, the cancel's reason.
+  const abortingCancel = new AbortController();
+  const combineAborts = t.mock.method(AbortSignal, 'any', () => { abortingCancel.abort(null); throw combineFailure; });
+  const uncombinedStopped = await outcomeWithin(post({ fetchImpl: async () => { sentWhenUncombined += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 60_000, cancel: abortingCancel.signal })(access, '{}'), 1500);
+  combineAborts.mock.restore();
+  assert.ok('error' in uncombinedStopped && uncombinedStopped.error === null, `a failure to combine with a cancel that has stopped is the cancel's reason (${how(uncombinedStopped)})`);
+  assert.equal(sentWhenUncombined, 0, 'and nothing is sent');
+  // A deadline the budget does not accept is refused before anything is sent or timed.
+  let sentWithBadBudget = 0;
+  const timedBeforeBadBudget = budgetsSeen;
+  const badBudget = await outcomeWithin(post({ fetchImpl: async () => { sentWithBadBudget += 1; return { status: 200, text: async () => '{}' }; }, requestTimeoutMs: 1.5 })(access, '{}'), 1500);
+  assert.equal(badBudget.error?.name, 'RangeError', `a fractional deadline is refused (${how(badBudget)})`);
+  assert.equal(sentWithBadBudget, 0, 'and nothing is sent');
+  assert.equal(budgetsSeen, timedBeforeBadBudget, 'and no deadline timer is started');
+  // A falsy cancel is no cancel, as before.
+  assert.deepEqual(await post({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
+    { status: 409, body: { code: 'STALE_DECISION' } });
+  assert.equal(budgets.size, 0, 'every deadline timer was released');
+  const listening = [...callSignals].filter((signal) => getEventListeners(signal, 'abort').length > 0);
+  assert.equal(listening.length, 0, `no call leaves a listener on the signal it made (${listening.length} of ${callSignals.size} still have one)`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled.map(String), [], 'no promise the calls abandoned rejected unhandled');
 });
 
 test('relay guard: every send re-proves lock, loop state, listener and identity; a change during the listener probe refuses', async (t) => {

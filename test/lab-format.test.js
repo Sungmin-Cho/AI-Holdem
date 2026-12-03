@@ -3245,3 +3245,961 @@ test('#364 i8: a refused authorization says only that: a change\'s busy notice b
     assert.deepEqual([said, g.state.retry, g.controller.authLost()], [['FORBIDDEN'], null, true], how);
   }
 });
+
+// ---- #371: a read is used only if no cover came while it was on its way --------------------------------------------
+// The page goes out of view. (Before #371 the controller had no `hide`: going out of view did nothing, which these
+// tests model as nothing, so that they fail there on what they assert rather than on a missing method.)
+const goAway = (g) => g.controller.hide?.();
+const OPEN = { ok: true, locked: false };
+// The content reads, each with a route whose answer the test holds, an action that sends it, what it puts on the
+// state (`seen`: `none` before it, `after` once installed), and the call number its installed answer carries.
+const CROSSING = [
+  { name: 'a step down', route: '/api/lab/node', open: (over) => solvedPage(recording(over), 'spot'), act: (g) => g.controller.descend(1),
+    give: (body, call) => ({ ok: true, node: { ...ROOT, tag: body.path.join('/'), call }, solve: done }),
+    seen: (state) => [state.node?.tag ?? null, state.path], none: ['', []], after: ['1', [1]], call: (state) => state.node?.call },
+  { name: 'a class\'s combos', route: '/api/lab/node', open: (over) => solvedPage(recording(over), 'spot'), act: (g) => g.controller.select('AKs'),
+    give: (body, call) => ({ ok: true, node: { ...ROOT, tag: body.path.join('/'), call, detail: body.detail ? [{ cls: body.detail }] : undefined }, solve: done }),
+    seen: (state) => state.detail, none: null, after: 'AKs', call: (state) => state.node?.call },
+  { name: 'a question', route: '/api/lab/deal', open: (over) => solvedPage(recording(over), 'trainer'), act: (g) => g.controller.deal(),
+    give: (body, call) => ({ ok: true, question: { ...QUESTION, questionId: QID, hand: ['2c', '2d'], call }, solve: done }),
+    seen: (state) => state.question?.hand ?? null, none: null, after: ['2c', '2d'], call: (state) => state.question?.call },
+  { name: 'a trainer answer', route: '/api/lab/answer', open: (over) => solvedPage(recording(over), 'trainer'), act: (g) => g.controller.answer(1),
+    give: (body, call) => ({ ok: true, grade: { ...graded({ action: body.action }), call }, recorded: true, solve: done }),
+    seen: (state) => [state.feedback?.action ?? null, state.results.length, state.recorded], none: [null, 0, null], after: [1, 1, true], call: (state) => state.feedback?.call },
+  { name: 'a trainer answer graded by a service that keeps no record', route: '/api/lab/grade', open: (over) => solvedPage(usual(over), 'trainer'), act: (g) => g.controller.answer(1),
+    give: (body, call) => ({ ok: true, grade: { ...graded({ action: body.action }), call }, solve: done }),
+    seen: (state) => [state.feedback?.action ?? null, state.results.length], none: [null, 0], after: [1, 1], call: (state) => state.feedback?.call },
+  { name: 'a trainer answer refused for good', route: '/api/lab/answer', open: (over) => solvedPage(recording(over), 'trainer'), act: (g) => g.controller.answer(1),
+    give: (body, call) => ({ ok: false, code: 'LAB_QUESTION_GONE', call }),
+    seen: (state) => [state.questionClosed, state.feedback, state.results.length], none: [null, null, 0], after: ['LAB_QUESTION_GONE', null, 0], call: () => undefined },
+  { name: 'a trainer answer refused as answered already', route: '/api/lab/answer', open: (over) => solvedPage(recording(over), 'trainer'), act: (g) => g.controller.answer(1),
+    give: (body, call) => ({ ok: false, code: 'LAB_ANSWERED', call }),
+    seen: (state) => [state.questionClosed, state.feedback, state.results.length], none: [null, null, 0], after: ['LAB_ANSWERED', null, 0], call: () => undefined },
+  { name: 'an answer\'s combos', route: '/api/lab/node',
+    open: async (over) => { const g = await solvedPage(recording(over), 'trainer'); await g.controller.answer(1); await g.controller.settled(); return g; },
+    act: (g) => g.controller.selectFeedback('AKs'),
+    give: (body, call) => ({ ok: true, node: { ...ROOT, tag: body.path.join('/'), detail: [{ cls: body.detail, call }] }, solve: done }),
+    seen: (state) => state.feedbackDetail, none: null, after: 'AKs', call: (state) => state.feedbackRows?.[0]?.call },
+  { name: 'a played decision compared', route: '/api/lab/grade',
+    open: async (over) => {
+      const g = harness(recording({ '/api/lab/hand': HAND, '/api/lab/hand-spot': { ok: true, eligible: true, ...SPOT, hero: HERO }, ...over }));
+      await g.controller.start();
+      await g.controller.openHand('g', 3);
+      await g.controller.pick('d1');
+      return g;
+    },
+    // The poll that finds the solve done, and the comparison it reads (not the rest of the queue: a gate check the
+    // test holds may wait behind it).
+    act: (g) => g.timers.shift()[1](),
+    give: (body, call) => ({ ok: true, grade: { ...graded({ action: body.action }), call }, solve: done }),
+    seen: (state) => state.mine?.action ?? null, none: null, after: 2, call: (state) => state.mine?.call },
+];
+const STEP = CROSSING[0];
+const sameAs = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// A page with `kind`'s read on its way: the service has answered it, the page has not got the answer yet. The gate's
+// answers from now on are the test's to give (`gates`, in the order the checks are sent).
+async function crossing(kind, { give = kind.give } = {}) {
+  const release = deferred();
+  const sent = deferred();
+  let hold = false;
+  let calls = 0;
+  const gates = [];
+  let holdGates = false;
+  const g = await kind.open({
+    [kind.route]: async (body) => {
+      calls += 1;
+      const call = calls;
+      if (hold) { hold = false; sent.resolve(); await release.promise; }
+      return give(body, call);
+    },
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; },
+  });
+  hold = true;
+  holdGates = true;
+  const before = g.posts(kind.route).length;
+  const click = kind.act(g);
+  await sent.promise;
+  return { g, click, before, gates, deliver: async () => { release.resolve(); await click; await flush(); }, calls: () => calls };
+}
+// The gate's next answer, once the check is out.
+async function answerGate(gates, k, answer = OPEN) { await flush(); assert.ok(gates[k], `check ${k} was sent`); gates[k].resolve(answer); await flush(); }
+
+test('#371: a read answered after the page came back into view is not put on screen; once the gate says "open" it is made once more, and only that answer is shown', async () => {
+  for (const kind of CROSSING) {
+    const { g, before, gates, deliver, calls } = await crossing(kind);
+    const sentBody = structuredClone(g.posts(kind.route).at(-1).body);
+    const back = g.controller.resume();
+    assert.equal(g.state.veiled, true, kind.name);
+    const from = g.states.length;
+    await deliver();
+    assert.deepEqual(kind.seen(g.state), kind.none, `${kind.name}: not installed under the cover`);
+    assert.equal(g.states.slice(from).some((state) => sameAs(kind.seen(state), kind.after)), false, `${kind.name}: never painted`);
+    // The check made on return says "open".
+    assert.equal(gates.length, 1, kind.name);
+    gates[0].resolve(OPEN);
+    await back;
+    await g.controller.settled();
+    const uncovered = g.states.findIndex((state, k) => k >= from && !state.veiled);
+    assert.ok(uncovered >= 0, kind.name);
+    assert.equal(sameAs(kind.seen(g.states[uncovered]), kind.after), false, `${kind.name}: the first uncovered paint does not show it`);
+    // Asked again, once, the same way; what is on screen is that answer.
+    const again = g.posts(kind.route).slice(before + 1);
+    assert.equal(again.length, 1, `${kind.name}: read once more`);
+    assert.deepEqual(again[0].body, sentBody, `${kind.name}: the same read`);
+    assert.deepEqual([kind.seen(g.state), g.state.veiled], [kind.after, false], kind.name);
+    assert.equal(kind.call(g.state), kind.name.includes('refused') ? undefined : calls(), `${kind.name}: the answer of the read made in this view`);
+    assert.equal(g.state.grading, false, `${kind.name}: nothing left being graded`);
+    assert.equal(g.most(), 1, `${kind.name}: one request at a time`);
+  }
+});
+
+test('#371: a read answered while the page is out of view is not put on screen either, and nothing is read meanwhile; it is made once more when the page is back and the gate says "open"', async () => {
+  for (const kind of CROSSING) {
+    const { g, before, gates, deliver, calls } = await crossing(kind);
+    goAway(g);
+    const from = g.states.length;
+    await deliver();
+    assert.deepEqual(kind.seen(g.state), kind.none, `${kind.name}: not installed out of view`);
+    assert.equal(g.states.slice(from).some((state) => sameAs(kind.seen(state), kind.after)), false, `${kind.name}: never painted`);
+    assert.equal(g.posts(kind.route).length, before + 1, `${kind.name}: nothing read out of view`);
+    const back = g.controller.resume();
+    await answerGate(gates, 0);
+    await back;
+    await g.controller.settled();
+    assert.equal(g.posts(kind.route).length, before + 2, `${kind.name}: read once more`);
+    assert.deepEqual([kind.seen(g.state), kind.call(g.state)], [kind.after, kind.name.includes('refused') ? undefined : calls()], kind.name);
+  }
+});
+
+test('#371: nothing is read for the screen while the page is out of view: a solve that ends meanwhile is read once it is back', async () => {
+  const gates = [];
+  const h = harness(usual({ '/api/lab/gate': () => { const gate = deferred(); gates.push(gate); return gate.promise; } }));
+  await h.controller.start();
+  await h.controller.build({ seated: 6 });
+  assert.equal(h.state.solve.state, 'running');
+  goAway(h);
+  // The poll finds the solve done; the root is not read.
+  await h.tick();
+  assert.deepEqual([h.state.solve.state, h.state.node, h.posts('/api/lab/node').length], ['done', null, 0]);
+  const back = h.controller.resume();
+  await answerGate(gates, 0);
+  await back;
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/node').length, h.state.node?.tag, h.state.veiled], [1, '', false]);
+});
+
+test('#371: a read owed across a cover is not made once it is no longer wanted (another tab, another class, a lock); one still wanted waits through "ask again" for the check that opens', async () => {
+  // Another tab while covered: the step down is not read; the trainer tab reads its own.
+  {
+    const { g, before, gates, deliver } = await crossing(STEP);
+    const back = g.controller.resume();
+    await deliver();
+    const moving = g.controller.setMode('trainer');
+    await answerGate(gates, 0);
+    await Promise.all([back, moving]);
+    await g.controller.settled();
+    assert.deepEqual([g.posts(STEP.route).length, Boolean(g.state.question), g.state.mode], [before + 1, true, 'trainer']);
+  }
+  // Another class is clicked while the combos are on their way, then the page comes back: the combos are no longer
+  // wanted, and the click, whose turn finds the page covered, is not made (the design's §5): neither is read.
+  {
+    const kind = CROSSING[1];
+    const { g, before, gates, deliver } = await crossing(kind);
+    const picking = g.controller.select('QQ');
+    const back = g.controller.resume();
+    await deliver();
+    await answerGate(gates, 0);
+    await Promise.all([back, picking]);
+    await g.controller.settled();
+    assert.deepEqual([g.posts(kind.route).length, g.state.detail, g.state.veiled], [before + 1, null, false]);
+  }
+  // The check made on return finds a measurement run: locked, and nothing of the spot is read later.
+  {
+    const { g, before, gates, deliver } = await crossing(STEP);
+    const back = g.controller.resume();
+    await deliver();
+    await answerGate(gates, 0, { ok: true, locked: true, code: 'GRID_LOCKED' });
+    await back;
+    assert.deepEqual([g.state.locked, g.state.spot, g.state.node], [true, null, null]);
+    const next = g.controller.checkGate();
+    await answerGate(gates, 1);
+    await next;
+    await g.controller.settled();
+    assert.deepEqual([g.state.locked, g.state.veiled, g.posts(STEP.route).length], [false, false, before + 1]);
+  }
+  // The check made on return cannot say ("ask again"): still covered, still owed; the next check opens, and it is read once.
+  {
+    const { g, before, gates, deliver } = await crossing(STEP);
+    const back = g.controller.resume();
+    await deliver();
+    await answerGate(gates, 0, { ok: true, locked: false, retry: true });
+    await back;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, g.posts(STEP.route).length, g.state.node.tag], [true, before + 1, '']);
+    const next = g.controller.checkGate();
+    await answerGate(gates, 1);
+    await next;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, g.posts(STEP.route).length, g.state.node.tag], [false, before + 2, '1']);
+  }
+});
+
+test('#371: a gate check answered "open" while the page is out of view does not lift the cover, whether it was sent before or after the page went', async () => {
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({ '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }));
+  holdGates = true;
+  // Covered by the minute; one check is out, another waits behind it; then the page goes out of view.
+  h.fireDeadlines();
+  assert.equal(h.state.veiled, true);
+  const first = h.controller.checkGate();
+  await flush();
+  const second = h.controller.checkGate();
+  assert.notEqual(first, second);
+  goAway(h);
+  await answerGate(gates, 0);
+  await first;
+  // The second check had its turn out of view.
+  await answerGate(gates, 1);
+  await second;
+  await h.controller.settled();
+  assert.deepEqual([gates.length, h.state.veiled], [2, true], 'neither check lifted the cover of a page out of view');
+  const back = h.controller.resume();
+  await answerGate(gates, 2);
+  await back;
+  await h.controller.settled();
+  assert.equal(h.state.veiled, false);
+});
+
+test('#371: the minute\'s cover too: an answer that comes under it is not put on screen but read again when a check opens, whether or not the page went out of view and came back first; what was on screen before a cover is not read again', async () => {
+  // The same view: covered by the minute while the step down was on its way; the next check opens.
+  {
+    const { g, before, gates, deliver, calls } = await crossing(STEP);
+    g.fireDeadlines();
+    assert.equal(g.state.veiled, true);
+    await deliver();
+    assert.deepEqual(STEP.seen(g.state), STEP.none, 'not installed under the minute\'s cover');
+    const check = g.controller.checkGate();
+    await answerGate(gates, 0);
+    await check;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, g.posts(STEP.route).length, STEP.seen(g.state), STEP.call(g.state)], [false, before + 2, STEP.after, calls()]);
+  }
+  // Covered by the minute; the answer comes; the check says "ask again"; the page goes and comes back; then "open".
+  {
+    const { g, before, gates, deliver, calls } = await crossing(STEP);
+    g.fireDeadlines();
+    await deliver();
+    const check = g.controller.checkGate();
+    await answerGate(gates, 0, { ok: true, locked: false, retry: true });
+    await check;
+    goAway(g);
+    const back = g.controller.resume();
+    await answerGate(gates, 1);
+    await back;
+    await g.controller.settled();
+    const shown = g.states.filter((state) => !state.veiled && sameAs(STEP.seen(state), STEP.after));
+    assert.deepEqual([g.posts(STEP.route).length, STEP.seen(g.state), STEP.call(g.state)], [before + 2, STEP.after, calls()]);
+    assert.ok(shown.length > 0 && shown.every((state) => state.node.call === calls()), 'only the answer read in this view was ever shown');
+  }
+  // The minute is over by the clock, its timer not yet fired: a check asked for covers at once, before its turn.
+  {
+    const { g, before, gates, deliver, calls } = await crossing(STEP);
+    g.clock.now += 3_600_000;
+    const check = g.controller.checkGate();
+    assert.equal(g.state.veiled, true, 'covered at the call');
+    await deliver();
+    assert.deepEqual(STEP.seen(g.state), STEP.none, 'not installed under that cover');
+    await answerGate(gates, 0);
+    await check;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, g.posts(STEP.route).length, STEP.seen(g.state), STEP.call(g.state)], [false, before + 2, STEP.after, calls()]);
+  }
+  // What was on screen before a cover stays, and is not read again when the cover is lifted.
+  {
+    const { g, before, gates, deliver } = await crossing(STEP);
+    await deliver();
+    assert.deepEqual(STEP.seen(g.state), STEP.after);
+    goAway(g);
+    const back = g.controller.resume();
+    await answerGate(gates, 0);
+    await back;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, g.posts(STEP.route).length, STEP.seen(g.state)], [false, before + 1, STEP.after]);
+  }
+});
+
+test('#371: a read owed across a cover is kept when another cover comes before its turn: it is made once, by the check that opens last', async () => {
+  const { g, before, gates, deliver, calls } = await crossing(STEP);
+  const back = g.controller.resume();
+  await deliver();
+  // The return's check is out; "check now" waits behind it.
+  await flush();
+  const now = g.controller.checkGate();
+  // The return's check opens: what the tab shows is read behind "check now".
+  gates[0].resolve(OPEN);
+  await back;
+  await flush();
+  // While "check now" is out, the page goes and comes back.
+  goAway(g);
+  const again = g.controller.resume();
+  // "Check now" says "open", but for the view before: the cover stays; the read behind it finds the page covered.
+  gates[1].resolve(OPEN);
+  await now;
+  await answerGate(gates, 2);
+  await again;
+  await g.controller.settled();
+  assert.deepEqual([g.posts(STEP.route).length, STEP.seen(g.state), STEP.call(g.state), g.state.veiled], [before + 2, STEP.after, calls(), false]);
+});
+
+test('#371: a root owed across a cover and a read of the tab already waiting in the queue read it once between them', async () => {
+  let holdPoll = false;
+  let holdRoot = false;
+  const pollSent = deferred();
+  const pollHeld = deferred();
+  const rootSent = deferred();
+  const rootHeld = deferred();
+  let calls = 0;
+  const gates = [];
+  const h = harness(usual({
+    '/api/lab/solve': async (body, path) => {
+      if (!path.includes('?')) return { ok: true, solve: running };
+      if (holdPoll) { holdPoll = false; pollSent.resolve(); await pollHeld.promise; }
+      return { ok: true, solve: done };
+    },
+    '/api/lab/node': async (body) => {
+      calls += 1;
+      const call = calls;
+      if (holdRoot) { holdRoot = false; rootSent.resolve(); await rootHeld.promise; }
+      return { ok: true, node: { ...ROOT, tag: body.path.join('/'), call }, solve: done };
+    },
+    '/api/lab/gate': () => { const gate = deferred(); gates.push(gate); return gate.promise; } }));
+  await h.controller.start();
+  await h.controller.setMode('trainer');
+  await h.controller.build({ seated: 6 });
+  holdPoll = true;
+  holdRoot = true;
+  // The poll is out; a check waits behind it; then the spot tab is opened, and its read waits behind the check.
+  const poll = h.timers.shift()[1]();
+  await pollSent.promise;
+  const check = h.controller.checkGate();
+  const toSpot = h.controller.setMode('spot');
+  // The poll finds the solve done and reads the root at once (the spot tab is open); the page comes back meanwhile.
+  pollHeld.resolve();
+  await rootSent.promise;
+  const back = h.controller.resume();
+  assert.equal(back, check, 'the check that was waiting is the one made on return');
+  rootHeld.resolve();
+  await flush();
+  assert.deepEqual([h.state.veiled, h.state.node], [true, null], 'the root that came under the cover is not put in place');
+  await answerGate(gates, 0);
+  await Promise.all([poll, check, toSpot]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/node').length, h.state.node?.tag, h.state.node?.call, h.state.veiled], [2, '', 2, false]);
+});
+
+test('#371: a second choice clicked while the first answer\'s reply was on its way sends the first answer again, not the second', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  let kept = null;
+  let busy = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({
+    // The service keeps the first action it is sent; the same action again gets the same reply, another is refused.
+    '/api/lab/answer': async (body) => {
+      kept ??= body.action;
+      const reply = body.action === kept ? { ok: true, grade: graded({ action: body.action }), recorded: true, solve: done } : { ok: false, code: 'LAB_ANSWERED' };
+      if (first) { first = false; sent.resolve(); await held.promise; }
+      return reply;
+    },
+    '/api/lab/spot': () => (busy ? { ok: false, code: 'LAB_BUSY' } : SPOT),
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  busy = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  // A check waits; a new spot is asked for (which lets the choices be pressed again); the second choice waits too.
+  const check = h.controller.checkGate();
+  const building = h.controller.build({ seated: 6 });
+  const two = h.controller.answer(1);
+  const back = h.controller.resume();
+  held.resolve();
+  await flush();
+  assert.deepEqual([h.state.veiled, h.state.feedback, h.state.results.length], [true, null, 0], 'the grade that came under the cover is not put in place');
+  // The first answer's turn is over; the second choice still holds the question: a third click is not taken.
+  assert.equal(h.state.grading, true, 'the second choice\'s reservation is its own, not released by the first answer');
+  const three = h.controller.answer(2);
+  await answerGate(gates, 0);
+  await Promise.all([one, check, building, two, back, three]);
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/answer').map((request) => request.body.action), [0, 0]);
+  assert.deepEqual([h.state.feedback?.action, h.state.results.length, h.state.questionClosed, h.state.grading, h.state.error], [0, 1, null, false, 'LAB_BUSY']);
+});
+
+for (const click of ['retry', 'choice']) test(`#371: an answer sent again after a cover and refused as busy is answered, once its retry or another choice is clicked, with the action the service took (${click})`, async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  let kept = null;
+  let busy = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({
+    '/api/lab/answer': async (body) => {
+      if (busy) return { ok: false, code: 'LAB_BUSY' };
+      kept ??= body.action;
+      const reply = body.action === kept ? { ok: true, grade: graded({ action: body.action }), recorded: true, solve: done } : { ok: false, code: 'LAB_ANSWERED' };
+      if (first) { first = false; sent.resolve(); await held.promise; }
+      return reply;
+    },
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  const back = h.controller.resume();
+  held.resolve();
+  await one;
+  assert.deepEqual([h.state.feedback, h.state.results.length], [null, 0], 'the grade that came under the cover is not put in place');
+  // The answer made again once the cover is lifted finds the service busy: its retry is the user's.
+  busy = true;
+  await answerGate(gates, 0);
+  await back;
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/answer').length, Boolean(h.state.retryContent), h.state.grading, h.state.feedback], [2, true, false, null]);
+  // The retry, or another choice, is clicked: the service took the first, and that is what is sent.
+  busy = false;
+  if (click === 'retry') h.controller.retryRead();
+  else await h.controller.answer(1);
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/answer').map((request) => request.body.action), [0, 0, 0]);
+  assert.deepEqual([h.state.feedback?.action, h.state.results.length, h.state.questionClosed, h.state.grading, Boolean(h.state.retryContent)], [0, 1, null, false, false]);
+});
+
+test('#371: with a service that keeps no record, an answer made again after a cover is the first choice, but a choice clicked after it failed as busy is graded as clicked', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  let busy = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(usual({
+    '/api/lab/grade': async (body) => {
+      if (busy) return { ok: false, code: 'LAB_BUSY' };
+      const reply = { ok: true, grade: graded({ action: body.action }), solve: done };
+      if (first) { first = false; sent.resolve(); await held.promise; }
+      return reply;
+    },
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  const back = h.controller.resume();
+  held.resolve();
+  await one;
+  assert.equal(h.state.feedback, null);
+  busy = true;
+  await answerGate(gates, 0);
+  await back;
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/grade').map((request) => request.body.action), Boolean(h.state.retryContent), h.state.grading], [[0, 0], true, false]);
+  busy = false;
+  await h.controller.answer(1);
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/grade').map((request) => request.body.action), [0, 0, 1]);
+  assert.deepEqual([h.state.feedback?.action, h.state.results.length, h.state.grading], [1, 1, false]);
+});
+
+test('#371: an owed read that fails as busy leaves its retry to the user: a later cover lifted does not send it again', async () => {
+  let busy = false;
+  const kind = CROSSING[3];
+  const { g, before, gates, deliver } = await crossing(kind, { give: (body, call) => (busy ? { ok: false, code: 'LAB_BUSY' } : kind.give(body, call)) });
+  const back = g.controller.resume();
+  await deliver();
+  busy = true;
+  await answerGate(gates, 0);
+  await back;
+  await g.controller.settled();
+  assert.deepEqual([g.posts(kind.route).length, g.state.readError, Boolean(g.state.retryContent), g.state.grading], [before + 2, 'LAB_BUSY', true, false]);
+  g.fireDeadlines();
+  const check = g.controller.checkGate();
+  await answerGate(gates, 1);
+  await check;
+  await g.controller.settled();
+  assert.deepEqual([g.state.veiled, g.posts(kind.route).length, Boolean(g.state.retryContent)], [false, before + 2, true]);
+});
+
+test('#371: content put in place in a view that has not been covered since is that view\'s, whether or not its paints drew it: a cover lifted later shows it again without reading it (a failed paint draws less until the next one)', async () => {
+  const failTwice = (g) => { let fails = 2; g.painter.during = () => { if (fails > 0) { fails -= 1; throw new Error('paint failed'); } }; return () => fails; };
+  // A step down whose two paints fail.
+  {
+    const { g, before, gates, deliver } = await crossing(STEP);
+    const left = failTwice(g);
+    await deliver();
+    assert.equal(left(), 0);
+    goAway(g);
+    const back = g.controller.resume();
+    await answerGate(gates, 0);
+    await back;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, STEP.seen(g.state), g.posts(STEP.route).length], [false, STEP.after, before + 1]);
+  }
+  // A grade, or a refusal for good, painted or not: nothing is sent again, and the grade is counted once.
+  for (const [kind, failing] of [[CROSSING[3], true], [CROSSING[3], false], [CROSSING[5], false], [CROSSING[6], false], [CROSSING[4], false]]) {
+    const { g, before, gates, deliver } = await crossing(kind);
+    if (failing) failTwice(g);
+    await deliver();
+    assert.deepEqual(kind.seen(g.state), kind.after, kind.name);
+    goAway(g);
+    const back = g.controller.resume();
+    await answerGate(gates, 0);
+    await back;
+    await g.controller.settled();
+    assert.deepEqual([g.state.veiled, kind.seen(g.state), g.posts(kind.route).length, g.state.grading], [false, kind.after, before + 1, false], `${kind.name}${failing ? ', its paints failing' : ''}`);
+  }
+});
+
+test('#371: the trends asked for before the page went out of view are not asked for while it is out of view', async () => {
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({ '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  const check = h.controller.checkGate();
+  await flush();
+  const loading = h.controller.loadHistory();
+  goAway(h);
+  await answerGate(gates, 0);
+  await Promise.all([check, loading]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/trainer-history').length, h.state.history, h.state.historyLoading], [0, null, false]);
+});
+
+test('#371: an answer owed across a cover is not sent once the page has lost its authorization, has made a new spot, or is closed', async () => {
+  const kind = CROSSING[3];
+  // A refused authorization, heard by the check made on return.
+  {
+    const { g, before, gates, deliver } = await crossing(kind);
+    const back = g.controller.resume();
+    await deliver();
+    assert.deepEqual(kind.seen(g.state), kind.none, 'owed, not put in place');
+    await answerGate(gates, 0, { ok: false, code: 'UNAUTHORIZED' });
+    await back;
+    await g.controller.settled();
+    assert.deepEqual([g.controller.authLost(), g.posts(kind.route).length, g.state.question], [true, before + 1, null]);
+  }
+  // A new spot made while covered (a change is not held back by the cover): the old question goes, and what it owed.
+  {
+    const { g, before, gates, deliver } = await crossing(kind);
+    const back = g.controller.resume();
+    await deliver();
+    assert.deepEqual(kind.seen(g.state), kind.none, 'owed, not put in place');
+    const building = g.controller.build({ seated: 6 });
+    await answerGate(gates, 0);
+    await Promise.all([back, building]);
+    await g.controller.settled();
+    assert.deepEqual([g.posts(kind.route).length, g.posts('/api/lab/spot').length > 1], [before + 1, true]);
+  }
+  // The page is closed while the check made on return is out.
+  {
+    const { g, before, gates, deliver } = await crossing(kind);
+    const back = g.controller.resume();
+    await deliver();
+    assert.deepEqual(kind.seen(g.state), kind.none, 'owed, not put in place');
+    await flush();
+    g.controller.dispose();
+    gates[0]?.resolve(OPEN);
+    await back;
+    await g.controller.settled();
+    assert.equal(g.posts(kind.route).length, before + 1);
+  }
+});
+
+test('#371: a question owed across a cover is dealt again for the seat chosen meanwhile', async () => {
+  const kind = CROSSING[2];
+  const { g, before, gates, deliver } = await crossing(kind);
+  const back = g.controller.resume();
+  await deliver();
+  g.controller.setSide(0);
+  await answerGate(gates, 0);
+  await back;
+  await g.controller.settled();
+  assert.deepEqual(g.posts(kind.route).slice(before).map((request) => request.body.side), [undefined, 0]);
+  assert.deepEqual(kind.seen(g.state), kind.after);
+});
+
+test('#371: a read\'s retry is not used while the page is covered: it is still on offer once the cover is lifted, and made when the user asks', async () => {
+  let busy = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({
+    '/api/lab/node': (body) => (busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }),
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }));
+  holdGates = true;
+  busy = true;
+  await h.controller.descend(1);
+  await h.controller.settled();
+  assert.deepEqual([Boolean(h.state.retryContent), h.state.readError], [true, 'LAB_BUSY']);
+  busy = false;
+  const reads = h.posts('/api/lab/node').length;
+  // Covered; the retry is clicked (a button a failed paint left in place); the check cannot say.
+  const back = h.controller.resume();
+  h.controller.retryRead();
+  await answerGate(gates, 0, { ok: true, locked: false, retry: true });
+  await back;
+  await h.controller.settled();
+  assert.deepEqual([h.state.veiled, h.posts('/api/lab/node').length, Boolean(h.state.retryContent)], [true, reads, true], 'nothing read, the retry still on offer');
+  const check = h.controller.checkGate();
+  await answerGate(gates, 1);
+  await check;
+  await h.controller.settled();
+  assert.deepEqual([h.state.veiled, h.posts('/api/lab/node').length, Boolean(h.state.retryContent)], [false, reads, true], 'not made behind the user\'s back');
+  h.controller.retryRead();
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/node').length, h.state.node.tag, h.state.retryContent], [reads + 1, '1', null]);
+});
+
+test('#371: going out of view covers the editor too: a submit waiting for its turn is not sent (the draft stays); and a check answered "locked" while the page is out of view still takes the content off', async () => {
+  {
+    let holding = false;
+    const entered = deferred();
+    const release = deferred();
+    const h = await solvedPage(editing({
+      '/api/lab/node': async (body) => { if (holding) { holding = false; entered.resolve(); await release.promise; } return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: done }; } }));
+    await h.controller.openEditor();
+    h.controller.paintClass('22');
+    holding = true;
+    const read = h.controller.descend(1);
+    await entered.promise;
+    const submit = h.controller.submitEdit();
+    goAway(h);
+    release.resolve();
+    await Promise.all([read, submit]);
+    await h.controller.settled();
+    assert.deepEqual([h.posts('/api/lab/spot-edit').length, h.state.spot.spotId, h.state.editor?.draft?.[0]?.['22']], [0, SPOT.spotId, 1]);
+  }
+  {
+    const gates = [];
+    let holdGates = false;
+    const h = await solvedPage(recording({ '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }));
+    holdGates = true;
+    const check = h.controller.checkGate();
+    goAway(h);
+    await answerGate(gates, 0, { ok: true, locked: true, code: 'GRID_LOCKED' });
+    await check;
+    assert.deepEqual([h.state.locked, h.state.spot, h.state.node], [true, null, null]);
+  }
+});
+
+test('#371: a read made again once the cover is lifted, and crossed by another cover before its answer, is not put in place either: it is made once more', async () => {
+  let holdNext = false;
+  const replay = { sent: deferred(), release: deferred() };
+  const { g, before, gates, deliver, calls } = await crossing(STEP, {
+    give: async (body, call) => { if (holdNext) { holdNext = false; replay.sent.resolve(); await replay.release.promise; } return STEP.give(body, call); } });
+  const back = g.controller.resume();
+  await deliver();
+  assert.deepEqual([STEP.seen(g.state), g.state.veiled], [STEP.none, true], 'the first answer, under the cover, is not put in place');
+  holdNext = true;
+  await answerGate(gates, 0);
+  assert.equal(g.posts(STEP.route).length, before + 2, 'the check that opens makes the owed read once more');
+  await replay.sent.promise;
+  goAway(g);
+  const again = g.controller.resume();
+  replay.release.resolve();
+  await back;
+  await flush();
+  assert.deepEqual([STEP.seen(g.state), g.state.veiled], [STEP.none, true], 'the answer of the read made again, crossed by a cover, is not put in place');
+  await answerGate(gates, 1);
+  await again;
+  await g.controller.settled();
+  assert.deepEqual([g.posts(STEP.route).length, STEP.seen(g.state), STEP.call(g.state), g.state.veiled, g.most()], [before + 3, STEP.after, calls(), false, 1]);
+});
+
+test('#371: a read answered "the solve moved on" while the page is out of view: the solve is looked at again, nothing is read while it is unseen, and once the cover is lifted the tab is read at the revision that stands', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let holding = false;
+  let moved = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({
+    '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? (moved ? at(61) : done) : running }),
+    '/api/lab/node': async (body) => {
+      if (holding) { holding = false; sent.resolve(); await held.promise; return { ok: false, code: 'LAB_STALE' }; }
+      return { ok: true, node: { ...ROOT, tag: body.path.join('/') }, solve: moved ? at(61) : done };
+    },
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }));
+  holdGates = true;
+  holding = true;
+  const going = h.controller.descend(1);
+  await sent.promise;
+  const reads = h.posts('/api/lab/node').length;
+  goAway(h);
+  moved = true;
+  held.resolve();
+  await going;
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/node').length, h.state.node, h.state.solve.revision, h.state.veiled], [reads, null, 61, true], 'nothing of the solve is read while unseen');
+  const back = h.controller.resume();
+  await answerGate(gates, 0);
+  await back;
+  await h.controller.settled();
+  const last = h.posts('/api/lab/node').at(-1);
+  assert.deepEqual([h.posts('/api/lab/node').length, last.body.revision, last.body.path, h.state.node?.tag, h.state.veiled], [reads + 1, 61, [], '', false]);
+});
+
+test('#371: an answer owed across a cover is left to a click on the same question that waits behind the read of the tab: that click sends the action the service took, or, with a service that keeps no record, its own', async () => {
+  for (const logged of [false, true]) {
+    const held = deferred();
+    const sent = deferred();
+    let first = true;
+    let kept = null;
+    const route = logged ? '/api/lab/answer' : '/api/lab/grade';
+    const gates = [];
+    let holdGates = false;
+    const serve = async (body) => {
+      kept ??= body.action;
+      const reply = !logged || body.action === kept ? { ok: true, grade: graded({ action: body.action }), ...(logged ? { recorded: true } : {}), solve: done } : { ok: false, code: 'LAB_ANSWERED' };
+      if (first) { first = false; sent.resolve(); await held.promise; }
+      return reply;
+    };
+    const h = await solvedPage((logged ? recording : usual)({ [route]: serve,
+      '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+    holdGates = true;
+    const one = h.controller.answer(0);
+    await sent.promise;
+    const back = h.controller.resume();
+    held.resolve();
+    await one;
+    assert.equal(h.state.feedback, null, 'not put in place under the cover');
+    // The check made on return is out; another check waits behind it. The first opens: the tab's read waits behind the second.
+    await flush();
+    const next = h.controller.checkGate();
+    gates[0].resolve(OPEN);
+    await flush();
+    assert.deepEqual([h.state.veiled, h.state.grading, gates.length], [false, false, 2]);
+    // The second check is out; a choice is clicked: it waits behind the tab's read.
+    const two = h.controller.answer(1);
+    gates[1].resolve(OPEN);
+    await Promise.all([back, next, two]);
+    await h.controller.settled();
+    const name = logged ? 'a service that keeps the record' : 'a service that keeps none';
+    assert.deepEqual(h.posts(route).map((request) => request.body.action), logged ? [0, 0] : [0, 1], name);
+    assert.deepEqual([h.state.feedback?.action, h.state.results.length, h.state.grading, h.state.questionClosed], [logged ? 0 : 1, 1, false, null], name);
+  }
+});
+
+test('#371: a refusal for good that comes under a cover is not put in place; a choice clicked before the tab\'s read is sent as clicked (a refusal says nothing of what the service took), and its fresh refusal closes the question', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  let busy = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({
+    '/api/lab/answer': async () => { if (first) { first = false; sent.resolve(); await held.promise; } return { ok: false, code: 'LAB_QUESTION_GONE' }; },
+    '/api/lab/spot': () => (busy ? { ok: false, code: 'LAB_BUSY' } : SPOT),
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  busy = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  const check = h.controller.checkGate();
+  const building = h.controller.build({ seated: 6 });
+  const two = h.controller.answer(1);
+  const back = h.controller.resume();
+  held.resolve();
+  await flush();
+  assert.deepEqual([h.state.questionClosed, h.state.veiled], [null, true], 'the refusal that came under the cover is not put in place');
+  await answerGate(gates, 0);
+  await Promise.all([one, check, building, two, back]);
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/answer').map((request) => request.body.action), [0, 1]);
+  assert.deepEqual([h.state.questionClosed, h.state.grading, h.state.results.length, h.state.retryContent], ['LAB_QUESTION_GONE', false, 0, null]);
+});
+
+test('#371: an answer owed across a cover gives way to a newer answer of the question that is sent: if that one fails as busy only its retry is left, and the owed answer is not sent later', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  let busy = false;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(usual({
+    '/api/lab/grade': async (body) => {
+      if (first) { first = false; sent.resolve(); await held.promise; return { ok: true, grade: graded({ action: body.action }), solve: done }; }
+      return busy ? { ok: false, code: 'LAB_BUSY' } : { ok: true, grade: graded({ action: body.action }), solve: done };
+    },
+    '/api/lab/spot': () => (busy ? { ok: false, code: 'LAB_BUSY' } : SPOT),
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  busy = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  const check = h.controller.checkGate();
+  const building = h.controller.build({ seated: 6 });
+  const two = h.controller.answer(1);
+  const back = h.controller.resume();
+  held.resolve();
+  await flush();
+  assert.equal(h.state.feedback, null, 'not put in place under the cover');
+  await answerGate(gates, 0);
+  await Promise.all([one, check, building, two, back]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/grade').map((request) => request.body.action), Boolean(h.state.retryContent), h.state.feedback], [[0, 1], true, null]);
+  // A change that fails takes the retry away and reads the tab again: nothing of the owed answer is sent.
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/grade').map((request) => request.body.action), h.state.feedback, h.state.results.length, h.state.grading], [[0, 1], null, 0, false]);
+});
+
+test('#371: a change clicked while a choice waits behind the tab\'s read takes the click\'s reservation, not its turn: the owed answer is still left to that click', async () => {
+  for (const logged of [false, true]) {
+    const held = deferred();
+    const sent = deferred();
+    let first = true;
+    const route = logged ? '/api/lab/answer' : '/api/lab/grade';
+    const gates = [];
+    let holdGates = false;
+    let busy = false;
+    const h = await solvedPage((logged ? recording : usual)({
+      [route]: async (body) => {
+        if (first) { first = false; sent.resolve(); await held.promise; }
+        return { ok: true, grade: graded({ action: logged ? 0 : body.action }), ...(logged ? { recorded: true } : {}), solve: done };
+      },
+      '/api/lab/spot': () => (busy ? { ok: false, code: 'LAB_BUSY' } : SPOT),
+      '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+    holdGates = true;
+    busy = true;
+    const one = h.controller.answer(0);
+    await sent.promise;
+    const back = h.controller.resume();
+    held.resolve();
+    await one;
+    await flush();
+    const next = h.controller.checkGate();
+    gates[0].resolve(OPEN);
+    await flush();
+    const two = h.controller.answer(1);
+    // A change that will fail is clicked while the second check is out: it takes every reservation, as before.
+    const building = h.controller.build({ seated: 6 });
+    assert.equal(h.state.grading, false);
+    gates[1].resolve(OPEN);
+    await Promise.all([back, next, two, building]);
+    await h.controller.settled();
+    const name = logged ? 'a service that keeps the record' : 'a service that keeps none';
+    assert.deepEqual(h.posts(route).map((request) => request.body.action), logged ? [0, 0] : [0, 1], name);
+    assert.deepEqual([h.state.feedback?.action, h.state.results.length, h.state.grading], [logged ? 0 : 1, 1, false], name);
+  }
+});
+
+test('#371: an answer whose reply was lost leaves no action taken: a refusal of another choice that comes under a cover is asked again, unless a click on the choice the service did take comes first and brings its grade back', async () => {
+  for (const clickFirst of [true, false]) {
+    let kept = null;
+    let rows = 0;
+    let lose = true;
+    let refusals = 0;
+    const refusal = { sent: deferred(), held: deferred() };
+    const gates = [];
+    let holdGates = false;
+    const h = await solvedPage(recording({
+      '/api/lab/answer': async (body) => {
+        if (kept === null) { kept = body.action; rows += 1; }
+        if (lose) { lose = false; throw new Error('the connection dropped after the service took the answer'); }
+        if (body.action !== kept) {
+          refusals += 1;
+          if (refusals === 1) { refusal.sent.resolve(); await refusal.held.promise; }
+          return { ok: false, code: 'LAB_ANSWERED' };
+        }
+        return { ok: true, grade: graded({ action: kept }), recorded: true, solve: done };
+      },
+      '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+    holdGates = true;
+    await h.controller.answer(0);
+    assert.deepEqual([h.state.readError, Boolean(h.state.retryContent), h.state.grading, h.state.feedback], ['CONNECTION', true, false, null]);
+    const one = h.controller.answer(1);
+    await refusal.sent.promise;
+    const back = h.controller.resume();
+    refusal.held.resolve();
+    await one;
+    assert.deepEqual([h.state.questionClosed, h.state.veiled], [null, true], 'the refusal that came under the cover is not put in place');
+    await flush();
+    const next = h.controller.checkGate();
+    gates[0].resolve(OPEN);
+    await flush();
+    const two = clickFirst ? h.controller.answer(0) : Promise.resolve();
+    gates[1].resolve(OPEN);
+    await Promise.all([back, next, two]);
+    await h.controller.settled();
+    const name = clickFirst ? 'the click on the choice taken comes first' : 'no click';
+    assert.deepEqual(h.posts('/api/lab/answer').map((request) => request.body.action), clickFirst ? [0, 1, 0] : [0, 1, 1], name);
+    assert.deepEqual([h.state.feedback?.action ?? null, h.state.questionClosed, h.state.results.length, rows], clickFirst ? [0, null, 1, 1] : [null, 'LAB_ANSWERED', 0, 1], name);
+  }
+});
+
+test('#371: an owed answer left to a waiting click whose turn then finds the page covered again is made by the next show() once the cover is lifted', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  const gates = [];
+  let holdGates = false;
+  const h = await solvedPage(recording({
+    '/api/lab/answer': async (body) => {
+      if (first) { first = false; sent.resolve(); await held.promise; }
+      return { ok: true, grade: graded({ action: body.action }), recorded: true, solve: done };
+    },
+    '/api/lab/gate': () => { if (!holdGates) return OPEN; const gate = deferred(); gates.push(gate); return gate.promise; } }), 'trainer');
+  holdGates = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  const back = h.controller.resume();
+  held.resolve();
+  await one;
+  await flush();
+  // The first check opens; the tab's read waits behind a second check, then a third check, then a click.
+  const second = h.controller.checkGate();
+  gates[0].resolve(OPEN);
+  await flush();
+  const third = h.controller.checkGate();
+  const two = h.controller.answer(1);
+  gates[1].resolve(OPEN);
+  await flush();
+  // The tab's read has left the owed answer to the click; the page goes out of view before the click's turn.
+  assert.deepEqual([h.posts('/api/lab/answer').length, h.state.feedback, gates.length], [1, null, 3]);
+  goAway(h);
+  gates[2].resolve(OPEN);
+  await Promise.all([back, second, third, two]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/answer').length, h.state.veiled, h.state.grading], [1, true, false], 'the click whose turn found the page covered is not sent');
+  const again = h.controller.resume();
+  await answerGate(gates, 3);
+  await again;
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/answer').map((request) => request.body.action), h.state.feedback?.action, h.state.results.length, h.state.grading], [[0, 0], 0, 1, false]);
+});
+
+test('#371: an answer that fails releases only its own reservation: a later click on the same question, waiting for its turn, keeps the choices closed', async () => {
+  const held = deferred();
+  const sent = deferred();
+  let first = true;
+  let busy = false;
+  const h = await solvedPage(usual({
+    '/api/lab/grade': async (body) => {
+      if (first) { first = false; sent.resolve(); await held.promise; return { ok: false, code: 'LAB_BUSY' }; }
+      return { ok: true, grade: graded({ action: body.action }), solve: done };
+    },
+    '/api/lab/spot': () => (busy ? { ok: false, code: 'LAB_BUSY' } : SPOT) }), 'trainer');
+  busy = true;
+  const one = h.controller.answer(0);
+  await sent.promise;
+  // A change takes the first click's reservation; the second click reserves the question and waits behind it.
+  const building = h.controller.build({ seated: 6 });
+  const two = h.controller.answer(1);
+  held.resolve();
+  await one;
+  assert.equal(h.state.grading, true, 'the first answer\'s failure does not release the second click\'s reservation');
+  const three = h.controller.answer(2);
+  await Promise.all([building, two, three]);
+  await h.controller.settled();
+  assert.deepEqual([h.posts('/api/lab/grade').map((request) => request.body.action), h.state.feedback?.action, h.state.results.length, h.state.grading], [[0, 1], 1, 1, false]);
+});
