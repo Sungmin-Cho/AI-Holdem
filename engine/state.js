@@ -202,6 +202,7 @@ function isIdentityStale(id) {
     // owned 락(2줄 기록)은 startTime이 남아 있다: pid 생존만으로는 재사용된
     // pid를 원래 소유자로 오판할 수 있으므로 pid+startTime 일치까지 재검증한다.
     // 기존 1줄 기록(startTime 없음)의 판정은 이전과 동일하게 pid 생존만 본다.
+    // A pid is judged as this process sees it: processes that share a store must share a pid namespace.
     const startTime = id.pidFile ? id.pidFile.startTime : null;
     if (startTime !== null) return ownedIdentityStatus(id.pid, startTime, undefined, id.pidFile.evidence ?? null) === 'dead';
     return !isProcessAlive(id.pid);
@@ -320,8 +321,8 @@ function rmdirReclaimed(dir, expected) {
 // 즉시 rmdir한다. 해당 없음(aside 없음)이면 null. 대기자의 목록 읽기는 판정이다(#265,
 // readLockForWaiter): 지워지는 중인 디렉터리면 false로 다음 라운드에 다시 본다. 정리는 그 목록으로만
 // 한다 — 다시 읽지 않는다. 그 뒤에 생긴 aside(산 회수자)는 비재귀 rmdir이 ENOTEMPTY로 지킨다.
-function reclaimAsideLeftovers(dir, expected, onPending) {
-  const asides = readLockForWaiter(() => listReclaimAsides(dir), onPending, null);
+function reclaimAsideLeftovers(dir, expected, onPending, hooks) {
+  const asides = readLockForWaiter(() => { hooks?.judgeRead?.('asides', dir); return listReclaimAsides(dir); }, onPending, null);
   if (asides === null) return false;
   if (asides.length === 0) return null;
   if (sweepOrphanAsides(dir, asides).remaining > 0) return false;
@@ -551,29 +552,33 @@ function detachStalePidFile(dir, expected, hooks) {
 
 // #265: on Windows a lock name deleted while another process reads it stays pending until that
 // read ends — before libuv 1.49 for as long as the reader holds it, after it for the instant before
-// the remover closes its own handle — and stat-ing or opening it answers EPERM. For a waiter that
-// is a lock being released, not a verdict: `onPending` takes the error, `read` answers `unjudged`,
-// and the lock is judged again on the next round. Only the judging reads (the directory's stat, the
-// pid file, the first aside listing); a failed reclaim step is thrown as it always was.
+// the remover closes its own handle — and stat-ing or opening it answers EPERM. #368: a program that
+// holds the pid file open without sharing reads (an antivirus scanner, a backup or indexing tool)
+// makes opening it answer EBUSY (a sharing violation) until it lets go. For a waiter either is a lock
+// it cannot look at just now, not a verdict: `onPending` takes the error, `read` answers `unjudged`,
+// and the lock is judged again on the next round. The waiter passes `onPending` on Windows only.
+// Only the judging reads (the directory's stat, the pid file, the first aside listing); a failed
+// reclaim step is thrown as it always was.
+const WAITER_UNJUDGED = new Set(['EPERM', 'EBUSY']);
 function readLockForWaiter(read, onPending, unjudged) {
   try {
     return read();
   } catch (error) {
-    if (!onPending || process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+    if (!onPending || !WAITER_UNJUDGED.has(error.code)) throw error;
     onPending(error);
     return unjudged;
   }
 }
 
 function reclaimMutex(dir, hooks, onPending) {
-  const decided = readLockForWaiter(() => mutexIdentity(dir), onPending, null);
+  const decided = readLockForWaiter(() => { hooks?.judgeRead?.('decided', dir); return mutexIdentity(dir); }, onPending, null);
   if (!decided) return false;
   if (!decided.pidFile) {
-    const leftovers = reclaimAsideLeftovers(dir, decided, onPending);
+    const leftovers = reclaimAsideLeftovers(dir, decided, onPending, hooks);
     if (leftovers !== null) return leftovers;
   }
   if (!isIdentityStale(decided)) return false;
-  const confirmed = readLockForWaiter(() => mutexIdentity(dir), onPending, null);
+  const confirmed = readLockForWaiter(() => { hooks?.judgeRead?.('confirmed', dir); return mutexIdentity(dir); }, onPending, null);
   if (!isReclaimable(decided, confirmed)) return false;
   hooks?.afterJudge?.(dir);
   if (!detachStalePidFile(dir, confirmed, hooks)) return false;
@@ -662,7 +667,10 @@ function sweepDeadTmpDirs(dir) {
   }
 }
 
-function prepareTmpDir(dir, content, state) {
+// `identity` is the short mutex's test seam (hooks.identity, as `ownLock` reads it, real identities when it is absent or
+// null); the lifetime lock passes none.
+function prepareTmpDir(dir, content, state, identity) {
+  const look = identity ?? inodeKey;
   if (state.tmp) return;
   const tmp = tmpDirFor(dir);
   fs.mkdirSync(tmp);
@@ -670,7 +678,7 @@ function prepareTmpDir(dir, content, state) {
     fs.writeFileSync(path.join(tmp, 'pid'), content, { mode: 0o600 });
     // The directory and, inside it, the pid file this process wrote (#362: a release that has to be finished
     // later removes only that very file). Renaming the directory keeps both.
-    state.mine = { ...inodeKey(tmp), pid: inodeKey(path.join(tmp, 'pid')) };
+    state.mine = { ...look(tmp), pid: look(path.join(tmp, 'pid')) };
     state.tmp = tmp;
   } catch (error) {
     removeTmpDir(tmp);
@@ -681,8 +689,8 @@ function prepareTmpDir(dir, content, state) {
 const OCCUPIED = new Set(['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 
 // null = dir is occupied (held, stale, or a transient rename refusal); the caller judges and retries.
-function installMutex(dir, content, hooks, state) {
-  prepareTmpDir(dir, content, state);
+function installMutex(dir, content, hooks, state, identity) {
+  prepareTmpDir(dir, content, state, identity);
   hooks?.beforeInstall?.(dir, state.tmp);
   try {
     fs.renameSync(state.tmp, dir);
@@ -704,6 +712,7 @@ function installMutex(dir, content, hooks, state) {
 function acquireMutex(dir, ctx) {
   sweepDeadTmpDirs(dir);
   const state = { tmp: null, mine: null };
+  const windows = (ctx.hooks?.platform ?? process.platform) === 'win32';
   try {
     for (;;) {
       // A lock this process released but could not dismantle (#362) is still its own while both its directory and
@@ -717,17 +726,18 @@ function acquireMutex(dir, ctx) {
         if (found === 'mine') { unfinished.delete(dir); return left.mine; }
         if (found !== 'unknown') unfinished.delete(dir);
       }
-      // A read of a name pending deletion (see readLockForWaiter) is judged again next round;
-      // one that still answers EPERM at the deadline is thrown, as it always was.
+      // On Windows a judging read that meets a name pending deletion or a sharing violation (see
+      // readLockForWaiter) leaves the lock unjudged this round: it is judged again next round, and the
+      // round that ends past the deadline decides — the error it met, LOCKED, or the lock.
       let pending = null;
-      const onPending = (error) => { pending = error; };
+      const onPending = windows ? (error) => { pending = error; } : null;
       // rename은 dir가 없을 때, 또는 방금 회수해 비웠을 때만 시도한다. 존재하는 dir는 먼저
       // 판정한다 — 젊은 빈 디렉터리(legacy mkdir→pid 창)는 회수 대상이 아니므로 덮지 않는다.
-      const present = readLockForWaiter(() => inodeKey(dir), onPending, true);
-      let mine = present ? null : installMutex(dir, String(process.pid), ctx.hooks, state);
+      const present = readLockForWaiter(() => { ctx.hooks?.judgeRead?.('present', dir); return inodeKey(dir); }, onPending, true);
+      let mine = present ? null : installMutex(dir, String(process.pid), ctx.hooks, state, ctx.hooks?.identity);
       if (mine) return installed(dir, mine);
       if (!pending && reclaimMutex(dir, ctx.hooks, onPending)) {
-        mine = installMutex(dir, String(process.pid), ctx.hooks, state);
+        mine = installMutex(dir, String(process.pid), ctx.hooks, state, ctx.hooks?.identity);
         if (mine) return installed(dir, mine);
       }
       if (Date.now() >= ctx.deadline) {
@@ -758,8 +768,9 @@ function acquireMutex(dir, ctx) {
 // can be, and otherwise left to go stale like any empty lock directory (an empty directory is never ours
 // to remove later: by then its identity is all that is left to tell it apart from a new one).
 // Every removal is by path, as the ordinary release's always was: that is safe against cooperating
-// processes, which never touch a lock naming a live process; a lock replaced by hand between a look and
-// the removal that follows it is beyond what a removal by path can tell apart.
+// processes, which do not touch a lock naming a live process (but for narrow races, examples of which
+// releaseMutex names where its pid file is found gone); a lock replaced by hand between a look and the removal
+// that follows it is beyond what a removal by path can tell apart.
 const RELEASE_HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const UNFINISHED_RETRY_MS = 250;
 const UNFINISHED_RETRY_MAX_MS = 5000;
@@ -807,7 +818,12 @@ function unlinkOwnPid(dir, mine, hooks, read) {
 }
 
 // A lock this process has just installed: a left entry of the same directory under another spelling of its
-// path (its inode number handed out again) is no longer anything of ours to finish.
+// path (its inode number handed out again) is no longer anything of ours to finish. Records are keyed by the path
+// as the process spelled it: another spelling of the same lock — relative and absolute, a case-insensitive file
+// system, a link, an 8.3 name — is not taken back (#369), it is judged like any lock and finished by the timer.
+// The identity comparison is kept as it is, on the directory alone: where identities can collide (ReFS reports -1
+// for an id it cannot map, FAT, two volumes that share a serial), it can end the record of an unrelated left lock,
+// which then stays this process's own until it exits — a lock nobody can take, never one two can.
 function installed(dir, mine) {
   for (const [other, left] of [...unfinished]) if (other === dir || sameInode(left.mine, mine)) unfinished.delete(other);
   return mine;
@@ -857,7 +873,8 @@ function releaseMutex(dir, mine, hooks) {
   // path — a replacement this process installed and left meanwhile — is not.
   if (sameInode(unfinished.get(dir)?.mine, mine)) unfinished.delete(dir);
   const windows = (hooks?.platform ?? process.platform) === 'win32';
-  // Our pid is alive, so no cooperating reclaimer may have deleted our lock: while the path still names the
+  // Our pid is alive, so a cooperating reclaimer does not delete our lock (but for the narrow races named below,
+  // where the pid file is found gone): while the path still names the
   // directory and pid file rename installed, the lock is ours to dismantle — pid file first, then the (now
   // empty) directory. Never recursive, never rename. One wait bounds both.
   const deadline = performance.now() + DELETE_PENDING_WAIT_MS;
@@ -882,9 +899,20 @@ function releaseMutex(dir, mine, hooks) {
       read = true;
       continue;
     }
-    if (done === 'other' || done === 'gone') return;
+    // #369: our pid file already gone leaves the directory, as the timer always did. That is what this release saw at
+    // the path, not who removed the file: usually something outside the protocol, but also a narrow race of
+    // cooperating processes — for example a #148 reclaim that falls back to unlinking by path (link unsupported, or
+    // EINVAL on its third attempt), one whose pinned file was handed the old pid and inode numbers again, an older
+    // version's reclaimer or acquirer, a lock whose name looks like another lock's temporary directory. Empty, the
+    // directory is told apart from another acquirer's empty directory by its identity alone — an older version's
+    // acquirer inside its mkdir→pid window, say, which a removal by path could take from under it. It goes stale
+    // like any empty lock directory, 6 s after its last change, and the critical section's outcome stands.
+    if (done !== 'removed') return;
     break;
   }
+  // Our own pid file is removed: the directory goes with it, by path (never recursive, so a lock installed meanwhile,
+  // which rename brings in already holding its pid, is never removed). Not guarded: the instant between our unlink
+  // and the rmdir, in which another acquirer could take over the empty directory (main's boundary since #265).
   // Every waiter reads our pid file each round, so on Windows one often still has it open
   // here (#265): the directory then waits for that read instead of staying behind, empty,
   // as a lock no waiter may take for 6 s. ENOTEMPTY from anything else — foreign content in
@@ -895,6 +923,18 @@ function releaseMutex(dir, mine, hooks) {
   catch (error) { if (!RELEASE_HELD.has(error.code)) throw error; }
 }
 
+// #369: a relative gameDir is resolved by the system at each call, against the working directory of that moment, as
+// every other file access is. The process — any of its threads — must not change its working directory from the
+// acquire until the release is done, a release left for later (#362) included; no production code calls
+// process.chdir. A move in the middle of a release can make it remove what the new path names. After a move made
+// before the release, the timer or a take-back looks, what they do under the old record reaches only the object the
+// new path names. Where that path can be looked at, another lock, or none, is left alone (identities, which this
+// module takes to be unique) and the record forgotten (where it cannot, as when a component is now a file, the release
+// throws that error and the timer keeps the record until it parks it); the lock in the old directory stays this
+// process's until it exits, then is a dead owner's to reclaim. A take-back that forgets the record goes on as an ordinary acquire of the new path. withMutation saves the
+// state file under the new directory. Anchoring the paths once was weighed and not done: it changes how every
+// relative caller's path is looked up (a working directory whose name is not valid UTF-8, a search permission taken
+// from an ancestor, a working directory that cannot be read, a drive-relative Windows path), for a move no caller makes.
 export function withMutation(gameDir, fn, options) {
   const retryMs = options?.retryMs ?? MUTEX_RETRY_MS;
   const timeoutMs = options?.timeoutMs ?? MUTEX_TIMEOUT_MS;
@@ -928,8 +968,9 @@ export function runExclusive(gameDir, fn, options) {
  * Sharing the primitive is the point: a second, hand-rolled lock would repeat the
  * TOCTOU and ownership mistakes this one was written to avoid.
  *
- * `timeoutMs` must exceed the staleness threshold, or a waiter gives up before it
- * is ever allowed to reclaim a dead owner's lock.
+ * A lock whose owner is judged dead is reclaimed in the first round. A young lock
+ * directory without a readable pid is reclaimed only once it is stale: to wait for
+ * that, `timeoutMs` must exceed the staleness threshold.
  */
 export async function withNamedLock(gameDir, name, fn, options) {
   const retryMs = options?.retryMs ?? MUTEX_RETRY_MS;
