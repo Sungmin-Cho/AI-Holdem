@@ -744,7 +744,8 @@ function acquireMutex(dir, ctx) {
         if (pending) throw pending;
         throwLocked();
       }
-      sleepSync(ctx.retryMs);
+      // hooks.sleep: a test seam standing in for the wait between rounds.
+      (ctx.hooks?.sleep ?? sleepSync)(ctx.retryMs);
     }
   } finally {
     if (state.tmp) removeTmpDir(state.tmp);
@@ -820,7 +821,8 @@ function unlinkOwnPid(dir, mine, hooks, read) {
 // A lock this process has just installed: a left entry of the same directory under another spelling of its
 // path (its inode number handed out again) is no longer anything of ours to finish. Records are keyed by the path
 // as the process spelled it: another spelling of the same lock — relative and absolute, a case-insensitive file
-// system, a link, an 8.3 name — is not taken back (#369), it is judged like any lock and finished by the timer.
+// system, a link, an 8.3 name — is not taken back (#369), it is judged like any lock and finished by the timer
+// (a record the timer has parked is finished only by a take-back under its own key, or ends with the process).
 // The identity comparison is kept as it is, on the directory alone: where identities can collide (ReFS reports -1
 // for an id it cannot map, FAT, two volumes that share a serial), it can end the record of an unrelated left lock,
 // which then stays this process's own until it exits — a lock nobody can take, never one two can.
@@ -968,9 +970,11 @@ export function runExclusive(gameDir, fn, options) {
  * Sharing the primitive is the point: a second, hand-rolled lock would repeat the
  * TOCTOU and ownership mistakes this one was written to avoid.
  *
- * A lock whose owner is judged dead is reclaimed in the first round. A young lock
- * directory without a readable pid is reclaimed only once it is stale: to wait for
- * that, `timeoutMs` must exceed the staleness threshold.
+ * A lock whose owner is judged dead, or a directory left holding only dead
+ * reclaimers' asides, is reclaimed in the round that judges it. A lock directory
+ * without a usable pid is reclaimed once it is stale, MUTEX_STALE_MS after its last
+ * change: a waiter meant to outlast one just made needs `timeoutMs` above that
+ * threshold (one made earlier, only the time it has left).
  */
 export async function withNamedLock(gameDir, name, fn, options) {
   const retryMs = options?.retryMs ?? MUTEX_RETRY_MS;
