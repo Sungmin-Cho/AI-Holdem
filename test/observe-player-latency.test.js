@@ -370,9 +370,9 @@ test('action post: the deadline and a cancel end the request and the body read t
   const thrown = await outcomeWithin(createActionPost({ fetchImpl: throwing, cancel: live.signal })(access, '{}'), 1500);
   assert.equal(thrown.error?.name, 'TypeError', `a fetch that throws at once is that failure (${how(thrown)})`);
   assert.equal(getEventListeners(thrownSignal, 'abort').length, 0, 'no listener is left after a synchronous throw');
-  // A request or a body read that fails on its own (a reset, say), with nothing aborted, is that failure: never a result.
-  for (const where of ['request', 'body']) {
-    const failure = new Error(`${where} reset`);
+  // A request or a body read that fails on its own (a reset, say), with nothing aborted, is that failure: never a result,
+  // whatever the rejection carries (a falsy reason too).
+  for (const [where, failure] of [['request', new Error('request reset')], ['body', new Error('body reset')], ['request', false], ['body', undefined]]) {
     let failedSignal = null;
     const failing = async (url, init) => {
       failedSignal = init.signal;
@@ -380,7 +380,7 @@ test('action post: the deadline and a cancel end the request and the body read t
       return { status: 200, text: async () => { throw failure; } };
     };
     const failed = await outcomeWithin(createActionPost({ fetchImpl: failing, requestTimeoutMs: 60_000, cancel: live.signal })(access, '{}'), 1500);
-    assert.equal(failed.error, failure, `a ${where} that fails on its own rejects with that failure (${how(failed)})`);
+    assert.ok('error' in failed && failed.error === failure, `a ${where} that fails on its own with ${String(failure)} rejects with it (${how(failed)})`);
     assert.equal(getEventListeners(failedSignal, 'abort').length, 0, `no listener is left after the ${where} failure`);
   }
   assert.equal(getEventListeners(live.signal, 'abort').length, 0, 'no listener is left on the run-long cancel signal');
@@ -508,9 +508,9 @@ test('action post: the deadline and a cancel end the request and the body read t
   assert.equal(sentInit.redirect, 'error', 'redirects are refused');
   assert.equal(lastBudgetMs, OBSERVATION_LIMITS.requestTimeoutMs, 'the default deadline is the observation limit');
   // A completed response whose body is not JSON (empty, or anything else) is that status with a null body, not a failure.
-  for (const text of ['', 'not json']) {
-    assert.deepEqual(await createActionPost({ fetchImpl: async () => ({ status: 200, text: async () => text }) })(access, '{}'),
-      { status: 200, body: null }, `a body of ${JSON.stringify(text)} parses to null`);
+  for (const [status, text] of [[200, ''], [200, 'not json'], [503, ''], [409, 'not json']]) {
+    assert.deepEqual(await createActionPost({ fetchImpl: async () => ({ status, text: async () => text }) })(access, '{}'),
+      { status, body: null }, `a ${status} with a body of ${JSON.stringify(text)} keeps its status and parses to null`);
   }
   // If combining the signals fails while the cancel is live, the call ends with that failure (after letting any abort
   // dispatch finish), sends nothing and releases its deadline.
