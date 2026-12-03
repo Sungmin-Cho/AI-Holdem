@@ -249,8 +249,10 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   // A redirect is refused as such (not timed out), and the token never reaches where it points.
   const elsewhere = await relay(t, () => {});
   const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${elsewhere.port}/elsewhere` }); res.end(); });
-  await assert.rejects(generous({ port: moved.port, sessionToken: 'tok' }, '{}'),
-    (error) => error?.name !== 'TimeoutError', 'a redirect is refused, not timed out');
+  // fetch reports a refused redirect as a TypeError whose cause names it (Node 20, 22, 26), unlike a timeout or a reset.
+  const refusal = await generous({ port: moved.port, sessionToken: 'tok' }, '{}').then(() => null, (error) => error);
+  assert.ok(refusal?.name === 'TypeError' && /redirect/i.test(String(refusal.cause?.message)),
+    `a redirect is refused as a redirect (${refusal ? `${refusal.name}: ${refusal.message}; cause ${refusal.cause?.code ?? ''} ${refusal.cause?.message ?? ''}` : 'resolved'})`);
   assert.equal(moved.seen.length, 1, 'the relay answered with the redirect');
   assert.equal(elsewhere.seen.length, 0, 'the token never follows a redirect');
   // A completed response is returned as status and parsed body.
