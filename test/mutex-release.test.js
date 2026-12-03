@@ -928,6 +928,7 @@ function within(promise, ms, what) {
 // file are recorded by wrapping fs.openSync, and the waiting attempt's first one writes `go`: the countdown starts
 // only once the refusal the test is about has been met, so neither the holder's registration (a synchronous identity
 // probe on Windows, another PowerShell, that can take seconds) nor a pause of this process can use up the hold first.
+// The waiting attempt's budget (WAIT_MS) covers the hold with room for a pause of this process within it.
 test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holding it without sharing reads waits and reclaims the lock once it is let go; one that tries once fails EBUSY', async (t) => {
   if (process.platform !== 'win32') { t.skip('Windows sharing modes'); return; }
   const root = createOwnedTempDir('holdem-mutex-read-refused');
@@ -935,8 +936,9 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
   const dir = path.join(root, NAME);
   const pidFile = path.join(dir, 'pid');
   const go = path.join(root, 'go');
-  const HOLD_MS = 8000;
+  const HOLD_MS = 2000;
   const GATE_MS = 60_000;
+  const WAIT_MS = 30_000;
   const quoted = (file) => file.replace(/'/g, "''");
   const script = `try { $f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
     + `[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
@@ -981,12 +983,13 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
         .then(() => 'returned', (error) => error);
       refusedOnce = refusals.length;
       waiting = true;
-      waited = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 15_000, retryMs: 20 }).catch((error) => `failed ${error.code ?? error.message}`);
+      waited = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: WAIT_MS, retryMs: 20 }).catch((error) => `failed ${error.code ?? error.message}`);
     } finally {
       fs.openSync = open;
     }
     t.diagnostic(`node ${process.versions.node}: once ${once?.code ?? once?.message ?? once}; waiting ${waited} after ${refusals.length - refusedOnce} refused opens`);
     assert.ok(refusedOnce >= 1, 'the attempt that tries once did not meet the refusal');
+    assert.equal(once?.code, 'EBUSY', 'the attempt that tries once did not fail EBUSY');
     assert.equal(once, refusals[refusedOnce - 1], 'the attempt that tries once did not fail with the refusal it met');
     assert.equal(waited, String(process.pid), 'the waiting attempt did not hold the lock it entered');
     assert.ok(refusals.length > refusedOnce, 'the waiting attempt never met the refusal');
