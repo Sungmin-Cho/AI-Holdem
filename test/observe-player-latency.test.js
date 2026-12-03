@@ -220,7 +220,7 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   const silent = await relay(t, () => {});
   const post = createActionPost({ requestTimeoutMs: 150 });
   let ended = await timed(post({ port: silent.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(ended.error, `a silent relay is refused (${ended.note})`);
+  assert.equal(ended.error?.name, 'TimeoutError', `a silent relay is refused at the deadline (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `bounded by the request deadline (${ended.note})`);
   const stalled = await relay(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"ok":'); });
   // Real fetch, timed at the headers: the message says which stage the deadline met (the body read is meant).
@@ -229,12 +229,16 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   const seeHeaders = async (...args) => { const response = await fetch(...args); headersMs = Date.now() - startedAt; return response; };
   ended = await timed(createActionPost({ fetchImpl: seeHeaders, requestTimeoutMs: 150 })({ port: stalled.port, sessionToken: 'tok' }, '{}'));
   ended.note += headersMs === null ? ', no headers' : `, headers after ${headersMs} ms`;
-  assert.ok(ended.error, `a stalled body is refused (${ended.note})`);
+  assert.equal(ended.error?.name, 'TimeoutError', `a stalled body is refused at the deadline (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `the body read shares the deadline (${ended.note})`);
   const cancel = new AbortController();
-  setTimeout(() => cancel.abort(), 50);
-  ended = await timed(createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal })({ port: silent.port, sessionToken: 'tok' }, '{}'));
-  assert.ok(ended.error, `a cancelled send is refused (${ended.note})`);
+  const stopTimer = setTimeout(() => cancel.abort(), 50);
+  try {
+    ended = await timed(createActionPost({ requestTimeoutMs: 60_000, cancel: cancel.signal })({ port: silent.port, sessionToken: 'tok' }, '{}'));
+  } finally {
+    clearTimeout(stopTimer);
+  }
+  assert.ok(cancel.signal.aborted && ended.error === cancel.signal.reason, `a cancelled send is refused with the stop's reason (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `a cancel ends it at once (${ended.note})`);
   const moved = await relay(t, (req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${silent.port}/elsewhere` }); res.end(); });
   const before = silent.seen.length;
@@ -293,12 +297,13 @@ test('action post: the deadline and a cancel end the request and the body read t
   });
   // A failed assertion must not leave a 60 s budget holding the test process.
   t.after(() => { for (const handle of budgets) nativeClearTimeout(handle); });
-  const how = (outcome) => `${outcome.late ? 'still pending' : outcome.error ? `${outcome.error.name}: ${outcome.error.message}` : 'resolved'} after ${outcome.elapsedMs} ms`;
+  const how = (outcome) => `${outcome.late ? 'still pending' : 'error' in outcome ? `rejected with ${outcome.error?.name ?? String(outcome.error)}: ${outcome.error?.message ?? ''}` : 'resolved'} after ${outcome.elapsedMs} ms`;
 
   for (const stage of ['request', 'body', 'request-rejects', 'request-resolves', 'body-rejects', 'body-resolves']) {
     const outcome = await outcomeWithin(createActionPost({ fetchImpl: respond(stage), requestTimeoutMs: 150 })(access, '{}'), 1500);
     assert.equal(outcome.error?.name, 'TimeoutError', `the ${stage} stage ends at the deadline with its TimeoutError (${how(outcome)})`);
     assert.ok(outcome.error instanceof DOMException, 'the same DOMException AbortSignal.timeout gives');
+    assert.equal(outcome.error, signals.at(-1).reason, 'the very reason the request signal was aborted with');
     assert.equal(signals.at(-1).aborted, true, `the ${stage} request is told to stop at the deadline`);
     if (!stage.includes('-')) assert.equal(getEventListeners(signals.at(-1), 'abort').length, 0, `no listener is left after the ${stage} deadline`);
   }
@@ -308,8 +313,13 @@ test('action post: the deadline and a cancel end the request and the body read t
   for (const stage of ['body', 'request-rejects']) {
     const cancel = new AbortController();
     cancel.signal.addEventListener('abort', (event) => event.stopImmediatePropagation());
-    setTimeout(() => cancel.abort(reason), 50);
-    const cancelled = await outcomeWithin(createActionPost({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
+    const stopTimer = setTimeout(() => cancel.abort(reason), 50);
+    let cancelled;
+    try {
+      cancelled = await outcomeWithin(createActionPost({ fetchImpl: respond(stage), requestTimeoutMs: 60_000, cancel: cancel.signal })(access, '{}'), 1500);
+    } finally {
+      clearTimeout(stopTimer);
+    }
     assert.equal(cancelled.error, reason, `a cancel ends the ${stage} stage at once with its reason (${how(cancelled)})`);
     assert.equal(signals.at(-1).aborted, true, `the cancelled ${stage} request is told to stop`);
     if (stage === 'body') assert.equal(getEventListeners(signals.at(-1), 'abort').length, 0, 'no listener is left after a stop');
@@ -412,6 +422,8 @@ test('action post: the deadline and a cancel end the request and the body read t
   // A truthy cancel that is not a signal fails as it did before, and still releases its budget.
   const invalid = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: true })(access, '{}'), 1500);
   assert.equal(invalid.error?.name, 'TypeError', `a cancel that is not a signal is refused (${how(invalid)})`);
+  const lookalike = await outcomeWithin(createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: { aborted: true, reason: 'x' } })(access, '{}'), 1500);
+  assert.equal(lookalike.error?.name, 'TypeError', `so is an object that only looks aborted (${how(lookalike)})`);
   // A falsy cancel is no cancel, as before.
   assert.deepEqual(await createActionPost({ fetchImpl: answered, requestTimeoutMs: 150, cancel: false })(access, '{}'),
     { status: 409, body: { code: 'STALE_DECISION' } });

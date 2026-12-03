@@ -461,7 +461,8 @@ export function createSeatDriver({ now = Date.now, attempts = OBSERVATION_LIMITS
 export function createActionPost({ fetchImpl = fetch, requestTimeoutMs = OBSERVATION_LIMITS.requestTimeoutMs, cancel = null } = {}) {
   const stop = cancel || null;
   return async ({ port, sessionToken }, body) => {
-    if (stop?.aborted) throw stop.reason;
+    // 신호가 아닌 값은 아래 `AbortSignal.any`가 예전처럼 TypeError로 거부한다.
+    if (stop instanceof AbortSignal && stop.aborted) throw stop.reason;
     const call = boundedNetworkCall(requestTimeoutMs);
     let signal = call.signal;
     let onEnd = null;
