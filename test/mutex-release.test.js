@@ -533,7 +533,14 @@ test('#368: a refused round after a lost install race leaves only the lock it lo
   const realNow = Date.now;
   let clock = realNow();
   let reads = 0, waits = 0, last = null;
-  const judgeRead = (stage) => { if (stage === 'decided') { reads += 1; last = refusal(reads === 1 ? 'EBUSY' : 'EPERM'); throw last; } };
+  const judgeRead = (stage) => {
+    if (stage !== 'decided') return;
+    // A twelfth read means the clock did not move with the waits: fail now (an error not deferred), not spin forever.
+    if (reads === 11) throw new Error('a read past the deadline: the wait between rounds did not move the clock');
+    reads += 1;
+    last = refusal(reads === 1 ? 'EBUSY' : 'EPERM');
+    throw last;
+  };
   const sleep = (ms) => { waits += 1; clock += ms; };
   Date.now = () => clock;
   let failed;
@@ -547,35 +554,37 @@ test('#368: a refused round after a lost install race leaves only the lock it lo
 });
 
 test('#368: a waiter refused until its deadline takes the lock when the round that ends past the deadline can judge it', async () => {
-  const root = createOwnedTempDir('holdem-mutex-read-refused');
-  deadLock(root);
   // The waiter's deadline is on the wall clock: the test drives it, and the wait between rounds, so which round falls
   // past the deadline is not left to the scheduler. The first round is refused at once and the second right before the
-  // deadline; the clock reaches the deadline while the waiter waits after the second round, so the third round starts
-  // at the deadline, and reads.
-  const realNow = Date.now;
-  const base = realNow();
-  let clock = base;
-  const rounds = [];
-  let waits = 0;
-  const judgeRead = (stage) => {
-    if (stage !== 'decided') return;
-    if (rounds.length === 1) clock = base + 299;
-    rounds.push(clock - base);
-    if (rounds.length < 3) throw refusal('EBUSY');
-  };
-  const sleep = () => { waits += 1; if (waits === 2) clock = base + 300; };
-  Date.now = () => clock;
-  let entered;
-  try {
-    // The acquire runs before the call returns: the fake clock is put back before anything else runs.
-    entered = withNamedLock(root, NAME, () => 'in', { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 300, retryMs: 1 });
-  } finally {
-    Date.now = realNow;
+  // deadline; the clock reaches the deadline (or passes it) while the waiter waits after the second round, so the third
+  // round starts at or past the deadline, and reads.
+  for (const wake of [300, 301]) {
+    const root = createOwnedTempDir('holdem-mutex-read-refused');
+    deadLock(root);
+    const realNow = Date.now;
+    const base = realNow();
+    let clock = base;
+    const rounds = [];
+    let waits = 0;
+    const judgeRead = (stage) => {
+      if (stage !== 'decided') return;
+      if (rounds.length === 1) clock = base + 299;
+      rounds.push(clock - base);
+      if (rounds.length < 3) throw refusal('EBUSY');
+    };
+    const sleep = () => { waits += 1; if (waits === 2) clock = base + wake; };
+    Date.now = () => clock;
+    let entered;
+    try {
+      // The acquire runs before the call returns: the fake clock is put back before anything else runs.
+      entered = withNamedLock(root, NAME, () => 'in', { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 300, retryMs: 1 });
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(await entered, 'in', `woken at ${wake}`);
+    assert.deepEqual([rounds, waits], [[0, 299, wake], 2], `woken at ${wake}`);
+    assert.equal(absent(path.join(root, NAME)), true);
   }
-  assert.equal(await entered, 'in');
-  assert.deepEqual([rounds, waits], [[0, 299, 300], 2]);
-  assert.equal(absent(path.join(root, NAME)), true);
 });
 
 test('#368: a waiter whose last round reads a live owner fails LOCKED, though earlier rounds were refused', async (t) => {
@@ -912,8 +921,10 @@ const REFUSED_WAITER = `
 import fs from 'node:fs';
 import path from 'node:path';
 import { withNamedLock } from ${JSON.stringify(STATE_HREF)};
-const [root, name, pidFile, go, gateMs = '60000'] = process.argv.slice(1);
-const gateEnd = performance.now() + Number(gateMs);
+const [root, name, pidFile, go, gateArg] = process.argv.slice(1);
+const gateMs = Number(gateArg);
+if (!(gateMs > 0)) throw new Error('no start-gate budget: ' + gateArg);
+const gateEnd = performance.now() + gateMs;
 let started = true;
 while (!fs.existsSync(go)) {
   if (performance.now() > gateEnd) { started = false; break; }
@@ -943,15 +954,50 @@ if (!started) {
   process.stdout.write(await attempt(15000) + '\\n');
 }`;
 
-// The Windows test's waiter does not outlive a test that never lets it start.
+// A wait that ends: what the promise settles to, or an error once `ms` have passed.
+function within(promise, ms, what) {
+  let timer;
+  const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+// A spawned child: what it printed, its end ({ code, out, err }), and `stop`, which ends it if it still runs and waits
+// for that (bounded).
+function watchChild(child) {
+  const watched = { child, out: '', err: '' };
+  child.stdout.on('data', (chunk) => { watched.out += chunk; });
+  child.stderr.on('data', (chunk) => { watched.err += chunk; });
+  watched.closed = new Promise((resolve) => { child.on('close', (code) => resolve({ code, out: watched.out, err: watched.err })); });
+  watched.stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await within(watched.closed, 10_000, 'a stopped child to exit').catch(() => {});
+  };
+  return watched;
+}
+
+// Settles once the child has printed `marker`; fails if it ends first.
+function untilOutput(watched, marker) {
+  return new Promise((resolve, reject) => {
+    const look = () => { if (watched.out.includes(marker)) resolve(); };
+    watched.child.stdout.on('data', look);
+    look();
+    watched.closed.then(({ code, out, err }) => reject(new Error(`ended (${code}) before printing ${JSON.stringify(marker)}: ${out.trim()} ${err}`)));
+  });
+}
+
+// How long the Windows test's waiter waits at its start gate before giving up.
+const WAITER_GATE_MS = 60_000;
+
+// The Windows test's waiter does not outlive a test that never lets it start (the same argument, a shorter budget).
 test('#368: the refused-waiter child gives up at its start gate when it is never started', async () => {
   const root = createOwnedTempDir('holdem-mutex-read-refused');
-  const child = registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', REFUSED_WAITER, root, NAME, path.join(root, NAME, 'pid'), path.join(root, 'never'), '200'], { stdio: ['ignore', 'pipe', 'pipe'] }), 'gated waiter');
-  let out = '', err = '';
-  child.stdout.on('data', (chunk) => { out += chunk; });
-  child.stderr.on('data', (chunk) => { err += chunk; });
-  const code = await new Promise((resolve) => { child.on('close', resolve); });
-  assert.deepEqual([code, out], [3, 'never started\n'], err);
+  const gated = watchChild(registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', REFUSED_WAITER, root, NAME, path.join(root, NAME, 'pid'), path.join(root, 'never'), '200'], { stdio: ['ignore', 'pipe', 'pipe'] }), 'gated waiter'));
+  try {
+    const { code, out, err } = await within(gated.closed, 10_000, 'the gated waiter to give up');
+    assert.deepEqual([code, out], [3, 'never started\n'], err);
+  } finally {
+    await gated.stop();
+  }
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
@@ -962,53 +1008,49 @@ test('#368 Windows: a waiter refused the pid file by a program holding it withou
   const pidFile = path.join(dir, 'pid');
   const go = path.join(root, `holder-go-${randomUUID()}`);
   const start = path.join(root, `waiter-go-${randomUUID()}`);
-  let waiter, child, holder;
-  let result;
+  // Each step the test waits for ends within this (the waiter's own wait is 15 s): a stalled child fails the test.
+  const LIMIT_MS = 30_000;
+  let waiter, holder, result;
   try {
     await withNamedLock(root, NAME, async () => {
       // The waiter first, held at its start gate: registering a child can take a while on Windows, and neither its
       // deadline nor the holder's watchdog should run meanwhile.
-      child = registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', REFUSED_WAITER, root, NAME, pidFile, start], { stdio: ['ignore', 'pipe', 'pipe'] }), 'refused waiter');
-      let out = '', err = '';
-      child.stderr.on('data', (chunk) => { err += chunk; });
-      const closed = new Promise((resolve) => { child.on('close', (code) => resolve({ code, out, err })); });
-      waiter = closed;
-      const refused = new Promise((resolve, reject) => {
-        child.stdout.on('data', (chunk) => { out += chunk; if (out.includes('refused\n')) resolve(); });
-        closed.then(({ code }) => reject(new Error(`the waiter ended (${code}) before it met the refusal: ${out.trim()} ${err}`)));
-      });
+      waiter = watchChild(registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', REFUSED_WAITER, root, NAME, pidFile, start, String(WAITER_GATE_MS)], { stdio: ['ignore', 'pipe', 'pipe'] }), 'refused waiter'));
+      const refused = untilOutput(waiter, 'refused\n');
       refused.catch(() => {}); // awaited below
       const quoted = (file) => file.replace(/'/g, "''");
       const script = `$f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None'); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
         + `$n = 0; while (-not (Test-Path -LiteralPath '${quoted(go)}') -and $n -lt 3000) { Start-Sleep -Milliseconds 20; $n++ }; $f.Close(); [Console]::Out.WriteLine('closed')`;
       try {
-        holder = registerOwnedProcess(spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-          ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }), 'pid file holder');
-        let held = '', heldErr = '';
-        holder.stderr.on('data', (chunk) => { heldErr += chunk; });
-        const holderClosed = new Promise((resolve) => { holder.on('close', (code) => resolve({ code, out: held, err: heldErr })); });
-        await new Promise((resolve, reject) => {
-          holder.stdout.on('data', (chunk) => { held += chunk; if (held.includes('held')) resolve(); });
-          holderClosed.then(({ code }) => reject(new Error(`holder exited ${code}: ${heldErr}`)));
-        });
+        holder = watchChild(registerOwnedProcess(spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+          ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }), 'pid file holder'));
+        let reached = false;
         try {
+          const waiterEnded = (step) => waiter.closed.then(({ code, out, err }) => { throw new Error(`the waiter ended (${code}) before ${step}: ${out.trim()} ${err}`); });
+          await within(Promise.race([untilOutput(holder, 'held'), waiterEnded('the holder held the pid file')]), LIMIT_MS, 'the holder to hold the pid file');
           // The premise: Node's own open of the file is refused with EBUSY while the program holds it.
           assert.throws(() => fs.readFileSync(pidFile), { code: 'EBUSY' });
           fs.writeFileSync(start, '');
-          await Promise.race([refused, holderClosed.then(({ code }) => { throw new Error(`the holder ended (${code}) before the waiter met the refusal`); })]);
+          await within(Promise.race([refused, holder.closed.then(({ code }) => { throw new Error(`the holder ended (${code}) before the waiter met the refusal`); })]), LIMIT_MS, 'the waiter to meet the refusal');
+          reached = true;
         } finally {
           fs.writeFileSync(go, '');
-          const done = await holderClosed;
-          assert.equal(done.code, 0, done.err);
+          const done = await within(holder.closed, LIMIT_MS, 'the holder to let go').catch(() => null);
+          if (!done) await holder.stop();
+          if (reached) {
+            assert.ok(done, 'the holder did not let go of the pid file');
+            assert.equal(done.code, 0, done.err);
+          }
         }
       } finally {
         fs.writeFileSync(start, ''); // whatever happened, the waiter is not left at its gate
       }
     });
-    result = await waiter;
+    result = await within(waiter.closed, LIMIT_MS, 'the waiter to finish');
   } finally {
     // Whatever failed, neither child outlives the test (the file's cleanup would only reap them at its end).
-    for (const running of [child, holder]) if (running && running.exitCode === null && running.signalCode === null) running.kill();
+    await waiter?.stop();
+    await holder?.stop();
   }
   t.diagnostic(`node ${process.versions.node}: waiter ${result.out.trim().replace(/\n/g, ' | ')}`);
   assert.equal(result.code, 0, result.err);
