@@ -455,36 +455,46 @@ function deadLock(root, name = NAME) {
   fs.mkdirSync(path.join(root, name));
   fs.writeFileSync(path.join(root, name, 'pid'), String(DEAD_PID));
 }
-// Refuses the judging read at `stage` its first `times` times with `code`, counting the refusals and every read.
+// Refuses the judging read at `stage` its first `times` times with `code`, keeping the last refusal and every read.
 function refusedRead(stage, times = Infinity, code = 'EBUSY') {
-  const state = { refused: 0, reads: [], dirs: new Set() };
+  const state = { refused: 0, last: null, reads: [], dirs: new Set() };
   state.judgeRead = (at, dir) => {
+    // A waiter that never waits would spin forever on a clock only its waits move: fail it (an error not deferred).
+    if (state.reads.length > 5000) throw new Error('the waiter reads without waiting');
     state.reads.push(at);
     state.dirs.add(dir);
-    if (at === stage && state.refused < times) { state.refused += 1; throw refusal(code); }
+    if (at === stage && state.refused < times) { state.refused += 1; state.last = refusal(code); throw state.last; }
   };
   return state;
 }
 // The judging reads of one round refused at that stage: every round starts over at `present`.
 const ROUND_TO = { present: ['present'], decided: ['present', 'decided'], confirmed: ['present', 'decided', 'confirmed'], asides: ['present', 'decided', 'asides'] };
-// Every change `call` makes at the lock directory or inside it before it returns (an acquire runs that long), one
-// undone before the end included.
-const CHANGING = ['linkSync', 'symlinkSync', 'unlinkSync', 'renameSync', 'mkdirSync', 'rmdirSync', 'rmSync', 'writeFileSync', 'appendFileSync', 'copyFileSync', 'truncateSync', 'utimesSync', 'chmodSync'];
+// Runs `call` with Date.now() (a waiter's deadline) on `clock`; an acquire runs before the call returns.
+function onClock(clock, call) {
+  const realNow = Date.now;
+  Date.now = () => clock.now;
+  try { return call(); } finally { Date.now = realNow; }
+}
+// Every change `call` makes at the lock directory or inside it before it returns, one undone before the end included:
+// every synchronous `fs` function that names a path there, but those known to read only.
+const READING = new Set(['accessSync', 'closeSync', 'existsSync', 'fstatSync', 'globSync', 'lstatSync', 'opendirSync', 'readFileSync', 'readSync', 'readdirSync', 'readlinkSync', 'readvSync', 'realpathSync', 'statSync', 'statfsSync']);
 function changesAt(dir, call) {
   const changes = [];
-  const at = (arg) => typeof arg === 'string' && (arg === dir || arg.startsWith(dir + path.sep));
-  const real = new Map([...CHANGING, 'openSync'].map((name) => [name, fs[name]]));
+  let depth = 0; // a change made by another (writeFileSync opens its file) is recorded once
+  const at = (arg) => {
+    const name = Buffer.isBuffer(arg) ? arg.toString() : arg;
+    return typeof name === 'string' && (name === dir || name.startsWith(dir + path.sep));
+  };
+  const real = new Map(Object.keys(fs).filter((name) => name.endsWith('Sync') && !READING.has(name)).map((name) => [name, fs[name]]));
   for (const [name, fn] of real) {
     fs[name] = (...args) => {
-      if (args.slice(0, 2).some(at) && (name !== 'openSync' || (args[1] ?? 'r') !== 'r')) changes.push(name);
-      return fn(...args);
+      const reads = name === 'openSync' && (args[1] ?? 'r') === 'r';
+      if (depth === 0 && !reads && args.slice(0, 2).some(at)) changes.push(name);
+      depth += 1;
+      try { return fn(...args); } finally { depth -= 1; }
     };
   }
-  try {
-    return [call(), changes];
-  } finally {
-    for (const [name, fn] of real) fs[name] = fn;
-  }
+  try { return [call(), changes]; } finally { for (const [name, fn] of real) fs[name] = fn; }
 }
 
 test('#368: a waiter whose judgement of a dead owner\'s lock is refused by a sharing violation judges it again next round, and takes it once the read works', async () => {
@@ -514,26 +524,20 @@ test('#368: a judging read refused to the deadline fails the waiter with that EB
       } else deadLock(root);
       const before = fs.readdirSync(dir).sort();
       const read = refusedRead(stage);
-      let installs = 0, waits = 0;
-      const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { installs += 1; } };
-      if (!timeoutMs) hooks.sleep = () => { waits += 1; };
-      const started = performance.now();
-      const [attempt, changes] = changesAt(dir, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs, retryMs: 20 }));
-      await assert.rejects(attempt, { code: 'EBUSY' }, `${stage} ${timeoutMs}`);
+      let installs = 0;
+      // The clock moves only in the wait between rounds, so the rounds and waits up to the deadline are exact.
+      const clock = { now: Date.now() };
+      const sleep = (ms) => { read.reads.push(`wait ${ms}`); clock.now += ms; };
+      const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { installs += 1; }, sleep };
+      const [attempt, changes] = changesAt(dir, () => onClock(clock, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs, retryMs: 20 })));
+      await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY', `${stage} ${timeoutMs}: not the last round's refusal`);
       assert.equal(installs, 0, `${stage}: an install was tried`);
       assert.deepEqual(changes, [], `${stage}: the lock was changed, if only for a while`);
-      const took = performance.now() - started;
-      if (timeoutMs) {
-        assert.ok(took >= timeoutMs - SLACK_MS, `${stage}: gave up after ${Math.round(took)} ms`);
-        assert.ok(read.refused > 1, `${stage}: refused ${read.refused} times`);
-      } else {
-        assert.equal(read.refused, 1, `${stage}: one round`);
-        assert.equal(waits, 0, `${stage}: waited between rounds`);
-        assert.ok(took < 1000, `${stage}: waited ${Math.round(took)} ms`);
-      }
+      const rounds = timeoutMs / 20 + 1; // the first round that ends at or past the deadline decides
+      assert.deepEqual(read.reads, Array.from({ length: rounds }, (_, i) => [...(i ? ['wait 20'] : []), ...ROUND_TO[stage]]).flat(),
+        `${stage} ${timeoutMs}: not one wait between rounds, each ended by its refusal`);
       assert.deepEqual(fs.readdirSync(dir).sort(), before, `${stage}: the lock was touched`);
       assert.deepEqual([...read.dirs], [dir], `${stage}: a judging read named another path`);
-      assert.deepEqual(read.reads, Array(read.refused).fill(ROUND_TO[stage]).flat(), `${stage}: a refused read did not end its round`);
       if (stage !== 'asides') assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(DEAD_PID));
       assert.deepEqual(fs.readdirSync(root), [NAME], `${stage}: something was left beside the lock`);
     }
@@ -546,8 +550,12 @@ test('#368: a refused round after a lost install race leaves only the lock it lo
   const read = refusedRead('decided');
   let raced = 0;
   const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { if (raced++ === 0) deadLock(root); } };
-  await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs: 300, retryMs: 20 }), { code: 'EBUSY' });
+  const dir = path.join(root, NAME);
+  const [attempt, changes] = changesAt(dir, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs: 300, retryMs: 20 }));
+  await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY');
   assert.ok(read.refused > 1);
+  // The other acquirer's lock (made by the test), and the waiter's own install that lost to it: nothing after that.
+  assert.deepEqual(changes, ['mkdirSync', 'writeFileSync', 'renameSync']);
   assert.deepEqual(fs.readdirSync(root), [NAME], 'its own temporary directory was left beside the lock');
   assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(DEAD_PID));
   // Refusals of either kind: the error the last round met is the one thrown, at the deadline. The wall clock (the
