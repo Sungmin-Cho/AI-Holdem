@@ -441,3 +441,636 @@ test('#362: the release of a lock that was taken away meanwhile leaves alone the
   while (!absent(dir)) { assert.ok(performance.now() < deadline, 'the replacement was never finished'); await sleep(20); }
   assert.equal(await takeFromAnotherProcess(root, 0), 'acquired');
 });
+
+// #368: a waiter's read of the lock refused by a sharing violation. A Windows program holding the pid file open
+// without sharing reads makes Node's open of it fail EBUSY. The waiter judges that round as it judges a name pending
+// deletion (#265, EPERM): it touches nothing at the lock, looks again next round, and the first round that ends past
+// its deadline decides. `judgeRead` refuses one of the waiter's judging reads, as such a program would.
+const DEAD_PID = 4194300;
+const refusal = (code) => Object.assign(new Error(`read refused (${code})`), { code, syscall: 'open' });
+// What a critical section sees when the waiter holds the lock: its own pid in the lock's pid file.
+const ownPid = (root) => () => fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8');
+function deadLock(root, name = NAME) {
+  assert.throws(() => process.kill(DEAD_PID, 0), { code: 'ESRCH' }, 'the dead owner pid must not be running');
+  fs.mkdirSync(path.join(root, name));
+  fs.writeFileSync(path.join(root, name, 'pid'), String(DEAD_PID));
+}
+// Refuses the judging read at `stage` its first `times` times with `code`, keeping the last refusal and every read.
+function refusedRead(stage, times = Infinity, code = 'EBUSY') {
+  const state = { refused: 0, last: null, reads: [], dirs: new Set() };
+  state.judgeRead = (at, dir) => {
+    // A waiter that never waits would spin forever on a clock only its waits move: fail it (an error not deferred).
+    if (state.reads.length > 5000) throw new Error('the waiter reads without waiting');
+    state.reads.push(at);
+    state.dirs.add(dir);
+    if (at === stage && state.refused < times) { state.refused += 1; state.last = refusal(code); throw state.last; }
+  };
+  return state;
+}
+// The judging reads of one round refused at that stage: every round starts over at `present`.
+const ROUND_TO = { present: ['present'], decided: ['present', 'decided'], confirmed: ['present', 'decided', 'confirmed'], asides: ['present', 'decided', 'asides'] };
+// Runs `call` with Date.now() (a waiter's deadline) on `clock`; an acquire runs before the call returns.
+function onClock(clock, call) {
+  const realNow = Date.now;
+  Date.now = () => clock.now;
+  try { return call(); } finally { Date.now = realNow; }
+}
+// Every change `call` makes at the lock directory or inside it before it returns, one undone before the end included:
+// every synchronous `fs` function that names a path there, but those known to read only.
+const READING = new Set(['accessSync', 'closeSync', 'existsSync', 'fstatSync', 'globSync', 'lstatSync', 'opendirSync', 'readFileSync', 'readSync', 'readdirSync', 'readlinkSync', 'readvSync', 'realpathSync', 'statSync', 'statfsSync']);
+function changesAt(dir, call) {
+  const changes = [];
+  let depth = 0; // a change made by another (writeFileSync opens its file) is recorded once
+  const at = (arg) => {
+    const name = Buffer.isBuffer(arg) ? arg.toString() : arg;
+    return typeof name === 'string' && (name === dir || name.startsWith(dir + path.sep));
+  };
+  const real = new Map(Object.keys(fs).filter((name) => name.endsWith('Sync') && !READING.has(name)).map((name) => [name, fs[name]]));
+  for (const [name, fn] of real) {
+    fs[name] = (...args) => {
+      const reads = name === 'openSync' && (args[1] ?? 'r') === 'r';
+      if (depth === 0 && !reads && args.slice(0, 2).some(at)) changes.push(name);
+      depth += 1;
+      try { return fn(...args); } finally { depth -= 1; }
+    };
+  }
+  try { return [call(), changes]; } finally { for (const [name, fn] of real) fs[name] = fn; }
+}
+
+test('#368: a waiter whose judgement of a dead owner\'s lock is refused by a sharing violation judges it again next round, and takes it once the read works', async () => {
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  deadLock(root);
+  const read = refusedRead('decided', 3);
+  const reclaimsStarted = [];
+  const hooks = { platform: 'win32', judgeRead: read.judgeRead, afterJudge: () => { reclaimsStarted.push(read.refused); } };
+  assert.equal(await withNamedLock(root, NAME, ownPid(root), { hooks, timeoutMs: 3000, retryMs: 20 }), String(process.pid));
+  // Refused three times, and no reclaim started before the read worked.
+  assert.deepEqual([read.refused, reclaimsStarted], [3, [3]]);
+  assert.equal(absent(path.join(root, NAME)), true);
+});
+
+test('#368: a judging read refused to the deadline fails the waiter with that EBUSY at its deadline and touches nothing; a waiter that tries once fails at once', async () => {
+  for (const stage of ['present', 'decided', 'confirmed', 'asides']) {
+    for (const timeoutMs of [400, 0]) {
+      const root = createOwnedTempDir('holdem-mutex-read-refused');
+      const dir = path.join(root, NAME);
+      // The asides listing is read only for a lock without a pid file: here an old one, holding a dead reclaimer's
+      // aside, which a judged round would sweep and reclaim at once.
+      if (stage === 'asides') {
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, `pid.reclaim.${DEAD_PID}.0123abcd`), String(DEAD_PID));
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(dir, old, old);
+      } else deadLock(root);
+      const before = fs.readdirSync(dir).sort();
+      const read = refusedRead(stage);
+      let installs = 0;
+      // The clock moves only in the wait between rounds, so the rounds and waits up to the deadline are exact.
+      const clock = { now: Date.now() };
+      const sleep = (ms) => { read.reads.push(`wait ${ms}`); clock.now += ms; };
+      const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { installs += 1; }, sleep };
+      const [attempt, changes] = changesAt(dir, () => onClock(clock, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs, retryMs: 20 })));
+      await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY', `${stage} ${timeoutMs}: not the last round's refusal`);
+      assert.equal(installs, 0, `${stage}: an install was tried`);
+      assert.deepEqual(changes, [], `${stage}: the lock was changed, if only for a while`);
+      const rounds = timeoutMs / 20 + 1; // the first round that ends at or past the deadline decides
+      assert.deepEqual(read.reads, Array.from({ length: rounds }, (_, i) => [...(i ? ['wait 20'] : []), ...ROUND_TO[stage]]).flat(),
+        `${stage} ${timeoutMs}: not one wait between rounds, each ended by its refusal`);
+      assert.deepEqual(fs.readdirSync(dir).sort(), before, `${stage}: the lock was touched`);
+      assert.deepEqual([...read.dirs], [dir], `${stage}: a judging read named another path`);
+      if (stage !== 'asides') assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(DEAD_PID));
+      assert.deepEqual(fs.readdirSync(root), [NAME], `${stage}: something was left beside the lock`);
+    }
+  }
+});
+
+test('#368: a refused round after a lost install race leaves only the lock it lost to; the last refusal decides the error', async () => {
+  // The path was free when looked at; another acquirer (a dead one, here) installed first; the judgement is refused.
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  const read = refusedRead('decided');
+  let raced = 0;
+  const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { if (raced++ === 0) deadLock(root); } };
+  const dir = path.join(root, NAME);
+  const [attempt, changes] = changesAt(dir, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs: 300, retryMs: 20 }));
+  await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY');
+  assert.ok(read.refused > 1);
+  // The other acquirer's lock (made by the test), and the waiter's own install that lost to it: nothing after that.
+  assert.deepEqual(changes, ['mkdirSync', 'writeFileSync', 'renameSync']);
+  assert.deepEqual(fs.readdirSync(root), [NAME], 'its own temporary directory was left beside the lock');
+  assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(DEAD_PID));
+  // Refusals of either kind: the error the last round met is the one thrown, at the deadline. The wall clock (the
+  // deadline's) moves only in the wait between rounds: 20 ms a wait, so the eleventh round is the first to end at 200.
+  const root2 = createOwnedTempDir('holdem-mutex-read-refused');
+  deadLock(root2);
+  const realNow = Date.now;
+  let clock = realNow();
+  let reads = 0, waits = 0, last = null;
+  const judgeRead = (stage) => {
+    if (stage !== 'decided') return;
+    // A twelfth read means the clock did not move with the waits: fail now (an error not deferred), not spin forever.
+    if (reads === 11) throw new Error('a read past the deadline: the wait between rounds did not move the clock');
+    reads += 1;
+    last = refusal(reads === 1 ? 'EBUSY' : 'EPERM');
+    throw last;
+  };
+  const sleep = (ms) => { waits += 1; clock += ms; };
+  Date.now = () => clock;
+  let failed;
+  try {
+    failed = withNamedLock(root2, NAME, () => {}, { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 200, retryMs: 20 });
+  } finally {
+    Date.now = realNow;
+  }
+  await assert.rejects(failed, (error) => error === last);
+  assert.deepEqual([reads, waits, last.code], [11, 10, 'EPERM']);
+});
+
+test('#368: a waiter refused until its deadline takes the lock when the round that ends past the deadline can judge it', async () => {
+  // The waiter's deadline is on the wall clock: the test drives it, and the wait between rounds, so which round falls
+  // past the deadline is not left to the scheduler. The first round is refused at once and the second right before the
+  // deadline; the clock reaches the deadline (or passes it) while the waiter waits after the second round, so the third
+  // round starts at or past the deadline, and reads.
+  for (const wake of [300, 301]) {
+    const root = createOwnedTempDir('holdem-mutex-read-refused');
+    deadLock(root);
+    const realNow = Date.now;
+    const base = realNow();
+    let clock = base;
+    const rounds = [];
+    let waits = 0;
+    const judgeRead = (stage) => {
+      if (stage !== 'decided') return;
+      if (rounds.length === 1) clock = base + 299;
+      rounds.push(clock - base);
+      if (rounds.length < 3) throw refusal('EBUSY');
+    };
+    const sleep = () => { waits += 1; if (waits === 2) clock = base + wake; };
+    Date.now = () => clock;
+    let entered;
+    try {
+      // The acquire runs before the call returns: the fake clock is put back before anything else runs.
+      entered = withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 300, retryMs: 1 });
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(await entered, String(process.pid), `woken at ${wake}`);
+    assert.deepEqual([rounds, waits], [[0, 299, wake], 2], `woken at ${wake}`);
+    assert.equal(absent(path.join(root, NAME)), true);
+  }
+});
+
+test('#368: a waiter refused in the confirming read judges the lock from the start next round: it takes one cleared while it waited', async () => {
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  const dir = path.join(root, NAME);
+  deadLock(root);
+  const read = refusedRead('confirmed', 1);
+  const realNow = Date.now;
+  let clock = realNow();
+  // While the waiter waits after the refused round, the lock is cleared and the clock reaches the deadline.
+  const sleep = () => { fs.rmSync(dir, { recursive: true }); clock += 300; };
+  Date.now = () => clock;
+  let entered;
+  try {
+    entered = withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead: read.judgeRead, sleep }, timeoutMs: 300, retryMs: 20 });
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(await entered, String(process.pid));
+  assert.deepEqual(read.reads, ['present', 'decided', 'confirmed', 'present']);
+  assert.equal(absent(dir), true);
+});
+
+test('#368: a waiter whose last round reads a live owner fails LOCKED, though earlier rounds were refused', async (t) => {
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  fs.mkdirSync(path.join(root, NAME));
+  fs.writeFileSync(path.join(root, NAME, 'pid'), String(sleeper.pid));
+  const read = refusedRead('decided', 2);
+  const started = performance.now();
+  await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks: { platform: 'win32', judgeRead: read.judgeRead }, timeoutMs: 400, retryMs: 20 }),
+    { code: 'LOCKED' });
+  const took = performance.now() - started;
+  assert.ok(took >= 400 - SLACK_MS, `LOCKED after ${Math.round(took)} ms, before the deadline`);
+  assert.equal(read.refused, 2);
+  assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(sleeper.pid));
+});
+
+test('#368: only a Windows sharing violation or pending deletion is judged again: another error of a judging read, or EBUSY elsewhere, is thrown at once', async () => {
+  for (const [platform, code] of [['win32', 'EIO'], ['win32', 'EACCES'], ['linux', 'EBUSY'], ['darwin', 'EBUSY'], ['linux', 'EPERM']]) {
+    const root = createOwnedTempDir('holdem-mutex-read-refused');
+    deadLock(root);
+    const read = refusedRead('decided', Infinity, code);
+    const started = performance.now();
+    await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks: { platform, judgeRead: read.judgeRead }, timeoutMs: 3000 }),
+      { code }, `${platform} ${code}`);
+    assert.equal(read.refused, 1, `${platform} ${code}`);
+    assert.ok(performance.now() - started < 1000, `${platform} ${code} waited`);
+  }
+});
+
+test('#368: a reclaim step refused by a sharing violation is still thrown at once, never retried as a refused read', async () => {
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  deadLock(root);
+  let entered = false, linked = 0, unlinks = 0, waits = 0;
+  const started = performance.now();
+  await assert.rejects(withNamedLock(root, NAME, () => { entered = true; }, {
+    timeoutMs: 3000,
+    hooks: {
+      platform: 'win32',
+      sleep: () => { waits += 1; },
+      afterLink: (lockDir, aside) => { linked += fs.existsSync(aside) ? 1 : 0; },
+      beforeUnlinkPid: () => { unlinks += 1; throw Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY', syscall: 'unlink' }); },
+    },
+  }), { code: 'EBUSY', syscall: 'unlink' });
+  assert.ok(performance.now() - started < 1000, 'the reclaim step\'s refusal was not thrown at once');
+  assert.deepEqual([entered, linked, unlinks, waits], [false, 1, 1, 0]);
+  assert.deepEqual(fs.readdirSync(path.join(root, NAME)), ['pid']);
+});
+
+test('#368: a lock this process left is taken back although its holder refuses reads for a while (PR 366 review)', async () => {
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+  // The holder now refuses reads too: the take-back's look and the waiter's judgement of the same pid file both
+  // meet EBUSY, four times in all, before a read works.
+  let refusals = 4;
+  const refused = { look: 0, judgement: 0 };
+  unlink.hooks.readPid = (file) => {
+    if (refusals > 0) { refusals -= 1; refused.look += 1; throw refusal('EBUSY'); }
+    return fs.readFileSync(file, 'utf8');
+  };
+  unlink.hooks.judgeRead = (stage) => {
+    if (stage === 'decided' && refusals > 0) { refusals -= 1; refused.judgement += 1; throw refusal('EBUSY'); }
+  };
+  assert.equal(await withNamedLock(root, NAME, () => { unlink.held = false; return 'back'; }, { hooks: unlink.hooks, timeoutMs: 2000, retryMs: 20 }), 'back');
+  assert.deepEqual(refused, { look: 2, judgement: 2 });
+  assert.equal(absent(dir), true);
+});
+
+// #369 (disposition): a lock taken through a relative path is looked for again at that relative path, in whatever
+// directory the process is in by then — the paths are not anchored. A process that moves elsewhere after leaving a
+// release for later (#362) does not reach another lock at the same relative path: the timer finds a directory that is
+// not the one this process installed and forgets the record. Its own lock stays this live process's until it exits;
+// another process then reclaims it as a dead owner's. In a child: the working directory belongs to the whole process.
+const CWD_CHILD = `
+import fs from 'node:fs';
+import path from 'node:path';
+import { withNamedLock } from ${JSON.stringify(STATE_HREF)};
+const [first, second] = process.argv.slice(1);
+const report = {};
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+process.chdir(first);
+let held = true;
+let there = null;
+const looked = [];
+const hooks = { platform: 'win32',
+  unlinkPid(file) {
+    if (held) throw Object.assign(new Error('unlink refused (EBUSY)'), { code: 'EBUSY' });
+    fs.unlinkSync(file);
+  },
+  identity(file) {
+    if (there) looked.push(path.relative(there, path.resolve(file)));
+    try { const st = fs.statSync(file, { bigint: true }); return { dev: st.dev, ino: st.ino }; }
+    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  } };
+await withNamedLock('game', 'drill.lock.d', () => {}, { hooks });
+report.left = fs.readFileSync(path.join(first, 'game', 'drill.lock.d', 'pid'), 'utf8') === String(process.pid);
+process.chdir(second);
+there = process.cwd(); // the real path (a temp directory can sit behind a symlink)
+held = false;
+const deadline = Date.now() + 10_000;
+while (looked.length === 0 && Date.now() < deadline) await sleep(20);
+await sleep(1500); // further turns of the timer, if any
+report.looked = looked;
+report.firstKept = fs.readFileSync(path.join(first, 'game', 'drill.lock.d', 'pid'), 'utf8') === String(process.pid);
+report.otherKept = fs.readFileSync(path.join(second, 'game', 'drill.lock.d', 'pid'), 'utf8');
+// Forgotten, not set aside: back in the first directory the same key is judged like any lock — this live process's.
+process.chdir(first);
+try { await withNamedLock('game', 'drill.lock.d', () => {}, { timeoutMs: 0 }); report.again = 'acquired'; }
+catch (error) { report.again = 'failed ' + (error.code ?? error.message); }
+process.stdout.write(JSON.stringify(report));`;
+
+test('#369: a process that moves elsewhere after leaving a lock taken through a relative path leaves the lock now at that path alone; its own lock stays until it exits', async () => {
+  const root = createOwnedTempDir('holdem-mutex-cwd');
+  const first = path.join(root, 'first'), second = path.join(root, 'second');
+  fs.mkdirSync(path.join(first, 'game'), { recursive: true });
+  // Another lock at the same relative path under the second directory, owned by a process that is running (this one).
+  fs.mkdirSync(path.join(second, 'game', 'drill.lock.d'), { recursive: true });
+  fs.writeFileSync(path.join(second, 'game', 'drill.lock.d', 'pid'), String(process.pid));
+  const child = registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', CWD_CHILD, first, second], { stdio: ['ignore', 'pipe', 'pipe'] }), 'cwd mover');
+  let out = '', err = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { err += chunk; });
+  const code = await new Promise((resolve) => { child.on('close', resolve); });
+  assert.equal(code, 0, err);
+  assert.deepEqual(JSON.parse(out), {
+    left: true,
+    // One look of the timer, at the directory: not the one the child installed, so the record is forgotten.
+    looked: [path.join('game', 'drill.lock.d')],
+    firstKept: true,
+    otherKept: String(process.pid),
+    again: 'failed LOCKED',
+  });
+  // The child is gone: its lock is a dead owner's, which another process takes at once.
+  assert.equal(await takeFromAnotherProcess(path.join(first, 'game'), 0), 'acquired');
+  assert.equal(absent(path.join(first, 'game', 'drill.lock.d')), true);
+});
+
+// #369: the release's own directory after its pid file went missing — removed from outside the protocol, or by a narrow
+// race of cooperating processes. The directory left at the path is no longer told apart from another acquirer's empty
+// one. The foreground release leaves it, as the timer always did: it goes stale
+// like any empty lock directory (6 s after its last change), and the critical section's outcome stands.
+test('#369: a pid file gone when the release looks, or when it removes it, leaves the directory to go stale', async (t) => {
+  if (skipOnWin32(t, 'the pid file is removed by hand while the lock is held')) return;
+  // Each case removes the pid file at one point of the release and counts that the release got there.
+  const cases = [
+    ['missing at the first look', (dir, at) => ({ section: () => { fs.unlinkSync(path.join(dir, 'pid')); at.push('section'); } })],
+    ['gone at the removal itself', (dir, at) => ({ hooks: { unlinkPid(file) { fs.unlinkSync(file); at.push('unlink'); fs.unlinkSync(file); } } })],
+    ['gone with a refusal, missing at the retry', (dir, at) => ({ hooks: { platform: 'win32',
+      unlinkPid(file) { fs.unlinkSync(file); at.push('refused'); throw coded('EBUSY'); },
+      identity(file) { const id = identityOf(file); if (!id && path.basename(file) === 'pid') at.push('looked: gone'); return id; } } })],
+    ['gone between the retry\'s look and its read', (dir, at) => ({ hooks: { platform: 'win32',
+      unlinkPid() { at.push('refused'); throw coded('EBUSY'); },
+      readPid(file) { fs.unlinkSync(file); at.push('read'); return fs.readFileSync(file, 'utf8'); } } })],
+  ];
+  const expected = { 'missing at the first look': ['section'], 'gone at the removal itself': ['unlink'],
+    'gone with a refusal, missing at the retry': ['refused', 'looked: gone'], 'gone between the retry\'s look and its read': ['refused', 'read'] };
+  for (const [label, make] of cases) {
+    const root = createOwnedTempDir('holdem-mutex-pid-gone');
+    const dir = path.join(root, NAME);
+    const at = [];
+    const { section, hooks } = make(dir, at);
+    assert.equal(await withNamedLock(root, NAME, () => { section?.(); return 'done'; }, { hooks }), 'done', label);
+    assert.deepEqual(at, expected[label], label);
+    assert.deepEqual([absent(dir), fs.readdirSync(dir)], [false, []], label);
+    // Young and without an owner: no process takes it before it is stale...
+    assert.equal(await takeFromAnotherProcess(root, 0), 'failed LOCKED', label);
+    // ...and once it is (6 s after its last change), the next acquire reclaims it.
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(dir, old, old);
+    assert.equal(await takeFromAnotherProcess(root, 0), 'acquired', label);
+    assert.equal(absent(dir), true, label);
+  }
+  // The control: a pid file this release removes itself takes its directory with it, at once.
+  const root = createOwnedTempDir('holdem-mutex-pid-gone');
+  assert.equal(await withNamedLock(root, NAME, () => 'done'), 'done');
+  assert.equal(absent(path.join(root, NAME)), true);
+});
+
+// What this process gets when it asks for the lock once more, without waiting.
+async function takeFromThisProcess(root, hooks) {
+  try { await withNamedLock(root, NAME, () => {}, { hooks, timeoutMs: 0 }); return 'acquired'; }
+  catch (error) { return `failed ${error.code ?? error.message}`; }
+}
+
+// #369 (1), disposition: another spelling of a left lock is not taken back — a relative and an absolute spelling of the
+// same lock included; the spelling it was left through takes it back. In a child whose working directory is the
+// fixture's parent, so the relative spelling is truly relative.
+const SPELLING_CHILD = `
+import fs from 'node:fs';
+import path from 'node:path';
+import { withNamedLock } from ${JSON.stringify(STATE_HREF)};
+const [relative, name] = process.argv.slice(1);
+if (path.isAbsolute(relative)) throw new Error('the relative spelling is absolute: ' + relative);
+const absolute = path.join(process.cwd(), relative);
+let held = true;
+const hooks = { platform: 'win32', unlinkPid(file) { if (held) throw Object.assign(new Error('unlink refused (EBUSY)'), { code: 'EBUSY' }); fs.unlinkSync(file); } };
+const take = async (dir) => {
+  try { return await withNamedLock(dir, name, () => { held = false; return 'back'; }, { hooks, timeoutMs: 0 }); }
+  catch (error) { return 'failed ' + (error.code ?? error.message); }
+};
+await withNamedLock(relative, name, () => {}, { hooks });
+const asAbsolute = await take(absolute);
+const asRelative = await take(relative);
+process.stdout.write(JSON.stringify([asAbsolute, asRelative, fs.existsSync(path.join(absolute, name))]));`;
+
+test('#369: a lock left through a relative path is not taken back through its absolute spelling, and is through the relative one', async () => {
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const child = registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', SPELLING_CHILD, path.basename(root), NAME],
+    { cwd: path.dirname(root), stdio: ['ignore', 'pipe', 'pipe'] }), 'spelling child');
+  let out = '', err = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { err += chunk; });
+  const code = await new Promise((resolve) => { child.on('close', resolve); });
+  assert.equal(code, 0, err);
+  assert.deepEqual(JSON.parse(out), ['failed LOCKED', 'back', false]);
+});
+
+// #369: a lock this process installs ends the record of a lock left under another key whose directory reads as the new
+// one's — the file system handed the number out again, or reports one it cannot map (ReFS: -1). Otherwise the left
+// record, reached through a real alias of the new lock's path, could be taken back while the new lock is held, or its
+// timer could remove the new lock's pid file. Separate trials for each: a take-back consumes the record when it
+// succeeds, so it cannot also test the timer.
+test('#369: a new lock that reads as the left one ends the left record: neither a take-back nor the timer reaches the new lock', async (t) => {
+  if (skipOnWin32(t, 'the left lock is moved away by hand and taken again through a symbolic link')) return;
+  const tmpFile = /\.tmp(?:[\\/]pid)?$/;
+  for (const trial of ['take-back', 'timer']) {
+    for (const ids of ['reused', 'unmapped']) {
+      const label = `${trial}, ${ids}`;
+      const root = createOwnedTempDir('holdem-mutex-release');
+      const dir = path.join(root, NAME);
+      const alias = path.join(createOwnedTempDir('holdem-mutex-alias'), 'root');
+      fs.symlinkSync(root, alias, 'dir');
+      // A witness left for later, under its own identities, whose refused attempts count the timer's turns.
+      const witness = heldUnlink();
+      await withNamedLock(root, 'witness.lock.d', () => {}, { hooks: witness.hooks });
+      const unlink = heldUnlink();
+      // reused: the new lock's directory and pid file read as the left one's. unmapped: everything at this lock name
+      // reads as {dev, -1} from the start.
+      let reuse = null;
+      let installs = -1; // counted from the new lock's install on
+      unlink.hooks.identity = (file) => {
+        const real = identityOf(file);
+        if (!real || !(file.startsWith(dir) || file.startsWith(path.join(alias, NAME)))) return real;
+        if (ids === 'reused' && !reuse) return real;
+        if (installs >= 0 && tmpFile.test(file)) installs += 1;
+        if (ids === 'unmapped') return { dev: real.dev, ino: -1n };
+        return path.basename(file) === 'pid' ? reuse.pid : reuse.dir;
+      };
+      await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+      assert.deepEqual([unlink.refused > 0, fs.readFileSync(path.join(dir, 'pid'), 'utf8')], [true, String(process.pid)], `${label}: not left`);
+      // The left lock goes (moved away by hand, kept so no number of it is handed out again by accident) and, in the
+      // same breath, this process takes the lock again through the link.
+      if (ids === 'reused') reuse = { dir: identityOf(dir), pid: identityOf(path.join(dir, 'pid')) };
+      fs.renameSync(dir, path.join(root, 'retired'));
+      installs = 0;
+      await withNamedLock(alias, NAME, async () => {
+        assert.equal(installs, 2, `${label}: the install did not read its directory and pid file through the hook`);
+        if (trial === 'take-back') {
+          // Asked for under the left record's own key: no record to take back, so the lock is judged — it names this
+          // live process, and is not entered twice.
+          assert.equal(await takeFromThisProcess(root, unlink.hooks), 'failed LOCKED', label);
+          unlink.held = false;
+          return;
+        }
+        unlink.held = false;
+        const turns = witness.refused;
+        const deadline = performance.now() + 10_000;
+        while (witness.refused < turns + 2) { assert.ok(performance.now() < deadline, `${label}: the timer did not turn`); await sleep(20); }
+        assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(process.pid), `${label}: the left record's timer removed the new lock's pid file`);
+        assert.deepEqual(unlink.files, [], label);
+      }, { hooks: unlink.hooks, timeoutMs: 0 });
+      witness.held = false;
+    }
+  }
+});
+
+// #369: the rule is the directory alone: a new lock at another path whose directory reads as the left one's (and whose
+// pid file does not) ends the left record too. Asked for again under its own key, the left lock is then judged like
+// any other — it names this live process — and is not taken back: the fail-closed cost of the rule, which keeps a
+// lock whose directory number came back from being taken for this process's own.
+test('#369: a new lock elsewhere whose directory reads as the left one\'s ends the left record, though its pid file reads otherwise', async () => {
+  const root = createOwnedTempDir('holdem-mutex-release');
+  const other = path.join(root, 'other.lock.d');
+  const unlink = heldUnlink();
+  let leftDir = null;
+  unlink.hooks.identity = (file) => {
+    const real = identityOf(file);
+    if (!real || !leftDir || !file.startsWith(other) || path.basename(file) === 'pid') return real;
+    return leftDir; // the new lock's temporary directory, then its directory
+  };
+  await withNamedLock(root, NAME, () => {}, { hooks: unlink.hooks });
+  assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(process.pid), 'not left');
+  leftDir = identityOf(path.join(root, NAME));
+  await withNamedLock(root, path.basename(other), async () => {
+    assert.equal(await takeFromThisProcess(root, unlink.hooks), 'failed LOCKED');
+    unlink.held = false;
+  }, { hooks: unlink.hooks, timeoutMs: 0 });
+  assert.equal(absent(other), true);
+  assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(process.pid), 'the left lock stays this process\'s');
+});
+
+// A hooks object whose identity is null (or absent) means the real identities, as ownLock has always read it.
+test('#369: a short mutex given a null identity hook uses the real identities', async () => {
+  const root = createOwnedTempDir('holdem-mutex-null-identity');
+  assert.equal(await withNamedLock(root, NAME, () => fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), { hooks: { identity: null } }), String(process.pid));
+  assert.equal(absent(path.join(root, NAME)), true);
+});
+
+// The lifetime lock does not take the short mutex's seams: its install and its judgement see real identities and
+// real reads — a fresh install, and the reclaim of a directory a dead reclaimer left holding only its aside (whose
+// listing is a judging read of the short mutex). Its release takes no hooks.
+test('#369: the lifetime lock does not call the short mutex\'s identity or judgement seams', async () => {
+  const { acquireOwnedLock, releaseOwnedLock } = await import('../engine/state.js');
+  const calls = [];
+  const hooks = { identity: (file) => { calls.push(['identity', file]); return identityOf(file); }, judgeRead: (stage) => { calls.push(['judgeRead', stage]); } };
+  releaseOwnedLock(acquireOwnedLock(createOwnedTempDir('holdem-mutex-owned'), 'owned.lock.d', { hooks }));
+  const root = createOwnedTempDir('holdem-mutex-owned');
+  const dir = path.join(root, 'owned.lock.d');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, `pid.reclaim.${DEAD_PID}.0123abcd`), String(DEAD_PID));
+  const handle = acquireOwnedLock(root, 'owned.lock.d', { hooks });
+  assert.deepEqual(fs.readdirSync(dir), ['pid'], 'the aside was swept and the lock installed');
+  releaseOwnedLock(handle);
+  assert.equal(absent(dir), true);
+  assert.deepEqual(calls, []);
+});
+
+// A wait that ends: what the promise settles to, or an error once `ms` have passed.
+function within(promise, ms, what) {
+  let timer;
+  const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+// #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might) and
+// says so (or, if it cannot open it, exits 2 without saying so); once `go` exists it holds the file HOLD_MS more, then
+// lets go and exits on its own. If its own stopwatch, started before it says `held`, passes GATE_MS before a poll sees
+// `go`, it lets go and exits 3: a bound on the holder's life should the test never write `go`, not something the test
+// asserts about time (a `go` seen late is still seen). The waiter is this process (the
+// acquire is synchronous, so nothing here needs to run while it waits). The lock code's own refused opens of the pid
+// file are recorded by wrapping fs.openSync, and the waiting attempt's first one writes `go`: the countdown starts
+// only once the refusal the test is about has been met, so neither the holder's registration (a synchronous identity
+// probe on Windows, another PowerShell, that can take seconds) nor a pause of this process can use up the hold first.
+// The waiting attempt's budget (WAIT_MS) covers the hold with room for a pause of this process within it. A
+// `judgeRead` hook that only records lets the test see the rounds: each starts with a `present` read, and the pid file
+// is opened only within a `decided` or `confirmed` read.
+test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holding it without sharing reads waits and reclaims the lock once it is let go; one that tries once fails EBUSY', async (t) => {
+  if (process.platform !== 'win32') { t.skip('Windows sharing modes'); return; }
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  deadLock(root);
+  const dir = path.join(root, NAME);
+  const pidFile = path.join(dir, 'pid');
+  const go = path.join(root, 'go');
+  const HOLD_MS = 2000;
+  const GATE_MS = 60_000;
+  const WAIT_MS = 30_000;
+  const quoted = (file) => file.replace(/'/g, "''");
+  const script = `try { $f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
+    + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
+    + `while (-not (Test-Path -LiteralPath '${quoted(go)}')) { if ($gate.ElapsedMilliseconds -ge ${GATE_MS}) { $f.Close(); exit 3 }; Start-Sleep -Milliseconds 20 }; `
+    + `Start-Sleep -Milliseconds ${HOLD_MS}; $f.Close(); [Console]::Out.WriteLine('closed')`;
+  const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  // Listen before anything can fail: a launch that fails reports `error` (and no pid).
+  let out = '', err = '', launchError = null;
+  const closed = new Promise((resolve) => { holder.on('close', (code) => resolve(code)); });
+  const held = new Promise((resolve, reject) => {
+    holder.on('error', (error) => { launchError = error; reject(error); });
+    // A launch that fails for want of descriptors (EMFILE) has no output streams; its `error` is what the test reports.
+    holder.stdout?.on('data', (chunk) => { out += chunk; if (out.includes('held')) resolve(); });
+    holder.stderr?.on('data', (chunk) => { err += chunk; });
+    closed.then((code) => reject(launchError ?? new Error(`the holder ended (${code}) before it held the pid file: ${out.trim()} ${err}`)));
+  });
+  held.catch(() => {}); // awaited below
+  if (holder.pid) registerOwnedProcess(holder, 'pid file holder');
+  try {
+    await within(held, 30_000, 'the holder to hold the pid file');
+    // The premise: Node's own open of the file is refused with EBUSY while the program holds it.
+    assert.throws(() => fs.readFileSync(pidFile), { code: 'EBUSY' });
+    const refusals = [];
+    const events = []; // judging reads (by stage) and refused opens of the pid file, in order
+    const hooks = { judgeRead: (stage) => { events.push(stage); } };
+    let waiting = false, started = false;
+    const open = fs.openSync;
+    fs.openSync = (file, ...rest) => {
+      try { return open(file, ...rest); }
+      catch (error) {
+        if (error.code === 'EBUSY' && path.resolve(String(file)) === path.resolve(pidFile)) {
+          refusals.push(error);
+          events.push('refused');
+          if (waiting && !started) { started = true; fs.closeSync(open(go, 'w')); } // the holder's countdown starts now
+        }
+        throw error;
+      }
+    };
+    let once, waited, refusedOnce, onceEvents, waitEvents, entries = 0;
+    try {
+      // Trying once: it must fail with the refusal it met, without entering.
+      once = await withNamedLock(root, NAME, () => { entries += 1; throw new Error('entered without the lock'); }, { timeoutMs: 0, retryMs: 20, hooks })
+        .then(() => 'returned', (error) => error);
+      refusedOnce = refusals.length;
+      onceEvents = events.splice(0);
+      waiting = true;
+      waited = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: WAIT_MS, retryMs: 20, hooks }).catch((error) => `failed ${error.code ?? error.message}`);
+      waitEvents = events.splice(0);
+    } finally {
+      fs.openSync = open;
+    }
+    const count = (seq, event) => seq.filter((e) => e === event).length;
+    t.diagnostic(`node ${process.versions.node}: once ${once?.code ?? once?.message ?? once} (${onceEvents.join(' ')}); `
+      + `waiting ${waited} after ${refusals.length - refusedOnce} refused opens in ${count(waitEvents, 'present')} rounds`);
+    // Every refused open is a judging read of the pid file of its own (`decided` or `confirmed`, right before it).
+    const ownReads = (seq) => seq.every((e, i) => e !== 'refused' || ['decided', 'confirmed'].includes(seq[i - 1]));
+    // One round, one refused read: the read is not retried within the round.
+    assert.deepEqual([count(onceEvents, 'present'), count(onceEvents, 'refused')], [1, 1], `the attempt that tries once: ${onceEvents.join(' ')}`);
+    assert.ok(ownReads(onceEvents), `a refused open of the attempt that tries once was not a judging read of its own: ${onceEvents.join(' ')}`);
+    // The lock is judged again in a new round after the first refusal.
+    assert.ok(ownReads(waitEvents), 'a refused open of the waiting attempt was not a judging read of its own');
+    assert.ok(waitEvents.indexOf('present', waitEvents.indexOf('refused')) > waitEvents.indexOf('refused'),
+      'the waiting attempt did not start a new round after the refusal');
+    assert.equal(entries, 0, 'the attempt that tries once entered its critical section');
+    assert.equal(once?.code, 'EBUSY', 'the attempt that tries once did not fail EBUSY');
+    assert.equal(once, refusals[refusedOnce - 1], 'the attempt that tries once did not fail with the refusal it met');
+    assert.equal(waited, String(process.pid), 'the waiting attempt did not hold the lock it entered');
+    assert.ok(refusals.length > refusedOnce, 'the waiting attempt never met the refusal');
+    assert.equal(await within(closed, 30_000, 'the holder to exit'), 0, err);
+    assert.equal(absent(dir), true);
+  } finally {
+    // Whatever failed, the holder does not outlive the test.
+    if (holder.pid && holder.exitCode === null && holder.signalCode === null) holder.kill();
+    await within(closed, 10_000, 'the holder to exit').catch(() => {});
+  }
+});
