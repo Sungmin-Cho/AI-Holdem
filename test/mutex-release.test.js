@@ -621,16 +621,19 @@ test('#368: only a Windows sharing violation or pending deletion is judged again
 test('#368: a reclaim step refused by a sharing violation is still thrown at once, never retried as a refused read', async () => {
   const root = createOwnedTempDir('holdem-mutex-read-refused');
   deadLock(root);
-  let entered = false, linked = 0;
+  let entered = false, linked = 0, unlinks = 0, waits = 0;
+  const started = performance.now();
   await assert.rejects(withNamedLock(root, NAME, () => { entered = true; }, {
     timeoutMs: 3000,
     hooks: {
       platform: 'win32',
+      sleep: () => { waits += 1; },
       afterLink: (lockDir, aside) => { linked += fs.existsSync(aside) ? 1 : 0; },
-      beforeUnlinkPid: () => { throw Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY', syscall: 'unlink' }); },
+      beforeUnlinkPid: () => { unlinks += 1; throw Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY', syscall: 'unlink' }); },
     },
   }), { code: 'EBUSY', syscall: 'unlink' });
-  assert.deepEqual([entered, linked], [false, 1]);
+  assert.ok(performance.now() - started < 1000, 'the reclaim step\'s refusal was not thrown at once');
+  assert.deepEqual([entered, linked, unlinks, waits], [false, 1, 1, 0]);
   assert.deepEqual(fs.readdirSync(path.join(root, NAME)), ['pid']);
 });
 
@@ -923,7 +926,9 @@ function within(promise, ms, what) {
 
 // #368 on Windows, for real: PowerShell opens a dead owner's pid file without sharing reads (as a scanner might) and
 // says so (or, if it cannot open it, exits 2 without saying so); once `go` exists it holds the file HOLD_MS more, then
-// lets go and exits on its own (if no poll within GATE_MS of `held` sees `go`, it lets go and exits 3). The waiter is this process (the
+// lets go and exits on its own. If its own stopwatch, started before it says `held`, passes GATE_MS before a poll sees
+// `go`, it lets go and exits 3: a bound on the holder's life should the test never write `go`, not something the test
+// asserts about time (a `go` seen late is still seen). The waiter is this process (the
 // acquire is synchronous, so nothing here needs to run while it waits). The lock code's own refused opens of the pid
 // file are recorded by wrapping fs.openSync, and the waiting attempt's first one writes `go`: the countdown starts
 // only once the refusal the test is about has been met, so neither the holder's registration (a synchronous identity
@@ -943,11 +948,8 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
   const WAIT_MS = 30_000;
   const quoted = (file) => file.replace(/'/g, "''");
   const script = `try { $f = [System.IO.File]::Open('${quoted(pidFile)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
-    + `[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
-    // `go` counts only if the poll that sees it ends within the gate (timed after that poll).
-    + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); $seen = $false; `
-    + `while ($gate.ElapsedMilliseconds -lt ${GATE_MS}) { if (Test-Path -LiteralPath '${quoted(go)}') { $seen = $gate.ElapsedMilliseconds -lt ${GATE_MS}; break }; Start-Sleep -Milliseconds 20 }; `
-    + `if (-not $seen) { $f.Close(); exit 3 }; `
+    + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
+    + `while (-not (Test-Path -LiteralPath '${quoted(go)}')) { if ($gate.ElapsedMilliseconds -ge ${GATE_MS}) { $f.Close(); exit 3 }; Start-Sleep -Milliseconds 20 }; `
     + `Start-Sleep -Milliseconds ${HOLD_MS}; $f.Close(); [Console]::Out.WriteLine('closed')`;
   const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -983,10 +985,10 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
         throw error;
       }
     };
-    let once, waited, refusedOnce, onceEvents, waitEvents;
+    let once, waited, refusedOnce, onceEvents, waitEvents, entries = 0;
     try {
       // Trying once: it must fail with the refusal it met, without entering.
-      once = await withNamedLock(root, NAME, () => { throw new Error('entered without the lock'); }, { timeoutMs: 0, retryMs: 20, hooks })
+      once = await withNamedLock(root, NAME, () => { entries += 1; throw new Error('entered without the lock'); }, { timeoutMs: 0, retryMs: 20, hooks })
         .then(() => 'returned', (error) => error);
       refusedOnce = refusals.length;
       onceEvents = events.splice(0);
@@ -1008,6 +1010,7 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     assert.ok(ownReads(waitEvents), 'a refused open of the waiting attempt was not a judging read of its own');
     assert.ok(waitEvents.indexOf('present', waitEvents.indexOf('refused')) > waitEvents.indexOf('refused'),
       'the waiting attempt did not start a new round after the refusal');
+    assert.equal(entries, 0, 'the attempt that tries once entered its critical section');
     assert.equal(once?.code, 'EBUSY', 'the attempt that tries once did not fail EBUSY');
     assert.equal(once, refusals[refusedOnce - 1], 'the attempt that tries once did not fail with the refusal it met');
     assert.equal(waited, String(process.pid), 'the waiting attempt did not hold the lock it entered');
