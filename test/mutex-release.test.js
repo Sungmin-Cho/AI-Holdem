@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { skipOnWin32, spawnSleeper } from './helpers/platform.js';
 import { withNamedLock, runExclusive, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
@@ -455,7 +456,8 @@ function deadLock(root, name = NAME) {
   fs.mkdirSync(path.join(root, name));
   fs.writeFileSync(path.join(root, name, 'pid'), String(DEAD_PID));
 }
-// Refuses the judging read at `stage` its first `times` times with `code`, keeping the last refusal and every read.
+// Refuses the judging read at `stage` its first `times` times with `code` (or what `code` gives for the n-th refusal),
+// keeping the last refusal and every read.
 function refusedRead(stage, times = Infinity, code = 'EBUSY') {
   const state = { refused: 0, last: null, reads: [], dirs: new Set() };
   state.judgeRead = (at, dir) => {
@@ -463,16 +465,22 @@ function refusedRead(stage, times = Infinity, code = 'EBUSY') {
     if (state.reads.length > 5000) throw new Error('the waiter reads without waiting');
     state.reads.push(at);
     state.dirs.add(dir);
-    if (at === stage && state.refused < times) { state.refused += 1; state.last = refusal(code); throw state.last; }
+    if (at === stage && state.refused < times) { state.refused += 1; state.last = refusal(typeof code === 'function' ? code(state.refused) : code); throw state.last; }
   };
   return state;
 }
 // The judging reads of one round refused at that stage: every round starts over at `present`.
 const ROUND_TO = { present: ['present'], decided: ['present', 'decided'], confirmed: ['present', 'decided', 'confirmed'], asides: ['present', 'decided', 'asides'] };
-// Runs `call` with Date.now() (a waiter's deadline) on `clock`; an acquire runs before the call returns.
+// Runs `call` with Date.now() (a waiter's deadline) on `clock`; an acquire runs before the call returns. The clock moves
+// only through the test's wait hook: a waiter that waits otherwise (an engine without the hook) would never reach its
+// deadline, and an acquire is synchronous, so no test timeout could end it. It fails after 10 s of real time instead.
 function onClock(clock, call) {
   const realNow = Date.now;
-  Date.now = () => clock.now;
+  const started = performance.now();
+  Date.now = () => {
+    if (performance.now() - started > 10_000) throw new Error('the fake clock never moved: the waiter did not wait through hooks.sleep');
+    return clock.now;
+  };
   try { return call(); } finally { Date.now = realNow; }
 }
 // Every change `call` makes at the lock directory or inside it before it returns, one undone before the end included:
@@ -482,7 +490,7 @@ function changesAt(dir, call) {
   const changes = [];
   let depth = 0; // a change made by another (writeFileSync opens its file) is recorded once
   const at = (arg) => {
-    const name = Buffer.isBuffer(arg) ? arg.toString() : arg;
+    const name = Buffer.isBuffer(arg) ? arg.toString() : arg instanceof URL && arg.protocol === 'file:' ? fileURLToPath(arg) : arg;
     return typeof name === 'string' && (name === dir || name.startsWith(dir + path.sep));
   };
   const real = new Map(Object.keys(fs).filter((name) => name.endsWith('Sync') && !READING.has(name)).map((name) => [name, fs[name]]));
@@ -496,6 +504,17 @@ function changesAt(dir, call) {
   }
   try { return [call(), changes]; } finally { for (const [name, fn] of real) fs[name] = fn; }
 }
+// An acquire on a clock only its own waits move, so its rounds up to the deadline are exact: its judging reads and waits
+// land in `read.reads`. Returns its outcome (a promise) and the changes it made at the lock.
+function tracedAcquire(root, read, { timeoutMs, hooks = {}, fn = () => { throw new Error('entered'); } }) {
+  const clock = { now: Date.now() };
+  read.clock = clock;
+  const sleep = (ms) => { read.reads.push(`wait ${ms}`); clock.now += ms; };
+  return changesAt(path.join(root, NAME), () => onClock(clock, () => withNamedLock(root, NAME, fn,
+    { hooks: { platform: 'win32', judgeRead: read.judgeRead, sleep, ...hooks }, timeoutMs, retryMs: 20 })));
+}
+// The reads and waits of these rounds: one wait between one round and the next.
+const traceOf = (...rounds) => rounds.flatMap((round, i) => [...(i ? ['wait 20'] : []), ...round]);
 
 test('#368: a waiter whose judgement of a dead owner\'s lock is refused by a sharing violation judges it again next round, and takes it once the read works', async () => {
   const root = createOwnedTempDir('holdem-mutex-read-refused');
@@ -506,6 +525,7 @@ test('#368: a waiter whose judgement of a dead owner\'s lock is refused by a sha
   assert.equal(await withNamedLock(root, NAME, ownPid(root), { hooks, timeoutMs: 3000, retryMs: 20 }), String(process.pid));
   // Refused three times, and no reclaim started before the read worked.
   assert.deepEqual([read.refused, reclaimsStarted], [3, [3]]);
+  assert.deepEqual(read.reads, [...ROUND_TO.decided, ...ROUND_TO.decided, ...ROUND_TO.decided, ...ROUND_TO.confirmed]);
   assert.equal(absent(path.join(root, NAME)), true);
 });
 
@@ -525,17 +545,14 @@ test('#368: a judging read refused to the deadline fails the waiter with that EB
       const before = fs.readdirSync(dir).sort();
       const read = refusedRead(stage);
       let installs = 0;
-      // The clock moves only in the wait between rounds, so the rounds and waits up to the deadline are exact.
-      const clock = { now: Date.now() };
-      const sleep = (ms) => { read.reads.push(`wait ${ms}`); clock.now += ms; };
-      const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { installs += 1; }, sleep };
-      const [attempt, changes] = changesAt(dir, () => onClock(clock, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs, retryMs: 20 })));
+      const started = performance.now();
+      const [attempt, changes] = tracedAcquire(root, read, { timeoutMs, hooks: { beforeInstall: () => { installs += 1; } } });
+      assert.ok(performance.now() - started < 1000, `${stage} ${timeoutMs}: waited outside the traced waits`);
       await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY', `${stage} ${timeoutMs}: not the last round's refusal`);
       assert.equal(installs, 0, `${stage}: an install was tried`);
       assert.deepEqual(changes, [], `${stage}: the lock was changed, if only for a while`);
       const rounds = timeoutMs / 20 + 1; // the first round that ends at or past the deadline decides
-      assert.deepEqual(read.reads, Array.from({ length: rounds }, (_, i) => [...(i ? ['wait 20'] : []), ...ROUND_TO[stage]]).flat(),
-        `${stage} ${timeoutMs}: not one wait between rounds, each ended by its refusal`);
+      assert.deepEqual(read.reads, traceOf(...Array(rounds).fill(ROUND_TO[stage])), `${stage} ${timeoutMs}: not one wait between rounds, each ended by its refusal`);
       assert.deepEqual(fs.readdirSync(dir).sort(), before, `${stage}: the lock was touched`);
       assert.deepEqual([...read.dirs], [dir], `${stage}: a judging read named another path`);
       if (stage !== 'asides') assert.equal(fs.readFileSync(path.join(dir, 'pid'), 'utf8'), String(DEAD_PID));
@@ -549,40 +566,31 @@ test('#368: a refused round after a lost install race leaves only the lock it lo
   const root = createOwnedTempDir('holdem-mutex-read-refused');
   const read = refusedRead('decided');
   let raced = 0;
-  const hooks = { platform: 'win32', judgeRead: read.judgeRead, beforeInstall: () => { if (raced++ === 0) deadLock(root); } };
-  const dir = path.join(root, NAME);
-  const [attempt, changes] = changesAt(dir, () => withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks, timeoutMs: 300, retryMs: 20 }));
+  const [attempt, changes] = tracedAcquire(root, read, { timeoutMs: 300, hooks: { beforeInstall: () => { if (raced++ === 0) deadLock(root); } } });
   await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY');
-  assert.ok(read.refused > 1);
+  assert.deepEqual(read.reads, traceOf(...Array(16).fill(ROUND_TO.decided)));
   // The other acquirer's lock (made by the test), and the waiter's own install that lost to it: nothing after that.
   assert.deepEqual(changes, ['mkdirSync', 'writeFileSync', 'renameSync']);
   assert.deepEqual(fs.readdirSync(root), [NAME], 'its own temporary directory was left beside the lock');
   assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(DEAD_PID));
-  // Refusals of either kind: the error the last round met is the one thrown, at the deadline. The wall clock (the
-  // deadline's) moves only in the wait between rounds: 20 ms a wait, so the eleventh round is the first to end at 200.
+  // Refusals of either kind: the error the last round met is the one thrown, at the deadline (200 ms: eleven rounds).
   const root2 = createOwnedTempDir('holdem-mutex-read-refused');
   deadLock(root2);
-  const realNow = Date.now;
-  let clock = realNow();
-  let reads = 0, waits = 0, last = null;
-  const judgeRead = (stage) => {
-    if (stage !== 'decided') return;
-    // A twelfth read means the clock did not move with the waits: fail now (an error not deferred), not spin forever.
-    if (reads === 11) throw new Error('a read past the deadline: the wait between rounds did not move the clock');
-    reads += 1;
-    last = refusal(reads === 1 ? 'EBUSY' : 'EPERM');
-    throw last;
-  };
-  const sleep = (ms) => { waits += 1; clock += ms; };
-  Date.now = () => clock;
-  let failed;
-  try {
-    failed = withNamedLock(root2, NAME, () => {}, { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 200, retryMs: 20 });
-  } finally {
-    Date.now = realNow;
-  }
-  await assert.rejects(failed, (error) => error === last);
-  assert.deepEqual([reads, waits, last.code], [11, 10, 'EPERM']);
+  const mixed = refusedRead('decided', Infinity, (n) => (n === 1 ? 'EBUSY' : 'EPERM'));
+  const [second, secondChanges] = tracedAcquire(root2, mixed, { timeoutMs: 200 });
+  await assert.rejects(second, (error) => error === mixed.last && error.code === 'EPERM');
+  assert.deepEqual([mixed.reads, secondChanges], [traceOf(...Array(11).fill(ROUND_TO.decided)), []]);
+});
+
+test('#368: a judging read refused past the deadline decides: the waiter does not take another round', async () => {
+  const root = createOwnedTempDir('holdem-mutex-read-refused');
+  deadLock(root);
+  const read = refusedRead('decided');
+  // The clock reaches the deadline while the first judging read is refused.
+  const judgeRead = (at, dir) => { if (at === 'decided') read.clock.now += 300; read.judgeRead(at, dir); };
+  const [attempt] = tracedAcquire(root, read, { timeoutMs: 300, hooks: { judgeRead } });
+  await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY');
+  assert.deepEqual(read.reads, ROUND_TO.decided);
 });
 
 test('#368: a waiter refused until its deadline takes the lock when the round that ends past the deadline can judge it', async () => {
@@ -647,12 +655,10 @@ test('#368: a waiter whose last round reads a live owner fails LOCKED, though ea
   fs.mkdirSync(path.join(root, NAME));
   fs.writeFileSync(path.join(root, NAME, 'pid'), String(sleeper.pid));
   const read = refusedRead('decided', 2);
-  const started = performance.now();
-  await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks: { platform: 'win32', judgeRead: read.judgeRead }, timeoutMs: 400, retryMs: 20 }),
-    { code: 'LOCKED' });
-  const took = performance.now() - started;
-  assert.ok(took >= 400 - SLACK_MS, `LOCKED after ${Math.round(took)} ms, before the deadline`);
-  assert.equal(read.refused, 2);
+  const [attempt, changes] = tracedAcquire(root, read, { timeoutMs: 400 });
+  await assert.rejects(attempt, { code: 'LOCKED' });
+  assert.deepEqual([read.refused, changes], [2, []]);
+  assert.deepEqual(read.reads, traceOf(...Array(21).fill(ROUND_TO.decided)), 'not LOCKED in the first round that ends at the deadline');
   assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(sleeper.pid));
 });
 
