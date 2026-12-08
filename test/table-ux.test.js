@@ -431,8 +431,9 @@ test('#383: a retry of a fold the resumed loop already applied is answered STALE
   await f.controller.send('check');assert.equal(f.sent.length,3);assert.equal(f.sent[2].decisionId,'d-2-preflop-1');
 });
 test('#383: after STALE_DECISION, the next decision arriving as a view update (observe) clears the notice and reopens input',async()=>{
-  const states=[];
-  let response=()=>{throw new TypeError('Failed to fetch');};const f=fixture({post:()=>response(),onState:(state)=>states.push(state)});await f.controller.connect(f.snapshot);
+  const states=[];let reopen;const reopened=new Promise((resolve)=>{reopen=resolve;});
+  const onState=(state)=>{states.push(state);if(state.decisionId==='d-2-preflop-1'&&state.phase==='idle')reopen(state);};
+  let response=()=>{throw new TypeError('Failed to fetch');};const f=fixture({post:()=>response(),onState});await f.controller.connect(f.snapshot);
   f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
   await f.controller.send('fold');
   response=()=>({ok:false,code:'STALE_DECISION'});await f.controller.retry();
@@ -441,13 +442,12 @@ test('#383: after STALE_DECISION, the next decision arriving as a view update (o
   const next={revision:3,view:{legal:{decisionId:'d-2-preflop-1'}}};
   f.setSnapshot(next);f.setStatus({ok:true,decisionId:'d-2-preflop-1',requestId:null,phase:'unreceived'});
   // observe() alone takes the new decision up: the test starts no reconcile, it only waits for the
-  // state the controller emits.
+  // state the controller emits (resolved by onState itself, so a late timer cannot miss it).
   states.length=0;f.controller.observe(next.view,{revision:3});
-  let reopened=null;
-  for(const deadline=Date.now()+2000;!reopened&&Date.now()<deadline;await new Promise((resolve)=>setTimeout(resolve,5)))
-    reopened=states.find((state)=>state.decisionId==='d-2-preflop-1'&&state.phase==='idle')??null;
-  assert.ok(reopened,`observe() reopened the next decision: ${JSON.stringify(states)}`);
-  assert.deepEqual({disabled:reopened.disabled,notice:reopened.notice},{disabled:false,notice:null});
+  let timer;
+  const emitted=await Promise.race([reopened,new Promise((resolve)=>{timer=setTimeout(()=>resolve(null),2000);})]).finally(()=>clearTimeout(timer));
+  assert.ok(emitted,`observe() reopened the next decision: ${JSON.stringify(states)}`);
+  assert.deepEqual({disabled:emitted.disabled,notice:emitted.notice},{disabled:false,notice:null});
   await f.controller.send('check');assert.equal(f.sent.at(-1).decisionId,'d-2-preflop-1');
 });
 test('R3: a paused refusal keeps the request; after resume the poll adopts a late accept, and a reload keeps it too',async()=>{
