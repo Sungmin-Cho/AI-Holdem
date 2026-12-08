@@ -483,7 +483,9 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // dead owner judged, whether the pid of a valid one-line record is alive after all. A preempted reclaimer can wake
 // after another one finished and a new owner N — handed the same pid, on a file system that handed both numbers out
 // again — installed: everything then matches, and only N's being alive tells it apart. A live pid releases the pin and
-// backs off (LOCKED): never the path's rmdir, the lock is a live owner's. An empty or malformed record keeps the age
+// backs off (LOCKED), never removing the live owner's lock: after the pin, only the mismatch branch's non-recursive
+// rmdir, which a live owner's pid file makes fail, and which removes the directory of an owner that let go while the
+// pin was in place (its own rmdir met the pin). An empty or malformed record keeps the age
 // verdict already made (the 6 s rule); the lifetime lock (whose record carries a start time) and the fallback without
 // a link are not re-checked. Costs, accepted: an unrelated process handed that pid between the judgement and this
 // look keeps the lock LOCKED for as long as it lives (as one handed it before the judgement already did); on Windows a
@@ -553,8 +555,14 @@ function detachStalePidFile(dir, expected, hooks, recheck) {
         || (now.evidence ?? null) !== (expectedPidFile.evidence ?? null)) {
         matches = false;
       } else if (recheck && now.pid !== null && now.startTime === null && recheck(now.pid)) {
-        // The pid is alive: a live owner's lock — the pin only, never the path. The pin goes in the finally below,
-        // best effort: one that cannot be unlinked is left (an accepted cost), and the reclaim still backs off.
+        // The pid is alive: a live owner's lock. The pin goes first; one that cannot be unlinked is left (an accepted
+        // cost) and nothing else is tried. Once it is gone, the mismatch branch's cleanup, as it is there (its errors
+        // included): an owner that let go meanwhile met the pin at its own rmdir, and its emptied directory goes now,
+        // as on main. The rmdir is not recursive, so the live owner's pid file, while there, keeps it from removing
+        // anything (ENOTEMPTY).
+        let unpinned = true;
+        try { dropAside(); } catch { unpinned = false; }
+        if (unpinned) removeDeletedLockDir(dir, expected);
         return false;
       }
     }
