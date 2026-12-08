@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { startAppService } from "../../tools/app-service.js";
 import { HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from "./lobby-engine-fault.mjs";
+import { formatActionNotice } from "../../server/public/action-controller.js";
 import {
   inspectStudyService,
   stopStudyService,
@@ -239,8 +240,8 @@ export async function runLobbyJourney(outDir) {
     // path 1 of #383 in the real browser. A fetch wrapper in the table frame records every action
     // POST; 'lost' drops the action responses and, from the first one, blocks the table's reads and
     // event-stream reconnects until lifted; 'refused' holds the first action POST until released
-    // (then sent without the controller's abort signal, so a slow release still reaches the server).
-    const PROBE=process.env.LOBBY_FAULT_PROBE??'lost',probeLog=[];let probeKill=null,probeRequestId=null;
+    // (with the controller's own abort signal, so a release after its 8 s deadline fails the probe).
+    const PROBE=process.env.LOBBY_FAULT_PROBE??'refused',probeLog=[];let probeKill=null,probeRequestId=null;
     const probeActions=async()=>JSON.parse(await evaluate("JSON.stringify(document.querySelector('#table').contentWindow.__probe.actions)"));
     const PROBE_TABLE="(()=>{const d=document.querySelector('#table').contentDocument,q=(s)=>d.querySelector(s);return JSON.stringify({bar:!q('#action-bar').hidden,fold:!q('#btn-fold').disabled,retry:!q('#action-retry').hidden&&!q('#action-retry').disabled,conn:q('#conn').className,notice:q('#action-notice').hidden?null:q('#action-notice').textContent,status:q('#action-status').textContent,actions:document.querySelector('#table').contentWindow.__probe?.actions?.length});})()";
     const probeWait=(predicate,ms,what)=>wait(predicate,ms).catch(async(error)=>{
@@ -261,7 +262,7 @@ export async function runLobbyJourney(outDir) {
           const row={body:JSON.parse(options.body)},first=p.actions.length===0;p.actions.push(row);
           const go=(init=options)=>original.call(w,url,init).then(record(row),(e)=>{row.error=String(e?.name);throw e;});
           if(lost&&first){p.blockReads=true;p.holdEvents=true;}
-          if(!lost&&first)return new Promise((resolve)=>{p.release=resolve;}).then(()=>go({...options,signal:undefined}));
+          if(!lost&&first)return new Promise((resolve)=>{p.release=resolve;}).then(()=>go());
           if(p.loseResponses)return go().then(()=>{row.lost=true;throw new TypeError('probe: response lost');});
           return go();
         }
@@ -328,7 +329,12 @@ export async function runLobbyJourney(outDir) {
         await probeWait(()=>evaluate(RETRY_ON_OFFER),20000,'the retry on offer after the error');
         const rows=await probeActions();probeLog.push(`after error: actions ${JSON.stringify(rows)}`);
         probeRequestId=rows[0]?.body?.requestId;
-        if (PROBE==='refused') assert.deepEqual({status:rows[0]?.status,code:rows[0]?.code},{status:409,code:'GAME_PAUSED'},`probe: the held fold met the app server's refusal ${JSON.stringify(probeLog)}`);
+        if (PROBE==='refused') {
+          assert.deepEqual({status:rows[0]?.status,code:rows[0]?.code},{status:409,code:'GAME_PAUSED'},`probe: the held fold met the app server's refusal ${JSON.stringify(probeLog)}`);
+          // The controller itself handled that refusal (not its own timeout): the table shows its notice.
+          const table=JSON.parse(await evaluate(PROBE_TABLE));probeLog.push(`refused table ${JSON.stringify(table)}`);
+          assert.equal(table.notice,formatActionNotice({code:'GAME_PAUSED'}),`probe: the table shows the GAME_PAUSED notice ${JSON.stringify(probeLog)}`);
+        }
         else assert.equal(rows[0]?.status,200,`probe: the relay accepted the fold whose response was lost ${JSON.stringify(probeLog)}`);
         assert.equal(await evaluate(HOST_TURN_OPEN),false,'probe: fold is locked while the retry is on offer');
       }
@@ -369,15 +375,18 @@ export async function runLobbyJourney(outDir) {
       const OLD_RESUME_POLL=`(()=>{if(${HOST_TURN_OPEN})return 'open';const d=document.querySelector('#table')?.contentDocument,r=d?.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return 'waiting';r.click();return 'retry: '+(d.querySelector('#action-status')?.textContent??'');})()`;
       const pressed=await evaluate(OLD_RESUME_POLL);probeLog.push(`main poll: ${pressed}`);
       assert.match(pressed,/^retry/);
-      await probeWait(()=>evaluate("(()=>{const n=document.querySelector('#table').contentDocument.querySelector('#action-notice');return Boolean(n&&!n.hidden&&n.textContent);})()"),20000,'the STALE_DECISION notice');
+      // Wait for the exact notice of the STALE_DECISION answer with the old decision's fold enabled.
+      const STALE=formatActionNotice({code:'STALE_DECISION'});
+      await probeWait(()=>evaluate(`(()=>{const d=document.querySelector('#table').contentDocument,n=d.querySelector('#action-notice');return Boolean(n&&!n.hidden&&n.textContent===${JSON.stringify(STALE)}&&${HOST_TURN_OPEN});})()`),20000,'the STALE_DECISION notice on the stale view');
       const rows=await probeActions();probeLog.push(`after retry: actions ${JSON.stringify(rows.slice(-1))}`);
-      assert.deepEqual({status:rows.at(-1)?.status,code:rows.at(-1)?.code},{status:409,code:'STALE_DECISION'});
-      // ... and then takes the stale view for an open decision, where the new poll waits.
-      const table=await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;return JSON.stringify({bar:!d.querySelector('#action-bar').hidden,fold:!d.querySelector('#btn-fold').disabled,conn:d.querySelector('#conn').className,notice:d.querySelector('#action-notice').textContent});})()");
-      const oldSays=await evaluate(OLD_RESUME_POLL),newSays=await evaluate(resumePollScript(Date.now()+60000));
-      probeLog.push(`stale table ${table}; main poll: ${oldSays}; new poll: ${newSays}`);
-      assert.equal(oldSays,'open','probe RED: the poll as on main takes the stale view for an open decision');
-      assert.match(String(newSays),/^waiting/,'probe GREEN: the new poll waits on the stale view');
+      assert.deepEqual({status:rows.at(-1)?.status,code:rows.at(-1)?.code,requestId:rows.at(-1)?.body?.requestId},{status:409,code:'STALE_DECISION',requestId:probeRequestId});
+      // ... and then takes the stale view for an open decision, where the new poll waits: both
+      // predicates and the table, in one evaluation. The table is disconnected here, so this checks
+      // the connection guard; the notice guard on a connected table is the unit test's.
+      const seen=JSON.parse(await evaluate(`JSON.stringify({table:JSON.parse(${PROBE_TABLE}),main:${OLD_RESUME_POLL.replace(/r\.click\(\);/,'')},next:${resumePollScript(Date.now()+60000)}})`));
+      probeLog.push(`stale view ${JSON.stringify(seen)}`);
+      assert.equal(seen.main,'open',`probe RED: the poll as on main takes the stale view for an open decision ${JSON.stringify(probeLog)}`);
+      assert.equal(seen.next,'waiting: disconnected',`probe GREEN: the new poll waits on the stale view ${JSON.stringify(probeLog)}`);
       await evaluate("document.querySelector('#table').contentWindow.__probe.lift()");
     }
     if (PROBE==='refused') {
@@ -393,7 +402,8 @@ export async function runLobbyJourney(outDir) {
       assert.equal(await evaluate("document.querySelector('#table').contentDocument.querySelector('#conn').classList.contains('on')"),true);
       if (PROBE==='refused') {
         assert.equal(resumed.retries.length,1,'probe: the poll pressed the retry of the refused fold');
-        assert.deepEqual({requestId:rows.at(-1)?.body?.requestId,status:rows.at(-1)?.status},{requestId:probeRequestId,status:200});
+        assert.equal(rows.at(-1)?.status,200,'probe: the retry was accepted');
+        assert.deepEqual(rows.at(-1)?.body,rows[0].body,'probe: the retry sent the refused request unchanged');
       }
       console.log(`PROBE ${PROBE} PASS ${JSON.stringify(probeLog)}`);
     }
