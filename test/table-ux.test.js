@@ -602,6 +602,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m53 a 503 RELAY_UNAVAILABLE to the retry releases the request
 //   m55 a GAME_PAUSED with no cancellation proof, answering a retry pressed after another refusal,
 //       releases the request (the journey's drive can press the retry during the outage)
+//   m56 a read's snapshot older than the table's view is applied when neither has a host decision
+//   m57 a read refused as STALE_SNAPSHOT releases the request
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
