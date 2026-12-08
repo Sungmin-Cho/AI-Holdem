@@ -1227,9 +1227,9 @@ export function checkParents(parents, read, { unread = null, note = null } = {})
 // the start proof, the read again after clearing dead reclaimers' names, and its own lock in the first publish — are
 // not read again on a Windows sharing violation (a scanner or indexer that opens a new file at once). The start then
 // fails (STUDY_CHILD_FAILED, or STUDY_CHILD_STOPPED startup and then STUDY_CHILD_FAILED after the lock is taken). The
-// client's ensure, seeing no owner or a dead one meanwhile, waits out its cold start budget; one that already saw the
-// new child alive waits for its service (waitForLiveService) and can fail sooner, once it reads that owner gone or
-// dead. Reading them again needs every read-only start step retried,
+// client's ensure polls on as main's does: toward its cold start deadline while its reads keep returning an absent or
+// dead owner; into waitForLiveService once it observes the child alive; and a poll that fails follows that failure's
+// own error and retry rules. Reading them again needs every read-only start step retried,
 // a decision on which reads inside the publish may start over before its first change, and the synchronous ownership
 // check right before each write kept — more than #384's judgement. A child that took a dead owner's lock and then
 // cannot read its own lock in the first publish nor at its stop's cleanup leaves its lock beside the dead owner's
