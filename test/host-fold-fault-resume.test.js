@@ -239,11 +239,14 @@ test('#383 path 1: a fold refused while the loop fails is received after resume,
   assert.ok(armed.pending === false && game.waits.released !== null, 'the killed poll failed and was released');
   assert.equal(game.waits.released.relayGone, true, `the relay had gone before the loop learnt of the fault: ${JSON.stringify(game.waits.released)}`);
   const rows = loopRows(game.sessionDir);
-  const waitError = rows.findIndex((row) => row.event === 'user-wait-error');
-  const recovered = rows.findIndex((row) => row.event === 'server-recovered');
+  // From the hold's release on: an earlier wait (a listener-ownership probe on a slow runner) may have
+  // failed and been recovered before the loop parked on the poll this test kills.
+  const { mark } = game.waits.released;
+  const waitError = rows.findIndex((row, index) => index >= mark && row.event === 'user-wait-error');
+  const recovered = rows.findIndex((row, index) => index > waitError && row.event === 'server-recovered');
   // The poll failed on the relay's socket, after the hold: a poll ended by its deadline would be
   // logged with the deadline's own code (a TimeoutError), and before the hold was released.
-  assert.ok(waitError >= game.waits.released.mark, `the loop logged the wait error only after the hold: ${JSON.stringify(rows.slice(-12))}`);
+  assert.ok(waitError >= mark, `the loop logged a wait error after the hold: ${JSON.stringify(rows.slice(-12))}`);
   assert.equal(rows[waitError].message, 'WAIT_FAILED', 'the poll failed on the relay socket, not on its deadline');
   assert.ok(recovered > waitError, `the loop recovered the relay before it read the damage: ${JSON.stringify(rows.slice(-12).map((row) => row.event))}`);
   // The fold arrives while the loop is down: refused without cancellation proof, so the table
