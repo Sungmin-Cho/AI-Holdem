@@ -517,8 +517,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // before the POST, so its reads only fail.
 // The sweep test after this one (test/helpers/fold-resume-sweep.mjs) explores paths 1 and 3 against
 // a model of the relay, through the outage and the resume, and checks these columns by rule in every
-// state it reaches, including orderings no row names (its header gives the alphabet and bounds). Every
-// mutation in the legend fails it too.
+// state it reaches, including orderings no row names (its header gives the alphabet and bounds), and the
+// drive's press of the retry during the outage. Every mutation in the legend fails it too.
 // After resume, path 1 reopens the same decision with no receipt, and the retry is accepted. In
 // path 3 the resumed loop has applied the fold: a retry pressed on the old view meets
 // STALE_DECISION, and that decision then sends nothing.
@@ -600,6 +600,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m51 a read of the next decision keeps the request of the one it replaced
 //   m52 a STALE_DECISION answer to a request that is no longer current still closes the decision
 //   m53 a 503 RELAY_UNAVAILABLE to the retry releases the request
+//   m55 a GAME_PAUSED with no cancellation proof, answering a retry pressed after another refusal,
+//       releases the request (the journey's drive can press the retry during the outage)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
