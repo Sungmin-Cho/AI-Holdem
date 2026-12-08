@@ -505,6 +505,11 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // Path 2 (mutex contention) adds no ordering here: it lies in the engine (lobby-engine-fault.test.js).
 // Path 4 (a retry just after the post-resume deadline) decides only whether the lobby journey
 // presses the retry these rows offer (pollResumedTurn, lobby-engine-fault.test.js).
+// Each answer path 3's fold POST can get is pinned at all three times the stream can close: with the
+// POST pending, after it settled while the read it started is pending, and after that read failed:
+// a cut (TypeError: 3a, 3g, 3j), a 200 whose body is empty or cut (SyntaxError: 3b, 3n, 3o), the
+// app's 409 APP_UNAVAILABLE once the relay is gone (3d, 3p, 3q), and 200 ok (3e, 3m with the
+// hint-clear's read, since an ok answer starts none, 3k). Path 1's GAME_PAUSED refusal: 1a, 1b, 1c.
 // After resume, path 1 reopens the same decision with no receipt, and the retry is accepted. In
 // path 3 the resumed loop has applied the fold: a retry pressed on the old view meets
 // STALE_DECISION, and that decision then sends nothing.
@@ -540,6 +545,12 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // 3l  3    delivered     — (answered; a read saw `delivered`)     m25         —       never m30 1: m30           m41
 // 3m  3    accepted      a hint-clear's read, the POST answered   m25 m27 m40 m30     never m30 1: m30           m41
 //                        200 ok before the disconnect; the read then fails
+// 3n  3    reconciling   the read after a 200, empty body; fails  m25 m27 m34 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+//                                                                 m44
+// 3o  3    unknown       — (a 200, empty body; the read failed)   m25 m34 m44 —       m29       2+0: m29 m36     m31 m39 m41
+// 3p  3    reconciling   the read after a 409 APP_UNAVAILABLE;    m25 m27 m33 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+//                        it fails                                 m43
+// 3q  3    unknown       — (409 APP_UNAVAILABLE; read failed)     m25 m33 m43 —       m29       2+0: m29 m36     m31 m39 m41
 // u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31 m39 m41
 //                        makes it; pinned as the last waiting phase)
 //
@@ -561,10 +572,16 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m39 the retry goes out without the fold's intent note
 //   m40 a read the disconnect superseded releases a request already accepted
 //   m41 the request is captured without the fold's intent note
+//   m43 an APP_UNAVAILABLE answered before the disconnect releases the request
+//   m44 a SyntaxError raised before the disconnect releases the request
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); several disconnects in one outage; a disconnect during the
-// retry's own POST; another tab's receipts; a storage failure; actions other than fold. They belong
+// retry's own POST; another tab's receipts; a storage failure; actions other than fold; a POST that
+// times out before the disconnect (the relay answers the POST in the same synchronous section that
+// hands the fold to the loop, and once the relay is gone the app fails the POST at once, so no #383
+// path leaves it unanswered for the controller's timeout; 3c pins TIMEOUT after the disconnect as the
+// catch branch's third input). They belong
 // to a contract test of the controller's whole disconnect state machine (follow-up).
 test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its retry resends it unchanged, an accepted one is never resent',async(t)=>{
   const unavailable=()=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'});
@@ -622,6 +639,10 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     {row:'3l',path:3,phase:'delivered',accepted:true,reach:settled(()=>({ok:true}),null,async(f)=>{
       f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'});await f.controller.reconcile();})},
     {row:'3m',path:3,phase:'accepted',pending:true,accepted:true,reach:answeredDuringRead},
+    {row:'3n',path:3,phase:'reconciling',pending:true,reach:pendingRead(()=>{throw new SyntaxError('Unexpected end of JSON input');})},
+    {row:'3o',path:3,phase:'unknown',reach:settled(()=>{throw new SyntaxError('Unexpected end of JSON input');})},
+    {row:'3p',path:3,phase:'reconciling',pending:true,reach:pendingRead(refused('APP_UNAVAILABLE'))},
+    {row:'3q',path:3,phase:'unknown',reach:settled(refused('APP_UNAVAILABLE'))},
     {row:'u',path:1,phase:'unreceived',reach:settled(()=>{throw cut();},{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'})},
   ];
   for(const {row,path,phase,pending=false,accepted=false,reach} of rows)await t.test(`${row}: path ${path}, ${phase} at the disconnect`,async()=>{
