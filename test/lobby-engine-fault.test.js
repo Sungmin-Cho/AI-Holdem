@@ -270,8 +270,8 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //   - initializeController, so the real action controller gets app.js's postAction, getSnapshot,
 //     getStatus, onSnapshot and onState (with paintActionBar), and app.js's appFetch;
 //   - the retry button's click listener.
-// The event stream is app-transport.js's own eventStream (its source run in a VM context of its own,
-// as test/app-transport.test.js runs it), with the case's timers: it requests the stream, calls onopen
+// The event stream is app-transport.js's own eventStream (its source run once in a VM context of its
+// own, as test/app-transport.test.js runs it), with the case's timers: it requests the stream, calls onopen
 // and reads the body only once onopen has resolved, calls onerror and onretry when an attempt ends
 // (onopen's rejection included), and tries again when its back-off timer fires.
 // In app.js, what the poll reads of those nodes (hidden, disabled, the 'on' class, the notice's and the
@@ -325,7 +325,14 @@ function appSources() {
   const transport = fs.readFileSync(new URL('../server/public/app-transport.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   appScripts = {
     app: new vm.Script(`this.loading = (async () => {\n'use strict';\n${code}\n})();`),
-    transport: new vm.Script(`${transport}\nthis.eventStream = eventStream;`),
+    // app-transport.js keeps no state between streams (its module scope holds only the page's
+    // parameters and constants), so one context serves every table.
+    eventStream: (() => {
+      const context = { URLSearchParams, Headers, AbortController, DOMException, TextDecoderStream, Promise, Math,
+        location: { search: '' }, sessionStorage: { getItem: () => '' } };
+      new vm.Script(`${transport}\nthis.eventStream = eventStream;`).runInNewContext(context);
+      return context.eventStream;
+    })(),
   };
   return appScripts;
 }
@@ -376,9 +383,6 @@ function appTable(network, { now }) {
   let timerId = 0, automatic = false;
   const schedule = (fn, ms) => { timers.set(++timerId, { fn, ms, at: now() + ms }); return timerId; };
   const cancel = (id) => { timers.delete(id); };
-  const transport = { URLSearchParams, Headers, AbortController, DOMException, TextDecoderStream, Promise, Math,
-    location: { search: '' }, sessionStorage: { getItem: () => '' } };
-  scripts.transport.runInNewContext(transport);
   const context = vm.createContext({
     $, console, URLSearchParams, Date,
     // What app.js imports: the real modules where the table's state depends on them.
@@ -388,7 +392,7 @@ function appTable(network, { now }) {
       if (endpoint === 'action') posts.push(JSON.parse(options.body));
       return network(endpoint, options, serve);
     },
-    eventStream: (endpoint, options) => (es = transport.eventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
+    eventStream: (endpoint, options) => (es = scripts.eventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
     recoverFinalSnapshot: async () => null, goToLogin: noop, HOST_TOKEN_KEY: 'holdem-host-token',
     importModule: async (specifier) => ({ uuid: () => '00000000-0000-4000-8000-000000000001', specifier }),
     location: { search: '?appGame=g-383&epoch=game-a' }, window: { addEventListener: noop },
@@ -480,24 +484,47 @@ const deferred = () => { const d = {}; d.promise = new Promise((resolve) => { d.
 // The poll as the journey runs it after resume (pollResumedTurn), on the case's clock. Before its i-th
 // evaluation, `steps[i]` (when there is one) moves the relay or the stream; the evaluation then reads the
 // table app.js painted. Once the steps are spent the transport reconnects on its own clock. app.js's
-// 2.5 s poll runs whenever the clock passes it (every 25 evaluations).
+// 2.5 s poll runs whenever the clock passes it (every 25 evaluations). pollResumedTurn takes a failed
+// evaluation as one more try, so a step that fails is kept and thrown once the poll is over.
 async function pollAfterResume(app, clock, steps) {
   const seen = [];
-  let index = 0;
-  const result = await pollResumedTurn({
-    now: clock.now, sleep: clock.sleep,
-    evaluate: async (expression) => {
-      await app.settled(); app.tick(); await app.settled();
-      const step = steps[index++];
-      if (index >= steps.length) app.automatic();
-      await step?.();
-      await app.settled();
-      const answer = run(expression, app.table.document, clock.now);
-      seen.push({ answer, ticks: app.ticks });
-      return answer;
-    },
-  });
+  let index = 0, failedStep = null, result = null, pollError = null;
+  try {
+    result = await pollResumedTurn({
+      now: clock.now, sleep: clock.sleep,
+      evaluate: async (expression) => {
+        await app.settled(); app.tick(); await app.settled();
+        const step = steps[index++];
+        if (index >= steps.length) app.automatic();
+        try { await step?.(); } catch (error) { failedStep ??= error; }
+        await app.settled();
+        const answer = run(expression, app.table.document, clock.now);
+        seen.push({ answer, ticks: app.ticks });
+        return answer;
+      },
+    });
+  } catch (error) { pollError = error; }
+  if (failedStep) throw failedStep;
+  if (pollError) throw pollError;
   return { answers: seen.map(({ answer }) => answer), seen, result };
+}
+
+// The relay's answer to an action, as it decided it when the request arrived. While `holdAnswers` is
+// set the answer is held on its way to the table until `releaseAnswers`.
+async function answered(relay, answer) {
+  if (!relay.holdAnswers) return answer;
+  const arrival = deferred();
+  relay.answers.push(arrival);
+  await arrival.promise;
+  return answer;
+}
+// The held answers reach the table; later answers are no longer held. False when none was held.
+async function releaseAnswers(app, relay) {
+  relay.holdAnswers = false;
+  const held = relay.answers.splice(0);
+  for (const arrival of held) arrival.resolve();
+  await app.settled();
+  return held.length > 0;
 }
 
 // While the loop is down the transport tries again on its back-off, and the app server refuses each
@@ -531,7 +558,8 @@ async function refusedAttempt(app, relay, where) {
 // holds the same decision with no receipt, and accepts the retry.
 async function refusedFold() {
   const clock = fakeClock();
-  const relay = { up: true, held: snapshotOf(FOLD, 1), receipt: null, gate: null, failNextRead: false, streamRefusal: null, detachedReads: 0 };
+  const relay = { up: true, held: snapshotOf(FOLD, 1), receipt: null, gate: null, failNextRead: false, streamRefusal: null, detachedReads: 0,
+    holdAnswers: false, answers: [] };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
@@ -540,7 +568,7 @@ async function refusedFold() {
       if (relay.gate) await relay.gate;
       // app-server.js:684-689 refuses an action while the loop is down; the resumed relay accepts it.
       if (!relay.up) return reply(409, { ok: false, code: 'GAME_PAUSED' });
-      relay.receipt = JSON.parse(body).requestId; return reply(200, { ok: true });
+      relay.receipt = JSON.parse(body).requestId; return answered(relay, reply(200, { ok: true }));
     }
     if (!relay.up) return reply(503, { code: 'SESSION_UNAVAILABLE' });
     if (endpoint.startsWith('events?')) return serve(endpoint, signal);
@@ -575,7 +603,7 @@ async function refusedFold() {
 async function lostFold() {
   const clock = fakeClock();
   const relay = { mode: 'up', held: snapshotOf(FOLD, 1), receipt: null, applyAfterStatus: false, hold: null, failNextRead: false,
-    streamRefusal: null, detachedReads: 0 };
+    streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [] };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
@@ -586,7 +614,7 @@ async function lostFold() {
       if (relay.receipt === null) { relay.receipt = request.requestId; relay.mode = 'down'; throw new TypeError('fetch failed'); }
       // server/action-receipts.js: the same request's idempotent 200 while the relay holds its decision;
       // STALE_DECISION when it holds another decision or none.
-      return relay.held.view.legal?.decisionId === request.decisionId ? reply(200, { ok: true }) : reply(409, { ok: false, code: 'STALE_DECISION' });
+      return answered(relay, relay.held.view.legal?.decisionId === request.decisionId ? reply(200, { ok: true }) : reply(409, { ok: false, code: 'STALE_DECISION' }));
     }
     if (relay.mode === 'down') return reply(503, { code: 'SESSION_UNAVAILABLE' });
     if (relay.mode === '503') return reply(503, { code: 'RELAY_UNAVAILABLE' });
@@ -664,7 +692,7 @@ for (const order of ['reconnect', 'retry', 'retry, then the next decision']) {
     () => pathOne(order));
 }
 
-// Path 3 in seven orders of the table's reconnect (the transport's next attempt and app.js's onopen), the
+// Path 3 in nine orders of the table's reconnect (the transport's next attempt and app.js's onopen), the
 // loop applying the fold, and the poll's press of the retry:
 //   - 'reconnect in the 503': onopen's snapshot read sees the fold's decision; the loop then applies the
 //     fold, and connect()'s own read meets the app server's 503 while the engine replaces state.json
@@ -689,6 +717,10 @@ for (const order of ['reconnect', 'retry', 'retry, then the next decision']) {
 //     on the disconnected table and reads nothing, and the transport's own timer makes the next attempt,
 //     whose stream attaches and whose read opens the next decision.
 //   - 'retry, then the next decision': as 'retry', but onopen's read finds the next decision.
+//   - 'retry, answered after the reconnect': the poll presses the retry on the disconnected table, and the
+//     relay's STALE_DECISION is still on its way when the stream reconnects: onopen's reads run while the
+//     controller is sending, find the view with no host decision, and connect the table. The answer then
+//     arrives, and the next decision opens.
 //   - 'reconnect after the fold applied': onopen's read finds the view with no host decision; the table
 //     drops the fold's request and offers no retry, and the next decision opens.
 //   - 'reconnect before the fold applied': onopen's reads find the fold accepted; input stays shut with no
@@ -728,12 +760,16 @@ async function pathThree(order) {
       expected: ['retry', 'waiting: disconnected', 'waiting', 'open'] },
     'retry, then a refused stream request': { steps: [null, null, failedAttempt('stream')] },
     'retry, then a failed opening read': { steps: [null, null, failedAttempt('read')] },
+    'retry, answered after the reconnect': { hold: true,
+      steps: [null, reconnect, async () => assert.equal(await releaseAnswers(app, relay), true, 'the retry\'s answer was held'), nextDecision],
+      expected: ['retry', 'waiting', 'waiting', 'open'] },
     'retry, then the next decision': { steps: [null, null, () => { staleShown(); nextDecision(); return reconnect(); }],
       expected: ['retry', 'waiting: disconnected', 'open'] },
     'reconnect after the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     'reconnect before the fold applied': { steps: [null, applied, nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
-  const { steps, expected } = plans[order];
+  const { steps, expected, hold = false } = plans[order];
+  relay.holdAnswers = hold;
   const retried = !order.startsWith('reconnect after') && !order.startsWith('reconnect before');
   if (order.startsWith('reconnect in the 503')) {
     relay.applyAfterStatus = true;
@@ -785,6 +821,7 @@ async function pathThree(order) {
   app.close();
 }
 for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
+  'retry, answered after the reconnect',
   'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied']) {
   test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
 }
@@ -807,12 +844,20 @@ for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 
 //   N  the relay commits the host's next decision (path 3 after A; path 1 after the retry reached it).
 //   D  the relay broadcasts the next committed publication to the attached stream (one the attach did
 //      not already send).
+//   P  the relay's answer to the poll's retry reaches the table. In a run with P the relay takes the retry
+//      when it arrives, as in every run, but its answer is held on the way until P; in a run without P
+//      it arrives before the next event. (After some evaluation: the poll presses the retry. A run whose
+//      P comes before any retry was sent repeats the same run without P, and is skipped.)
 // A run is one order of these, cut into the stretches between the poll's evaluations: before each
 // event there is no evaluation or one (a second in a row reads the same table, since an evaluation
 // presses at most one offered retry and that retry is answered before the next evaluation). After the
 // last event the poll goes on as pollResumedTurn runs it, and the transport reconnects on its own clock.
-// Bounds: every read and POST settles before the next event (the order in which a read is still pending
-// when the next decision arrives is the named 'reconnect in the 503, overtaken' case); the relay's
+// Bounds: every read settles before the next event (the order in which a read is still pending when the
+// next decision arrives is the named 'reconnect in the 503, overtaken' case), and so does every POST but
+// the retry's in a run with P. A run with P has, after the first evaluation, an evaluation before every
+// event but P (before P there is one or none): by then the poll has pressed the one retry it presses,
+// so a later evaluation only reads the table; the runs without P place those evaluations every way,
+// and the runs with P place the answer every way; the relay's
 // stream ends once (before resume); one attempt at most fails after resume (S or F: a second failure
 // repeats the same handlers and only lengthens the back-off). An event fires the transport's back-off
 // timer at once, not at its time; the runs of app.js's 2.5 s poll this skips fall while the table is
@@ -844,17 +889,31 @@ function* appOrders(path) {
       yield* walk(after, letters + letter);
     }
   };
-  for (const letters of walk({ attached: false, failed: false, applied: false, next: false, queued: 0 }, '')) {
-    // Bit i set: an evaluation comes right before the i-th event.
-    for (let mask = 0; mask < 2 ** letters.length; mask += 1) {
-      const stretches = [[]];
-      [...letters].forEach((letter, i) => { if (mask & (1 << i)) stretches.push([]); stretches.at(-1).push(letter); });
-      // Path 1: the loop takes the fold only from the retry, which an evaluation presses.
-      if (path === 1 && stretches[0].includes('N')) continue;
-      yield stretches;
+  for (const base of walk({ attached: false, failed: false, applied: false, next: false, queued: 0 }, '')) {
+    // The order without P, then with P in each place.
+    const orders = [base];
+    for (let at = 0; at <= base.length; at += 1) orders.push(base.slice(0, at) + 'P' + base.slice(at));
+    for (const letters of orders) {
+      // Bit i set: an evaluation comes right before the i-th event.
+      for (let mask = 0; mask < 2 ** letters.length; mask += 1) {
+        const stretches = [[]];
+        [...letters].forEach((letter, i) => { if (mask & (1 << i)) stretches.push([]); stretches.at(-1).push(letter); });
+        // Path 1: the loop takes the fold only from the retry, which an evaluation presses; no retry is
+        // sent before the first evaluation.
+        if (path === 1 && stretches[0].includes('N')) continue;
+        const at = letters.indexOf('P');
+        if (at >= 0) {
+          if (stretches[0].includes('P')) continue;
+          // A run with P: after the first evaluation, every event but P has an evaluation before it.
+          const first = Math.log2(mask & -mask);
+          if ([...letters].some((letter, i) => i > first && i !== at && !(mask & (1 << i)))) continue;
+        }
+        yield stretches;
+      }
     }
   }
 }
+class RepeatedRun extends Error {}
 async function runAppOrder(path, stretches) {
   const { clock, relay, app } = path === 1 ? await refusedFold() : await lostFold();
   const events = {
@@ -865,7 +924,10 @@ async function runAppOrder(path, stretches) {
     A: () => { relay.held = snapshotOf(null, 2); app.commit(relay.held); },
     N: () => { relay.held = snapshotOf(NEXT, path === 1 ? 2 : 3); app.commit(relay.held); },
     D: () => app.broadcast(1),
+    // A P before any retry was sent: this run repeats the run without P from here on.
+    P: async () => { if (!await releaseAnswers(app, relay)) throw new RepeatedRun(); },
   };
+  relay.holdAnswers = stretches.some((stretch) => stretch.includes('P'));
   const steps = stretches.map((stretch) => async () => { for (const letter of stretch) { await events[letter](); await app.settled(); } });
   try {
     const { result } = await pollAfterResume(app, clock, steps);
@@ -880,14 +942,16 @@ async function runAppOrder(path, stretches) {
 }
 test('#383 app orders: every order of the events after resume, through app.js and its event stream, opens the next decision and only it', { timeout: 60000 }, async (t) => {
   for (const path of [1, 3]) {
-    let runs = 0;
+    let runs = 0, repeated = 0;
     const failures = [];
     for (const stretches of appOrders(path)) {
       runs += 1;
       const label = stretches.map((stretch) => stretch.join('')).join(' E ');
-      try { await runAppOrder(path, stretches); } catch (error) { failures.push(`${label}: ${String(error?.message).split('\n')[0]}`); }
+      try { await runAppOrder(path, stretches); } catch (error) {
+        if (error instanceof RepeatedRun) repeated += 1; else failures.push(`${label}: ${String(error?.message).split('\n')[0]}`);
+      }
     }
-    t.diagnostic(`path ${path}: ${runs} runs, ${failures.length} failures`);
+    t.diagnostic(`path ${path}: ${runs} runs (${repeated} skipped as repeats), ${failures.length} failures`);
     assert.deepEqual(failures.slice(0, 5), [], `path ${path}: ${failures.length} of ${runs} runs failed`);
   }
 });

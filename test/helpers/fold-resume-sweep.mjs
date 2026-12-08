@@ -51,7 +51,12 @@
 //               back), or after it (the app server refusing onopen's snapshot read; the stream then
 //               opens again)
 //   OPEN        the stream reopening: onopen starts its snapshot read (app.js getSnapshot, which also
-//               reads the action status before it returns); views published from here on are queued
+//               reads the action status before it returns); views published from here on are queued.
+//               The relay's attach also replays the publications committed before OPEN that the table
+//               has not had (server/server.js sendCommitted); this queue leaves that backlog out, so a
+//               view committed before OPEN reaches the table here only through a read. `#383 app
+//               orders` (test/lobby-engine-fault.test.js) runs that replay through app.js and
+//               app-transport.js.
 //   C:<view>    connect() on the view that read returned: the relay's view at some moment since OPEN.
 //               The table is booted when the read connect() starts has settled; only then does it read
 //               the stream or poll.
