@@ -707,9 +707,9 @@ function validateParent(ctx, identity) {
   return actual;
 }
 // #384: the service's parsed answer to a parent attach — null for an attach (200, `ok: true`), the code to fail with
-// otherwise. Only the service's explicit refusal of the parent (409 PARENT_IDENTITY_MISMATCH) is a mismatch: where its
-// loop lock carries the evidence line (#256), the game loop reads that as a service from before that lock and says to
-// stop it; otherwise it reports the mismatch as it is. Any other parsed answer — the
+// otherwise. Only the service's explicit refusal of the parent (409 PARENT_IDENTITY_MISMATCH) is a mismatch: where the
+// game loop can read and parse its loop lock's evidence line (#256), it reads that as a service from before that lock
+// and says to stop it; otherwise it reports the mismatch as it is. Any other parsed answer — the
 // child's own read refused (500 STUDY_DESCRIPTOR_CORRUPT), 500 ERROR, 401, 409 LOCKED, a body that is JSON null or a
 // primitive — is a study failure. Never throws, whatever the body.
 const isObject = (value) => value !== null && typeof value === 'object';
@@ -728,7 +728,7 @@ async function attachParent(ctx, value, identity, deadline) {
   while (platformNow() < deadline) {
     // A parsed refusal is final (#384): classified outside the try, it is neither sent again nor followed by another
     // read of the parent. A request that got no parsed answer, and the check of the parent after a 200, go through
-    // main's catch — which reads the parent again and, after a transport failure, sends the request again.
+    // main's catch (`attachFailedOnce`), whose rule decides whether the request is sent again.
     let response = null;
     try {
       response = await httpJson(value, '/internal/parent-attach', { control: true, body: identity, deadline });
