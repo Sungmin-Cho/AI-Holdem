@@ -229,8 +229,9 @@ test('Gate A: publisher termination 미확인은 FINALIZATION_ABORTED이고 miss
 });
 
 // #384: the lock holder check can fail to read the publish lock's pid file (EIO, too many open files, a sharing
-// violation that outlasts its wait). That is the designed abort, as the locked steps around it are — not an internal
-// error the game loop rethrows — and nothing is sealed.
+// violation outside Windows — on Windows one that outlasts its wait answers held instead, the lock_held abort). Its
+// throw is the designed abort, as the locked steps around it are — not an internal error the game loop rethrows — and
+// nothing is sealed.
 test('#384: a lock holder check that throws aborts the cutoff as designed (FINALIZATION_ABORTED, reason the error code), sealing nothing', async (t) => {
   // Whatever the check throws: an I/O error, too many open files, a sharing violation outside Windows, an error with no
   // code (its message is the reason).

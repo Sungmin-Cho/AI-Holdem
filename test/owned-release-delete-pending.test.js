@@ -1196,6 +1196,8 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   const cases = [
     // [label, read, counted alive, still registered]
     ['refused', () => { throw refused; }, false, true],
+    ['refused, a name pending deletion', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' }); }, false, true],
+    ['refused, access denied', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EACCES' }); }, false, true],
     // A read that throws without a file-system code (the lock directory's identity disagreeing) observes nothing too.
     ['refused without an fs code', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }); }, false, true],
     ['alive', () => ({ ...PARENT, status: 'alive' }), true, true],
@@ -1208,11 +1210,19 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
     ['another pid file', () => ({ ...PARENT, pidStat: { dev: 1n, ino: 9n }, status: 'alive' }), false, false],
     ['another start time', () => ({ ...PARENT, startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', status: 'alive' }), false, false],
   ];
-  const seen = cases.map(([label, read]) => {
-    const parents = new Map([['4242:x', PARENT]]);
-    return [label, checkParents(parents, read), parents.has('4242:x')];
-  });
+  // A checkpoint without the test option says nothing on its stderr, whatever its reads met.
+  const written = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = function captured(chunk) { written.push(String(chunk)); return true; };
+  let seen;
+  try {
+    seen = cases.map(([label, read]) => {
+      const parents = new Map([['4242:x', PARENT]]);
+      return [label, checkParents(parents, read), parents.has('4242:x')];
+    });
+  } finally { process.stderr.write = realWrite; }
   assert.deepEqual(seen, cases.map(([label, , alive, kept]) => [label, alive, kept]));
+  assert.deepEqual(written, [], 'a checkpoint without the test option wrote on its stderr');
   // Two parents: one refused, one alive — the checkpoint counts the live one and keeps both.
   const parents = new Map([['a', PARENT], ['b', { ...PARENT, pid: 4243 }]]);
   let reads = 0;
@@ -1375,6 +1385,9 @@ test('#384: a parent attach is a mismatch only when the service says so; another
   const answers = [
     [{ status: 200, body: { ok: true } }, null],
     [{ status: 409, body: { ok: false, code: 'PARENT_IDENTITY_MISMATCH' } }, 'PARENT_IDENTITY_MISMATCH'],
+    // The status and the code decide; the body's other fields do not.
+    [{ status: 409, body: { code: 'PARENT_IDENTITY_MISMATCH' } }, 'PARENT_IDENTITY_MISMATCH'],
+    [{ status: 409, body: { ok: true, code: 'PARENT_IDENTITY_MISMATCH' } }, 'PARENT_IDENTITY_MISMATCH'],
     [{ status: 500, body: { ok: false, code: 'STUDY_DESCRIPTOR_CORRUPT' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 500, body: { ok: false, code: 'ERROR' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 401, body: { ok: false, code: 'UNAUTHORIZED' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
@@ -1541,6 +1554,21 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
     starts.push(platformNow()); clock += 40; last = busy(); throw last;
   }, 300, { platform: 'win32' }), { now: () => clock }), (error) => error === last);
   assert.deepEqual(starts, [0, 40, 80, 120, 160, 200, 240, 280]);
+  // Refused for longer than the bound, with the caller's budget far from spent: read again for as long as a name
+  // pending deletion is (PENDING_READ_WAIT_MS from the first refusal, on a clock each read moves on 500 ms), then the
+  // last refusal itself is thrown, though the handle is let go soon after.
+  for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
+    let at = 0, refusal = null;
+    const begun = [];
+    const outcome = await withPlatformDeadline(600_000, () => readSettled(() => {
+      begun.push(at);
+      at += 500;
+      if (begun.at(-1) >= 5000) return 'read';
+      refusal = make();
+      throw refusal;
+    }, 600_000, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
+    assert.deepEqual([outcome === refusal, begun], [true, [0, 500, 1000, 1500, 2000, 2500, 3000, 3500, 4000]], refusal?.fsCode);
+  }
   calls = 0;
   let thrown = null;
   await assert.rejects(readSettled(() => { calls += 1; thrown = busy(); throw thrown; }, deadline, { platform: 'linux' }), (error) => error === thrown);

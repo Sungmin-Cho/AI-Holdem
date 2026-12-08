@@ -1811,6 +1811,8 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     // [label, platform, where, code, expected]
     ['judging EBUSY', 'win32', 'judge', 'EBUSY', 'LOCKED'],
     ['judging EPERM', 'win32', 'judge', 'EPERM', 'LOCKED'],
+    // The record opens, and its read is refused (a byte-range lock).
+    ['judging EBUSY at the read', 'win32', 'judge-read', 'EBUSY', 'LOCKED'],
     // The very first judging read, the lookup of the lock's directory (a stat): deferred and thrown as any other.
     ['the first lookup EPERM', 'win32', 'present', 'EPERM', 'LOCKED'],
     ['the first lookup EBUSY', 'win32', 'present', 'EBUSY', 'LOCKED'],
@@ -1829,16 +1831,18 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     deadLockAt(store);
     let entered = 0, refusals = 0;
     const lockHooks = { platform };
-    if (where === 'judge' || where === 'present') {
+    if (where === 'judge' || where === 'judge-read' || where === 'present') {
       const at = where === 'present' ? 'present' : 'decided';
-      lockHooks.judgeRead = (stage) => { if (stage === at) { refusals += 1; throw refused(code, at === 'present' ? 'stat' : 'open'); } };
+      const syscall = where === 'present' ? 'stat' : where === 'judge-read' ? 'read' : 'open';
+      lockHooks.judgeRead = (stage) => { if (stage === at) { refusals += 1; throw refused(code, syscall); } };
     }
     else if (where === 'reclaim') lockHooks.beforeRmdir = () => { refusals += 1; throw refused(code); };
     else lockHooks.beforeRmdir = (dir) => { refusals += 1; fs.writeFileSync(path.join(dir, 'not-the-lock'), ''); };
     const outcome = await labGate(store, { lockHooks, entered: () => { entered += 1; } }).then(() => 'entered', (error) => error.code);
-    const pidKept = where === 'judge' ? fs.readFileSync(path.join(training(store, 'drill.lock.d'), 'pid'), 'utf8') === '4194300' : null;
+    const judged = where === 'judge' || where === 'judge-read';
+    const pidKept = judged ? fs.readFileSync(path.join(training(store, 'drill.lock.d'), 'pid'), 'utf8') === '4194300' : null;
     seen.push([label, outcome, entered, refusals, pidKept]);
-    wanted.push([label, expected, 0, 1, where === 'judge' ? true : null]);
+    wanted.push([label, expected, 0, 1, judged ? true : null]);
   }
   assert.deepEqual(seen, wanted);
   // One error object thrown by a judging read of one call, and again by a reclaim step of the next: only the first
