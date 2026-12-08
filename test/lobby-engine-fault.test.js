@@ -107,7 +107,31 @@ test('#383 control: an unguarded write in the same window (the journey before #3
   assert.ok(Array.isArray(after.seats) && after.seats.length === 3, 'the step saved the state it read before the damage');
 });
 
-test('#383 the engine damage checks the loop inside the mutex and writes nothing when the check fails', { timeout: 30000 }, () => {
+// The engine may finish a release later when Windows refuses the pid file's deletion for a moment
+// (engine/state.js releaseMutex); the lock directory is gone once that has run.
+async function mutexReleased(dir) {
+  const lock = path.join(dir, '.mutex');
+  for (const deadline = Date.now() + 30000; fs.existsSync(lock) && Date.now() < deadline;) await new Promise((resolve) => setTimeout(resolve, 50));
+  return !fs.existsSync(lock);
+}
+
+test('#383 the engine damage is written before the one mutex acquisition that guards it is released', { timeout: 60000 }, async () => {
+  const dir = createOwnedTempDir('lobby-fault-held');
+  cli(dir, ['init', '--ai', '2']);
+  const installs = [], releases = [];
+  const hooks = {
+    beforeInstall: () => { installs.push(readEngine(dir).seats === null); },
+    // The release removes this acquisition's pid file first: the damage must be on disk by then.
+    unlinkPid: (file) => { releases.push(readEngine(dir).seats === null); fs.unlinkSync(file); },
+  };
+  damageEngineState(dir, { mutex: { hooks } });
+  assert.deepEqual(installs, [false], 'one acquisition, made before the damage');
+  assert.ok(releases.length > 0 && releases.every(Boolean), `the damage was written before that acquisition's release: ${JSON.stringify(releases)}`);
+  assert.equal(readEngine(dir).seats, null);
+  assert.equal(await mutexReleased(dir), true, 'the mutex is released');
+});
+
+test('#383 the engine damage checks the loop inside the mutex and writes nothing when the check fails', { timeout: 60000 }, async () => {
   const dir = createOwnedTempDir('lobby-fault-check');
   cli(dir, ['init', '--ai', '2']);
   const untouched = fs.readFileSync(path.join(dir, 'state.json'));
@@ -120,7 +144,7 @@ test('#383 the engine damage checks the loop inside the mutex and writes nothing
   } }), /not playing/);
   assert.deepEqual(held, { owner: String(process.pid), current: true });
   assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), untouched);
-  assert.equal(fs.existsSync(path.join(dir, '.mutex')), false, 'the mutex is released');
+  assert.equal(await mutexReleased(dir), true, 'the mutex is released');
 });
 
 // A table frame for the poll's browser expression. The expression reads only these elements.

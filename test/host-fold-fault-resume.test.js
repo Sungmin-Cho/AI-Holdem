@@ -17,11 +17,11 @@ import { damageEngineState } from './browser/lobby-engine-fault.mjs';
 
 const WINDOWS = process.platform === 'win32';
 // A command (start, resume) may launch the study service and a relay, each on its own budget
-// (tools/study-service.js). A loop failure may first recover the relay (its own startup budget)
-// and then read the engine (its own allowance), and then clean up. Give each of these the larger
-// budget; other waits are for one loop step.
-const COMMAND_MS = WINDOWS ? 300000 : 150000;
-const WAIT_MS = WINDOWS ? 120000 : 30000;
+// (tools/study-service.js), and a loop failure may first recover the relay and then read the
+// engine: COMMAND_MS. Every other wait is for the loop to run engine steps (each with its own
+// 60 s allowance) and publish them: WAIT_MS. These bound a stall; the tests take seconds.
+const COMMAND_MS = WINDOWS ? 300000 : 180000;
+const WAIT_MS = WINDOWS ? 300000 : 120000;
 const TIMEOUT = 3 * COMMAND_MS + 6 * WAIT_MS;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
