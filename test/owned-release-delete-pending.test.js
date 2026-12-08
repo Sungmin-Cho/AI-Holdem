@@ -1399,6 +1399,27 @@ test('#384: a parent attach is a mismatch only when the service says so; another
   assert.deepEqual(answers.map(([answer]) => attachAnswer(answer)), answers.map(([, code]) => code));
 });
 
+// #384: a request with no parsed answer keeps main's rule (#256): it is sent again only after a transport failure, and
+// only while the parent's lock, read again, names the same live process — pid and start time both.
+test('#384: a lost parent attach is sent again only while the parent reads as the very same live process', async () => {
+  const { resendsAttach } = await service();
+  assert.equal(typeof resendsAttach, 'function', 'tools/study-service.js exports resendsAttach');
+  const identity = { pid: 4242, startTime: 'utc-v1:2026-12-09T00:00:00.000Z' };
+  const same = { ...identity, status: 'alive' };
+  const lost = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) });
+  const rows = [
+    ['the same live parent', lost, same, true],
+    ['another start time under the same pid', lost, { ...same, startTime: 'utc-v1:2026-12-09T00:00:01.000Z' }, false],
+    ['another pid', lost, { ...same, pid: 4243 }, false],
+    ['a dead parent', lost, { ...same, status: 'dead' }, false],
+    ['an unknown parent', lost, { ...same, status: 'unknown' }, false],
+    ['no lock', lost, null, false],
+    ['not a transport failure', Object.assign(new Error('refused'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }), same, false],
+  ];
+  assert.deepEqual(rows.map(([label, error, after]) => [label, resendsAttach(error, after, identity)]),
+    rows.map(([label, , , expected]) => [label, expected]));
+});
+
 // A lock held by a live process other than this one, until `stop()`: the child takes it, says so, and lets it go when
 // its stdin ends.
 async function liveOwnedLock(dir, name) {

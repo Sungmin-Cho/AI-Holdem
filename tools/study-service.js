@@ -750,15 +750,18 @@ async function attachParent(ctx, value, identity, deadline) {
   }
   fail();
 }
+// main's rule (#256), unchanged: a request with no parsed answer is sent again only after a transport failure, and only
+// while the parent's lock, read again (`after`), names the same live process — the same pid and the same start time.
+export function resendsAttach(error, after, identity) {
+  return isStudyTransportFailure(error) && after?.status === 'alive'
+    && after.pid === identity.pid && after.startTime === identity.startTime;
+}
 // main's catch (#256): a mismatch is thrown as it is; any other failure reads the parent again and returns (to send
-// the request again) only when it was a transport failure and the parent still reads as the same live one.
+// the request again) only when `resendsAttach` says so.
 async function attachFailedOnce(ctx, identity, deadline, error) {
   if (error?.code === 'PARENT_IDENTITY_MISMATCH') throw error;
   const after = await readSettled(() => readLock(ctx, true), deadline);
-  if (!isStudyTransportFailure(error) || after?.status !== 'alive'
-    || after.pid !== identity.pid || after.startTime !== identity.startTime) {
-    fail('STUDY_DESCRIPTOR_CORRUPT', transportDetail(error));
-  }
+  if (!resendsAttach(error, after, identity)) fail('STUDY_DESCRIPTOR_CORRUPT', transportDetail(error));
 }
 function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
