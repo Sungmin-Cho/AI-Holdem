@@ -635,6 +635,12 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js)
 //   m81 app.js's onmessage drops a frame of a later hand after the first opening
 //       (test/lobby-engine-fault.test.js)
+//   m82 app.js's onmessage drops a frame that carries events after the first opening
+//       (test/lobby-engine-fault.test.js)
+//   m83 app.js's onopen returns after connect() when the controller is 'paused'
+//       (test/lobby-engine-fault.test.js)
+//   m84 app.js's getStatus marks the table disconnected on an 'accepted' receipt
+//       (test/lobby-engine-fault.test.js)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
