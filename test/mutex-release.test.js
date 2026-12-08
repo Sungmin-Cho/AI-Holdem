@@ -1232,6 +1232,29 @@ test('#385: every waiting wrapper ends at the monotonic cap with its wall clock 
   assert.deepEqual(seen, wanted);
 });
 
+// #385: with no hooks.monotonic the cap is on the process's own monotonic clock. A wall clock set back an hour within
+// the first round of an acquire that tries once leaves its deadline ahead; the real monotonic time already spent ends
+// it at once, without a wait.
+test('#385: by default the cap is on the real monotonic clock: a wall clock set back does not make a single try wait', async (t) => {
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  const root = createOwnedTempDir('holdem-mutex-clock');
+  fs.mkdirSync(path.join(root, NAME));
+  fs.writeFileSync(path.join(root, NAME, 'pid'), String(sleeper.pid));
+  const realNow = Date.now;
+  let back = 0, waits = 0;
+  const now = t.mock.method(Date, 'now', () => realNow() - back);
+  const hooks = {
+    judgeRead: (at) => { if (at === 'present') back = HOUR; },
+    sleep: () => { waits += 1; throw new Error('waited'); },
+  };
+  let outcome;
+  try {
+    outcome = await withNamedLock(root, NAME, () => 'entered', { hooks, timeoutMs: 0 }).then(() => 'entered', (error) => error.code ?? error.message);
+  } finally { now.mock.restore(); }
+  assert.deepEqual([outcome, waits, back, fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8')], ['LOCKED', 0, HOUR, String(sleeper.pid)]);
+});
+
 // A wait that ends: what the promise settles to, or an error once `ms` have passed.
 function within(promise, ms, what) {
   let timer;
@@ -1367,7 +1390,9 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   // its pid file and then meets the pin at its rmdir. The reclaim's own steps are recorded up to its entry (its
   // release after the critical section is not compared), the owner's separately; an entered attempt says whose pid
   // the lock held inside it.
-  const attempt = async (root, alive, { refusePin = false, release = false } = {}) => {
+  // `byProcessTable`: no hooks.alive — the engine's own look at the process table (`process.kill(pid, 0)`) is what
+  // answers, the owner's pid running only once the pin is in place.
+  const attempt = async (root, alive, { refusePin = false, release = false, byProcessTable = false } = {}) => {
     const dir = path.join(root, NAME);
     const asked = [], touched = [], owner = [];
     let linked = false, owning = false, atEntry = null;
@@ -1391,7 +1416,14 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
       }
       return realUnlink.call(this, file, ...rest);
     });
-    const hooks = {
+    const realKill = process.kill;
+    const kill = byProcessTable ? t.mock.method(process, 'kill', function killSeen(pid, signal, ...rest) {
+      if (pid !== DEAD_PID || signal !== 0) return realKill.call(this, pid, signal, ...rest);
+      if (linked) asked.push([pid, linked, listing(dir).length]);
+      if (alive && linked) return true;
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill' });
+    }) : null;
+    const hooks = byProcessTable ? { afterLink: () => { linked = true; } } : {
       afterLink: () => { linked = true; },
       alive: (pid) => {
         asked.push([pid, linked, listing(dir).length]);
@@ -1412,6 +1444,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     } finally {
       rmdir.mock.restore();
       unlink.mock.restore();
+      kill?.mock.restore();
     }
   };
   const looked = [[DEAD_PID, true, 2]];
@@ -1438,6 +1471,17 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     const installer = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
     assert.deepEqual([backedOff, left, installer, absent(dir)],
       [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)], String(process.pid), true]);
+  });
+  // The same with no hooks.alive: the reclaim looks at the process table itself.
+  await t.test('the owner keeps its lock, its pid running in the process table', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    const dir = path.join(root, NAME);
+    const backedOff = await attempt(root, true, { byProcessTable: true });
+    const left = [listing(dir), record(dir)];
+    if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
+    if (!absent(dir)) fs.rmdirSync(dir);
+    assert.deepEqual([backedOff, left], [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)]]);
   });
   // Or another reclaimer finds the owner dead after all, and takes the lock as main does.
   await t.test('another reclaimer finds the owner dead after all', async () => {
@@ -1508,6 +1552,12 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
   assert.deepEqual(await run(deadLock, {}), ['entered', [DEAD_PID], true], 'still dead');
   assert.deepEqual(await run(aged(''), {}), ['entered', [], true], 'an empty record');
   assert.deepEqual(await run(aged('not-a-pid'), {}), ['entered', [], true], 'a malformed record');
+  // A two-line record (a start time after the pid) is judged by its own rule, never re-checked: its dead pid reclaims.
+  const twoLines = (root) => {
+    deadLock(root);
+    fs.writeFileSync(path.join(root, NAME, 'pid'), `${DEAD_PID}\nThu Jan  1 00:00:00 1970`);
+  };
+  assert.deepEqual(await run(twoLines, {}), ['entered', [], true], 'a two-line record');
   assert.deepEqual(await run(deadLock, { link: () => { throw coded('ENOTSUP'); } }), ['entered', [], true], 'the fallback without a link');
   const root = createOwnedTempDir('holdem-mutex-recheck');
   deadLock(root);

@@ -493,15 +493,18 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // reclaim name left like any other, and waiters treat it as they treat those (#347): what they do with it once the
 // owner has let go — back off, remove it, fail on a refused removal — is main's, unchanged here. Otherwise the reclaim
 // takes main's steps (`rmdirReclaimed`), their errors and waits included, though the owner's pid file is still there:
-// the pid file left in place can be pinned by another reclaimer meanwhile; on Windows a sweep refused while the owner
-// holds its lock is thrown (main throws it for a dead owner's lock in the same state), and the owner's pid file pending
-// deletion is waited for (#265 A) where main's unlink of it would fail EPERM at once.
+// the pid file left in place can be pinned by another reclaimer meanwhile; a sweep refused while the owner holds its
+// lock — its listing or an unlink: a Windows sharing violation, a permission, an I/O error — is thrown (main throws it
+// for a dead owner's lock in the same state); its sweep by name can, as main's (#347), remove the pin of a new
+// reclaimer handed a dead one's pid and suffix (#388); and on Windows the owner's pid file pending deletion is waited
+// for (#265 A) where main's unlink of it would fail EPERM at once.
 //
 // Returns true when the reclaim is to go on to its rmdir (`rmdirReclaimed`, whose non-recursive rmdir then decides):
 // the pid file judged stale was unlinked (or there was none) — for either caller — or, for the short mutex only (the
-// lifetime lock passes no re-check), the pinned record's pid is alive and the pin's unlink succeeded, the pid file left
-// in place (on Windows before Node 22 the pin's name can stay pending deletion while another program holds it, a lock
-// name `removeDeletedLockDir` waits for, bounded). False: the reclaim backs off this round.
+// lifetime lock passes no re-check), the pinned record's pid is alive and the pin's unlink succeeded (or the pin was
+// gone already), the pid file left in place (on Windows before Node 22 the pin's name can stay pending deletion while
+// another program holds it, a lock name `removeDeletedLockDir` waits for, bounded). False: the reclaim backs off this
+// round.
 function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
