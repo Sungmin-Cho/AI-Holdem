@@ -487,10 +487,9 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // verdict already made (the 6 s rule); the lifetime lock (whose record carries a start time) and the fallback without
 // a link are not re-checked. Costs, accepted: an unrelated process handed that pid between the judgement and this
 // look keeps the lock LOCKED for as long as it lives (as one handed it before the judgement already did); on Windows a
-// pin another program holds without delete sharing is left when its unlink fails — never thrown — and, once the owner
-// has let go, a waiter takes it for a live reclaimer's name and backs off (LOCKED) until this reclaimer exits. After
-// that it is a dead reclaimer's name, which a waiter sweeps (#347); while the other program still holds it, that
-// sweep's unlink is refused too and its acquire fails with that errno, as a dead reclaimer's held name does on main.
+// pin another program holds without delete sharing is left when its unlink fails — never thrown. It is then a
+// reclaim name left like any other, and waiters treat it as they treat those (#347): what they do with it once the
+// owner has let go — back off, remove it, fail on a refused removal — is main's, unchanged here.
 function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
@@ -876,10 +875,10 @@ function unlinkOwnPid(dir, mine, hooks, read) {
 // system, a link, an 8.3 name — is not taken back (#369), it is judged like any lock and finished by the timer.
 // A record the timer has parked (#385 (5), a stated boundary) ends with a take-back under its own key, with an acquire
 // under its own key that finds it no longer ours, with an install that meets it here by an identity that collides,
-// or with the process; meanwhile an acquire of the same lock under another spelling waits on this process's own live
-// pid until its deadline (LOCKED; on Windows the refused judging read of its last round, as #368 — fail-closed either
-// way). A caller mixes spellings in one process: training-control keys its
-// admission queue by the session's real path but takes the mutex under the spelling it was given.
+// or with the process; meanwhile an acquire of the same lock under another spelling judges it as any other acquire
+// judges a lock whose pid is alive — this process's own: it never enters (fail-closed) and ends as that acquire ends.
+// A caller mixes spellings in one process: training-control keys its admission queue by the session's real path but
+// takes the mutex under the spelling it was given.
 // The identity comparison is kept as it is, on the directory alone: where identities can collide (ReFS reports -1
 // for an id it cannot map, FAT, two volumes that share a serial), it can end the record of an unrelated left lock,
 // which then stays this process's own until it exits — a lock nobody can take, never one two can.
