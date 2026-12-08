@@ -531,7 +531,7 @@ test('#368: a waiter whose judgement of a dead owner\'s lock is refused by a sha
 
 test('#368: a judging read refused to the deadline fails the waiter with that EBUSY at its deadline and touches nothing; a waiter that tries once fails at once', async () => {
   for (const stage of ['present', 'decided', 'confirmed', 'asides']) {
-    for (const timeoutMs of [400, 0]) {
+    for (const timeoutMs of [400, 25, 0]) {
       const root = createOwnedTempDir('holdem-mutex-read-refused');
       const dir = path.join(root, NAME);
       // The asides listing is read only for a lock without a pid file: here an old one, holding a dead reclaimer's
@@ -547,11 +547,13 @@ test('#368: a judging read refused to the deadline fails the waiter with that EB
       let installs = 0;
       const started = performance.now();
       const [attempt, changes] = tracedAcquire(root, read, { timeoutMs, hooks: { beforeInstall: () => { installs += 1; } } });
-      assert.ok(performance.now() - started < 1000, `${stage} ${timeoutMs}: waited outside the traced waits`);
+      const took = performance.now() - started;
       await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY', `${stage} ${timeoutMs}: not the last round's refusal`);
+      assert.ok(took < 1000, `${stage} ${timeoutMs}: waited ${Math.round(took)} ms outside the traced waits`);
       assert.equal(installs, 0, `${stage}: an install was tried`);
       assert.deepEqual(changes, [], `${stage}: the lock was changed, if only for a while`);
-      const rounds = timeoutMs / 20 + 1; // the first round that ends at or past the deadline decides
+      // Full waits of retryMs; the first round that ends at or past the deadline decides (25 ms: rounds at 0, 20, 40).
+      const rounds = Math.ceil(timeoutMs / 20) + 1;
       assert.deepEqual(read.reads, traceOf(...Array(rounds).fill(ROUND_TO[stage])), `${stage} ${timeoutMs}: not one wait between rounds, each ended by its refusal`);
       assert.deepEqual(fs.readdirSync(dir).sort(), before, `${stage}: the lock was touched`);
       assert.deepEqual([...read.dirs], [dir], `${stage}: a judging read named another path`);
@@ -583,14 +585,16 @@ test('#368: a refused round after a lost install race leaves only the lock it lo
 });
 
 test('#368: a judging read refused past the deadline decides: the waiter does not take another round', async () => {
-  const root = createOwnedTempDir('holdem-mutex-read-refused');
-  deadLock(root);
-  const read = refusedRead('decided');
-  // The clock reaches the deadline while the first judging read is refused.
-  const judgeRead = (at, dir) => { if (at === 'decided') read.clock.now += 300; read.judgeRead(at, dir); };
-  const [attempt] = tracedAcquire(root, read, { timeoutMs: 300, hooks: { judgeRead } });
-  await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY');
-  assert.deepEqual(read.reads, ROUND_TO.decided);
+  for (const past of [300, 301]) {
+    const root = createOwnedTempDir('holdem-mutex-read-refused');
+    deadLock(root);
+    const read = refusedRead('decided');
+    // The clock reaches the deadline (or passes it) while the first judging read is refused.
+    const judgeRead = (at, dir) => { if (at === 'decided') read.clock.now += past; read.judgeRead(at, dir); };
+    const [attempt, changes] = tracedAcquire(root, read, { timeoutMs: 300, hooks: { judgeRead } });
+    await assert.rejects(attempt, (error) => error === read.last && error.code === 'EBUSY', `refused at ${past}`);
+    assert.deepEqual([read.reads, changes], [ROUND_TO.decided, []], `refused at ${past}`);
+  }
 });
 
 test('#368: a waiter refused until its deadline takes the lock when the round that ends past the deadline can judge it', async () => {
@@ -601,28 +605,21 @@ test('#368: a waiter refused until its deadline takes the lock when the round th
   for (const wake of [300, 301]) {
     const root = createOwnedTempDir('holdem-mutex-read-refused');
     deadLock(root);
-    const realNow = Date.now;
-    const base = realNow();
-    let clock = base;
-    const rounds = [];
-    let waits = 0;
+    const clock = { now: Date.now() };
+    const base = clock.now;
+    // The script only moves the clock forward: a schedule it does not expect fails at once, never spins.
+    const to = (at) => { assert.ok(base + at >= clock.now, `the clock would move back to ${at}`); clock.now = base + at; };
+    const trace = [];
+    let refused = 0, waits = 0;
     const judgeRead = (stage) => {
-      if (stage !== 'decided') return;
-      if (rounds.length === 1) clock = base + 299;
-      rounds.push(clock - base);
-      if (rounds.length < 3) throw refusal('EBUSY');
+      if (stage === 'decided' && refused === 1) to(299);
+      trace.push(`${stage} ${clock.now - base}`);
+      if (stage === 'decided' && refused < 2) { refused += 1; throw refusal('EBUSY'); }
     };
-    const sleep = () => { waits += 1; if (waits === 2) clock = base + wake; };
-    Date.now = () => clock;
-    let entered;
-    try {
-      // The acquire runs before the call returns: the fake clock is put back before anything else runs.
-      entered = withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 300, retryMs: 1 });
-    } finally {
-      Date.now = realNow;
-    }
+    const sleep = (ms) => { trace.push(`wait ${ms}`); if (++waits === 2) to(wake); };
+    const entered = onClock(clock, () => withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 300, retryMs: 1 }));
     assert.equal(await entered, String(process.pid), `woken at ${wake}`);
-    assert.deepEqual([rounds, waits], [[0, 299, wake], 2], `woken at ${wake}`);
+    assert.deepEqual(trace, ['present 0', 'decided 0', 'wait 1', 'present 0', 'decided 299', 'wait 1', `present ${wake}`, `decided ${wake}`, `confirmed ${wake}`], `woken at ${wake}`);
     assert.equal(absent(path.join(root, NAME)), true);
   }
 });
@@ -632,19 +629,11 @@ test('#368: a waiter refused in the confirming read judges the lock from the sta
   const dir = path.join(root, NAME);
   deadLock(root);
   const read = refusedRead('confirmed', 1);
-  const realNow = Date.now;
-  let clock = realNow();
   // While the waiter waits after the refused round, the lock is cleared and the clock reaches the deadline.
-  const sleep = () => { fs.rmSync(dir, { recursive: true }); clock += 300; };
-  Date.now = () => clock;
-  let entered;
-  try {
-    entered = withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead: read.judgeRead, sleep }, timeoutMs: 300, retryMs: 20 });
-  } finally {
-    Date.now = realNow;
-  }
+  const sleep = (ms) => { read.reads.push(`wait ${ms}`); fs.rmSync(dir, { recursive: true }); read.clock.now += 300; };
+  const [entered] = tracedAcquire(root, read, { timeoutMs: 300, hooks: { sleep }, fn: ownPid(root) });
   assert.equal(await entered, String(process.pid));
-  assert.deepEqual(read.reads, ['present', 'decided', 'confirmed', 'present']);
+  assert.deepEqual(read.reads, ['present', 'decided', 'confirmed', 'wait 20', 'present']);
   assert.equal(absent(dir), true);
 });
 
