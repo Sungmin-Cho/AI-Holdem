@@ -11,11 +11,12 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import util from 'node:util';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
+import { mulberry32 } from './helpers/fixtures.js';
 import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
 import { createActionController, formatActionNotice } from '../server/public/action-controller.js';
 import { publicSnapshot } from '../server/server.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
-import { newDeck } from '../engine/cards.js';
+import { generatePersonas } from '../engine/personas.js';
 import { viewFor } from '../engine/views.js';
 import { HOST_ID } from '../shared/seat-roles.js';
 import { createHintState } from '../server/public/hint-format.js';
@@ -306,8 +307,10 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //     `{ gameEpoch, decisionId }`, to the host stream when the relay accepts an action, before it
 //     answers (:1236-1242, called at :1694);
 //   - the views: the engine's own projection of the host's seat (engine/views.js viewFor;
-//     FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below), with `legal.stateVersion` the saved version, one up per
-//     engine command that changes the state (engine/state.js:63-64, engine/cli.js:178-189);
+//     FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below) in a game with the journey's setup (its 20 hands and
+//     strong deal among them), with `legal.stateVersion` the saved version, one up per engine command
+//     that changes the state (engine/state.js:63-64, engine/cli.js:178-189); the button, the cards and
+//     the AI seats' names are one of production's random draws;
 //   - snapshot bodies: built by the relay's own publicSnapshot (:984, hostSnapshot :1008), with
 //     `revision`, `view`, `hint` (null) and `viewerRole` as it derives them;
 //   - action-status bodies (:1793-1796; server/action-receipts.js:448-460): `ok`, `decisionId` (null
@@ -533,8 +536,14 @@ function appTable(network, { now }) {
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 // The host's views as the engine projects them (engine/views.js viewFor, as engine/cli.js:402-413 hands
-// them to the loop), in a game shaped like the lobby journey's (cash training, the host and five AI
-// seats, 100 BB, 50 hands), dealt from an ordered deck: FOLD_VIEW, hand 1's decision the host folds
+// them to the loop), in a game set up as the lobby journey's is: the settings the journey starts with
+// (test/browser/lobby-session-journey.mjs:185-215; the lobby's defaults, shared/game-setup.js, with the
+// strong deal) passed as the loop passes them to the engine's init (tools/game-loop.js:8840-8847,
+// engineInitFlags) and as init builds the game (engine/cli.js cmdInit, engine/game-archive.js
+// initGameDir: cash training, the host '나' and five AI seats named from the personas, 100 BB, 20 hands,
+// open showdown, replays revealing all, hints off, the strong deal). The button is seat 1 (random in
+// production), and the cards come from the engine's biased deal driven by a seeded generator (the engine
+// refuses an explicit deck with the deal bias on, engine/hand.js:357). FOLD_VIEW, hand 1's decision the host folds
 // (one AI seat acts first); APPLIED_VIEW, the view right after that fold (hand 1 goes on, with no host
 // decision); NEXT_VIEW, hand 2's first view, the host's next decision (the host acts first in hand 2,
 // so the first frame of the new hand opens it). With each, EVENTS_OF holds the public events of the
@@ -547,19 +556,24 @@ const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
   const aiActs = (state) => { const legal = legalFor(state); return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call')); };
-  let { state } = step(startHand(save(createGame({ aiCount: 5, mode: 'cash-training', startStackBb: 100, handLimit: 50, levelEvery: null, button: 1 })),
-    { deck: newDeck() }));
+  const rng = mulberry32(383);
+  const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
+  let { state } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
+    mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
+    dealBias: 'strong', hostName: '나', button: 1 })), { rng }));
   let events = [];
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const applied = viewFor(state, HOST_ID), appliedEvents = events;
   while (state.hand && legalFor(state).toAct) ({ state } = aiActs(state));
-  ({ state, events } = step(startHand(state, { deck: newDeck() })));
+  ({ state, events } = step(startHand(state, { rng })));
   const next = viewFor(state, HOST_ID), nextEvents = events;
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.legal, next.handNo, next.legal?.toAct],
     [1, HOST_ID, 1, undefined, 2, HOST_ID], 'the host folds in hand 1, and hand 2 opens on the host');
   assert.deepEqual([foldEvents, appliedEvents, nextEvents].map((list) => list.length > 0), [true, true, true], 'each step has public events');
+  assert.deepEqual([fold, applied, next].map((view) => [view.mode, view.handLimit, view.dealBias]),
+    Array(3).fill(['cash-training', 20, 'strong']), 'the views carry the journey\'s setup');
   assert.ok(fold.legal.stateVersion > 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
     `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
   assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), 'hand 2 starts with its events');
