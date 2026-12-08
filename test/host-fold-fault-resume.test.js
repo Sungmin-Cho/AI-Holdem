@@ -17,10 +17,12 @@ import { damageEngineState } from './browser/lobby-engine-fault.mjs';
 
 const WINDOWS = process.platform === 'win32';
 // A command (start, resume) may launch the study service and a relay, each on its own budget
-// (tools/study-service.js); give it room for both. Other waits are for one loop step or relay.
+// (tools/study-service.js). A loop failure may first recover the relay (its own startup budget)
+// and then read the engine (its own allowance), and then clean up. Give each of these the larger
+// budget; other waits are for one loop step.
 const COMMAND_MS = WINDOWS ? 300000 : 150000;
 const WAIT_MS = WINDOWS ? 120000 : 30000;
-const TIMEOUT = 2 * COMMAND_MS + 4 * WAIT_MS;
+const TIMEOUT = 3 * COMMAND_MS + 6 * WAIT_MS;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitFor(what, read, budgetMs = WAIT_MS) {
@@ -100,10 +102,10 @@ async function damagedHostTurn(t) {
     return { done: snapshot.status === 200 && decisionId !== null && state === 'playing', value: { decisionId, status: snapshot.status, state } };
   })).decisionId;
   const fold = (decisionId, requestId) => api('action', { method: 'POST', body: JSON.stringify({ decisionId, requestId, action: 'fold' }) });
-  const manager = (state) => waitFor(`the manager in ${state}`, async () => {
+  const manager = (state, budgetMs = WAIT_MS) => waitFor(`the manager in ${state}`, async () => {
     const s = app.manager.snapshot();
     return { done: s.state === state && !s.pendingRequestId, value: { state: s.state, error: s.error, errorDetail: s.errorDetail } };
-  });
+  }, budgetMs);
   const receipt = () => JSON.parse(fs.readFileSync(path.join(sessionDir, 'ui-action-receipt.json'), 'utf8'));
   // The fold the engine recorded for a decision, from the archive of its hand (a heads-up fold
   // ends the hand). A receipt can also be consumed by a decision that advanced without the fold.
@@ -124,7 +126,7 @@ async function damagedHostTurn(t) {
   } });
   // The loop fails on the damage, and the manager reports the engine's error (as the journey asserts).
   const failed = async () => {
-    const s = await manager('error');
+    const s = await manager('error', COMMAND_MS);
     assert.deepEqual({ error: s.error, run: s.errorDetail?.run }, { error: 'ERROR', run: 'ERROR' }, JSON.stringify(s));
   };
   const restoreAndResume = async () => {

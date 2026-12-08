@@ -37,7 +37,8 @@ async function heldEngineStep(t) {
   let stdout = '', stderr = '';
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  // 'close', not 'exit': stdout is fully read only once the child's streams have closed.
+  const exited = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
   let writer = null;
   t.after(() => {
     if (writer !== null) try { fs.closeSync(writer); } catch { /* already closed */ }
@@ -110,7 +111,14 @@ test('#383 the engine damage checks the loop inside the mutex and writes nothing
   const dir = createOwnedTempDir('lobby-fault-check');
   cli(dir, ['init', '--ai', '2']);
   const untouched = fs.readFileSync(path.join(dir, 'state.json'));
-  assert.throws(() => damageEngineState(dir, { beforeWrite: () => { throw new Error('not playing'); } }), /not playing/);
+  let held = null;
+  assert.throws(() => damageEngineState(dir, { beforeWrite: (bytes) => {
+    // The check runs while this process holds the engine mutex, on the bytes it is about to replace:
+    // no engine step can save between the read, the check and the write.
+    held = { owner: fs.readFileSync(path.join(dir, '.mutex', 'pid'), 'utf8'), current: bytes.equals(fs.readFileSync(path.join(dir, 'state.json'))) };
+    throw new Error('not playing');
+  } }), /not playing/);
+  assert.deepEqual(held, { owner: String(process.pid), current: true });
   assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), untouched);
   assert.equal(fs.existsSync(path.join(dir, '.mutex')), false, 'the mutex is released');
 });
