@@ -626,10 +626,14 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m77 app.js's onopen returns after its snapshot read while the controller is sending
 //       (test/lobby-engine-fault.test.js)
 //   m78 app.js's onopen returns after its snapshot read while the controller is in one phase, for each
-//       phase #383's paths reach then: unknown, idle, sending, reconciling, unreceived, accepted, delivered
-//       (test/lobby-engine-fault.test.js; paused, rejected and consumed survive, as no #383 path reaches them
-//       at a reconnect)
+//       phase #383's paths reach then: unknown, idle, sending, reconciling, unreceived, accepted
+//       (test/lobby-engine-fault.test.js; paused, rejected, delivered and consumed survive, as no #383 path
+//       reaches them at a reconnect)
 //   m79 app.js's onmessage drops a frame whose hint is null after the first opening
+//       (test/lobby-engine-fault.test.js)
+//   m80 app.js's hint-clear handler marks the table disconnected after the first opening
+//       (test/lobby-engine-fault.test.js)
+//   m81 app.js's onmessage drops a frame of a later hand after the first opening
 //       (test/lobby-engine-fault.test.js)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
