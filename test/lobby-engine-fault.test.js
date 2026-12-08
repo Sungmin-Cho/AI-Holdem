@@ -257,13 +257,14 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
   assert.deepEqual(result.retries, ['retry: 전송 결과를 확인하지 못했습니다.']);
 });
 
-// Path 1 through app.js's own painting and click handler: the controller's states reach the table through
-// the onState handler and paintActionBar of server/public/app.js, and the retry button's click reaches the
-// controller through app.js's listener on it, all sliced from its source (as test/hand-result.test.js does)
-// and run with stubs for what they call that does not paint the action bar. So the retry the poll presses
-// is the one app.js renders for a refused fold after resume, with the refusal's notice still shown, and
-// the press does what app.js's handler does with it.
-test('#383 path 1: app.js paints the refused fold\'s retry after resume, the poll presses it through app.js\'s handler, and the next decision opens', POLL, async () => {
+// Paths 1 and 3 through app.js's own painting and click handler: the controller's states reach the table
+// through the onState handler and paintActionBar of server/public/app.js, and the retry button's click
+// reaches the controller through app.js's listener on it, all sliced from its source (as
+// test/hand-result.test.js does) and run with stubs for what they call that does not paint the action bar.
+// So the retry the poll presses is the one app.js renders after resume, the notice the poll reads is the one
+// app.js renders, and the press does what app.js's handler does with it. `relay` answers the controller's
+// posts and reads; the case sets what it holds.
+function paintedTable(relay) {
   const source = fs.readFileSync(new URL('../server/public/app.js', import.meta.url), 'utf8');
   const slice = (from, to) => {
     const start = source.indexOf(from), end = source.indexOf(to, start);
@@ -273,7 +274,6 @@ test('#383 path 1: app.js paints the refused fold\'s retry after resume, the pol
   const onState = slice('onState: (state) => {', '      paintActionBar(ui.view);\n    }').slice('onState: '.length);
   const paintActionBar = slice('function paintActionBar(view) {', '  syncStepper(legal);\n}');
   const onRetryClick = slice("$('action-retry').addEventListener('click',", '\n');
-  const clock = fakeClock();
   const table = fakeTable({ bar: false, connected: true });
   const tableNode = (id) => table.document.querySelector('#table').contentDocument.querySelector(`#${id}`);
   const others = new Map();
@@ -291,21 +291,12 @@ test('#383 path 1: app.js paints the refused fold\'s retry after resume, the pol
   const retry = tableNode('action-retry'), listeners = [], press = retry.click;
   retry.addEventListener = (type, listener) => { if (type === 'click') listeners.push(listener); };
   retry.click = function () { press.call(this); for (const listener of listeners) listener({ type: 'click' }); };
-  // The relay: down while the loop is, then the resumed one on the same decision with no receipt.
-  const fold = { decisionId: 'd-1-preflop-1', potTotal: 150, callAmount: 50, minRaiseTo: 100, maxRaiseTo: 1000, canRaise: true };
-  const relay = { up: true, snapshot: { gameEpoch: 'game-a', revision: 1, view: { legal: fold, gameOver: false } }, receipt: null };
   const posts = [], values = new Map();
   const controller = createActionController({
     gameEpoch: 'game-a', timeoutMs: 1000, uuid: () => '00000000-0000-4000-8000-000000000001',
     storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) },
-    // app-server.js:684-689 refuses an action while the loop is down; the resumed relay accepts it.
-    postAction: async (body) => { posts.push(body); if (!relay.up) return { ok: false, code: 'GAME_PAUSED' }; relay.receipt = body.requestId; return { ok: true }; },
-    getSnapshot: async () => { if (!relay.up) throw Object.assign(new Error('AUTHORITY_UNAVAILABLE'), { code: 'SESSION_UNAVAILABLE' }); return relay.snapshot; },
-    getStatus: async () => {
-      const decisionId = relay.snapshot.view.legal?.decisionId ?? null;
-      return decisionId === fold.decisionId && relay.receipt ? { ok: true, decisionId, requestId: relay.receipt, phase: 'accepted' }
-        : { ok: true, decisionId, requestId: null, phase: 'unreceived' };
-    },
+    postAction: async (body) => { posts.push(body); return relay.post(body); },
+    getSnapshot: async () => relay.snapshot(), getStatus: async () => relay.status(),
     // app.js renders the snapshot it applies, which sets the view the action bar is painted from.
     onState: (state) => context.onState(state), onSnapshot: (snapshot) => { context.ui.view = snapshot.view; },
   });
@@ -313,16 +304,36 @@ test('#383 path 1: app.js paints the refused fold\'s retry after resume, the pol
   context.actionController = controller;
   vm.runInContext(onRetryClick, context);
   assert.equal(listeners.length, 1, 'app.js adds one click listener to the retry button');
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
-  context.ui.view = relay.snapshot.view;
-  await controller.connect(relay.snapshot);
+  return { table, context, controller, posts };
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const FOLD = { decisionId: 'd-1-preflop-1', potTotal: 150, callAmount: 50, minRaiseTo: 100, maxRaiseTo: 1000, canRaise: true };
+const NEXT = { ...FOLD, decisionId: 'd-2-preflop-1' };
+const snapshotOf = (legal, revision) => ({ gameEpoch: 'game-a', revision, view: { legal, gameOver: false } });
+
+test('#383 path 1: app.js paints the refused fold\'s retry after resume, the poll presses it through app.js\'s handler, and the next decision opens', POLL, async () => {
+  const clock = fakeClock();
+  // The relay: down while the loop is, then the resumed one on the same decision with no receipt.
+  const relay = { up: true, held: snapshotOf(FOLD, 1), receipt: null };
+  const { table, context, controller, posts } = paintedTable({
+    // app-server.js:684-689 refuses an action while the loop is down; the resumed relay accepts it.
+    post: (body) => { if (!relay.up) return { ok: false, code: 'GAME_PAUSED' }; relay.receipt = body.requestId; return { ok: true }; },
+    snapshot: () => { if (!relay.up) throw Object.assign(new Error('AUTHORITY_UNAVAILABLE'), { code: 'SESSION_UNAVAILABLE' }); return relay.held; },
+    status: () => {
+      const decisionId = relay.held.view.legal?.decisionId ?? null;
+      return decisionId === FOLD.decisionId && relay.receipt ? { ok: true, decisionId, requestId: relay.receipt, phase: 'accepted' }
+        : { ok: true, decisionId, requestId: null, phase: 'unreceived' };
+    },
+  });
+  context.ui.view = relay.held.view;
+  await controller.connect(relay.held);
   // The loop fails, and the stream with it; the fold's POST is refused and its read fails.
   relay.up = false;
   await controller.send('fold', undefined, 'folding to the 3-bet');
   controller.disconnect(); table.set({ connected: false });
   // Resume: the stream reopens on the same decision (app.js onopen: connect(), then setConn(true)).
   relay.up = true;
-  await controller.connect(relay.snapshot); table.set({ connected: true });
+  await controller.connect(relay.held); table.set({ connected: true });
   assert.deepEqual({ phase: controller.state.phase, canRetry: controller.state.canRetry, notice: controller.state.notice },
     { phase: 'unreceived', canRetry: true, notice: { code: 'GAME_PAUSED' } }, 'the refused fold is kept and offered for a retry');
   const seen = [];
@@ -332,10 +343,10 @@ test('#383 path 1: app.js paints the refused fold\'s retry after resume, the pol
       await settle();
       // Once the retry was accepted, the resumed loop takes it and the host's next decision opens on
       // the stream (app.js applyMessage renders it, then observe()).
-      if (relay.receipt && seen.at(-1) === 'waiting' && relay.snapshot.revision === 1) {
-        relay.snapshot = { gameEpoch: 'game-a', revision: 2, view: { legal: { ...fold, decisionId: 'd-2-preflop-1' }, gameOver: false } };
-        context.ui.view = relay.snapshot.view;
-        controller.observe(relay.snapshot.view, { revision: 2 });
+      if (relay.receipt && seen.at(-1) === 'waiting' && relay.held.revision === 1) {
+        relay.held = snapshotOf(NEXT, 2);
+        context.ui.view = relay.held.view;
+        controller.observe(relay.held.view, { revision: 2 });
         await settle();
       }
       const answer = run(expression, table.document, clock.now);
@@ -349,7 +360,72 @@ test('#383 path 1: app.js paints the refused fold\'s retry after resume, the pol
   assert.deepEqual(result.retries, [seen[0]]);
   assert.equal(posts.length, 2);
   assert.deepEqual(posts[1], posts[0], 'the retry is the refused fold\'s request');
-  assert.equal(controller.state.decisionId, 'd-2-preflop-1');
+  assert.equal(controller.state.decisionId, NEXT.decisionId);
+});
+
+// Path 3 on a table that reconnects on the old view: the relay accepted the fold but its answer was lost,
+// and the stream failed. On resume, onopen's snapshot read sees the fold's decision; the resumed loop then
+// applies the fold, and connect()'s own read meets the app server's 503 while the engine replaces
+// state.json (tools/relay-access.js). The table is connected on the old view and offers the retry before
+// the stream delivers the newer view. The poll presses it, the relay answers STALE_DECISION, and the
+// controller goes idle on the old view: fold enabled, the bar up, and the notice app.js renders for it.
+// The poll waits on that notice, and only the next decision opens.
+test('#383 path 3: app.js paints the STALE_DECISION notice on a connected table, the poll waits on it, and only the next decision opens', POLL, async () => {
+  const clock = fakeClock();
+  const relay = { mode: 'up', held: snapshotOf(FOLD, 1), receipt: null };
+  const { table, context, controller, posts } = paintedTable({
+    // The relay accepts the fold, the loop fails on the damage, and the answer never reaches the table.
+    post: (body) => {
+      if (relay.receipt === null) { relay.receipt = body.requestId; relay.mode = 'down'; throw new TypeError('fetch failed'); }
+      // server/action-receipts.js: a request for a decision the relay no longer holds.
+      return relay.held.view.legal?.decisionId === body.decisionId ? { ok: true } : { ok: false, code: 'STALE_DECISION' };
+    },
+    snapshot: () => {
+      if (relay.mode === 'down') throw Object.assign(new Error('AUTHORITY_UNAVAILABLE'), { code: 'SESSION_UNAVAILABLE' });
+      if (relay.mode === '503') throw Object.assign(new Error('RELAY_UNAVAILABLE'), { code: 'RELAY_UNAVAILABLE', status: 503 });
+      return relay.held;
+    },
+    status: () => ({ ok: true, decisionId: relay.held.view.legal?.decisionId ?? null, requestId: null, phase: 'unreceived' }),
+  });
+  context.ui.view = relay.held.view;
+  await controller.connect(relay.held);
+  await controller.send('fold', undefined, 'folding to the 3-bet');
+  controller.disconnect(); table.set({ connected: false });
+  // Resume: onopen reads the fold's decision; the loop applies the fold (the host has no decision until
+  // the next one) while connect()'s read meets the 503; then the table is connected (setConn(true)).
+  relay.mode = 'up';
+  const opened = relay.held;
+  relay.held = snapshotOf(null, 2); relay.mode = '503';
+  await controller.connect(opened); relay.mode = 'up'; table.set({ connected: true });
+  assert.deepEqual({ decisionId: controller.state.decisionId, canRetry: controller.state.canRetry },
+    { decisionId: FOLD.decisionId, canRetry: true }, 'the old view offers the retry');
+  const seen = [];
+  const result = await pollResumedTurn({
+    now: clock.now, sleep: clock.sleep,
+    evaluate: async (expression) => {
+      await settle();
+      if (String(seen.at(-1)).startsWith('waiting: notice')) {
+        // The bare predicate the poll used before #383 takes this table as open.
+        assert.equal(run(HOST_TURN_OPEN, table.document, clock.now), true, 'the old view shows the bar with fold enabled');
+        // The stream delivers the host's next decision: app.js applyMessage renders it, then observe().
+        relay.held = snapshotOf(NEXT, 3);
+        context.ui.view = relay.held.view;
+        controller.observe(relay.held.view, { revision: 3 });
+        await settle();
+      }
+      const answer = run(expression, table.document, clock.now);
+      seen.push(answer);
+      return answer;
+    },
+  });
+  assert.match(seen[0], /^retry: /);
+  assert.deepEqual(seen.slice(1), [`waiting: notice ${STALE}`, 'open']);
+  assert.deepEqual(table.clicks, ['action-retry']);
+  assert.deepEqual(result.retries, [seen[0]]);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1], posts[0], 'the retry is the lost fold\'s request');
+  assert.deepEqual({ decisionId: controller.state.decisionId, notice: controller.state.notice, disabled: controller.state.disabled },
+    { decisionId: NEXT.decisionId, notice: null, disabled: false });
 });
 
 // The lost-response run (PROBE_LOST in the review notes): the table's reconnect is held while the
