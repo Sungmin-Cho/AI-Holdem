@@ -6,6 +6,7 @@
 // journey's resume poll).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -112,10 +113,7 @@ async function damagedHostTurn(t) {
   const api = async (endpoint, init = {}) => {
     const response = await local(`${app.origin}/api/game/${game.gameId}/${endpoint}`,
       { ...init, headers: { ...headers, 'x-game-epoch': game.gameEpoch } });
-    // An empty body is kept as null: the app cuts a relay response it is passing on once the
-    // relay binding is gone (tools/app-server.js), after the status line went out.
-    const text = await response.text();
-    return { status: response.status, body: text === '' ? null : JSON.parse(text) };
+    return { status: response.status, body: await response.json() };
   };
   const hostDecision = async () => (await waitFor('the host\'s open decision', async () => {
     const snapshot = await api('snapshot');
@@ -124,6 +122,20 @@ async function damagedHostTurn(t) {
     return { done: snapshot.status === 200 && decisionId !== null && state === 'playing', value: { decisionId, status: snapshot.status, state } };
   })).decisionId;
   const fold = (decisionId, requestId) => api('action', { method: 'POST', body: JSON.stringify({ decisionId, requestId, action: 'fold' }) });
+  // A fold whose answer may be lost, kept as it came back without judging it: the status and the
+  // parsed body, or `cut` with the error name when the app ended the connection (its hostError
+  // destroys a response it has begun). A timeout of this test's own budget is not caught.
+  const sendFold = async (decisionId, requestId) => {
+    let response;
+    try {
+      response = await local(`${app.origin}/api/game/${game.gameId}/action`, { method: 'POST',
+        headers: { ...headers, 'x-game-epoch': game.gameEpoch }, body: JSON.stringify({ decisionId, requestId, action: 'fold' }) });
+    } catch (error) { if (error.name === 'TimeoutError') throw error; return { cut: error.name }; }
+    let text;
+    try { text = await response.text(); } catch (error) { if (error.name === 'TimeoutError') throw error; return { status: response.status, cut: error.name }; }
+    if (text === '') return { status: response.status, body: null };
+    try { return { status: response.status, body: JSON.parse(text) }; } catch { return { status: response.status, text }; }
+  };
   const manager = (state, budgetMs = WAIT_MS) => waitFor(`the manager in ${state}`, async () => {
     const s = app.manager.snapshot();
     return { done: s.state === state && !s.pendingRequestId, value: { state: s.state, error: s.error, errorDetail: s.errorDetail } };
@@ -156,7 +168,7 @@ async function damagedHostTurn(t) {
     await command('resume');
     await manager('playing');
   };
-  return { app, sessionDir, decisionId, api, fold, hostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
+  return { app, sessionDir, decisionId, api, fold, sendFold, hostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
 }
 
 // The hold above, without the loop, on a controlled clock: a killed relay that has gone releases
@@ -236,17 +248,21 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   const game = await damagedHostTurn(t);
   // The relay accepts the fold; the loop's step reads the damage and fails. The table lost this
   // response: it holds the request with only a retry on offer.
-  // The relay wakes the loop before it answers the POST, so the loop may fail and drop the relay
-  // binding before the app has passed the answer on: the app then ends the 200 without its body.
-  // That is this path's lost response; the relay's durable receipt is the proof of admission.
+  // The relay wakes the loop's wait before it answers the POST (server/server.js), so the loop
+  // may fail and end the relay before that answer has passed through the app. The relay's
+  // durable receipt, not the answer, is the proof of admission, and it is checked first.
   const requestId = randomUUID();
-  const accepted = await game.fold(game.decisionId, requestId);
-  assert.ok(accepted.status === 200 && (accepted.body === null || (accepted.body.ok === true && Object.keys(accepted.body).length === 1)),
-    `the relay accepted the fold: ${JSON.stringify(accepted)}`);
+  const sent = await game.sendFold(game.decisionId, requestId);
   await game.failed();
   const admitted = game.receipt();
   assert.deepEqual({ requestId: admitted.requestId, decisionId: admitted.decisionId }, { requestId, decisionId: game.decisionId });
   assert.ok(['accepted', 'delivered'].includes(admitted.phase), `the receipt holds the fold, not yet applied: ${JSON.stringify(admitted)}`);
+  // Only then the answer: the relay's acceptance, or one of the ways the app (tools/app-server.js)
+  // loses it when the relay goes — a 200 whose body it withholds once the binding is gone, a
+  // 409 APP_UNAVAILABLE when the relay connection fails before its answer, or a connection it ends.
+  const answers = [{ status: 200, body: { ok: true } }, { status: 200, body: null },
+    { status: 409, body: { code: 'APP_UNAVAILABLE' } }, { cut: 'TypeError' }, { status: 200, cut: 'TypeError' }];
+  assert.ok(answers.some((form) => isDeepStrictEqual(sent, form)), `the first answer was the acceptance or lost on its way: ${JSON.stringify(sent)}`);
   await game.restoreAndResume();
   // The resumed loop applies the fold the relay had accepted: the decision closes on its own.
   const applied = await waitFor('the accepted fold to be applied', async () => {
