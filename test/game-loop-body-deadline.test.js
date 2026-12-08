@@ -44,12 +44,14 @@ const PROBE_MS = process.platform === 'win32' ? 3_000 : 1_000;
 // How long the stop and the loop's own operation may take to end once every stall is released.
 const UNWIND_MS = 60_000 * WIN32_SCALE;
 // How much sooner than its delay, by performance.now(), a named timer may abort its request (#390). Node arms
-// and fires timers on libuv's loop clock in whole milliseconds, and on Linux that clock is
-// CLOCK_MONOTONIC_COARSE (when its resolution is 1 ms or finer): it stays at the last tick, so it trails the
-// precise clock performance.now() reads by up to a tick, and by more when a VM runs that tick late. A timer
-// armed while the coarse clock trails fires early by the difference: CI saw a 1 s deadline abort under 999 ms
-// after it was armed. Load makes a timer late, never early. This bound only rules out a much shorter timer:
-// one at half the budget ends 500 ms early on the shortest budget here (1 s).
+// and fires timers on libuv's loop clock in whole milliseconds; rounding alone makes a timer less than 1 ms
+// early. On Linux that clock is CLOCK_MONOTONIC_COARSE (when its resolution is 1 ms or finer): it stays at the
+// last tick, so it trails the precise clock performance.now() reads by up to a tick, and by more when a VM runs
+// that tick late, and a timer armed while it trails fires early by the difference. CI saw a 1 s deadline abort
+// under 999 ms after it was armed, which rounding cannot explain. Work in this process delays a timer and does
+// not make it early. 50 ms is a practical tolerance, not a proven maximum of that lag: far above a tick or a
+// few, and far below what this bound is for — a timer at half the budget ends 500 ms early on the shortest
+// budget here (1 s).
 const TIMER_CLOCK_SLACK_MS = 50;
 
 // The relay calls' named deadline timers (`expireRelayCall`), cancel listeners (`cancelRelayCall`) and
