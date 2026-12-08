@@ -9,7 +9,8 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
-import { HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
+import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
+import { formatActionNotice } from '../server/public/action-controller.js';
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../engine/cli.js');
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
@@ -139,18 +140,33 @@ function fakeTable(initial = {}) {
   return { document, clicks, set };
 }
 const run = (expression, document, now) => new Function('document', 'Date', `return ${expression};`)(document, { now });
-const fakeClock = (start = 1_700_000_000_000) => { let at = start; return { now: () => at, advance: (ms) => { at += ms; } }; };
+// `sleep` advances the clock and refuses to run more than `limit` times, so a poll that never stops
+// fails the test instead of spinning on a clock that only moves when it is told to.
+const fakeClock = (start = 1_700_000_000_000, limit = 1000) => {
+  let at = start, sleeps = 0;
+  const advance = (ms) => { at += ms; };
+  return { now: () => at, advance, sleep: async (ms) => {
+    if (++sleeps > limit) throw new Error(`the poll slept ${limit} times without stopping`);
+    advance(ms);
+  } };
+};
+const POLL = { timeout: 10000 };
+const STALE = formatActionNotice({ code: 'STALE_DECISION' }), CLOSED = formatActionNotice({ code: 'DECISION_CLOSED' });
+const CANCELLED = formatActionNotice({ code: 'ACTION_CANCELLED' });
 
 test('#383 path 3: a stale decision is not open, whatever its buttons show', () => {
   const clock = fakeClock();
   const deadline = clock.now() + 60000;
+  assert.deepEqual(CLOSED_DECISION_NOTICES, [STALE, CLOSED]);
   // A retry answered STALE_DECISION while the table was disconnected: the controller is idle on
   // the old view, so the bar shows fold enabled and the notice says the turn moved on.
-  const table = fakeTable({ bar: true, fold: true, connected: false, notice: '차례가 바뀌었습니다. 현재 화면을 확인하세요.' });
+  const table = fakeTable({ bar: true, fold: true, connected: false, notice: STALE });
   assert.equal(run(HOST_TURN_OPEN, table.document, clock.now), true, 'the bare predicate the poll used before #383 takes it as open');
   assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting: disconnected');
   table.set({ connected: true });
-  assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting: notice 차례가 바뀌었습니다. 현재 화면을 확인하세요.');
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), `waiting: notice ${STALE}`);
+  table.set({ notice: CLOSED });
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), `waiting: notice ${CLOSED}`);
   table.set({ notice: '' });
   assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'open');
   table.set({ fold: false });
@@ -158,12 +174,23 @@ test('#383 path 3: a stale decision is not open, whatever its buttons show', () 
   assert.deepEqual(table.clicks, []);
 });
 
-test('#383 path 1: after resume the poll presses the retry of a refused fold, then waits for the open decision', async () => {
+test('#383 path 3: a notice that leaves the decision open does not hold the poll', () => {
+  const clock = fakeClock();
+  // A fold the pause gate cancelled with proof: after resume the controller releases it and the
+  // same decision reopens with fold enabled, no retry, and the cancellation notice still shown.
+  const table = fakeTable({ bar: true, fold: true, connected: true, notice: CANCELLED });
+  assert.equal(run(resumePollScript(clock.now() + 60000), table.document, clock.now), 'open');
+  table.set({ connected: false });
+  assert.equal(run(resumePollScript(clock.now() + 60000), table.document, clock.now), 'waiting: disconnected');
+  assert.deepEqual(table.clicks, []);
+});
+
+test('#383 path 1: after resume the poll presses the retry of a refused fold, then waits for the open decision', POLL, async () => {
   const clock = fakeClock();
   const table = fakeTable({ connected: true, retry: true, status: '전송 결과를 확인하지 못했습니다.' });
   const seen = [];
   const result = await pollResumedTurn({
-    now: clock.now, sleep: async (ms) => clock.advance(ms),
+    now: clock.now, sleep: clock.sleep,
     evaluate: async (expression) => {
       // The retry went out: the relay accepts it, the table waits, then the resumed loop opens
       // the host's next decision.
@@ -178,7 +205,7 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
   assert.deepEqual(result.retries, ['retry: 전송 결과를 확인하지 못했습니다.']);
 });
 
-test('#383 path 4: no evaluation starts once the deadline has passed, so a retry offered just after it is not sent', async () => {
+test('#383 path 4: no evaluation starts once the deadline has passed, so a retry offered just after it is not sent', POLL, async () => {
   const clock = fakeClock();
   const table = fakeTable({ connected: true });
   const deadline = clock.now() + 1000;
@@ -186,7 +213,7 @@ test('#383 path 4: no evaluation starts once the deadline has passed, so a retry
   const failure = await pollResumedTurn({
     budgetMs: 1000, intervalMs: 100, now: clock.now, describe: () => 'playing',
     // The table offers the retry from the deadline on.
-    sleep: async (ms) => { clock.advance(ms); if (clock.now() >= deadline) table.set({ retry: true }); },
+    sleep: async (ms) => { await clock.sleep(ms); if (clock.now() >= deadline) table.set({ retry: true }); },
     // Each poll is a 50 ms evaluation and a 100 ms sleep: the evaluation that starts 900 ms in
     // ends before the deadline, and the sleep after it ends 50 ms past it.
     evaluate: async (expression) => { evaluations += 1; clock.advance(50); return run(expression, table.document, clock.now); },
@@ -197,24 +224,24 @@ test('#383 path 4: no evaluation starts once the deadline has passed, so a retry
   assert.equal(evaluations, 7, 'polls at 0, 150, … 900 ms; none at 1050 ms');
 });
 
-test('#383 path 4: an evaluation that runs past the deadline does not press the retry it finds', async () => {
+test('#383 path 4: an evaluation that runs past the deadline does not press the retry it finds', POLL, async () => {
   const clock = fakeClock();
   const table = fakeTable({ connected: true, retry: true });
   const failure = await pollResumedTurn({
-    budgetMs: 1000, now: clock.now, describe: () => 'playing', sleep: async (ms) => clock.advance(ms),
+    budgetMs: 1000, now: clock.now, describe: () => 'playing', sleep: clock.sleep,
     // The evaluation starts in time, but the browser runs it only after the deadline.
     evaluate: async (expression) => { clock.advance(1500); return run(expression, table.document, clock.now); },
   }).then(() => null, (error) => error);
-  assert.match(failure?.message ?? '', /after resume, retries \[\] last late$/);
+  assert.match(failure?.message ?? '', /^journey state timeout playing; after resume, retries \[\] last late$/);
   assert.deepEqual(table.clicks, []);
 });
 
-test('#383: an evaluation that fails after resume is recorded, and a later poll that finds the decision open passes', async () => {
+test('#383: an evaluation that fails after resume is recorded, and a later poll that finds the decision open passes', POLL, async () => {
   const clock = fakeClock();
   const table = fakeTable({ bar: true, connected: true });
   let calls = 0;
   const result = await pollResumedTurn({
-    now: clock.now, sleep: async (ms) => clock.advance(ms),
+    now: clock.now, sleep: clock.sleep,
     evaluate: async (expression) => {
       calls += 1;
       if (calls === 1) throw new Error('eval (timeout=true, signal=null, spawn=null)');

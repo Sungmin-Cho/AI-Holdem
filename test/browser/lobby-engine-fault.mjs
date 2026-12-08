@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runExclusive, writeJsonAtomic } from "../../engine/state.js";
+import { formatActionNotice } from "../../server/public/action-controller.js";
 
 // The host's own decision is open on the table. The action bar is shown only for it, and fold is
 // enabled only while no action of the host is pending (server/public/app.js paintActionBar). The
@@ -28,19 +29,24 @@ export function damageEngineState(sessionDir, { beforeWrite = () => {}, mutex } 
   }, mutex);
 }
 
+// The notices the table shows for a request answered STALE_DECISION or DECISION_CLOSED: the
+// controller then stays idle on the view it has, whose decision the relay has closed. Other
+// notices (a cancellation or a rejection on a decision that is still open) leave it open.
+export const CLOSED_DECISION_NOTICES = ["STALE_DECISION", "DECISION_CLOSED"].map((code) => formatActionNotice({ code }));
+
 /**
  * One poll of the table after resume, as a single browser evaluation (#367 r7):
  * - 'open' when the host's decision is open on a table that holds it from the relay: connected
- *   (#conn.on) and showing no action notice. A retry answered STALE_DECISION (the resumed loop had
- *   already applied a fold whose response the table lost) leaves the old decision's buttons enabled
- *   until the new view arrives, with that notice shown; that is not an open decision (#383 path 3).
- *   It is reported as 'waiting: disconnected' or 'waiting: notice …'.
+ *   (#conn.on) and not showing a closed-decision notice. A retry answered STALE_DECISION (the
+ *   resumed loop had already applied a fold whose response the table lost) leaves the old
+ *   decision's buttons enabled until the new view arrives, with that notice shown; that is not an
+ *   open decision (#383 path 3). It is reported as 'waiting: disconnected' or 'waiting: notice …'.
  * - else, if the table offers the action's retry: press it ('retry: <status>') unless the deadline
  *   (epoch ms) has passed by the time the evaluation runs ('late'), so an evaluation that starts or
  *   runs late never sends what the poll then reports as timed out (#383 path 4);
  * - else 'waiting'.
  */
-export const resumePollScript = (deadline) => `(()=>{const d=document.querySelector('#table')?.contentDocument;if(${HOST_TURN_OPEN}){const conn=d.querySelector('#conn'),notice=d.querySelector('#action-notice'),on=Boolean(conn?.classList.contains('on'));if(on&&(!notice||notice.hidden))return 'open';return on?'waiting: notice '+notice.textContent:'waiting: disconnected';}const r=d?.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return 'waiting';if(Date.now()>=${Number(deadline)})return 'late';r.click();return 'retry: '+(d.querySelector('#action-status')?.textContent??'');})()`;
+export const resumePollScript = (deadline) => `(()=>{const d=document.querySelector('#table')?.contentDocument;if(${HOST_TURN_OPEN}){const conn=d.querySelector('#conn'),notice=d.querySelector('#action-notice'),on=Boolean(conn?.classList.contains('on')),closed=Boolean(notice&&!notice.hidden&&${JSON.stringify(CLOSED_DECISION_NOTICES)}.includes(notice.textContent));if(on&&!closed)return 'open';return on?'waiting: notice '+notice.textContent:'waiting: disconnected';}const r=d?.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return 'waiting';if(Date.now()>=${Number(deadline)})return 'late';r.click();return 'retry: '+(d.querySelector('#action-status')?.textContent??'');})()`;
 
 /**
  * Poll the table after resume until the host's decision is open (resumePollScript), one evaluation
