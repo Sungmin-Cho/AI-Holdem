@@ -513,32 +513,34 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // mutations of server/public/action-controller.js (legend below) that make that case fail;
 // "—" marks a property the row does not have.
 //   kept     the request survives the disconnect and the settlement
-//   pending  while the first POST or its read is still pending: no retry offered, a press sends nothing
+//   pending  while the first POST or a read is still pending: no retry offered, a press sends nothing
 //   offered  once settled the retry is offered (path 1: also after resume); accepted rows never offer it
 //   POSTs    POSTs in all: path 1 one retry (2); path 3 one retry, then none on the closed decision
 //            (2+0); accepted rows never send again (1)
-//   same     the retry resends the identical request, the fold's intent note included
+//   same     the POST carries the fold's intent note, and the retry resends the identical request
 //
 // row path phase at the  pending at the disconnect, then          kept        pending offered   POSTs            same
 //          disconnect
-// 1a  1    sending       POST; refused GAME_PAUSED                m25 m32     m26     m28 m29   2: m26 m28       m31 m39
-// 1b  1    reconciling   the read after the refusal; it fails     m25 m27     m26     m28 m29   2: m26 m28       m31 m39
-// 1c  1    unknown       — (refused; the read failed)             m25         —       m28 m29   2: m28           m31 m39
-// 3a  3    sending       POST; cut (TypeError)                    m25 m23     m26     m29       2+0: m26 m29 m36 m31 m39
-// 3b  3    sending       POST; 200 with an empty or cut body      m25 m23 m34 m26     m29       2+0: m26 m29 m36 m31 m39
+// 1a  1    sending       POST; refused GAME_PAUSED                m25 m32     m26     m28 m29   2: m26 m28       m31 m39 m41
+// 1b  1    reconciling   the read after the refusal; it fails     m25 m27     m26     m28 m29   2: m26 m28       m31 m39 m41
+// 1c  1    unknown       — (refused; the read failed)             m25         —       m28 m29   2: m28           m31 m39 m41
+// 3a  3    sending       POST; cut (TypeError)                    m25 m23     m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3b  3    sending       POST; 200 with an empty or cut body      m25 m23 m34 m26     m29       2+0: m26 m29 m36 m31 m39 m41
 //                        (SyntaxError)
-// 3c  3    sending       POST; no answer (TIMEOUT)                m25 m23 m35 m26     m29       2+0: m26 m29 m36 m31 m39
-// 3d  3    sending       POST; refused 409 APP_UNAVAILABLE        m25 m32 m33 m26     m29       2+0: m26 m29 m36 m31 m39
-// 3e  3    sending       POST; answered 200 ok                    m25         m26     never m24 1: m24 m26       —
-// 3f  3    reconciling   POST and a hint-clear's read; both fail  m25 m23 m27 m26     m29       2+0: m26 m29 m36 m31 m39
-// 3g  3    reconciling   the read after the cut; it fails         m25 m27     m26     m29       2+0: m26 m29 m36 m31 m39
-// 3h  3    accepted      POST, after a hint-clear's read saw      m25 m23     m37     never m30 1: m30 m37       —
+// 3c  3    sending       POST; no answer (TIMEOUT)                m25 m23 m35 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3d  3    sending       POST; refused 409 APP_UNAVAILABLE        m25 m32 m33 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3e  3    sending       POST; answered 200 ok                    m25         m26     never m24 1: m24 m26       m41
+// 3f  3    reconciling   POST and a hint-clear's read; both fail  m25 m23 m27 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3g  3    reconciling   the read after the cut; it fails         m25 m27     m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3h  3    accepted      POST, after a hint-clear's read saw      m25 m23     m37     never m30 1: m30 m37       m41
 //                        `accepted`; the POST is then cut
-// 3i  3    delivered     as 3h, the read saw `delivered`          m25 m23     m37     never m30 1: m30 m37       —
-// 3j  3    unknown       — (cut; the read failed)                 m25         —       m29       2+0: m29 m36     m31 m39
-// 3k  3    accepted      — (answered 200 ok)                      m25         —       never m30 1: m30           —
-// 3l  3    delivered     — (answered; a read saw `delivered`)     m25         —       never m30 1: m30           —
-// u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31 m39
+// 3i  3    delivered     as 3h, the read saw `delivered`          m25 m23     m37     never m30 1: m30 m37       m41
+// 3j  3    unknown       — (cut; the read failed)                 m25         —       m29       2+0: m29 m36     m31 m39 m41
+// 3k  3    accepted      — (answered 200 ok)                      m25         —       never m30 1: m30           m41
+// 3l  3    delivered     — (answered; a read saw `delivered`)     m25         —       never m30 1: m30           m41
+// 3m  3    accepted      a hint-clear's read, the POST answered   m25 m27 m40 m30     never m30 1: m30           m41
+//                        200 ok before the disconnect; the read then fails
+// u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31 m39 m41
 //                        makes it; pinned as the last waiting phase)
 //
 // Mutations, each one line:
@@ -557,6 +559,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m36 STALE_DECISION does not close the decision
 //   m37 canRetry drops both !sendingCount and !knownReceipt
 //   m39 the retry goes out without the fold's intent note
+//   m40 a read the disconnect superseded releases a request already accepted
+//   m41 the request is captured without the fold's intent note
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); several disconnects in one outage; a disconnect during the
@@ -588,6 +592,13 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     await until('the POST went out',()=>f.sent.length===1);
     f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:receipt});await f.controller.reconcile();
     return {settle:async()=>{f.setStatus(unavailable());post.reject(cut());await sent;}};};
+  // The relay emits hint-clear before it answers the POST (server/server.js), so the read can start
+  // first; the POST is then answered 200 ok, and the read is still pending at the disconnect.
+  const answeredDuringRead=async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
+    await until('the POST went out',()=>f.sent.length===1);
+    f.setStatus(read.promise);const reading=f.controller.reconcile();
+    post.resolve({ok:true});await sent;
+    return {settle:async()=>{read.reject(unavailable());await reading;}};};
   // Everything settled before the disconnect.
   const settled=(post,status=null,after=async()=>{})=>async(f,io)=>{io.post=post;if(status)f.setStatus(status);await f.controller.send('fold',undefined,NOTE);await after(f);return {settle:async()=>{}};};
   const refused=(code)=>()=>({ok:false,code});
@@ -610,6 +621,7 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     {row:'3k',path:3,phase:'accepted',accepted:true,reach:settled(()=>({ok:true}))},
     {row:'3l',path:3,phase:'delivered',accepted:true,reach:settled(()=>({ok:true}),null,async(f)=>{
       f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'});await f.controller.reconcile();})},
+    {row:'3m',path:3,phase:'accepted',pending:true,accepted:true,reach:answeredDuringRead},
     {row:'u',path:1,phase:'unreceived',reach:settled(()=>{throw cut();},{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'})},
   ];
   for(const {row,path,phase,pending=false,accepted=false,reach} of rows)await t.test(`${row}: path ${path}, ${phase} at the disconnect`,async()=>{
@@ -617,10 +629,11 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     f.setStatus(unavailable());
     const at=await reach(f,io);
     const [request]=f.sent;
+    assert.equal(request.note,NOTE,`${row}: the fold carries its intent note`);
     assert.equal(f.controller.state.phase,phase,`${row}: the phase at the disconnect`);
     f.controller.disconnect();
     if(pending){
-      assert.equal(f.controller.state.canRetry,false,`${row}: no retry while the first POST or its read is pending`);
+      assert.equal(f.controller.state.canRetry,false,`${row}: no retry while the first POST or a read is pending`);
       await f.controller.retry();
       assert.equal(f.sent.length,1,`${row}: a press while pending sends nothing`);
     }

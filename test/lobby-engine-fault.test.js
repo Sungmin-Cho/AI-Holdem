@@ -255,6 +255,29 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
   assert.deepEqual(result.retries, ['retry: 전송 결과를 확인하지 못했습니다.']);
 });
 
+// The lost-response run (PROBE_LOST in the review notes): the table's reconnect is held while the
+// resumed loop applies the fold, so the old view offers the retry on a disconnected table. The poll
+// presses it; the retry meets STALE_DECISION, and that view waits until the table is back with the
+// new decision.
+test('#383 path 3: the poll presses the retry a disconnected table offers, then waits out its STALE_DECISION view', POLL, async () => {
+  const clock = fakeClock();
+  const table = fakeTable({ bar: true, fold: false, connected: false, retry: true, status: '접수 여부를 확인하지 못했습니다.' });
+  const seen = [];
+  const result = await pollResumedTurn({
+    now: clock.now, sleep: clock.sleep,
+    evaluate: async (expression) => {
+      if (table.clicks.length && seen.length === 1) table.set({ fold: true, retry: false, notice: STALE, status: '차례가 바뀌었습니다.' });
+      if (seen.length === 2) table.set({ connected: true, notice: '', status: '내 차례입니다.' });
+      const answer = run(expression, table.document, clock.now);
+      seen.push(answer);
+      return answer;
+    },
+  });
+  assert.deepEqual(seen, ['retry: 접수 여부를 확인하지 못했습니다.', 'waiting: disconnected', 'open']);
+  assert.deepEqual(table.clicks, ['action-retry']);
+  assert.deepEqual(result.retries, ['retry: 접수 여부를 확인하지 못했습니다.']);
+});
+
 test('#383 path 4: no evaluation starts once the deadline has passed, so a retry offered just after it is not sent', POLL, async () => {
   const clock = fakeClock();
   const table = fakeTable({ ...REFUSED, retry: false });
