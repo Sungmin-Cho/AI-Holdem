@@ -1118,7 +1118,8 @@ export function stopStudyService(storeDir, options = {}) {
   return withClientPhase('stop', () => withClientDeadline(() => stopStudyServiceWithinBudget(storeDir, options)));
 }
 
-// #384, a stated boundary: the checkpoint and the check before every request (internal routes included) read the
+// #384, a stated boundary: the checkpoint and the check before every authorized, same-origin API or internal request
+// (a static page such as lab.html is served without it; an unauthorized request is answered 401 before it) read the
 // service's own lifetime lock here, and a refused read — a Windows sharing violation included — stops the service
 // (STUDY_CHILD_STOPPED checkpoint/request …). The check before a request is the synchronous proof that the service
 // still holds its lock (#256, #347 rely on it, right before a lab request in particular); deferring it would serve a
@@ -1200,8 +1201,9 @@ function holdUntilFile(file) {
 // registration entries) and `note(kind, key, parent, error)` say once when an entry's reads start throwing ('unread')
 // and once when one completes again ('read'); a note that throws changes nothing decided here.
 // Stated boundaries, main's and unchanged: a completed read's value decides without other evidence — a directory left
-// without its pid file in a #148 fallback window or a start time that cannot be looked up (`unknown`), a path that
-// changed to another directory while it was validated (`null`) all end the registration. And the ACL transaction
+// without its pid file in a #148 fallback window or a start time that cannot be looked up (`unknown`), a directory
+// check that failed and then found the path gone or replaced (`null`) all end the registration. (Two directory checks
+// that both completed and disagree throw: the registration stays.) And the ACL transaction
 // around the checkpoint proves the parent's loop.lock.d and pid as candidates too: a parent that lets its lock go while
 // its pid file is pending deletion (Node 20, no POSIX delete) makes that proof answer EPERM and stops the service —
 // fixing that means splitting the service's own-lock proof from its watch of parents (a lifetime lock change).

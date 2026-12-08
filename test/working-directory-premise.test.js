@@ -2,7 +2,8 @@
 // takes it that no thread of the process changes the working directory while a lock is held or its release is left for
 // later (engine/state.js, before withMutation). That premise is why its paths are not anchored (#369). This is a
 // tripwire, not a proof: a call of `chdir(` appearing in the product's source fails here, so that the premise and the
-// decision resting on it are looked at again before it ships. A call spelled otherwise (`process['chdir']`) is not seen.
+// decision resting on it are looked at again before it ships. It reads one line at a time: a call spelled otherwise
+// (`process['chdir']`) or split across lines (`chdir` and its `(` on the next) is not seen.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

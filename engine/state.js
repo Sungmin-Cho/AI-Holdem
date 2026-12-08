@@ -876,7 +876,8 @@ function unlinkOwnPid(dir, mine, hooks, read) {
 // A record the timer has parked (#385 (5), a stated boundary) ends with a take-back under its own key, with an acquire
 // under its own key that finds it no longer ours, with an install that meets it here by an identity that collides,
 // or with the process; meanwhile an acquire of the same lock under another spelling waits on this process's own live
-// pid until its deadline (LOCKED, fail-closed). A caller mixes spellings in one process: training-control keys its
+// pid until its deadline (LOCKED; on Windows the refused judging read of its last round, as #368 — fail-closed either
+// way). A caller mixes spellings in one process: training-control keys its
 // admission queue by the session's real path but takes the mutex under the spelling it was given.
 // The identity comparison is kept as it is, on the directory alone: where identities can collide (ReFS reports -1
 // for an id it cannot map, FAT, two volumes that share a serial), it can end the record of an unrelated left lock,
@@ -1007,7 +1008,8 @@ function releaseOwnInstall(dir, mine, hooks) {
 // state file under the new directory. Anchoring the paths once was weighed and not done: it changes how every
 // relative caller's path is looked up (a working directory whose name is not valid UTF-8, a search permission taken
 // from an ancestor, a working directory that cannot be read, a drive-relative Windows path), for a move no caller makes.
-// #385 (7) keeps it so, a stated boundary; test/working-directory-premise.test.js fails once production code calls process.chdir.
+// #385 (7) keeps it so, a stated boundary; test/working-directory-premise.test.js is a lexical tripwire for it (a product
+// source line that calls chdir by that name).
 export function withMutation(gameDir, fn, options) {
   const retryMs = options?.retryMs ?? MUTEX_RETRY_MS;
   const timeoutMs = options?.timeoutMs ?? MUTEX_TIMEOUT_MS;
