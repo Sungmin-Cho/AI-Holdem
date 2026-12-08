@@ -183,7 +183,7 @@ async function damagedHostTurn(t) {
     return { done: action !== null, value: action ?? { handNo, archived: hand !== null } };
   });
   const decisionId = await hostDecision();
-  const status = await api('action-status');
+  const status = await forwarded('the action status', () => api('action-status'));
   assert.deepEqual({ decisionId: status.body.decisionId, requestId: status.body.requestId }, { decisionId, requestId: null });
   let damaged = null;
   damageEngineState(sessionDir, { beforeWrite: (bytes) => {
@@ -287,7 +287,9 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   // may fail and end the relay before that answer has passed through the app. The relay's
   // durable receipt, not the answer, is the proof of admission, and it is checked first.
   const requestId = randomUUID();
-  const sent = await game.sendFold(game.decisionId, requestId);
+  // A refusal before the app passed the fold on (the relay's proof failed) is sent again, as the table's
+  // retry would; the first answer that got past the proxy is the one classified below.
+  const sent = await game.forwarded('the fold\'s first answer', () => game.sendFold(game.decisionId, requestId));
   await game.failed();
   const admitted = game.receipt();
   assert.deepEqual({ requestId: admitted.requestId, decisionId: admitted.decisionId }, { requestId, decisionId: game.decisionId });
