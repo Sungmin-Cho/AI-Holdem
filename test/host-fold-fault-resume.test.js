@@ -136,6 +136,19 @@ async function damagedHostTurn(t) {
     if (text === '') return { status: response.status, body: null };
     try { return { status: response.status, body: JSON.parse(text) }; } catch { return { status: response.status, text }; }
   };
+  // The host's next open decision once `previous` has closed. While the loop moves on it replaces
+  // state.json, and a request whose pinned read meets that replacement is refused 503
+  // RELAY_UNAVAILABLE (tools/relay-access.js): that refusal, and only it, is waited out.
+  const nextHostDecision = async (previous) => (await waitFor('the host\'s next open decision', async () => {
+    const snapshot = await api('snapshot');
+    if (snapshot.status !== 200) {
+      assert.deepEqual(snapshot, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }, 'only a refused pinned read is waited out');
+      return { done: false, value: snapshot };
+    }
+    const decisionId = snapshot.body?.view?.legal?.decisionId ?? null;
+    const state = app.manager.snapshot().state;
+    return { done: decisionId !== null && decisionId !== previous && state === 'playing', value: { decisionId, state } };
+  })).decisionId;
   const manager = (state, budgetMs = WAIT_MS) => waitFor(`the manager in ${state}`, async () => {
     const s = app.manager.snapshot();
     return { done: s.state === state && !s.pendingRequestId, value: { state: s.state, error: s.error, errorDetail: s.errorDetail } };
@@ -168,7 +181,7 @@ async function damagedHostTurn(t) {
     await command('resume');
     await manager('playing');
   };
-  return { app, sessionDir, decisionId, api, fold, sendFold, hostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
+  return { app, sessionDir, decisionId, api, fold, sendFold, hostDecision, nextHostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
 }
 
 // The hold above, without the loop, on a controlled clock: a killed relay that has gone releases
@@ -271,9 +284,9 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   });
   assert.equal(applied.decisionId, game.decisionId);
   assert.equal((await game.archivedAction(game.decisionId)).action, 'fold', 'the engine applied the host\'s fold');
-  const snapshot = await game.api('snapshot');
-  assert.equal(snapshot.status, 200);
-  assert.notEqual(snapshot.body?.view?.legal?.decisionId ?? null, game.decisionId, 'the decision has closed');
+  // The decision has closed: the loop moves on to the host's next open decision and parks there,
+  // so the retry below meets the relay at rest, not the next hand's state writes.
+  assert.notEqual(await game.nextHostDecision(game.decisionId), game.decisionId);
   // The table's retry of that request now meets a closed decision.
   assert.deepEqual(await game.fold(game.decisionId, requestId), { status: 409, body: { ok: false, code: 'STALE_DECISION' } });
   assert.equal(game.receipt().phase, 'consumed');
