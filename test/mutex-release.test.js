@@ -1343,24 +1343,33 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
 // was handed the same pid — and, on a file system that hands numbers out again (ext4), the same directory and pid file
 // numbers. Pinning and comparing the record then match the dead owner judged; only the pid's being alive tells them
 // apart. The short mutex's reclaim asks once, after the pin matched, whether the pid of a valid one-line record is alive
-// (hooks.alive stands in for that look): alive, it takes its pin away and backs off — the lock stays the live owner's.
-// Once the pin is gone it runs the mismatch branch's cleanup of an emptied directory (a non-recursive rmdir, which a
-// live owner's pid file keeps from removing anything): an owner that let go while the pin was in place met it at its
-// own rmdir, and its directory goes in the same round, as on main — not left for waiters to take as an install in
-// progress for 6 s. The pid is dead when judged and alive only once the pin is in place (afterLink); the look happens
-// with the pin there; the reclaimer never unlinks the pid file. A pin whose unlink is refused (Windows: another program
-// holds the file without delete sharing) is left, the directory is not even tried, and the reclaim backs off: LOCKED,
-// never that errno.
-test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check backs off, removing only a directory its owner emptied', async (t) => {
+// (hooks.alive stands in for that look): alive, it never unlinks that pid file — it takes its pin away and goes on to
+// its own rmdir (`rmdirReclaimed`, not recursive), which decides. While the owner holds its pid file the rmdir fails and
+// the reclaim backs off (LOCKED), the lock the owner's; an owner that let go while the pin was in place met it at its
+// own rmdir, and its directory goes in the same round, as on main — with a dead reclaimer's pin swept first, as main's
+// rmdir does, and a live reclaimer's left. The pid is dead when judged and alive only once the pin is in place
+// (afterLink); the look happens with the pin there. A pin whose unlink is refused (Windows: another program holds the
+// file without delete sharing) is left, the directory is not even tried, and the reclaim backs off: LOCKED, never that
+// errno.
+test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never unlinks that pid file: it unpins and lets its rmdir decide', async (t) => {
   const listing = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : null);
-  const pinName = /^pid\.reclaim\.\d+\.[0-9a-f]{8}$/;
+  const record = (dir) => { try { return fs.readFileSync(path.join(dir, 'pid'), 'utf8'); } catch (error) { return error.code; } };
+  const ownPin = new RegExp(`^pid\\.reclaim\\.${process.pid}\\.[0-9a-f]{8}$`);
+  const otherPin = /^pid\.reclaim\.(\d+)\.[0-9a-f]{8}$/;
   const realRmdir = fs.rmdirSync, realUnlink = fs.unlinkSync;
+  // Another reclaimer's pin on the same pid file: a second name for it, under that reclaimer's pid.
+  const pinOf = (root, reclaimer) => {
+    const dir = path.join(root, NAME);
+    fs.linkSync(path.join(dir, 'pid'), path.join(dir, `pid.reclaim.${reclaimer}.0badc0de`));
+  };
   // `release`: the owner lets go while the pin is in place, right after the look — its own release, which unlinks
-  // its pid file and then meets the pin at its rmdir.
+  // its pid file and then meets the pin at its rmdir. The reclaim's own steps are recorded up to its entry (its
+  // release after the critical section is not compared), the owner's separately; an entered attempt says whose pid
+  // the lock held inside it.
   const attempt = async (root, alive, { refusePin = false, release = false } = {}) => {
     const dir = path.join(root, NAME);
     const asked = [], touched = [], owner = [];
-    let linked = false, owning = false;
+    let linked = false, owning = false, atEntry = null;
     const seen = (step) => (owning ? owner : touched).push(step);
     const rmdir = t.mock.method(fs, 'rmdirSync', function rmdirSeen(file, ...rest) {
       if (path.resolve(String(file)) !== path.resolve(dir)) return realRmdir.call(this, file, ...rest);
@@ -1374,10 +1383,10 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check backs o
       const name = path.basename(String(file));
       if (path.dirname(path.resolve(String(file))) === path.resolve(dir)) {
         if (name === 'pid') seen('unlink pid');
-        else if (pinName.test(name)) {
+        else if (ownPin.test(name)) {
           if (refusePin) { seen('pin refused'); throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); }
           seen('unpin');
-        }
+        } else if (otherPin.test(name)) seen(`sweep ${otherPin.exec(name)[1]}`);
       }
       return realUnlink.call(this, file, ...rest);
     });
@@ -1395,54 +1404,50 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check backs o
         return alive && linked;
       },
     };
+    const inside = () => { atEntry = [...touched]; return `entered ${record(dir)}`; };
     try {
-      return await withNamedLock(root, NAME, () => 'entered', { hooks, timeoutMs: 0 })
-        .then((value) => [value, asked, touched, owner], (error) => [`failed ${error.code ?? error.message}`, asked, touched, owner]);
+      return await withNamedLock(root, NAME, inside, { hooks, timeoutMs: 0 })
+        .then((value) => [value, asked, atEntry, owner], (error) => [`failed ${error.code ?? error.message}`, asked, touched, owner]);
     } finally {
       rmdir.mock.restore();
       unlink.mock.restore();
     }
   };
   const looked = [[DEAD_PID, true, 2]];
-  const record = (dir) => { try { return fs.readFileSync(path.join(dir, 'pid'), 'utf8'); } catch (error) { return error.code; } };
+  const entered = `entered ${process.pid}`;
   // Each case is its own subtest, so that a failure in one does not hide the others.
-  // The owner lets go while the pin is in place: the directory goes in the same round, and the next acquire, with the
-  // default budget, takes the free path.
+  // (가) The owner lets go while the pin is in place: its directory goes in the same round, and this very acquire —
+  // with no budget to wait — enters.
   await t.test('the owner lets go while the pin is in place', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
-    const dir = path.join(root, NAME);
-    const cleared = await attempt(root, true, { release: true });
-    const gone = absent(dir);
-    const next = await withNamedLock(root, NAME, ownPid(root)).catch((error) => `failed ${error.code}`);
-    assert.deepEqual([cleared, gone, next, absent(dir)],
-      [['failed LOCKED', looked, ['unpin', 'rmdir'], ['unlink pid', 'rmdir ENOTEMPTY']], true, String(process.pid), true]);
+    assert.deepEqual([await attempt(root, true, { release: true }), absent(path.join(root, NAME))],
+      [[entered, looked, ['unpin', 'rmdir'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
   });
-  // The owner keeps its lock: the rmdir after the unpin meets its pid file, and everything stays as it was. The owner
-  // lets go later, by its own release, and an installer takes the free path.
+  // (나) The owner keeps its lock: the rmdir after the unpin meets its pid file, and everything stays as it was. The
+  // owner lets go later, by its own release, and an installer takes the free path.
   await t.test('the owner keeps its lock', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
     const dir = path.join(root, NAME);
     const backedOff = await attempt(root, true);
     const left = [listing(dir), record(dir)];
-    fs.rmSync(path.join(dir, 'pid'), { force: true });
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
+    if (!absent(dir)) fs.rmdirSync(dir);
     const installer = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
     assert.deepEqual([backedOff, left, installer, absent(dir)],
       [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)], String(process.pid), true]);
   });
-  // Or another reclaimer finds the owner dead after all.
+  // Or another reclaimer finds the owner dead after all, and takes the lock as main does.
   await t.test('another reclaimer finds the owner dead after all', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
     const first = await attempt(root, true);
     const then = await attempt(root, false);
-    // (The entered attempt's own steps — the reclaim's and its release's — are not compared: only that it entered.)
-    assert.deepEqual([first, then.slice(0, 2), absent(path.join(root, NAME))],
-      [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], ['entered', looked], true]);
+    assert.deepEqual([first, then, absent(path.join(root, NAME))],
+      [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [entered, looked, ['unlink pid', 'unpin', 'rmdir'], []], true]);
   });
-  // A pin whose unlink is refused is left, the directory is not tried, and the reclaim backs off all the same.
+  // (다) A pin whose unlink is refused is left, the directory is not tried, and the reclaim backs off all the same.
   await t.test('a refused unpin', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
@@ -1450,9 +1455,30 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check backs o
     const kept = await attempt(root, true, { refusePin: true });
     const names = listing(dir) ?? [];
     const keptRecord = record(dir);
-    for (const name of names) if (pinName.test(name)) fs.unlinkSync(path.join(dir, name));
-    assert.deepEqual([kept, names.length, names.filter((name) => pinName.test(name)).length, keptRecord],
+    for (const name of names) if (ownPin.test(name)) fs.unlinkSync(path.join(dir, name));
+    assert.deepEqual([kept, names.length, names.filter((name) => ownPin.test(name)).length, keptRecord],
       [['failed LOCKED', looked, ['pin refused'], []], 2, 1, String(DEAD_PID)]);
+  });
+  // (라) Another reclaimer pinned the same record and died: once the owner lets go, this reclaim's rmdir meets that
+  // dead reclaimer's pin, sweeps it, and the directory goes in the same round — this acquire enters.
+  await t.test('the owner lets go while a dead reclaimer\'s pin is also there', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    pinOf(root, DEAD_PID);
+    assert.deepEqual([await attempt(root, true, { release: true }), absent(path.join(root, NAME))],
+      [[entered, [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY', `sweep ${DEAD_PID}`, 'rmdir'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
+  });
+  // (마) The control: a live reclaimer's pin is not swept — the directory stays, holding only that pin, LOCKED.
+  await t.test('the owner lets go while a live reclaimer\'s pin is also there', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    pinOf(root, process.ppid);
+    const dir = path.join(root, NAME);
+    const outcome = await attempt(root, true, { release: true });
+    const names = listing(dir);
+    for (const name of names ?? []) fs.unlinkSync(path.join(dir, name));
+    assert.deepEqual([outcome, names],
+      [['failed LOCKED', [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY'], ['unlink pid', 'rmdir ENOTEMPTY']], [`pid.reclaim.${process.ppid}.0badc0de`]]);
   });
 });
 

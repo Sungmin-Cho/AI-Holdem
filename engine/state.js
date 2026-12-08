@@ -482,16 +482,20 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // #385 (2b): `recheck` (the short mutex's reclaim only) is asked, once the pinned file and its record have matched the
 // dead owner judged, whether the pid of a valid one-line record is alive after all. A preempted reclaimer can wake
 // after another one finished and a new owner N — handed the same pid, on a file system that handed both numbers out
-// again — installed: everything then matches, and only N's being alive tells it apart. A live pid releases the pin and
-// backs off (LOCKED), never removing the live owner's lock: after the pin, only the mismatch branch's non-recursive
-// rmdir, which a live owner's pid file makes fail, and which removes the directory of an owner that let go while the
-// pin was in place (its own rmdir met the pin). An empty or malformed record keeps the age
+// again — installed: everything then matches, and only N's being alive tells it apart. A live pid's file is never
+// unlinked: the reclaim releases its pin and goes on to its own non-recursive rmdir (`rmdirReclaimed`), which a live
+// owner's pid file makes fail (LOCKED this round) and which removes the directory of an owner that let go meanwhile,
+// as on main. An empty or malformed record keeps the age
 // verdict already made (the 6 s rule); the lifetime lock (whose record carries a start time) and the fallback without
 // a link are not re-checked. Costs, accepted: an unrelated process handed that pid between the judgement and this
 // look keeps the lock LOCKED for as long as it lives (as one handed it before the judgement already did); on Windows a
 // pin another program holds without delete sharing is left when its unlink fails — never thrown. It is then a
 // reclaim name left like any other, and waiters treat it as they treat those (#347): what they do with it once the
 // owner has let go — back off, remove it, fail on a refused removal — is main's, unchanged here.
+//
+// Returns true when the reclaim is to go on to its rmdir (`rmdirReclaimed`, whose non-recursive rmdir then decides):
+// the pid file judged stale was unlinked (or there was none), or — the short mutex only — the pinned record's pid is
+// alive and the pin is gone, the pid file left in place. False: the reclaim backs off this round.
 function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
@@ -555,15 +559,13 @@ function detachStalePidFile(dir, expected, hooks, recheck) {
         || (now.evidence ?? null) !== (expectedPidFile.evidence ?? null)) {
         matches = false;
       } else if (recheck && now.pid !== null && now.startTime === null && recheck(now.pid)) {
-        // The pid is alive: a live owner's lock. The pin goes first; one that cannot be unlinked is left (an accepted
-        // cost) and nothing else is tried. Once it is gone, the mismatch branch's cleanup, as it is there (its errors
-        // included): an owner that let go meanwhile met the pin at its own rmdir, and its emptied directory goes now,
-        // as on main. The rmdir is not recursive, so the live owner's pid file, while there, keeps it from removing
-        // anything (ENOTEMPTY).
-        let unpinned = true;
-        try { dropAside(); } catch { unpinned = false; }
-        if (unpinned) removeDeletedLockDir(dir, expected);
-        return false;
+        // The pid is alive: a live owner's lock. Its pid file is not unlinked; the pin goes, and the reclaim goes on to
+        // its rmdir (true), which decides: it is not recursive, so the live owner's pid file, while there, keeps it from
+        // removing anything (ENOTEMPTY: LOCKED this round), and an owner that let go meanwhile — whose own rmdir met
+        // this pin — leaves a directory it removes, as on main. A pin that cannot be unlinked is left (an accepted
+        // cost): the reclaim backs off without trying anything else.
+        try { dropAside(); } catch { return false; }
+        return true;
       }
     }
     if (!matches) {
