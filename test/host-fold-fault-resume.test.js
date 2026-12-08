@@ -47,18 +47,18 @@ const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (error
 // GATE_MARGIN_MS before that, gone or not, so the deadline never decides the poll's outcome.
 // The first released failure records whether the relay had gone, and `onRelease()` at that moment.
 const GATE_MARGIN_MS = 2000;
-function relayWaits(t, { alive = (pid) => !gone(pid), base = null } = {}) {
+function relayWaits(t, { alive = (pid) => !gone(pid), base = null, now = Date.now, wait = sleep } = {}) {
   const previous = globalThis.fetch, original = base ?? previous;
   const waits = { calls: [], killed: null, released: null, onRelease: () => null };
   const wrapper = function (url, init) {
     if (!String(url).includes('/api/wait-action?')) return original.call(this, url, init);
-    const start = Date.now();
+    const start = now();
     const call = { start, deadline: start + Number(new URL(String(url)).searchParams.get('timeoutMs')), pending: true };
     waits.calls.push(call);
     return original.call(this, url, init).finally(() => { call.pending = false; }).catch(async (error) => {
       if (waits.killed !== null) {
-        while (alive(waits.killed) && Date.now() < call.deadline - GATE_MARGIN_MS) await sleep(20);
-        waits.released ??= { relayGone: !alive(waits.killed), before: call.deadline - Date.now(), mark: waits.onRelease() };
+        while (alive(waits.killed) && now() < call.deadline - GATE_MARGIN_MS) await wait(20);
+        waits.released ??= { relayGone: !alive(waits.killed), at: now(), mark: waits.onRelease() };
       }
       throw error;
     });
@@ -152,28 +152,28 @@ async function damagedHostTurn(t) {
   return { app, sessionDir, decisionId, api, fold, hostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
 }
 
-// The hold above against the loop's own deadline, without the loop: a poll whose relay never
-// exits still fails before its deadline (the test then sees relayGone false and stops), and one
-// whose relay exits is released as soon as it has gone.
-test('#383 path 1 gate: a held poll failure reaches the loop before the poll\'s own deadline', { timeout: 30000 }, async (t) => {
-  for (const exitsAfterMs of [null, 100]) {
+// The hold above, without the loop, on a controlled clock: a killed relay that has gone releases
+// the poll's failure at once; one that stays alive releases it at the cutoff, GATE_MARGIN_MS
+// before the poll's own deadline; and a poll is armable only while it leaves room for the gate.
+test('#383 path 1 gate: a held poll failure is released when the relay has gone, or at the cutoff before the poll\'s deadline', { timeout: 30000 }, async (t) => {
+  for (const exitsAfterMs of [null, 500]) {
+    let at = 1_700_000_000_000, sleeps = 0, exitAt = null;
+    const now = () => at;
+    const wait = async (ms) => { if (++sleeps > 10000) throw new Error('the hold slept 10000 times'); at += ms; };
     const fails = [];
     const base = () => new Promise((_, reject) => { fails.push(reject); });
-    let exitedAt = null;
-    const waits = relayWaits(t, { base, alive: () => exitsAfterMs === null || exitedAt === null || Date.now() < exitedAt });
-    const timeoutMs = GATE_MARGIN_MS + 600;
+    const waits = relayWaits(t, { base, now, wait, alive: () => exitAt === null || at < exitAt });
+    const timeoutMs = 60000, start = at, cutoff = start + timeoutMs - GATE_MARGIN_MS;
     const poll = fetch(`http://127.0.0.1:9/api/wait-action?expectDecisionId=d-1-preflop-1&timeoutMs=${timeoutMs}`);
-    const outcome = poll.then(() => 'resolved', (error) => error.message);
-    let timer;
-    const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve('deadline'), timeoutMs); });
-    assert.equal(armablePoll(waits.calls, 1000), null, 'a poll this short leaves no room for a 1 s gate');
-    assert.equal(armablePoll(waits.calls, 0), waits.calls[0]);
+    assert.equal(armablePoll(waits.calls, 10000, cutoff - 10000), waits.calls[0], 'room for a 10 s gate until 10 s before the cutoff');
+    assert.equal(armablePoll(waits.calls, 10000, cutoff - 10000 + 1), null, 'and none after');
+    at += 1000;
     waits.killed = 2 ** 22;
-    if (exitsAfterMs !== null) exitedAt = Date.now() + exitsAfterMs;
+    if (exitsAfterMs !== null) exitAt = at + exitsAfterMs;
     fails[0](new TypeError('fetch failed'));
-    const first = await Promise.race([outcome, deadline]).finally(() => clearTimeout(timer));
-    assert.equal(first, 'fetch failed', 'the failure reached the loop before the poll\'s deadline');
-    assert.equal(waits.released.relayGone, exitsAfterMs !== null);
+    await assert.rejects(poll, /fetch failed/);
+    assert.deepEqual({ relayGone: waits.released.relayGone, at: waits.released.at - start },
+      exitsAfterMs === null ? { relayGone: false, at: cutoff - start } : { relayGone: true, at: 1000 + exitsAfterMs });
     waits.restore();
   }
 });

@@ -188,6 +188,10 @@ const fakeClock = (start = 1_700_000_000_000, limit = 1000) => {
   } };
 };
 const POLL = { timeout: 10000 };
+// The table after a refused fold, as server/public/app.js paints it (and as the refused probe
+// recorded it): the bar stays up for the retained decision, fold is disabled while the action is
+// pending, and the retry is offered. Fold stays disabled until the next decision opens.
+const REFUSED = { bar: true, fold: false, connected: true, retry: true };
 const STALE = formatActionNotice({ code: 'STALE_DECISION' }), CLOSED = formatActionNotice({ code: 'DECISION_CLOSED' });
 const CANCELLED = formatActionNotice({ code: 'ACTION_CANCELLED' });
 
@@ -224,14 +228,14 @@ test('#383 path 3: a notice that leaves the decision open does not hold the poll
 
 test('#383 path 1: after resume the poll presses the retry of a refused fold, then waits for the open decision', POLL, async () => {
   const clock = fakeClock();
-  const table = fakeTable({ connected: true, retry: true, status: '전송 결과를 확인하지 못했습니다.' });
+  const table = fakeTable({ ...REFUSED, status: '전송 결과를 확인하지 못했습니다.' });
   const seen = [];
   const result = await pollResumedTurn({
     now: clock.now, sleep: clock.sleep,
     evaluate: async (expression) => {
       // The retry went out: the relay accepts it, the table waits, then the resumed loop opens
       // the host's next decision.
-      if (table.clicks.length) table.set(seen.length === 1 ? { retry: false, status: '액션이 접수됐습니다.' } : { bar: true, status: '내 차례입니다.' });
+      if (table.clicks.length) table.set(seen.length === 1 ? { retry: false, status: '액션이 접수됐습니다.' } : { fold: true, status: '내 차례입니다.' });
       const answer = run(expression, table.document, clock.now);
       seen.push(answer);
       return answer;
@@ -244,7 +248,7 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 
 test('#383 path 4: no evaluation starts once the deadline has passed, so a retry offered just after it is not sent', POLL, async () => {
   const clock = fakeClock();
-  const table = fakeTable({ connected: true });
+  const table = fakeTable({ ...REFUSED, retry: false });
   const deadline = clock.now() + 1000;
   let evaluations = 0;
   const failure = await pollResumedTurn({
@@ -263,7 +267,7 @@ test('#383 path 4: no evaluation starts once the deadline has passed, so a retry
 
 test('#383 path 4: an evaluation that runs past the deadline does not press the retry it finds', POLL, async () => {
   const clock = fakeClock();
-  const table = fakeTable({ connected: true, retry: true });
+  const table = fakeTable(REFUSED);
   const failure = await pollResumedTurn({
     budgetMs: 1000, now: clock.now, describe: () => 'playing', sleep: clock.sleep,
     // The evaluation starts in time, but the browser runs it only after the deadline.
@@ -278,7 +282,7 @@ test('#383 path 4: at the deadline itself the poll starts no evaluation and the 
   // table offers the retry from then on.
   {
     const clock = fakeClock();
-    const table = fakeTable({ connected: true });
+    const table = fakeTable({ ...REFUSED, retry: false });
     const deadline = clock.now() + 1000;
     let evaluations = 0;
     const failure = await pollResumedTurn({
@@ -293,7 +297,7 @@ test('#383 path 4: at the deadline itself the poll starts no evaluation and the 
   // Inner guard: an evaluation that the browser runs exactly at the deadline returns 'late'.
   {
     const clock = fakeClock();
-    const table = fakeTable({ connected: true, retry: true });
+    const table = fakeTable(REFUSED);
     const failure = await pollResumedTurn({
       budgetMs: 1000, now: clock.now, describe: () => 'playing', sleep: clock.sleep,
       evaluate: async (expression) => { clock.advance(1000); return run(expression, table.document, clock.now); },
