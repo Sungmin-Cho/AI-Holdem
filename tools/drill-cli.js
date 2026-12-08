@@ -69,16 +69,25 @@ export async function withDrillLock(storeDir, fn) {
   return withNamedLock(root, DRILL_LOCK, fn);
 }
 // The same lock, tried once and never waited for: taken when it is free or its owner is dead, LOCKED otherwise.
-// On Windows a lock name that is being deleted answers EPERM for a moment (engine/state.js, readLockForWaiter); a
-// waiter judges it again on its next round, and with no next round here that is contention like any other.
-async function withDrillLockNow(storeDir, fn) {
+// On Windows a judging read of the lock can be refused for a moment — a name being deleted (EPERM) or another program
+// holding the pid file without read sharing (EBUSY, #384); engine/state.js readLockForWaiter. A waiter judges it again
+// on its next round; with no next round here, the engine throws that read's error at the deadline and tells us which
+// object it is (`onUnjudged`). That very error, before the section is entered, is contention like any other: LOCKED.
+// Anything else is thrown as it is — a reclaim step that failed after the lock was judged (its rmdir's EPERM after the
+// 2 s wait, a link or unlink error), a temporary directory that could not be made, the section's own errors. Those
+// were LOCKED too before #384 for EPERM, and could make the lab retry a 2 s synchronous wait thirty times.
+// `lockHooks` is a test seam for the engine's hooks (its `platform` decides the engine's Windows deferral); production
+// callers pass none.
+async function withDrillLockNow(storeDir, fn, lockHooks) {
   const root = trainingRoot(storeDir);
   ensureDir(root);
   let entered = false;
+  let unjudged = null;
   try {
-    return await withNamedLock(root, DRILL_LOCK, () => { entered = true; return fn(); }, { timeoutMs: 0 });
+    return await withNamedLock(root, DRILL_LOCK, () => { entered = true; return fn(); },
+      { timeoutMs: 0, hooks: lockHooks, onUnjudged: (error) => { unjudged = error; } });
   } catch (error) {
-    if (!entered && process.platform === 'win32' && error?.code === 'EPERM') throw coded('LOCKED', 'the drill lock is being released');
+    if (!entered && unjudged !== null && error === unjudged) throw coded('LOCKED', 'the drill lock cannot be judged just now');
     throw error;
   }
 }
@@ -799,10 +808,10 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
  *   recorded(wanted, at)  called once the views are on disk, before the release
  *   deliver()          hands the content over
  *   entered()          called first thing with the drill lock in hand (a timing diagnostic)
- * `fault` is a test seam between the writes.
+ * `fault` is a test seam between the writes; `lockHooks` one for the drill lock's engine hooks (#384).
  */
 export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }), check = () => {}, recorded = () => {}, deliver = () => {},
-  clock = () => new Date().toISOString(), fault = () => {}, entered = () => {} } = {}) {
+  clock = () => new Date().toISOString(), fault = () => {}, entered = () => {}, lockHooks } = {}) {
   return withDrillLockNow(storeDir, () => {
     entered();
     let session = null;
@@ -850,7 +859,7 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
     recorded(wanted, at);
     deliver(at);
     return { session: token, at, ledger: wanted.ledger, file: wanted.file };
-  });
+  }, lockHooks);
 }
 
 // A run is provably finished only when its whole shape says so. Anything else

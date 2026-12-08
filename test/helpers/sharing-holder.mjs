@@ -1,0 +1,53 @@
+// A Windows program that holds a file open without sharing anything, as a scanner or a backup tool might (#368, #384):
+// while it does, Node's own open of the file fails EBUSY. PowerShell opens the file with FileShare.None and says `held`
+// (if it cannot open it, it exits 2 without saying so). Once `go()` has been called it holds the file `holdMs` more,
+// then lets go and exits 0 on its own. Its own stopwatch, started before `held`, bounds its life should `go()` never
+// come: past `gateMs` it lets go and exits 3 — a bound on the holder, not something a test asserts about time.
+// `goFile` must be outside the directory under test (it is how the test tells the holder to start counting).
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { registerOwnedProcess } from './owned-fixtures.mjs';
+
+// A wait that ends: what the promise settles to, or an error once `ms` have passed.
+export function within(promise, ms, what) {
+  let timer;
+  const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000 }) {
+  if (process.platform !== 'win32') throw new Error('holdWithoutSharing needs Windows');
+  if (!goFile) throw new TypeError('goFile is required');
+  const quoted = (name) => name.replace(/'/g, "''");
+  const script = `try { $f = [System.IO.File]::Open('${quoted(file)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
+    + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
+    + `while (-not (Test-Path -LiteralPath '${quoted(goFile)}')) { if ($gate.ElapsedMilliseconds -ge ${gateMs}) { $f.Close(); exit 3 }; Start-Sleep -Milliseconds 20 }; `
+    + `Start-Sleep -Milliseconds ${holdMs}; $f.Close(); [Console]::Out.WriteLine('closed')`;
+  const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  // Listen before anything can fail: a launch that fails reports `error` (and no pid).
+  let out = '', err = '', launchError = null;
+  const closed = new Promise((resolve) => { holder.on('close', (code) => resolve(code)); });
+  const held = new Promise((resolve, reject) => {
+    holder.on('error', (error) => { launchError = error; reject(error); });
+    // A launch that fails for want of descriptors (EMFILE) has no output streams; its `error` is what the test reports.
+    holder.stdout?.on('data', (chunk) => { out += chunk; if (out.includes('held')) resolve(); });
+    holder.stderr?.on('data', (chunk) => { err += chunk; });
+    closed.then((code) => reject(launchError ?? new Error(`the holder ended (${code}) before it held the file: ${out.trim()} ${err}`)));
+  });
+  held.catch(() => {}); // the caller awaits it
+  if (holder.pid) registerOwnedProcess(holder, 'file holder without sharing');
+  return {
+    held: within(held, 30_000, 'the holder to hold the file'),
+    closed,
+    output: () => `${out.trim()} ${err.trim()}`.trim(),
+    // The countdown starts now.
+    go() { fs.closeSync(fs.openSync(goFile, 'w')); },
+    // Whatever happened, the holder does not outlive the test.
+    async stop() {
+      if (holder.pid && holder.exitCode === null && holder.signalCode === null) holder.kill();
+      await within(closed, 10_000, 'the holder to exit').catch(() => {});
+    },
+  };
+}
