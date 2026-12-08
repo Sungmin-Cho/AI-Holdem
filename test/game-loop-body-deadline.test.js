@@ -120,11 +120,14 @@ const relayCalls = (() => {
       aborted = stall;
       queueMicrotask(() => { if (aborted === stall) aborted = null; });
     },
-    // After each test (its assertions have run): a deadline timer a broken call left running is not left
-    // to keep the process alive.
+    // After each test (its assertions have run): a deadline timer or a cancel listener a broken call left
+    // behind is not left to keep the process alive or to hold its signal.
     dispose() {
       for (const handle of handles) realClearTimeout(handle);
       handles.clear();
+      for (const entry of added) if (stillAttached(entry)) entry.target.removeEventListener(entry.type, entry.listener);
+      added = [];
+      unclaimed = [];
     },
     // The named timer armed for the request being sent now: armed in this same step, still running, and not
     // claimed by an earlier request.
@@ -249,6 +252,11 @@ async function unwind(loop, operation, stalls) {
   if (stop.status === 'rejected') throw stop.reason;
 }
 
+// The test's own cleanup of a loop (a hook, so it also runs when the setup fails): bounded like `unwind`, so a
+// stop that never settles cannot hold the file. A failed or late stop has already failed the test in `unwind`
+// when the test got that far.
+const stopWithin = (loop) => settledWithin(Promise.resolve().then(() => loop.requestStop()), UNWIND_MS);
+
 // Once the loop has its named fallback: a stall that ignored the abort, or answered after the fallback, was
 // ended by the call's fallback; one that answered first had its fallback cleared when the call ended.
 function assertFallback(stall) {
@@ -304,7 +312,7 @@ for (const stage of ['body', 'request']) {
         port: 0, waitMs: 0, localHttpProbeMs: probeMs, serverStartMs: 60_000 * WIN32_SCALE,
         scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
       } });
-      t.after(() => loop.requestStop().catch(() => {}));
+      t.after(() => stopWithin(loop));
       const health = [];
       const stalls = stallRequests(t, ({ url, headers }) => {
         if (url.pathname !== '/api/health' || headers.has('x-session-token')) return false;
@@ -344,7 +352,7 @@ for (const answer of ['ignores', 'honours']) {
         const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
           port: 0, waitMs: 0, localHttpProbeMs: probeMs, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
         } });
-        t.after(() => loop.requestStop().catch(() => {}));
+        t.after(() => stopWithin(loop));
         const challenge = (url) => (url.searchParams.get('token') ?? '').startsWith('SIDECAR_AUTH_CHALLENGE_');
         const stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/snapshot' && headers.get('x-loop-probe') === '1'
           && (probe === 'challenge') === challenge(url), { answer, stage, status: probe === 'challenge' ? 401 : 200 });
@@ -390,7 +398,7 @@ for (const answer of ['ignores', 'honours']) {
         port: 0, waitMs: 40, localHttpProbeMs: probeMs, controlProtocolVersion: 1, log,
         scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
       } });
-      t.after(() => loop.requestStop().catch(() => {}));
+      t.after(() => stopWithin(loop));
       const stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/health' && headers.has('x-session-token'), { answer, stage });
       const resuming = loop.resume();
       resuming.catch(() => {});
@@ -433,7 +441,7 @@ for (const [stage, answer] of [['body', 'ignores'], ['body', 'honours'], ['reque
     const options = { gameDir, resolver: async () => ({ player: null, upper: null, notices: [] }),
       opts: { port: 0, waitMs: 10_000, opponentRuntime: 'policy', hints: 'on' } };
     const first = createGameLoop(options);
-    t.after(() => first.requestStop().catch(() => {}));
+    t.after(() => stopWithin(first));
     await first.bootstrap({ ai: 5, mode: 'cash-training', stackBb: 100, hands: 1, opponentRuntime: 'policy', hints: 'on' });
     // Button 3, blinds 4 and 5: the host acts first, so the first decision the loop prepares is the host's.
     const stateFile = path.join(gameDir, 'state.json');
@@ -443,9 +451,10 @@ for (const [stage, answer] of [['body', 'ignores'], ['body', 'honours'], ['reque
     initialized.button = 2;
     fs.writeFileSync(stateFile, JSON.stringify(initialized));
     resolveSessionReference(gameDir, { createNew: true });
-    await first.requestStop();
+    const firstStopped = await stopWithin(first);
+    assert.ok(!firstStopped.late && !firstStopped.error, `the first loop stopped (${describe(firstStopped, 0)})`);
     const loop = createGameLoop(options);
-    t.after(() => loop.requestStop().catch(() => {}));
+    t.after(() => stopWithin(loop));
     await loop.resume();
     const stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/health' && headers.has('x-session-token'), { answer, stage });
     relayCalls.reset();
@@ -476,13 +485,13 @@ async function stalledWait(t, { answer, waitMs, pick, status = 200, stage = 'bod
   const loop = createGameLoop({ gameDir, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {
     port: 0, waitMs, opponentRuntime: 'policy', controlProtocolVersion: 1, log, ...(actionTimeoutMs ? { actionTimeoutMs } : {}),
   } });
-  t.after(() => loop.requestStop().catch(() => {}));
+  t.after(() => stopWithin(loop));
   await loop.bootstrap({ ai: 1, stack: 5_000, opponentRuntime: 'policy' });
   const polls = [];
   const stalls = stallRequests(t, ({ url }) => {
     if (url.pathname !== '/api/wait-action') return false;
     polls.push({ at: performance.now(), timeoutMs: url.searchParams.get('timeoutMs') });
-    return pick(url, polls.length - 1);
+    return pick(url, polls.length - 1, gameDir);
   }, { answer, status, stage });
   relayCalls.reset();
   const running = loop.run();
@@ -674,9 +683,17 @@ for (const answer of ['ignores', 'honours']) {
   test(`#382 ⑤g wait-action: a stalled drain at the human deadline ends at its own 10 s deadline and the run fails with it as before (${answer})`, { timeout: 120_000 * WIN32_SCALE }, async (t) => {
     relayCalls.reset();
     const helper = answer === 'ignores';
-    let drains = 0;
+    // The drain is the first poll for the decision the loop has closed. An ordinary poll can also carry
+    // timeoutMs=0 (the deadline passing while the relay is checked), so that alone does not pick it.
+    const closed = [];
     const { loop, running, stalls } = await stalledWait(t, { answer, waitMs: 60_000, actionTimeoutMs: 2_000,
-      pick: (url) => url.searchParams.get('timeoutMs') === '0' && ++drains === 1 });
+      pick: (url, index, gameDir) => {
+        if (url.searchParams.get('timeoutMs') !== '0' || closed.length) return false;
+        const control = readJson(path.join(gameDir, '.session-control.json'));
+        if (control.closedDecisionId == null || control.closedDecisionId !== url.searchParams.get('expectDecisionId')) return false;
+        closed.push(control.closedDecisionId);
+        return true;
+      } });
     let ran = null;
     try {
       await reached(stalls, 'the drain\'s body');
@@ -687,6 +704,7 @@ for (const answer of ['ignores', 'honours']) {
     assert.ok(!ran.late, `the run ended (${describe(ran, stalls[0].calledAt)})`);
     assert.equal(ran.error?.name, 'TimeoutError', describe(ran, stalls[0].calledAt));
     assert.equal(ran.error?.code, 23);
+    assert.equal(closed.length, 1, 'the stalled poll drained a closed decision');
     assert.ok(ran.at - stalls[0].calledAt < 10_000 + SLACK_MS, 'at the drain\'s deadline');
     assertDeadlineAbort(stalls[0], { budgetMs: 10_000, reasonName: 'TimeoutError', helper });
     assertNothingLeft({ helper });
