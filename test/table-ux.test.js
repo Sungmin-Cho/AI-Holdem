@@ -76,7 +76,7 @@ function fixture(options = {}) {
     timeoutMs: 15, onState: options.onState,
     postAction: async (body) => { sent.push(body); return options.post ? options.post(body) : { ok: true }; },
     getSnapshot: async () => snapshot,
-    getStatus: async () => { if (status instanceof Error) throw status; return status; },
+    getStatus: async () => { if (options.status) return options.status(); if (status instanceof Error) throw status; return status; },
   });
   return { controller, values, sent, snapshot, setSnapshot: (value) => { snapshot = value; }, setStatus: (value) => { status = value; } };
 }
@@ -514,6 +514,13 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // afterwards with the fold's receipt in the row marked + (3f+, 3g+, 3m+, 3n+, 3p+): a read the app
 // forwarded before the relay went can still answer after the stream closed. Path 1's relay is gone
 // before the POST, so its reads only fail.
+// The sweep test after this one runs every ordering of the two paths' events and checks these
+// columns by rule, including orderings no row names: the hint-clear's read and the POST both pending
+// at the disconnect, the POST then answered (m47); the stream failing again while the POST or a read
+// is pending, since it retries through the outage (m49); and every way the outage ends, among them
+// the stream failing again while the retry is pending (m50) and a reconnect to the next decision (m51).
+// Every mutation in the legend fails the sweep too, except m25 in unreceived (row u) and m35 (row
+// 3c): the sweep makes neither that phase nor a TIMEOUT.
 // After resume, path 1 reopens the same decision with no receipt, and the retry is accepted. In
 // path 3 the resumed loop has applied the fold: a retry pressed on the old view meets
 // STALE_DECISION, and that decision then sends nothing.
@@ -588,15 +595,18 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m44 a SyntaxError raised before the disconnect releases the request
 //   m45 a read the disconnect superseded, answering, drops the known receipt
 //   m46 a read the disconnect superseded, answering, releases the request
+//   m47 an ok answer is ignored while a read is pending on a disconnected table
+//   m49 a disconnect releases the request while a read an earlier disconnect superseded is pending
+//   m50 a closed-decision answer that arrives after a disconnect does not close the decision
+//   m51 a read of the next decision keeps the request of the one it replaced
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
-// cancellation proof, DECISION_CLOSED); several disconnects in one outage; a disconnect during the
-// retry's own POST; another tab's receipts; a storage failure; actions other than fold; a POST that
-// times out before the disconnect (the relay answers the POST in the same synchronous section that
-// hands the fold to the loop, and once the relay is gone the app fails the POST at once, so no #383
-// path leaves it unanswered for the controller's timeout; 3c pins TIMEOUT after the disconnect as the
-// catch branch's third input). They belong
-// to a contract test of the controller's whole disconnect state machine (follow-up).
+// cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
+// than fold; a POST that times out before the disconnect (the relay answers the POST in the same
+// synchronous section that hands the fold to the loop, and once the relay is gone the app fails the
+// POST at once, so no #383 path leaves it unanswered for the controller's timeout; 3c pins TIMEOUT
+// after the disconnect as the catch branch's third input). They belong to a contract test of the
+// controller's whole disconnect state machine (follow-up).
 test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its retry resends it unchanged, an accepted one is never resent',async(t)=>{
   const unavailable=()=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'});
   const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
@@ -707,6 +717,162 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
       await f.controller.send('fold');
       assert.equal(f.sent.length,2,`${row}: the closed decision sends nothing`);
     }
+  });
+});
+// #383 sweep. The rows above are named cases; this test runs every ordering of the events below and
+// checks the same columns by rule, so an ordering no row names is still checked. The events are a
+// superset of what paths 1 and 3 make in the browser, from the fold's POST to the end of the outage:
+//   A:<answer>  the fold's POST is answered. Path 1: GAME_PAUSED (the loop is down; no relay holds
+//               the fold). Path 3: 200 ok, a cut (TypeError), a 200 whose body is empty or cut
+//               (SyntaxError), or 409 APP_UNAVAILABLE.
+//   H           a hint-clear arrives and starts a read (app.js: hint-clear → reconcile, joining a read
+//               already pending). Path 3 only, at most once (the relay emits it on accepting the fold,
+//               before it answers the POST), and only before the first disconnect.
+//   D           the event stream fails and the table disconnects (app.js onerror, onfatal). It can fail
+//               again on each reconnect attempt of the outage (app-transport.js), so a second D may
+//               follow once anything happened since the first, while the POST or a read is pending.
+//   R<i>:<end>  read i settles: it fails, or (path 3, a read started before the first disconnect) it
+//               answers with the fold's receipt, accepted or delivered. Path 1's reads only fail, and
+//               so do path 3's reads started after a disconnect (no relay answers them).
+// An ordering ends once the POST is answered, every read settled and the table disconnected. Checked
+// after every event: the request is kept, and while the fold's send is unsettled (its POST, or the
+// read its answer started or joined) no retry is offered and a press sends nothing. At the end: one
+// POST carrying the fold's note, and the retry is offered exactly when no 200 ok and no receipt read
+// before the first disconnect was seen. Then, from each end, every way the outage can end:
+//   path 1, offered: reconnect then retry; retry while disconnected; retry, the stream failing again
+//               while it is pending. The retry is accepted; it is the identical request.
+//   path 3, offered: retry while disconnected, or with the stream failing again while it is pending
+//               (the resumed loop applied the fold: STALE_DECISION closes the decision, which then
+//               sends nothing); reconnect to the next decision (the request is released, input opens).
+//   path 3, accepted: a press on the old view sends nothing; reconnect to the next decision.
+test('#383 sweep: every ordering of path 1 and 3 events keeps the request, offers the retry exactly when no 200 ok or receipt was seen, and resends it unchanged',async(t)=>{
+  const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
+  // Microtasks only, as in the rows: no timer runs during an ordering, so the request timeout cannot fire.
+  const flush=async()=>{for(let turn=0;turn<60;turn+=1)await Promise.resolve();};
+  const unavailable=()=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'});
+  const NOTE='folding to the 3-bet';
+  const NEXT={revision:3,view:{legal:{...legal,decisionId:'d-2-preflop-1'},gameOver:false}};
+  const unreceived=(decisionId)=>()=>({ok:true,decisionId,requestId:null,phase:'unreceived'});
+  const ANSWER={paused:{ok:false,code:'GAME_PAUSED'},ok:{ok:true},cut:new TypeError('Failed to fetch'),
+    empty:new SyntaxError('Unexpected end of JSON input'),unavailable:{ok:false,code:'APP_UNAVAILABLE'},stale:{ok:false,code:'STALE_DECISION'}};
+  const answer=(post,name)=>ANSWER[name] instanceof Error?post.reject(ANSWER[name]):post.resolve(ANSWER[name]);
+  const PATHS={1:{answers:['paused'],hint:false,receipts:[]},3:{answers:['ok','cut','empty','unavailable'],hint:true,receipts:['accepted','delivered']}};
+  const pending=(w)=>!w.answered||w.reads.some((read)=>!read.done);
+  const replay=async(path,events)=>{
+    const w={path,events,posts:[],reads:[],answered:null,hint:false,disconnects:0,since:0,receipt:false,sendDone:false,errors:[]};
+    w.post=()=>{const post=deferred();w.posts.push(post);return post.promise;};
+    w.status=unreceived(legal.decisionId);
+    const f=fixture({post:()=>w.post(),status:()=>w.status()});w.f=f;
+    await f.controller.connect(f.snapshot);
+    w.status=()=>{const read=deferred();w.reads.push({read,afterDisconnect:w.disconnects>0,done:false});return read.promise;};
+    f.controller.send('fold',undefined,NOTE).then(()=>{w.sendDone=true;});
+    await flush();
+    w.request=f.sent[0];
+    if(w.request?.note!==NOTE)w.errors.push('the fold does not carry its intent note');
+    await probe(w,'the POST went out');
+    for(const event of events){apply(w,event);await flush();await probe(w,event);}
+    return w;
+  };
+  const apply=(w,event)=>{
+    const [kind,end]=event.split(':');
+    if(kind==='D'){w.disconnects+=1;w.since=0;w.f.controller.disconnect();return;}
+    w.since+=1;
+    if(kind==='A'){answer(w.posts[0],end);w.answered=end;}
+    else if(kind==='H'){w.hint=true;void w.f.controller.reconcile();}
+    else{
+      const read=w.reads[Number(kind.slice(1))];read.done=true;
+      if(end==='fail')read.read.reject(unavailable());
+      else{read.read.resolve({ok:true,decisionId:legal.decisionId,requestId:w.request.requestId,phase:end});if(!w.disconnects)w.receipt=true;}
+    }
+  };
+  const probe=async(w,at)=>{
+    const {state}=w.f.controller;
+    if(state.requestId!==w.request?.requestId)w.errors.push(`${at}: the request was released`);
+    if(w.sendDone)return;
+    if(state.canRetry)w.errors.push(`${at}: a retry is offered while the fold's send is unsettled`);
+    await w.f.controller.retry();
+    if(w.f.sent.length!==1)w.errors.push(`${at}: a press while the fold's send is unsettled sent a POST`);
+  };
+  const enabled=(w)=>{
+    const {answers,hint,receipts}=PATHS[w.path];
+    const next=[];
+    if(!w.answered)for(const name of answers)next.push(`A:${name}`);
+    if(hint&&!w.hint&&!w.disconnects)next.push('H');
+    if(!w.disconnects||(w.disconnects===1&&w.since>0&&pending(w)))next.push('D');
+    w.reads.forEach((read,i)=>{if(read.done)return;next.push(`R${i}:fail`);if(!read.afterDisconnect)for(const r of receipts)next.push(`R${i}:${r}`);});
+    return next;
+  };
+  const ends=async(path)=>{
+    const found=[];
+    const explore=async(events)=>{
+      const w=await replay(path,events);
+      const next=enabled(w);
+      if(!pending(w)&&w.disconnects)found.push(events);
+      else if(!next.length)throw new Error(`stuck after ${events.join(' ')}`);
+      for(const event of next)await explore([...events,event]);
+    };
+    await explore([]);
+    return found;
+  };
+  const sameRequest=(w,at)=>{
+    if(w.f.sent.length!==2)w.errors.push(`${at}: ${w.f.sent.length} POSTs, not the fold and one retry`);
+    else if(JSON.stringify(w.f.sent[1])!==JSON.stringify(w.request))w.errors.push(`${at}: the retry is not the identical request`);
+  };
+  const OUTCOMES={
+    'reconnect, then retry':async(w)=>{
+      w.status=unreceived(legal.decisionId);await w.f.controller.connect(w.f.snapshot);
+      if(!w.f.controller.state.canRetry)w.errors.push('no retry offered after reconnecting');
+      w.post=()=>ANSWER.ok;await w.f.controller.retry();
+    },
+    'retry while disconnected':async(w)=>{w.post=()=>ANSWER[w.path===1?'ok':'stale'];await w.f.controller.retry();},
+    'retry, the stream failing again while it is pending':async(w)=>{
+      const post=deferred();w.post=()=>post.promise;const pressing=w.f.controller.retry();await flush();
+      w.f.controller.disconnect();await flush();
+      if(w.f.controller.state.canRetry)w.errors.push('a retry is offered while the retry is pending');
+      answer(post,w.path===1?'ok':'stale');await pressing;
+    },
+    'reconnect to the next decision':async(w)=>{
+      w.f.setSnapshot(NEXT);w.status=unreceived(NEXT.view.legal.decisionId);await w.f.controller.connect(NEXT);
+    },
+    'a press on the old view':async(w)=>{await w.f.controller.retry();await w.f.controller.send('fold');},
+  };
+  // Path 3's retry closes the decision: a fold pressed on it afterwards sends nothing.
+  const RETRYING=new Set(['retry while disconnected','retry, the stream failing again while it is pending']);
+  const pressOnClosed=async(w)=>{if(w.path===3&&RETRYING.has(w.outcome)){await w.f.controller.send('fold');await flush();}};
+  const expect=(w,outcome)=>{
+    const {state}=w.f.controller;const at=outcome;
+    if(outcome==='reconnect to the next decision'){
+      if(state.requestId!==null||state.decisionId!==NEXT.view.legal.decisionId||state.phase!=='idle'||w.f.sent.length!==1)
+        w.errors.push(`${at}: ${JSON.stringify({requestId:state.requestId,decisionId:state.decisionId,phase:state.phase,posts:w.f.sent.length})}`);
+    }else if(outcome==='a press on the old view'){
+      if(w.f.sent.length!==1)w.errors.push(`${at}: an accepted request was sent again`);
+    }else if(w.path===1){
+      sameRequest(w,at);if(state.phase!=='accepted')w.errors.push(`${at}: the retry ends ${state.phase}, not accepted`);
+    }else{
+      sameRequest(w,at);
+      if(state.phase!=='idle'||state.canRetry||state.notice?.code!=='STALE_DECISION')
+        w.errors.push(`${at}: ${JSON.stringify({phase:state.phase,canRetry:state.canRetry,notice:state.notice})}, not the closed decision`);
+    }
+  };
+  for(const path of [1,3])await t.test(`path ${path}`,async()=>{
+    const failed=[];let checked=0;
+    for(const events of await ends(path)){
+      const base=await replay(path,events);
+      const offered=base.answered!=='ok'&&!base.receipt;
+      if(base.f.sent.length!==1)base.errors.push(`${base.f.sent.length} POSTs at the end`);
+      if(base.f.controller.state.canRetry!==offered)base.errors.push(`retry ${offered?'not ':''}offered at the end`);
+      const outcomes=offered?(path===1?['reconnect, then retry','retry while disconnected','retry, the stream failing again while it is pending']
+        :['retry while disconnected','retry, the stream failing again while it is pending','reconnect to the next decision'])
+        :['a press on the old view','reconnect to the next decision'];
+      const errors=[...base.errors];
+      for(const outcome of outcomes){
+        const w=await replay(path,events);w.outcome=outcome;await OUTCOMES[outcome](w);await flush();await pressOnClosed(w);expect(w,outcome);
+        errors.push(...w.errors.filter((error)=>!base.errors.includes(error)));
+      }
+      checked+=1;
+      if(errors.length)failed.push(`${events.join(' ')} → ${[...new Set(errors)].join('; ')}`);
+    }
+    assert.deepEqual(failed.slice(0,3),[],`${failed.length} of ${checked} orderings fail`);
   });
 });
 test('#383: after STALE_DECISION, the next decision arriving as a view update (observe) clears the notice and reopens input',async()=>{

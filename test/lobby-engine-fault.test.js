@@ -309,6 +309,28 @@ test('#383 path 4: an evaluation that runs past the deadline does not press the 
   assert.deepEqual(table.clicks, []);
 });
 
+test('#383 path 4: a deadline the clock crosses while the browser evaluates the poll presses no retry', POLL, async () => {
+  // The evaluation begins 1 ms before the deadline, and the clock passes it while the browser looks
+  // up the retry: the poll reads the clock where it would press, not where the evaluation began.
+  const clock = fakeClock();
+  const table = fakeTable(REFUSED);
+  const deadline = clock.now() + 1000;
+  const lookups = [];
+  const frame = table.document.querySelector('#table').contentDocument;
+  const slowRetryLookup = { querySelector: (selector) => (selector !== '#table' ? null : { contentDocument: { querySelector: (inner) => {
+    if (inner === '#action-retry') { lookups.push(clock.now()); clock.advance(2); }
+    return frame.querySelector(inner);
+  } } }) };
+  clock.advance(999);
+  assert.equal(run(resumePollScript(deadline), slowRetryLookup, clock.now), 'late');
+  assert.deepEqual(lookups, [deadline - 1], 'the evaluation looked up the retry before the deadline');
+  assert.deepEqual(table.clicks, []);
+  // Without the crossing, the same evaluation presses the retry.
+  const early = fakeClock();
+  assert.equal(run(resumePollScript(early.now() + 1000), table.document, early.now), 'retry: 현재 차례를 확인하는 중…');
+  assert.deepEqual(table.clicks, ['action-retry']);
+});
+
 test('#383 path 4: at the deadline itself the poll starts no evaluation and the browser presses no retry', POLL, async () => {
   // Outer guard: polls every 100 ms with instant evaluations reach the deadline exactly, and the
   // table offers the retry from then on.
