@@ -202,6 +202,49 @@ const DEFAULT_WAIT_NETWORK_MARGIN_MS = 11_000;
 // 왕복이 1ms대지만(2026-09-11 실측) 그건 상한을 좁게 둘 근거가 아니다 — 기다림의
 // 천장이지 소비하는 지연이 아니다.
 const LOCAL_HTTP_PROBE_MS = 5_000;
+
+// #382: each local relay call — the request and, after the headers, the read of its body — ends at its
+// deadline, or at its cancel, even when the response does not answer the abort. PR 377 (#374) saw a body
+// read that an abort did not end wait about 300 s (undici's body timeout); the cause is not known.
+// Each site keeps the reason it ended with before: a bare `controller.abort()` is an AbortError, an
+// `AbortSignal.timeout` a TimeoutError.
+const relayCallAborted = () => new DOMException('This operation was aborted', 'AbortError');
+const relayCallTimedOut = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+
+// The deadline (or the cancel) aborts the request with its reason, and the call ends when the fallback
+// queued right after that abort runs: a stage (the request, or the body read) that settles before then
+// keeps its own outcome, as it did when the signal went straight to fetch; a later answer is dropped and
+// the call ends with that same reason. `release` ends the call: it clears the timer and the listener, and
+// aborts a request whose body was never read rather than leave it to the deadline.
+function boundedRelayCall(budgetMs, { reason, cancel = null }) {
+  const request = new AbortController();
+  let endCall;
+  const ended = new Promise((_, reject) => { endCall = reject; });
+  ended.catch(() => {});
+  let fallback = null;
+  const end = (why) => {
+    if (request.signal.aborted) return;
+    request.abort(why);
+    fallback = setImmediate(function endRelayCall() { endCall(why); });
+  };
+  const cancelRelayCall = () => { if (cancel.aborted) end(cancel.reason); };
+  if (cancel) {
+    cancel.addEventListener('abort', cancelRelayCall);
+    if (cancel.aborted) cancelRelayCall();
+  }
+  // Armed last: nothing after it can throw and leave it running.
+  const timer = setTimeout(function expireRelayCall() { end(reason()); }, budgetMs);
+  return {
+    signal: request.signal,
+    settle: (stage) => Promise.race([stage, ended]),
+    release() {
+      clearTimeout(timer);
+      clearImmediate(fallback);
+      cancel?.removeEventListener('abort', cancelRelayCall);
+      if (!request.signal.aborted) request.abort(relayCallAborted());
+    },
+  };
+}
 const FATAL_RUNTIME_CODES = new Set([
   'CHILD_CLOSE_UNCONFIRMED',
   'CHILD_SIGNAL_FAILED',
@@ -1899,19 +1942,18 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   const serverHealthy = async (port, { stopAware = false } = {}) => {
     if (!Number.isInteger(port) || port < 1) return false;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), assertAndBoundFinalizationMs(localHttpProbeMs));
+    const call = boundedRelayCall(assertAndBoundFinalizationMs(localHttpProbeMs), { reason: relayCallAborted });
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: controller.signal });
+      const response = await call.settle(fetch(`http://127.0.0.1:${port}/api/health`, { signal: call.signal }));
       if (stopAware) assertNotStopping();
-      const body = await response.json();
+      const body = await call.settle(response.json());
       if (stopAware) assertNotStopping();
       return response.ok && body.ok === true;
     } catch (error) {
       if (error.code === 'STOPPING') throw error;
       return false;
     } finally {
-      clearTimeout(timer);
+      call.release();
     }
   };
 
@@ -1928,18 +1970,17 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   const assertAuthenticatedServer = async (port, sessionToken, { stopAware = false } = {}) => {
     const requestSnapshot = async (token) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), assertAndBoundFinalizationMs(localHttpProbeMs));
+      const call = boundedRelayCall(assertAndBoundFinalizationMs(localHttpProbeMs), { reason: relayCallAborted });
       try {
-        const response = await fetch(
+        const response = await call.settle(fetch(
           `http://127.0.0.1:${port}/api/snapshot?token=${encodeURIComponent(token)}`,
-          { signal: controller.signal, headers: { 'x-loop-probe': '1' } },
-        );
+          { signal: call.signal, headers: { 'x-loop-probe': '1' } },
+        ));
         let body = null;
-        try { body = await response.json(); } catch { /* validated by caller */ }
+        try { body = await call.settle(response.json()); } catch { /* validated by caller */ }
         return { response, body };
       } finally {
-        clearTimeout(timer);
+        call.release();
       }
     };
     try {
@@ -2006,17 +2047,22 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   const matchesStoreRelay = async ({ port, sessionToken }, snapshot, study, { stopAware }) => {
     if (!study && !managed) return true;
-    const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
-      headers: { 'x-session-token': sessionToken },
-      signal: AbortSignal.timeout(assertAndBoundFinalizationMs(localHttpProbeMs)),
-    });
-    if (stopAware) assertNotStopping();
-    let health = null;
-    try { health = await response.json(); } catch { /* incompatible owned relay */ }
-    if (stopAware) assertNotStopping();
-    return relayHealthCompatible(health, {
-      responseOk: response.ok, managed, study, snapshotStudyUrl: snapshot.studyUrl, hints: opts.hints,
-    });
+    const call = boundedRelayCall(assertAndBoundFinalizationMs(localHttpProbeMs), { reason: relayCallTimedOut });
+    try {
+      const response = await call.settle(fetch(`http://127.0.0.1:${port}/api/health`, {
+        headers: { 'x-session-token': sessionToken },
+        signal: call.signal,
+      }));
+      if (stopAware) assertNotStopping();
+      let health = null;
+      try { health = await call.settle(response.json()); } catch { /* incompatible owned relay */ }
+      if (stopAware) assertNotStopping();
+      return relayHealthCompatible(health, {
+        responseOk: response.ok, managed, study, snapshotStudyUrl: snapshot.studyUrl, hints: opts.hints,
+      });
+    } finally {
+      call.release();
+    }
   };
 
   const identityStillAlive = (pid, startTime, { owned = false } = {}) => {
@@ -4372,9 +4418,12 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       try {
         const lock=readJsonOptional(path.join(root,'lock.json'),'SERVER_LOCK');
         if (!lock?.port) return false;
-        const response=await fetch(`http://127.0.0.1:${lock.port}/api/health`,{headers:{'x-session-token':lock.sessionToken},signal:AbortSignal.timeout(1000)});
-        const health=await response.json();
-        hintReadyLatch=response.ok && health.capabilities?.preActionHints===1 && health.capabilities?.preActionHintsReady===true;
+        const call=boundedRelayCall(1000,{reason:relayCallTimedOut});
+        try {
+          const response=await call.settle(fetch(`http://127.0.0.1:${lock.port}/api/health`,{headers:{'x-session-token':lock.sessionToken},signal:call.signal}));
+          const health=await call.settle(response.json());
+          hintReadyLatch=response.ok && health.capabilities?.preActionHints===1 && health.capabilities?.preActionHintsReady===true;
+        } finally { call.release(); }
       } catch {hintReadyLatch=false;}
       return hintReadyLatch;
     }});
@@ -8101,15 +8150,16 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       waitFor = Math.max(0, Math.min(waitMs, humanTurn.deadlineAt - Date.now()));
     }
     const query = new URLSearchParams({token:lock.sessionToken, expectDecisionId:current.next.decisionId, timeoutMs:String(waitFor)});
+    const call = boundedRelayCall(waitFor + 10000, { reason: relayCallTimedOut, cancel: controller.signal });
     try {
-      const response = await fetch(`http://127.0.0.1:${lock.port}/api/wait-action?${query}`, {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(waitFor+10000)])});
+      const response = await call.settle(fetch(`http://127.0.0.1:${lock.port}/api/wait-action?${query}`, {signal:call.signal}));
       if (!response.ok) throw codedError('WAIT_FAILED', 'relay wait failed');
-      return { ...current, userAction: await response.json(), controlInterrupted: undefined, waitError: undefined };
+      return { ...current, userAction: await call.settle(response.json()), controlInterrupted: undefined, waitError: undefined };
     } catch (error) {
       if (controller.signal.aborted && (pauseRequested || stopRequested)) return { ...current, controlInterrupted: true };
       if(drain)throw error;
       return {...current,waitError:error.code??'WAIT_FAILED'};
-    } finally { if (waitController === controller) waitController = null; }
+    } finally { call.release(); if (waitController === controller) waitController = null; }
   };
 
   const pause = () => {
