@@ -1885,20 +1885,33 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, '4194300']);
   }
   assert.deepEqual(seen.slice(-4), wanted.slice(-4));
-  // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM:
-  // the reclaim's rmdir of a dead owner's lock refused (`fs.rmdirSync`, EPERM) — after main's 2 s wait for it, on the
-  // engine's default clock, driven here (`performance.now()`, moved by its synchronous sleep, `Atomics.wait`) — and the
-  // training folder's own preparation before the lock (`fs.chmodSync`, EPERM). An install's rename refused (EPERM) is
-  // the engine's occupancy (main's), LOCKED for a gate that tries once. Windows stood in; nothing entered; the dead
-  // owner's pid file is gone only where the reclaim got that far.
-  for (const [step, expected] of [['the reclaim\'s rmdir', 'EPERM rmdir'], ['the install\'s rename', 'LOCKED'], ['the training folder', 'EPERM chmod']]) {
+  // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM
+  // (design §2.4: the reclaim's steps — its link and unlink, its rmdir — leave as their errors): the reclaim's pin of a
+  // dead owner's pid file refused (`fs.linkSync`, EACCES; an EPERM there is main's no-link fallback), the unlink of that
+  // pid file refused (`fs.unlinkSync`, EPERM), the rmdir of the lock refused (`fs.rmdirSync`, EPERM) — after main's 2 s
+  // wait for it, on the engine's default clock, driven here (`performance.now()`, moved by its synchronous sleep,
+  // `Atomics.wait`) — and the training folder's own preparation before the lock (`fs.chmodSync`, EPERM). An install's
+  // rename refused (EPERM) is the engine's occupancy (main's), LOCKED for a gate that tries once. Windows stood in;
+  // nothing entered.
+  const reclaims = ['the reclaim\'s link', 'the reclaim\'s unlink', 'the reclaim\'s rmdir'];
+  for (const [step, expected] of [['the reclaim\'s link', 'EACCES link'], ['the reclaim\'s unlink', 'EPERM unlink'], ['the reclaim\'s rmdir', 'EPERM rmdir'],
+    ['the install\'s rename', 'LOCKED'], ['the training folder', 'EPERM chmod']]) {
     const store = createOwnedTempDir('lab-service');
     fs.mkdirSync(path.join(store, '.training'), { recursive: true, mode: 0o700 });
-    if (step === 'the reclaim\'s rmdir') deadLockAt(store);
+    if (reclaims.includes(step)) deadLockAt(store);
     const lockDir = training(store, 'drill.lock.d');
-    const refusal = (syscall) => Object.assign(new Error(`EPERM: operation not permitted, ${syscall}`), { code: 'EPERM', syscall });
-    const real = { rmdirSync: fs.rmdirSync, renameSync: fs.renameSync, chmodSync: fs.chmodSync };
+    const pidFile = path.join(lockDir, 'pid');
+    const refusal = (syscall, code = 'EPERM') => Object.assign(new Error(`${code}: refused, ${syscall}`), { code, syscall });
+    const real = { rmdirSync: fs.rmdirSync, renameSync: fs.renameSync, chmodSync: fs.chmodSync, linkSync: fs.linkSync, unlinkSync: fs.unlinkSync };
     let refusals = 0, entered = 0, mono = 0;
+    fs.linkSync = (from, to, ...rest) => {
+      if (step === 'the reclaim\'s link' && path.resolve(String(from)) === path.resolve(pidFile)) { refusals += 1; throw refusal('link', 'EACCES'); }
+      return real.linkSync(from, to, ...rest);
+    };
+    fs.unlinkSync = (file, ...rest) => {
+      if (step === 'the reclaim\'s unlink' && path.resolve(String(file)) === path.resolve(pidFile)) { refusals += 1; throw refusal('unlink'); }
+      return real.unlinkSync(file, ...rest);
+    };
     fs.rmdirSync = (file, ...rest) => {
       if (step === 'the reclaim\'s rmdir' && path.resolve(String(file)) === path.resolve(lockDir)) { refusals += 1; throw refusal('rmdir'); }
       return real.rmdirSync(file, ...rest);
@@ -1920,14 +1933,14 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
       outcome = await labGate(store, { entered: () => { entered += 1; } }).then(() => 'entered', (error) => (error.code === 'LOCKED' ? 'LOCKED' : `${error.code} ${error.syscall}`));
     } finally {
       Object.defineProperty(process, 'platform', platform);
-      Object.assign(fs, { rmdirSync: real.rmdirSync, renameSync: real.renameSync, chmodSync: real.chmodSync });
+      Object.assign(fs, real);
       wait.mock.restore();
       clock.mock.restore();
     }
     seen.push([`no lockHooks, ${step} refused`, outcome, entered, refusals > 0]);
     wanted.push([`no lockHooks, ${step} refused`, expected, 0, true]);
   }
-  assert.deepEqual(seen.slice(-3), wanted.slice(-3));
+  assert.deepEqual(seen.slice(-5), wanted.slice(-5));
   // One error object thrown by a judging read of one call, and again by a reclaim step of the next: only the first
   // call, whose acquire deferred it, fails LOCKED.
   const shared = refused('EBUSY');
@@ -2047,22 +2060,25 @@ test('#384: a lab request whose retry meets a reclaim step that fails ends with 
   assert.deepEqual([answer, polledTries], ['EPERM rmdir', 2]);
 });
 
-// #384: what a caller sees over HTTP (tools/drill-server.js and main's code → status table) on the schedule above: the
-// first try's judging read refused (EBUSY), the retry's reclaim step failing (EPERM). The content route answers 503
-// LAB_RECORD_FAILED and the poll 500 ERROR; nothing is recorded or sent.
+// #384: what a caller sees over HTTP (tools/drill-server.js and main's code → status table). On the schedule above —
+// the first try's judging read refused (EBUSY), the retry's reclaim step failing (EPERM) — the content route answers
+// 503 LAB_RECORD_FAILED and the poll 500 ERROR. Refused to the end instead (every try's judging read), the content
+// route answers 409 LOCKED and the poll 200 "ask again". Nothing is recorded or sent.
 test('#384: over HTTP a lab request whose retry meets a reclaim step that fails is 503 LAB_RECORD_FAILED, and the poll 500 ERROR', async (t) => {
   const TOKEN = 'lab-service-http';
   const seen = [];
-  for (const route of ['spot', 'gate']) {
+  for (const [schedule, route] of [['mixed', 'spot'], ['mixed', 'gate'], ['refused', 'spot'], ['refused', 'gate']]) {
     const store = createOwnedTempDir('lab-service');
     fs.mkdirSync(training(store, 'drill.lock.d'), { recursive: true });
     fs.writeFileSync(path.join(training(store, 'drill.lock.d'), 'pid'), '4194300');
     let judged = 0, tries = 0;
     const lockHooks = { platform: 'win32',
-      judgeRead: (stage) => { if (stage === 'decided' && ++judged === 1) throw Object.assign(new Error('refused (EBUSY)'), { code: 'EBUSY', syscall: 'open' }); },
+      judgeRead: (stage) => {
+        if (stage === 'decided' && (++judged === 1 || schedule === 'refused')) throw Object.assign(new Error('refused (EBUSY)'), { code: 'EBUSY', syscall: 'open' });
+      },
       beforeRmdir: () => { throw Object.assign(new Error('refused (EPERM)'), { code: 'EPERM', syscall: 'rmdir' }); } };
     const { service } = lab(t, { store, gate: (dir, options) => { tries += 1; return labGate(dir, { ...options, lockHooks }); },
-      limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 10 } });
+      limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: schedule === 'refused' ? 2 : 10 } });
     const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
     t.after(() => handle.close());
     const content = route === 'spot';
@@ -2072,9 +2088,15 @@ test('#384: over HTTP a lab request whose retry meets a reclaim step that fails 
       body: content ? JSON.stringify(RIVER) : undefined,
     });
     const answer = await response.json();
-    seen.push([route, response.status, answer.ok, answer.code, tries, ledgerRows(store).length, recent(store).length]);
+    // The mixed schedule takes exactly two tries; refused to the end, more than one.
+    seen.push([schedule, route, response.status, answer, schedule === 'mixed' ? tries : tries > 1, ledgerRows(store).length, recent(store).length]);
   }
-  assert.deepEqual(seen, [['spot', 503, false, 'LAB_RECORD_FAILED', 2, 0, 0], ['gate', 500, false, 'ERROR', 2, 0, 0]]);
+  assert.deepEqual(seen, [
+    ['mixed', 'spot', 503, { ok: false, code: 'LAB_RECORD_FAILED' }, 2, 0, 0],
+    ['mixed', 'gate', 500, { ok: false, code: 'ERROR' }, 2, 0, 0],
+    ['refused', 'spot', 409, { ok: false, code: 'LOCKED' }, true, 0, 0],
+    ['refused', 'gate', 200, { ok: true, locked: false, retry: true }, true, 0, 0],
+  ]);
 });
 
 // #384: a reclaim that leaves the lock's directory (its rmdir meets a name that is not the lock's) is the engine's

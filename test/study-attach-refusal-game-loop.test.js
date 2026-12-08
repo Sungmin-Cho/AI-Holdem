@@ -112,14 +112,16 @@ test('#384: a new game whose running study service refuses its loop shows the up
         { resolver: async () => ({ player: null, upper: null, notices: [] }), onReserve: () => { reserved = true; } })
         .then(() => null, (e) => e);
       t.mock.restoreAll();
-      seen.push([label, error?.code, error?.cause?.code ?? null, /study:stop/.test(String(error?.message)), service.read().attaches,
+      // The answer as the client names it in the error's message (`status=… code=…`), where it does.
+      const detail = /status=\S+ code=\S+/.exec(String(error?.message))?.[0] ?? null;
+      seen.push([label, error?.code, error?.cause?.code ?? null, /study:stop/.test(String(error?.message)), detail, service.read().attaches,
         reserved, resolveCurrentSession(store), fs.existsSync(path.join(store, 'loop.lock.d'))]);
     });
   }
   assert.deepEqual(seen, [
     // The control: the explicit mismatch, met with the evidence line, is named for what it most likely is.
-    ['409 PARENT_IDENTITY_MISMATCH', 'STUDY_SERVICE_INCOMPATIBLE', 'PARENT_IDENTITY_MISMATCH', true, 1, false, null, false],
-    ['500 STUDY_DESCRIPTOR_CORRUPT', 'STUDY_DESCRIPTOR_CORRUPT', null, false, 1, false, null, false],
-    ['500 ERROR', 'STUDY_DESCRIPTOR_CORRUPT', null, false, 1, false, null, false],
+    ['409 PARENT_IDENTITY_MISMATCH', 'STUDY_SERVICE_INCOMPATIBLE', 'PARENT_IDENTITY_MISMATCH', true, null, 1, false, null, false],
+    ['500 STUDY_DESCRIPTOR_CORRUPT', 'STUDY_DESCRIPTOR_CORRUPT', null, false, 'status=500 code=STUDY_DESCRIPTOR_CORRUPT', 1, false, null, false],
+    ['500 ERROR', 'STUDY_DESCRIPTOR_CORRUPT', null, false, 'status=500 code=ERROR', 1, false, null, false],
   ]);
 });
