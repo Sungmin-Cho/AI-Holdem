@@ -21,6 +21,11 @@ const WINDOWS = process.platform === 'win32';
 // (tools/study-service.js), and a loop failure may first recover the relay and then read the
 // engine: COMMAND_MS. Every other wait is for the loop to run engine steps (each with its own
 // 60 s allowance) and publish them: WAIT_MS. These bound a stall; the tests take seconds.
+// What the budgets guarantee: they are upper bounds that catch a stalled loop or a deterministic
+// regression. One wait covers the allowance of two engine children (the next decision, four),
+// and a test's whole timeout stays within the CI job's limit. They do not cover the worst chain
+// in which every child runs close to its own 60 s allowance in series: on such a runner the
+// job's limit cuts before the test does.
 const COMMAND_MS = WINDOWS ? 300000 : 180000;
 const WAIT_MS = WINDOWS ? 300000 : 120000;
 // How long a killed relay may take to exit (the hold on the loop's failed poll).

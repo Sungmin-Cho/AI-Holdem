@@ -74,7 +74,10 @@ test('#383 the engine damage waits for an engine step that holds the mutex and l
   let seen = null;
   const before = damageEngineState(step.dir, {
     beforeWrite: (bytes) => { seen = bytes; },
-    mutex: { hooks: { sleep: (ms) => {
+    // Once released, the step still has to run, save and give up the mutex; the default 3 s
+    // deadline could run out on a loaded runner. The rounds sleep synchronously, which the test's
+    // own timeout cannot cut, so the mutex deadline ends inside it.
+    mutex: { timeoutMs: 50000, hooks: { sleep: (ms) => {
       rounds.push(ms);
       // The first round found the step's lock: nothing has been written yet. Let the step go on.
       if (rounds.length === 1) {
