@@ -1887,15 +1887,18 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
   assert.deepEqual(seen.slice(-4), wanted.slice(-4));
   // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM
   // (design §2.4: the reclaim's steps — its link and unlink, its rmdir — leave as their errors): the reclaim's pin of a
-  // dead owner's pid file refused (`fs.linkSync`, EACCES; an EPERM there is main's no-link fallback), the unlink of that
-  // pid file refused (`fs.unlinkSync`, EPERM), the rmdir of the lock refused (`fs.rmdirSync`, EPERM) — after main's 2 s
+  // dead owner's pid file refused (`fs.linkSync`, EACCES or a sharing violation, EBUSY; an EPERM there is main's no-link
+  // fallback), the unlink of that pid file refused (`fs.unlinkSync`, EPERM or EBUSY), the rmdir of the lock refused
+  // (`fs.rmdirSync`, EPERM) — after main's 2 s
   // wait for it, on the engine's default clock, driven here (`performance.now()`, moved by its synchronous sleep,
   // `Atomics.wait`) — and the training folder's own preparation before the lock (`fs.chmodSync`, EPERM). An install's
   // rename refused (EPERM) is the engine's occupancy (main's), LOCKED for a gate that tries once. Windows stood in;
   // nothing entered.
   const reclaims = ['the reclaim\'s link', 'the reclaim\'s unlink', 'the reclaim\'s rmdir'];
-  for (const [step, expected] of [['the reclaim\'s link', 'EACCES link'], ['the reclaim\'s unlink', 'EPERM unlink'], ['the reclaim\'s rmdir', 'EPERM rmdir'],
-    ['the install\'s rename', 'LOCKED'], ['the training folder', 'EPERM chmod']]) {
+  const steps = [['the reclaim\'s link', 'EACCES link', 'EACCES'], ['the reclaim\'s link', 'EBUSY link', 'EBUSY'],
+    ['the reclaim\'s unlink', 'EPERM unlink', 'EPERM'], ['the reclaim\'s unlink', 'EBUSY unlink', 'EBUSY'], ['the reclaim\'s rmdir', 'EPERM rmdir'],
+    ['the install\'s rename', 'LOCKED'], ['the training folder', 'EPERM chmod']];
+  for (const [step, expected, code = 'EPERM'] of steps) {
     const store = createOwnedTempDir('lab-service');
     fs.mkdirSync(path.join(store, '.training'), { recursive: true, mode: 0o700 });
     if (reclaims.includes(step)) deadLockAt(store);
@@ -1905,11 +1908,11 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     const real = { rmdirSync: fs.rmdirSync, renameSync: fs.renameSync, chmodSync: fs.chmodSync, linkSync: fs.linkSync, unlinkSync: fs.unlinkSync };
     let refusals = 0, entered = 0, mono = 0;
     fs.linkSync = (from, to, ...rest) => {
-      if (step === 'the reclaim\'s link' && path.resolve(String(from)) === path.resolve(pidFile)) { refusals += 1; throw refusal('link', 'EACCES'); }
+      if (step === 'the reclaim\'s link' && path.resolve(String(from)) === path.resolve(pidFile)) { refusals += 1; throw refusal('link', code); }
       return real.linkSync(from, to, ...rest);
     };
     fs.unlinkSync = (file, ...rest) => {
-      if (step === 'the reclaim\'s unlink' && path.resolve(String(file)) === path.resolve(pidFile)) { refusals += 1; throw refusal('unlink'); }
+      if (step === 'the reclaim\'s unlink' && path.resolve(String(file)) === path.resolve(pidFile)) { refusals += 1; throw refusal('unlink', code); }
       return real.unlinkSync(file, ...rest);
     };
     fs.rmdirSync = (file, ...rest) => {
@@ -1937,10 +1940,10 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
       wait.mock.restore();
       clock.mock.restore();
     }
-    seen.push([`no lockHooks, ${step} refused`, outcome, entered, refusals > 0]);
-    wanted.push([`no lockHooks, ${step} refused`, expected, 0, true]);
+    seen.push([`no lockHooks, ${step} refused (${code})`, outcome, entered, refusals > 0]);
+    wanted.push([`no lockHooks, ${step} refused (${code})`, expected, 0, true]);
   }
-  assert.deepEqual(seen.slice(-5), wanted.slice(-5));
+  assert.deepEqual(seen.slice(-steps.length), wanted.slice(-steps.length));
   // One error object thrown by a judging read of one call, and again by a reclaim step of the next: only the first
   // call, whose acquire deferred it, fails LOCKED.
   const shared = refused('EBUSY');
