@@ -63,13 +63,20 @@ const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (error
 // GATE_MARGIN_MS before that, gone or not, so the deadline never decides the poll's outcome.
 // The first released failure records whether the relay had gone, and `onRelease()` at that moment.
 const GATE_MARGIN_MS = 2000;
+// How long the poll the damage goes in under must still run, within the loop's 60 s poll
+// (tools/game-loop.js waitMs; the poll leaves at most 58 s of room). Path 1 kills the relay under it a
+// few steps later: the exit gate and 5 s. Path 3 sends the fold, which the app forwards once it has
+// proved the relay (a listener check of up to 3 s and an identity read of up to 15 s on Windows, 10 s
+// elsewhere): room for two proofs, when a slow one refuses the first fold with 503 RELAY_UNAVAILABLE.
+const PARK_ROOM_MS = { killed: GATE_MS + 5000, folded: WINDOWS ? 45000 : 30000 };
 function relayWaits(t, { alive = (pid) => !gone(pid), base = null, now = Date.now, wait = sleep } = {}) {
   const previous = globalThis.fetch, original = base ?? previous;
   const waits = { calls: [], killed: null, released: null, onRelease: () => null };
   const wrapper = function (url, init) {
     if (!String(url).includes('/api/wait-action?')) return original.call(this, url, init);
     const start = now();
-    const call = { start, deadline: start + Number(new URL(String(url)).searchParams.get('timeoutMs')), pending: true };
+    const query = new URL(String(url)).searchParams;
+    const call = { start, deadline: start + Number(query.get('timeoutMs')), decisionId: query.get('expectDecisionId'), pending: true };
     waits.calls.push(call);
     return original.call(this, url, init).finally(() => { call.pending = false; }).catch(async (error) => {
       if (waits.killed !== null) {
@@ -92,8 +99,13 @@ const loopRows = (sessionDir) => fs.readFileSync(path.join(sessionDir, 'loop.log
   .split('\n').filter(Boolean).map((line) => JSON.parse(line));
 
 // A heads-up cash game in which the host's decision is open, with the engine damaged under the
-// engine's mutex while the loop waits on the host (as the journey does).
-async function damagedHostTurn(t) {
+// engine's mutex while the loop waits on the host (as the journey does). The damage goes in only once
+// the loop is parked on its relay for that decision, in a poll whose own deadline leaves `room`
+// (PARK_ROOM_MS): before each poll the loop proves the relay (tools/game-loop.js waitOnlyForUser), and
+// a proof that fails on a slow runner is recovered with an engine read (handleUserTurn,
+// recoverServerForPublish), which would find the damage before the relay is killed (path 1) or the
+// fold admitted (path 3). Until that poll ends, the loop proves nothing and reads no engine state.
+async function damagedHostTurn(t, room) {
   const root = createOwnedTempDir('host-fold-fault');
   const waits = relayWaits(t);
   const app = await startAppService(root, { resolver: async () => ({ player: null, upper: null, notices: [] }) });
@@ -185,9 +197,15 @@ async function damagedHostTurn(t) {
   const decisionId = await hostDecision();
   const status = await forwarded('the action status', () => api('action-status'));
   assert.deepEqual({ decisionId: status.body.decisionId, requestId: status.body.requestId }, { decisionId, requestId: null });
+  // An older poll is let run out; the loop then proves the relay again and starts a fresh one.
+  const parked = await waitFor('the loop parked on its relay for the host\'s decision', async () => {
+    const call = armablePoll(waits.calls, room);
+    return { done: call !== null && call.decisionId === decisionId, value: call ?? waits.calls.at(-1) ?? null };
+  }, 2 * WAIT_MS);
   let damaged = null;
   damageEngineState(sessionDir, { beforeWrite: (bytes) => {
     assert.equal(app.manager.snapshot().state, 'playing');
+    assert.equal(parked.pending, true, 'the loop is still parked on the poll');
     damaged = bytes;
   } });
   // The loop fails on the damage, and the manager reports the engine's error (as the journey asserts).
@@ -200,7 +218,7 @@ async function damagedHostTurn(t) {
     await command('resume');
     await manager('playing');
   };
-  return { app, sessionDir, decisionId, api, fold, forwarded, sendFold, hostDecision, nextHostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
+  return { app, sessionDir, decisionId, api, fold, forwarded, sendFold, hostDecision, nextHostDecision, failed, restoreAndResume, receipt, archivedAction, waits, parked };
 }
 
 // The hold above, without the loop, on a controlled clock: a killed relay that has gone releases
@@ -230,14 +248,13 @@ test('#383 path 1 gate: a held poll failure is released when the relay has gone,
 });
 
 test('#383 path 1: a fold refused while the loop fails is received after resume, on the same open decision', { timeout: TIMEOUT }, async (t) => {
-  const game = await damagedHostTurn(t);
+  const game = await damagedHostTurn(t, PARK_ROOM_MS.killed);
   // A relay fault while the host waits: the loop's recovery read finds the damage before any fold.
-  // Kill the relay while the loop is parked on it, under a poll whose deadline leaves room for the
-  // relay to exit, so the loop learns of the fault from that poll's failure.
-  const armed = await waitFor('the loop parked on its relay with room for the exit gate', async () => {
-    const call = armablePoll(game.waits.calls, GATE_MS);
-    return { done: call !== null, value: call ?? game.waits.calls.at(-1) ?? null };
-  }, 2 * WAIT_MS);
+  // Kill the relay while the loop is parked on it, under the poll the damage went in under, whose
+  // deadline still leaves room for the relay to exit, so the loop learns of the fault from that
+  // poll's failure.
+  const armed = game.parked;
+  assert.equal(armablePoll([armed], GATE_MS), armed, 'the poll still leaves room for the exit gate');
   const lock = JSON.parse(fs.readFileSync(path.join(game.sessionDir, 'lock.json'), 'utf8'));
   assert.ok(Number.isSafeInteger(lock.serverPid) && lock.serverPid > 0 && lock.serverPid !== process.pid);
   game.waits.onRelease = () => loopRows(game.sessionDir).length;
@@ -280,7 +297,7 @@ test('#383 path 1: a fold refused while the loop fails is received after resume,
 });
 
 test('#383 path 3: a fold accepted before the loop failed is applied after resume, and its retry is STALE_DECISION', { timeout: TIMEOUT }, async (t) => {
-  const game = await damagedHostTurn(t);
+  const game = await damagedHostTurn(t, PARK_ROOM_MS.folded);
   // The relay accepts the fold; the loop's step reads the damage and fails. The table lost this
   // response: it holds the request with only a retry on offer.
   // The relay wakes the loop's wait before it answers the POST (server/server.js), so the loop
@@ -291,6 +308,8 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   // retry would; the first answer that got past the proxy is the one classified below.
   const sent = await game.forwarded('the fold\'s first answer', () => game.sendFold(game.decisionId, requestId));
   await game.failed();
+  // The relay woke that poll with the fold: the loop started no other poll after the damage.
+  assert.equal(game.waits.calls.at(-1), game.parked, 'the loop took the fold from the poll the damage went in under');
   const admitted = game.receipt();
   assert.deepEqual({ requestId: admitted.requestId, decisionId: admitted.decisionId }, { requestId, decisionId: game.decisionId });
   assert.ok(['accepted', 'delivered'].includes(admitted.phase), `the receipt holds the fold, not yet applied: ${JSON.stringify(admitted)}`);
