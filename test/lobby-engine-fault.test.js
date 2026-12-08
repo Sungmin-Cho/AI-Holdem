@@ -1,0 +1,226 @@
+// #383: the lobby journey's engine-fault step (test/browser/lobby-session-journey.mjs) made
+// deterministic without a browser. The journey runs the very helpers tested here
+// (test/browser/lobby-engine-fault.mjs): the engine damage under the engine's mutex, and the
+// poll of the table after resume.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
+import { HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
+
+const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../engine/cli.js');
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+const sleepSync = (ms) => { Atomics.wait(sleepCell, 0, 0, ms); };
+const cli = (dir, args) => JSON.parse(execFileSync(process.execPath, [CLI, ...args, '--game-dir', dir], { encoding: 'utf8', timeout: 20000 }));
+const readEngine = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+
+// A real engine step held between its read of state.json and its write. `step … --meta-file`
+// reads the meta file inside the engine's mutation (engine/cli.js cmdStep → withMutation:
+// loadState, readDecisionMeta, saveState). With a FIFO there, the step blocks in that read until
+// the test writes the meta and closes the FIFO. Once a non-blocking writer can open the FIFO, the
+// step is inside the read: it holds the mutex and has already read state.json.
+async function heldEngineStep(t) {
+  const dir = createOwnedTempDir('lobby-fault-mutex');
+  cli(dir, ['init', '--ai', '2']);
+  cli(dir, ['new-hand']);
+  const legal = cli(dir, ['legal']);
+  assert.equal(legal.ok, true);
+  const fifo = path.join(dir, 'meta.fifo');
+  execFileSync('mkfifo', [fifo]);
+  const child = spawn(process.execPath, [CLI, 'step', legal.toAct, 'fold', '--expect-version', String(legal.stateVersion),
+    '--meta-file', fifo, '--game-dir', dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+  registerOwnedProcess(child, 'engine step held on a FIFO');
+  let stdout = '', stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  let writer = null;
+  t.after(() => {
+    if (writer !== null) try { fs.closeSync(writer); } catch { /* already closed */ }
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  for (const deadline = Date.now() + 20000; writer === null;) {
+    try { writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK); } catch (error) {
+      if (error.code !== 'ENXIO') throw error;
+      if (child.exitCode !== null || Date.now() > deadline) assert.fail(`the engine step never reached its meta read: ${stdout} ${stderr}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  assert.equal(fs.readFileSync(path.join(dir, '.mutex', 'pid'), 'utf8'), String(child.pid), 'the held step owns the engine mutex');
+  return {
+    dir, legal,
+    release() { fs.writeSync(writer, JSON.stringify({ decisionId: legal.decisionId })); fs.closeSync(writer); writer = null; },
+    async finished() {
+      const exit = await exited;
+      assert.deepEqual(exit, { code: 0, signal: null }, stderr);
+      const out = JSON.parse(stdout);
+      assert.equal(out.ok, true, stdout);
+      return out;
+    },
+  };
+}
+
+const noFifo = process.platform === 'win32' ? 'POSIX FIFO (mkfifo) holds the engine step; Windows has none' : false;
+
+test('#383 the engine damage waits for an engine step that holds the mutex and lands on top of its write', { skip: noFifo, timeout: 60000 }, async (t) => {
+  const step = await heldEngineStep(t);
+  const untouched = fs.readFileSync(path.join(step.dir, 'state.json'));
+  const rounds = [];
+  let seen = null;
+  const before = damageEngineState(step.dir, {
+    beforeWrite: (bytes) => { seen = bytes; },
+    mutex: { hooks: { sleep: (ms) => {
+      rounds.push(ms);
+      // The first round found the step's lock: nothing has been written yet. Let the step go on.
+      if (rounds.length === 1) {
+        assert.deepEqual(fs.readFileSync(path.join(step.dir, 'state.json')), untouched, 'the damage waits while the step holds the mutex');
+        step.release();
+      }
+      sleepSync(ms);
+    } } },
+  });
+  assert.ok(rounds.length >= 1, 'the damage met the mutex held by the engine step');
+  const out = await step.finished();
+  assert.equal(out.stateVersion, step.legal.stateVersion + 1);
+  assert.deepEqual(before, seen);
+  assert.equal(JSON.parse(before).stateVersion, out.stateVersion, 'the damage read what the step saved');
+  const after = readEngine(step.dir);
+  assert.equal(after.seats, null, 'the damage survives the step');
+  assert.equal(after.stateVersion, out.stateVersion);
+  assert.ok(after.hand.folded.some(Boolean), "the step's fold is in the damaged state");
+});
+
+test('#383 control: an unguarded write in the same window (the journey before #367) is overwritten by the step', { skip: noFifo, timeout: 60000 }, async (t) => {
+  const step = await heldEngineStep(t);
+  const file = path.join(step.dir, 'state.json');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), seats: null }));
+  assert.equal(readEngine(step.dir).seats, null);
+  step.release();
+  const out = await step.finished();
+  const after = readEngine(step.dir);
+  assert.equal(after.stateVersion, out.stateVersion);
+  assert.ok(Array.isArray(after.seats) && after.seats.length === 3, 'the step saved the state it read before the damage');
+});
+
+test('#383 the engine damage checks the loop inside the mutex and writes nothing when the check fails', { timeout: 30000 }, () => {
+  const dir = createOwnedTempDir('lobby-fault-check');
+  cli(dir, ['init', '--ai', '2']);
+  const untouched = fs.readFileSync(path.join(dir, 'state.json'));
+  assert.throws(() => damageEngineState(dir, { beforeWrite: () => { throw new Error('not playing'); } }), /not playing/);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), untouched);
+  assert.equal(fs.existsSync(path.join(dir, '.mutex')), false, 'the mutex is released');
+});
+
+// A table frame for the poll's browser expression. The expression reads only these elements.
+function fakeTable(initial = {}) {
+  const clicks = [];
+  const el = (id, fields) => ({ id, hidden: false, disabled: false, textContent: '', classes: [],
+    classList: { contains(name) { return this.owner.classes.includes(name); } }, click() { clicks.push(id); }, ...fields });
+  const nodes = {
+    '#action-bar': el('action-bar', { hidden: true }), '#btn-fold': el('btn-fold'), '#conn': el('conn', { classes: ['off'] }),
+    '#action-notice': el('action-notice', { hidden: true }), '#action-retry': el('action-retry', { hidden: true, disabled: true }),
+    '#action-status': el('action-status', { textContent: '현재 차례를 확인하는 중…' }),
+  };
+  for (const node of Object.values(nodes)) node.classList.owner = node;
+  const set = ({ bar, fold, connected, notice, retry, status }) => {
+    if (bar !== undefined) nodes['#action-bar'].hidden = !bar;
+    if (fold !== undefined) nodes['#btn-fold'].disabled = !fold;
+    if (connected !== undefined) nodes['#conn'].classes = [connected ? 'on' : 'off'];
+    if (notice !== undefined) Object.assign(nodes['#action-notice'], { hidden: !notice, textContent: notice || '' });
+    if (retry !== undefined) Object.assign(nodes['#action-retry'], { hidden: !retry, disabled: !retry });
+    if (status !== undefined) nodes['#action-status'].textContent = status;
+  };
+  set(initial);
+  const contentDocument = { querySelector: (selector) => nodes[selector] ?? null };
+  const document = { querySelector: (selector) => (selector === '#table' ? { contentDocument } : null) };
+  return { document, clicks, set };
+}
+const run = (expression, document, now) => new Function('document', 'Date', `return ${expression};`)(document, { now });
+const fakeClock = (start = 1_700_000_000_000) => { let at = start; return { now: () => at, advance: (ms) => { at += ms; } }; };
+
+test('#383 path 3: a stale decision is not open, whatever its buttons show', () => {
+  const clock = fakeClock();
+  const deadline = clock.now() + 60000;
+  // A retry answered STALE_DECISION while the table was disconnected: the controller is idle on
+  // the old view, so the bar shows fold enabled and the notice says the turn moved on.
+  const table = fakeTable({ bar: true, fold: true, connected: false, notice: '차례가 바뀌었습니다. 현재 화면을 확인하세요.' });
+  assert.equal(run(HOST_TURN_OPEN, table.document, clock.now), true, 'the bare predicate the poll used before #383 takes it as open');
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting: disconnected');
+  table.set({ connected: true });
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting: notice 차례가 바뀌었습니다. 현재 화면을 확인하세요.');
+  table.set({ notice: '' });
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'open');
+  table.set({ fold: false });
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting');
+  assert.deepEqual(table.clicks, []);
+});
+
+test('#383 path 1: after resume the poll presses the retry of a refused fold, then waits for the open decision', async () => {
+  const clock = fakeClock();
+  const table = fakeTable({ connected: true, retry: true, status: '전송 결과를 확인하지 못했습니다.' });
+  const seen = [];
+  const result = await pollResumedTurn({
+    now: clock.now, sleep: async (ms) => clock.advance(ms),
+    evaluate: async (expression) => {
+      // The retry went out: the relay accepts it, the table waits, then the resumed loop opens
+      // the host's next decision.
+      if (table.clicks.length) table.set(seen.length === 1 ? { retry: false, status: '액션이 접수됐습니다.' } : { bar: true, status: '내 차례입니다.' });
+      const answer = run(expression, table.document, clock.now);
+      seen.push(answer);
+      return answer;
+    },
+  });
+  assert.deepEqual(seen, ['retry: 전송 결과를 확인하지 못했습니다.', 'waiting', 'open']);
+  assert.deepEqual(table.clicks, ['action-retry']);
+  assert.deepEqual(result.retries, ['retry: 전송 결과를 확인하지 못했습니다.']);
+});
+
+test('#383 path 4: no evaluation starts once the deadline has passed, so a retry offered just after it is not sent', async () => {
+  const clock = fakeClock();
+  const table = fakeTable({ connected: true });
+  const deadline = clock.now() + 1000;
+  let evaluations = 0;
+  const failure = await pollResumedTurn({
+    budgetMs: 1000, intervalMs: 100, now: clock.now, describe: () => 'playing',
+    // The table offers the retry from the deadline on.
+    sleep: async (ms) => { clock.advance(ms); if (clock.now() >= deadline) table.set({ retry: true }); },
+    // Each poll is a 50 ms evaluation and a 100 ms sleep: the evaluation that starts 900 ms in
+    // ends before the deadline, and the sleep after it ends 50 ms past it.
+    evaluate: async (expression) => { evaluations += 1; clock.advance(50); return run(expression, table.document, clock.now); },
+  }).then(() => null, (error) => error);
+  assert.ok(failure, 'the poll timed out');
+  assert.match(failure.message, /^journey state timeout playing; after resume, retries \[\] last waiting$/);
+  assert.deepEqual(table.clicks, [], 'no retry went out after the deadline');
+  assert.equal(evaluations, 7, 'polls at 0, 150, … 900 ms; none at 1050 ms');
+});
+
+test('#383 path 4: an evaluation that runs past the deadline does not press the retry it finds', async () => {
+  const clock = fakeClock();
+  const table = fakeTable({ connected: true, retry: true });
+  const failure = await pollResumedTurn({
+    budgetMs: 1000, now: clock.now, describe: () => 'playing', sleep: async (ms) => clock.advance(ms),
+    // The evaluation starts in time, but the browser runs it only after the deadline.
+    evaluate: async (expression) => { clock.advance(1500); return run(expression, table.document, clock.now); },
+  }).then(() => null, (error) => error);
+  assert.match(failure?.message ?? '', /after resume, retries \[\] last late$/);
+  assert.deepEqual(table.clicks, []);
+});
+
+test('#383: an evaluation that fails after resume is recorded, and a later poll that finds the decision open passes', async () => {
+  const clock = fakeClock();
+  const table = fakeTable({ bar: true, connected: true });
+  let calls = 0;
+  const result = await pollResumedTurn({
+    now: clock.now, sleep: async (ms) => clock.advance(ms),
+    evaluate: async (expression) => {
+      calls += 1;
+      if (calls === 1) throw new Error('eval (timeout=true, signal=null, spawn=null)');
+      return run(expression, table.document, clock.now);
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.last, 'evaluation failed: eval (timeout=true, signal=null, spawn=null)');
+});

@@ -382,6 +382,54 @@ test('action notice survives reconcile without changing authority and clears on 
   response={ok:true};await f.controller.retry();assert.equal(f.controller.state.notice,null);
   assert.equal(f.sent.length,2);assert.equal(f.sent[0].requestId,f.sent[1].requestId);
 });
+// #383 path 1 (the lobby journey's engine fault): the loop has failed, so the relay refuses the
+// fold (GAME_PAUSED without cancellation proof) and every read of the authority fails. The fold
+// stays locked with only its retry offered, across the outage and after resume, and the retry
+// resends the very request the relay never received.
+test('#383: a fold refused while the loop failed is retried after resume with its original request',async()=>{
+  let response={ok:false,code:'GAME_PAUSED'};const f=fixture({post:()=>response});await f.controller.connect(f.snapshot);
+  f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
+  await f.controller.send('fold');
+  const [refused]=f.sent;
+  assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry,disabled:f.controller.state.disabled,notice:f.controller.state.notice},
+    {phase:'unknown',canRetry:true,disabled:true,notice:{code:'GAME_PAUSED'}});
+  f.controller.disconnect();
+  assert.equal(f.controller.state.canRetry,true,'the outage keeps the retry on offer');
+  // Resume: the same decision is open again and the relay has no receipt for it.
+  f.setStatus({ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'});
+  await f.controller.connect(f.snapshot);
+  assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry,disabled:f.controller.state.disabled},{phase:'unreceived',canRetry:true,disabled:true});
+  response={ok:true};await f.controller.retry();
+  assert.equal(f.sent.length,2);assert.deepEqual(f.sent[1],refused);
+  assert.deepEqual({phase:f.controller.state.phase,notice:f.controller.state.notice},{phase:'accepted',notice:null});
+});
+// #383 path 3: the relay accepted the fold but the response was lost while the loop failed. The
+// resumed loop applies that fold, so the retry the table offered meanwhile is answered
+// STALE_DECISION. The controller is then idle on the old view: its decision still shows input as
+// enabled (state.disabled false: on the table the bar and fold), while it sends nothing for that
+// decision, until the new view arrives. The lobby journey's resume poll must not take that for an
+// open decision (test/lobby-engine-fault.test.js).
+test('#383: a retry of a fold the resumed loop already applied is answered STALE_DECISION; the old view sends nothing until the new one',async()=>{
+  let response=()=>{throw new TypeError('Failed to fetch');};const f=fixture({post:()=>response()});await f.controller.connect(f.snapshot);
+  f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
+  await f.controller.send('fold');
+  const [lost]=f.sent;
+  assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry},{phase:'unknown',canRetry:true});
+  f.controller.disconnect();
+  response=()=>({ok:false,code:'STALE_DECISION'});await f.controller.retry();
+  assert.deepEqual(f.sent[1],lost);
+  assert.deepEqual({phase:f.controller.state.phase,decisionId:f.controller.state.decisionId,disabled:f.controller.state.disabled,canRetry:f.controller.state.canRetry,notice:f.controller.state.notice},
+    {phase:'idle',decisionId:legal.decisionId,disabled:false,canRetry:false,notice:{code:'STALE_DECISION'}});
+  await f.controller.send('fold');await f.controller.send('call');
+  assert.equal(f.sent.length,2,'the closed decision sends nothing');
+  // The new view: the next decision is open and input goes out again.
+  response=()=>({ok:true});
+  f.setSnapshot({revision:3,view:{legal:{decisionId:'d-2-preflop-1'}}});
+  f.setStatus({ok:true,decisionId:'d-2-preflop-1',requestId:null,phase:'unreceived'});
+  await f.controller.connect({revision:3,view:{legal:{decisionId:'d-2-preflop-1'}}});
+  assert.deepEqual({phase:f.controller.state.phase,decisionId:f.controller.state.decisionId,notice:f.controller.state.notice},{phase:'idle',decisionId:'d-2-preflop-1',notice:null});
+  await f.controller.send('check');assert.equal(f.sent.length,3);assert.equal(f.sent[2].decisionId,'d-2-preflop-1');
+});
 test('R3: a paused refusal keeps the request; after resume the poll adopts a late accept, and a reload keeps it too',async()=>{
   const f=fixture({post:()=>({ok:false,code:'GAME_PAUSED'})});await f.controller.connect(f.snapshot);
   await f.controller.send('raise',400);

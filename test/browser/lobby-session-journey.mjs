@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { startAppService } from "../../tools/app-service.js";
-import { runExclusive, writeJsonAtomic } from "../../engine/state.js";
+import { HOST_TURN_OPEN, damageEngineState, pollResumedTurn } from "./lobby-engine-fault.mjs";
 import {
   inspectStudyService,
   stopStudyService,
@@ -45,11 +45,6 @@ export const requiredJourneyChecks = [
   "tournament-level-clock",
   "tournament-level-paused",
 ];
-// The host's own decision is open on the table. The action bar is shown only for it, and fold is
-// enabled only while no action of the host is pending (server/public/app.js paintActionBar). The
-// markup ships #btn-fold enabled and #action-status with text, and the hidden bar leaves both as
-// they are, so neither of them alone says whose turn it is (#367).
-const HOST_TURN_OPEN = "(()=>{const d=document.querySelector('#table')?.contentDocument;const bar=d?.querySelector('#action-bar'),fold=d?.querySelector('#btn-fold');return Boolean(bar&&!bar.hidden&&fold&&!fold.disabled);})()";
 // One drive of the engine-fault fold, checked and pressed in the same evaluation so the decision
 // cannot close in between: press the action's retry if the table offers one (a transient refusal
 // of the POST), else fold if the host's decision is open. Sending disables fold at once, so a
@@ -74,9 +69,6 @@ const FOLD_DRIVE = `(() => {
   return JSON.stringify({ did, bar: !bar.hidden, fold: fold.disabled ? 'disabled' : fold.classList.contains('is-armed') ? 'armed' : 'enabled',
     posts: w.__faultPosts.length, status: d.querySelector('#action-status').textContent });
 })()`;
-// One poll after resume, in a single evaluation: 'open' if the host's decision is open, else press
-// the action's retry if the table offers one ('retry: <status>'), else 'waiting'.
-const RESUME_POLL = `(()=>{if(${HOST_TURN_OPEN})return 'open';const d=document.querySelector('#table')?.contentDocument,r=d?.querySelector('#action-retry');if(!r||r.hidden||r.disabled)return 'waiting';r.click();return 'retry: '+(d.querySelector('#action-status')?.textContent??'');})()`;
 export async function runLobbyJourney(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const workspace = createBrowserWorkspace(),
@@ -247,14 +239,13 @@ export async function runLobbyJourney(outDir) {
     let engineBeforeFault=null;
     const beforeFault=app.manager.snapshot();
     try {
-      // Under the engine's own mutex (engine/state.js), so no engine step can be between its
-      // read and its write of state.json while the damage goes in. The callback is synchronous,
-      // so the in-process loop cannot fail between the playing check and the write.
-      runExclusive(sessionDir,()=>{
+      // Under the engine's own mutex (lobby-engine-fault.mjs), so no engine step can be between
+      // its read and its write of state.json while the damage goes in. The callback is
+      // synchronous, so the in-process loop cannot fail between the playing check and the write.
+      damageEngineState(sessionDir,{beforeWrite:(bytes)=>{
         assert.equal(app.manager.snapshot().state,'playing','the loop is still playing when the engine damage goes in');
-        engineBeforeFault=fs.readFileSync(engineFile);
-        writeJsonAtomic(engineFile,{...JSON.parse(engineBeforeFault),seats:null});
-      });
+        engineBeforeFault=bytes;
+      }});
       // Drive the fold until the loop fails into error: 20 s for a fold press, then 20 s from the
       // first one, so a slow browser evaluation does not use up the loop's time. Retries do not
       // extend it. Whichever engine call reads the damage first (the fold's step, or a recovery
@@ -307,21 +298,12 @@ export async function runLobbyJourney(outDir) {
     // A press the relay refused while the loop was stopping (a relay fault's recovery read can
     // find the damage before the fold arrives) leaves the restored decision holding the host's
     // fold as an intent the relay never received: the table offers only its retry and fold stays
-    // disabled. Press that retry, so the fold reaches the resumed loop and the host's next
-    // decision opens. As in the fault loop, an evaluation that fails is recorded and polling goes
-    // on, since this loop issues evaluations the step before #367 did not.
-    const resumeRetries=[];let resumeLast=null;
-    for (const deadline=Date.now()+60000;;) {
-      let seen=null;
-      try {seen=await evaluate(RESUME_POLL);} catch (error) {resumeLast=`evaluation failed: ${String(error?.message).slice(0,200)}`;}
-      if (seen==='open') break;
-      if (seen!==null) {
-        resumeLast=seen;
-        if (seen.startsWith('retry') && resumeRetries.length<4) resumeRetries.push(seen);
-      }
-      if (Date.now()>deadline) throw new Error(`journey state timeout ${app.manager.snapshot().state}; after resume, retries ${JSON.stringify(resumeRetries)} last ${resumeLast}`);
-      await new Promise((r)=>setTimeout(r,100));
-    }
+    // disabled. The poll presses that retry, so the fold reaches the resumed loop and the host's
+    // next decision opens; it takes a decision as open only on a connected table without an
+    // action notice, and presses no retry past its deadline (lobby-engine-fault.mjs, #383). As in
+    // the fault loop, an evaluation that fails is recorded and polling goes on, since this loop
+    // issues evaluations the step before #367 did not.
+    await pollResumedTurn({evaluate,describe:()=>app.manager.snapshot().state});
     assert.equal(app.manager.snapshot().gameId,beforeFault.gameId);
     assert.equal(await evaluate("document.querySelector('#table').contentDocument===window.__recoveryDocument && !document.querySelector('#game').hidden"),true);
     check('host-iframe-survives-error-resume');
