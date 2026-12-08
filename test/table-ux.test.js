@@ -496,6 +496,61 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
   await f.controller.retry();await f.controller.send('fold');
   assert.equal(f.sent.length,1,'the accepted request is not sent again');
 });
+// #383: the table disconnects whenever its event stream closes (server/public/app.js: onerror,
+// fatal) — while it sends, while it reconciles (a hint-clear starts a read while the POST is
+// pending), and after either settles. A disconnect never gives up the table's request, whatever
+// phase it holds it in: after resume the table resends that very request (paths 1 and 3) or, once
+// accepted, never sends it again.
+test('#383: a disconnect keeps the table\'s request in every phase that holds one',async()=>{
+  const unavailable=()=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'});
+  const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
+  // Microtasks only: no timer runs meanwhile, so the controller's request timeout cannot fire.
+  const until=async(what,done)=>{for(let turns=0;!done()&&turns<50;turns+=1)await Promise.resolve();assert.ok(done(),what);};
+  const lost=()=>{throw new TypeError('Failed to fetch');};
+  const cases={
+    // The POST is pending.
+    async sending(f,io){const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+      await until('the POST went out',()=>f.sent.length===1);
+      return {phase:'sending',settle:async()=>{post.reject(new TypeError('Failed to fetch'));await sent;},retry:true};},
+    // A hint-clear's read runs while the POST is pending; both are still open at the disconnect.
+    async reconciling(f,io){const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+      await until('the POST went out',()=>f.sent.length===1);
+      f.setStatus(read.promise);const reading=f.controller.reconcile();
+      return {phase:'reconciling',settle:async()=>{post.reject(new TypeError('Failed to fetch'));read.reject(unavailable());await sent;await reading;},retry:true};},
+    // The POST was lost and the authority could not be read.
+    async unknown(f,io){io.post=lost;await f.controller.send('fold');return {phase:'unknown',settle:async()=>{},retry:true};},
+    // The POST was lost and the relay reports no receipt.
+    async unreceived(f,io){io.post=lost;f.setStatus({ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'});await f.controller.send('fold');
+      return {phase:'unreceived',settle:async()=>{},retry:true};},
+    // The relay accepted it.
+    async accepted(f,io){io.post=()=>({ok:true});await f.controller.send('fold');return {phase:'accepted',settle:async()=>{},retry:false};},
+    // The loop has taken it.
+    async delivered(f,io){io.post=()=>({ok:true});await f.controller.send('fold');
+      f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'});await f.controller.reconcile();
+      return {phase:'delivered',settle:async()=>{},retry:false};},
+  };
+  for(const [name,reach] of Object.entries(cases)){
+    const io={post:()=>({ok:true})};const f=fixture({post:(body)=>io.post(body)});await f.controller.connect(f.snapshot);
+    f.setStatus(unavailable());
+    const at=await reach(f,io);
+    const [request]=f.sent;
+    assert.equal(f.controller.state.phase,at.phase,`${name}: the phase at the disconnect`);
+    f.controller.disconnect();
+    await at.settle();
+    assert.equal(f.controller.state.requestId,request.requestId,`${name}: the disconnect kept the request`);
+    if(at.retry){
+      // Resume: the same decision is open and the relay has no receipt; the retry resends it.
+      f.setStatus({ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'});
+      await f.controller.connect(f.snapshot);
+      assert.equal(f.controller.state.canRetry,true,`${name}: the retry is offered after resume`);
+      io.post=()=>({ok:true});await f.controller.retry();
+      assert.equal(f.sent.length,2,`${name}: one retry`);assert.deepEqual(f.sent[1],request,`${name}: the retry is the same request`);
+    }else{
+      await f.controller.retry();await f.controller.send('fold');
+      assert.equal(f.sent.length,1,`${name}: an accepted request is not sent again`);
+    }
+  }
+});
 test('#383: after STALE_DECISION, the next decision arriving as a view update (observe) clears the notice and reopens input',async()=>{
   const states=[];let reopen;const reopened=new Promise((resolve)=>{reopen=resolve;});
   const onState=(state)=>{states.push(state);if(state.decisionId==='d-2-preflop-1'&&state.phase==='idle')reopen(state);};
