@@ -2,10 +2,10 @@
 // HOLDEM_TEST_REFUSE_FLAG exists, this process's opens (`fs.openSync`) of the file named by HOLDEM_TEST_REFUSE_RECORD
 // throw an error with the code in HOLDEM_TEST_REFUSE_CODE — the way a Windows sharing violation (EBUSY) or pending
 // deletion (EPERM) refuses them; `none` throws one with no code at all — and each refusal appends a line to the file
-// named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal. When the process exits it
-// appends `exit` and its clock then. The
-// child's own code is not changed: it reads through the shared `fs` as it always does. Paths are compared by their
-// folder's real name.
+// named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal. When the process writes its
+// STUDY_CHILD_STOPPED line it appends `stopped` and its clock then, and when it exits, `exit` and its clock then. The
+// child's own code is not changed: it reads through the shared `fs` and writes through `process.stderr` as it always
+// does. Paths are compared by their folder's real name.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -31,6 +31,11 @@ if (record && flag && code && log) {
       throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, syscall: 'open', path: file });
     }
     return realOpen.call(this, file, ...rest);
+  };
+  const realWrite = process.stderr.write;
+  process.stderr.write = function stderrSeen(chunk, ...rest) {
+    if (String(chunk).startsWith('STUDY_CHILD_STOPPED ')) { try { fs.appendFileSync(log, `stopped ${Date.now()}\n`); } catch { /* the test reads what is there */ } }
+    return realWrite.call(this, chunk, ...rest);
   };
   process.on('exit', () => { try { fs.appendFileSync(log, `exit ${Date.now()}\n`); } catch { /* the test reads what is there */ } });
 }

@@ -1853,7 +1853,7 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
   // first look at the lock's directory (`fs.statSync`) and, for a lock with no pid file, the listing of its reclaim
   // names (`fs.readdirSync`) refused.
   const judgingCells = [['open', 'EBUSY'], ['open', 'EPERM'], ['read', 'EBUSY'], ['read', 'EPERM'], ['confirmation', 'EBUSY'], ['confirmation', 'EPERM'],
-    ['look', 'EBUSY'], ['look', 'EPERM'], ['listing', 'EBUSY'], ['listing', 'EPERM']];
+    ['confirmation read', 'EBUSY'], ['confirmation read', 'EPERM'], ['look', 'EBUSY'], ['look', 'EPERM'], ['listing', 'EBUSY'], ['listing', 'EPERM']];
   for (const [at, code] of judgingCells) {
     const store = createOwnedTempDir('lab-service');
     const lockDir = training(store, 'drill.lock.d');
@@ -1861,7 +1861,7 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     else deadLockAt(store);
     const pidFile = path.join(lockDir, 'pid');
     const fds = new Set();
-    let refusals = 0, entered = 0, opens = 0;
+    let refusals = 0, entered = 0, opens = 0, reads = 0;
     const realOpen = fs.openSync, realRead = fs.readFileSync, realStat = fs.statSync, realList = fs.readdirSync;
     const stat = (file, ...rest) => {
       if (at === 'look' && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refusals += 1; throw refused(code, 'stat'); }
@@ -1882,7 +1882,10 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
       return realOpen(file, ...rest);
     };
     const read = (file, ...rest) => {
-      if (at === 'read' && typeof file === 'number' && fds.has(file)) { refusals += 1; throw refused(code, 'read'); }
+      if (typeof file === 'number' && fds.has(file)) {
+        reads += 1;
+        if (at === 'read' || (at === 'confirmation read' && reads > 1)) { refusals += 1; throw refused(code, 'read'); }
+      }
       return realRead(file, ...rest);
     };
     const platform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -1901,10 +1904,13 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
       fs.statSync = realStat;
       fs.readdirSync = realList;
     }
-    // The confirmation cell is refused at the confirming read itself: the record's second open, once.
+    // The confirmation cells are refused at the confirming read itself: the record's second open, or that open's
+    // descriptor read — once.
+    const confirming = at.startsWith('confirmation');
     seen.push([`no lockHooks, refused at the ${at} (${code})`, outcome, entered, refusals > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8'),
-      at === 'confirmation' ? [opens, refusals] : null]);
-    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, at === 'listing' ? [] : '4194300', at === 'confirmation' ? [2, 1] : null]);
+      confirming ? [opens, reads, refusals] : null]);
+    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, at === 'listing' ? [] : '4194300',
+      confirming ? [2, at === 'confirmation' ? 1 : 2, 1] : null]);
   }
   assert.deepEqual(seen.slice(-judgingCells.length), wanted.slice(-judgingCells.length));
   // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM
@@ -1995,7 +2001,8 @@ test('#384: an install step of the drill lock that fails before the gate enters 
   for (const step of ['mkdir', 'pid']) {
     const store = createOwnedTempDir('lab-service');
     const isTmp = (file) => path.basename(file).startsWith('drill.lock.d.') && file.endsWith('.tmp');
-    const refusal = () => Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM', syscall: step === 'mkdir' ? 'mkdir' : 'open' });
+    let last = null;
+    const refusal = () => (last = Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM', syscall: step === 'mkdir' ? 'mkdir' : 'open' }));
     const realMkdir = fs.mkdirSync, realWrite = fs.writeFileSync;
     let refused = 0;
     const mkdir = t.mock.method(fs, 'mkdirSync', function mkdirRefused(file, ...rest) {
@@ -2009,7 +2016,8 @@ test('#384: an install step of the drill lock that fails before the gate enters 
     let entered = 0;
     let outcome;
     try {
-      outcome = await labGate(store, { entered: () => { entered += 1; } }).then(() => 'entered', (error) => error.code ?? error.message);
+      outcome = await labGate(store, { entered: () => { entered += 1; } })
+        .then(() => 'entered', (error) => (error === last ? `${error.code} itself` : `another ${error.code ?? error.message}`));
     } finally {
       mkdir.mock.restore();
       write.mock.restore();
@@ -2017,7 +2025,8 @@ test('#384: an install step of the drill lock that fails before the gate enters 
     const leftovers = fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('drill.lock.d'));
     seen.push([step, outcome, entered, refused, leftovers]);
   }
-  assert.deepEqual(seen, [['mkdir', 'EPERM', 0, 1, []], ['pid', 'EPERM', 0, 1, []]]);
+  // Each leaves as the very error its step threw.
+  assert.deepEqual(seen, [['mkdir', 'EPERM itself', 0, 1, []], ['pid', 'EPERM itself', 0, 1, []]]);
 });
 
 // #384: the lab's own wait. A drill lock whose judging read is refused (a dead owner's pid file held without sharing)

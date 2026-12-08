@@ -709,7 +709,7 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
     ['runExclusive', '.mutex', (root, options) => runExclusive(root, () => 'entered', options)],
   ];
   const cases = [['open', 'EBUSY'], ['open', 'EPERM'], ['read', 'EBUSY'], ['read', 'EPERM'], ['listing', 'EBUSY'], ['listing', 'EPERM'],
-    ['look', 'EBUSY'], ['look', 'EPERM'], ['confirmation', 'EBUSY'], ['confirmation', 'EPERM']];
+    ['look', 'EBUSY'], ['look', 'EPERM'], ['confirmation', 'EBUSY'], ['confirmation', 'EPERM'], ['confirmation read', 'EBUSY'], ['confirmation read', 'EPERM']];
   for (const [[entry, name, call], [at, code]] of entries.flatMap((e) => cases.map((c) => [e, c]))) {
     await t.test(`${entry}: at its ${at}, ${code}`, async (t) => {
       const root = createOwnedTempDir('holdem-mutex-unjudged');
@@ -717,10 +717,10 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
       if (at === 'listing') fs.mkdirSync(lockDir);
       else deadLock(root, name);
       const pidFile = path.join(lockDir, 'pid');
-      const syscall = { listing: 'scandir', look: 'stat', confirmation: 'open' }[at] ?? at;
+      const syscall = { listing: 'scandir', look: 'stat', confirmation: 'open', 'confirmation read': 'read' }[at] ?? at;
       const refusal = Object.assign(new Error(`${code}: refused`), { code, syscall });
       const fds = new Set();
-      let refused = 0, opens = 0;
+      let refused = 0, opens = 0, reads = 0;
       const realOpen = fs.openSync, realRead = fs.readFileSync, realList = fs.readdirSync, realStat = fs.statSync;
       t.mock.method(fs, 'statSync', function statSeen(file, ...rest) {
         if (at === 'look' && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refused += 1; throw refusal; }
@@ -741,7 +741,10 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
         return realOpen.call(this, file, ...rest);
       });
       t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
-        if (at === 'read' && typeof file === 'number' && fds.has(file)) { refused += 1; throw refusal; }
+        if (typeof file === 'number' && fds.has(file)) {
+          reads += 1;
+          if (at === 'read' || (at === 'confirmation read' && reads > 1)) { refused += 1; throw refusal; }
+        }
         return realRead.call(this, file, ...rest);
       });
       const platform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -754,11 +757,12 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
           .then(() => null, (e) => e);
       } finally { Object.defineProperty(process, 'platform', platform); }
       t.mock.restoreAll();
-      // The confirmation cell is refused at the confirming read itself: the record's second open, once, the first read
-      // having proved its owner dead.
+      // The confirmation cells are refused at the confirming read itself, the first read having proved its owner dead:
+      // the record's second open, or that open's descriptor read — once.
+      const confirming = at.startsWith('confirmation');
       assert.deepEqual([error === refusal, told.length, told[0] === refusal, refused > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8'),
-        at === 'confirmation' ? [opens, refused] : null],
-      [true, 1, true, true, at === 'listing' ? [] : String(DEAD_PID), at === 'confirmation' ? [2, 1] : null]);
+        confirming ? [opens, reads, refused] : null],
+      [true, 1, true, true, at === 'listing' ? [] : String(DEAD_PID), confirming ? [2, at === 'confirmation' ? 1 : 2, 1] : null]);
     });
   }
 });
@@ -1846,13 +1850,11 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     const kill = byProcessTable ? t.mock.method(process, 'kill', function killSeen(pid, signal, ...rest) {
       if (pid !== DEAD_PID || signal !== 0) return realKill.call(this, pid, signal, ...rest);
       if (linked) asked.push([pid, linked, listing(dir).length]);
-      // As with hooks.alive: the owner lets go, and the pin is gone too, before this reclaim unpins.
-      if (release === 'pin gone' && linked) {
-        letGo();
-        realUnlink(path.join(dir, fs.readdirSync(dir).find((name) => ownPin.test(name))));
-      }
+      // As with hooks.alive: the owner lets go — and with 'pin gone' the pin is gone too — before this reclaim unpins.
+      if ((release === true || release === 'pin gone') && linked) letGo();
+      if (release === 'pin gone' && linked) realUnlink(path.join(dir, fs.readdirSync(dir).find((name) => ownPin.test(name))));
       if (alive && linked) {
-        if (byProcessTable === 'EPERM') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' });
+        if (byProcessTable === 'EPERM' || byProcessTable === 'EIO') throw Object.assign(new Error(`kill ${byProcessTable}`), { code: byProcessTable, syscall: 'kill' });
         return true;
       }
       throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill' });
@@ -1960,6 +1962,29 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
     if (!absent(dir)) fs.rmdirSync(dir);
     assert.deepEqual([backedOff, left], [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)]]);
+  });
+  // The process table answering EPERM at the re-check (the pid exists; this process may not signal it) is alive, with no
+  // hooks too: the same back-off, the pid file kept. Any other error from it leaves as itself, the pin gone, the pid
+  // file kept.
+  await t.test('with no hooks: the process table answers EPERM at the re-check', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    const dir = path.join(root, NAME);
+    const backedOff = await attempt(root, true, { byProcessTable: 'EPERM', bare: true });
+    const left = [listing(dir), record(dir)];
+    if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
+    if (!absent(dir)) fs.rmdirSync(dir);
+    assert.deepEqual([backedOff, left], [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)]]);
+  });
+  await t.test('with no hooks: the process table fails another way at the re-check (EIO)', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    const dir = path.join(root, NAME);
+    const thrown = await attempt(root, true, { byProcessTable: 'EIO', bare: true });
+    const left = [listing(dir), record(dir), [lastError?.code, lastError?.syscall]];
+    if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
+    if (!absent(dir)) fs.rmdirSync(dir);
+    assert.deepEqual([thrown, left], [['failed EIO', looked, ['unpin'], []], [['pid'], String(DEAD_PID), ['EIO', 'kill']]]);
   });
   // The unlink's refusal: a sharing violation, a pending deletion, or an I/O error — each one tried once more.
   for (const [code, times] of ['EBUSY', 'EPERM', 'EIO'].flatMap((code) => [[code, 1], [code, 2]])) {
@@ -2075,6 +2100,18 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
         : [[entered, [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY', `sweep ${DEAD_RECLAIMER}`, 'rmdir', 'install'], owner], null, 1]);
     });
   }
+  // (라) with no hooks, as production callers pass none: the process table answers, the pin's link and every install
+  // attempt are seen at the file system. The same outcome: LOCKED this round, no sweep, no install attempt, the dead
+  // reclaimer's pin left.
+  await t.test('the owner lets go while a dead reclaimer\'s pin is also there, with no hooks', async () => {
+    assert.throws(() => process.kill(DEAD_RECLAIMER, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    pinOf(root, DEAD_RECLAIMER);
+    const outcome = await attempt(root, true, { release: true, byProcessTable: 'running', bare: true });
+    assert.deepEqual([outcome, listing(path.join(root, NAME))],
+      [['failed LOCKED', [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY'], ['unlink pid', 'rmdir ENOTEMPTY']], [`pid.reclaim.${DEAD_RECLAIMER}.0badc0de`]]);
+  });
   // (마) The control: a live reclaimer's pin is not swept — the directory stays, holding only that pin, LOCKED.
   await t.test('the owner lets go while a live reclaimer\'s pin is also there', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
@@ -2440,6 +2477,31 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
   // Each link error that selects the no-link fallback (LINK_UNSUPPORTED): reclaimed, never re-checked.
   for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK']) {
     assert.deepEqual(await run(deadLock, { link: () => { throw coded(code); } }), ['entered', [], true], `the fallback without a link (${code})`);
+  }
+  // The same with no hooks at all, as production callers pass none: `fs.linkSync` itself refuses the pin with each, and
+  // the process table answers (`process.kill(pid, 0)`, recorded): the judging looks come before the link, none after it.
+  for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK']) {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    const lockDir = path.join(root, NAME);
+    const seen = [];
+    const realLink = fs.linkSync, realKill = process.kill;
+    fs.linkSync = function linkRefused(from, to, ...rest) {
+      if (path.dirname(path.resolve(String(from))) === path.resolve(lockDir)) { seen.push('link'); throw coded(code); }
+      return realLink.call(this, from, to, ...rest);
+    };
+    process.kill = function killSeen(pid, signal, ...rest) {
+      if (pid === DEAD_PID && signal === 0) seen.push('look');
+      return realKill.call(this, pid, signal, ...rest);
+    };
+    let outcome;
+    try {
+      outcome = await withNamedLock(root, NAME, () => 'entered', { timeoutMs: 0 }).catch((error) => `failed ${error.code ?? error.message}`);
+    } finally {
+      fs.linkSync = realLink;
+      process.kill = realKill;
+    }
+    assert.deepEqual([outcome, seen, absent(lockDir)], ['entered', ['look', 'look', 'link'], true], `the fallback without a link (${code}), with no hooks`);
   }
   // A record rewritten in place with another valid pid (the same file, so both inode numbers match) is no match: the
   // reclaim backs off as for any mismatch, and never asks about the new pid.

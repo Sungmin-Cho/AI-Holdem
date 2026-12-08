@@ -202,16 +202,51 @@ test('#265 A: removeDeletedLockDir retries a held directory only while it is the
     r = decide({ rmdir: (n) => (n <= last ? code : null) });
     assert.deepEqual([r.error?.code, r.slept, r.calls.filter((call) => call === 'rmdir').length], [code, DELETE_PENDING_WAIT_MS / 20, last], code);
   }
-  // Off the 20 ms grid: refused at 0 and at 1,999 ms (the second rmdir itself takes the clock there), accepted at the
-  // next try. A refusal a millisecond short of the bound is tried again: removed. A bound a millisecond shorter throws.
+  // Off the 20 ms grid: refused at 0 and at 1,999 ms — and at 1,999.75 ms — (the second rmdir itself takes the clock
+  // there), accepted at the next try. A refusal short of the bound, by a millisecond or a fraction of one, is tried
+  // again: removed. A bound shorter by that much throws.
   for (const code of ['EPERM', 'EBUSY']) {
+    for (const short of [1, 0.25]) {
+      let clock = 0, tries = 0;
+      const scripted = scriptedOps({ rmdir: (n) => { tries = n; if (n === 2) clock = DELETE_PENDING_WAIT_MS - short; return n <= 2 ? code : null; }, lstat: enoent });
+      let outcome;
+      try {
+        outcome = removeDeletedLockDir('/lock.d', { dev: 1n, ino: 2n }, { platform: 'win32', ops: scripted.ops, now: () => clock, sleep: (ms) => { clock += ms; } });
+      } catch (error) { outcome = `threw ${error.code}`; }
+      assert.deepEqual([outcome, tries, clock], [true, 3, DELETE_PENDING_WAIT_MS - short + 20], `${code} ${short} ms short`);
+    }
+  }
+  // The same, called as the reclaim calls it — no options: the default operations (a real directory, its identity read
+  // by `fs.statSync`, `fs.rmdirSync` refusing it twice), the default clock (`performance.now()`, moved here by the
+  // second rmdir and by the engine's synchronous wait, `Atomics.wait`), `process.platform` stood in as Windows.
+  for (const code of ['EPERM', 'EBUSY']) {
+    const dir = path.join(createOwnedTempDir('holdem-helper-default'), 'lock.d');
+    fs.mkdirSync(dir);
+    const judged = fs.statSync(dir, { bigint: true });
     let clock = 0, tries = 0;
-    const scripted = scriptedOps({ rmdir: (n) => { tries = n; if (n === 2) clock = DELETE_PENDING_WAIT_MS - 1; return n <= 2 ? code : null; }, lstat: enoent });
+    const realRmdir = fs.rmdirSync, realNow = performance.now, realWait = Atomics.wait;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    fs.rmdirSync = function rmdirRefused(file, ...rest) {
+      if (path.resolve(String(file)) === path.resolve(dir)) {
+        tries += 1;
+        if (tries === 2) clock = DELETE_PENDING_WAIT_MS - 1;
+        if (tries <= 2) throw Object.assign(new Error(`${code}: rmdir refused`), { code, syscall: 'rmdir' });
+      }
+      return realRmdir.call(this, file, ...rest);
+    };
+    performance.now = () => clock;
+    Atomics.wait = (array, index, value, ms) => { clock += ms; return 'timed-out'; };
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
     let outcome;
     try {
-      outcome = removeDeletedLockDir('/lock.d', { dev: 1n, ino: 2n }, { platform: 'win32', ops: scripted.ops, now: () => clock, sleep: (ms) => { clock += ms; } });
-    } catch (error) { outcome = `threw ${error.code}`; }
-    assert.deepEqual([outcome, tries, clock], [true, 3, DELETE_PENDING_WAIT_MS - 1 + 20], code);
+      outcome = removeDeletedLockDir(dir, { dev: judged.dev, ino: judged.ino });
+    } catch (error) { outcome = `threw ${error.code}`; } finally {
+      Object.defineProperty(process, 'platform', platform);
+      Atomics.wait = realWait;
+      performance.now = realNow;
+      fs.rmdirSync = realRmdir;
+    }
+    assert.deepEqual([outcome, tries, clock, fs.existsSync(dir)], [true, 3, DELETE_PENDING_WAIT_MS - 1 + 20, false], `${code}, no options`);
   }
   // A replaced or unreadable directory is not waited on.
   r = decide({ rmdir: () => 'EBUSY', identity: () => ({ dev: 1n, ino: 3n }) });
@@ -241,6 +276,13 @@ test('#265: removeDeletedLockDir never retries its rmdir on a path that came to 
   r = decide({ rmdir: () => 'EBUSY', identity: replacedAfterWait() });
   assert.equal(r.error?.code, 'EBUSY'); assert.equal(r.slept, 1);
   assert.equal(r.calls.filter((call) => call === 'rmdir').length, 1, JSON.stringify(r.calls));
+  // Another directory with the same inode number on another device is another directory too: both numbers decide.
+  const otherDeviceAfterWait = () => { let reads = 0; return () => { reads += 1; return { dev: reads === 1 ? 1n : 2n, ino: 2n }; }; };
+  for (const code of ['ENOTEMPTY', 'EBUSY']) {
+    r = decide({ rmdir: () => code, identity: otherDeviceAfterWait() });
+    assert.deepEqual([r.result ?? `threw ${r.error?.code}`, r.slept, r.calls.filter((call) => call === 'rmdir').length],
+      [code === 'EBUSY' ? 'threw EBUSY' : false, 1, 1], `${code}, the same inode number on another device`);
+  }
   // Unreadable after the wait (EPERM): not known to be the same directory, so treated as replaced.
   const unreadableAfterWait = () => { let reads = 0; return () => { reads += 1; if (reads === 1) return { dev: 1n, ino: 2n }; throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }; };
   r = decide({ rmdir: () => 'ENOTEMPTY', identity: unreadableAfterWait() });
@@ -1033,25 +1075,49 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
     assert.deepEqual([hasLiveLockHolder(gameDir, { platform: 'win32', readFile: edge, sleep, now }), readsAt.length, readsAt.at(-1)],
       [true, 101, DELETE_PENDING_WAIT_MS], refusal.code);
   }
-  // Off the 20 ms grid: refused at 0 and at 1,999 ms (the read itself takes the clock there), then gone. A refusal a
-  // millisecond short of the bound is read again; a bound a millisecond shorter answers held there.
+  // Off the 20 ms grid: refused at 0 and at 1,999 ms — and at 1,999.75 ms — (the read itself takes the clock there),
+  // then gone. A refusal short of the bound, by a millisecond or a fraction of one, is read again; a bound shorter by
+  // that much answers held there.
   for (const refusal of [busy, pendingDeletion]) {
-    clock = 0;
-    const readsAt = [];
-    const offGrid = () => {
-      if (readsAt.length === 1) clock = DELETE_PENDING_WAIT_MS - 1;
-      readsAt.push(clock);
-      if (readsAt.length <= 2) throw refusal;
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    };
-    assert.deepEqual([hasLiveLockHolder(gameDir, { platform: 'win32', readFile: offGrid, sleep, now }), readsAt],
-      [false, [0, DELETE_PENDING_WAIT_MS - 1, DELETE_PENDING_WAIT_MS - 1 + 20]], refusal.code);
+    for (const short of [1, 0.25]) {
+      clock = 0;
+      const readsAt = [];
+      const offGrid = () => {
+        if (readsAt.length === 1) clock = DELETE_PENDING_WAIT_MS - short;
+        readsAt.push(clock);
+        if (readsAt.length <= 2) throw refusal;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      };
+      assert.deepEqual([hasLiveLockHolder(gameDir, { platform: 'win32', readFile: offGrid, sleep, now }), readsAt],
+        [false, [0, DELETE_PENDING_WAIT_MS - short, DELETE_PENDING_WAIT_MS - short + 20]], `${refusal.code} ${short} ms short`);
+    }
   }
   // Elsewhere EBUSY is no sharing violation: thrown at once, read once (as before), on every platform but Windows.
   for (const platform of ['linux', 'darwin']) {
     const posix = reads(busy);
     assert.throws(() => hasLiveLockHolder(gameDir, { platform, readFile: posix, sleep, now }), (error) => error === busy, platform);
     assert.equal(posix.calls.n, 1, platform);
+  }
+  // The same on the production default path: the one-argument call, `process.platform` stood in as each, the real
+  // `fs.readFileSync` refusing the pid file (seen from outside): that very error, read once.
+  for (const stood of ['linux', 'darwin']) {
+    const pidPath = path.join(gameDir, LOCK_NAME, 'pid');
+    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+    fs.writeFileSync(pidPath, '4194300\n');
+    const realRead = fs.readFileSync;
+    let read = 0;
+    const readSeen = t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
+      if (path.resolve(String(file)) === path.resolve(pidPath)) { read += 1; throw busy; }
+      return realRead.call(this, file, ...rest);
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...platform, value: stood });
+    let outcome;
+    try { outcome = hasLiveLockHolder(gameDir); } catch (error) { outcome = error; } finally {
+      Object.defineProperty(process, 'platform', platform);
+      readSeen.mock.restore();
+    }
+    assert.deepEqual([outcome === busy, read], [true, 1], `${stood}, the default path`);
   }
   // The production default, no option passed: the platform is Windows (`process.platform`, stood in for), the reader is
   // the real `fs.readFileSync` (seen from outside), the clock and the wait are the real ones. Refused twice, then the
@@ -1495,12 +1561,12 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
 
 // A study service child started by a test with test/helpers/refuse-record-preload.mjs: its opens of the parent's loop
 // lock record refused with `code` while the flag file exists. The preload's log holds one line per refused open, its
-// code and the child's clock at it, and the child's clock at its exit.
+// code and the child's clock at it, and the child's clock when it writes its STUDY_CHILD_STOPPED line and at its exit.
 const REFUSE_PRELOAD = new URL('./helpers/refuse-record-preload.mjs', import.meta.url).href;
 const refusalEntriesIn = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
   .map((line) => { const [code, at] = line.split(' '); return { code, at: Number(at) }; });
-const refusalsIn = (log) => refusalEntriesIn(log).filter((entry) => entry.code !== 'exit');
-const exitIn = (log) => refusalEntriesIn(log).find((entry) => entry.code === 'exit')?.at;
+const refusalsIn = (log) => refusalEntriesIn(log).filter((entry) => entry.code !== 'exit' && entry.code !== 'stopped');
+const stoppedIn = (log) => refusalEntriesIn(log).find((entry) => entry.code === 'stopped')?.at;
 // A store prepared by a launch, its first service stopped; a child serving it with the preload (`config`, its test
 // options); the parent attached by the client, as in production.
 async function serveRefusedRecord(t, code, config) {
@@ -1521,19 +1587,30 @@ async function serveRefusedRecord(t, code, config) {
   return { storeDir, api, parent, flag, log, attached, ...served };
 }
 
-// #384, on every platform, Windows included: a real child with no option whose parent record's opens are refused from
-// the first checkpoint after the attach on, for good (EBUSY, EPERM; the same preload stands in for the refusals). The
-// parent is never counted alive while refused, so the service stops for being idle, and it writes nothing about its
-// parent. Checkpoints 500 ms apart and an idle timeout of 3 s leave room for a platform's own proof of the parent.
-test('#384: a real child whose parent record stays refused idles out and says nothing, on every platform', { timeout: 4 * STOP_BUDGET }, async (t) => {
+// #384, on every platform, Windows included: a real child with no option whose parent record's opens are refused
+// (EBUSY, EPERM; the same preload stands in for the refusals). Refused for a couple of checkpoints and then readable
+// again, the registration is kept: the same child, with no new attach, outlives its idle timeout. Then refused for good,
+// the parent is never counted alive while refused, so the service stops for being idle — and it writes nothing about
+// its parent throughout. Checkpoints 500 ms apart and an idle timeout of 3 s leave room for a platform's own proof of
+// the parent.
+test('#384: a real child whose parent record is refused keeps it, then idles out once it stays so, and says nothing, on every platform', { timeout: 4 * STOP_BUDGET }, async (t) => {
+  const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  const IDLE = 3000;
   for (const code of ['EBUSY', 'EPERM']) {
     await t.test(code, async (t) => {
-      const { storeDir, api, flag, log, closed, stderr } = await serveRefusedRecord(t, code, { idleTimeoutMs: 3000, checkpointMs: 500 });
+      const { storeDir, api, flag, log, attached, closed, stderr } = await serveRefusedRecord(t, code, { idleTimeoutMs: IDLE, checkpointMs: 500 });
+      fs.writeFileSync(flag, '');
+      await until(() => refusalsIn(log).length >= 2, 30_000);
+      fs.rmSync(flag);
+      // Readable again: past the idle timeout after the refusals, the same child still serves.
+      await wait(IDLE + 1000);
+      const kept = await api.inspectStudyService(storeDir).then((found) => found.instanceId === attached.instanceId, () => false);
+      const stillServing = !/^STUDY_CHILD_STOPPED /m.test(stderr());
       fs.writeFileSync(flag, '');
       await until(() => /^STUDY_CHILD_STOPPED /m.test(stderr()), 30_000);
       const { code: exit, err } = await closed;
-      assert.deepEqual([/^STUDY_CHILD_STOPPED (\S+)/m.exec(err)?.[1], exit, refusalsIn(log).length > 0, /STUDY_CHILD_PARENT_/.test(err),
-        await api.inspectStudyService(storeDir)], ['idle', 0, true, false, { status: 'stopped' }], err);
+      assert.deepEqual([kept, stillServing, /^STUDY_CHILD_STOPPED (\S+)/m.exec(err)?.[1], exit, [...new Set(refusalsIn(log).map((entry) => entry.code))],
+        /STUDY_CHILD_PARENT_/.test(err), await api.inspectStudyService(storeDir)], [true, true, 'idle', 0, [code], false, { status: 'stopped' }], err);
     });
   }
 });
@@ -1552,10 +1629,11 @@ test('#384: a real child whose parent record stays refused idles out and says no
 //   the parent never counted alive while refused, the service stops for being idle. The same for a refusal that names
 //   no code at all (`fs=none`).
 // - With no option, the first refused checkpoint after a proven one counts as activity once (main's `hadLiveParent`):
-//   the child exits within one checkpoint after its idle timeout from the first refusal, both read on its own clock (the
-//   preload logs its exit). (Checkpoints 1,000 ms apart and an idle timeout of 2,500: with that one refresh the child
-//   exits at the third refused checkpoint after the first, about 3,000 ms on; without it at the second, about 2,000;
-//   with a second refresh at the fourth, about 4,000. The window [2,500, 3,500) leaves half a checkpoint each side.)
+//   the child decides to stop within one checkpoint after its idle timeout from the first refusal, both read on its own
+//   clock (the preload logs when the child writes its STUDY_CHILD_STOPPED line, before its listener and files are
+//   closed). (Checkpoints 1,000 ms apart and an idle timeout of 2,500: with that one refresh the child stops at the third
+//   refused checkpoint after the first, about 3,000 ms on; without it at the second, about 2,000; with a second refresh
+//   at the fourth, about 4,000. The window [2,500, 3,500) leaves half a checkpoint each side.)
 test('#384: a real checkpoint keeps a parent whose record its reads find refused (EBUSY, EPERM) for a while, says so with the option, and idles out while it stays so', {
   timeout: 4 * STOP_BUDGET, skip: process.platform === 'win32' ? 'sub-second checkpoints; the Windows refusals are what the preload stands in for' : false,
 }, async (t) => {
@@ -1609,9 +1687,9 @@ test('#384: a real checkpoint keeps a parent whose record its reads find refused
     fs.writeFileSync(flag, '');
     await until(() => /^STUDY_CHILD_STOPPED /m.test(stderr()), IDLE_SLOW * 4);
     const { code: exit, err } = await closed;
-    const first = refusalsIn(log)[0]?.at, exited = exitIn(log);
+    const first = refusalsIn(log)[0]?.at, exited = stoppedIn(log);
     const stopped = /^STUDY_CHILD_STOPPED (\S+)/m.exec(err)?.[1];
-    // The child exits no sooner than the idle timeout after the first refusal and before the checkpoint after that, both
+    // The child stops no sooner than the idle timeout after the first refusal and before the checkpoint after that, both
     // on its own clock: the first refused checkpoint counted once, the later ones not.
     assert.deepEqual([stopped, exit, exited - first >= IDLE_SLOW, exited - first < IDLE_SLOW + SLOW, /STUDY_CHILD_PARENT_/.test(err),
       await api.inspectStudyService(storeDir)], ['idle', 0, true, true, false, { status: 'stopped' }], `exited ${exited - first} ms after the first refusal: ${err}`);
@@ -1751,7 +1829,7 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     await attach({ answer: once(json(401, { ok: false, code: 'UNAUTHORIZED' })), detail: [/status=401/, /code=UNAUTHORIZED/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'LOCKED' })), detail: [/status=409/, /code=LOCKED/] }),
     await attach({ answer: once(json(200, { ok: false })), detail: [/status=200/, /code=none/] }),
-    await attach({ answer: once(json(202, { ok: true })), detail: [/status=202/] }),
+    await attach({ answer: once(json(202, { ok: true })), detail: [/status=202/, /code=none/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })) }),
     await attach({ answer: once(() => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))) }),
     await attach({ answer: once(json(503)) }),
@@ -1765,6 +1843,10 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     // And an object whose `ok` is truthy but not true.
     await attach({ answer: once(json(200, { ok: 1 })), detail: [/status=200/, /code=none/] }),
     await attach({ answer: once(() => Promise.reject(new TypeError('fetch failed'))) }),
+    // The same lost request in its wrapped form (a STUDY_DESCRIPTOR_CORRUPT whose message names the transport, as
+    // `transportDetail` writes it): sent again once the same live parent is proved.
+    await attach({ answer: once(() => Promise.reject(Object.assign(
+      new Error('STUDY_DESCRIPTOR_CORRUPT health transport TypeError  fetch failed cause=ECONNRESET'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }))) }),
     // A released lock: its whole directory is gone (the client reads no lock at all).
     await attach({ answer: once(() => { fs.renameSync(parent.dir, movedLock); return Promise.reject(new TypeError('fetch failed')); }),
       detail: [/fetch failed/] }),
@@ -1804,6 +1886,7 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    ['attached', 2, true, 'open'],
     ['attached', 2, true, 'open'],
     // The parent let its lock go after the lost request: no lock, nothing to open.
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
@@ -1850,20 +1933,31 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
   // The bound to the millisecond: the first read is refused at 1,000 ms, which fixes the bound at 5,000 ms. A read
   // begun at 4,999 ms runs and its value stands; one that would begin at 5,000 ms is never begun, and the refusal before
   // it is thrown. `EBUSY` and `EPERM` alike.
+  // With the platform passed, and with no third argument, as the client's own calls make it (`process.platform`, stood in
+  // as Windows around the call).
+  const standIn = Object.getOwnPropertyDescriptor(process, 'platform');
   for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
     for (const [second, expected] of [[3999, [0, 1000, 4999]], [4000, [0, 1000]]]) {
-      let at = 0, refusal = null;
-      const begun = [];
-      const takes = [1000, second];
-      const outcome = await withPlatformDeadline(600_000, () => readSettled(() => {
-        begun.push(at);
-        if (begun.length > takes.length) return 'read';
-        at += takes[begun.length - 1];
-        refusal = make();
-        throw refusal;
-      }, 600_000, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
-      const result = begun.length > takes.length ? outcome : outcome === refusal;
-      assert.deepEqual([result, begun], [expected.length === 3 ? 'read' : true, expected], `${refusal?.fsCode} ${second}`);
+      for (const given of [true, false]) {
+        let at = 0, refusal = null;
+        const begun = [];
+        const takes = [1000, second];
+        const read = () => {
+          begun.push(at);
+          if (begun.length > takes.length) return 'read';
+          at += takes[begun.length - 1];
+          refusal = make();
+          throw refusal;
+        };
+        if (!given) Object.defineProperty(process, 'platform', { ...standIn, value: 'win32' });
+        let outcome;
+        try {
+          outcome = await withPlatformDeadline(600_000, () => (given ? readSettled(read, 600_000, { platform: 'win32' }) : readSettled(read, 600_000)),
+            { now: () => at }).then((value) => value, (error) => error);
+        } finally { Object.defineProperty(process, 'platform', standIn); }
+        const result = begun.length > takes.length ? outcome : outcome === refusal;
+        assert.deepEqual([result, begun], [expected.length === 3 ? 'read' : true, expected], `${refusal?.fsCode} ${second} ${given ? 'platform passed' : 'no third argument'}`);
+      }
     }
   }
   // The bound reached during the wait after a refusal: the read that ends 1 ms before the bound is followed by a wait
