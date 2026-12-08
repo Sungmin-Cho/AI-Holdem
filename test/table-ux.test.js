@@ -73,7 +73,7 @@ function fixture(options = {}) {
   let serial = 0;
   const controller = createActionController({
     gameEpoch: 'game-a', storage, uuid: () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`,
-    timeoutMs: 15,
+    timeoutMs: 15, onState: options.onState,
     postAction: async (body) => { sent.push(body); return options.post ? options.post(body) : { ok: true }; },
     getSnapshot: async () => snapshot,
     getStatus: async () => { if (status instanceof Error) throw status; return status; },
@@ -431,7 +431,8 @@ test('#383: a retry of a fold the resumed loop already applied is answered STALE
   await f.controller.send('check');assert.equal(f.sent.length,3);assert.equal(f.sent[2].decisionId,'d-2-preflop-1');
 });
 test('#383: after STALE_DECISION, the next decision arriving as a view update (observe) clears the notice and reopens input',async()=>{
-  let response=()=>{throw new TypeError('Failed to fetch');};const f=fixture({post:()=>response()});await f.controller.connect(f.snapshot);
+  const states=[];
+  let response=()=>{throw new TypeError('Failed to fetch');};const f=fixture({post:()=>response(),onState:(state)=>states.push(state)});await f.controller.connect(f.snapshot);
   f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
   await f.controller.send('fold');
   response=()=>({ok:false,code:'STALE_DECISION'});await f.controller.retry();
@@ -439,9 +440,14 @@ test('#383: after STALE_DECISION, the next decision arriving as a view update (o
   response=()=>({ok:true});
   const next={revision:3,view:{legal:{decisionId:'d-2-preflop-1'}}};
   f.setSnapshot(next);f.setStatus({ok:true,decisionId:'d-2-preflop-1',requestId:null,phase:'unreceived'});
-  f.controller.observe(next.view,{revision:3});await f.controller.reconcile();
-  assert.deepEqual({phase:f.controller.state.phase,decisionId:f.controller.state.decisionId,disabled:f.controller.state.disabled,notice:f.controller.state.notice},
-    {phase:'idle',decisionId:'d-2-preflop-1',disabled:false,notice:null});
+  // observe() alone takes the new decision up: the test starts no reconcile, it only waits for the
+  // state the controller emits.
+  states.length=0;f.controller.observe(next.view,{revision:3});
+  let reopened=null;
+  for(const deadline=Date.now()+2000;!reopened&&Date.now()<deadline;await new Promise((resolve)=>setTimeout(resolve,5)))
+    reopened=states.find((state)=>state.decisionId==='d-2-preflop-1'&&state.phase==='idle')??null;
+  assert.ok(reopened,`observe() reopened the next decision: ${JSON.stringify(states)}`);
+  assert.deepEqual({disabled:reopened.disabled,notice:reopened.notice},{disabled:false,notice:null});
   await f.controller.send('check');assert.equal(f.sent.at(-1).decisionId,'d-2-preflop-1');
 });
 test('R3: a paused refusal keeps the request; after resume the poll adopts a late accept, and a reload keeps it too',async()=>{
