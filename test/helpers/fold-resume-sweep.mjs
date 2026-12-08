@@ -1,0 +1,358 @@
+// #383 sweep: paths 1 and 3 from the fold to the next decision, through the outage and the resume,
+// against a model of the relay. The rows of test/table-ux.test.js are named cases; this sweep explores
+// states. That test runs it, one worker thread per path.
+//
+// Scope. This sweep explores every state reachable with the event alphabet and bounds below, and every
+// event enabled in each state, and nothing beyond them. Orderings that reach a state already explored
+// continue as one. The dedup key is the controller's observable state (phase, whether it holds the
+// fold's request or none, decision, canRetry, disabled, notice class), the relay's world, the sends
+// still unsettled, the read still pending with what it may yet answer, the stream's queue, and the
+// counters that bound what may still happen. The outage's history is dropped from it once the outage
+// ends, and so are the retries already answered and settled (their number is checked along each
+// ordering). So it checks every reachable state and transition, not every path between them. There is
+// no depth cut: the bounds make the graph finite, and more than 20,000 transitions fails the test
+// instead of truncating it. Events outside the alphabet are not covered: a second outage after the
+// resume, a retry the network cuts after the relay is back, another tab, other actions, other human
+// seats (the lobby game's other seats are AI).
+//
+// The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP (none for the
+// host: the hand going on without it, the hand's end, the next hand before the host is to act) or
+// NEXT (the host's next decision); and the fold's receipt. Each rule names the code it follows, where it
+// is applied below. GAP is one view for all those publications: a read's snapshot older than a view
+// the table already has fails STALE_SNAPSHOT within GAP as it does across D0 and GAP.
+//
+// Alphabet. Stage 1, the outage, lasts until the first POST is answered and settled and the stream has
+// failed at least once:
+//   A:<answer>  the first POST's answer. Path 1: GAME_PAUSED. Path 3: 200 ok, a cut connection, an
+//               empty body, APP_UNAVAILABLE, and after a disconnect the 8 s TIMEOUT.
+//   H           path 3: the hint-clear's read, once, before the first disconnect
+//   Q           the 2.5 s poll's read, in a waiting phase, before the first disconnect
+//   D           the stream failing (the relay closes); a second time only while the POST or a read is
+//               pending
+// Stage 2, the resume:
+//   UP          the resumed relay listening, once every read from the outage has settled
+//   D           a reconnect attempt failing before the stream reopens, once
+//   C           the stream reopening on the relay's current view, once. The table is booted when the
+//               read that connect() starts has settled; only then does it read the stream or poll.
+//   P           the journey's press of the retry the table offers, after UP, each time it is offered
+//   S:<answer>  the relay meeting that retry: 200 ok on D0 (the relay then holds the receipt, and the
+//               stream, if reopened, queues a hint-clear); STALE_DECISION on GAP and NEXT. Or the app
+//               server's 503 RELAY_UNAVAILABLE before the relay.
+//   Y           that answer arriving
+//   DELIVER     path 1: the resumed loop taking the accepted retry
+//   APPLY       the resumed loop applying the delivered fold (path 3: at once): GAP
+//   TURN        the host's next decision opening
+//   O           the stream delivering the next item queued since it reopened, once booted: a view, or a
+//               hint-clear
+//   Q           the 2.5 s poll's read, in a waiting phase, once booted
+// Both stages:
+//   R<i>:<snapshot>/<status>  read i settling. The snapshot, then the action status, each answer what
+//               the relay held at some moment while the read was pending, the status no earlier than
+//               the snapshot. An outage read fails, or (path 3, started before the first disconnect)
+//               answers the receipt.
+//   R<i>:fail   a resume read refused with the same 503 as the retry's
+// A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
+// 503 is answered once at most in an ordering, to the retry or to a read.
+//
+// Checks. After each event: every POST is the fold's request; on the next decision no notice; on GAP
+// no retry offer; on the old one the request is kept unless STALE_DECISION reached it while it was
+// current, and then the closed-decision notice shows; no retry is offered while a send is unsettled,
+// after the acceptance was seen, or on a closed decision, and a press then sends nothing; the event's
+// work has settled (sixteen more turns change nothing). When the outage settles: one POST,
+// and the retry is offered exactly when no 200 ok and no receipt read before the first disconnect was
+// seen. At the end (the next decision open on a booted table, nothing pending or queued, no poll due):
+// no request, idle, input enabled, no notice, and a fold sends a new request for the next decision.
+// Liveness: from every state reached, some ordering still ends there; a state that only cycles (a poll
+// that keeps reading the same answer) fails.
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { createActionController } from '../../server/public/action-controller.js';
+
+// The fold's decision: `legal` in test/table-ux.test.js.
+const legal = { decisionId: 'd-1-preflop-1', potTotal: 150, callAmount: 50, minRaiseTo: 100, maxRaiseTo: 1000, canRaise: true };
+
+// The controller as test/table-ux.test.js's fixture() builds it, with the model's answers: session
+// storage, request ids, and the 15 ms read and send timeout (no timer runs during an ordering).
+function fixture(options) {
+  const values = new Map();
+  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
+  const sent = [];
+  let serial = 0;
+  const controller = createActionController({
+    gameEpoch: 'game-a', storage, uuid: () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`,
+    timeoutMs: 15,
+    postAction: async (body) => { sent.push(body); return options.post(body); },
+    getSnapshot: async () => options.snapshot(),
+    getStatus: async () => options.status(),
+  });
+  return { controller, sent };
+}
+
+// Explores one path and returns its counts and its first failures.
+export async function exploreFoldResume(path) {
+  const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
+  // Microtasks only, as in the rows: no timer runs during an ordering, so the request timeout cannot fire.
+  // Every event's work settles within sixteen turns: twelve is the least that passes on Node 26 (eleven
+  // fail settledAfter), sixteen leave a margin for other versions, and thirty explore the same graph.
+  const flush=async()=>{for(let turn=0;turn<16;turn+=1)await Promise.resolve();};
+  // The replay's last event must have settled: sixteen more turns change nothing. Every event of an
+  // ordering was the last event of an ordering explored before it, so this covers every event.
+  const settledAfter=async(w,at)=>{
+    const look=()=>JSON.stringify([w.f.controller.state,w.f.sent.length,w.posts.length,w.reads.length,w.booted]);
+    const before=look();await flush();
+    if(look()!==before)w.errors.push(`${at}: the event was still running after the flush`);
+  };
+  const NOTE='folding to the 3-bet';
+  const NEXT_ID='d-2-preflop-1';
+  // GAP: the host's view carries legal actions only when the host is to act (engine/views.js:86), so the
+  // relay holds no decision (shared/multiplayer-publish.js nextDecisionFromViews; the lobby game's other
+  // seats are AI), its action-status answers none (action-receipts.js status(null), server.js:1795), and
+  // a POST meets STALE_DECISION (action-receipts.js:356).
+  const VIEWS={D0:{gameEpoch:'game-a',revision:1,view:{legal,gameOver:false}},
+    GAP:{gameEpoch:'game-a',revision:2,view:{toAct:'ai-1',gameOver:false}},
+    NEXT:{gameEpoch:'game-a',revision:3,view:{legal:{...legal,decisionId:NEXT_ID},gameOver:false}}};
+  // app.js postAction: a non-2xx answer {code} becomes {code, ok:false}; response.json() throws a
+  // SyntaxError on an empty or cut body, fetch a TypeError on a cut connection.
+  const RESULT={paused:{ok:false,code:'GAME_PAUSED'},ok:{ok:true},cut:new TypeError('Failed to fetch'),
+    empty:new SyntaxError('Unexpected end of JSON input'),unavailable:{ok:false,code:'APP_UNAVAILABLE'},
+    timeout:new Error('TIMEOUT'),stale:{ok:false,code:'STALE_DECISION'},refused:{ok:false,code:'RELAY_UNAVAILABLE'}};
+  const answer=(post,name)=>RESULT[name] instanceof Error?post.reject(RESULT[name]):post.resolve(RESULT[name]);
+  const RANK={accepted:1,delivered:2};
+  const POLLED=new Set(['unknown','unreceived','accepted','delivered','consumed','paused']);
+  // The relay's action-status (server.js:1781-1798, action-receipts.js status): on D0 the receipt it
+  // holds, on GAP no decision, on NEXT unreceived with no request.
+  const status=(w,seen)=>{
+    if(seen==='NEXT')return {ok:true,decisionId:NEXT_ID,requestId:null,phase:'unreceived'};
+    if(seen==='GAP')return {ok:true,decisionId:null,requestId:null,phase:'unreceived'};
+    const receipt=seen.split(':')[1];
+    return receipt==='none'?{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'}
+      :{ok:true,decisionId:legal.decisionId,requestId:w.request.requestId,phase:receipt};
+  };
+  // What one read can see: the relay's world at some moment while it was pending.
+  const seenAs=(world)=>world.relay==='down'?'fail':world.decision!=='D0'?world.decision:`D0:${world.receipt??'none'}`;
+  // A view the relay publishes after the stream reopened reaches it in order (server.js sendCommitted,
+  // after=lastId); one published before is in the view the stream reopened on (C), or older than it.
+  const setWorld=(w,change)=>{
+    const before=w.world.decision;Object.assign(w.world,change);
+    if(w.reconnected&&w.world.decision!==before)w.stream.push(w.world.decision);
+    for(const read of w.reads)if(!read.done)read.window.add(seenAs(w.world));
+  };
+  const pendingRetry=(w)=>w.retries.find((retry)=>!retry.delivered);
+  const stage1Done=(w)=>w.answered&&w.disconnects>0&&w.firstSettled;
+  const replay=async(path,events)=>{
+    // Path 1: the app server refuses the fold while the loop is down (app-server.js:684-689), so the
+    // relay holds no receipt for it. Path 3: the relay accepted the fold before the fault and keeps its
+    // receipt (server.js:1689-1694 records it before the POST answers), which the resumed loop applies
+    // (lobby-engine-fault.mjs:41-43); its relay closes at the outage, as path 1's already has.
+    const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null},stage:1,stage2At:null,
+      posts:[],reads:[],retries:[],answered:null,firstSettled:false,hinted:false,disconnects:0,since:0,
+      reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
+      snapshot:()=>VIEWS.D0,status:()=>status(w,'D0:none')};
+    w.post=()=>{const post=deferred();w.posts.push(post);return post.promise;};
+    const f=fixture({post:()=>w.post(),snapshot:()=>w.snapshot(),status:()=>w.status()});w.f=f;
+    await f.controller.connect(VIEWS.D0);
+    // A reconcile reads the snapshot, then the action status (action-controller.js reconcile); the read
+    // starts with the first and settles (R) with both answers.
+    w.snapshot=()=>{const read={d:deferred(),stage:w.stage,disconnects:w.disconnects,beforeFirstDisconnect:!w.disconnects,
+      window:new Set([seenAs(w.world)]),done:false};w.reads.push(read);return read.d.promise;};
+    f.controller.send('fold',undefined,NOTE).then(()=>{w.firstSettled=true;});
+    await flush();
+    w.request=f.sent[0];
+    if(w.request?.note!==NOTE)w.errors.push('the fold does not carry its intent note');
+    // The checks run after the replay's last event only: an earlier event's were run, and reported, when
+    // its ordering was the one explored, and a press that sends nothing changes nothing (sendAction and
+    // retry() return before any change).
+    if(!events.length){await settledAfter(w,'the POST went out');await probe(w,'the POST went out');}
+    w.lastMark=0;
+    for(const [i,event] of events.entries()){
+      w.lastMark=w.errors.length;await apply(w,event);await flush();if(i===events.length-1){await settledAfter(w,event);await probe(w,event);}
+      if(w.stage===1&&stage1Done(w)){
+        w.stage=2;w.stage2At=i+1;
+        // The outage's end: one POST, and the retry is offered exactly when no 200 ok and no
+        // receipt read before the first disconnect was seen.
+        if(f.sent.length!==1)w.errors.push(`${f.sent.length} POSTs when the outage settled`);
+        if(f.controller.state.canRetry===w.accepted)w.errors.push(`the retry is ${w.accepted?'':'not '}offered when the outage settled`);
+      }
+    }
+    return w;
+  };
+  const apply=async(w,event)=>{
+    const {controller}=w.f;const [kind,...rest]=event.split(':');const end=rest.join(':');const d0=controller.state.decisionId===legal.decisionId;
+    // The stream fails when the relay closes (server.js:1911-1920 ends every SSE client; app-transport.js
+    // calls onerror, app.js disconnect()), and again on a reconnect attempt before it reopens: the relay
+    // not yet back, or the app server's 503 to its events request or its snapshot (app-transport.js:98,
+    // app.js onopen's catch).
+    if(kind==='D'){w.disconnects+=1;w.since=0;if(w.stage===2)w.disconnects2+=1;else setWorld(w,{relay:'down'});controller.disconnect();return;}
+    w.since+=1;
+    if(kind==='A'){answer(w.posts[0],end);w.answered=end;if(end==='ok')w.accepted=true;}
+    else if(kind==='Q'||kind==='H'){if(kind==='H')w.hinted=true;void controller.reconcile();}
+    else if(kind==='UP')setWorld(w,{relay:'up'});
+    // The resumed loop's wait takes the receipt (server.js deliverSlot, action-receipts.js:381-385); the
+    // engine then applies the fold and publishes views with no host decision (GAP), then the host's next.
+    else if(kind==='DELIVER')setWorld(w,{receipt:'delivered'});
+    else if(kind==='APPLY')setWorld(w,{decision:'GAP',receipt:null});
+    else if(kind==='TURN')setWorld(w,{decision:'NEXT'});
+    else if(kind==='P'){const retry={post:w.posts.length,settled:false,result:null,delivered:false};w.retries.push(retry);
+      controller.retry().then(()=>{retry.settled=true;});}
+    else if(kind==='S'){
+      // The relay meets the retry (server.js handleAction): on D0 it accepts the request, or answers the
+      // same request again, 200 ok (action-receipts.js:366-369), and emits hint-clear to the open streams
+      // (server.js:1694, clearHintClients); on GAP or NEXT STALE_DECISION (action-receipts.js:356). The
+      // relay is back by then (see P). Or the app server refuses it before the relay, 503
+      // RELAY_UNAVAILABLE (app-server.js:788): it reads state.json pinned by lstat, open and fstat
+      // (tools/relay-access.js:45, :122) while the engine replaces the file by rename on every step
+      // (engine/state.js:39, :65). Reads go through the same proxy (R<i>:fail).
+      const retry=pendingRetry(w);
+      retry.result=end;if(end==='refused')w.refusals+=1;
+      if(end==='ok'){if(!w.world.receipt)setWorld(w,{receipt:'accepted'});if(w.reconnected)w.stream.push('HINT');}
+    }
+    else if(kind==='Y'){const retry=pendingRetry(w);const current=d0&&controller.state.requestId===w.request.requestId;
+      answer(w.posts[retry.post],retry.result);retry.delivered=true;
+      if(retry.result==='ok'&&current){w.accepted=true;w.known=Math.max(w.known,RANK.accepted);}
+      if(retry.result==='stale'&&current)w.closed=true;}
+    // app.js:2451-2461: onopen reads the snapshot, then connect(); the stream's body is read only once
+    // onopen has resolved (app-transport.js), and booted is set then (the poll needs it, app.js:2495).
+    else if(kind==='C'){w.reconnected=true;controller.connect(VIEWS[w.world.decision]).then(()=>{w.booted=true;});}
+    else if(kind==='O'){
+      const item=w.stream.shift();
+      // app.js:2437-2438: a hint-clear for the decision on screen starts a read, for another does nothing.
+      // The table's view is the controller's here: a hint-clear is queued only after C on D0.
+      if(item==='HINT'){if(d0)void controller.reconcile();}
+      // app.js render (1934) and applyMessage (2423): each view reaches observe() in order.
+      else controller.observe(VIEWS[item].view,{revision:VIEWS[item].revision});
+    }
+    else{
+      const read=w.reads[Number(kind.slice(1))];read.done=true;
+      if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));return;}
+      const [snapshot,seen]=end.split('/');
+      w.status=()=>status(w,seen);read.d.resolve(VIEWS[snapshot]);
+      const receipt=seen.split(':')[1];
+      if(RANK[receipt]&&read.disconnects===w.disconnects&&d0){w.accepted=true;w.known=Math.max(w.known,RANK[receipt]);}
+    }
+  };
+  const probe=async(w,at)=>{
+    const {controller,sent}=w.f;const state=controller.state;
+    for(;w.checkedPosts<sent.length;w.checkedPosts+=1)
+      if(JSON.stringify(sent[w.checkedPosts])!==JSON.stringify(w.request))w.errors.push(`${at}: POST ${w.checkedPosts+1} is not the fold's request`);
+    if(sent.length!==1+w.retries.length)w.errors.push(`${at}: ${sent.length} POSTs for ${w.retries.length} retries`);
+    if(state.decisionId===NEXT_ID){if(state.notice)w.errors.push(`${at}: the next decision shows ${state.notice.code}`);return;}
+    // GAP: no retry is offered (the journey would press it).
+    if(state.decisionId!==legal.decisionId){if(state.canRetry)w.errors.push(`${at}: a retry is offered on GAP`);return;}
+    // The decision is closed once STALE_DECISION reached the request while it was current: the old view
+    // shows the closed-decision notice (the journey's poll then waits, lobby-engine-fault.mjs) and offers
+    // or sends nothing more.
+    const {closed}=w;
+    if(closed&&!['STALE_DECISION','DECISION_CLOSED'].includes(state.notice?.code))w.errors.push(`${at}: the closed decision shows ${state.notice?.code??'no notice'}`);
+    if(state.requestId!==w.request.requestId&&!closed)w.errors.push(`${at}: the request was released`);
+    const unsettled=!w.firstSettled||w.retries.some((retry)=>!retry.settled);
+    if(state.canRetry&&(unsettled||w.accepted||closed))
+      w.errors.push(`${at}: a retry is offered ${unsettled?'while a send is unsettled':w.accepted?'after the acceptance was seen':'on the closed decision'}`);
+    if(unsettled||w.accepted||closed){
+      // Neither is awaited: a press that wrongly sends leaves its POST pending.
+      const before=sent.length;void controller.retry();void controller.send('fold');await flush();
+      if(sent.length!==before){w.errors.push(`${at}: a press sent a POST`);w.retries.push({settled:true,delivered:true});}
+    }
+  };
+  const enabled=(w)=>{
+    const {state}=w.f.controller;const next=[];const reading=w.reads.some((read)=>!read.done);
+    if(w.stage===1){
+      if(!w.answered)for(const name of (w.path===1?['paused']:['ok','cut','empty','unavailable',...(w.disconnects?['timeout']:[])]))next.push(`A:${name}`);
+      // A read starts while the table is connected: the hint-clear the relay emits on accepting the
+      // fold (server.js:1694, app.js:2437; path 3, once, in any phase), or the 2.5 s poll in a
+      // waiting phase (app.js:2495), as often as it fires. A start while a read is pending joins it.
+      if(!w.disconnects&&w.path===3&&!w.hinted&&!reading)next.push('H');
+      if(!w.disconnects&&POLLED.has(state.phase)&&!reading)next.push('Q');
+      if(!w.disconnects||(w.disconnects===1&&w.since>0&&(!w.answered||reading)))next.push('D');
+    }else{
+      const retry=pendingRetry(w);const {relay,decision,receipt}=w.world;
+      // A read started before the outage is answered before the resumed relay listens: the relay
+      // answers a status read synchronously (server.js:1781-1798), the app server answers at once
+      // when the relay is gone (app-server.js:691-712), and the closing relay ends every connection
+      // (server.js:1919), which the app server answers APP_UNAVAILABLE (app-server.js openUpstream).
+      if(relay==='down'&&!w.reads.some((read)=>!read.done&&read.stage===1))next.push('UP');
+      if(relay==='up'&&decision==='D0'&&receipt==='accepted')next.push('DELIVER');
+      if(relay==='up'&&decision==='D0'&&receipt==='delivered')next.push('APPLY');
+      if(decision==='GAP')next.push('TURN');
+      // The journey polls only once the game is playing again (lobby-session-journey.mjs:300,
+      // await state('playing')), and presses the retry each time the table offers it
+      // (lobby-engine-fault.mjs resumePollScript).
+      if(!retry&&relay==='up'&&state.canRetry)next.push('P');
+      if(retry&&!retry.result){next.push(`S:${decision==='D0'?'ok':'stale'}`);if(w.refusals<1)next.push('S:refused');}
+      if(retry&&retry.result)next.push('Y');
+      if(!w.reconnected&&relay==='up')next.push('C');
+      // A reconnect attempt that began before the relay came back can still fail (app-transport.js:98),
+      // as can one whose snapshot the app server refuses.
+      if(!w.reconnected&&w.disconnects2<1)next.push('D');
+      if(w.booted&&w.stream.length)next.push('O');
+      if(w.booted&&POLLED.has(state.phase)&&!reading)next.push('Q');
+    }
+    w.reads.forEach((read,i)=>{
+      if(read.done)return;
+      // An outage read fails (app-server.js:691-712, or the closing relay's cut connection); in path 3
+      // a read the app forwarded before the relay closed can still answer with the receipt after the
+      // stream failed, as in the rows marked +.
+      if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFirstDisconnect)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);return;}
+      // A resume read starts with the relay up and sees its world move forward only (the window is in
+      // that order): the snapshot is any decision held up to the moment the status is read.
+      const seen=[...read.window];const labels=new Set();
+      seen.forEach((status,j)=>{for(const earlier of seen.slice(0,j+1))labels.add(`R${i}:${earlier.split(':')[0]}/${status}`);});
+      next.push(...labels);
+      if(w.refusals<1)next.push(`R${i}:fail`);
+    });
+    return next;
+  };
+  const finished=(w)=>w.stage===2&&w.booted&&w.world.decision==='NEXT'&&w.f.controller.state.decisionId===NEXT_ID
+    &&!POLLED.has(w.f.controller.state.phase)
+    &&!w.stream.length&&!w.reads.some((read)=>!read.done)&&!pendingRetry(w)&&w.retries.every((retry)=>retry.settled);
+  // The dedup key (see the header). A pending read's ticket is current exactly when no disconnect came
+  // after it: while a read is pending only disconnect() moves the controller's revision (the bump in
+  // sendAction's GAME_PAUSED branch needs a cancellation proof, which no answer here carries).
+  const signature=(w)=>{const state=w.f.controller.state;return JSON.stringify([state.phase,state.requestId===w.request.requestId,
+    state.requestId===null,state.decisionId,state.canRetry,state.disabled,
+    state.notice?(['STALE_DECISION','DECISION_CLOSED'].includes(state.notice.code)?'closed':'shown'):null,
+    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,
+    w.stage===1?[Boolean(w.answered),w.firstSettled,w.hinted,w.disconnects,w.since>0]:[w.reconnected||w.disconnects2,w.booted,w.stream],
+    w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled]),
+    w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFirstDisconnect,read.disconnects===w.disconnects,[...read.window]])]);};
+  const finish=async(w)=>{
+    const {controller,sent}=w.f;const state=controller.state;
+    if(state.requestId!==null||state.phase!=='idle'||state.canRetry||state.disabled||state.notice)
+      w.errors.push(`the next decision ends ${JSON.stringify({requestId:state.requestId,phase:state.phase,canRetry:state.canRetry,disabled:state.disabled,notice:state.notice})}`);
+    const before=sent.length;const folding=controller.send('fold');await flush();
+    if(sent.length!==before+1||sent.at(-1).decisionId!==NEXT_ID||sent.at(-1).requestId===w.request.requestId)w.errors.push('a fold on the next decision is not a new request');
+    else answer(w.posts.at(-1),'ok');
+    await folding;
+  };
+  const seen=new Set();const failed=[];let transitions=0,ends=0;
+  // The explored graph: each state's successors and the first ordering that reached it.
+  const next=new Map(),first=new Map(),endStates=new Set();
+  const fail=(events,errors)=>{if(errors.length)failed.push(`${events.join(' ')} → ${[...new Set(errors)].join('; ')}`);};
+  const queue=[[[],null]];
+  while(queue.length){
+    const [events,parent]=queue.pop();
+    let w;transitions+=1;
+    // An ordering whose replay throws is a failure of that ordering, not of the sweep.
+    try{w=await replay(path,events);}catch(error){fail(events,[`threw ${error.message}`]);continue;}
+    if(transitions>20000)throw new Error(`path ${path}: more than 20000 transitions`);
+    fail(events,w.errors.slice(w.lastMark));
+    const key=signature(w);
+    if(parent!==null)next.get(parent).add(key);
+    if(seen.has(key))continue;
+    seen.add(key);first.set(key,events);next.set(key,new Set());
+    if(finished(w)){ends+=1;endStates.add(key);const mark=w.errors.length;await finish(w);fail(events,w.errors.slice(mark));continue;}
+    const possible=enabled(w);
+    if(!possible.length){fail(events,[`stuck: ${JSON.stringify(w.f.controller.state)} ${JSON.stringify(w.world)}`]);continue;}
+    for(const event of possible)queue.push([[...events,event],key]);
+  }
+  // Liveness: from every state the sweep reached, some ordering still opens the next decision. A
+  // state that only cycles (a poll that keeps reading the same answer) fails here.
+  const back=new Map([...seen].map((state)=>[state,[]]));
+  for(const [state,successors] of next)for(const successor of successors)back.get(successor).push(state);
+  const live=new Set(endStates);const work=[...endStates];
+  while(work.length)for(const state of back.get(work.pop()))if(!live.has(state)){live.add(state);work.push(state);}
+  for(const state of seen)if(!live.has(state))fail(first.get(state),['from here the next decision never opens']);
+  return {states:seen.size,transitions,ends,failures:failed.length,failed:failed.slice(0,3)};
+}
+
+// test/table-ux.test.js runs each path in a worker thread: node:test tracks every promise of its own
+// thread (async hooks), which made the sweep several times slower there.
+if (!isMainThread && workerData?.foldResumeSweep) parentPort.postMessage(await exploreFoldResume(workerData.path));
