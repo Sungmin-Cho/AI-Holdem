@@ -510,6 +510,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // a cut (TypeError: 3a, 3g, 3j), a 200 whose body is empty or cut (SyntaxError: 3b, 3n, 3o), the
 // app's 409 APP_UNAVAILABLE once the relay is gone (3d, 3p, 3q), and 200 ok (3e, 3m with the
 // hint-clear's read, since an ok answer starts none, 3k). Path 1's GAME_PAUSED refusal: 1a, 1b, 1c.
+// A read pending at the disconnect fails afterwards in its base row and, in path 3, also answers
+// afterwards with the fold's receipt in the row marked + (3f+, 3g+, 3m+, 3n+, 3p+): a read the app
+// forwarded before the relay went can still answer after the stream closed. Path 1's relay is gone
+// before the POST, so its reads only fail.
 // After resume, path 1 reopens the same decision with no receipt, and the retry is accepted. In
 // path 3 the resumed loop has applied the fold: a retry pressed on the old view meets
 // STALE_DECISION, and that decision then sends nothing.
@@ -551,6 +555,14 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // 3p  3    reconciling   the read after a 409 APP_UNAVAILABLE;    m25 m27 m33 m26     m29       2+0: m26 m29 m36 m31 m39 m41
 //                        it fails                                 m43
 // 3q  3    unknown       — (409 APP_UNAVAILABLE; read failed)     m25 m33 m43 —       m29       2+0: m29 m36     m31 m39 m41
+// 3f+ 3    reconciling   as 3f; the read answers late             m25 m23 m46 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3g+ 3    reconciling   as 3g; the read answers late             m25 m46     m26     m29       2+0: m26 m29 m36 m31 m39 m41
+// 3m+ 3    accepted      as 3m; the read answers late             m25 m46     m30     never m30 1: m30 m45       m41
+//                                                                                           m45
+// 3n+ 3    reconciling   as 3n; the read answers late             m25 m34 m44 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+//                                                                 m46
+// 3p+ 3    reconciling   as 3p; the read answers late             m25 m33 m43 m26     m29       2+0: m26 m29 m36 m31 m39 m41
+//                                                                 m46
 // u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31 m39 m41
 //                        makes it; pinned as the last waiting phase)
 //
@@ -574,6 +586,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m41 the request is captured without the fold's intent note
 //   m43 an APP_UNAVAILABLE answered before the disconnect releases the request
 //   m44 a SyntaxError raised before the disconnect releases the request
+//   m45 a read the disconnect superseded, answering, drops the known receipt
+//   m46 a read the disconnect superseded, answering, releases the request
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); several disconnects in one outage; a disconnect during the
@@ -596,14 +610,18 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     await until('the POST went out',()=>f.sent.length===1);
     return {settle:async()=>{answer(post);await sent;}};};
   // The POST has settled and the read the send started is pending at the disconnect; it fails after.
-  const pendingRead=(post)=>async(f,io)=>{const read=deferred();io.post=post;f.setStatus(read.promise);const sent=f.controller.send('fold',undefined,NOTE);
+  // A read pending at the disconnect then fails or, in the rows marked +, answers with the fold's
+  // receipt: in path 3 a read the app forwarded before the relay went can still answer after the
+  // stream closed. The disconnect superseded it either way, so the table does not act on it.
+  const endRead=(read,f,answers)=>answers?read.resolve({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'}):read.reject(unavailable());
+  const pendingRead=(post,answers=false)=>async(f,io)=>{const read=deferred();io.post=post;f.setStatus(read.promise);const sent=f.controller.send('fold',undefined,NOTE);
     await until('the read after the POST is pending',()=>f.sent.length===1&&f.controller.state.phase==='reconciling');
-    return {settle:async()=>{read.reject(unavailable());await sent;}};};
+    return {settle:async()=>{endRead(read,f,answers);await sent;}};};
   // A hint-clear's read (app.js: hint-clear → reconcile) starts while the POST is pending.
-  const hintClearRead=async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
+  const hintClearRead=(answers=false)=>async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
     f.setStatus(read.promise);const reading=f.controller.reconcile();
-    return {settle:async()=>{post.reject(cut());read.reject(unavailable());await sent;await reading;}};};
+    return {settle:async()=>{post.reject(cut());endRead(read,f,answers);await sent;await reading;}};};
   // That read saw the relay's receipt while the POST is pending; the POST is cut after the disconnect.
   const receiptSeen=(receipt)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
@@ -611,11 +629,11 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     return {settle:async()=>{f.setStatus(unavailable());post.reject(cut());await sent;}};};
   // The relay emits hint-clear before it answers the POST (server/server.js), so the read can start
   // first; the POST is then answered 200 ok, and the read is still pending at the disconnect.
-  const answeredDuringRead=async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
+  const answeredDuringRead=(answers=false)=>async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
     f.setStatus(read.promise);const reading=f.controller.reconcile();
     post.resolve({ok:true});await sent;
-    return {settle:async()=>{read.reject(unavailable());await reading;}};};
+    return {settle:async()=>{endRead(read,f,answers);await reading;}};};
   // Everything settled before the disconnect.
   const settled=(post,status=null,after=async()=>{})=>async(f,io)=>{io.post=post;if(status)f.setStatus(status);await f.controller.send('fold',undefined,NOTE);await after(f);return {settle:async()=>{}};};
   const refused=(code)=>()=>({ok:false,code});
@@ -630,7 +648,7 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     // app.js postAction: a 409 answer {code} becomes {code, ok:false}.
     {row:'3d',path:3,phase:'sending',pending:true,reach:pendingPost((post)=>post.resolve(refused('APP_UNAVAILABLE')()))},
     {row:'3e',path:3,phase:'sending',pending:true,accepted:true,reach:pendingPost((post)=>post.resolve({ok:true}))},
-    {row:'3f',path:3,phase:'reconciling',pending:true,reach:hintClearRead},
+    {row:'3f',path:3,phase:'reconciling',pending:true,reach:hintClearRead()},
     {row:'3g',path:3,phase:'reconciling',pending:true,reach:pendingRead(()=>{throw cut();})},
     {row:'3h',path:3,phase:'accepted',pending:true,accepted:true,reach:receiptSeen('accepted')},
     {row:'3i',path:3,phase:'delivered',pending:true,accepted:true,reach:receiptSeen('delivered')},
@@ -638,11 +656,16 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
     {row:'3k',path:3,phase:'accepted',accepted:true,reach:settled(()=>({ok:true}))},
     {row:'3l',path:3,phase:'delivered',accepted:true,reach:settled(()=>({ok:true}),null,async(f)=>{
       f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'});await f.controller.reconcile();})},
-    {row:'3m',path:3,phase:'accepted',pending:true,accepted:true,reach:answeredDuringRead},
+    {row:'3m',path:3,phase:'accepted',pending:true,accepted:true,reach:answeredDuringRead()},
     {row:'3n',path:3,phase:'reconciling',pending:true,reach:pendingRead(()=>{throw new SyntaxError('Unexpected end of JSON input');})},
     {row:'3o',path:3,phase:'unknown',reach:settled(()=>{throw new SyntaxError('Unexpected end of JSON input');})},
     {row:'3p',path:3,phase:'reconciling',pending:true,reach:pendingRead(refused('APP_UNAVAILABLE'))},
     {row:'3q',path:3,phase:'unknown',reach:settled(refused('APP_UNAVAILABLE'))},
+    {row:'3f+',path:3,phase:'reconciling',pending:true,reach:hintClearRead(true)},
+    {row:'3g+',path:3,phase:'reconciling',pending:true,reach:pendingRead(()=>{throw cut();},true)},
+    {row:'3m+',path:3,phase:'accepted',pending:true,accepted:true,reach:answeredDuringRead(true)},
+    {row:'3n+',path:3,phase:'reconciling',pending:true,reach:pendingRead(()=>{throw new SyntaxError('Unexpected end of JSON input');},true)},
+    {row:'3p+',path:3,phase:'reconciling',pending:true,reach:pendingRead(refused('APP_UNAVAILABLE'),true)},
     {row:'u',path:1,phase:'unreceived',reach:settled(()=>{throw cut();},{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'})},
   ];
   for(const {row,path,phase,pending=false,accepted=false,reach} of rows)await t.test(`${row}: path ${path}, ${phase} at the disconnect`,async()=>{
