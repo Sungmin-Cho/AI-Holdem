@@ -50,9 +50,9 @@ export const resumePollScript = (deadline) => `(()=>{const d=document.querySelec
 
 /**
  * Poll the table after resume until the host's decision is open (resumePollScript), one evaluation
- * per poll. A press of an offered retry sends the request the table still holds (a fold the relay
- * refused while the loop was stopping) to the resumed loop. An evaluation that fails is recorded
- * and polling goes on (#367 r7). No evaluation starts once the budget is spent, and the evaluation
+ * per poll. A press of an offered retry sends the request the table still holds (a fold the app
+ * server refused while the loop was down, so the relay never received it) to the resumed loop.
+ * An evaluation that fails is recorded and polling goes on (#367 r7). No evaluation starts once the budget is spent, and the evaluation
  * itself presses no retry past the deadline (#383 path 4). On a timeout the error names the
  * retries pressed, the last observation and `describe()` (the manager's state).
  */

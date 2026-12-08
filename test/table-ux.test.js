@@ -382,10 +382,10 @@ test('action notice survives reconcile without changing authority and clears on 
   response={ok:true};await f.controller.retry();assert.equal(f.controller.state.notice,null);
   assert.equal(f.sent.length,2);assert.equal(f.sent[0].requestId,f.sent[1].requestId);
 });
-// #383 path 1 (the lobby journey's engine fault): the loop has failed, so the relay refuses the
-// fold (GAME_PAUSED without cancellation proof) and every read of the authority fails. The fold
-// stays locked with only its retry offered, across the outage and after resume, and the retry
-// resends the very request the relay never received.
+// #383 path 1 (the lobby journey's engine fault): the loop has failed, so the app server refuses
+// the fold before it reaches the relay (GAME_PAUSED without cancellation proof) and every read of
+// the authority fails. The fold stays locked with only its retry offered, across the outage and
+// after resume, and the retry resends the very request the relay never received.
 test('#383: a fold refused while the loop failed is retried after resume with its original request',async()=>{
   let response={ok:false,code:'GAME_PAUSED'};const f=fixture({post:()=>response});await f.controller.connect(f.snapshot);
   f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));

@@ -295,7 +295,7 @@ export async function runLobbyJourney(outDir) {
       return r.width>0 && r.height>0 && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
     })()`));
     await click('#recover');await state('playing');
-    // A press the relay refused while the loop was stopping (a relay fault's recovery read can
+    // A press the app server refused while the loop was down (a relay fault's recovery read can
     // find the damage before the fold arrives) leaves the restored decision holding the host's
     // fold as an intent the relay never received: the table offers only its retry and fold stays
     // disabled. The poll presses that retry, so the fold reaches the resumed loop and the host's

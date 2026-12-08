@@ -236,6 +236,36 @@ test('#383 path 4: an evaluation that runs past the deadline does not press the 
   assert.deepEqual(table.clicks, []);
 });
 
+test('#383 path 4: at the deadline itself the poll starts no evaluation and the browser presses no retry', POLL, async () => {
+  // Outer guard: polls every 100 ms with instant evaluations reach the deadline exactly, and the
+  // table offers the retry from then on.
+  {
+    const clock = fakeClock();
+    const table = fakeTable({ connected: true });
+    const deadline = clock.now() + 1000;
+    let evaluations = 0;
+    const failure = await pollResumedTurn({
+      budgetMs: 1000, intervalMs: 100, now: clock.now, describe: () => 'playing',
+      sleep: async (ms) => { await clock.sleep(ms); if (clock.now() >= deadline) table.set({ retry: true }); },
+      evaluate: async (expression) => { evaluations += 1; return run(expression, table.document, clock.now); },
+    }).then(() => null, (error) => error);
+    assert.match(failure?.message ?? '', /^journey state timeout playing; after resume, retries \[\] last waiting$/);
+    assert.equal(evaluations, 10, 'polls at 0, 100, … 900 ms; none at 1000 ms');
+    assert.deepEqual(table.clicks, []);
+  }
+  // Inner guard: an evaluation that the browser runs exactly at the deadline returns 'late'.
+  {
+    const clock = fakeClock();
+    const table = fakeTable({ connected: true, retry: true });
+    const failure = await pollResumedTurn({
+      budgetMs: 1000, now: clock.now, describe: () => 'playing', sleep: clock.sleep,
+      evaluate: async (expression) => { clock.advance(1000); return run(expression, table.document, clock.now); },
+    }).then(() => null, (error) => error);
+    assert.match(failure?.message ?? '', /^journey state timeout playing; after resume, retries \[\] last late$/);
+    assert.deepEqual(table.clicks, []);
+  }
+});
+
 test('#383: an evaluation that fails after resume is recorded, and a later poll that finds the decision open passes', POLL, async () => {
   const clock = fakeClock();
   const table = fakeTable({ bar: true, connected: true });
