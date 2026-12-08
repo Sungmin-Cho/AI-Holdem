@@ -306,7 +306,8 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //     `{ gameEpoch, decisionId }`, to the host stream when the relay accepts an action, before it
 //     answers (:1236-1242, called at :1694);
 //   - the views: the engine's own projection of the host's seat (engine/views.js viewFor;
-//     FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below);
+//     FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below), with `legal.stateVersion` the saved version, one up per
+//     engine command that changes the state (engine/state.js:63-64, engine/cli.js:178-189);
 //   - snapshot bodies: built by the relay's own publicSnapshot (:984, hostSnapshot :1008), with
 //     `revision`, `view`, `hint` (null) and `viewerRole` as it derives them;
 //   - action-status bodies (:1793-1796; server/action-receipts.js:448-460): `ok`, `decisionId` (null
@@ -538,11 +539,15 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // decision); NEXT_VIEW, hand 2's first view, the host's next decision (the host acts first in hand 2,
 // so the first frame of the new hand opens it). With each, EVENTS_OF holds the public events of the
 // engine step that produced it, as the publisher sends them (tools/publish.js:267): the AI seat's
-// action, the host's fold, and hand 2's start (hand_start, blinds_posted).
+// action, the host's fold, and hand 2's start (hand_start, blinds_posted). Each engine command that
+// changes the state saves it one version up (engine/state.js:63-64, saveState; init saves the new game,
+// engine/game-archive.js), and a view's `legal` carries that saved version (engine/cli.js:178-189; the
+// loop's peeks change nothing and carry the same one): so `save` follows each call here.
 const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
-  const step = ({ state, events }) => ({ state, events: events.filter((event) => event.visibility === 'public') });
+  const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
+  const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
   const aiActs = (state) => { const legal = legalFor(state); return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call')); };
-  let { state } = step(startHand(createGame({ aiCount: 5, mode: 'cash-training', startStackBb: 100, handLimit: 50, levelEvery: null, button: 1 }),
+  let { state } = step(startHand(save(createGame({ aiCount: 5, mode: 'cash-training', startStackBb: 100, handLimit: 50, levelEvery: null, button: 1 })),
     { deck: newDeck() }));
   let events = [];
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
@@ -555,6 +560,8 @@ const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.legal, next.handNo, next.legal?.toAct],
     [1, HOST_ID, 1, undefined, 2, HOST_ID], 'the host folds in hand 1, and hand 2 opens on the host');
   assert.deepEqual([foldEvents, appliedEvents, nextEvents].map((list) => list.length > 0), [true, true, true], 'each step has public events');
+  assert.ok(fold.legal.stateVersion > 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
+    `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
   assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), 'hand 2 starts with its events');
   return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next,
     EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents]]) };
