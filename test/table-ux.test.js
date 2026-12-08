@@ -496,60 +496,158 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
   await f.controller.retry();await f.controller.send('fold');
   assert.equal(f.sent.length,1,'the accepted request is not sent again');
 });
-// #383: the table disconnects whenever its event stream closes (server/public/app.js: onerror,
-// fatal) — while it sends, while it reconciles (a hint-clear starts a read while the POST is
-// pending), and after either settles. A disconnect never gives up the table's request, whatever
-// phase it holds it in: after resume the table resends that very request (paths 1 and 3) or, once
-// accepted, never sends it again.
-test('#383: a disconnect keeps the table\'s request in every phase that holds one',async()=>{
+// #383 disconnect table. These tests pin the disconnect orderings that #383's four paths produce in
+// the browser. They do not enumerate the controller's whole state machine.
+//
+// The table disconnects whenever its event stream closes (server/public/app.js: onerror, fatal):
+// while the fold's POST is pending, while a read is pending (a hint-clear starts one while the POST
+// is pending; a refusal or a failure starts one before the send settles), or after both settled.
+// Path 2 (mutex contention) adds no ordering here: it lies in the engine (lobby-engine-fault.test.js).
+// Path 4 (a retry just after the post-resume deadline) decides only whether the lobby journey
+// presses the retry these rows offer (pollResumedTurn, lobby-engine-fault.test.js).
+// After resume, path 1 reopens the same decision with no receipt, and the retry is accepted. In
+// path 3 the resumed loop has applied the fold: a retry pressed on the old view meets
+// STALE_DECISION, and that decision then sends nothing.
+//
+// Each row is a case of the test below, which checks every column. A cell lists the one-line
+// mutations of server/public/action-controller.js (legend below) that make that case fail;
+// "—" marks a property the row does not have.
+//   kept     the request survives the disconnect and the settlement
+//   pending  while the first POST or its read is still pending: no retry offered, a press sends nothing
+//   offered  once settled the retry is offered (path 1: also after resume); accepted rows never offer it
+//   POSTs    POSTs in all: path 1 one retry (2); path 3 one retry, then none on the closed decision
+//            (2+0); accepted rows never send again (1)
+//   same     the retry resends the identical request
+//
+// row path phase at the  pending at the disconnect, then          kept        pending offered   POSTs            same
+//          disconnect
+// 1a  1    sending       POST; refused GAME_PAUSED                m25 m32     m26     m28 m29   2: m26 m28       m31
+// 1b  1    reconciling   the read after the refusal; it fails     m25 m27     m26     m28 m29   2: m26 m28       m31
+// 1c  1    unknown       — (refused; the read failed)             m25         —       m28 m29   2: m28           m31
+// 3a  3    sending       POST; cut (TypeError)                    m25 m23     m26     m29       2+0: m26 m29 m36 m31
+// 3b  3    sending       POST; 200 with an empty or cut body      m25 m23 m34 m26     m29       2+0: m26 m29 m36 m31
+//                        (SyntaxError)
+// 3c  3    sending       POST; no answer (TIMEOUT)                m25 m23 m35 m26     m29       2+0: m26 m29 m36 m31
+// 3d  3    sending       POST; refused 409 APP_UNAVAILABLE        m25 m32 m33 m26     m29       2+0: m26 m29 m36 m31
+// 3e  3    sending       POST; answered 200 ok                    m25         m26     never m24 1: m24 m26       —
+// 3f  3    reconciling   POST and a hint-clear's read; both fail  m25 m23 m27 m26     m29       2+0: m26 m29 m36 m31
+// 3g  3    reconciling   the read after the cut; it fails         m25 m27     m26     m29       2+0: m26 m29 m36 m31
+// 3h  3    accepted      POST, after a hint-clear's read saw      m25 m23     m37     never m30 1: m30 m37       —
+//                        `accepted`; the POST is then cut
+// 3i  3    delivered     as 3h, the read saw `delivered`          m25 m23     m37     never m30 1: m30 m37       —
+// 3j  3    unknown       — (cut; the read failed)                 m25         —       m29       2+0: m29 m36     m31
+// 3k  3    accepted      — (answered 200 ok)                      m25         —       never m30 1: m30           —
+// 3l  3    delivered     — (answered; a read saw `delivered`)     m25         —       never m30 1: m30           —
+// u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31
+//                        makes it; pinned as the last waiting phase)
+//
+// Mutations, each one line:
+//   m23 sendAction's catch releases the request while the table is disconnected (phase unknown)
+//   m24 sendAction ignores an ok answer while the table is disconnected
+//   m25 disconnect() releases the request in the row's phase
+//   m26 canRetry ignores a send still in progress (drops !sendingCount)
+//   m27 a read that the disconnect superseded releases the request (reconcile's stale-ticket catch)
+//   m28 canRetry leaves out 'unreceived'          m29 canRetry leaves out 'unknown'
+//   m30 canRetry ignores a known receipt (drops !knownReceipt)
+//   m31 the retry goes out under a fresh requestId
+//   m32 a refusal answered while the table is disconnected releases the request
+//   m33 APP_UNAVAILABLE is terminal for the request, like ACTION_REJECTED
+//   m34 sendAction's catch releases the request on a SyntaxError
+//   m35 sendAction's catch releases the request on TIMEOUT
+//   m36 STALE_DECISION does not close the decision
+//   m37 canRetry drops both !sendingCount and !knownReceipt
+// Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
+// a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
+// cancellation proof, DECISION_CLOSED); several disconnects in one outage; a disconnect during the
+// retry's own POST; another tab's receipts; a storage failure; actions other than fold. They belong
+// to a contract test of the controller's whole disconnect state machine (follow-up).
+test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its retry resends it unchanged, an accepted one is never resent',async(t)=>{
   const unavailable=()=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'});
   const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
   // Microtasks only: no timer runs meanwhile, so the controller's request timeout cannot fire.
   const until=async(what,done)=>{for(let turns=0;!done()&&turns<50;turns+=1)await Promise.resolve();assert.ok(done(),what);};
-  const lost=()=>{throw new TypeError('Failed to fetch');};
-  const cases={
-    // The POST is pending.
-    async sending(f,io){const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
-      await until('the POST went out',()=>f.sent.length===1);
-      return {phase:'sending',settle:async()=>{post.reject(new TypeError('Failed to fetch'));await sent;},retry:true};},
-    // A hint-clear's read runs while the POST is pending; both are still open at the disconnect.
-    async reconciling(f,io){const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
-      await until('the POST went out',()=>f.sent.length===1);
-      f.setStatus(read.promise);const reading=f.controller.reconcile();
-      return {phase:'reconciling',settle:async()=>{post.reject(new TypeError('Failed to fetch'));read.reject(unavailable());await sent;await reading;},retry:true};},
-    // The POST was lost and the authority could not be read.
-    async unknown(f,io){io.post=lost;await f.controller.send('fold');return {phase:'unknown',settle:async()=>{},retry:true};},
-    // The POST was lost and the relay reports no receipt.
-    async unreceived(f,io){io.post=lost;f.setStatus({ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'});await f.controller.send('fold');
-      return {phase:'unreceived',settle:async()=>{},retry:true};},
-    // The relay accepted it.
-    async accepted(f,io){io.post=()=>({ok:true});await f.controller.send('fold');return {phase:'accepted',settle:async()=>{},retry:false};},
-    // The loop has taken it.
-    async delivered(f,io){io.post=()=>({ok:true});await f.controller.send('fold');
-      f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'});await f.controller.reconcile();
-      return {phase:'delivered',settle:async()=>{},retry:false};},
-  };
-  for(const [name,reach] of Object.entries(cases)){
+  const cut=()=>new TypeError('Failed to fetch');
+  // The POST has gone out and is pending at the disconnect; `answer` settles it after.
+  const pendingPost=(answer)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+    await until('the POST went out',()=>f.sent.length===1);
+    return {settle:async()=>{answer(post);await sent;}};};
+  // The POST has settled and the read the send started is pending at the disconnect; it fails after.
+  const pendingRead=(post)=>async(f,io)=>{const read=deferred();io.post=post;f.setStatus(read.promise);const sent=f.controller.send('fold');
+    await until('the read after the POST is pending',()=>f.sent.length===1&&f.controller.state.phase==='reconciling');
+    return {settle:async()=>{read.reject(unavailable());await sent;}};};
+  // A hint-clear's read (app.js: hint-clear → reconcile) starts while the POST is pending.
+  const hintClearRead=async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+    await until('the POST went out',()=>f.sent.length===1);
+    f.setStatus(read.promise);const reading=f.controller.reconcile();
+    return {settle:async()=>{post.reject(cut());read.reject(unavailable());await sent;await reading;}};};
+  // That read saw the relay's receipt while the POST is pending; the POST is cut after the disconnect.
+  const receiptSeen=(receipt)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+    await until('the POST went out',()=>f.sent.length===1);
+    f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:receipt});await f.controller.reconcile();
+    return {settle:async()=>{f.setStatus(unavailable());post.reject(cut());await sent;}};};
+  // Everything settled before the disconnect.
+  const settled=(post,status=null,after=async()=>{})=>async(f,io)=>{io.post=post;if(status)f.setStatus(status);await f.controller.send('fold');await after(f);return {settle:async()=>{}};};
+  const refused=(code)=>()=>({ok:false,code});
+  const rows=[
+    {row:'1a',path:1,phase:'sending',pending:true,reach:pendingPost((post)=>post.resolve(refused('GAME_PAUSED')()))},
+    {row:'1b',path:1,phase:'reconciling',pending:true,reach:pendingRead(refused('GAME_PAUSED'))},
+    {row:'1c',path:1,phase:'unknown',reach:settled(refused('GAME_PAUSED'))},
+    {row:'3a',path:3,phase:'sending',pending:true,reach:pendingPost((post)=>post.reject(cut()))},
+    {row:'3b',path:3,phase:'sending',pending:true,reach:pendingPost((post)=>post.reject(new SyntaxError('Unexpected end of JSON input')))},
+    // Nothing answers: the request's own timeout ends the send.
+    {row:'3c',path:3,phase:'sending',pending:true,reach:pendingPost(()=>{})},
+    // app.js postAction: a 409 answer {code} becomes {code, ok:false}.
+    {row:'3d',path:3,phase:'sending',pending:true,reach:pendingPost((post)=>post.resolve(refused('APP_UNAVAILABLE')()))},
+    {row:'3e',path:3,phase:'sending',pending:true,accepted:true,reach:pendingPost((post)=>post.resolve({ok:true}))},
+    {row:'3f',path:3,phase:'reconciling',pending:true,reach:hintClearRead},
+    {row:'3g',path:3,phase:'reconciling',pending:true,reach:pendingRead(()=>{throw cut();})},
+    {row:'3h',path:3,phase:'accepted',pending:true,accepted:true,reach:receiptSeen('accepted')},
+    {row:'3i',path:3,phase:'delivered',pending:true,accepted:true,reach:receiptSeen('delivered')},
+    {row:'3j',path:3,phase:'unknown',reach:settled(()=>{throw cut();})},
+    {row:'3k',path:3,phase:'accepted',accepted:true,reach:settled(()=>({ok:true}))},
+    {row:'3l',path:3,phase:'delivered',accepted:true,reach:settled(()=>({ok:true}),null,async(f)=>{
+      f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:'delivered'});await f.controller.reconcile();})},
+    {row:'u',path:1,phase:'unreceived',reach:settled(()=>{throw cut();},{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'})},
+  ];
+  for(const {row,path,phase,pending=false,accepted=false,reach} of rows)await t.test(`${row}: path ${path}, ${phase} at the disconnect`,async()=>{
     const io={post:()=>({ok:true})};const f=fixture({post:(body)=>io.post(body)});await f.controller.connect(f.snapshot);
     f.setStatus(unavailable());
     const at=await reach(f,io);
     const [request]=f.sent;
-    assert.equal(f.controller.state.phase,at.phase,`${name}: the phase at the disconnect`);
+    assert.equal(f.controller.state.phase,phase,`${row}: the phase at the disconnect`);
     f.controller.disconnect();
+    if(pending){
+      assert.equal(f.controller.state.canRetry,false,`${row}: no retry while the first POST or its read is pending`);
+      await f.controller.retry();
+      assert.equal(f.sent.length,1,`${row}: a press while pending sends nothing`);
+    }
     await at.settle();
-    assert.equal(f.controller.state.requestId,request.requestId,`${name}: the disconnect kept the request`);
-    if(at.retry){
-      // Resume: the same decision is open and the relay has no receipt; the retry resends it.
+    assert.equal(f.controller.state.requestId,request.requestId,`${row}: the request is kept`);
+    if(accepted){
+      assert.equal(f.controller.state.canRetry,false,`${row}: an accepted request offers no retry`);
+      await f.controller.retry();await f.controller.send('fold');
+      assert.equal(f.sent.length,1,`${row}: an accepted request is never sent again`);
+      return;
+    }
+    assert.equal(f.controller.state.canRetry,true,`${row}: the retry is offered`);
+    if(path===1){
+      // Resume: the same decision is open and the relay has no receipt; the retry is accepted.
       f.setStatus({ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'});
       await f.controller.connect(f.snapshot);
-      assert.equal(f.controller.state.canRetry,true,`${name}: the retry is offered after resume`);
+      assert.equal(f.controller.state.canRetry,true,`${row}: the retry is offered after resume`);
       io.post=()=>({ok:true});await f.controller.retry();
-      assert.equal(f.sent.length,2,`${name}: one retry`);assert.deepEqual(f.sent[1],request,`${name}: the retry is the same request`);
+      assert.equal(f.sent.length,2,`${row}: one retry`);assert.deepEqual(f.sent[1],request,`${row}: the retry is the same request`);
+      assert.equal(f.controller.state.phase,'accepted',`${row}: the retry is accepted`);
     }else{
-      await f.controller.retry();await f.controller.send('fold');
-      assert.equal(f.sent.length,1,`${name}: an accepted request is not sent again`);
+      // The resumed loop applied the fold: the retry, pressed on the old view, meets the closed decision.
+      io.post=refused('STALE_DECISION');await f.controller.retry();
+      assert.equal(f.sent.length,2,`${row}: one retry`);assert.deepEqual(f.sent[1],request,`${row}: the retry is the same request`);
+      assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry,notice:f.controller.state.notice},
+        {phase:'idle',canRetry:false,notice:{code:'STALE_DECISION'}},`${row}: the decision is closed`);
+      await f.controller.send('fold');
+      assert.equal(f.sent.length,2,`${row}: the closed decision sends nothing`);
     }
-  }
+  });
 });
 test('#383: after STALE_DECISION, the next decision arriving as a view update (observe) clears the notice and reopens input',async()=>{
   const states=[];let reopen;const reopened=new Promise((resolve)=>{reopen=resolve;});
