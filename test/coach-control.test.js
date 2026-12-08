@@ -231,19 +231,31 @@ test('Gate A: publisher termination 미확인은 FINALIZATION_ABORTED이고 miss
 // #384: the lock holder check can fail to read the publish lock's pid file (EIO, too many open files, a sharing
 // violation that outlasts its wait). That is the designed abort, as the locked steps around it are — not an internal
 // error the game loop rethrows — and nothing is sealed.
-test('#384: a lock holder check that throws aborts the cutoff as designed (FINALIZATION_ABORTED, reason the error code), sealing nothing', async () => {
-  const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
-  fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
-  await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
-  const host = publisherHost();
-  host.hasLiveLockHolder = () => { throw Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' }); };
-  // The same store, through a control whose authority writes are counted from here on.
-  let writes = 0;
-  const counted = createCoachControl({ now: () => clock.now(), writeAuthority(file, obj) { writes += 1; return writeJsonAtomic(file, obj); } });
-  const out = await counted.finalizeCutoff({ gameDir: dir, owner, completed: 1, snapshotFile, statsFile, host });
-  assert.deepEqual([out.ok, out.code, out.reason, out.reviewGate, writes], [false, 'FINALIZATION_ABORTED', 'EIO', 'closed', 0]);
-  assert.equal(cc.loadAuthority(dir).finalization?.status === 'SEALED', false, 'sealed despite the failed check');
-  assert.deepEqual(cc.completeness(dir, 1).missing, [1]);
+test('#384: a lock holder check that throws aborts the cutoff as designed (FINALIZATION_ABORTED, reason the error code), sealing nothing', async (t) => {
+  // Whatever the check throws: an I/O error, too many open files, a sharing violation outside Windows, an error with no
+  // code (its message is the reason).
+  const thrown = [
+    ['EIO', () => Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' })],
+    ['EMFILE', () => Object.assign(new Error('EMFILE: too many open files, open'), { code: 'EMFILE' })],
+    ['EBUSY', () => Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' })],
+    ['the check failed', () => new Error('the check failed')],
+  ];
+  for (const [reason, make] of thrown) {
+    await t.test(reason, async () => {
+      const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
+      fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
+      await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
+      const host = publisherHost();
+      host.hasLiveLockHolder = () => { throw make(); };
+      // The same store, through a control whose authority writes are counted from here on.
+      let writes = 0;
+      const counted = createCoachControl({ now: () => clock.now(), writeAuthority(file, obj) { writes += 1; return writeJsonAtomic(file, obj); } });
+      const out = await counted.finalizeCutoff({ gameDir: dir, owner, completed: 1, snapshotFile, statsFile, host });
+      assert.deepEqual([out.ok, out.code, out.reason, out.reviewGate, writes], [false, 'FINALIZATION_ABORTED', reason, 'closed', 0]);
+      assert.equal(cc.loadAuthority(dir).finalization?.status === 'SEALED', false, 'sealed despite the failed check');
+      assert.deepEqual(cc.completeness(dir, 1).missing, [1]);
+    });
+  }
 });
 
 test('Gate A: cutoff authority commit 실패는 FINALIZATION_ABORTED, review gate closed', async () => {
