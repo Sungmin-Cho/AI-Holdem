@@ -653,6 +653,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       view with no host decision (test/lobby-engine-fault.test.js)
 //   m90 app.js's onopen returns before connecting when the snapshot holds a decision and the
 //       controller is 'reconciling' (test/lobby-engine-fault.test.js)
+//   m91 reconcile's catch goes idle on a resume read's 503 RELAY_UNAVAILABLE while the request is for
+//       another decision than the one in view (the sweep)
+//   m92 reconcile goes idle on a status with `paused: false` and a snapshot older than the view while
+//       the request is for another decision than the one in view (the sweep)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

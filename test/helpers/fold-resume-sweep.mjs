@@ -82,9 +82,10 @@
 // Both stages:
 //   R<i>:<snapshot>/<status>  read i settling. The snapshot, then the action status, each answer what
 //               the relay held at some moment while the read was pending, the status no earlier than
-//               the snapshot; a status read in the recovery's pause carries paused (+paused). An outage read fails, or (path 3, started before X, so
+//               the snapshot; a status carries the gate's paused flag: true read in the recovery's pause (+paused),
+//               false otherwise. An outage read fails (503 SESSION_UNAVAILABLE), or (path 3, started before X, so
 //               forwarded to the relay before it closed) answers the receipt.
-//   R<i>:fail   a resume read refused with the same 503 as the retry's
+//   R<i>:fail   a resume read refused with the same 503 RELAY_UNAVAILABLE as the retry's
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
 // 503 is answered once at most in an ordering, to the retry or to a read.
 //
@@ -104,6 +105,7 @@
 import fs from 'node:fs';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createActionController } from '../../server/public/action-controller.js';
+import { publicSnapshot } from '../../server/server.js';
 
 // The phases in which app.js's 2.5 s poll reads again (app.js:2495), read from that line itself, so Q
 // follows the code it models.
@@ -156,10 +158,15 @@ export async function exploreFoldResume(path) {
   // relay holds no decision (shared/multiplayer-publish.js nextDecisionFromViews; the lobby game's other
   // seats are AI), its action-status answers none (action-receipts.js status(null), server.js:1795), and
   // a POST meets STALE_DECISION (action-receipts.js:356).
-  const VIEWS={D0:{gameEpoch:'game-a',revision:1,view:{legal,gameOver:false}},
-    GAP:{gameEpoch:'game-a',revision:2,view:{toAct:'ai-1',gameOver:false}},
-    GAP2:{gameEpoch:'game-a',revision:3,view:{toAct:'ai-2',gameOver:false}},
-    NEXT:{gameEpoch:'game-a',revision:4,view:{legal:{...legal,decisionId:NEXT_ID},gameOver:false}}};
+  // The snapshot bodies are the relay's own (server.js publicSnapshot, hostSnapshot :1008): hint null with
+  // hints off, as in the lobby journey, and an empty log, coach and training. The views hold only what
+  // the controller reads (legal, gameOver); `#383 app orders` (test/lobby-engine-fault.test.js) runs the
+  // engine's own views through app.js.
+  const snap=(revision,view)=>publicSnapshot({revision,view,log:[],coach:[],training:[],trainingAnnotations:{},handReplays:{}});
+  const VIEWS={D0:snap(1,{legal,gameOver:false}),
+    GAP:snap(2,{toAct:'ai-1',gameOver:false}),
+    GAP2:snap(3,{toAct:'ai-2',gameOver:false}),
+    NEXT:snap(4,{legal:{...legal,decisionId:NEXT_ID},gameOver:false})};
   // app.js postAction: a non-2xx answer {code} becomes {code, ok:false}; response.json() throws a
   // SyntaxError on an empty or cut body, fetch a TypeError on a cut connection.
   const RESULT={paused:{ok:false,code:'GAME_PAUSED'},ok:{ok:true},cut:new TypeError('Failed to fetch'),
@@ -177,9 +184,11 @@ export async function exploreFoldResume(path) {
   // The relay's action-status (server.js:1781-1798, action-receipts.js status): on D0 the receipt it
   // holds, on GAP and GAP2 no decision, on NEXT unreceived with no request. The managed loop runs with
   // control protocol 1 (session-manager.js recoverPaused), so the status carries the action gate's
-  // paused flag (server.js:1796): true in the recovery's pause (see UP and PLAY), false otherwise.
+  // paused flag (server.js:1796): true in the recovery's pause (see UP and PLAY), false otherwise. (It
+  // is absent only when another seat holds the relay's decision, server.js:1790-1792; the lobby game's
+  // other seats are AI, so the relay holds none on GAP and GAP2.)
   const status=(w,seen)=>{
-    const {decision,receipt,paused}=parseSeen(seen);const gate=paused?{paused:true}:{};
+    const {decision,receipt,paused}=parseSeen(seen);const gate={paused};
     if(decision==='NEXT')return {ok:true,decisionId:NEXT_ID,requestId:null,phase:'unreceived',...gate};
     if(decision==='GAP'||decision==='GAP2')return {ok:true,decisionId:null,requestId:null,phase:'unreceived',...gate};
     return receipt==='none'?{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived',...gate}
@@ -319,7 +328,12 @@ export async function exploreFoldResume(path) {
     }
     else{
       const read=w.reads[Number(kind.slice(1))];read.done=true;
-      if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));return;}
+      // app.js getSnapshot and getStatus: a non-2xx answer becomes an AUTHORITY_UNAVAILABLE error with the
+      // body's code. The outage's read meets the app server's 503 SESSION_UNAVAILABLE once the manager has
+      // cleared the session; a resume read the same 503 RELAY_UNAVAILABLE as the retry's
+      // (tools/app-server.js:785, the proxy refusing while the relay it would pin is replaced).
+      if(end==='fail'){if(read.stage===2)w.refusals+=1;
+        read.d.reject(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:read.stage===2?'RELAY_UNAVAILABLE':'SESSION_UNAVAILABLE'}));return;}
       const [snapshot,seen]=end.split('/');
       w.status=()=>status(w,seen);read.d.resolve(VIEWS[snapshot]);
       const {receipt}=parseSeen(seen);
