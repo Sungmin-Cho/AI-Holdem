@@ -488,8 +488,9 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // a link are not re-checked. Costs, accepted: an unrelated process handed that pid between the judgement and this
 // look keeps the lock LOCKED for as long as it lives (as one handed it before the judgement already did); on Windows a
 // pin another program holds without delete sharing is left when its unlink fails — never thrown — and, once the owner
-// has let go, a waiter takes it for a live reclaimer's name and backs off (LOCKED) until this reclaimer exits, then
-// sweeps it as a dead one's (#347).
+// has let go, a waiter takes it for a live reclaimer's name and backs off (LOCKED) until this reclaimer exits. After
+// that it is a dead reclaimer's name, which a waiter sweeps (#347); while the other program still holds it, that
+// sweep's unlink is refused too and its acquire fails with that errno, as a dead reclaimer's held name does on main.
 function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
