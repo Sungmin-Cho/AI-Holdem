@@ -43,6 +43,14 @@ const REACH_MS = 20_000 * WIN32_SCALE;
 const PROBE_MS = process.platform === 'win32' ? 3_000 : 1_000;
 // How long the stop and the loop's own operation may take to end once every stall is released.
 const UNWIND_MS = 60_000 * WIN32_SCALE;
+// How much sooner than its delay, by performance.now(), a named timer may abort its request (#390). Node arms
+// and fires timers on libuv's loop clock in whole milliseconds, and on Linux that clock is
+// CLOCK_MONOTONIC_COARSE (when its resolution is 1 ms or finer): it stays at the last tick, so it trails the
+// precise clock performance.now() reads by up to a tick, and by more when a VM runs that tick late. A timer
+// armed while the coarse clock trails fires early by the difference: CI saw a 1 s deadline abort under 999 ms
+// after it was armed. Load makes a timer late, never early. This bound only rules out a much shorter timer:
+// one at half the budget ends 500 ms early on the shortest budget here (1 s).
+const TIMER_CLOCK_SLACK_MS = 50;
 
 // The relay calls' named deadline timers (`expireRelayCall`), cancel listeners (`cancelRelayCall`) and
 // fallbacks (`endRelayCall`, the immediate a deadline or a cancel queues right after its abort), seen through
@@ -267,9 +275,9 @@ function assertFallback(stall) {
 }
 
 // The stalled request was ended by the abort of its own deadline: the site's reason, and — once the loop
-// has its named timer — the timer armed for this very call, with exactly the site's budget, did it.
-// `helper` requires the named timer (the tests that fail on the old code); the controls check it only
-// when it is there.
+// has its named timer — the timer armed for this very call, with exactly the site's budget, did it, and not
+// much sooner than that budget after it was armed. `helper` requires the named timer (the tests that fail
+// on the old code); the controls check it only when it is there.
 function assertDeadlineAbort(stall, { budgetMs, reasonName, helper = true }) {
   assert.ok(stall.abortedAt != null, 'the stalled request was aborted');
   assert.equal(stall.reason?.name, reasonName, `the abort carries the site's own reason (${stall.reason?.name})`);
@@ -277,8 +285,8 @@ function assertDeadlineAbort(stall, { budgetMs, reasonName, helper = true }) {
     assert.ok(stall.armed, 'the request\'s own call armed its named deadline timer');
     assert.equal(stall.armed.delay, budgetMs, 'with the site\'s budget');
     assert.equal(stall.abortedBy, stall.armed, 'and that timer aborted the request');
-    assert.ok(stall.abortedAt - stall.armed.armedAt >= budgetMs - 1,
-      `no sooner than the budget (${Math.round(stall.abortedAt - stall.armed.armedAt)} ms)`);
+    assert.ok(stall.abortedAt - stall.armed.armedAt >= budgetMs - TIMER_CLOCK_SLACK_MS,
+      `no sooner than the budget, within the timer clock's slack (${(stall.abortedAt - stall.armed.armedAt).toFixed(1)} ms)`);
     assertFallback(stall);
   }
   assert.ok(stall.abortedAt - stall.calledAt < budgetMs + SLACK_MS,
