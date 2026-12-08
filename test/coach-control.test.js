@@ -237,14 +237,19 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
   // A file system error carries its usual fields (errno, syscall, path), as the open of the lock's pid file throws it.
   const fsError = (code, errno, text) => Object.assign(new Error(`${code}: ${text}, open '/store/publish.lock.d/pid'`),
     { code, errno, syscall: 'open', path: '/store/publish.lock.d/pid' });
+  // The reason is the code itself, whatever the message says; with no code, the whole message.
   const thrown = [
-    ['EIO', () => fsError('EIO', -5, 'i/o error')],
-    ['EMFILE', () => fsError('EMFILE', -24, 'too many open files')],
-    ['EBUSY', () => fsError('EBUSY', -16, 'resource busy or locked')],
-    ['the check failed', () => new Error('the check failed')],
+    // [label, reason, the error thrown]
+    ['EIO', 'EIO', () => fsError('EIO', -5, 'i/o error')],
+    ['EMFILE', 'EMFILE', () => fsError('EMFILE', -24, 'too many open files')],
+    ['EBUSY', 'EBUSY', () => fsError('EBUSY', -16, 'resource busy or locked')],
+    ['a code whose message does not name it', 'EMFILE', () => Object.assign(new Error('cannot open the lock record'),
+      { code: 'EMFILE', errno: -24, syscall: 'open', path: '/store/publish.lock.d/pid' })],
+    ['no code', 'the check failed', () => new Error('the check failed')],
+    ['no code, a message with a colon', 'open: handle unavailable', () => new Error('open: handle unavailable')],
   ];
-  for (const [reason, make] of thrown) {
-    await t.test(reason, async () => {
+  for (const [label, reason, make] of thrown) {
+    await t.test(label, async () => {
       const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
       fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
       await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
