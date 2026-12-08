@@ -433,7 +433,8 @@ function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized =
     // #384, a stated boundary: one readSync, and only what it returned is parsed, as it always was. A record of this
     // build is written once in a temporary directory and renamed into place, never written in place — but a transfer
     // can still come back short (a FUSE file opened direct-I/O may return fewer bytes than its size): a four-line
-    // record (#256) cut before its last number reads `dead` for `alive`. The fix there is reading on to the size or
+    // record (#256) cut inside its last number — the start tick read with digits missing — can read `dead` for
+    // `alive` (another tick in the same namespaces is death). The fix there is reading on to the size or
     // EOF, not refusing. A build from before #157 writes its three-line record in place, and a strict prefix of it
     // does not parse (`unknown`); fstat sees only what is written so far, so a length check cannot tell. Refusing a
     // short read was weighed and withdrawn: the refusal becomes a thrown read with its own new boundaries.
@@ -706,8 +707,9 @@ function validateParent(ctx, identity) {
   return actual;
 }
 // #384: the service's parsed answer to a parent attach — null for an attach (200, `ok: true`), the code to fail with
-// otherwise. Only the service's explicit refusal of the parent (409 PARENT_IDENTITY_MISMATCH) is a mismatch: the game
-// loop reads that as a service from before the new loop lock (#256) and says to stop it. Any other parsed answer — the
+// otherwise. Only the service's explicit refusal of the parent (409 PARENT_IDENTITY_MISMATCH) is a mismatch: where its
+// loop lock carries the evidence line (#256), the game loop reads that as a service from before that lock and says to
+// stop it; otherwise it reports the mismatch as it is. Any other parsed answer — the
 // child's own read refused (500 STUDY_DESCRIPTOR_CORRUPT), 500 ERROR, 401, 409 LOCKED, a body that is JSON null or a
 // primitive — is a study failure. Never throws, whatever the body.
 const isObject = (value) => value !== null && typeof value === 'object';
@@ -724,8 +726,9 @@ function attachAnswerDetail(response) {
 async function attachParent(ctx, value, identity, deadline) {
   await readSettled(() => validateParent(ctx, identity), deadline);
   while (platformNow() < deadline) {
-    // A parsed answer is final (#384): classified outside the try, it is neither sent again nor followed by another
-    // read of the parent. A request that got no parsed answer, and the check after a 200, go through main's catch.
+    // A parsed refusal is final (#384): classified outside the try, it is neither sent again nor followed by another
+    // read of the parent. A request that got no parsed answer, and the check of the parent after a 200, go through
+    // main's catch — which reads the parent again and, after a transport failure, sends the request again.
     let response = null;
     try {
       response = await httpJson(value, '/internal/parent-attach', { control: true, body: identity, deadline });
