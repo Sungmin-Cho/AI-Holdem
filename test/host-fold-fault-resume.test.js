@@ -24,6 +24,10 @@ const COMMAND_MS = WINDOWS ? 300000 : 180000;
 const WAIT_MS = WINDOWS ? 300000 : 120000;
 // How long a killed relay may take to exit (the hold on the loop's failed poll).
 const GATE_MS = WINDOWS ? 30000 : 10000;
+// One request to the app service. A game request the app passes to the relay first proves the
+// relay (tools/relay-access.js): a listener check of up to 3 s and a process-identity read of up
+// to 15 s on Windows, 10 s elsewhere (engine/process-identity.js), then the round trip.
+const HTTP_MS = WINDOWS ? 60000 : 30000;
 const TIMEOUT = 3 * COMMAND_MS + 6 * WAIT_MS;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -89,7 +93,7 @@ async function damagedHostTurn(t) {
     }
   });
   const headers = { authorization: `Bearer ${app.token}`, 'content-type': 'application/json' };
-  const local = (url, init = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(15000) });
+  const local = (url, init = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(HTTP_MS) });
   const command = async (kind, setup) => {
     const s = app.manager.snapshot();
     const payload = { kind, requestId: randomUUID(), expectedInstanceId: s.instanceId, expectedAppRevision: s.appRevision,

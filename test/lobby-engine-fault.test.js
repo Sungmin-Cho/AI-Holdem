@@ -190,8 +190,9 @@ const fakeClock = (start = 1_700_000_000_000, limit = 1000) => {
 const POLL = { timeout: 10000 };
 // The table after a refused fold, as server/public/app.js paints it (and as the refused probe
 // recorded it): the bar stays up for the retained decision, fold is disabled while the action is
-// pending, and the retry is offered. Fold stays disabled until the next decision opens.
-const REFUSED = { bar: true, fold: false, connected: true, retry: true };
+// pending, the retry is offered, and the refusal's notice stays shown (the controller keeps it on
+// the same decision until a post succeeds). Fold stays disabled until the next decision opens.
+const REFUSED = { bar: true, fold: false, connected: true, retry: true, notice: formatActionNotice({ code: 'GAME_PAUSED' }) };
 const STALE = formatActionNotice({ code: 'STALE_DECISION' }), CLOSED = formatActionNotice({ code: 'DECISION_CLOSED' });
 const CANCELLED = formatActionNotice({ code: 'ACTION_CANCELLED' });
 
@@ -235,7 +236,7 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
     evaluate: async (expression) => {
       // The retry went out: the relay accepts it, the table waits, then the resumed loop opens
       // the host's next decision.
-      if (table.clicks.length) table.set(seen.length === 1 ? { retry: false, status: '액션이 접수됐습니다.' } : { fold: true, status: '내 차례입니다.' });
+      if (table.clicks.length) table.set(seen.length === 1 ? { retry: false, notice: '', status: '액션이 접수됐습니다.' } : { fold: true, status: '내 차례입니다.' });
       const answer = run(expression, table.document, clock.now);
       seen.push(answer);
       return answer;
