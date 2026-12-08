@@ -29,7 +29,13 @@ const GATE_MS = WINDOWS ? 30000 : 10000;
 // relay (tools/relay-access.js): a listener check of up to 3 s and a process-identity read of up
 // to 15 s on Windows, 10 s elsewhere (engine/process-identity.js), then the round trip.
 const HTTP_MS = WINDOWS ? 60000 : 30000;
-const TIMEOUT = 3 * COMMAND_MS + 6 * WAIT_MS;
+// One engine call of the loop (tools/game-loop.js childTimeoutMs, 60 s; the app's loop passes no
+// --wait). From an applied host fold to the host's next open decision the loop may need four in
+// a row: deal the next hand, and with the AI first to act its decision-peek and its action, and
+// if the AI folds, deal once more, when the host acts first. Then the publication: WAIT_MS.
+const ENGINE_CALL_MS = 60000;
+const NEXT_DECISION_MS = 4 * ENGINE_CALL_MS + WAIT_MS;
+const TIMEOUT = 3 * COMMAND_MS + 5 * WAIT_MS + NEXT_DECISION_MS;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitFor(what, read, budgetMs = WAIT_MS) {
@@ -148,7 +154,7 @@ async function damagedHostTurn(t) {
     const decisionId = snapshot.body?.view?.legal?.decisionId ?? null;
     const state = app.manager.snapshot().state;
     return { done: decisionId !== null && decisionId !== previous && state === 'playing', value: { decisionId, state } };
-  })).decisionId;
+  }, NEXT_DECISION_MS)).decisionId;
   const manager = (state, budgetMs = WAIT_MS) => waitFor(`the manager in ${state}`, async () => {
     const s = app.manager.snapshot();
     return { done: s.state === state && !s.pendingRequestId, value: { state: s.state, error: s.error, errorDetail: s.errorDetail } };
