@@ -247,6 +247,8 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
       { code: 'EMFILE', errno: -24, syscall: 'open', path: '/store/publish.lock.d/pid' })],
     ['no code', 'the check failed', () => new Error('the check failed')],
     ['no code, a message with a colon', 'open: handle unavailable', () => new Error('open: handle unavailable')],
+    // The pid file opens, and its read fails.
+    ['EIO from read', 'EIO', () => Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO', errno: -5, syscall: 'read' })],
   ];
   for (const [label, reason, make] of thrown) {
     await t.test(label, async () => {

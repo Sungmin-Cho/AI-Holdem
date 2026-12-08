@@ -1300,12 +1300,13 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
   const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
   const IDLE = 2500;
   // The client sends a child's stderr to this folder's study-children.log when it is set (tools/study-service.js
-  // openChildLog), read when the child starts.
-  const diagnostics = createOwnedTempDir('holdem-study-parent-unreadable-log');
-  const log = path.join(diagnostics, 'study-children.log');
-  const linesOf = (pid) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n') : [])
-    .filter((line) => line.includes(` pid=${pid} `));
+  // openChildLog), read when the child starts: each child gets a folder of its own, so every line of its log is its
+  // own, raw — a line about parents is found however it is written, a pid field or none.
+  const rawLines = (child) => (fs.existsSync(child.log) ? fs.readFileSync(child.log, 'utf8').split('\n') : []);
+  const linesOf = (child) => rawLines(child).filter((line) => line.includes(` pid=${child.handle.pid} `));
   const start = async (noteParents) => {
+    const diagnostics = createOwnedTempDir('holdem-study-parent-unreadable-log');
+    const log = path.join(diagnostics, 'study-children.log');
     const storeDir = createOwnedTempDir('holdem-study-parent-unreadable');
     const parent = acquireOwnedLock(storeDir, 'loop.lock.d');
     const record = path.join(parent.dir, 'pid');
@@ -1320,23 +1321,23 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
       if (before === undefined) delete process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS;
       else process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = before;
     }
-    return { storeDir, record, parentPid: parent.pid, ...launched };
+    return { storeDir, record, log, parentPid: parent.pid, ...launched };
   };
-  const refusedOnce = async (pid) => until(() => linesOf(pid).some((line) => line.startsWith('STUDY_CHILD_PARENT_UNREAD ')), IDLE * 2);
+  const refusedOnce = async (child) => until(() => linesOf(child).some((line) => line.startsWith('STUDY_CHILD_PARENT_UNREAD ')), IDLE * 2);
 
   const brief = await start(true);
   // Premise: a cleared mode refuses this user's open (it does not refuse root).
   fs.chmodSync(brief.record, 0o000);
   const refusedHere = (() => { try { fs.closeSync(fs.openSync(brief.record, 'r')); return false; } catch (error) { return error.code === 'EACCES'; } })();
   if (!refusedHere) { fs.chmodSync(brief.record, 0o644); t.skip('a cleared mode does not refuse this user'); return; }
-  await refusedOnce(brief.handle.pid);
+  await refusedOnce(brief);
   fs.chmodSync(brief.record, 0o644);
-  const readAgain = await until(() => linesOf(brief.handle.pid).some((line) => line.startsWith('STUDY_CHILD_PARENT_READ ')), IDLE * 2)
+  const readAgain = await until(() => linesOf(brief).some((line) => line.startsWith('STUDY_CHILD_PARENT_READ ')), IDLE * 2)
     .then(() => true, () => false);
   await wait(IDLE * 2);
   const kept = (await brief.api.inspectStudyService(brief.storeDir)).instanceId === brief.handle.instanceId;
   // One line when the reads started throwing and one when a read completed again, with the parent and the refusal.
-  const said = linesOf(brief.handle.pid).filter((line) => line.startsWith('STUDY_CHILD_PARENT_'));
+  const said = rawLines(brief).filter((line) => line.startsWith('STUDY_CHILD_PARENT_'));
   const exact = said.length === 2
     && new RegExp(`^STUDY_CHILD_PARENT_UNREAD pid=${brief.handle.pid} parent=${brief.parentPid} code=STUDY_DESCRIPTOR_CORRUPT fs=EACCES$`).test(said[0])
     && said[1] === `STUDY_CHILD_PARENT_READ pid=${brief.handle.pid} parent=${brief.parentPid}`;
@@ -1344,9 +1345,9 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
   // Without the test option the child says nothing about its parents: only why it stopped.
   const lasting = await start(false);
   fs.chmodSync(lasting.record, 0o000);
-  await until(() => linesOf(lasting.handle.pid).some((line) => line.startsWith('STUDY_CHILD_STOPPED ')), IDLE * 4);
-  const stopped = linesOf(lasting.handle.pid).find((line) => line.startsWith('STUDY_CHILD_STOPPED ')).split(' ')[1];
-  const quiet = !linesOf(lasting.handle.pid).some((line) => line.startsWith('STUDY_CHILD_PARENT_'));
+  await until(() => linesOf(lasting).some((line) => line.startsWith('STUDY_CHILD_STOPPED ')), IDLE * 4);
+  const stopped = linesOf(lasting).find((line) => line.startsWith('STUDY_CHILD_STOPPED ')).split(' ')[1];
+  const quiet = !rawLines(lasting).some((line) => line.includes('STUDY_CHILD_PARENT_'));
   fs.chmodSync(lasting.record, 0o644);
 
   // Without the option too, a refusal for a while (twenty checkpoints and more) keeps the registration: once the record
@@ -1360,7 +1361,7 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
   await wait(IDLE * 2);
   const survived = await transient.api.inspectStudyService(transient.storeDir)
     .then((found) => found.instanceId === transient.handle.instanceId, () => false);
-  const silent = !linesOf(transient.handle.pid).some((line) => line.startsWith('STUDY_CHILD_PARENT_'));
+  const silent = !rawLines(transient).some((line) => line.includes('STUDY_CHILD_PARENT_'));
   assert.deepEqual([readAgain, kept, exact, stopped, quiet, survived, silent], [true, true, true, 'idle', true, true, true],
     `the checkpoint dropped a parent whose record could not be read once, or said so otherwise: ${JSON.stringify(said)}`);
 });

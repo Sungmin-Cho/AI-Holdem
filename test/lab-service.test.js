@@ -1806,12 +1806,12 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     fs.mkdirSync(training(store, 'drill.lock.d'), { recursive: true });
     fs.writeFileSync(path.join(training(store, 'drill.lock.d'), 'pid'), '4194300');
   };
-  const refused = (code) => Object.assign(new Error(`refused (${code})`), { code, syscall: 'open' });
+  const refused = (code, syscall = 'open') => Object.assign(new Error(`refused (${code})`), { code, syscall });
   const cases = [
     // [label, platform, where, code, expected]
     ['judging EBUSY', 'win32', 'judge', 'EBUSY', 'LOCKED'],
     ['judging EPERM', 'win32', 'judge', 'EPERM', 'LOCKED'],
-    // The very first judging read, the lookup of the lock's directory: deferred and thrown as any other.
+    // The very first judging read, the lookup of the lock's directory (a stat): deferred and thrown as any other.
     ['the first lookup EPERM', 'win32', 'present', 'EPERM', 'LOCKED'],
     ['the first lookup EBUSY', 'win32', 'present', 'EBUSY', 'LOCKED'],
     ['judging EBUSY elsewhere', 'linux', 'judge', 'EBUSY', 'EBUSY'],
@@ -1831,7 +1831,7 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     const lockHooks = { platform };
     if (where === 'judge' || where === 'present') {
       const at = where === 'present' ? 'present' : 'decided';
-      lockHooks.judgeRead = (stage) => { if (stage === at) { refusals += 1; throw refused(code); } };
+      lockHooks.judgeRead = (stage) => { if (stage === at) { refusals += 1; throw refused(code, at === 'present' ? 'stat' : 'open'); } };
     }
     else if (where === 'reclaim') lockHooks.beforeRmdir = () => { refusals += 1; throw refused(code); };
     else lockHooks.beforeRmdir = (dir) => { refusals += 1; fs.writeFileSync(path.join(dir, 'not-the-lock'), ''); };
