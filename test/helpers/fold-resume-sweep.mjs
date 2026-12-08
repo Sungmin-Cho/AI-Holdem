@@ -5,19 +5,21 @@
 // Scope. This sweep explores every state reachable with the event alphabet and bounds below, and every
 // event enabled in each state, and nothing beyond them. Orderings that reach a state already explored
 // continue as one. The dedup key is the controller's observable state (phase, whether it holds the
-// fold's request or none, decision, canRetry, disabled, notice class), the relay's world, the sends
+// fold's request or none, decision, canRetry, disabled, notice class), the view on screen, the relay's world, the sends
 // still unsettled, the read still pending with what it may yet answer, the stream's queue, and the
 // counters that bound what may still happen. The outage's history is dropped from it once the outage
 // ends, and so are the retries already answered and settled (their number is checked along each
 // ordering). So it checks every reachable state and transition, not every path between them. There is
 // no depth cut: the bounds make the graph finite, and more than 80,000 transitions fails the test
 // instead of truncating it. Events outside the alphabet are not covered: a second outage after the
-// resume, a retry the network cuts after the relay is back, another tab, other actions, other human
-// seats (the lobby game's other seats are AI).
+// resume, a retry the network cuts after the relay is back, the stream failing after connect() (the
+// transport's watchdog aborting while connect()'s read is pending), another tab, other actions, other
+// human seats (the lobby game's other seats are AI).
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
-// or NEXT (the host's next decision); and the fold's receipt. Each rule names the code it follows, where
+// or NEXT (the host's next decision); the fold's receipt; and the action gate, paused in the recovery
+// until the manager resumes play (its action-status then says paused). Each rule names the code it follows, where
 // it is applied below. GAP and GAP2 are two of those publications in turn (revisions 2 and 3), so a
 // read's snapshot of the first, settling after the table has the second, fails STALE_SNAPSHOT within the
 // interval (action-controller.js reconcile). More of them repeat that pattern: observe() of a view with
@@ -39,7 +41,11 @@
 //   D           the stream failing (the relay closes); a second time only while a POST or a read is
 //               pending
 // Stage 2, the resume:
-//   UP          the resumed relay listening, once every read from the outage has settled
+//   UP          the resumed relay listening, once every read from the outage has settled, with the
+//               recovery's action gate paused
+//   PLAY        the manager resuming play (the gate opens; the journey's state('playing')): path 1 any
+//               time after UP, path 3 only after APPLY (the paused loop drains the receipt the relay
+//               holds before it parks)
 //   D           a reconnect attempt failing before connect(), once: before OPEN (the relay not yet
 //               back), or after it (the app server refusing onopen's snapshot read; the stream then
 //               opens again)
@@ -48,23 +54,25 @@
 //   C:<view>    connect() on the view that read returned: the relay's view at some moment since OPEN.
 //               The table is booted when the read connect() starts has settled; only then does it read
 //               the stream or poll.
-//   P           the journey's resume poll pressing the retry the table offers, after UP, each time it is
-//               offered
+//   P           the journey's resume poll pressing the retry the table offers, after PLAY, each time it
+//               is offered
 //   S:<answer>  the relay meeting that retry: 200 ok on D0 (the relay then holds the receipt, and the
 //               stream, if reopened, queues a hint-clear); STALE_DECISION on GAP and NEXT. Or the app
 //               server's 503 RELAY_UNAVAILABLE before the relay.
 //   Y           that answer arriving
 //   DELIVER     path 1: the resumed loop taking the accepted retry
-//   APPLY       the resumed loop applying the delivered fold (path 3: at once): GAP
-//   MORE        another publication with no host decision (GAP to GAP2), once
-//   TURN        the host's next decision opening (from GAP or GAP2)
-//   O           the stream delivering the next item queued since it reopened, once booted: a view, or a
-//               hint-clear
+//   APPLY       the resumed loop applying the delivered fold (path 3: in the recovery's pause): GAP
+//   MORE        another publication with no host decision (GAP to GAP2), once, after PLAY
+//   TURN        the host's next decision opening (from GAP or GAP2), after PLAY
+//   O           the stream delivering the next item queued since it reopened, once booted: a view (the
+//               table renders it, and the controller observes it, only if newer than the view on
+//               screen), or a hint-clear (a read only if the view on screen is D0's). The view on screen
+//               is the one app.js rendered last, which connect() does not change.
 //   Q           the 2.5 s poll's read, in a waiting phase, once booted
 // Both stages:
 //   R<i>:<snapshot>/<status>  read i settling. The snapshot, then the action status, each answer what
 //               the relay held at some moment while the read was pending, the status no earlier than
-//               the snapshot. An outage read fails, or (path 3, started before the first disconnect)
+//               the snapshot; a status read in the recovery's pause carries paused (+paused). An outage read fails, or (path 3, started before the first disconnect)
 //               answers the receipt.
 //   R<i>:fail   a resume read refused with the same 503 as the retry's
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
@@ -140,17 +148,23 @@ export async function exploreFoldResume(path) {
   const answer=(post,name)=>RESULT[name] instanceof Error?post.reject(RESULT[name]):post.resolve(RESULT[name]);
   const RANK={accepted:1,delivered:2};
   const POLLED=new Set(['unknown','unreceived','accepted','delivered','consumed','paused']);
+  // What one read can see: the relay's world at some moment while it was pending, as a label:
+  // <decision>[:<receipt on D0>][+paused]. parseSeen reads it back.
+  const seenAs=(world)=>world.relay==='down'?'fail'
+    :`${world.decision!=='D0'?world.decision:`D0:${world.receipt??'none'}`}${world.gate==='paused'?'+paused':''}`;
+  const parseSeen=(seen)=>{const paused=seen.endsWith('+paused');const [decision,receipt=null]=(paused?seen.slice(0,-'+paused'.length):seen).split(':');
+    return {decision,receipt,paused};};
   // The relay's action-status (server.js:1781-1798, action-receipts.js status): on D0 the receipt it
-  // holds, on GAP and GAP2 no decision, on NEXT unreceived with no request.
+  // holds, on GAP and GAP2 no decision, on NEXT unreceived with no request. The managed loop runs with
+  // control protocol 1 (session-manager.js recoverPaused), so the status carries the action gate's
+  // paused flag (server.js:1796): true in the recovery's pause (see UP and PLAY), false otherwise.
   const status=(w,seen)=>{
-    if(seen==='NEXT')return {ok:true,decisionId:NEXT_ID,requestId:null,phase:'unreceived'};
-    if(seen==='GAP'||seen==='GAP2')return {ok:true,decisionId:null,requestId:null,phase:'unreceived'};
-    const receipt=seen.split(':')[1];
-    return receipt==='none'?{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'}
-      :{ok:true,decisionId:legal.decisionId,requestId:w.request.requestId,phase:receipt};
+    const {decision,receipt,paused}=parseSeen(seen);const gate=paused?{paused:true}:{};
+    if(decision==='NEXT')return {ok:true,decisionId:NEXT_ID,requestId:null,phase:'unreceived',...gate};
+    if(decision==='GAP'||decision==='GAP2')return {ok:true,decisionId:null,requestId:null,phase:'unreceived',...gate};
+    return receipt==='none'?{ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived',...gate}
+      :{ok:true,decisionId:legal.decisionId,requestId:w.request.requestId,phase:receipt,...gate};
   };
-  // What one read can see: the relay's world at some moment while it was pending.
-  const seenAs=(world)=>world.relay==='down'?'fail':world.decision!=='D0'?world.decision:`D0:${world.receipt??'none'}`;
   // A view the relay publishes after the stream reopened reaches it in order (server.js sendCommitted,
   // after=lastId); one published before is in the view the stream reopened on (C), or older than it.
   const setWorld=(w,change)=>{
@@ -166,15 +180,19 @@ export async function exploreFoldResume(path) {
     // relay holds no receipt for it. Path 3: the relay accepted the fold before the fault and keeps its
     // receipt (server.js:1689-1694 records it before the POST answers), which the resumed loop applies
     // (lobby-engine-fault.mjs:41-43); its relay closes at the outage, as path 1's already has.
-    const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null},stage:1,stage2At:null,
+    const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null,gate:'playing'},stage:1,stage2At:null,
       posts:[],reads:[],retries:[],answered:null,firstSettled:false,hints:path===3?1:0,hinted:0,paused:false,pressedAfterPaused:false,disconnects:0,since:0,
       opened:false,opening:null,reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
-      shown:1,appliedOther:false,
+      shown:1,rendered:0,appliedOther:false,
       snapshot:()=>VIEWS.D0,status:()=>status(w,'D0:none')};
     w.post=()=>{const post=deferred();w.posts.push(post);return post.promise;};
     // The newest view revision the table was given (connect, observe, an applied snapshot), and whether
-    // it applied a snapshot with no D0 decision: what may release the request off D0.
+    // it applied a snapshot with no D0 decision: what may release the request off D0. w.rendered is the
+    // revision of the view app.js has on screen (ui.view): a snapshot the controller applies is rendered
+    // unless older than it (app.js onSnapshot, :2391-2393), a stream view if newer (applyMessage, :2427).
+    // connect() renders nothing (app.js onopen). The revisions name the views: 1 D0, 2 GAP, 3 GAP2, 4 NEXT.
     const onSnapshot=(snapshot)=>{
+      if(snapshot.revision>=w.rendered)w.rendered=snapshot.revision;
       if(snapshot.revision<w.shown)w.errors.push(`the table applied revision ${snapshot.revision} after revision ${w.shown}`);
       // reconcile reads the snapshot, then the status (w.status answers the read that just settled).
       if((snapshot.view?.legal?.decisionId??null)!==w.status().decisionId)w.errors.push(`the table applied a snapshot of ${snapshot.view?.legal?.decisionId??'no decision'} with a status of ${w.status().decisionId??'none'}`);
@@ -219,7 +237,14 @@ export async function exploreFoldResume(path) {
     w.since+=1;
     if(kind==='A'){answer(w.posts[0],end);w.answered=end;if(end==='ok')w.accepted=true;if(end==='paused')w.paused=true;}
     else if(kind==='Q'||kind==='H'){if(kind==='H')w.hinted+=1;void controller.reconcile();}
-    else if(kind==='UP')setWorld(w,{relay:'up'});
+    // The recovery (the journey's #recover, session-manager.js:736-745): recoverPaused starts the loop
+    // paused (startPaused; the action gate paused, game-loop.js:2315) with its relay listening, and once
+    // the loop has parked (pause() resolves, game-loop.js pauseBarrier) resumePlay opens the gate and the
+    // manager reports playing. Before parking, the barrier drains a receipt the relay already holds
+    // (waitOnlyForUser with drain: no wait, game-loop.js:8129-8150, :8289-8299): path 3's fold is applied
+    // in the pause, so the gate opens only after APPLY there; path 1's relay holds none.
+    else if(kind==='UP')setWorld(w,{relay:'up',gate:'paused'});
+    else if(kind==='PLAY')setWorld(w,{gate:'playing'});
     // The resumed loop's wait takes the receipt (server.js deliverSlot, action-receipts.js:381-385); the
     // engine then applies the fold and publishes views with no host decision (GAP), then the host's next.
     else if(kind==='DELIVER')setWorld(w,{receipt:'delivered'});
@@ -258,18 +283,21 @@ export async function exploreFoldResume(path) {
       controller.connect(VIEWS[end]).then(()=>{w.booted=true;});}
     else if(kind==='O'){
       const item=w.stream.shift();
-      // app.js:2437-2438: a hint-clear for the decision on screen starts a read, for another does nothing.
-      // The table's view is the controller's here: a hint-clear is queued only after C on D0.
-      if(item==='HINT'){if(d0)void controller.reconcile();}
-      // app.js render (1934) and applyMessage (2423): each view reaches observe() in order.
-      else{w.shown=Math.max(w.shown,VIEWS[item].revision);controller.observe(VIEWS[item].view,{revision:VIEWS[item].revision});}
+      // app.js:2437-2438: a hint-clear for the decision on screen (ui.view, w.rendered) starts a read, for
+      // another does nothing. The relay's hint-clear names the accepted retry's decision: D0. The view on
+      // screen can differ from the controller's (connect() renders nothing).
+      if(item==='HINT'){if(w.rendered===VIEWS.D0.revision)void controller.reconcile();}
+      // app.js applyMessage (2427) renders a stream view only if newer than the one on screen, and render
+      // (1934) then passes it to observe(); an older one is dropped before observe().
+      else if(VIEWS[item].revision>w.rendered){w.rendered=VIEWS[item].revision;w.shown=Math.max(w.shown,VIEWS[item].revision);
+        controller.observe(VIEWS[item].view,{revision:VIEWS[item].revision});}
     }
     else{
       const read=w.reads[Number(kind.slice(1))];read.done=true;
       if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));return;}
       const [snapshot,seen]=end.split('/');
       w.status=()=>status(w,seen);read.d.resolve(VIEWS[snapshot]);
-      const receipt=seen.split(':')[1];
+      const {receipt}=parseSeen(seen);
       if(RANK[receipt]&&read.disconnects===w.disconnects&&d0){w.accepted=true;w.known=Math.max(w.known,RANK[receipt]);}
     }
   };
@@ -294,7 +322,7 @@ export async function exploreFoldResume(path) {
     // released the request (a controller follow-up, reported). The table keeps painting the newer view
     // (app.js paints the bar from its rendered view, which onSnapshot's revision check keeps); input stays
     // shut and a press sends nothing until the read connect() started settles.
-    const back=!closed&&w.shown>VIEWS.D0.revision&&w.appliedOther&&state.requestId===null;
+    const back=!closed&&w.rendered>VIEWS.D0.revision&&w.appliedOther&&state.requestId===null;
     if(state.requestId!==w.request.requestId&&!closed&&!back)w.errors.push(`${at}: the request was released`);
     if(back&&(!state.disabled||state.canRetry))w.errors.push(`${at}: input is open on D0 after the table had a newer view`);
     const unsettled=!w.firstSettled||w.retries.some((retry)=>!retry.settled);
@@ -334,15 +362,19 @@ export async function exploreFoldResume(path) {
       // answers a status read synchronously (server.js:1781-1798), the app server answers at once
       // when the relay is gone (app-server.js:691-712), and the closing relay ends every connection
       // (server.js:1919), which the app server answers APP_UNAVAILABLE (app-server.js openUpstream).
+      const {gate}=w.world;
       if(relay==='down'&&!w.reads.some((read)=>!read.done&&read.stage===1))next.push('UP');
+      if(relay==='up'&&gate==='paused'&&(w.path===1||decision!=='D0'))next.push('PLAY');
       if(relay==='up'&&decision==='D0'&&receipt==='accepted')next.push('DELIVER');
       if(relay==='up'&&decision==='D0'&&receipt==='delivered')next.push('APPLY');
-      if(decision==='GAP')next.push('MORE');
-      if(decision==='GAP'||decision==='GAP2')next.push('TURN');
+      // The loop's own steps after the fold run once the gate is open (the parked loop waits, game-loop.js
+      // pauseBarrier).
+      if(gate==='playing'&&decision==='GAP')next.push('MORE');
+      if(gate==='playing'&&(decision==='GAP'||decision==='GAP2'))next.push('TURN');
       // The journey polls only once the game is playing again (lobby-session-journey.mjs:300,
       // await state('playing')), and presses the retry each time the table offers it
       // (lobby-engine-fault.mjs resumePollScript).
-      if(!retry&&relay==='up'&&state.canRetry)next.push('P');
+      if(!retry&&relay==='up'&&gate==='playing'&&state.canRetry)next.push('P');
       if(retry&&!retry.result){next.push(`S:${decision==='D0'?'ok':'stale'}`);if(w.refusals<1)next.push('S:refused');}
       if(retry&&retry.result)next.push('Y');
       if(!w.opened&&relay==='up')next.push('OPEN');
@@ -362,7 +394,7 @@ export async function exploreFoldResume(path) {
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();
-      seen.forEach((status,j)=>{for(const earlier of seen.slice(0,j+1))labels.add(`R${i}:${earlier.split(':')[0]}/${status}`);});
+      seen.forEach((status,j)=>{for(const earlier of seen.slice(0,j+1))labels.add(`R${i}:${parseSeen(earlier).decision}/${status}`);});
       next.push(...labels);
       if(w.refusals<1)next.push(`R${i}:fail`);
     });
@@ -377,7 +409,7 @@ export async function exploreFoldResume(path) {
   const signature=(w)=>{const state=w.f.controller.state;return JSON.stringify([state.phase,state.requestId===w.request.requestId,
     state.requestId===null,state.decisionId,state.canRetry,state.disabled,
     state.notice?(['STALE_DECISION','DECISION_CLOSED'].includes(state.notice.code)?'closed':'shown'):null,
-    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.shown,w.appliedOther,
+    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.shown,w.rendered,w.appliedOther,
     w.stage===1?[Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,w.booted,w.stream],
     w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled]),
     w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFirstDisconnect,read.disconnects===w.disconnects,[...read.window]])]);};
