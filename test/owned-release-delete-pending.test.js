@@ -1218,6 +1218,11 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   let later = 0;
   const stillLive = checkParents(reversed, () => { later += 1; if (later === 2) throw refused; return { ...PARENT, pid: 4243, status: 'alive' }; });
   assert.deepEqual([stillLive, [...reversed.keys()], later], [true, ['b', 'a'], 2]);
+  // A completed read that ends a registration (no lock) after a live one: the live one's count stands, and only the
+  // ended registration goes.
+  const mixed = new Map([['a', PARENT], ['b', { ...PARENT, pid: 4243 }]]);
+  const endedAfter = checkParents(mixed, (parent) => (parent.pid === PARENT.pid ? { ...PARENT, status: 'alive' } : null));
+  assert.deepEqual([endedAfter, [...mixed.keys()]], [true, ['a']]);
 });
 
 // #384: what the child says on its stderr about a registration whose reads throw: once when they start throwing, once
@@ -1368,10 +1373,13 @@ test('#384: a parent attach is a mismatch only when the service says so; another
     [{ status: 500, body: { ok: false, code: { toString: null } } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     // The mismatch code under another status is not the explicit refusal.
     [{ status: 500, body: { ok: false, code: 'PARENT_IDENTITY_MISMATCH' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
+    [{ status: 400, body: { ok: false, code: 'PARENT_IDENTITY_MISMATCH' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 200, body: { ok: false, code: 'PARENT_IDENTITY_MISMATCH' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
-    // An attach is accepted only by a 200 whose `ok` is the boolean true.
+    // An attach is accepted only by a 200 (not another success status) whose `ok` is the boolean true.
     [{ status: 503, body: { ok: true } }, 'STUDY_DESCRIPTOR_CORRUPT'],
+    [{ status: 202, body: { ok: true } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 200, body: { ok: 'true' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
+    [{ status: 200, body: { ok: 1 } }, 'STUDY_DESCRIPTOR_CORRUPT'],
   ];
   assert.deepEqual(answers.map(([answer]) => attachAnswer(answer)), answers.map(([, code]) => code));
 });

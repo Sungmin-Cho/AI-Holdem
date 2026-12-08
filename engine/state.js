@@ -484,20 +484,21 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // after another one finished and a new owner N — handed the same pid, on a file system that handed both numbers out
 // again — installed: everything then matches, and only N's being alive tells it apart. A live pid's file is never
 // unlinked: the reclaim releases its pin and goes on to its own non-recursive rmdir (`rmdirReclaimed`), which a live
-// owner's pid file makes fail (LOCKED this round) and which removes the directory of an owner that let go meanwhile,
-// as on main. An empty or malformed record keeps the age
-// verdict already made (the 6 s rule); the lifetime lock (whose record carries a start time) and the fallback without
-// a link are not re-checked. Costs, accepted: an unrelated process handed that pid between the judgement and this
-// look keeps the lock LOCKED for as long as it lives (as one handed it before the judgement already did); on Windows a
-// pin another program holds without delete sharing is left when its unlink fails — never thrown. It is then a
-// reclaim name left like any other, and waiters treat it as they treat those (#347): what they do with it once the
-// owner has let go — back off, remove it, fail on a refused removal — is main's, unchanged here. Otherwise the reclaim
-// takes main's steps (`rmdirReclaimed`), their errors and waits included, though the owner's pid file is still there:
-// the pid file left in place can be pinned by another reclaimer meanwhile; a sweep refused while the owner holds its
-// lock — its listing or an unlink: a Windows sharing violation, a permission, an I/O error — is thrown (main throws it
-// for a dead owner's lock in the same state); its sweep by name can, as main's (#347), remove the pin of a new
-// reclaimer handed a dead one's pid and suffix (#388); and on Windows the owner's pid file pending deletion is waited
-// for (#265 A) where main's unlink of it would fail EPERM at once.
+// owner's pid file makes fail (LOCKED this round) and which removes the directory of an owner that let go meanwhile, as
+// on main. An empty or malformed record keeps the age verdict already made (the 6 s rule); the lifetime lock (whose
+// record carries a start time) and the fallback without a link are not re-checked. Costs, accepted: an unrelated
+// process handed that pid between the judgement and this look keeps the lock LOCKED for as long as it lives (as one
+// handed it before the judgement already did); a pin whose unlink fails and fails again at the best-effort cleanup (as
+// a throw's pin is cleaned up) is left, never thrown — on Windows one another program holds without delete sharing,
+// anywhere one refused twice. It is then a reclaim name left like any other, and waiters treat it as they treat those
+// (#347): what they do with it once the owner has let go — back off, remove it, fail on a refused removal — is main's,
+// unchanged here. Otherwise the reclaim takes main's steps (`rmdirReclaimed`), their errors and waits included, though
+// the owner's pid file is still there: the pid file left in place can be pinned by another reclaimer meanwhile; the
+// sweep runs while the owner holds its lock (the first rmdir meets its pid file), and a refused sweep — its listing or
+// an unlink: a Windows sharing violation, a permission, an I/O error — or a later rmdir failing another way is thrown,
+// as main throws those when it reaches them; its sweep by name can, as main's (#347), remove the pin of a new reclaimer
+// handed a dead one's pid and suffix (#388); and on Windows the owner's pid file pending deletion is waited for (#265
+// A) where main's unlink of it would fail EPERM at once.
 //
 // Returns true when the reclaim is to go on to its rmdir (`rmdirReclaimed`, whose non-recursive rmdir then decides):
 // the pid file judged stale was unlinked (or there was none) — for either caller — or, for the short mutex only (the
@@ -571,9 +572,10 @@ function detachStalePidFile(dir, expected, hooks, recheck) {
         // The pid is alive: a live owner's lock. Its pid file is not unlinked; the pin goes, and the reclaim goes on to
         // its rmdir (true), which decides: it is not recursive, so the live owner's pid file, while there, keeps it from
         // removing anything (ENOTEMPTY: LOCKED this round), and an owner that let go meanwhile — whose own rmdir met
-        // this pin — leaves a directory it removes, as on main. A pin that cannot be unlinked is left (an accepted
-        // cost): the reclaim backs off without trying anything else.
-        try { dropAside(); } catch { return false; }
+        // this pin — leaves a directory it removes, as on main. A pin whose unlink fails is tried once more by the
+        // best-effort cleanup below, as a throw's pin is; one that still cannot be unlinked is left (an accepted cost).
+        // Either way the reclaim backs off without trying anything else.
+        try { dropAside(); } catch { pinned = true; return false; }
         return true;
       }
     }

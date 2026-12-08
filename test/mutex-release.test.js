@@ -1233,9 +1233,11 @@ test('#385: every waiting wrapper ends at the monotonic cap with its wall clock 
 });
 
 // #385: with no hooks.monotonic the cap is on the process's own monotonic clock. A wall clock set back an hour within
-// the first round of an acquire that tries once leaves its deadline ahead; the real monotonic time already spent ends
-// it at once, without a wait.
-test('#385: by default the cap is on the real monotonic clock: a wall clock set back does not make a single try wait', async (t) => {
+// the first round leaves the deadline ahead; the real time that round took — more than the whole budget, spent by
+// blocking this thread — ends the acquire there, without a wait. A clock that stands still, runs slow, or follows the
+// wall clock would wait. The engine is a fresh copy loaded once the wall clock is the test's, so that a clock the
+// engine took at load (`Date.now` itself) is the test's too.
+test('#385: by default the cap is on the real monotonic clock: a wall clock set back does not stretch a budget already spent', async (t) => {
   const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
   t.after(() => { sleeper.kill(); });
   const root = createOwnedTempDir('holdem-mutex-clock');
@@ -1244,13 +1246,20 @@ test('#385: by default the cap is on the real monotonic clock: a wall clock set 
   const realNow = Date.now;
   let back = 0, waits = 0;
   const now = t.mock.method(Date, 'now', () => realNow() - back);
+  const BUDGET_MS = 40, SPENT_MS = 120;
   const hooks = {
-    judgeRead: (at) => { if (at === 'present') back = HOUR; },
+    judgeRead: (at) => {
+      if (at !== 'present' || back !== 0) return;
+      back = HOUR;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, SPENT_MS);
+    },
     sleep: () => { waits += 1; throw new Error('waited'); },
   };
   let outcome;
   try {
-    outcome = await withNamedLock(root, NAME, () => 'entered', { hooks, timeoutMs: 0 }).then(() => 'entered', (error) => error.code ?? error.message);
+    const engine = await import(`${STATE_HREF}?clock=${randomUUID()}`);
+    outcome = await engine.withNamedLock(root, NAME, () => 'entered', { hooks, timeoutMs: BUDGET_MS })
+      .then(() => 'entered', (error) => error.code ?? error.message);
   } finally { now.mock.restore(); }
   assert.deepEqual([outcome, waits, back, fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8')], ['LOCKED', 0, HOUR, String(sleeper.pid)]);
 });
@@ -1371,9 +1380,10 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
 // the reclaim backs off (LOCKED), the lock the owner's; an owner that let go while the pin was in place met it at its
 // own rmdir, and its directory goes in the same round, as on main — with a dead reclaimer's pin swept first, as main's
 // rmdir does, and a live reclaimer's left. The pid is dead when judged and alive only once the pin is in place
-// (afterLink); the look happens with the pin there. A pin whose unlink is refused (Windows: another program holds the
-// file without delete sharing) is left, the directory is not even tried, and the reclaim backs off: LOCKED, never that
-// errno.
+// (afterLink); the look happens with the pin there. A pin whose unlink is refused is tried once more by the
+// best-effort cleanup, as a throw's pin is; refused again (Windows: another program holds the file without delete
+// sharing), it is left. The directory is not tried, and the reclaim backs off: LOCKED, never that errno, whichever it
+// is. Refused only once, the pin goes, and the owner's later release leaves nothing for a waiter to wait on.
 test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never unlinks that pid file: it unpins and lets its rmdir decide', async (t) => {
   const listing = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : null);
   const record = (dir) => { try { return fs.readFileSync(path.join(dir, 'pid'), 'utf8'); } catch (error) { return error.code; } };
@@ -1391,11 +1401,13 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   // release after the critical section is not compared), the owner's separately; an entered attempt says whose pid
   // the lock held inside it.
   // `byProcessTable`: no hooks.alive — the engine's own look at the process table (`process.kill(pid, 0)`) is what
-  // answers, the owner's pid running only once the pin is in place.
-  const attempt = async (root, alive, { refusePin = false, release = false, byProcessTable = false } = {}) => {
+  // answers, the owner's pid running only once the pin is in place: 'running' (the signal is allowed) or 'EPERM' (the
+  // pid exists but this process may not signal it). `refusePin`: the unlink of this reclaim's pin fails with `code`,
+  // `times` times (every time if not given).
+  const attempt = async (root, alive, { refusePin = null, release = false, byProcessTable = null } = {}) => {
     const dir = path.join(root, NAME);
     const asked = [], touched = [], owner = [];
-    let linked = false, owning = false, atEntry = null;
+    let linked = false, owning = false, atEntry = null, refusals = 0;
     const seen = (step) => (owning ? owner : touched).push(step);
     const rmdir = t.mock.method(fs, 'rmdirSync', function rmdirSeen(file, ...rest) {
       if (path.resolve(String(file)) !== path.resolve(dir)) return realRmdir.call(this, file, ...rest);
@@ -1410,7 +1422,11 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
       if (path.dirname(path.resolve(String(file))) === path.resolve(dir)) {
         if (name === 'pid') seen('unlink pid');
         else if (ownPin.test(name)) {
-          if (refusePin) { seen('pin refused'); throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); }
+          if (refusePin && refusals < (refusePin.times ?? Infinity)) {
+            refusals += 1;
+            seen('pin refused');
+            throw Object.assign(new Error(`${refusePin.code}: unlink refused`), { code: refusePin.code });
+          }
           seen('unpin');
         } else if (otherPin.test(name)) seen(`sweep ${otherPin.exec(name)[1]}`);
       }
@@ -1420,7 +1436,10 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     const kill = byProcessTable ? t.mock.method(process, 'kill', function killSeen(pid, signal, ...rest) {
       if (pid !== DEAD_PID || signal !== 0) return realKill.call(this, pid, signal, ...rest);
       if (linked) asked.push([pid, linked, listing(dir).length]);
-      if (alive && linked) return true;
+      if (alive && linked) {
+        if (byProcessTable === 'EPERM') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' });
+        return true;
+      }
       throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill' });
     }) : null;
     const hooks = byProcessTable ? { afterLink: () => { linked = true; } } : {
@@ -1472,17 +1491,20 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     assert.deepEqual([backedOff, left, installer, absent(dir)],
       [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)], String(process.pid), true]);
   });
-  // The same with no hooks.alive: the reclaim looks at the process table itself.
-  await t.test('the owner keeps its lock, its pid running in the process table', async () => {
-    const root = createOwnedTempDir('holdem-mutex-recheck');
-    deadLock(root);
-    const dir = path.join(root, NAME);
-    const backedOff = await attempt(root, true, { byProcessTable: true });
-    const left = [listing(dir), record(dir)];
-    if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
-    if (!absent(dir)) fs.rmdirSync(dir);
-    assert.deepEqual([backedOff, left], [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)]]);
-  });
+  // The same with no hooks.alive: the reclaim looks at the process table itself — a pid it may not signal (EPERM)
+  // exists, and is alive as much as one it may.
+  for (const [answer, name] of [['running', 'its pid running in the process table'], ['EPERM', 'its pid there but not this process\'s to signal']]) {
+    await t.test(`the owner keeps its lock, ${name}`, async () => {
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      const dir = path.join(root, NAME);
+      const backedOff = await attempt(root, true, { byProcessTable: answer });
+      const left = [listing(dir), record(dir)];
+      if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
+      if (!absent(dir)) fs.rmdirSync(dir);
+      assert.deepEqual([backedOff, left], [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)]]);
+    });
+  }
   // Or another reclaimer finds the owner dead after all, and takes the lock as main does.
   await t.test('another reclaimer finds the owner dead after all', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
@@ -1492,17 +1514,40 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     assert.deepEqual([first, then, absent(path.join(root, NAME))],
       [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [entered, looked, ['unlink pid', 'unpin', 'rmdir'], []], true]);
   });
-  // (다) A pin whose unlink is refused is left, the directory is not tried, and the reclaim backs off all the same.
-  await t.test('a refused unpin', async () => {
+  // (다) A pin whose unlink is refused, and refused again at the cleanup, is left; the directory is not tried, and the
+  // reclaim backs off all the same, whatever the errno.
+  for (const code of ['EBUSY', 'EPERM', 'EIO']) {
+    await t.test(`a refused unpin (${code})`, async () => {
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      const dir = path.join(root, NAME);
+      const kept = await attempt(root, true, { refusePin: { code } });
+      const names = listing(dir) ?? [];
+      const keptRecord = record(dir);
+      for (const name of names) if (ownPin.test(name)) fs.unlinkSync(path.join(dir, name));
+      assert.deepEqual([kept, names.length, names.filter((name) => ownPin.test(name)).length, keptRecord],
+        [['failed LOCKED', looked, ['pin refused', 'pin refused'], []], 2, 1, String(DEAD_PID)]);
+    });
+  }
+  // An unpin refused only once (a passing I/O error): the cleanup's second try removes the pin, the reclaim backs off,
+  // and once the owner lets go — its rmdir meeting no pin — a waiter enters while this reclaimer (this process) lives.
+  await t.test('an unpin refused once', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
     const dir = path.join(root, NAME);
-    const kept = await attempt(root, true, { refusePin: true });
-    const names = listing(dir) ?? [];
-    const keptRecord = record(dir);
-    for (const name of names) if (ownPin.test(name)) fs.unlinkSync(path.join(dir, name));
-    assert.deepEqual([kept, names.length, names.filter((name) => ownPin.test(name)).length, keptRecord],
-      [['failed LOCKED', looked, ['pin refused'], []], 2, 1, String(DEAD_PID)]);
+    const backedOff = await attempt(root, true, { refusePin: { code: 'EIO', times: 1 } });
+    const left = listing(dir);
+    let ownerLetGo;
+    try {
+      fs.unlinkSync(path.join(dir, 'pid'));
+      fs.rmdirSync(dir);
+      ownerLetGo = 'removed';
+    } catch (error) { ownerLetGo = error.code; }
+    const waiter = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
+    for (const name of listing(dir) ?? []) fs.unlinkSync(path.join(dir, name));
+    if (!absent(dir)) fs.rmdirSync(dir);
+    assert.deepEqual([backedOff, left, ownerLetGo, waiter],
+      [['failed LOCKED', looked, ['pin refused', 'unpin'], []], ['pid'], 'removed', String(process.pid)]);
   });
   // (라) Another reclaimer — its own pid, not the owner's — pinned the same record and died: once the owner lets go,
   // this reclaim's rmdir meets that dead reclaimer's pin, sweeps it, and the directory goes in the same round — this
