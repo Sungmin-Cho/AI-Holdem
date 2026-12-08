@@ -37,7 +37,8 @@
 //   Y           that answer arriving
 //   H           path 3: a hint-clear's read before the first disconnect, once for each hint-clear the
 //               relay emitted: on accepting the fold, and on each 200 ok to a press
-//   Q           the 2.5 s poll's read, in a waiting phase, before the first disconnect
+//   Q           the 2.5 s poll's read, in a phase app.js's poll reads again in (taken from that line
+//               of app.js), before the first disconnect
 //   D           the stream failing (the relay closes); a second time only while a POST or a read is
 //               pending
 // Stage 2, the resume:
@@ -68,7 +69,7 @@
 //               table renders it, and the controller observes it, only if newer than the view on
 //               screen), or a hint-clear (a read only if the view on screen is D0's). The view on screen
 //               is the one app.js rendered last, which connect() does not change.
-//   Q           the 2.5 s poll's read, in a waiting phase, once booted
+//   Q           the 2.5 s poll's read, in a phase app.js's poll reads again in, once booted
 // Both stages:
 //   R<i>:<snapshot>/<status>  read i settling. The snapshot, then the action status, each answer what
 //               the relay held at some moment while the read was pending, the status no earlier than
@@ -91,8 +92,18 @@
 // no request, idle, input enabled, no notice, and a fold sends a new request for the next decision.
 // Liveness: from every state reached, some ordering still ends there; a state that only cycles (a poll
 // that keeps reading the same answer) fails.
+import fs from 'node:fs';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createActionController } from '../../server/public/action-controller.js';
+
+// The phases in which app.js's 2.5 s poll reads again (app.js:2495), read from that line itself, so Q
+// follows the code it models.
+function pollPhases() {
+  const source = fs.readFileSync(new URL('../../server/public/app.js', import.meta.url), 'utf8');
+  const line = source.match(/if \(booted && actionController && (\[[^\]]*\])\.includes\(actionController\.state\.phase\)\) void actionController\.reconcile\(\);/);
+  if (!line) throw new Error('server/public/app.js no longer has the 2.5 s poll this sweep models');
+  return new Set(JSON.parse(line[1].replaceAll("'", '"')));
+}
 
 // The fold's decision: `legal` in test/table-ux.test.js.
 const legal = { decisionId: 'd-1-preflop-1', potTotal: 150, callAmount: 50, minRaiseTo: 100, maxRaiseTo: 1000, canRaise: true };
@@ -147,7 +158,7 @@ export async function exploreFoldResume(path) {
     timeout:new Error('TIMEOUT'),stale:{ok:false,code:'STALE_DECISION'},refused:{ok:false,code:'RELAY_UNAVAILABLE'}};
   const answer=(post,name)=>RESULT[name] instanceof Error?post.reject(RESULT[name]):post.resolve(RESULT[name]);
   const RANK={accepted:1,delivered:2};
-  const POLLED=new Set(['unknown','unreceived','accepted','delivered','consumed','paused']);
+  const POLLED=pollPhases();
   // What one read can see: the relay's world at some moment while it was pending, as a label:
   // <decision>[:<receipt on D0>][+paused]. parseSeen reads it back.
   const seenAs=(world)=>world.relay==='down'?'fail'
