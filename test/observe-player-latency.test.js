@@ -212,11 +212,12 @@ async function relay(t, handler) {
 // A watchdog well under the 300 s a stalled body once took (#374), so a hang reads as this test's own timeout.
 test('action post: a deadline bounds a silent relay and a stalled body; cancel ends it at once; redirects are not followed', { timeout: 30_000 }, async (t) => {
   // Each failure says how long the call took and how it ended, so a slow platform run (#374) can be told apart at a glance.
-  // The clock starts before the call, so the request's synchronous setup counts too.
+  // The clock starts before the call, so the request's synchronous setup counts too. It is monotonic, so a wall-clock
+  // correction cannot move a deadline.
   const timed = async (send) => {
-    const started = Date.now();
+    const started = performance.now();
     const error = await send().then(() => null, (failure) => failure);
-    const elapsedMs = Date.now() - started;
+    const elapsedMs = Math.round(performance.now() - started);
     return { error, elapsedMs, note: `${error ? `${error.name}: ${error.message}` : 'resolved'} after ${elapsedMs} ms` };
   };
   const silent = await relay(t, () => {});
@@ -225,15 +226,28 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
   assert.equal(ended.error?.name, 'TimeoutError', `a silent relay is refused at the deadline (${ended.note})`);
   assert.ok(ended.elapsedMs < 1500, `bounded by the request deadline (${ended.note})`);
   const stalled = await relay(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"ok":'); });
-  // Real fetch, timed at the headers: the message says which stage the deadline met (the body read is meant).
+  // Real fetch, timed at the headers, and the real response's text() wrapped so the case is judged only once the body
+  // read was entered: a deadline that met the request instead would pass it by another route. The deadline leaves a
+  // slow runner time to reach the body; what it rules out is the 300 s a stalled body once took.
   let headersMs = null;
+  let bodyReadMs = null;
   let startedAt = null;
-  const seeHeaders = async (...args) => { const response = await fetch(...args); headersMs = Date.now() - startedAt; return response; };
-  const stalledPost = createActionPost({ fetchImpl: seeHeaders, requestTimeoutMs: 150 });
-  ended = await timed(() => { startedAt = Date.now(); return stalledPost({ port: stalled.port, sessionToken: 'tok' }, '{}'); });
+  const seeBodyRead = async (...args) => {
+    const response = await fetch(...args);
+    headersMs = Math.round(performance.now() - startedAt);
+    const readText = response.text.bind(response);
+    response.text = () => { bodyReadMs = Math.round(performance.now() - startedAt); return readText(); };
+    return response;
+  };
+  const stalledDeadlineMs = 3_000;
+  const stalledPost = createActionPost({ fetchImpl: seeBodyRead, requestTimeoutMs: stalledDeadlineMs });
+  ended = await timed(() => { startedAt = performance.now(); return stalledPost({ port: stalled.port, sessionToken: 'tok' }, '{}'); });
   ended.note += headersMs === null ? ', no headers' : `, headers after ${headersMs} ms`;
+  ended.note += bodyReadMs === null ? ', body never read' : `, body read from ${bodyReadMs} ms`;
+  assert.ok(bodyReadMs !== null, `the stalled body's read was entered (${ended.note})`);
   assert.equal(ended.error?.name, 'TimeoutError', `a stalled body is refused at the deadline (${ended.note})`);
-  assert.ok(ended.elapsedMs < 1500, `the body read shares the deadline (${ended.note})`);
+  assert.ok(ended.elapsedMs >= stalledDeadlineMs - 1 && ended.elapsedMs < stalledDeadlineMs + 2_000,
+    `the body read shares the deadline (${ended.note})`);
   const cancel = new AbortController();
   const stopTimer = setTimeout(() => cancel.abort(), 50);
   try {
