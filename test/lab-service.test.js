@@ -1813,6 +1813,7 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     ['judging EPERM', 'win32', 'judge', 'EPERM', 'LOCKED'],
     // The record opens, and its read is refused (a byte-range lock).
     ['judging EBUSY at the read', 'win32', 'judge-read', 'EBUSY', 'LOCKED'],
+    ['judging EPERM at the read', 'win32', 'judge-read', 'EPERM', 'LOCKED'],
     // The very first judging read, the lookup of the lock's directory (a stat): deferred and thrown as any other.
     ['the first lookup EPERM', 'win32', 'present', 'EPERM', 'LOCKED'],
     ['the first lookup EBUSY', 'win32', 'present', 'EBUSY', 'LOCKED'],
@@ -1949,6 +1950,19 @@ test('#384: a lab request whose retry meets a reclaim step that fails ends with 
   const lost = collector();
   assert.equal(await codeOf(failing.spot(RIVER, lost.send)), 'LAB_RECORD_FAILED');
   assert.deepEqual([mixedTries, lost.sent.length, ledgerRows(mixed).length, recent(mixed).length], [2, 0, 0, 0]);
+  // The poll on the same schedule: the reclaim step's EPERM leaves the gate as its error (the gate route's 500 ERROR),
+  // not "ask again".
+  const polled = createOwnedTempDir('lab-service');
+  fs.mkdirSync(training(polled, 'drill.lock.d'), { recursive: true });
+  fs.writeFileSync(path.join(training(polled, 'drill.lock.d'), 'pid'), '4194300');
+  let polledJudged = 0, polledTries = 0;
+  const pollThenFails = { platform: 'win32',
+    judgeRead: (stage) => { if (stage === 'decided' && ++polledJudged === 1) throw Object.assign(new Error('refused (EBUSY)'), { code: 'EBUSY', syscall: 'open' }); },
+    beforeRmdir: () => { throw Object.assign(new Error('refused (EPERM)'), { code: 'EPERM', syscall: 'rmdir' }); } };
+  const { service: polling } = lab(t, { store: polled, gate: (dir, options) => { polledTries += 1; return labGate(dir, { ...options, lockHooks: pollThenFails }); },
+    limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 10 } });
+  const answer = await polling.gate().then((value) => value, (error) => `${error.code} ${error.syscall}`);
+  assert.deepEqual([answer, polledTries], ['EPERM rmdir', 2]);
 });
 
 // #384: a reclaim that leaves the lock's directory (its rmdir meets a name that is not the lock's) is the engine's

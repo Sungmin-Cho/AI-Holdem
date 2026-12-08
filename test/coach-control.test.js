@@ -228,10 +228,10 @@ test('Gate A: publisher termination 미확인은 FINALIZATION_ABORTED이고 miss
   assert.deepEqual(completeness.missing, [1]);
 });
 
-// #384: the lock holder check can fail to read the publish lock's pid file (EIO, too many open files, a sharing
-// violation outside Windows — on Windows one that outlasts its wait answers held instead, the lock_held abort). Its
-// throw is the designed abort, as the locked steps around it are — not an internal error the game loop rethrows — and
-// nothing is sealed.
+// #384: the lock holder check can fail to read the publish lock's pid file (EIO, too many open files, access denied,
+// a sharing violation outside Windows — on Windows one that outlasts its wait answers held instead, the lock_held
+// abort). Its throw is the designed abort, as the locked steps around it are — not an internal error the game loop
+// rethrows — and nothing is sealed.
 test('#384: a lock holder check that throws aborts the cutoff as designed (FINALIZATION_ABORTED, reason the error code), sealing nothing', async (t) => {
   // Whatever the check throws: an I/O error, too many open files, a sharing violation outside Windows, an error with no
   // code (its message is the reason).
@@ -244,6 +244,7 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
     ['EIO', 'EIO', () => fsError('EIO', -5, 'i/o error')],
     ['EMFILE', 'EMFILE', () => fsError('EMFILE', -24, 'too many open files')],
     ['EBUSY', 'EBUSY', () => fsError('EBUSY', -16, 'resource busy or locked')],
+    ['EACCES', 'EACCES', () => fsError('EACCES', -13, 'permission denied')],
     ['a code whose message does not name it', 'EMFILE', () => Object.assign(new Error('cannot open the lock record'),
       { code: 'EMFILE', errno: -24, syscall: 'open', path: '/store/publish.lock.d/pid' })],
     ['no code', 'the check failed', () => new Error('the check failed')],

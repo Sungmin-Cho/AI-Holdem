@@ -1383,6 +1383,7 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['the budget spent', 1_000_000, BUDGET_MS, ['LOCKED', 0]],
     ['one millisecond short of it', 1_000_000, BUDGET_MS - 1, ['waited', 1]],
     ['half a millisecond short of it, on a clock read in fractions', 1_000_000.75, BUDGET_MS - 0.5, ['waited', 1]],
+    ['half a millisecond short of it, from a quarter of a millisecond', 1_000_000.25, BUDGET_MS - 0.5, ['waited', 1]],
   ];
   for (const [label, start, spent, expected] of rows) {
     await t.test(label, async (t) => {

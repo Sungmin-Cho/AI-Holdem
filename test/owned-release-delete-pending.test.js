@@ -963,7 +963,7 @@ test('#306: hasLiveLockHolder retries only a Windows EPERM read of the pid file,
 // #384: a program that holds the pid file without sharing reads (a scanner, a backup tool) makes the read fail EBUSY on
 // Windows until it lets go. That says nothing about the lock's owner: the read is tried again within the same bound,
 // and a pid file still unreadable at the end is reported held.
-test('#384: hasLiveLockHolder reads a Windows sharing violation again within its bound, and answers held if it lasts', () => {
+test('#384: hasLiveLockHolder reads a Windows sharing violation again within its bound, and answers held if it lasts', (t) => {
   const gameDir = createOwnedTempDir('holdem-384-holder-busy');
   const busy = Object.assign(new Error('EBUSY'), { code: 'EBUSY', syscall: 'open' });
   let clock = 0;
@@ -1007,11 +1007,34 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
     assert.throws(() => hasLiveLockHolder(gameDir, { platform, readFile: posix, sleep, now }), (error) => error === busy, platform);
     assert.equal(posix.calls.n, 1, platform);
   }
+  // The production default, no option passed: the platform is Windows (`process.platform`, stood in for), the reader is
+  // the real `fs.readFileSync` (seen from outside), the clock and the wait are the real ones. Refused twice, then the
+  // dead pid is read: read again, not thrown, and judged.
+  {
+    const pidPath = path.join(gameDir, LOCK_NAME, 'pid');
+    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+    fs.writeFileSync(pidPath, '4194300\n');
+    const realRead = fs.readFileSync;
+    const codes = [];
+    const readSeen = t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
+      if (path.resolve(String(file)) === path.resolve(pidPath) && codes.length < 2) { codes.push('EBUSY'); throw busy; }
+      return realRead.call(this, file, ...rest);
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    let held;
+    try { held = hasLiveLockHolder(gameDir); } catch (error) { held = `threw ${error.code ?? error.message}`; } finally {
+      Object.defineProperty(process, 'platform', platform);
+      readSeen.mock.restore();
+    }
+    assert.deepEqual([held, codes], [false, ['EBUSY', 'EBUSY']], 'the default path');
+  }
 });
 
 // #384 on Windows, for real: PowerShell holds the pid file of a lock whose owner is dead without sharing anything. The
-// reader's own read meets the refusal first (`readFile` only watches the real read: on the first EBUSY it tells the
-// holder to let go, 300 ms on); it is read again (not thrown), and once let go reads the dead pid (no holder). A pause
+// reader, called with no option as production calls it, meets the refusal first (its real `fs.readFileSync` is watched
+// from outside: on the first EBUSY the watcher tells the holder to let go, 300 ms on); it is read again (not thrown), and
+// once let go reads the dead pid (no holder). A pause
 // past the bound instead answers held — the fail-closed answer — after the whole bound, never at once.
 test('#384 Windows: hasLiveLockHolder waits for a program holding the pid file without sharing, then judges the pid', async (t) => {
   if (!WIN32) { t.skip('Windows sharing modes'); return; }
@@ -1022,18 +1045,21 @@ test('#384 Windows: hasLiveLockHolder waits for a program holding the pid file w
   const holder = holdWithoutSharing(pidFile, { goFile: path.join(createOwnedTempDir('holdem-384-holder-go'), 'go'), holdMs: 300 });
   try {
     await holder.held;
-    const codes = []; // each read: its refusal's code, or 'read'
-    const readFile = (file, encoding) => {
-      try { const text = fs.readFileSync(file, encoding); codes.push('read'); return text; } catch (error) {
+    const codes = []; // each read of the pid file: its refusal's code, or 'read'
+    // No option passed, as production calls it: the real `fs.readFileSync` is only watched from outside.
+    const realRead = fs.readFileSync;
+    const readSeen = t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
+      if (path.resolve(String(file)) !== path.resolve(pidFile)) return realRead.call(this, file, ...rest);
+      try { const text = realRead.call(this, file, ...rest); codes.push('read'); return text; } catch (error) {
         codes.push(error.code);
         if (error.code === 'EBUSY' && codes.length === 1) holder.go();
         throw error;
       }
-    };
+    });
     assert.equal(failureCode(() => process.kill(4194300, 0)), 'ESRCH', 'the dead pid is dead here');
     const started = performance.now();
     let held;
-    try { held = hasLiveLockHolder(gameDir, { readFile }); } catch (error) { held = `threw ${error.code ?? error.message}`; }
+    try { held = hasLiveLockHolder(gameDir); } catch (error) { held = `threw ${error.code ?? error.message}`; } finally { readSeen.mock.restore(); }
     const elapsed = performance.now() - started;
     t.diagnostic(`node ${process.versions.node}: ${held} after ${Math.round(elapsed)} ms, reads ${codes.join(',')}; holder ${holder.output()}`);
     // The premise: the reader's first read was refused with EBUSY while the program held the file. Then the holder let
@@ -1456,12 +1482,14 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 }
 
 // #384: the same reading with a real service, on every platform: the client's request to attach its parent is
-// answered in its place where a case needs it (the service itself is real and running). All eleven outcomes are
-// compared at once.
+// answered in its place where a case needs it (the service itself is real and running). All the outcomes are compared
+// at once.
 // - A parsed refusal other than the explicit mismatch ends the attach at once: one request, the parent's lock not
 //   read again after the answer, the answer's status and code in the failure (the RED) — a 200 with a JSON null body
 //   too (main read the parent again), a code that is no string (one whose `toString` is null: printed as `none`,
-//   never converted), and the mismatch code under a status other than 409.
+//   never converted), the mismatch code under a status other than 409, and each refusal the classification names — a
+//   401, a 409 LOCKED, a 200 with `ok: false`, a 202 with `ok: true`. The explicit mismatch (409
+//   PARENT_IDENTITY_MISMATCH) ends it the same way, as a mismatch.
 // - The rest is main's (#256) and pinned here as controls: a request that times out (the shared budget not spent) or
 //   is answered with a body that does not parse ends after one request and one read of the parent; one lost to
 //   `fetch failed` is sent again after the parent is read again (between the two requests), and ends a study failure
@@ -1503,6 +1531,11 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     await attach({ answer: once(json(500, { ok: false, code: { toString: null } })), detail: [/status=500/, /code=none/] }),
     await attach({ answer: once(json(500, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })),
       detail: [/status=500/, /code=PARENT_IDENTITY_MISMATCH/] }),
+    await attach({ answer: once(json(401, { ok: false, code: 'UNAUTHORIZED' })), detail: [/status=401/, /code=UNAUTHORIZED/] }),
+    await attach({ answer: once(json(409, { ok: false, code: 'LOCKED' })), detail: [/status=409/, /code=LOCKED/] }),
+    await attach({ answer: once(json(200, { ok: false })), detail: [/status=200/] }),
+    await attach({ answer: once(json(202, { ok: true })), detail: [/status=202/] }),
+    await attach({ answer: once(json(409, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })) }),
     await attach({ answer: once(() => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))) }),
     await attach({ answer: once(json(503)) }),
     await attach({ answer: once(json(200, null)) }),
@@ -1524,6 +1557,13 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    // 401, 409 LOCKED, 200 without `ok: true`, 202: refusals, final.
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    // The explicit mismatch.
+    ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     // A 200 whose body is JSON null is a parsed answer, final as any other refusal (main read the parent again).
@@ -1568,6 +1608,25 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
       throw refusal;
     }, 600_000, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
     assert.deepEqual([outcome === refusal, begun], [true, [0, 500, 1000, 1500, 2000, 2500, 3000, 3500, 4000]], refusal?.fsCode);
+  }
+  // The bound to the millisecond: the first read is refused at 1,000 ms, which fixes the bound at 5,000 ms. A read
+  // begun at 4,999 ms runs and its value stands; one that would begin at 5,000 ms is never begun, and the refusal before
+  // it is thrown. `EBUSY` and `EPERM` alike.
+  for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
+    for (const [second, expected] of [[3999, [0, 1000, 4999]], [4000, [0, 1000]]]) {
+      let at = 0, refusal = null;
+      const begun = [];
+      const takes = [1000, second];
+      const outcome = await withPlatformDeadline(600_000, () => readSettled(() => {
+        begun.push(at);
+        if (begun.length > takes.length) return 'read';
+        at += takes[begun.length - 1];
+        refusal = make();
+        throw refusal;
+      }, 600_000, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
+      const result = begun.length > takes.length ? outcome : outcome === refusal;
+      assert.deepEqual([result, begun], [expected.length === 3 ? 'read' : true, expected], `${refusal?.fsCode} ${second}`);
+    }
   }
   calls = 0;
   let thrown = null;
