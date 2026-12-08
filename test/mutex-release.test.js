@@ -657,8 +657,9 @@ test('#368: only a Windows sharing violation or pending deletion is judged again
     deadLock(root);
     const read = refusedRead('decided', Infinity, code);
     const started = performance.now();
+    // The very error the read threw, not another one with the same code (#384).
     await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks: { platform, judgeRead: read.judgeRead }, timeoutMs: 3000 }),
-      { code }, `${platform} ${code}`);
+      (error) => { assert.strictEqual(error, read.last, `${platform} ${code}: not the error the read threw`); return true; }, `${platform} ${code}`);
     assert.equal(read.refused, 1, `${platform} ${code}`);
     assert.ok(performance.now() - started < 1000, `${platform} ${code} waited`);
   }
