@@ -403,6 +403,33 @@ test('#383: a fold refused while the loop failed is retried after resume with it
   assert.equal(f.sent.length,2);assert.deepEqual(f.sent[1],refused);
   assert.deepEqual({phase:f.controller.state.phase,notice:f.controller.state.notice},{phase:'accepted',notice:null});
 });
+// #383 path 1 in the browser's order: the dying relay closes the event stream while the fold's
+// POST is still pending, so the table disconnects before the refusal arrives. The request is
+// still the table's: the refusal is shown on it, the retry stays on offer, and after resume the
+// retry resends it.
+test('#383: a fold whose POST is pending when the table disconnects keeps its request through the refusal and resume',async()=>{
+  let answer=null;let held=true;
+  const f=fixture({post:()=>held?new Promise((resolve)=>{answer=resolve;}):{ok:true}});await f.controller.connect(f.snapshot);
+  f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
+  const sending=f.controller.send('fold');
+  // The controller starts the POST a microtask later (its bounded race); waiting on microtasks
+  // alone lets no timer run, so the request's own timeout cannot fire meanwhile.
+  for(let turns=0;answer===null&&turns<20;turns+=1)await Promise.resolve();
+  const [pending]=f.sent;
+  assert.ok(answer!==null&&pending!==undefined,'the POST has gone out');
+  assert.equal(f.controller.state.phase,'sending','the POST waits for its answer');
+  f.controller.disconnect();
+  answer({ok:false,code:'GAME_PAUSED'});await sending;
+  assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry,disabled:f.controller.state.disabled,requestId:f.controller.state.requestId,notice:f.controller.state.notice},
+    {phase:'unknown',canRetry:true,disabled:true,requestId:pending.requestId,notice:{code:'GAME_PAUSED'}});
+  // Resume: the same decision is open again and the relay has no receipt for it.
+  f.setStatus({ok:true,decisionId:legal.decisionId,requestId:null,phase:'unreceived'});
+  await f.controller.connect(f.snapshot);
+  assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry,disabled:f.controller.state.disabled},{phase:'unreceived',canRetry:true,disabled:true});
+  held=false;await f.controller.retry();
+  assert.equal(f.sent.length,2);assert.deepEqual(f.sent[1],pending);
+  assert.deepEqual({phase:f.controller.state.phase,notice:f.controller.state.notice},{phase:'accepted',notice:null});
+});
 // #383 path 3: the relay accepted the fold but the response was lost while the loop failed. The
 // resumed loop applies that fold, so the retry the table offered meanwhile is answered
 // STALE_DECISION. The controller is then idle on the old view: its decision still shows input as
