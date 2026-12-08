@@ -1358,6 +1358,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   const otherPin = /^pid\.reclaim\.(\d+)\.[0-9a-f]{8}$/;
   const realRmdir = fs.rmdirSync, realUnlink = fs.unlinkSync;
   // Another reclaimer's pin on the same pid file: a second name for it, under that reclaimer's pid.
+  const DEAD_RECLAIMER = DEAD_PID - 1;
   const pinOf = (root, reclaimer) => {
     const dir = path.join(root, NAME);
     fs.linkSync(path.join(dir, 'pid'), path.join(dir, `pid.reclaim.${reclaimer}.0badc0de`));
@@ -1459,14 +1460,16 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     assert.deepEqual([kept, names.length, names.filter((name) => ownPin.test(name)).length, keptRecord],
       [['failed LOCKED', looked, ['pin refused'], []], 2, 1, String(DEAD_PID)]);
   });
-  // (라) Another reclaimer pinned the same record and died: once the owner lets go, this reclaim's rmdir meets that
-  // dead reclaimer's pin, sweeps it, and the directory goes in the same round — this acquire enters.
+  // (라) Another reclaimer — its own pid, not the owner's — pinned the same record and died: once the owner lets go,
+  // this reclaim's rmdir meets that dead reclaimer's pin, sweeps it, and the directory goes in the same round — this
+  // acquire enters.
   await t.test('the owner lets go while a dead reclaimer\'s pin is also there', async () => {
+    assert.throws(() => process.kill(DEAD_RECLAIMER, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
-    pinOf(root, DEAD_PID);
+    pinOf(root, DEAD_RECLAIMER);
     assert.deepEqual([await attempt(root, true, { release: true }), absent(path.join(root, NAME))],
-      [[entered, [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY', `sweep ${DEAD_PID}`, 'rmdir'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
+      [[entered, [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY', `sweep ${DEAD_RECLAIMER}`, 'rmdir'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
   });
   // (마) The control: a live reclaimer's pin is not swept — the directory stays, holding only that pin, LOCKED.
   await t.test('the owner lets go while a live reclaimer\'s pin is also there', async () => {
