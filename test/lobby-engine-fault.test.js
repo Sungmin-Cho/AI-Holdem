@@ -310,7 +310,9 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //     FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below) in a game with the journey's setup (its 20 hands and
 //     strong deal among them), with `legal.stateVersion` the saved version, one up per engine command
 //     that changes the state (engine/state.js:63-64, engine/cli.js:178-189); the button, the cards and
-//     the AI seats' names are one of production's random draws;
+//     the AI seats' names are one of production's random draws. In both paths the relay commits
+//     APPLIED_VIEW, with the fold's events, when the loop applies the fold (tools/game-loop.js:8427;
+//     path 3 in the pause barrier, path 1 once its wait has taken the retry), and NEXT_VIEW after it;
 //   - snapshot bodies: built by the relay's own publicSnapshot (:984, hostSnapshot :1008), with
 //     `revision`, `view`, `hint` (null) and `viewerRole` as it derives them;
 //   - action-status bodies (:1793-1796; server/action-receipts.js:448-460): `ok`, `decisionId` (null
@@ -807,21 +809,24 @@ async function lostFold() {
 }
 
 // Path 1 in five orders of the table's reconnect (the transport's next attempt and app.js's onopen),
-// the poll's press of the retry, and the loop taking the accepted retry (the host's next decision). The
+// the poll's press of the retry, and the loop taking the accepted retry and applying it: the relay
+// commits the view with no host decision the fold leaves (tools/game-loop.js:8427, its step published
+// with the retry's receipt consumed), and the poll waits on it; then the host's next decision. The
 // gate opens when the loop resumes play, before the manager reports playing and so before the poll
 // starts; an onopen before that reads `paused: true`, and the controller, which still holds the refused
 // fold, stays 'unreceived'.
 //   - 'reconnect': the stream reconnects first, as the refused-fold run recorded (PROBE_REFUSED in the
 //     review notes); the poll presses the retry the connected table offers, before the loop waits: the
 //     relay accepts it and writes 'hint-clear', and app.js's read finds it 'accepted'; the loop then
-//     takes and applies it, and the next decision arrives on the stream.
+//     takes and applies it: the view with no host decision, then the next decision, arrive on the
+//     stream.
 //   - 'reconnect, the loop already waiting': as 'reconnect', but the loop waits (after the gate opens)
 //     before the press, so the relay hands the retry over at once and app.js's read finds it 'delivered'.
 //   - 'retry': the poll presses the retry the disconnected table offers; the stream then reconnects while
 //     the relay holds the accepted retry, so onopen connects the table with input shut; the next decision
 //     arrives on the stream.
-//   - 'retry, then the next decision': as 'retry', but the loop takes the retry before the stream
-//     reconnects, so onopen's read finds the next decision.
+//   - 'retry, then the next decision': as 'retry', but the loop takes and applies the retry, and the
+//     next decision follows, before the stream reconnects, so onopen's read finds the next decision.
 //   - 'retry refused by the 503, then the reconnect': the app server answers the retry with 503
 //     RELAY_UNAVAILABLE while the engine replaces state.json, so the relay never sees it; the
 //     controller's read finds no receipt and offers the retry again ('unreceived'). The stream then
@@ -829,25 +834,27 @@ async function lostFold() {
 //     the relay accepts it, and the next decision opens.
 async function pathOne(order) {
   const { clock, relay, app } = await refusedFold();
-  // The loop waits (taking the retry the relay accepted), then applies it: the relay commits the host's
-  // next decision and broadcasts it.
+  // The loop waits (taking the retry the relay accepted), then applies it: the relay commits the view
+  // with no host decision the fold leaves, and broadcasts it (apply). Later the relay commits the host's
+  // next decision and broadcasts it (deal).
   const wait = () => { relay.waiting = true; if (relay.receiptPhase === 'accepted') relay.receiptPhase = 'delivered'; };
-  const next = () => {
+  const apply = () => {
     assert.ok(relay.receipt, 'the retry was accepted');
-    wait(); relay.held = snapshotOf(NEXT_VIEW, 2); app.commit(relay.held); app.broadcast();
+    wait(); relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); app.broadcast();
   };
+  const deal = () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   const { steps, expected, refuse = false } = {
-    reconnect: { steps: [null, null, next], expected: ['waiting', 'open'] },
-    'reconnect, the loop already waiting': { steps: [null, null, next], expected: ['waiting', 'open'] },
-    retry: { steps: [null, null, reconnect, next], expected: ['waiting', 'waiting', 'open'] },
-    'retry, then the next decision': { steps: [null, next, reconnect], expected: ['waiting', 'open'] },
+    reconnect: { steps: [null, null, apply, deal], expected: ['waiting', 'waiting', 'open'] },
+    'reconnect, the loop already waiting': { steps: [null, null, apply, deal], expected: ['waiting', 'waiting', 'open'] },
+    retry: { steps: [null, null, reconnect, apply, deal], expected: ['waiting', 'waiting', 'waiting', 'open'] },
+    'retry, then the next decision': { steps: [null, apply, deal, reconnect], expected: ['waiting', 'waiting', 'open'] },
     'retry refused by the 503, then the reconnect': { refuse: true,
       steps: [null, async () => {
         assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, receipt: relay.receipt },
           { phase: 'unreceived', canRetry: true, receipt: null }, 'the refused retry is offered again');
         await reconnect();
-      }, null, next], expected: ['retry', 'waiting', 'open'] },
+      }, null, apply, deal], expected: ['retry', 'waiting', 'waiting', 'open'] },
   }[order];
   relay.refuseAction = refuse;
   if (order.startsWith('reconnect')) {
@@ -1086,13 +1093,14 @@ for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 
 //   W  path 3: as R, but across the loop applying the fold: onopen's read sees the fold's decision, the
 //      loop applies it, and connect()'s read meets the 503 (while no stream is attached and the fold is
 //      not applied, before G).
-//   A  path 3: the loop applies the fold; the relay commits the view with no host decision (before G).
+//   A  the loop applies the fold; the relay commits the view with no host decision. Path 3 before G (the
+//      pause barrier applies it); path 1 after T, the retry having reached the relay (the loop applies
+//      the retry it took).
 //   G  the loop resumes play: the relay's gate opens, and reads see `paused: false` (path 3 after A or W).
 //   T  path 1: the loop, its resume-entry work done, waits on the host's decision: from then the relay
 //      hands an accepted retry over at once, and one it accepted before is taken now ('delivered')
 //      (after G).
-//   N  the relay commits the host's next decision (after G; path 3 after A; path 1 after T, the retry
-//      having reached the relay).
+//   N  the relay commits the host's next decision (after G and A).
 //   D  the relay broadcasts the next committed publication to the attached stream (one the attach did
 //      not already send).
 //   P  the relay's answer to the poll's retry reaches the table. In a run with P the relay takes the retry
@@ -1103,12 +1111,17 @@ for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 
 // runs before the poll starts, and holds G: the manager reports playing after the gate opens, and the
 // journey starts its poll only then; reads before G see `paused: true`. Before each
 // event there is no evaluation or one (a second in a row reads the same table, since an evaluation
-// presses at most one offered retry and that retry is answered before the next evaluation). After the
-// last event the poll goes on as pollResumedTurn runs it, and the transport reconnects on its own clock.
+// presses at most one offered retry and that retry is answered before the next evaluation). In path 1
+// the first evaluation presses the retry and every later one only reads the table, while G, T, A and N
+// move only the relay (A and N reach the table only through R, W or D) and app.js's 2.5 s poll does not
+// run before the last event (runAppOrder checks both): so a later evaluation comes only before another
+// event, since one right before G, T, A or N reads the same table as one right before the next event.
+// After the last event the poll goes on as pollResumedTurn runs it, and the transport reconnects on its
+// own clock.
 // Bounds: every read settles before the next event (the order in which a read is still pending when the
 // next decision arrives is the named 'reconnect in the 503, overtaken' case), and so does every POST but
 // the retry's in a run with P. A run with P has, after the first evaluation, an evaluation before every
-// event but P (before P there is one or none): by then the poll has pressed the one retry it presses,
+// event but P (in path 1, every one but P, G, T, A and N) (before P there is one or none): by then the poll has pressed the one retry it presses,
 // so a later evaluation only reads the table; the runs without P place those evaluations every way,
 // and the runs with P place the answer every way; the relay's
 // stream ends once (before resume); one attempt at most fails after resume (S or F: a second failure
@@ -1126,10 +1139,10 @@ function* appOrders(path) {
     if (!state.attached) next.push('R');
     if (!state.attached && !state.failed) next.push('S', 'F');
     if (path === 3 && !state.attached && !state.applied) next.push('W');
-    if (path === 3 && !state.applied) next.push('A');
+    if (!state.applied && (path === 3 || state.waiting)) next.push('A');
     if (!state.open && (path === 1 || state.applied)) next.push('G');
     if (path === 1 && state.open && !state.waiting) next.push('T');
-    if (!state.next && state.open && (path === 1 ? state.waiting : state.applied)) next.push('N');
+    if (!state.next && state.open && state.applied) next.push('N');
     if (state.queued > 0) next.push('D');
     if (!state.attached && !next.includes('R')) throw new Error('an order without a reconnect');
     if (state.attached && next.length === 0) { yield letters; return; }
@@ -1157,15 +1170,22 @@ function* appOrders(path) {
         [...letters].forEach((letter, i) => { if (mask & (1 << i)) stretches.push([]); stretches.at(-1).push(letter); });
         // The gate opens before the poll starts.
         if (!stretches[0].includes('G')) continue;
-        // Path 1: the loop takes the fold only from the retry, which an evaluation presses; no retry is
+        // Path 1: the loop applies the fold only from the retry, which an evaluation presses; no retry is
         // sent before the first evaluation.
-        if (path === 1 && stretches[0].includes('N')) continue;
+        if (path === 1 && stretches[0].includes('A')) continue;
+        // Path 1: the first evaluation presses the retry (runAppOrder checks it), and every later one
+        // only reads the table. G, T, A and N move only the relay (A and N reach the table only through
+        // R, W or D), so a later evaluation right before one of them reads the same table as one right
+        // before the next other event: it comes only before those.
+        const first = Math.log2(mask & -mask);
+        const relayOnly = (letter) => path === 1 && 'GTAN'.includes(letter);
+        if ([...letters].some((letter, i) => i > first && (mask & (1 << i)) && relayOnly(letter))) continue;
         const at = letters.indexOf('P');
         if (at >= 0) {
           if (stretches[0].includes('P')) continue;
-          // A run with P: after the first evaluation, every event but P has an evaluation before it.
-          const first = Math.log2(mask & -mask);
-          if ([...letters].some((letter, i) => i > first && i !== at && !(mask & (1 << i)))) continue;
+          // A run with P: after the first evaluation, every event but P has an evaluation before it
+          // (in path 1, every event but P that is not relay-only).
+          if ([...letters].some((letter, i) => i > first && i !== at && !(mask & (1 << i)) && !relayOnly(letter))) continue;
         }
         yield stretches;
       }
@@ -1180,13 +1200,13 @@ async function runAppOrder(path, stretches) {
     S: async () => { relay.streamRefusal = { status: 503, code: 'RELAY_UNAVAILABLE' }; await app.reconnect(); relay.streamRefusal = null; },
     F: async () => { relay.failNextRead = true; await app.reconnect(); relay.failNextRead = false; },
     W: async () => { relay.applyAfterStatus = true; await app.reconnect(); relay.applyAfterStatus = false; relay.mode = 'up'; },
-    A: () => { relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); },
+    A: () => {
+      if (path === 1) assert.ok(relay.receipt && relay.waiting, 'the loop took the retry before it applied it');
+      relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held);
+    },
     G: () => { relay.paused = false; },
     T: () => { relay.waiting = true; if (relay.receiptPhase === 'accepted') relay.receiptPhase = 'delivered'; },
-    N: () => {
-      if (path === 1) assert.ok(relay.receipt && relay.waiting, 'the loop took the retry before it applied it');
-      relay.held = snapshotOf(NEXT_VIEW, path === 1 ? 2 : 3); app.commit(relay.held);
-    },
+    N: () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); },
     D: () => app.broadcast(1),
     // A P before any retry was sent: this run repeats the run without P from here on.
     P: async () => { if (!await releaseAnswers(app, relay)) throw new RepeatedRun(); },
@@ -1194,7 +1214,12 @@ async function runAppOrder(path, stretches) {
   relay.holdAnswers = stretches.some((stretch) => stretch.includes('P'));
   const steps = stretches.map((stretch) => async () => { for (const letter of stretch) { await events[letter](); await app.settled(); } });
   try {
-    const { result } = await pollAfterResume(app, clock, steps);
+    const { answers, seen, result } = await pollAfterResume(app, clock, steps);
+    if (path === 1) {
+      assert.match(answers[0], /^retry: /, 'the first evaluation presses the retry');
+      // The poll can open the next decision before the steps are spent (a read finds it first).
+      assert.equal(seen.slice(0, steps.length).at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run before the last event');
+    }
     assert.equal(relay.held.view.legal?.decisionId, NEXT.decisionId, 'the relay holds the next decision');
     assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: app.controller.state.notice, disabled: app.controller.state.disabled, connected: app.connected() },
       { decisionId: NEXT.decisionId, notice: null, disabled: false, connected: true }, 'the poll opened only the next decision');

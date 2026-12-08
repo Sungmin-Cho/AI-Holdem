@@ -649,6 +649,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       opening (test/lobby-engine-fault.test.js)
 //   m88 app.js's onmessage drops a later hand's frames in a game with the strong deal after the first
 //       opening (test/lobby-engine-fault.test.js)
+//   m89 app.js's onmessage clears booted when a reconnected table, its controller 'accepted', receives a
+//       view with no host decision (test/lobby-engine-fault.test.js)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

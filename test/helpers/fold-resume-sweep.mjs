@@ -30,17 +30,21 @@
 // stream has failed at least once:
 //   A:<answer>  the first POST's answer. Path 1: GAME_PAUSED. Path 3: 200 ok, a cut connection, an
 //               empty body, APP_UNAVAILABLE, and after a disconnect the 8 s TIMEOUT.
+//   X           path 3: the loop failing, once: its relay closes, then the manager clears the session
+//               and reports error (path 1's loop is down before the fold). From then the app server
+//               answers a POST GAME_PAUSED and a read 503 SESSION_UNAVAILABLE without reaching a relay.
 //   P           the journey's drive pressing the retry the table offers (FOLD_DRIVE), each time it is
 //               offered until a GAME_PAUSED answer has arrived, and once more after it
-//   S:<answer>  that press's POST met: path 1 GAME_PAUSED; path 3 GAME_PAUSED, the first POST's
-//               answers (200 ok only while the relay is up), or the 503
+//   S:<answer>  that press's POST met: path 1 GAME_PAUSED; path 3, pressed before X, the first POST's
+//               answers (200 ok only before X), the 503, and after X GAME_PAUSED; pressed after X,
+//               GAME_PAUSED only
 //   Y           that answer arriving
 //   H           path 3: a hint-clear's read before the first disconnect, once for each hint-clear the
 //               relay emitted: on accepting the fold, and on each 200 ok to a press
 //   Q           the 2.5 s poll's read, in a phase app.js's poll reads again in (taken from that line
 //               of app.js), before the first disconnect
-//   D           the stream failing (the relay closes); a second time only while a POST or a read is
-//               pending
+//   D           the stream failing, once the relay has closed (after X); a second time only while a POST
+//               or a read is pending
 // Stage 2, the resume:
 //   UP          the resumed relay listening, once every read from the outage has settled, with the
 //               recovery's action gate paused
@@ -78,8 +82,8 @@
 // Both stages:
 //   R<i>:<snapshot>/<status>  read i settling. The snapshot, then the action status, each answer what
 //               the relay held at some moment while the read was pending, the status no earlier than
-//               the snapshot; a status read in the recovery's pause carries paused (+paused). An outage read fails, or (path 3, started before the first disconnect)
-//               answers the receipt.
+//               the snapshot; a status read in the recovery's pause carries paused (+paused). An outage read fails, or (path 3, started before X, so
+//               forwarded to the relay before it closed) answers the receipt.
 //   R<i>:fail   a resume read refused with the same 503 as the retry's
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
 // 503 is answered once at most in an ordering, to the retry or to a read.
@@ -92,8 +96,8 @@
 // decision; no retry is offered while a send is unsettled,
 // after the acceptance was seen, or on a closed decision, and a press then sends nothing; the event's
 // work has settled (twenty-four more turns change nothing). When the outage settles: one POST for the fold
-// and one for each press, and the retry is offered exactly when no 200 ok and no receipt read before the
-// first disconnect was seen. At the end (the next decision open on a booted table, nothing pending or queued, no poll due):
+// and one for each press, and the retry is offered exactly when no 200 ok and no receipt read (a read
+// started before X) was seen. At the end (the next decision open on a booted table, nothing pending or queued, no poll due):
 // no request, idle, input enabled, no notice, and a fold sends a new request for the next decision.
 // Liveness: from every state reached, some ordering still ends there; a state that only cycles (a poll
 // that keeps reading the same answer) fails.
@@ -197,7 +201,7 @@ export async function exploreFoldResume(path) {
     // receipt (server.js:1689-1694 records it before the POST answers), which the resumed loop applies
     // (lobby-engine-fault.mjs:41-43); its relay closes at the outage, as path 1's already has.
     const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null,gate:'playing'},stage:1,stage2At:null,
-      posts:[],reads:[],retries:[],answered:null,firstSettled:false,hints:path===3?1:0,hinted:0,paused:false,pressedAfterPaused:false,disconnects:0,since:0,
+      loopFailed:path===1,posts:[],reads:[],retries:[],answered:null,firstSettled:false,hints:path===3?1:0,hinted:0,paused:false,pressedAfterPaused:false,disconnects:0,since:0,
       opened:false,opening:null,reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
       shown:1,rendered:0,appliedOther:false,
       snapshot:()=>VIEWS.D0,status:()=>status(w,'D0:none')};
@@ -218,7 +222,7 @@ export async function exploreFoldResume(path) {
     await f.controller.connect(VIEWS.D0);
     // A reconcile reads the snapshot, then the action status (action-controller.js reconcile); the read
     // starts with the first and settles (R) with both answers.
-    w.snapshot=()=>{const read={d:deferred(),stage:w.stage,disconnects:w.disconnects,beforeFirstDisconnect:!w.disconnects,
+    w.snapshot=()=>{const read={d:deferred(),stage:w.stage,disconnects:w.disconnects,beforeFailure:!w.loopFailed,
       window:new Set([seenAs(w.world)]),done:false};w.reads.push(read);return read.d.promise;};
     f.controller.send('fold',undefined,NOTE).then(()=>{w.firstSettled=true;});
     await flush();
@@ -234,7 +238,7 @@ export async function exploreFoldResume(path) {
       if(w.stage===1&&stage1Done(w)){
         w.stage=2;w.stage2At=i+1;
         // The outage's end: one POST for the fold and one for each press, and the retry is offered
-        // exactly when no 200 ok and no receipt read before the first disconnect was seen.
+        // exactly when no 200 ok and no receipt read (a read started before X) was seen.
         if(f.sent.length!==1+w.retries.length)w.errors.push(`${f.sent.length} POSTs for ${w.retries.length} presses when the outage settled`);
         if(f.controller.state.canRetry===w.accepted)w.errors.push(`the retry is ${w.accepted?'':'not '}offered when the outage settled`);
       }
@@ -248,9 +252,14 @@ export async function exploreFoldResume(path) {
     // not yet back, or the app server's 503 to its events request or its snapshot (app-transport.js:98,
     // app.js onopen's catch).
     if(kind==='D'){w.disconnects+=1;w.since=0;
-      if(w.stage===2){w.disconnects2+=1;w.opened=false;w.opening=null;w.stream=[];}else setWorld(w,{relay:'down'});
+      if(w.stage===2){w.disconnects2+=1;w.opened=false;w.opening=null;w.stream=[];}
       controller.disconnect();return;}
     w.since+=1;
+    // Path 3's loop fails (X): its relay closes (server.js:1911-1920), then the manager clears the session
+    // and reports error in one step (session-manager.js:485-502, observeRun's catch, after requestStop).
+    // From then the app server answers a POST GAME_PAUSED (app-server.js:684-689) and a read 503
+    // SESSION_UNAVAILABLE (:691-712) without reaching a relay.
+    if(kind==='X'){w.loopFailed=true;setWorld(w,{relay:'down'});return;}
     if(kind==='A'){answer(w.posts[0],end);w.answered=end;if(end==='ok')w.accepted=true;if(end==='paused')w.paused=true;}
     else if(kind==='Q'||kind==='H'){if(kind==='H')w.hinted+=1;void controller.reconcile();}
     // The recovery (the journey's #recover, session-manager.js:736-745): recoverPaused starts the loop
@@ -267,7 +276,7 @@ export async function exploreFoldResume(path) {
     else if(kind==='APPLY')setWorld(w,{decision:'GAP',receipt:null});
     else if(kind==='MORE')setWorld(w,{decision:'GAP2'});
     else if(kind==='TURN')setWorld(w,{decision:'NEXT'});
-    else if(kind==='P'){const retry={post:w.posts.length,settled:false,result:null,delivered:false};w.retries.push(retry);
+    else if(kind==='P'){const retry={post:w.posts.length,settled:false,result:null,delivered:false,beforeFailure:!w.loopFailed};w.retries.push(retry);
       if(w.stage===1&&w.paused)w.pressedAfterPaused=true;
       controller.retry().then(()=>{retry.settled=true;});}
     else if(kind==='S'){
@@ -359,7 +368,9 @@ export async function exploreFoldResume(path) {
       // waiting phase (app.js:2495), as often as it fires. A start while a read is pending joins it.
       if(!w.disconnects&&w.hinted<w.hints&&!reading)next.push('H');
       if(!w.disconnects&&POLLED.has(state.phase)&&!reading)next.push('Q');
-      if(!w.disconnects||(w.disconnects===1&&w.since>0&&(!w.answered||reading||pendingRetry(w))))next.push('D');
+      // Path 3's loop fails once (X); the stream fails only after its relay has closed.
+      if(!w.loopFailed)next.push('X');
+      if(w.loopFailed&&(!w.disconnects||(w.disconnects===1&&w.since>0&&(!w.answered||reading||pendingRetry(w)))))next.push('D');
       // The journey's drive (lobby-session-journey.mjs, FOLD_DRIVE) starts an evaluation only while the
       // manager is playing, and the evaluation presses the retry the table offers. The app server answers
       // GAME_PAUSED only once the loop has left playing (app-server.js:684-689), so after that answer
@@ -367,7 +378,10 @@ export async function exploreFoldResume(path) {
       const retry=pendingRetry(w);
       if(!retry&&state.canRetry&&!w.pressedAfterPaused)next.push('P');
       if(retry&&!retry.result){
-        const names=w.path===1?['paused']:['paused','cut','empty','unavailable',...(w.world.relay==='up'?['ok']:[]),
+        // Path 3: before the loop fails, the press reaches the relay (200 ok, or the answers of the relay
+        // closing under it). After, the app server answers GAME_PAUSED at once; a press sent before can
+        // still meet the closing relay or time out, one sent after meets only GAME_PAUSED.
+        const names=w.path===1||(w.loopFailed&&!retry.beforeFailure)?['paused']:[...(w.loopFailed?['paused']:[]),'cut','empty','unavailable',...(w.world.relay==='up'?['ok']:[]),
           ...(w.disconnects?['timeout']:[]),...(w.refusals<1?['refused']:[])];
         for(const name of names)next.push(`S:${name}`);
       }
@@ -406,7 +420,7 @@ export async function exploreFoldResume(path) {
       // An outage read fails (app-server.js:691-712, or the closing relay's cut connection); in path 3
       // a read the app forwarded before the relay closed can still answer with the receipt after the
       // stream failed, as in the rows marked +.
-      if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFirstDisconnect)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);return;}
+      if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFailure)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);return;}
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();
@@ -426,9 +440,9 @@ export async function exploreFoldResume(path) {
     state.requestId===null,state.decisionId,state.canRetry,state.disabled,
     state.notice?(['STALE_DECISION','DECISION_CLOSED'].includes(state.notice.code)?'closed':'shown'):null,
     w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.shown,w.rendered,w.appliedOther,
-    w.stage===1?[Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,w.booted,w.stream],
-    w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled]),
-    w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFirstDisconnect,read.disconnects===w.disconnects,[...read.window]])]);};
+    w.stage===1?[w.loopFailed,Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,w.booted,w.stream],
+    w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled,retry.beforeFailure]),
+    w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFailure,read.disconnects===w.disconnects,[...read.window]])]);};
   const finish=async(w)=>{
     const {controller,sent}=w.f;const state=controller.state;
     if(state.requestId!==null||state.phase!=='idle'||state.canRetry||state.disabled||state.notice)
