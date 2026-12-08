@@ -713,6 +713,17 @@ test('#384: onUnjudged is called with the very judging read a waiter deferred an
   const inside = coded('EBUSY');
   const section = await attempt('win32', {}, () => { throw inside; });
   assert.deepEqual([section.error === inside, section.told], [true, []], 'the critical section');
+  // An observer that throws changes nothing: it is called once, and the acquire throws the deferred read itself.
+  {
+    const root = createOwnedTempDir('holdem-mutex-unjudged');
+    deadLock(root);
+    const read = refusedRead('decided', Infinity, 'EBUSY');
+    let calls = 0;
+    const error = await withNamedLock(root, NAME, () => 'entered', {
+      hooks: { platform: 'win32', judgeRead: read.judgeRead }, timeoutMs: 0, onUnjudged: () => { calls += 1; throw new Error('observer'); },
+    }).then(() => null, (e) => e);
+    assert.deepEqual([error === read.last, calls], [true, 1], 'an observer that throws');
+  }
   // Refused, then judged within the wait: the lock is taken and nothing is told.
   const root = createOwnedTempDir('holdem-mutex-unjudged');
   deadLock(root);
@@ -1235,17 +1246,20 @@ test('#385: every waiting wrapper ends at the monotonic cap with its wall clock 
 // #385: with no hooks.monotonic the cap is on the process's own monotonic clock. A wall clock set back an hour within
 // the first round leaves the deadline ahead; the real time that round took — more than the whole budget, spent by
 // blocking this thread — ends the acquire there, without a wait. A clock that stands still, runs slow, or follows the
-// wall clock would wait. The engine is a fresh copy loaded once the wall clock is the test's, so that a clock the
-// engine took at load (`Date.now` itself) is the test's too.
+// wall clock would wait. The wall clock is the test's in every form the engine could read it (`Date.now()` and
+// `new Date()`), and the engine is a fresh copy loaded once it is, so that a clock taken at load is the test's too.
 test('#385: by default the cap is on the real monotonic clock: a wall clock set back does not stretch a budget already spent', async (t) => {
   const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
   t.after(() => { sleeper.kill(); });
   const root = createOwnedTempDir('holdem-mutex-clock');
   fs.mkdirSync(path.join(root, NAME));
   fs.writeFileSync(path.join(root, NAME, 'pid'), String(sleeper.pid));
-  const realNow = Date.now;
+  const RealDate = Date, realNow = Date.now;
   let back = 0, waits = 0;
-  const now = t.mock.method(Date, 'now', () => realNow() - back);
+  class SetBackDate extends RealDate {
+    constructor(...args) { if (args.length === 0) super(realNow() - back); else super(...args); }
+    static now() { return realNow() - back; }
+  }
   const BUDGET_MS = 40, SPENT_MS = 120;
   const hooks = {
     judgeRead: (at) => {
@@ -1256,11 +1270,12 @@ test('#385: by default the cap is on the real monotonic clock: a wall clock set 
     sleep: () => { waits += 1; throw new Error('waited'); },
   };
   let outcome;
+  globalThis.Date = SetBackDate;
   try {
     const engine = await import(`${STATE_HREF}?clock=${randomUUID()}`);
     outcome = await engine.withNamedLock(root, NAME, () => 'entered', { hooks, timeoutMs: BUDGET_MS })
       .then(() => 'entered', (error) => error.code ?? error.message);
-  } finally { now.mock.restore(); }
+  } finally { globalThis.Date = RealDate; }
   assert.deepEqual([outcome, waits, back, fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8')], ['LOCKED', 0, HOUR, String(sleeper.pid)]);
 });
 
@@ -1375,11 +1390,11 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
 // was handed the same pid — and, on a file system that hands numbers out again (ext4), the same directory and pid file
 // numbers. Pinning and comparing the record then match the dead owner judged; only the pid's being alive tells them
 // apart. The short mutex's reclaim asks once, after the pin matched, whether the pid of a valid one-line record is alive
-// (hooks.alive stands in for that look): alive, it never unlinks that pid file — it takes its pin away and goes on to
-// its own rmdir (`rmdirReclaimed`, not recursive), which decides. While the owner holds its pid file the rmdir fails and
-// the reclaim backs off (LOCKED), the lock the owner's; an owner that let go while the pin was in place met it at its
-// own rmdir, and its directory goes in the same round, as on main — with a dead reclaimer's pin swept first, as main's
-// rmdir does, and a live reclaimer's left. The pid is dead when judged and alive only once the pin is in place
+// (hooks.alive stands in for that look): alive, it never unlinks that pid file — it takes its pin away and tries one
+// non-recursive rmdir (main's first step, never a sweep), which decides. While the owner holds its pid file the rmdir
+// fails and the reclaim backs off (LOCKED), the lock the owner's; an owner that let go while the pin was in place met it
+// at its own rmdir, and its directory goes in the same round, as on main. Beside another reclaimer's pin the directory
+// stays this round: a dead reclaimer's is cleared by the next round's waiter (main's #347 path), a live one's is left. The pid is dead when judged and alive only once the pin is in place
 // (afterLink); the look happens with the pin there. A pin whose unlink is refused is tried once more by the
 // best-effort cleanup, as a throw's pin is; refused again (Windows: another program holds the file without delete
 // sharing), it is left. The directory is not tried, and the reclaim backs off: LOCKED, never that errno, whichever it
@@ -1404,7 +1419,9 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   // answers, the owner's pid running only once the pin is in place: 'running' (the signal is allowed) or 'EPERM' (the
   // pid exists but this process may not signal it). `refusePin`: the unlink of this reclaim's pin fails with `code`,
   // `times` times (every time if not given).
-  const attempt = async (root, alive, { refusePin = null, release = false, byProcessTable = null } = {}) => {
+  // `budget`: the acquire's timeoutMs (0: one round); the wait between rounds is counted (`waited`), not slept.
+  let waited = 0;
+  const attempt = async (root, alive, { refusePin = null, release = false, byProcessTable = null, budget = 0 } = {}) => {
     const dir = path.join(root, NAME);
     const asked = [], touched = [], owner = [];
     let linked = false, owning = false, atEntry = null, refusals = 0;
@@ -1442,7 +1459,10 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
       }
       throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill' });
     }) : null;
-    const hooks = byProcessTable ? { afterLink: () => { linked = true; } } : {
+    waited = 0;
+    const sleep = () => { waited += 1; };
+    const hooks = byProcessTable ? { afterLink: () => { linked = true; }, sleep } : {
+      sleep,
       afterLink: () => { linked = true; },
       alive: (pid) => {
         asked.push([pid, linked, listing(dir).length]);
@@ -1458,7 +1478,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     };
     const inside = () => { atEntry = [...touched]; return `entered ${record(dir)}`; };
     try {
-      return await withNamedLock(root, NAME, inside, { hooks, timeoutMs: 0 })
+      return await withNamedLock(root, NAME, inside, { hooks, timeoutMs: budget })
         .then((value) => [value, asked, atEntry, owner], (error) => [`failed ${error.code ?? error.message}`, asked, touched, owner]);
     } finally {
       rmdir.mock.restore();
@@ -1550,16 +1570,23 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
       [['failed LOCKED', looked, ['pin refused', 'unpin'], []], ['pid'], 'removed', String(process.pid)]);
   });
   // (라) Another reclaimer — its own pid, not the owner's — pinned the same record and died: once the owner lets go,
-  // this reclaim's rmdir meets that dead reclaimer's pin, sweeps it, and the directory goes in the same round — this
-  // acquire enters.
-  await t.test('the owner lets go while a dead reclaimer\'s pin is also there', async () => {
-    assert.throws(() => process.kill(DEAD_RECLAIMER, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
-    const root = createOwnedTempDir('holdem-mutex-recheck');
-    deadLock(root);
-    pinOf(root, DEAD_RECLAIMER);
-    assert.deepEqual([await attempt(root, true, { release: true }), absent(path.join(root, NAME))],
-      [[entered, [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY', `sweep ${DEAD_RECLAIMER}`, 'rmdir'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
-  });
+  // this reclaim's rmdir meets that dead reclaimer's pin and it does not sweep: LOCKED this round, the directory holding
+  // only that pin. With budget left, the next round clears it as main's #347 path does (the pid-less directory's dead
+  // reclaimer names swept, then the rmdir) and this acquire enters — one round later than main, which sweeps at once.
+  for (const [budget, label] of [[0, 'no budget'], [60_000, 'budget left']]) {
+    await t.test(`the owner lets go while a dead reclaimer's pin is also there (${label})`, async () => {
+      assert.throws(() => process.kill(DEAD_RECLAIMER, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      pinOf(root, DEAD_RECLAIMER);
+      const outcome = await attempt(root, true, { release: true, budget });
+      const names = listing(path.join(root, NAME));
+      const owner = ['unlink pid', 'rmdir ENOTEMPTY'];
+      assert.deepEqual([outcome, names, waited], budget === 0
+        ? [['failed LOCKED', [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY'], owner], [`pid.reclaim.${DEAD_RECLAIMER}.0badc0de`], 0]
+        : [[entered, [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY', `sweep ${DEAD_RECLAIMER}`, 'rmdir'], owner], null, 1]);
+    });
+  }
   // (마) The control: a live reclaimer's pin is not swept — the directory stays, holding only that pin, LOCKED.
   await t.test('the owner lets go while a live reclaimer\'s pin is also there', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
@@ -1572,6 +1599,47 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     assert.deepEqual([outcome, names],
       [['failed LOCKED', [[DEAD_PID, true, 3]], ['unpin', 'rmdir ENOTEMPTY'], ['unlink pid', 'rmdir ENOTEMPTY']], [`pid.reclaim.${process.ppid}.0badc0de`]]);
   });
+});
+
+// #385 (2b): once its pin is gone nothing holds the directory for a reclaim that found the owner alive, so it removes
+// by path no more than main's first rmdir — never a sweep. The schedule a review found: that rmdir fails on the live
+// pid's file; meanwhile the lock is let go and taken again, and the path names another directory — a dead owner X's
+// record beside the pin of a reclaimer Q, dead when looked at, whose pid and pin name a new reclaimer Q′ is handed right
+// after (Q′ then running, its pin live). A sweep there by name would take Q′'s live pin away, and a waiter Y would then
+// reclaim X and enter beside Q′. Here the directory is left as it is: Q′'s pin stays, and Y backs off.
+test('#385: a reclaim that found the owner alive never sweeps: a directory that took the lock\'s place is left as it is', async (t) => {
+  const root = createOwnedTempDir('holdem-mutex-recheck');
+  deadLock(root);
+  const dir = path.join(root, NAME);
+  const Q = DEAD_PID - 1, X = DEAD_PID - 2;
+  for (const pid of [Q, X]) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `pid ${pid} must not be running`);
+  const qPin = `pid.reclaim.${Q}.0badc0de`;
+  let phase = 'R', replaced = false;
+  const realKill = process.kill, realRmdir = fs.rmdirSync;
+  t.mock.method(process, 'kill', function killSeen(pid, signal, ...rest) {
+    if (signal === 0 && pid === Q && phase !== 'R') return true; // Q′, handed Q's pid, is running
+    return realKill.call(this, pid, signal, ...rest);
+  });
+  t.mock.method(fs, 'rmdirSync', function rmdirSeen(file, ...rest) {
+    try { return realRmdir.call(this, file, ...rest); } catch (error) {
+      if (phase === 'R' && !replaced && path.resolve(String(file)) === path.resolve(dir)) {
+        replaced = true;
+        fs.renameSync(dir, `${dir}.first`);
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'pid'), String(X));
+        fs.linkSync(path.join(dir, 'pid'), path.join(dir, qPin));
+      }
+      throw error;
+    }
+  });
+  let linked = false;
+  const r = await withNamedLock(root, NAME, () => 'R entered', { hooks: { afterLink: () => { linked = true; }, alive: () => linked }, timeoutMs: 0 })
+    .catch((error) => `R ${error.code}`);
+  phase = 'Y';
+  const names = fs.readdirSync(dir).sort();
+  const y = await withNamedLock(root, NAME, () => 'Y entered', { timeoutMs: 0 }).catch((error) => `Y ${error.code}`);
+  const left = fs.readdirSync(dir).sort();
+  assert.deepEqual([r, replaced, names, y, left], ['R LOCKED', true, ['pid', qPin], 'Y LOCKED', [qPin]]);
 });
 
 // #385 (2b): what the re-check leaves alone — the reclaim of an owner still dead at the re-check, records without a
@@ -1604,6 +1672,14 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
   };
   assert.deepEqual(await run(twoLines, {}), ['entered', [], true], 'a two-line record');
   assert.deepEqual(await run(deadLock, { link: () => { throw coded('ENOTSUP'); } }), ['entered', [], true], 'the fallback without a link');
+  // A record rewritten in place with another valid pid (the same file, so both inode numbers match) is no match: the
+  // reclaim backs off as for any mismatch, and never asks about the new pid.
+  const rewritten = { afterLink: (dir) => { fs.writeFileSync(path.join(dir, 'pid'), String(process.pid)); } };
+  assert.deepEqual(await run(deadLock, rewritten), ['failed LOCKED', [], false], 'another pid in the same file');
+  // The same fallback reached by a third EINVAL (APFS, the pid file still the one judged): three links, no look.
+  let links = 0;
+  assert.deepEqual([await run(deadLock, { link: () => { links += 1; throw coded('EINVAL'); } }), links], [['entered', [], true], 3],
+    'the fallback after three EINVAL');
   const root = createOwnedTempDir('holdem-mutex-recheck');
   deadLock(root);
   const thrown = coded('EIO');

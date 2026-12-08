@@ -1001,10 +1001,12 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
   const mixed = () => { throw clock < DELETE_PENDING_WAIT_MS - 40 ? busy : pendingDeletion; };
   assert.equal(hasLiveLockHolder(gameDir, { platform: 'win32', readFile: mixed, sleep, now }), true);
   assert.ok(clock >= DELETE_PENDING_WAIT_MS && clock < DELETE_PENDING_WAIT_MS + 100, `waited ${clock} ms`);
-  // Elsewhere EBUSY is no sharing violation: thrown at once, read once (as before).
-  const posix = reads(busy);
-  assert.throws(() => hasLiveLockHolder(gameDir, { platform: 'linux', readFile: posix, sleep, now }), (error) => error === busy);
-  assert.equal(posix.calls.n, 1);
+  // Elsewhere EBUSY is no sharing violation: thrown at once, read once (as before), on every platform but Windows.
+  for (const platform of ['linux', 'darwin']) {
+    const posix = reads(busy);
+    assert.throws(() => hasLiveLockHolder(gameDir, { platform, readFile: posix, sleep, now }), (error) => error === busy, platform);
+    assert.equal(posix.calls.n, 1, platform);
+  }
 });
 
 // #384 on Windows, for real: PowerShell holds the pid file of a lock whose owner is dead without sharing anything. The
@@ -1194,6 +1196,8 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   const cases = [
     // [label, read, counted alive, still registered]
     ['refused', () => { throw refused; }, false, true],
+    // A read that throws without a file-system code (the lock directory's identity disagreeing) observes nothing too.
+    ['refused without an fs code', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }); }, false, true],
     ['alive', () => ({ ...PARENT, status: 'alive' }), true, true],
     ['start time not proved', () => ({ ...PARENT, status: 'unknown' }), false, false],
     ['no pid file', () => ({ status: 'unknown', stat: PARENT.stat, exact: PARENT.stat }), false, false],
@@ -1202,6 +1206,7 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
     ['another pid', () => ({ ...PARENT, pid: 4243, status: 'alive' }), false, false],
     ['another directory', () => ({ ...PARENT, stat: { dev: 1n, ino: 8n }, status: 'alive' }), false, false],
     ['another pid file', () => ({ ...PARENT, pidStat: { dev: 1n, ino: 9n }, status: 'alive' }), false, false],
+    ['another start time', () => ({ ...PARENT, startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', status: 'alive' }), false, false],
   ];
   const seen = cases.map(([label, read]) => {
     const parents = new Map([['4242:x', PARENT]]);
@@ -1242,6 +1247,13 @@ test('#384: a checkpoint notes a registration once when its reads start throwing
   parents.set('k', { ...PARENT }); // attached again: a new entry under the same key
   step(() => { throw refused; });
   assert.deepEqual(notes, ['unread:k', 'read:k', 'unread:k', 'unread:k']);
+  // A completed read after refused ones is noted whatever it finds — here no lock, which ends the registration.
+  const ended = [];
+  const gone = new Map([['g', PARENT]]);
+  const goneUnread = new WeakSet();
+  checkParents(gone, () => { throw refused; }, { unread: goneUnread, note: (kind, key) => ended.push(`${kind}:${key}`) });
+  const after = checkParents(gone, () => null, { unread: goneUnread, note: (kind, key) => ended.push(`${kind}:${key}`) });
+  assert.deepEqual([ended, after, [...gone.keys()]], [['unread:g', 'read:g'], false, []]);
   // A note that cannot be written changes nothing the checkpoint decides.
   const loud = new Map([['k', PARENT]]);
   const tried = [];
@@ -1367,6 +1379,9 @@ test('#384: a parent attach is a mismatch only when the service says so; another
     [{ status: 401, body: { ok: false, code: 'UNAUTHORIZED' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 200, body: { ok: false } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 409, body: { ok: false, code: 'LOCKED' } }, 'STUDY_DESCRIPTOR_CORRUPT'],
+    // Under 409 the code must be the string itself, not something that compares loosely equal to it.
+    [{ status: 409, body: { ok: false, code: ['PARENT_IDENTITY_MISMATCH'] } }, 'STUDY_DESCRIPTOR_CORRUPT'],
+    [{ status: 409, body: { ok: false, code: { toString: null } } }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 503, body: null }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 200, body: null }, 'STUDY_DESCRIPTOR_CORRUPT'],
     [{ status: 200, body: false }, 'STUDY_DESCRIPTOR_CORRUPT'],
@@ -1384,8 +1399,29 @@ test('#384: a parent attach is a mismatch only when the service says so; another
   assert.deepEqual(answers.map(([answer]) => attachAnswer(answer)), answers.map(([, code]) => code));
 });
 
+// A lock held by a live process other than this one, until `stop()`: the child takes it, says so, and lets it go when
+// its stdin ends.
+async function liveOwnedLock(dir, name) {
+  const href = new URL('../engine/state.js', import.meta.url).href;
+  const child = registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', `
+import { acquireOwnedLock, releaseOwnedLock } from ${JSON.stringify(href)};
+const handle = acquireOwnedLock(process.argv[1], process.argv[2]);
+process.stdout.write('held\\n');
+process.stdin.resume();
+process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`, dir, name], { stdio: ['pipe', 'pipe', 'pipe'] }), 'live lock owner');
+  let out = '', err = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { err += chunk; });
+  const closed = new Promise((resolve) => child.on('close', resolve));
+  await new Promise((resolve, reject) => {
+    child.stdout.on('data', () => { if (out.includes('held\n')) resolve(); });
+    closed.then((code) => reject(new Error(`the owner exited ${code} before it held the lock: ${err}`)));
+  });
+  return { pid: child.pid, stop: async () => { child.stdin.end(); assert.equal(await closed, 0, err); } };
+}
+
 // #384: the same reading with a real service, on every platform: the client's request to attach its parent is
-// answered in its place where a case needs it (the service itself is real and running). All ten outcomes are
+// answered in its place where a case needs it (the service itself is real and running). All eleven outcomes are
 // compared at once.
 // - A parsed refusal other than the explicit mismatch ends the attach at once: one request, the parent's lock not
 //   read again after the answer, the answer's status and code in the failure (the RED) — a 200 with a JSON null body
@@ -1394,7 +1430,7 @@ test('#384: a parent attach is a mismatch only when the service says so; another
 // - The rest is main's (#256) and pinned here as controls: a request that times out (the shared budget not spent) or
 //   is answered with a body that does not parse ends after one request and one read of the parent; one lost to
 //   `fetch failed` is sent again after the parent is read again (between the two requests), and ends a study failure
-//   naming it if the parent let its lock go meanwhile; after a 200, the client's own check that finds the parent's
+//   naming it if the parent let its lock go meanwhile, or if another live process holds the lock in its place; after a 200, the client's own check that finds the parent's
 //   record gone is a mismatch; after a 200, a PowerShell timeout in that check is followed by another read of the
 //   parent and the request sent again.
 // Every case reads the parent's record before its request (`atPost` > 0), so a zero after it is a real count.
@@ -1409,7 +1445,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     if (fs.existsSync(movedLock)) fs.renameSync(movedLock, parent.dir);
     if (fs.existsSync(moved)) fs.renameSync(moved, record);
   };
-  t.after(() => { putBack(); releaseOwnedLock(parent); });
+  let replacement = null;
+  t.after(async () => { await replacement?.stop(); putBack(); releaseOwnedLock(parent); });
   const { api } = await launch(t, {}, storeDir);
   const attach = async ({ answer = null, failAfterPost = null, detail = [] } = {}) => {
     const watch = watchParentRecord(storeDir, { answer, failAfterPost });
@@ -1419,6 +1456,7 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
           detail.every((pattern) => pattern.test(String(error.message))), watch.posts, watch.afterPost(), watch.atPost > 0]);
     } finally {
       watch.restore();
+      if (replacement) { await replacement.stop(); replacement = null; }
       putBack();
     }
   };
@@ -1437,6 +1475,12 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     // A released lock: its whole directory is gone (the client reads no lock at all).
     await attach({ answer: once(() => { fs.renameSync(parent.dir, movedLock); return Promise.reject(new TypeError('fetch failed')); }),
       detail: [/fetch failed/] }),
+    // Another live process took the lock in the parent's place: not the parent attached, so not sent again.
+    await attach({ answer: once(async () => {
+      fs.renameSync(parent.dir, movedLock);
+      replacement = await liveOwnedLock(storeDir, 'loop.lock.d');
+      throw new TypeError('fetch failed');
+    }), detail: [/fetch failed/] }),
     await attach({ answer: once(() => { fs.renameSync(record, moved); return json(200, { ok: true })(); }) }),
     await attach({ failAfterPost: () => Object.assign(
       new Error('STUDY_DESCRIPTOR_CORRUPT before powershell:status=null error=ETIMEDOUT stderr='), { code: 'STUDY_DESCRIPTOR_CORRUPT' }) }),
@@ -1452,6 +1496,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['attached', 2, true, 'open'],
     // The parent let its lock go after the lost request: no lock, nothing to open.
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    // Another live owner's lock is read once and refused.
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     // The record is gone, so the check after the 200 finds nothing to open.
     ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
     ['attached', 2, true, 'fail,open'],

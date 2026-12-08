@@ -479,33 +479,35 @@ export function sweepDeadReclaimAsides(dir, expected, {
  *     dir/pid는 판정한 그 파일이거나 이미 부재다. 그때만 dir/pid를 지우고 aside를 지운다.
  * rename은 쓰지 않는다: rename은 이동·교체 원시라 잘못 잡으면 산 락이 경로에서 사라진다.
  */
+// What detachStalePidFile returns, for the short mutex only, when the pinned record's pid was alive at the re-check and
+// the pin is gone: the pid file is left in place, and the reclaim goes on to one non-recursive rmdir, no sweep.
+const LIVE_PID_KEPT = Symbol('live pid kept');
+
 // #385 (2b): `recheck` (the short mutex's reclaim only) is asked, once the pinned file and its record have matched the
 // dead owner judged, whether the pid of a valid one-line record is alive after all. A preempted reclaimer can wake
 // after another one finished and a new owner N — handed the same pid, on a file system that handed both numbers out
 // again — installed: everything then matches, and only N's being alive tells it apart. A live pid's file is never
-// unlinked: the reclaim releases its pin and goes on to its own non-recursive rmdir (`rmdirReclaimed`), which a live
-// owner's pid file makes fail (LOCKED this round) and which removes the directory of an owner that let go meanwhile, as
-// on main. An empty or malformed record keeps the age verdict already made (the 6 s rule); the lifetime lock (whose
-// record carries a start time) and the fallback without a link are not re-checked. Costs, accepted: an unrelated
-// process handed that pid between the judgement and this look keeps the lock LOCKED for as long as it lives (as one
-// handed it before the judgement already did); a pin whose unlink fails and fails again at the best-effort cleanup (as
-// a throw's pin is cleaned up) is left, never thrown — on Windows one another program holds without delete sharing,
-// anywhere one refused twice. It is then a reclaim name left like any other, and waiters treat it as they treat those
-// (#347): what they do with it once the owner has let go — back off, remove it, fail on a refused removal — is main's,
-// unchanged here. Otherwise the reclaim takes main's steps (`rmdirReclaimed`), their errors and waits included, though
-// the owner's pid file is still there: the pid file left in place can be pinned by another reclaimer meanwhile; the
-// sweep runs while the owner holds its lock (the first rmdir meets its pid file), and a refused sweep — its listing or
-// an unlink: a Windows sharing violation, a permission, an I/O error — or a later rmdir failing another way is thrown,
-// as main throws those when it reaches them; its sweep by name can, as main's (#347), remove the pin of a new reclaimer
-// handed a dead one's pid and suffix (#388); and on Windows the owner's pid file pending deletion is waited for (#265
-// A) where main's unlink of it would fail EPERM at once.
+// unlinked: the reclaim releases its pin and tries one non-recursive rmdir (`removeDeletedLockDir`, main's first step,
+// never `rmdirReclaimed`'s sweep), which a live owner's pid file makes fail (LOCKED this round) and which removes the
+// directory of an owner that let go meanwhile. An empty or malformed record keeps the age verdict already made (the 6 s
+// rule); the lifetime lock (whose record carries a start time) and the fallback without a link are not re-checked.
+// Costs, accepted: an unrelated process handed that pid between the judgement and this look keeps the lock LOCKED for
+// as long as it lives (as one handed it before the judgement already did); a pin whose unlink fails and fails again at
+// the best-effort cleanup (as a throw's pin is cleaned up) is left, never thrown — on Windows one another program holds
+// without delete sharing, anywhere one refused twice. It is then a reclaim name left like any other, and waiters treat
+// it as they treat those (#347): what they do with it once the owner has let go — back off, remove it, fail on a
+// refused removal — is main's, unchanged here. The pid file left in place can be pinned by another reclaimer meanwhile;
+// an owner that let go while the pin was in place beside a dead reclaimer's pin leaves a directory this reclaim does
+// not sweep: LOCKED this round, and the next round's waiter clears it as main's #347 path does (main enters in the same
+// round); on Windows the owner's pid file pending deletion is waited for (#265 A) where main's unlink of it would fail
+// EPERM at once.
 //
-// Returns true when the reclaim is to go on to its rmdir (`rmdirReclaimed`, whose non-recursive rmdir then decides):
-// the pid file judged stale was unlinked (or there was none) — for either caller — or, for the short mutex only (the
-// lifetime lock passes no re-check), the pinned record's pid is alive and the pin's unlink succeeded (or the pin was
-// gone already), the pid file left in place (on Windows before Node 22 the pin's name can stay pending deletion while
-// another program holds it, a lock name `removeDeletedLockDir` waits for, bounded). False: the reclaim backs off this
-// round.
+// Returns false when the reclaim backs off this round; true when it is to go on to `rmdirReclaimed` (its rmdir, and its
+// sweep of dead reclaimers' names): the pid file judged stale was unlinked, or there was none — for either caller; and,
+// for the short mutex only (the lifetime lock passes no re-check), LIVE_PID_KEPT when the pinned record's pid is alive
+// and the pin's unlink succeeded (or the pin was gone already), the pid file left in place: the reclaim then tries one
+// non-recursive rmdir, no sweep (on Windows before Node 22 the pin's name can stay pending deletion while another
+// program holds it, a lock name `removeDeletedLockDir` waits for, bounded).
 function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
@@ -569,14 +571,14 @@ function detachStalePidFile(dir, expected, hooks, recheck) {
         || (now.evidence ?? null) !== (expectedPidFile.evidence ?? null)) {
         matches = false;
       } else if (recheck && now.pid !== null && now.startTime === null && recheck(now.pid)) {
-        // The pid is alive: a live owner's lock. Its pid file is not unlinked; the pin goes, and the reclaim goes on to
-        // its rmdir (true), which decides: it is not recursive, so the live owner's pid file, while there, keeps it from
-        // removing anything (ENOTEMPTY: LOCKED this round), and an owner that let go meanwhile — whose own rmdir met
-        // this pin — leaves a directory it removes, as on main. A pin whose unlink fails is tried once more by the
+        // The pid is alive: a live owner's lock. Its pid file is not unlinked; the pin goes, and the reclaim tries one
+        // non-recursive rmdir (LIVE_PID_KEPT), which decides: the live owner's pid file, while there, keeps it from
+        // removing anything (LOCKED this round), and an owner that let go meanwhile — whose own rmdir met this pin —
+        // leaves a directory it removes, as main's first rmdir does. A pin whose unlink fails is tried once more by the
         // best-effort cleanup below, as a throw's pin is; one that still cannot be unlinked is left (an accepted cost).
         // Either way the reclaim backs off without trying anything else.
         try { dropAside(); } catch { pinned = true; return false; }
-        return true;
+        return LIVE_PID_KEPT;
       }
     }
     if (!matches) {
@@ -629,8 +631,13 @@ function reclaimMutex(dir, hooks, onPending) {
   if (!isReclaimable(decided, confirmed)) return false;
   hooks?.afterJudge?.(dir);
   // hooks.alive: a test seam standing in for the pid's liveness at the re-check.
-  if (!detachStalePidFile(dir, confirmed, hooks, (pid) => (hooks?.alive ?? isProcessAlive)(pid))) return false;
+  const detached = detachStalePidFile(dir, confirmed, hooks, (pid) => (hooks?.alive ?? isProcessAlive)(pid));
+  if (!detached) return false;
   hooks?.beforeRmdir?.(dir);
+  // #385 (2b): a live pid's file was left in place and the pin is gone. Nothing holds the directory for this reclaim
+  // any more, so it removes by path only what main's reclaim does first — one non-recursive rmdir — and never sweeps
+  // reclaim names (`rmdirReclaimed`): a sweep by path could act on a directory that has taken this one's place.
+  if (detached === LIVE_PID_KEPT) return removeDeletedLockDir(dir, confirmed);
   return rmdirReclaimed(dir, confirmed);
 }
 
