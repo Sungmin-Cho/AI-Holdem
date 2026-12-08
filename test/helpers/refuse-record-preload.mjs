@@ -2,7 +2,8 @@
 // HOLDEM_TEST_REFUSE_FLAG exists, this process's opens (`fs.openSync`) of the file named by HOLDEM_TEST_REFUSE_RECORD
 // throw an error with the code in HOLDEM_TEST_REFUSE_CODE — the way a Windows sharing violation (EBUSY) or pending
 // deletion (EPERM) refuses them; `none` throws one with no code at all — and each refusal appends a line to the file
-// named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal. The
+// named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal. When the process exits it
+// appends `exit` and its clock then. The
 // child's own code is not changed: it reads through the shared `fs` as it always does. Paths are compared by their
 // folder's real name.
 import fs from 'node:fs';
@@ -31,4 +32,5 @@ if (record && flag && code && log) {
     }
     return realOpen.call(this, file, ...rest);
   };
+  process.on('exit', () => { try { fs.appendFileSync(log, `exit ${Date.now()}\n`); } catch { /* the test reads what is there */ } });
 }

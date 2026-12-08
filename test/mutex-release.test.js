@@ -699,14 +699,17 @@ test('#368: a reclaim step refused by a sharing violation is still thrown at onc
 // deadline as that very object, told once to `onUnjudged`; the pid file is kept. The platform is stood in as Windows;
 // `fs.openSync` and `fs.readFileSync` refuse only the lock's pid file and its descriptors.
 // Through each of the three waiting wrappers, each told by `onUnjudged` once, with that object. The same for a lock with
-// no pid file at all, whose judging read is the listing of its reclaim names (`fs.readdirSync` of the lock's directory).
+// no pid file at all, whose judging read is the listing of its reclaim names (`fs.readdirSync` of the lock's directory);
+// for the first look at the lock's directory (`present`, `fs.statSync`); and for the read that confirms a dead owner
+// (`confirmed`: the pid file's opens after the first, which proved the owner dead, refused).
 test('#384: with no hooks, a pid file read refused at its open or at its descriptor\'s read is deferred and thrown as that very object', async (t) => {
   const entries = [
     ['withNamedLock', NAME, (root, options) => withNamedLock(root, NAME, () => 'entered', options)],
     ['withMutation', '.mutex', (root, options) => withMutation(root, () => 'entered', options)],
     ['runExclusive', '.mutex', (root, options) => runExclusive(root, () => 'entered', options)],
   ];
-  const cases = [['open', 'EBUSY'], ['open', 'EPERM'], ['read', 'EBUSY'], ['read', 'EPERM'], ['listing', 'EBUSY'], ['listing', 'EPERM']];
+  const cases = [['open', 'EBUSY'], ['open', 'EPERM'], ['read', 'EBUSY'], ['read', 'EPERM'], ['listing', 'EBUSY'], ['listing', 'EPERM'],
+    ['look', 'EBUSY'], ['look', 'EPERM'], ['confirmation', 'EBUSY'], ['confirmation', 'EPERM']];
   for (const [[entry, name, call], [at, code]] of entries.flatMap((e) => cases.map((c) => [e, c]))) {
     await t.test(`${entry}: at its ${at}, ${code}`, async (t) => {
       const root = createOwnedTempDir('holdem-mutex-unjudged');
@@ -714,17 +717,23 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
       if (at === 'listing') fs.mkdirSync(lockDir);
       else deadLock(root, name);
       const pidFile = path.join(lockDir, 'pid');
-      const refusal = Object.assign(new Error(`${code}: refused`), { code, syscall: at === 'listing' ? 'scandir' : at });
+      const syscall = { listing: 'scandir', look: 'stat', confirmation: 'open' }[at] ?? at;
+      const refusal = Object.assign(new Error(`${code}: refused`), { code, syscall });
       const fds = new Set();
-      let refused = 0;
-      const realOpen = fs.openSync, realRead = fs.readFileSync, realList = fs.readdirSync;
+      let refused = 0, opens = 0;
+      const realOpen = fs.openSync, realRead = fs.readFileSync, realList = fs.readdirSync, realStat = fs.statSync;
+      t.mock.method(fs, 'statSync', function statSeen(file, ...rest) {
+        if (at === 'look' && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refused += 1; throw refusal; }
+        return realStat.call(this, file, ...rest);
+      });
       t.mock.method(fs, 'readdirSync', function listSeen(file, ...rest) {
         if (at === 'listing' && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refused += 1; throw refusal; }
         return realList.call(this, file, ...rest);
       });
       t.mock.method(fs, 'openSync', function openSeen(file, ...rest) {
         if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
-          if (at === 'open') { refused += 1; throw refusal; }
+          opens += 1;
+          if (at === 'open' || (at === 'confirmation' && opens > 1)) { refused += 1; throw refusal; }
           const fd = realOpen.call(this, file, ...rest);
           fds.add(fd);
           return fd;
@@ -1209,6 +1218,63 @@ async function lateReleaseSchedule(t, asWindows) {
   assert.equal(absent(dir), true, 'the second release did not remove its own lock');
 }
 
+// The same with no hooks, the second lock's release left for later before the first's late release: Windows stood in,
+// the second release's unlink of its pid file refused (`EBUSY`, by `fs.unlinkSync` itself) through its wait on the
+// default clock, driven (`performance.now()`, `Atomics.wait`); the refusal lifts right after, before the first lock's
+// late release. The path's current lock is then recorded only as left for later — and the late release still leaves it
+// alone, though both identities read as the first lock's. The next acquire takes it back as it is (no rename into the
+// path), and its release frees the path.
+test('#385: with no hooks, the late release of a lock taken away meanwhile leaves alone the lock installed since and left for later', async (t) => {
+  if (skipOnWin32(t, 'the first lock is removed by hand while it is held')) return;
+  const root = createOwnedTempDir('holdem-mutex-generation');
+  const dir = path.join(root, NAME);
+  const pidFile = path.join(dir, 'pid');
+  let first = null;
+  const isTmp = (file) => path.dirname(file) === root && path.basename(file).startsWith(`${NAME}.`) && file.endsWith('.tmp');
+  const ofDir = (file) => file === dir || isTmp(file);
+  const ofPid = (file) => path.basename(file) === 'pid' && ofDir(path.dirname(file));
+  const realStat = fs.statSync, realUnlink = fs.unlinkSync, realRename = fs.renameSync;
+  t.mock.method(fs, 'statSync', function statReused(file, ...rest) {
+    const st = realStat.call(this, file, ...rest);
+    const name = path.resolve(String(file));
+    const reused = first && (ofDir(name) ? first.dir : ofPid(name) ? first.pid : null);
+    if (!reused) return st;
+    const big = typeof st.dev === 'bigint';
+    return Object.assign(Object.create(Object.getPrototypeOf(st)), st,
+      { dev: big ? reused.dev : Number(reused.dev), ino: big ? reused.ino : Number(reused.ino) });
+  });
+  const busy = Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY', syscall: 'unlink' });
+  let held = false, refused = 0, installs = 0, mono = 1_000_000;
+  t.mock.method(fs, 'unlinkSync', function unlinkHeld(file, ...rest) {
+    if (held && path.resolve(String(file)) === path.resolve(pidFile)) { refused += 1; throw busy; }
+    return realUnlink.call(this, file, ...rest);
+  });
+  t.mock.method(fs, 'renameSync', function renameSeen(from, to, ...rest) {
+    if (path.resolve(String(to)) === path.resolve(dir) && String(from).endsWith('.tmp')) installs += 1;
+    return realRename.call(this, from, to, ...rest);
+  });
+  t.mock.method(performance, 'now', () => mono);
+  t.mock.method(Atomics, 'wait', (array, index, value, ms) => { mono += ms; return 'timed-out'; });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => { Object.defineProperty(process, 'platform', platform); });
+  let second, afterLate, back;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    await withNamedLock(root, NAME, async () => {
+      first = { dir: identityOf(dir), pid: identityOf(pidFile) };
+      fs.rmSync(dir, { recursive: true });
+      held = true;
+      second = await withNamedLock(root, NAME, () => 'second');
+      held = false;
+    });
+    afterLate = [(() => { try { return fs.readFileSync(pidFile, 'utf8'); } catch (error) { return error.code; } })(), refused > 1, installs];
+    back = await withNamedLock(root, NAME, () => ['taken back', installs], { timeoutMs: 0 }).catch((error) => `failed ${error.code ?? error.message}`);
+  } finally { Object.defineProperty(process, 'platform', platform); }
+  first = null;
+  t.mock.restoreAll();
+  assert.deepEqual([second, afterLate, back, absent(pidFile), absent(dir)], ['second', [String(process.pid), true, 2], ['taken back', 2], true, true]);
+});
+
 // #385 (1), with no hooks at all, as production callers pass none: a take-back registers its install, so the release
 // that follows it dismantles the lock. The platform is stood in as Windows around the lock calls. The release's unlink of
 // its pid file is refused (`EBUSY`) by `fs.unlinkSync` itself, so that release leaves the lock for later (#362) after its
@@ -1492,7 +1558,8 @@ test('#385: by default the cap is on the real monotonic clock: a wall clock set 
 // round (its listing of the lock's parent, `fs.readdirSync`, moves the clocks instead). And with no options argument at
 // all — as the production callers of the synchronous wrappers call them — the budget is the default one. And when the
 // rounds' judging read is refused (Windows stood in; the owner's pid file refused at its open, `EBUSY`, `EPERM`), the
-// cap ends the wait as the deadline would: that refusal is thrown and told once, with no wait.
+// cap ends the wait as the deadline would: that refusal is thrown and told once, with no wait. A wall clock set forward
+// instead ends the wait at its deadline, with no hooks either.
 test('#385: by default the cap is in force with no hooks: a wall clock set back does not stretch a budget already spent', async (t) => {
   const BUDGET_MS = 40;
   const DEFAULT_BUDGET_MS = 3000; // engine/state.js MUTEX_TIMEOUT_MS
@@ -1509,6 +1576,13 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['the pid file refused (EBUSY), the budget spent', 1_000_000, BUDGET_MS, ['EBUSY', 0], { refused: 'EBUSY' }],
     ['the pid file refused (EPERM), the budget spent', 1_000_000, BUDGET_MS, ['EPERM', 0], { refused: 'EPERM' }],
     ['the pid file refused (EBUSY), one millisecond short of the budget', 1_000_000, BUDGET_MS - 1, ['waited', 1], { refused: 'EBUSY' }],
+    // The same with no observer passed, as an ordinary caller passes none: the refusal itself, at once.
+    ['the pid file refused (EBUSY), the budget spent, no observer', 1_000_000, BUDGET_MS, ['EBUSY', 0], { refused: 'EBUSY', observer: false }],
+    ['the pid file refused (EPERM), the budget spent, no observer', 1_000_000, BUDGET_MS, ['EPERM', 0], { refused: 'EPERM', observer: false }],
+    // The wall clock set forward an hour at the first look instead, the monotonic clock not moved: the deadline ends the
+    // wait at once, with options and with none.
+    ['the wall clock set forward, the budget not spent', 1_000_000, 0, ['LOCKED', 0], { forward: true }],
+    ['no options argument: the wall clock set forward', 1_000_000, 0, ['LOCKED', 0], { forward: true, options: false }],
   ];
   // `args`: the options argument, or none at all.
   const entries = [
@@ -1516,7 +1590,7 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['withMutation', '.mutex', (engine, root, args) => engine.withMutation(root, () => 'entered', ...args)],
     ['runExclusive', '.mutex', (engine, root, args) => engine.runExclusive(root, () => 'entered', ...args)],
   ];
-  for (const [[entry, name, call], [label, start, spent, expected, { at = 'look', options = true, refused = null } = {}]] of entries.flatMap((e) => rows.map((r) => [e, r]))) {
+  for (const [[entry, name, call], [label, start, spent, expected, { at = 'look', options = true, refused = null, forward = false, observer = true } = {}]] of entries.flatMap((e) => rows.map((r) => [e, r]))) {
     await t.test(`${entry}: ${label}`, async (t) => {
       const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
       t.after(() => { sleeper.kill(); });
@@ -1528,7 +1602,7 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
       let back = 0, waits = 0, mono = start;
       let refusal = null, thrown = null;
       const told = [];
-      const spend = () => { if (back === 0) { back = HOUR; mono += spent; } };
+      const spend = () => { if (back === 0) { back = forward ? -HOUR : HOUR; mono += spent; } };
       class SetBackDate extends RealDate {
         constructor(...args) { if (args.length === 0) super(realNow() - back); else super(...args); }
         static now() { return realNow() - back; }
@@ -1557,7 +1631,7 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
         const platform = Object.getOwnPropertyDescriptor(process, 'platform');
         if (refused) Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
         try {
-          const passed = refused ? [{ timeoutMs: BUDGET_MS, onUnjudged: (e) => { told.push(e); } }] : options ? [{ timeoutMs: BUDGET_MS }] : [];
+          const passed = refused && observer ? [{ timeoutMs: BUDGET_MS, onUnjudged: (e) => { told.push(e); } }] : options ? [{ timeoutMs: BUDGET_MS }] : [];
           // The synchronous wrappers throw where they are called; each outcome is read the same way.
           outcome = await Promise.resolve().then(() => call(engine, root, passed))
             .then(() => 'entered', (error) => { thrown = error; return error.code ?? error.message; });
@@ -1570,9 +1644,10 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
           stat.mock.restore();
         }
       } finally { globalThis.Date = RealDate; }
-      // A refusal at the cap is thrown as that very object, told once; none is told otherwise.
-      const toldRight = refused && expected[0] === refused ? told.length === 1 && told[0] === refusal && thrown === refusal : told.length === 0;
-      assert.deepEqual([outcome, waits, back, toldRight, fs.readFileSync(path.join(dir, 'pid'), 'utf8')], [...expected, HOUR, true, String(sleeper.pid)]);
+      // A refusal at the cap is thrown as that very object, told once to an observer passed; none is told otherwise.
+      const toldRight = refused && expected[0] === refused
+        ? thrown === refusal && told.length === (observer ? 1 : 0) && (!observer || told[0] === refusal) : told.length === 0;
+      assert.deepEqual([outcome, waits, back, toldRight, fs.readFileSync(path.join(dir, 'pid'), 'utf8')], [...expected, forward ? -HOUR : HOUR, true, String(sleeper.pid)]);
     });
   }
 });
@@ -1768,6 +1843,11 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     const kill = byProcessTable ? t.mock.method(process, 'kill', function killSeen(pid, signal, ...rest) {
       if (pid !== DEAD_PID || signal !== 0) return realKill.call(this, pid, signal, ...rest);
       if (linked) asked.push([pid, linked, listing(dir).length]);
+      // As with hooks.alive: the owner lets go, and the pin is gone too, before this reclaim unpins.
+      if (release === 'pin gone' && linked) {
+        letGo();
+        realUnlink(path.join(dir, fs.readdirSync(dir).find((name) => ownPin.test(name))));
+      }
       if (alive && linked) {
         if (byProcessTable === 'EPERM') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' });
         return true;
@@ -1828,6 +1908,13 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
     assert.deepEqual([await attempt(root, true, { release: 'pin gone' }), absent(path.join(root, NAME))],
+      [[entered, looked, ['unpin', 'rmdir', 'install'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
+  });
+  // The same with no hooks at all: the process table answers, the pin and the install are seen at the file system.
+  await t.test('the owner lets go and the pin is already gone at the unpin, with no hooks', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    assert.deepEqual([await attempt(root, true, { release: 'pin gone', byProcessTable: 'running', bare: true }), absent(path.join(root, NAME))],
       [[entered, looked, ['unpin', 'rmdir', 'install'], ['unlink pid', 'rmdir ENOTEMPTY']], true]);
   });
   // (나) The owner keeps its lock: the rmdir after the unpin meets its pid file, and everything stays as it was. The
@@ -2347,7 +2434,10 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
     fs.writeFileSync(path.join(root, NAME, 'pid'), `${DEAD_PID}\nThu Jan  1 00:00:00 1970`);
   };
   assert.deepEqual(await run(twoLines, {}), ['entered', [], true], 'a two-line record');
-  assert.deepEqual(await run(deadLock, { link: () => { throw coded('ENOTSUP'); } }), ['entered', [], true], 'the fallback without a link');
+  // Each link error that selects the no-link fallback (LINK_UNSUPPORTED): reclaimed, never re-checked.
+  for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK']) {
+    assert.deepEqual(await run(deadLock, { link: () => { throw coded(code); } }), ['entered', [], true], `the fallback without a link (${code})`);
+  }
   // A record rewritten in place with another valid pid (the same file, so both inode numbers match) is no match: the
   // reclaim backs off as for any mismatch, and never asks about the new pid.
   const rewritten = { afterLink: (dir) => { fs.writeFileSync(path.join(dir, 'pid'), String(process.pid)); } };
