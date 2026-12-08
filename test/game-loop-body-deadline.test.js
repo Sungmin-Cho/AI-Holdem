@@ -18,9 +18,9 @@
 //   late     fails with a TypeError of its own two check phases later (wait-action only): the call
 //            has ended by then, with its own reason. This is the bound #382 adds.
 // A site is judged only after its stalled stage was reached, and every test joins the loop's own
-// operation before it ends. Every stall is failed by the test itself when the test ends, so a run
-// against the old code unwinds too.
-import { test } from 'node:test';
+// operation, within a bound, before it ends. Every stall is failed by the test itself when the test
+// ends, so a run against the old code unwinds too.
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { getEventListeners } from 'node:events';
@@ -41,10 +41,13 @@ const REACH_MS = 20_000 * WIN32_SCALE;
 // The local probe budget for ①–③: short enough to keep these tests quick, long enough that the loop's
 // other, real probes (the ones not stalled) still answer within it on a slow runner.
 const PROBE_MS = process.platform === 'win32' ? 3_000 : 1_000;
+// How long the stop and the loop's own operation may take to end once every stall is released.
+const UNWIND_MS = 60_000 * WIN32_SCALE;
 
-// The relay calls' named deadline timers (`expireRelayCall`) and cancel listeners (`cancelRelayCall`), seen
-// through the globals the loop calls, so a test can tell which timer belongs to which request, with what
-// budget, which timer ended it, and that each call left nothing behind. A call adds its cancel listener and
+// The relay calls' named deadline timers (`expireRelayCall`), cancel listeners (`cancelRelayCall`) and
+// fallbacks (`endRelayCall`, the immediate a deadline or a cancel queues right after its abort), seen through
+// the globals the loop calls, so a test can tell which timer belongs to which request, with what budget,
+// which timer ended it, whether the call ended at its fallback, and that each call left nothing behind. A call adds its cancel listener and
 // then arms its timer, and sends its request in the same step: the timer records the listeners added just
 // before it, and the next request claims the timer. The old code has neither name: there the tests that need
 // them fail, and the controls check outcomes only.
@@ -54,8 +57,13 @@ const relayCalls = (() => {
   let firing = null;
   let added = [];          // every named listener added since the last reset: { target, type, listener }
   let unclaimed = [];      // named listeners added since the last named timer
+  let aborted = null;      // the stall whose request is being aborted in this step
+  const handles = new Set(); // named timers not yet fired or cleared, whatever a test reset
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
+  const realSetImmediate = globalThis.setImmediate;
+  const realClearImmediate = globalThis.clearImmediate;
+  const fallbacks = new WeakMap();
   globalThis.setTimeout = function setTimeout(callback, delay, ...rest) {
     if (callback?.name !== 'expireRelayCall') return realSetTimeout(callback, delay, ...rest);
     const timer = { armedAt: performance.now(), delay, state: 'started', claimed: false, claimable: true, cancels: unclaimed };
@@ -64,17 +72,35 @@ const relayCalls = (() => {
     queueMicrotask(() => { timer.claimable = false; });
     const handle = realSetTimeout((...args) => {
       timer.state = 'fired';
+      handles.delete(handle);
       firing = timer;
       try { return callback(...args); } finally { firing = null; }
     }, delay, ...rest);
     byHandle.set(handle, timer);
+    handles.add(handle);
     timers.push(timer);
     return handle;
   };
   globalThis.clearTimeout = function clearTimeout(handle) {
     const timer = handle && typeof handle === 'object' ? byHandle.get(handle) : undefined;
     if (timer?.state === 'started') timer.state = 'cleared';
+    handles.delete(handle);
     return realClearTimeout(handle);
+  };
+  // A call queues its fallback in the same step as the abort of its request: the stall that saw that abort
+  // owns it.
+  globalThis.setImmediate = function setImmediate(callback, ...rest) {
+    if (callback?.name !== 'endRelayCall') return realSetImmediate(callback, ...rest);
+    const fallback = { state: 'queued' };
+    if (aborted) { aborted.fallback = fallback; aborted = null; }
+    const handle = realSetImmediate((...args) => { fallback.state = 'ran'; return callback(...args); }, ...rest);
+    fallbacks.set(handle, fallback);
+    return handle;
+  };
+  globalThis.clearImmediate = function clearImmediate(handle) {
+    const fallback = handle && typeof handle === 'object' ? fallbacks.get(handle) : undefined;
+    if (fallback?.state === 'queued') fallback.state = 'cleared';
+    return realClearImmediate(handle);
   };
   const realAdd = EventTarget.prototype.addEventListener;
   EventTarget.prototype.addEventListener = function addEventListener(type, listener, ...rest) {
@@ -88,7 +114,18 @@ const relayCalls = (() => {
   // What is still attached is read from the targets themselves, not from a model of add and remove.
   const stillAttached = ({ target, type, listener }) => getEventListeners(target, type).includes(listener);
   return {
-    reset() { timers = []; byHandle = new WeakMap(); added = []; unclaimed = []; },
+    reset() { timers = []; byHandle = new WeakMap(); added = []; unclaimed = []; aborted = null; },
+    // Called by a stall as its request is aborted; the claim lapses at the end of this step.
+    aborting(stall) {
+      aborted = stall;
+      queueMicrotask(() => { if (aborted === stall) aborted = null; });
+    },
+    // After each test (its assertions have run): a deadline timer a broken call left running is not left
+    // to keep the process alive.
+    dispose() {
+      for (const handle of handles) realClearTimeout(handle);
+      handles.clear();
+    },
     // The named timer armed for the request being sent now: armed in this same step, still running, and not
     // claimed by an earlier request.
     claim() {
@@ -107,6 +144,8 @@ const relayCalls = (() => {
   };
 })();
 
+afterEach(() => relayCalls.dispose());
+
 // Wraps globalThis.fetch until the test ends. `match({ url, headers }, index)` picks the requests to
 // stall (`index` counts the requests it was asked about). Returns the stalls, in call order.
 function stallRequests(t, match, { stage = 'body', answer, status = 200 } = {}) {
@@ -121,13 +160,14 @@ function stallRequests(t, match, { stage = 'body', answer, status = 200 } = {}) 
     if (!match(request, asked++)) return realFetch(url, init);
     // A request that would stall after the test began to unwind fails at once instead.
     if (closing) return Promise.reject(new TypeError('the test is unwinding'));
-    const stall = { url: request.url, calledAt: performance.now(), armed, enteredAt: null,
-      abortedAt: null, abortedBy: null, reason: undefined, reply: null };
+    const stall = { url: request.url, calledAt: performance.now(), armed, answer, enteredAt: null,
+      abortedAt: null, abortedBy: null, reason: undefined, reply: null, fallback: null };
     let fail;
     const released = new Promise((_, reject) => { fail = reject; });
     released.catch(() => {});
     stall.release = (reason = new TypeError('stalled by the test')) => fail(reason);
-    init.signal?.addEventListener('abort', () => {
+    const onAbort = () => {
+      relayCalls.aborting(stall);
       stall.abortedAt ??= performance.now();
       stall.abortedBy = relayCalls.firing();
       stall.reason = init.signal.reason;
@@ -135,7 +175,10 @@ function stallRequests(t, match, { stage = 'body', answer, status = 200 } = {}) 
       if (answer === 'answers') stall.release(new TypeError('terminated'));
       if (answer === 'next') setImmediate(() => stall.release(new TypeError('terminated')));
       if (answer === 'late') setImmediate(() => setImmediate(() => stall.release(new TypeError('terminated'))));
-    }, { once: true });
+    };
+    init.signal?.addEventListener('abort', onAbort, { once: true });
+    // A request that is never aborted (the old code drops an unread one) would keep the observer.
+    stall.detach = () => init.signal?.removeEventListener('abort', onAbort);
     stalls.push(stall);
     if (stage === 'request') {
       stall.enteredAt = stall.calledAt;
@@ -162,6 +205,7 @@ function stallRequests(t, match, { stage = 'body', answer, status = 200 } = {}) 
   };
   t.after(() => {
     stalls.close();
+    for (const stall of stalls) stall.detach();
     globalThis.fetch = realFetch;
   });
   return stalls;
@@ -193,12 +237,25 @@ function eventLog() {
 const reached = (stalls, what, ms = REACH_MS) => waitFor(() => stalls[0]?.enteredAt != null, `${what} was never reached`, ms);
 
 // Stop first, then let every stall go, then join the stop and the loop's own operation: a run against
-// the old code is still inside its stalled read and ends only once the stall does.
+// the old code is still inside its stalled read and ends only once the stall does. The join is bounded, so
+// a request the test does not own cannot hold the test past it, and a failed stop fails the test.
 async function unwind(loop, operation, stalls) {
-  const stopping = loop.requestStop().catch(() => {});
+  const stopping = loop.requestStop();
+  stopping.catch(() => {});
   stalls.close();
-  await stopping;
-  await operation?.catch(() => {});
+  const joined = await settledWithin(Promise.allSettled([stopping, operation ?? Promise.resolve()]), UNWIND_MS);
+  assert.ok(!joined.late, 'the stop and the loop\'s operation ended once every stall was released');
+  const [stop] = joined.value;
+  if (stop.status === 'rejected') throw stop.reason;
+}
+
+// Once the loop has its named fallback: a stall that ignored the abort, or answered after the fallback, was
+// ended by the call's fallback; one that answered first had its fallback cleared when the call ended.
+function assertFallback(stall) {
+  const endsAtFallback = stall.answer === 'ignores' || stall.answer === 'late';
+  assert.ok(stall.fallback, 'the abort queued the call\'s fallback');
+  assert.equal(stall.fallback.state, endsAtFallback ? 'ran' : 'cleared',
+    endsAtFallback ? 'the call ended at its fallback' : 'the stage answered first, and the call cleared its fallback');
 }
 
 // The stalled request was ended by the abort of its own deadline: the site's reason, and — once the loop
@@ -214,6 +271,7 @@ function assertDeadlineAbort(stall, { budgetMs, reasonName, helper = true }) {
     assert.equal(stall.abortedBy, stall.armed, 'and that timer aborted the request');
     assert.ok(stall.abortedAt - stall.armed.armedAt >= budgetMs - 1,
       `no sooner than the budget (${Math.round(stall.abortedAt - stall.armed.armedAt)} ms)`);
+    assertFallback(stall);
   }
   assert.ok(stall.abortedAt - stall.calledAt < budgetMs + SLACK_MS,
     `at the deadline (${Math.round(stall.abortedAt - stall.calledAt)} ms after the request)`);
@@ -412,11 +470,11 @@ for (const [stage, answer] of [['body', 'ignores'], ['body', 'honours'], ['reque
 
 // ⑤ wait-action — the managed loop's long poll for the host's action: waitFor + 10 s, ended early by a
 // pause or a stop. `pick` chooses the long poll to stall.
-async function stalledWait(t, { answer, waitMs, pick, status = 200, stage = 'body' }) {
+async function stalledWait(t, { answer, waitMs, pick, status = 200, stage = 'body', actionTimeoutMs }) {
   const gameDir = tmpGame();
   const { events, log } = eventLog();
   const loop = createGameLoop({ gameDir, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {
-    port: 0, waitMs, opponentRuntime: 'policy', controlProtocolVersion: 1, log,
+    port: 0, waitMs, opponentRuntime: 'policy', controlProtocolVersion: 1, log, ...(actionTimeoutMs ? { actionTimeoutMs } : {}),
   } });
   t.after(() => loop.requestStop().catch(() => {}));
   await loop.bootstrap({ ai: 1, stack: 5_000, opponentRuntime: 'policy' });
@@ -443,7 +501,8 @@ for (const [stage, answer] of [['body', 'ignores'], ['body', 'honours'], ['body'
     relayCalls.reset();
     const helper = answer === 'ignores' || answer === 'late';
     const budgetMs = 40 + 10_000;
-    const { events, loop, running, stalls, polls } = await stalledWait(t, { answer, stage, waitMs: 40, pick: (url, index) => index === 0 });
+    // The poll after the recovery is stalled too, so the test, not the relay, decides when it ends.
+    const { events, loop, running, stalls, polls } = await stalledWait(t, { answer, stage, waitMs: 40, pick: (url, index) => index <= 1 });
     let failed = null;
     try {
       await reached(stalls, `the long poll's ${stage}`);
@@ -456,7 +515,7 @@ for (const [stage, answer] of [['body', 'ignores'], ['body', 'honours'], ['body'
     assert.equal(failed.message, expected);
     assert.ok(failed.seenAt - stalls[0].calledAt < budgetMs + SLACK_MS, 'the long poll ended at its deadline');
     assertDeadlineAbort(stalls[0], { budgetMs, reasonName: 'TimeoutError', helper });
-    assert.equal(stalls.length, 1);
+    assert.equal(stalls.length, 2, 'the stalled poll and the one after the recovery');
     assertNothingLeft({ helper });
   });
 }
@@ -609,6 +668,31 @@ test('#382 ⑤e wait-action: a refused long poll is a wait failure at once, its 
   assertNothingLeft();
 });
 
+// The human turn's own deadline: once it has passed, the loop closes the decision and drains it with
+// timeoutMs=0 (`drain: true`). A drain that fails leaves the run with its error, as before.
+for (const answer of ['ignores', 'honours']) {
+  test(`#382 ⑤g wait-action: a stalled drain at the human deadline ends at its own 10 s deadline and the run fails with it as before (${answer})`, { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+    relayCalls.reset();
+    const helper = answer === 'ignores';
+    let drains = 0;
+    const { loop, running, stalls } = await stalledWait(t, { answer, waitMs: 60_000, actionTimeoutMs: 2_000,
+      pick: (url) => url.searchParams.get('timeoutMs') === '0' && ++drains === 1 });
+    let ran = null;
+    try {
+      await reached(stalls, 'the drain\'s body');
+      ran = await settledWithin(running, 10_000 + 2 * SLACK_MS);
+    } finally {
+      await unwind(loop, running, stalls);
+    }
+    assert.ok(!ran.late, `the run ended (${describe(ran, stalls[0].calledAt)})`);
+    assert.equal(ran.error?.name, 'TimeoutError', describe(ran, stalls[0].calledAt));
+    assert.equal(ran.error?.code, 23);
+    assert.ok(ran.at - stalls[0].calledAt < 10_000 + SLACK_MS, 'at the drain\'s deadline');
+    assertDeadlineAbort(stalls[0], { budgetMs: 10_000, reasonName: 'TimeoutError', helper });
+    assertNothingLeft({ helper });
+  });
+}
+
 // The stall was ended by the cancel — its AbortError, no deadline timer — soon after it was asked for. Once
 // the loop has its named timer and listener: the request's own call armed its timer with the long poll's
 // budget and cleared it, added one cancel listener to the signal the cancel aborted, and removed it.
@@ -625,6 +709,7 @@ function assertCancelled(stall, askedAt, helper, budgetMs) {
     const [cancel] = stall.armed.cancels;
     assert.ok(cancel.target.aborted && cancel.target.reason === stall.reason, 'to the signal whose abort ended the request');
     assert.equal(relayCalls.stillAttached(cancel), false, 'and removed it');
+    assertFallback(stall);
   }
 }
 

@@ -225,7 +225,7 @@ function boundedRelayCall(budgetMs, { reason, cancel = null }) {
   const end = (why) => {
     if (request.signal.aborted) return;
     request.abort(why);
-    fallback = setImmediate(() => endCall(why));
+    fallback = setImmediate(function endRelayCall() { endCall(why); });
   };
   const cancelRelayCall = () => { if (cancel.aborted) end(cancel.reason); };
   if (cancel) {
