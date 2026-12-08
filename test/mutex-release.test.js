@@ -741,7 +741,7 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
         return realOpen.call(this, file, ...rest);
       });
       t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
-        if (typeof file === 'number' && fds.has(file)) { refused += 1; throw refusal; }
+        if (at === 'read' && typeof file === 'number' && fds.has(file)) { refused += 1; throw refusal; }
         return realRead.call(this, file, ...rest);
       });
       const platform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -754,8 +754,11 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
           .then(() => null, (e) => e);
       } finally { Object.defineProperty(process, 'platform', platform); }
       t.mock.restoreAll();
-      assert.deepEqual([error === refusal, told.length, told[0] === refusal, refused > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8')],
-        [true, 1, true, true, at === 'listing' ? [] : String(DEAD_PID)]);
+      // The confirmation cell is refused at the confirming read itself: the record's second open, once, the first read
+      // having proved its owner dead.
+      assert.deepEqual([error === refusal, told.length, told[0] === refusal, refused > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8'),
+        at === 'confirmation' ? [opens, refused] : null],
+      [true, 1, true, true, at === 'listing' ? [] : String(DEAD_PID), at === 'confirmation' ? [2, 1] : null]);
     });
   }
 });

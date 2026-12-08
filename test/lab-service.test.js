@@ -1882,7 +1882,7 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
       return realOpen(file, ...rest);
     };
     const read = (file, ...rest) => {
-      if (typeof file === 'number' && fds.has(file)) { refusals += 1; throw refused(code, 'read'); }
+      if (at === 'read' && typeof file === 'number' && fds.has(file)) { refusals += 1; throw refused(code, 'read'); }
       return realRead(file, ...rest);
     };
     const platform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -1901,8 +1901,10 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
       fs.statSync = realStat;
       fs.readdirSync = realList;
     }
-    seen.push([`no lockHooks, refused at the ${at} (${code})`, outcome, entered, refusals > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8')]);
-    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, at === 'listing' ? [] : '4194300']);
+    // The confirmation cell is refused at the confirming read itself: the record's second open, once.
+    seen.push([`no lockHooks, refused at the ${at} (${code})`, outcome, entered, refusals > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8'),
+      at === 'confirmation' ? [opens, refusals] : null]);
+    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, at === 'listing' ? [] : '4194300', at === 'confirmation' ? [2, 1] : null]);
   }
   assert.deepEqual(seen.slice(-judgingCells.length), wanted.slice(-judgingCells.length));
   // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM
