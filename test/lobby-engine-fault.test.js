@@ -212,7 +212,12 @@ test('#383 path 3: a stale decision is not open, whatever its buttons show', () 
   assert.equal(run(resumePollScript(deadline), table.document, clock.now), `waiting: notice ${STALE}`);
   table.set({ notice: CLOSED });
   assert.equal(run(resumePollScript(deadline), table.document, clock.now), `waiting: notice ${CLOSED}`);
-  table.set({ notice: '' });
+  // The next view is another seat's turn: observe() clears the notice, and paintActionBar
+  // (server/public/app.js) hides the bar and returns before it would touch fold, so the old
+  // decision's fold stays enabled on a connected table. That is not the host's open decision.
+  table.set({ bar: false, notice: '' });
+  assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting');
+  table.set({ bar: true });
   assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'open');
   table.set({ fold: false });
   assert.equal(run(resumePollScript(deadline), table.document, clock.now), 'waiting');

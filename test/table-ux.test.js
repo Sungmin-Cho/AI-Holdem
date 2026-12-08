@@ -517,28 +517,28 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   offered  once settled the retry is offered (path 1: also after resume); accepted rows never offer it
 //   POSTs    POSTs in all: path 1 one retry (2); path 3 one retry, then none on the closed decision
 //            (2+0); accepted rows never send again (1)
-//   same     the retry resends the identical request
+//   same     the retry resends the identical request, the fold's intent note included
 //
 // row path phase at the  pending at the disconnect, then          kept        pending offered   POSTs            same
 //          disconnect
-// 1a  1    sending       POST; refused GAME_PAUSED                m25 m32     m26     m28 m29   2: m26 m28       m31
-// 1b  1    reconciling   the read after the refusal; it fails     m25 m27     m26     m28 m29   2: m26 m28       m31
-// 1c  1    unknown       — (refused; the read failed)             m25         —       m28 m29   2: m28           m31
-// 3a  3    sending       POST; cut (TypeError)                    m25 m23     m26     m29       2+0: m26 m29 m36 m31
-// 3b  3    sending       POST; 200 with an empty or cut body      m25 m23 m34 m26     m29       2+0: m26 m29 m36 m31
+// 1a  1    sending       POST; refused GAME_PAUSED                m25 m32     m26     m28 m29   2: m26 m28       m31 m39
+// 1b  1    reconciling   the read after the refusal; it fails     m25 m27     m26     m28 m29   2: m26 m28       m31 m39
+// 1c  1    unknown       — (refused; the read failed)             m25         —       m28 m29   2: m28           m31 m39
+// 3a  3    sending       POST; cut (TypeError)                    m25 m23     m26     m29       2+0: m26 m29 m36 m31 m39
+// 3b  3    sending       POST; 200 with an empty or cut body      m25 m23 m34 m26     m29       2+0: m26 m29 m36 m31 m39
 //                        (SyntaxError)
-// 3c  3    sending       POST; no answer (TIMEOUT)                m25 m23 m35 m26     m29       2+0: m26 m29 m36 m31
-// 3d  3    sending       POST; refused 409 APP_UNAVAILABLE        m25 m32 m33 m26     m29       2+0: m26 m29 m36 m31
+// 3c  3    sending       POST; no answer (TIMEOUT)                m25 m23 m35 m26     m29       2+0: m26 m29 m36 m31 m39
+// 3d  3    sending       POST; refused 409 APP_UNAVAILABLE        m25 m32 m33 m26     m29       2+0: m26 m29 m36 m31 m39
 // 3e  3    sending       POST; answered 200 ok                    m25         m26     never m24 1: m24 m26       —
-// 3f  3    reconciling   POST and a hint-clear's read; both fail  m25 m23 m27 m26     m29       2+0: m26 m29 m36 m31
-// 3g  3    reconciling   the read after the cut; it fails         m25 m27     m26     m29       2+0: m26 m29 m36 m31
+// 3f  3    reconciling   POST and a hint-clear's read; both fail  m25 m23 m27 m26     m29       2+0: m26 m29 m36 m31 m39
+// 3g  3    reconciling   the read after the cut; it fails         m25 m27     m26     m29       2+0: m26 m29 m36 m31 m39
 // 3h  3    accepted      POST, after a hint-clear's read saw      m25 m23     m37     never m30 1: m30 m37       —
 //                        `accepted`; the POST is then cut
 // 3i  3    delivered     as 3h, the read saw `delivered`          m25 m23     m37     never m30 1: m30 m37       —
-// 3j  3    unknown       — (cut; the read failed)                 m25         —       m29       2+0: m29 m36     m31
+// 3j  3    unknown       — (cut; the read failed)                 m25         —       m29       2+0: m29 m36     m31 m39
 // 3k  3    accepted      — (answered 200 ok)                      m25         —       never m30 1: m30           —
 // 3l  3    delivered     — (answered; a read saw `delivered`)     m25         —       never m30 1: m30           —
-// u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31
+// u   1    unreceived    — (a read saw no receipt: no #383 path   m25         —       m28 m29   2: m28           m31 m39
 //                        makes it; pinned as the last waiting phase)
 //
 // Mutations, each one line:
@@ -556,6 +556,7 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m35 sendAction's catch releases the request on TIMEOUT
 //   m36 STALE_DECISION does not close the decision
 //   m37 canRetry drops both !sendingCount and !knownReceipt
+//   m39 the retry goes out without the fold's intent note
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); several disconnects in one outage; a disconnect during the
@@ -567,26 +568,28 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
   // Microtasks only: no timer runs meanwhile, so the controller's request timeout cannot fire.
   const until=async(what,done)=>{for(let turns=0;!done()&&turns<50;turns+=1)await Promise.resolve();assert.ok(done(),what);};
   const cut=()=>new TypeError('Failed to fetch');
+  // app.js sends the fold with the intent note's text; the note is part of the request a retry resends.
+  const NOTE='folding to the 3-bet';
   // The POST has gone out and is pending at the disconnect; `answer` settles it after.
-  const pendingPost=(answer)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+  const pendingPost=(answer)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
     return {settle:async()=>{answer(post);await sent;}};};
   // The POST has settled and the read the send started is pending at the disconnect; it fails after.
-  const pendingRead=(post)=>async(f,io)=>{const read=deferred();io.post=post;f.setStatus(read.promise);const sent=f.controller.send('fold');
+  const pendingRead=(post)=>async(f,io)=>{const read=deferred();io.post=post;f.setStatus(read.promise);const sent=f.controller.send('fold',undefined,NOTE);
     await until('the read after the POST is pending',()=>f.sent.length===1&&f.controller.state.phase==='reconciling');
     return {settle:async()=>{read.reject(unavailable());await sent;}};};
   // A hint-clear's read (app.js: hint-clear → reconcile) starts while the POST is pending.
-  const hintClearRead=async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+  const hintClearRead=async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
     f.setStatus(read.promise);const reading=f.controller.reconcile();
     return {settle:async()=>{post.reject(cut());read.reject(unavailable());await sent;await reading;}};};
   // That read saw the relay's receipt while the POST is pending; the POST is cut after the disconnect.
-  const receiptSeen=(receipt)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold');
+  const receiptSeen=(receipt)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
     f.setStatus({ok:true,decisionId:legal.decisionId,requestId:f.sent[0].requestId,phase:receipt});await f.controller.reconcile();
     return {settle:async()=>{f.setStatus(unavailable());post.reject(cut());await sent;}};};
   // Everything settled before the disconnect.
-  const settled=(post,status=null,after=async()=>{})=>async(f,io)=>{io.post=post;if(status)f.setStatus(status);await f.controller.send('fold');await after(f);return {settle:async()=>{}};};
+  const settled=(post,status=null,after=async()=>{})=>async(f,io)=>{io.post=post;if(status)f.setStatus(status);await f.controller.send('fold',undefined,NOTE);await after(f);return {settle:async()=>{}};};
   const refused=(code)=>()=>({ok:false,code});
   const rows=[
     {row:'1a',path:1,phase:'sending',pending:true,reach:pendingPost((post)=>post.resolve(refused('GAME_PAUSED')()))},
