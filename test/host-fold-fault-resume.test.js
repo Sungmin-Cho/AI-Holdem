@@ -112,7 +112,10 @@ async function damagedHostTurn(t) {
   const api = async (endpoint, init = {}) => {
     const response = await local(`${app.origin}/api/game/${game.gameId}/${endpoint}`,
       { ...init, headers: { ...headers, 'x-game-epoch': game.gameEpoch } });
-    return { status: response.status, body: await response.json() };
+    // An empty body is kept as null: the app cuts a relay response it is passing on once the
+    // relay binding is gone (tools/app-server.js), after the status line went out.
+    const text = await response.text();
+    return { status: response.status, body: text === '' ? null : JSON.parse(text) };
   };
   const hostDecision = async () => (await waitFor('the host\'s open decision', async () => {
     const snapshot = await api('snapshot');
@@ -233,10 +236,17 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   const game = await damagedHostTurn(t);
   // The relay accepts the fold; the loop's step reads the damage and fails. The table lost this
   // response: it holds the request with only a retry on offer.
+  // The relay wakes the loop before it answers the POST, so the loop may fail and drop the relay
+  // binding before the app has passed the answer on: the app then ends the 200 without its body.
+  // That is this path's lost response; the relay's durable receipt is the proof of admission.
   const requestId = randomUUID();
-  assert.deepEqual(await game.fold(game.decisionId, requestId), { status: 200, body: { ok: true } });
+  const accepted = await game.fold(game.decisionId, requestId);
+  assert.ok(accepted.status === 200 && (accepted.body === null || (accepted.body.ok === true && Object.keys(accepted.body).length === 1)),
+    `the relay accepted the fold: ${JSON.stringify(accepted)}`);
   await game.failed();
-  assert.deepEqual({ requestId: game.receipt().requestId, decisionId: game.receipt().decisionId }, { requestId, decisionId: game.decisionId });
+  const admitted = game.receipt();
+  assert.deepEqual({ requestId: admitted.requestId, decisionId: admitted.decisionId }, { requestId, decisionId: game.decisionId });
+  assert.ok(['accepted', 'delivered'].includes(admitted.phase), `the receipt holds the fold, not yet applied: ${JSON.stringify(admitted)}`);
   await game.restoreAndResume();
   // The resumed loop applies the fold the relay had accepted: the decision closes on its own.
   const applied = await waitFor('the accepted fold to be applied', async () => {
