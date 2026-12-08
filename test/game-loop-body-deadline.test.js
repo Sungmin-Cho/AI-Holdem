@@ -624,10 +624,10 @@ for (const answer of ['ignores', 'honours']) {
       const host = await publishedHostDecision(gameDir, REACH_MS);
       decisionId = host.snapshot.view.legal.decisionId;
       before = readJson(path.join(gameDir, 'state.json')).stateVersion;
-      const sent = await settledWithin(fetch(`http://127.0.0.1:${host.lock.port}/api/action?token=${host.lock.sessionToken}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(SLACK_MS),
+      const sent = await settledWithin(relayRequest(`http://127.0.0.1:${host.lock.port}/api/action?token=${host.lock.sessionToken}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ decisionId, requestId: 'delivered-then-paused', action: host.snapshot.view.legal.canCheck ? 'check' : 'fold' }),
-      }), SLACK_MS);
+      }, SLACK_MS), SLACK_MS + 1_000);
       assert.equal(sent.value?.status, 200, 'the relay accepted the host action');
       await reached(stalls, 'the delivered reply\'s body', SLACK_MS);
       // The relay delivered this very action to this long poll: its receipt is `delivered`, not merely accepted.
@@ -746,12 +746,25 @@ async function publishedHostDecision(gameDir, timeoutMs) {
   }, 'the host decision was not published', timeoutMs);
 }
 
-// One of the test's own reads of the relay: the body or null. Its callers bound it with settledWithin.
-async function readRelayJson(url, headers = {}) {
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(1_000) });
-  if (!response.ok) { response.body?.cancel().catch(() => {}); return null; }
-  return response.json();
+// One of the test's own requests to the relay: its status and its JSON body (null when it is not ok or not
+// JSON). Its deadline is cleared, and an unread body dropped, when it returns, so nothing of it outlives the
+// call. Its callers also bound it with settledWithin.
+async function relayRequest(url, { method = 'GET', headers = {}, body } = {}, deadlineMs = 1_000) {
+  const request = new AbortController();
+  const timer = setTimeout(() => request.abort(new DOMException('the test\'s request timed out', 'TimeoutError')), deadlineMs);
+  try {
+    const response = await fetch(url, { method, headers, body, signal: request.signal });
+    const text = await response.text();
+    let parsed = null;
+    try { parsed = response.ok ? JSON.parse(text) : null; } catch { /* not JSON */ }
+    return { status: response.status, body: parsed };
+  } finally {
+    clearTimeout(timer);
+    request.abort();
+  }
 }
+
+const readRelayJson = async (url) => (await relayRequest(url)).body;
 
 // A relay of the managed protocol, as a loop before this one left it running.
 async function startManagedRelay(t, gameDir, token) {
