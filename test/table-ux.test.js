@@ -457,6 +457,45 @@ test('#383: a retry of a fold the resumed loop already applied is answered STALE
   assert.deepEqual({phase:f.controller.state.phase,decisionId:f.controller.state.decisionId,notice:f.controller.state.notice},{phase:'idle',decisionId:'d-2-preflop-1',notice:null});
   await f.controller.send('check');assert.equal(f.sent.length,3);assert.equal(f.sent[2].decisionId,'d-2-preflop-1');
 });
+// #383 path 3 in the browser's order: the event stream closes while the accepted fold's POST is
+// pending, then the POST fails. The request is still the table's: after resume its retry resends
+// it and meets the closed decision.
+test('#383: a fold whose POST is pending when the table disconnects and then fails keeps its request; its retry meets STALE_DECISION',async()=>{
+  let fail=null;let held=true;
+  const f=fixture({post:()=>held?new Promise((_,reject)=>{fail=reject;}):{ok:false,code:'STALE_DECISION'}});await f.controller.connect(f.snapshot);
+  f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
+  const sending=f.controller.send('fold');
+  // The POST starts a microtask later; microtasks alone let no timer (the request's timeout) run.
+  for(let turns=0;fail===null&&turns<20;turns+=1)await Promise.resolve();
+  const [lost]=f.sent;
+  assert.ok(fail!==null&&lost!==undefined,'the POST has gone out');
+  assert.equal(f.controller.state.phase,'sending','the POST waits for its answer');
+  f.controller.disconnect();
+  fail(new TypeError('Failed to fetch'));await sending;
+  assert.deepEqual({phase:f.controller.state.phase,canRetry:f.controller.state.canRetry,disabled:f.controller.state.disabled,requestId:f.controller.state.requestId},
+    {phase:'unknown',canRetry:true,disabled:true,requestId:lost.requestId});
+  held=false;await f.controller.retry();
+  assert.equal(f.sent.length,2);assert.deepEqual(f.sent[1],lost);
+  assert.deepEqual({phase:f.controller.state.phase,decisionId:f.controller.state.decisionId,disabled:f.controller.state.disabled,canRetry:f.controller.state.canRetry,notice:f.controller.state.notice},
+    {phase:'idle',decisionId:legal.decisionId,disabled:false,canRetry:false,notice:{code:'STALE_DECISION'}});
+});
+// The third outcome of a POST pending at the disconnect: its answer arrives (the relay accepted the
+// fold and the app passed the answer on). The table holds it as accepted and never sends it again.
+test('#383: a fold whose POST is answered after the table disconnected is accepted and never sent again',async()=>{
+  let answer=null;const f=fixture({post:()=>new Promise((resolve)=>{answer=resolve;})});await f.controller.connect(f.snapshot);
+  f.setStatus(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}));
+  const sending=f.controller.send('fold');
+  for(let turns=0;answer===null&&turns<20;turns+=1)await Promise.resolve();
+  const [accepted]=f.sent;
+  assert.ok(answer!==null&&accepted!==undefined,'the POST has gone out');
+  assert.equal(f.controller.state.phase,'sending','the POST waits for its answer');
+  f.controller.disconnect();
+  answer({ok:true});await sending;
+  assert.deepEqual({phase:f.controller.state.phase,requestId:f.controller.state.requestId,canRetry:f.controller.state.canRetry,notice:f.controller.state.notice},
+    {phase:'accepted',requestId:accepted.requestId,canRetry:false,notice:null});
+  await f.controller.retry();await f.controller.send('fold');
+  assert.equal(f.sent.length,1,'the accepted request is not sent again');
+});
 test('#383: after STALE_DECISION, the next decision arriving as a view update (observe) clears the notice and reopens input',async()=>{
   const states=[];let reopen;const reopened=new Promise((resolve)=>{reopen=resolve;});
   const onState=(state)=>{states.push(state);if(state.decisionId==='d-2-preflop-1'&&state.phase==='idle')reopen(state);};
