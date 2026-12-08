@@ -354,8 +354,9 @@ export async function runLobbyJourney(outDir) {
     // find the damage before the fold arrives) leaves the restored decision holding the host's
     // fold as an intent the relay never received: the table offers only its retry and fold stays
     // disabled. The poll presses that retry, so the fold reaches the resumed loop and the host's
-    // next decision opens; it takes a decision as open only on a connected table without an
-    // action notice, and presses no retry past its deadline (lobby-engine-fault.mjs, #383). As in
+    // next decision opens; it takes a decision as open only on a connected table that does not
+    // show a closed-decision notice (STALE_DECISION, DECISION_CLOSED), and presses no retry past
+    // its deadline (lobby-engine-fault.mjs, #383). As in
     // the fault loop, an evaluation that fails is recorded and polling goes on, since this loop
     // issues evaluations the step before #367 did not.
     if (PROBE==='lost') {
