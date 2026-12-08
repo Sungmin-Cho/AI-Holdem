@@ -604,6 +604,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       releases the request (the journey's drive can press the retry during the outage)
 //   m56 a read's snapshot older than the table's view is applied when neither has a host decision
 //   m57 a read refused as STALE_SNAPSHOT releases the request
+//   m58 a closed-decision answer that arrives while a read is pending does not close the decision
+//   m60 a snapshot with no host decision is applied with an action status of another decision
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
