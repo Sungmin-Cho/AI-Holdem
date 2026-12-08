@@ -1001,6 +1001,20 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
   const mixed = () => { throw clock < DELETE_PENDING_WAIT_MS - 40 ? busy : pendingDeletion; };
   assert.equal(hasLiveLockHolder(gameDir, { platform: 'win32', readFile: mixed, sleep, now }), true);
   assert.ok(clock >= DELETE_PENDING_WAIT_MS && clock < DELETE_PENDING_WAIT_MS + 100, `waited ${clock} ms`);
+  // The bound to the millisecond, for each code: the reads fall every 20 ms (the wait's own interval) from 0, so one
+  // falls at 2,000 ms exactly. Refused there, the answer is held, after 101 reads; the record that goes right after is
+  // never read. A bound a millisecond longer, or a strict comparison, reads it once more and answers not held.
+  for (const refusal of [busy, pendingDeletion]) {
+    clock = 0;
+    const readsAt = [];
+    const edge = () => {
+      readsAt.push(clock);
+      if (clock <= DELETE_PENDING_WAIT_MS) throw refusal;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    assert.deepEqual([hasLiveLockHolder(gameDir, { platform: 'win32', readFile: edge, sleep, now }), readsAt.length, readsAt.at(-1)],
+      [true, 101, DELETE_PENDING_WAIT_MS], refusal.code);
+  }
   // Elsewhere EBUSY is no sharing violation: thrown at once, read once (as before), on every platform but Windows.
   for (const platform of ['linux', 'darwin']) {
     const posix = reads(busy);
@@ -1201,6 +1215,7 @@ test('#306 #384: only a Windows pending deletion (EPERM) or sharing violation (E
   const failure = (fields) => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', ...fields });
   assert.equal(isPendingReadFailure(failure({ fsCode: 'EPERM' }), 'win32'), true);
   assert.equal(isPendingReadFailure(failure({ fsCode: 'EPERM' }), 'linux'), false);
+  assert.equal(isPendingReadFailure(failure({ fsCode: 'EPERM' }), 'darwin'), false);
   assert.equal(isPendingReadFailure(failure({ fsCode: 'EBUSY' }), 'win32'), true);
   assert.equal(isPendingReadFailure(failure({ fsCode: 'EBUSY' }), 'linux'), false);
   assert.equal(isPendingReadFailure(failure({ fsCode: 'EBUSY' }), 'darwin'), false);
@@ -1249,6 +1264,13 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   } finally { process.stderr.write = realWrite; }
   assert.deepEqual(seen, cases.map(([label, , alive, kept]) => [label, alive, kept]));
   assert.deepEqual(written, [], 'a checkpoint without the test option wrote on its stderr');
+  // A registration as the child stores it — the parent's lock as the attach read it, `status: 'alive'` included: a read
+  // that throws does not count it alive either, and keeps it.
+  for (const fsCode of ['EBUSY', 'EPERM', 'EACCES', undefined]) {
+    const stored = new Map([['4242:x', { ...PARENT, status: 'alive' }]]);
+    const thrown = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', ...(fsCode && { fsCode }) });
+    assert.deepEqual([checkParents(stored, () => { throw thrown; }), stored.has('4242:x')], [false, true], `a stored registration, ${fsCode ?? 'no fsCode'}`);
+  }
   // Two parents: one refused, one alive — the checkpoint counts the live one and keeps both.
   const parents = new Map([['a', PARENT], ['b', { ...PARENT, pid: 4243 }]]);
   let reads = 0;
@@ -1408,47 +1430,71 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
     `the checkpoint dropped a parent whose record could not be read once, or said so otherwise: ${JSON.stringify(said)}`);
 });
 
-// #384: the real checkpoint of a study service child with no test option (the production configuration), its own read
-// of the parent's loop lock record refused by the file system — EBUSY, a Windows sharing violation, and EPERM, a
-// pending deletion — for a while (twenty checkpoints and more), then readable again. A preload in the child
+// #384: the real checkpoint of a study service child, its own read of the parent's loop lock record refused by the file
+// system — EBUSY, a Windows sharing violation, and EPERM, a pending deletion. A preload in the child
 // (test/helpers/refuse-record-preload.mjs) refuses the record's opens while a flag file exists, and counts them; the
-// child's code is unchanged. The parent is attached by the client as in production, once the child serves. The
-// registration is kept: once the record reads again the service outlives twice its idle timeout. Main drops it at the
-// first refusal and idles out.
-test('#384: a real checkpoint with no option keeps a parent whose record its reads find refused (EBUSY, EPERM) for a while', {
-  timeout: 3 * STOP_BUDGET, skip: process.platform === 'win32' ? 'sub-second checkpoints; the Windows refusals are what the preload stands in for' : false,
+// child's code is unchanged. The parent is attached by the client as in production, once the child serves.
+// - With no test option (the production configuration), refused for a while (ten checkpoints and more, well inside the
+//   idle timeout), then readable again: the registration is kept, so once the record reads again the service outlives
+//   twice its idle timeout, and says nothing about it. Main drops it at the first refusal and idles out.
+// - With the parent lines option, refused, then read again, then refused for good: the child says so once when the reads
+//   start throwing (with the refusal's code), once when one completes again, once when they start throwing again — and,
+//   the parent never counted alive while refused, the service stops for being idle.
+test('#384: a real checkpoint keeps a parent whose record its reads find refused (EBUSY, EPERM) for a while, says so with the option, and idles out while it stays so', {
+  timeout: 4 * STOP_BUDGET, skip: process.platform === 'win32' ? 'sub-second checkpoints; the Windows refusals are what the preload stands in for' : false,
 }, async (t) => {
   const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
   const IDLE = 2500;
   const preload = new URL('./helpers/refuse-record-preload.mjs', import.meta.url).href;
+  const refusalsIn = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+  // A store prepared by a launch, its first service stopped; a child serving it with the preload; the parent attached.
+  const serveRefused = async (t, code, extra) => {
+    const { storeDir, handle, api } = await launch(t, { testOptions: { idleTimeoutMs: 60_000 } });
+    await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
+    const parent = acquireOwnedLock(storeDir, 'loop.lock.d');
+    t.after(() => { releaseOwnedLock(parent); });
+    const control = createOwnedTempDir('holdem-study-refused-record');
+    const flag = path.join(control, 'refuse'), log = path.join(control, 'refusals.log');
+    const served = serveChild(t, storeDir, { idleTimeoutMs: IDLE, checkpointMs: 50, ...extra }, {
+      execArgv: ['--import', preload],
+      env: { ...process.env, HOLDEM_TEST_REFUSE_RECORD: path.join(parent.dir, 'pid'), HOLDEM_TEST_REFUSE_FLAG: flag,
+        HOLDEM_TEST_REFUSE_CODE: code, HOLDEM_TEST_REFUSE_LOG: log },
+    });
+    await until(() => readOwnedLock(path.join(storeDir, '.training'), 'study.lock.d')?.status === 'alive'
+      && fs.existsSync(descriptorPath(storeDir)));
+    const attached = await api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime } });
+    return { storeDir, api, parent, flag, log, attached, ...served };
+  };
   for (const code of ['EBUSY', 'EPERM']) {
-    await t.test(code, async (t) => {
-      // A store prepared by a launch, its first service stopped.
-      const { storeDir, handle, api } = await launch(t, { testOptions: { idleTimeoutMs: 60_000 } });
-      await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
-      const parent = acquireOwnedLock(storeDir, 'loop.lock.d');
-      t.after(() => { releaseOwnedLock(parent); });
-      const control = createOwnedTempDir('holdem-study-refused-record');
-      const flag = path.join(control, 'refuse'), log = path.join(control, 'refusals.log');
-      const { closed } = serveChild(t, storeDir, { idleTimeoutMs: IDLE, checkpointMs: 50 }, {
-        execArgv: ['--import', preload],
-        env: { ...process.env, HOLDEM_TEST_REFUSE_RECORD: path.join(parent.dir, 'pid'), HOLDEM_TEST_REFUSE_FLAG: flag,
-          HOLDEM_TEST_REFUSE_CODE: code, HOLDEM_TEST_REFUSE_LOG: log },
-      });
-      await until(() => readOwnedLock(path.join(storeDir, '.training'), 'study.lock.d')?.status === 'alive'
-        && fs.existsSync(descriptorPath(storeDir)));
-      const attached = await api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime } });
+    await t.test(`${code}, no option: refused for a while`, async (t) => {
+      const { storeDir, api, flag, log, attached, closed } = await serveRefused(t, code, {});
       fs.writeFileSync(flag, '');
-      await until(() => fs.existsSync(log), IDLE);
-      await wait(1000);
+      // Ten refused checkpoints, observed, well inside the idle timeout.
+      await until(() => refusalsIn(log).length >= 10, IDLE - 500);
       fs.rmSync(flag);
-      const refusals = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+      const refusals = refusalsIn(log);
       await wait(IDLE * 2);
       const kept = await api.inspectStudyService(storeDir).then((found) => found.instanceId === attached.instanceId, () => false);
       await api.stopStudyService(storeDir, { expectedInstanceId: attached.instanceId }).catch(() => {});
       const { err } = await closed;
       assert.deepEqual([kept, refusals.length >= 10, [...new Set(refusals)], /STUDY_CHILD_PARENT_/.test(err)], [true, true, [code], false],
         `the checkpoint dropped a parent whose record was refused for a while (${refusals.length} refusals): ${err}`);
+    });
+    await t.test(`${code}, the parent lines option: refused, read again, refused for good`, async (t) => {
+      const { storeDir, api, parent, flag, log, closed, stderr } = await serveRefused(t, code, { noteParents: true });
+      const said = () => stderr().split('\n').filter((line) => line.startsWith('STUDY_CHILD_PARENT_'));
+      fs.writeFileSync(flag, '');
+      await until(() => said().length >= 1, IDLE - 500);
+      fs.rmSync(flag);
+      await until(() => said().length >= 2, IDLE - 500);
+      fs.writeFileSync(flag, '');
+      await until(() => /^STUDY_CHILD_STOPPED /m.test(stderr()), IDLE * 4);
+      const stopped = /^STUDY_CHILD_STOPPED (\S+)/m.exec(stderr())[1];
+      const { code: exit, err } = await closed;
+      const pid = /^STUDY_CHILD_STOPPED \S+ pid=(\d+)/m.exec(err)?.[1];
+      const unread = `STUDY_CHILD_PARENT_UNREAD pid=${pid} parent=${parent.pid} code=STUDY_DESCRIPTOR_CORRUPT fs=${code}`;
+      assert.deepEqual([said(), stopped, exit, refusalsIn(log).length > 2, await api.inspectStudyService(storeDir)],
+        [[unread, `STUDY_CHILD_PARENT_READ pid=${pid} parent=${parent.pid}`, unread], 'idle', 0, true, { status: 'stopped' }], err);
     });
   }
 });
@@ -1585,12 +1631,12 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       detail: [/status=500/, /code=PARENT_IDENTITY_MISMATCH/] }),
     await attach({ answer: once(json(401, { ok: false, code: 'UNAUTHORIZED' })), detail: [/status=401/, /code=UNAUTHORIZED/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'LOCKED' })), detail: [/status=409/, /code=LOCKED/] }),
-    await attach({ answer: once(json(200, { ok: false })), detail: [/status=200/] }),
+    await attach({ answer: once(json(200, { ok: false })), detail: [/status=200/, /code=none/] }),
     await attach({ answer: once(json(202, { ok: true })), detail: [/status=202/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })) }),
     await attach({ answer: once(() => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))) }),
     await attach({ answer: once(json(503)) }),
-    await attach({ answer: once(json(200, null)) }),
+    await attach({ answer: once(json(200, null)), detail: [/status=200/, /code=none/] }),
     await attach({ answer: once(() => Promise.reject(new TypeError('fetch failed'))) }),
     // A released lock: its whole directory is gone (the client reads no lock at all).
     await attach({ answer: once(() => { fs.renameSync(parent.dir, movedLock); return Promise.reject(new TypeError('fetch failed')); }),
@@ -1687,10 +1733,47 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
       assert.deepEqual([result, begun], [expected.length === 3 ? 'read' : true, expected], `${refusal?.fsCode} ${second}`);
     }
   }
-  calls = 0;
-  let thrown = null;
-  await assert.rejects(readSettled(() => { calls += 1; thrown = busy(); throw thrown; }, deadline, { platform: 'linux' }), (error) => error === thrown);
-  assert.equal(calls, 1);
+  // The bound reached during the wait after a refusal: the read that ends 1 ms before the bound is followed by a wait
+  // that takes that millisecond (the clock moves at the wait, between the read and the check after it), and no read is
+  // begun at the bound; the refusal before it is thrown. `EBUSY` and `EPERM` alike.
+  for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
+    let at = 0, refusal = null;
+    const begun = [];
+    const outcome = await withPlatformDeadline(600_000, () => readSettled(() => {
+      begun.push(at);
+      if (begun.length > 2) return 'read';
+      at += begun.length === 1 ? 1000 : 3999;
+      // The wait that follows this refusal (the bound is 5,000 ms) ends at the bound.
+      if (begun.length === 2) queueMicrotask(() => { at = 5000; });
+      refusal = make();
+      throw refusal;
+    }, 600_000, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
+    assert.deepEqual([outcome === refusal, begun], [true, [0, 1000]], refusal?.fsCode);
+  }
+  // The platform budget in force around the call, shorter than the caller's deadline and the 4 s bound (60 ms; each read
+  // takes 40 on a clock only reads move): read again only within it, `EBUSY` and `EPERM` alike.
+  for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
+    let at = 0, refusal = null;
+    const begun = [];
+    const outcome = await withPlatformDeadline(60, () => readSettled(() => {
+      begun.push(at);
+      at += 40;
+      if (begun.length > 50) return 'read';
+      refusal = make();
+      throw refusal;
+    }, 600_000, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
+    assert.deepEqual([outcome === refusal, begun], [true, [0, 40]], refusal?.fsCode);
+  }
+  // Elsewhere either code fails at once, read once.
+  for (const [platform, make] of [['linux', busy], ['darwin', busy],
+    ['linux', () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })],
+    ['darwin', () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]]) {
+    calls = 0;
+    let thrown = null;
+    await assert.rejects(readSettled(() => { calls += 1; if (calls > 1) return 'read'; thrown = make(); throw thrown; }, deadline, { platform }),
+      (error) => error === thrown, `${platform} ${thrown?.fsCode}`);
+    assert.equal(calls, 1, `${platform} ${thrown?.fsCode}`);
+  }
 });
 
 // #319 F4: a reclaim pins the dead owner's pid file with a hard link in the lock's own directory
@@ -2085,7 +2168,7 @@ function serveChild(t, storeDir, extra = {}, { execArgv = [], env = process.env 
   child.stderr.on('data', (chunk) => { err += chunk; });
   const closed = new Promise((resolve) => child.on('close', (code) => resolve({ code, err })));
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); });
-  return { child, closed };
+  return { child, closed, stderr: () => err };
 }
 
 // The `clearHoldFile` seam: a service child about to clear dead reclaimers' names writes

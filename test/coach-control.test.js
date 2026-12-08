@@ -299,6 +299,55 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
   }
 });
 
+// #384: on Windows the holder check reads a pid file refused to the end of its bound — a sharing violation (EBUSY) or a
+// pending deletion (EPERM) — as held: the cutoff aborts as for a live holder (FINALIZATION_ABORTED, reason lock_held),
+// the review gate closed, nothing written or sealed. The product's own check (the CLI host's `hasLiveLockHolder`, called
+// with no options as the host calls it), its read of the publish lock's pid file refused at the file system
+// (`fs.readFileSync`) every time. Around that call only, the platform is stood in as Windows and the check's default
+// clock is driven (`performance.now()`, moved by its wait, `Atomics.wait`), so its 2 s bound passes at once: reads every
+// 20 ms through 2,000 ms.
+test('#384: on Windows a holder check whose read stays refused to its bound aborts the cutoff lock_held, sealing nothing', async (t) => {
+  for (const code of ['EBUSY', 'EPERM']) {
+    await t.test(code, async (t) => {
+      const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
+      fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
+      await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
+      const pidFile = path.join(dir, LOCK_NAME, 'pid');
+      fs.mkdirSync(path.dirname(pidFile));
+      fs.writeFileSync(pidFile, '4194300'); // a dead owner's one-line record: the refusal alone makes it held
+      let mono = 0;
+      const readsAt = [];
+      const realRead = fs.readFileSync;
+      t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
+        if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
+          readsAt.push(mono);
+          throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, syscall: 'open', path: file });
+        }
+        return realRead.call(this, file, ...rest);
+      });
+      const host = publisherHost();
+      host.hasLiveLockHolder = (gameDir, ...rest) => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+        const now = t.mock.method(performance, 'now', () => mono);
+        const wait = t.mock.method(Atomics, 'wait', (array, index, value, ms) => { mono += ms; return 'timed-out'; });
+        Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+        try { return hasLiveLockHolder(gameDir, ...rest); } finally {
+          Object.defineProperty(process, 'platform', platform);
+          wait.mock.restore();
+          now.mock.restore();
+        }
+      };
+      let writes = 0;
+      const counted = createCoachControl({ now: () => clock.now(), writeAuthority(file, obj) { writes += 1; return writeJsonAtomic(file, obj); } });
+      const out = await counted.finalizeCutoff({ gameDir: dir, owner, completed: 1, snapshotFile, statsFile, host });
+      t.mock.restoreAll();
+      assert.deepEqual([out.ok, out.code, out.reason, out.reviewGate, writes, readsAt.length, readsAt.at(-1)],
+        [false, 'FINALIZATION_ABORTED', 'lock_held', 'closed', 0, 101, 2000]);
+      assert.equal(cc.loadAuthority(dir).finalization?.status === 'SEALED', false, 'sealed despite a held lock');
+    });
+  }
+});
+
 test('Gate A: cutoff authority commit 실패는 FINALIZATION_ABORTED, review gate closed', async () => {
   const { dir, owner, clock, snapshotFile, statsFile } = setup();
   fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));

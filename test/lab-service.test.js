@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
+import { startDrillServer } from '../tools/drill-server.js';
 import { answerQuestion, labChart, labGate, nextQuestion, startDrill, withDrillLock } from '../tools/drill-cli.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { quantizeHand, UNITS } from '../training/ranges/charts-v3.js';
@@ -1801,7 +1802,7 @@ test('#378: the record\'s timing is a diagnostic: a CPU clock that cannot be rea
 // an error of a reclaim step (an rmdir that already waited two seconds, say) or of the critical section leaves as it
 // was — made LOCKED, the lab would retry that synchronous wait thirty times. `lockHooks` stands in for that program;
 // its `platform` decides whether the engine defers a refused judging read.
-test('#384: only a judging read of the drill lock that the engine deferred fails the gate LOCKED, before entering', async () => {
+test('#384: only a judging read of the drill lock that the engine deferred fails the gate LOCKED, before entering', async (t) => {
   const deadLockAt = (store) => {
     fs.mkdirSync(training(store, 'drill.lock.d'), { recursive: true });
     fs.writeFileSync(path.join(training(store, 'drill.lock.d'), 'pid'), '4194300');
@@ -1884,6 +1885,49 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, '4194300']);
   }
   assert.deepEqual(seen.slice(-4), wanted.slice(-4));
+  // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM:
+  // the reclaim's rmdir of a dead owner's lock refused (`fs.rmdirSync`, EPERM) — after main's 2 s wait for it, on the
+  // engine's default clock, driven here (`performance.now()`, moved by its synchronous sleep, `Atomics.wait`) — and the
+  // training folder's own preparation before the lock (`fs.chmodSync`, EPERM). An install's rename refused (EPERM) is
+  // the engine's occupancy (main's), LOCKED for a gate that tries once. Windows stood in; nothing entered; the dead
+  // owner's pid file is gone only where the reclaim got that far.
+  for (const [step, expected] of [['the reclaim\'s rmdir', 'EPERM rmdir'], ['the install\'s rename', 'LOCKED'], ['the training folder', 'EPERM chmod']]) {
+    const store = createOwnedTempDir('lab-service');
+    fs.mkdirSync(path.join(store, '.training'), { recursive: true, mode: 0o700 });
+    if (step === 'the reclaim\'s rmdir') deadLockAt(store);
+    const lockDir = training(store, 'drill.lock.d');
+    const refusal = (syscall) => Object.assign(new Error(`EPERM: operation not permitted, ${syscall}`), { code: 'EPERM', syscall });
+    const real = { rmdirSync: fs.rmdirSync, renameSync: fs.renameSync, chmodSync: fs.chmodSync };
+    let refusals = 0, entered = 0, mono = 0;
+    fs.rmdirSync = (file, ...rest) => {
+      if (step === 'the reclaim\'s rmdir' && path.resolve(String(file)) === path.resolve(lockDir)) { refusals += 1; throw refusal('rmdir'); }
+      return real.rmdirSync(file, ...rest);
+    };
+    fs.renameSync = (from, to, ...rest) => {
+      if (step === 'the install\'s rename' && path.resolve(String(to)) === path.resolve(lockDir)) { refusals += 1; throw refusal('rename'); }
+      return real.renameSync(from, to, ...rest);
+    };
+    fs.chmodSync = (file, ...rest) => {
+      if (step === 'the training folder' && path.resolve(String(file)) === path.resolve(path.join(store, '.training'))) { refusals += 1; throw refusal('chmod'); }
+      return real.chmodSync(file, ...rest);
+    };
+    const clock = t.mock.method(performance, 'now', () => mono);
+    const wait = t.mock.method(Atomics, 'wait', (array, index, value, ms) => { mono += ms; return 'timed-out'; });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    let outcome;
+    try {
+      outcome = await labGate(store, { entered: () => { entered += 1; } }).then(() => 'entered', (error) => (error.code === 'LOCKED' ? 'LOCKED' : `${error.code} ${error.syscall}`));
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      Object.assign(fs, { rmdirSync: real.rmdirSync, renameSync: real.renameSync, chmodSync: real.chmodSync });
+      wait.mock.restore();
+      clock.mock.restore();
+    }
+    seen.push([`no lockHooks, ${step} refused`, outcome, entered, refusals > 0]);
+    wanted.push([`no lockHooks, ${step} refused`, expected, 0, true]);
+  }
+  assert.deepEqual(seen.slice(-3), wanted.slice(-3));
   // One error object thrown by a judging read of one call, and again by a reclaim step of the next: only the first
   // call, whose acquire deferred it, fails LOCKED.
   const shared = refused('EBUSY');
@@ -2001,6 +2045,36 @@ test('#384: a lab request whose retry meets a reclaim step that fails ends with 
     limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 10 } });
   const answer = await polling.gate().then((value) => value, (error) => `${error.code} ${error.syscall}`);
   assert.deepEqual([answer, polledTries], ['EPERM rmdir', 2]);
+});
+
+// #384: what a caller sees over HTTP (tools/drill-server.js and main's code → status table) on the schedule above: the
+// first try's judging read refused (EBUSY), the retry's reclaim step failing (EPERM). The content route answers 503
+// LAB_RECORD_FAILED and the poll 500 ERROR; nothing is recorded or sent.
+test('#384: over HTTP a lab request whose retry meets a reclaim step that fails is 503 LAB_RECORD_FAILED, and the poll 500 ERROR', async (t) => {
+  const TOKEN = 'lab-service-http';
+  const seen = [];
+  for (const route of ['spot', 'gate']) {
+    const store = createOwnedTempDir('lab-service');
+    fs.mkdirSync(training(store, 'drill.lock.d'), { recursive: true });
+    fs.writeFileSync(path.join(training(store, 'drill.lock.d'), 'pid'), '4194300');
+    let judged = 0, tries = 0;
+    const lockHooks = { platform: 'win32',
+      judgeRead: (stage) => { if (stage === 'decided' && ++judged === 1) throw Object.assign(new Error('refused (EBUSY)'), { code: 'EBUSY', syscall: 'open' }); },
+      beforeRmdir: () => { throw Object.assign(new Error('refused (EPERM)'), { code: 'EPERM', syscall: 'rmdir' }); } };
+    const { service } = lab(t, { store, gate: (dir, options) => { tries += 1; return labGate(dir, { ...options, lockHooks }); },
+      limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 10 } });
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
+    t.after(() => handle.close());
+    const content = route === 'spot';
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, {
+      method: content ? 'POST' : 'GET',
+      headers: { 'x-drill-token': TOKEN, ...(content ? { 'content-type': 'application/json' } : {}) },
+      body: content ? JSON.stringify(RIVER) : undefined,
+    });
+    const answer = await response.json();
+    seen.push([route, response.status, answer.ok, answer.code, tries, ledgerRows(store).length, recent(store).length]);
+  }
+  assert.deepEqual(seen, [['spot', 503, false, 'LAB_RECORD_FAILED', 2, 0, 0], ['gate', 500, false, 'ERROR', 2, 0, 0]]);
 });
 
 // #384: a reclaim that leaves the lock's directory (its rmdir meets a name that is not the lock's) is the engine's
