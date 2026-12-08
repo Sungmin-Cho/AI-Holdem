@@ -716,6 +716,22 @@ test('#384: onUnjudged is called with the very judging read a waiter deferred an
       assert.deepEqual([error === read.last, told.length, told[0] === read.last], [true, 1, true], `${entry} ${code}`);
     }
   }
+  // At each of the four judging reads (the directory's lookup, the record judged, the record confirmed, the reclaim
+  // names of a directory without a pid file): the same object thrown and told once.
+  const DEAD_RECLAIMER_PIN = `pid.reclaim.${DEAD_PID - 1}.0badc0de`;
+  for (const stage of ['present', 'decided', 'confirmed', 'asides']) {
+    const root = createOwnedTempDir('holdem-mutex-unjudged');
+    if (stage === 'asides') {
+      assert.throws(() => process.kill(DEAD_PID - 1, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
+      fs.mkdirSync(path.join(root, NAME));
+      fs.writeFileSync(path.join(root, NAME, DEAD_RECLAIMER_PIN), String(DEAD_PID));
+    } else deadLock(root);
+    const read = refusedRead(stage, Infinity, 'EPERM');
+    const told = [];
+    const error = await withNamedLock(root, NAME, () => 'entered', { hooks: { platform: 'win32', judgeRead: read.judgeRead }, timeoutMs: 0, onUnjudged: (e) => { told.push(e); } })
+      .then(() => null, (e) => e);
+    assert.deepEqual([error === read.last, told.length, told[0] === read.last, read.refused > 0], [true, 1, true, true], `the ${stage} read`);
+  }
   const elsewhere = refusedRead('decided');
   assert.deepEqual((await attempt('linux', { judgeRead: elsewhere.judgeRead })).told, [], 'EBUSY elsewhere is thrown at once');
   const step = await attempt('win32', { beforeRmdir: () => { throw coded('EBUSY'); } });
@@ -1433,8 +1449,10 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   // the cleanup's retry).
   // `budget`: the acquire's timeoutMs (0: one round); the wait between rounds is counted (`waited`), not slept.
   // Every install attempt is a step of its own ('install'): a reclaim that backs off makes none that round.
-  let waited = 0;
-  const attempt = async (root, alive, { refusePin = null, release = false, byProcessTable = null, budget = 0 } = {}) => {
+  // `rmdirRefusal`: this reclaim's rmdir of the lock directory throws that very error. A failed attempt's error is kept
+  // (`lastError`).
+  let waited = 0, lastError = null;
+  const attempt = async (root, alive, { refusePin = null, release = false, byProcessTable = null, budget = 0, rmdirRefusal = null } = {}) => {
     const dir = path.join(root, NAME);
     const asked = [], touched = [], owner = [];
     let linked = false, owning = false, atEntry = null, refusals = 0;
@@ -1449,6 +1467,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     };
     const rmdir = t.mock.method(fs, 'rmdirSync', function rmdirSeen(file, ...rest) {
       if (path.resolve(String(file)) !== path.resolve(dir)) return realRmdir.call(this, file, ...rest);
+      if (rmdirRefusal && !owning) { seen(`rmdir ${rmdirRefusal.code}`); throw rmdirRefusal; }
       try {
         const done = realRmdir.call(this, file, ...rest);
         seen('rmdir');
@@ -1497,7 +1516,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     const inside = () => { atEntry = [...touched]; return `entered ${record(dir)}`; };
     try {
       return await withNamedLock(root, NAME, inside, { hooks, timeoutMs: budget })
-        .then((value) => [value, asked, atEntry, owner], (error) => [`failed ${error.code ?? error.message}`, asked, touched, owner]);
+        .then((value) => [value, asked, atEntry, owner], (error) => { lastError = error; return [`failed ${error.code ?? error.message}`, asked, touched, owner]; });
     } finally {
       rmdir.mock.restore();
       unlink.mock.restore();
@@ -1543,6 +1562,17 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
       assert.deepEqual([backedOff, left], [['failed LOCKED', looked, ['unpin', 'rmdir ENOTEMPTY'], []], [['pid'], String(DEAD_PID)]]);
     });
   }
+  // The rmdir after the unpin fails another way (EIO): that very error leaves, with no install attempt and no sweep,
+  // the owner's lock as it was — as main's first rmdir throws it.
+  await t.test('its rmdir fails another way', async () => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    const dir = path.join(root, NAME);
+    const refusal = coded('EIO');
+    const outcome = await attempt(root, true, { rmdirRefusal: refusal });
+    assert.deepEqual([outcome, lastError === refusal, listing(dir), record(dir)],
+      [['failed EIO', looked, ['unpin', 'rmdir EIO'], []], true, ['pid'], String(DEAD_PID)]);
+  });
   // Or another reclaimer finds the owner dead after all, and takes the lock as main does.
   await t.test('another reclaimer finds the owner dead after all', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');

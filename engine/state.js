@@ -497,11 +497,14 @@ const LIVE_PID_KEPT = Symbol('live pid kept');
 // without delete sharing, anywhere one refused twice. It is then a reclaim name left like any other, and waiters treat
 // it as they treat those (#347): what they do with it once the owner has let go — back off, remove it, fail on a
 // refused removal — is main's, unchanged here. A pin refused once backs the reclaim off even when the retry removes it;
-// an owner that let go in between leaves its directory empty, to the 6 s rule. The pid file left in place can be pinned
-// by another reclaimer meanwhile; an owner that let go while the pin was in place beside a dead reclaimer's pin leaves
-// a directory this reclaim does not sweep: LOCKED this round, and the next round's waiter clears it as main's #347 path
-// does (main enters in the same round); on Windows the owner's pid file pending deletion is waited for (#265 A) where
-// main's unlink of it would fail EPERM at once.
+// an owner that let go in between leaves its directory to waiters: to the 6 s rule once empty, to the reclaim-name
+// rules while another reclaimer's pin is there. The pid file left in place can be pinned by another reclaimer
+// meanwhile; an owner that let go while the pin was in place beside a dead reclaimer's pin leaves a directory this
+// reclaim does not sweep: LOCKED this round (main enters in the same round). That dead pin is removed by main's #347
+// path, by the first waiter that later reads the directory and judges its reclaimer dead, at no fixed time (a deferred
+// read, or no budget left, puts it off to a later acquirer); that reclaimer's pid reused before then keeps the lock
+// LOCKED for as long as the new process lives (#347). On Windows the owner's pid file pending deletion is waited for
+// (#265 A) where main's unlink of it would fail EPERM at once.
 //
 // Returns false when the reclaim backs off this round; true when it is to go on to `rmdirReclaimed` (its rmdir, and its
 // sweep of dead reclaimers' names): the pid file judged stale was unlinked, or there was none — for either caller; and,

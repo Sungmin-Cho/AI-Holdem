@@ -1811,6 +1811,9 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     // [label, platform, where, code, expected]
     ['judging EBUSY', 'win32', 'judge', 'EBUSY', 'LOCKED'],
     ['judging EPERM', 'win32', 'judge', 'EPERM', 'LOCKED'],
+    // The very first judging read, the lookup of the lock's directory: deferred and thrown as any other.
+    ['the first lookup EPERM', 'win32', 'present', 'EPERM', 'LOCKED'],
+    ['the first lookup EBUSY', 'win32', 'present', 'EBUSY', 'LOCKED'],
     ['judging EBUSY elsewhere', 'linux', 'judge', 'EBUSY', 'EBUSY'],
     ['judging EIO', 'win32', 'judge', 'EIO', 'EIO'],
     ['reclaim step EBUSY', 'win32', 'reclaim', 'EBUSY', 'EBUSY'],
@@ -1826,7 +1829,10 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     deadLockAt(store);
     let entered = 0, refusals = 0;
     const lockHooks = { platform };
-    if (where === 'judge') lockHooks.judgeRead = (stage) => { if (stage === 'decided') { refusals += 1; throw refused(code); } };
+    if (where === 'judge' || where === 'present') {
+      const at = where === 'present' ? 'present' : 'decided';
+      lockHooks.judgeRead = (stage) => { if (stage === at) { refusals += 1; throw refused(code); } };
+    }
     else if (where === 'reclaim') lockHooks.beforeRmdir = () => { refusals += 1; throw refused(code); };
     else lockHooks.beforeRmdir = (dir) => { refusals += 1; fs.writeFileSync(path.join(dir, 'not-the-lock'), ''); };
     const outcome = await labGate(store, { lockHooks, entered: () => { entered += 1; } }).then(() => 'entered', (error) => error.code);

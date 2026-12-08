@@ -234,10 +234,13 @@ test('Gate A: publisher termination 미확인은 FINALIZATION_ABORTED이고 miss
 test('#384: a lock holder check that throws aborts the cutoff as designed (FINALIZATION_ABORTED, reason the error code), sealing nothing', async (t) => {
   // Whatever the check throws: an I/O error, too many open files, a sharing violation outside Windows, an error with no
   // code (its message is the reason).
+  // A file system error carries its usual fields (errno, syscall, path), as the open of the lock's pid file throws it.
+  const fsError = (code, errno, text) => Object.assign(new Error(`${code}: ${text}, open '/store/publish.lock.d/pid'`),
+    { code, errno, syscall: 'open', path: '/store/publish.lock.d/pid' });
   const thrown = [
-    ['EIO', () => Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' })],
-    ['EMFILE', () => Object.assign(new Error('EMFILE: too many open files, open'), { code: 'EMFILE' })],
-    ['EBUSY', () => Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' })],
+    ['EIO', () => fsError('EIO', -5, 'i/o error')],
+    ['EMFILE', () => fsError('EMFILE', -24, 'too many open files')],
+    ['EBUSY', () => fsError('EBUSY', -16, 'resource busy or locked')],
     ['the check failed', () => new Error('the check failed')],
   ];
   for (const [reason, make] of thrown) {
