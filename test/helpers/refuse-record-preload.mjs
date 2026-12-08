@@ -1,0 +1,32 @@
+// #384: a preload (`node --import`) for a study service child started by a test. While the file named by
+// HOLDEM_TEST_REFUSE_FLAG exists, this process's opens (`fs.openSync`) of the file named by HOLDEM_TEST_REFUSE_RECORD
+// throw an error with the code in HOLDEM_TEST_REFUSE_CODE — the way a Windows sharing violation (EBUSY) or pending
+// deletion (EPERM) refuses them — and each refusal appends a line to the file named by HOLDEM_TEST_REFUSE_LOG. The
+// child's own code is not changed: it reads through the shared `fs` as it always does. Paths are compared by their
+// folder's real name.
+import fs from 'node:fs';
+import path from 'node:path';
+
+const record = process.env.HOLDEM_TEST_REFUSE_RECORD;
+const flag = process.env.HOLDEM_TEST_REFUSE_FLAG;
+const code = process.env.HOLDEM_TEST_REFUSE_CODE;
+const log = process.env.HOLDEM_TEST_REFUSE_LOG;
+
+function canonical(file) {
+  try {
+    const resolved = path.resolve(String(file));
+    return path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved));
+  } catch { return null; }
+}
+
+if (record && flag && code && log) {
+  const target = canonical(record);
+  const realOpen = fs.openSync;
+  fs.openSync = function openRefused(file, ...rest) {
+    if (typeof file === 'string' && path.basename(file) === path.basename(target) && canonical(file) === target && fs.existsSync(flag)) {
+      fs.appendFileSync(log, `${code}\n`);
+      throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, syscall: 'open', path: file });
+    }
+    return realOpen.call(this, file, ...rest);
+  };
+}

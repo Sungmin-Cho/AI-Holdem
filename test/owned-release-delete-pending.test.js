@@ -1267,10 +1267,16 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
 });
 
 // #384: what the child says on its stderr about a registration whose reads throw: once when they start throwing, once
-// when one completes again — per registration entry, so a parent attached again under the same key starts afresh.
-test('#384: a checkpoint notes a registration once when its reads start throwing and once when one completes again', async () => {
+// when one completes again — per registration entry, so a parent attached again under the same key starts afresh. The
+// sequence runs for each refusal the reads can meet (EBUSY, EPERM, EACCES, none).
+test('#384: a checkpoint notes a registration once when its reads start throwing and once when one completes again', async (t) => {
   const { checkParents } = await service();
-  const refused = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EBUSY' });
+  for (const fsCode of ['EBUSY', 'EPERM', 'EACCES', undefined]) {
+    await t.test(fsCode ?? 'no fsCode', () => noteSequence(checkParents, fsCode));
+  }
+});
+function noteSequence(checkParents, fsCode) {
+  const refused = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', ...(fsCode && { fsCode }) });
   const notes = [];
   const unread = new WeakSet();
   const note = (kind, key) => notes.push(`${kind}:${key}`);
@@ -1298,7 +1304,7 @@ test('#384: a checkpoint notes a registration once when its reads start throwing
   assert.deepEqual([checkParents(loud, () => { throw refused; }, { unread: loudUnread, note: failing }), [...loud.keys()]], [false, ['k']]);
   assert.deepEqual([checkParents(loud, () => ({ ...PARENT, status: 'alive' }), { unread: loudUnread, note: failing }), [...loud.keys()]], [true, ['k']]);
   assert.deepEqual(tried, ['unread', 'read']);
-});
+}
 
 // #384: the parent lines are a test option like the other test seams of the child: true or false, nothing else — at
 // the launcher and in the child's own argv. False is accepted and not passed on to the child (as `closeFailure`): an
@@ -1402,6 +1408,51 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
     `the checkpoint dropped a parent whose record could not be read once, or said so otherwise: ${JSON.stringify(said)}`);
 });
 
+// #384: the real checkpoint of a study service child with no test option (the production configuration), its own read
+// of the parent's loop lock record refused by the file system — EBUSY, a Windows sharing violation, and EPERM, a
+// pending deletion — for a while (twenty checkpoints and more), then readable again. A preload in the child
+// (test/helpers/refuse-record-preload.mjs) refuses the record's opens while a flag file exists, and counts them; the
+// child's code is unchanged. The parent is attached by the client as in production, once the child serves. The
+// registration is kept: once the record reads again the service outlives twice its idle timeout. Main drops it at the
+// first refusal and idles out.
+test('#384: a real checkpoint with no option keeps a parent whose record its reads find refused (EBUSY, EPERM) for a while', {
+  timeout: 3 * STOP_BUDGET, skip: process.platform === 'win32' ? 'sub-second checkpoints; the Windows refusals are what the preload stands in for' : false,
+}, async (t) => {
+  const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  const IDLE = 2500;
+  const preload = new URL('./helpers/refuse-record-preload.mjs', import.meta.url).href;
+  for (const code of ['EBUSY', 'EPERM']) {
+    await t.test(code, async (t) => {
+      // A store prepared by a launch, its first service stopped.
+      const { storeDir, handle, api } = await launch(t, { testOptions: { idleTimeoutMs: 60_000 } });
+      await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
+      const parent = acquireOwnedLock(storeDir, 'loop.lock.d');
+      t.after(() => { releaseOwnedLock(parent); });
+      const control = createOwnedTempDir('holdem-study-refused-record');
+      const flag = path.join(control, 'refuse'), log = path.join(control, 'refusals.log');
+      const { closed } = serveChild(t, storeDir, { idleTimeoutMs: IDLE, checkpointMs: 50 }, {
+        execArgv: ['--import', preload],
+        env: { ...process.env, HOLDEM_TEST_REFUSE_RECORD: path.join(parent.dir, 'pid'), HOLDEM_TEST_REFUSE_FLAG: flag,
+          HOLDEM_TEST_REFUSE_CODE: code, HOLDEM_TEST_REFUSE_LOG: log },
+      });
+      await until(() => readOwnedLock(path.join(storeDir, '.training'), 'study.lock.d')?.status === 'alive'
+        && fs.existsSync(descriptorPath(storeDir)));
+      const attached = await api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime } });
+      fs.writeFileSync(flag, '');
+      await until(() => fs.existsSync(log), IDLE);
+      await wait(1000);
+      fs.rmSync(flag);
+      const refusals = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+      await wait(IDLE * 2);
+      const kept = await api.inspectStudyService(storeDir).then((found) => found.instanceId === attached.instanceId, () => false);
+      await api.stopStudyService(storeDir, { expectedInstanceId: attached.instanceId }).catch(() => {});
+      const { err } = await closed;
+      assert.deepEqual([kept, refusals.length >= 10, [...new Set(refusals)], /STUDY_CHILD_PARENT_/.test(err)], [true, true, [code], false],
+        `the checkpoint dropped a parent whose record was refused for a while (${refusals.length} refusals): ${err}`);
+    });
+  }
+});
+
 // #384: the client's reading of the service's answer to a parent attach. Only the explicit refusal of the parent
 // (409 PARENT_IDENTITY_MISMATCH — an older service that does not know the new loop lock, #256) is a mismatch; any
 // other refusal is a study failure. Nothing is sent again.
@@ -1495,7 +1546,8 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 //   `fetch failed` is sent again after the parent is read again (between the two requests), and ends a study failure
 //   naming it if the parent let its lock go meanwhile, or if another live process holds the lock in its place; after a 200, the client's own check that finds the parent's
 //   record gone is a mismatch; after a 200, a PowerShell timeout in that check is followed by another read of the
-//   parent and the request sent again.
+//   parent and the request sent again; after a lost request, a read of the parent again that fails ends the attach
+//   with that failure, nothing sent again.
 // Every case reads the parent's record before its request (`atPost` > 0), so a zero after it is a real count.
 test('#384: a real service\'s parent attach refused another way ends at once; the transport retries are main\'s', { timeout: STOP_BUDGET }, async (t) => {
   const { watchParentRecord } = await import('./helpers/parent-record-watch.mjs');
@@ -1552,6 +1604,11 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     await attach({ answer: once(() => { fs.renameSync(record, moved); return json(200, { ok: true })(); }) }),
     await attach({ failAfterPost: () => Object.assign(
       new Error('STUDY_DESCRIPTOR_CORRUPT before powershell:status=null error=ETIMEDOUT stderr='), { code: 'STUDY_DESCRIPTOR_CORRUPT' }) }),
+    // A lost request, and the read of the parent again after it fails (its open refused, EACCES): that failure ends the
+    // attach — the parent is not taken as alive, and nothing is sent again.
+    await attach({ answer: once(() => Promise.reject(new TypeError('fetch failed'))),
+      failAfterPost: () => Object.assign(new Error(`EACCES: permission denied, open '${record}'`), { code: 'EACCES', errno: -13, syscall: 'open', path: record }),
+      detail: [/EACCES/] }),
   ];
   assert.deepEqual(seen, [
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
@@ -1576,6 +1633,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     // The record is gone, so the check after the 200 finds nothing to open.
     ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
     ['attached', 2, true, 'fail,open'],
+    // The read again after a lost request fails: one request, no open of the record after it.
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
   ]);
 });
 
@@ -2013,15 +2072,15 @@ test('#347 C: inspect, stop and attach refuse a dead reclaimer\'s name at once a
 // The service child started the way an ensure starts it (`--serve <root> <config> <store> <training>`),
 // with the two identities computed the way the client computes them (tools/study-service.js
 // `context`, `trainingIdentity`). Returns its exit code and stderr.
-function serveChild(t, storeDir, extra = {}) {
+function serveChild(t, storeDir, extra = {}, { execArgv = [], env = process.env } = {}) {
   const root = fs.realpathSync(storeDir);
   const training = path.join(root, '.training');
   const identity = (file, stat) => createHash('sha256').update(JSON.stringify([file, plainIdOf(stat.dev), plainIdOf(stat.ino)])).digest('hex');
   const store = identity(root, fs.lstatSync(path.resolve(storeDir), { bigint: true }));
   const trainingId = identity(training, fs.lstatSync(training, { bigint: true }));
   const self = new URL('../tools/study-service.js', import.meta.url);
-  const child = registerOwnedProcess(spawn(process.execPath, [fileURLToPath(self), '--serve', root,
-    JSON.stringify({ idleTimeoutMs: 600_000, checkpointMs: 1000, ...extra }), store, trainingId], { stdio: ['ignore', 'ignore', 'pipe'] }), 'study service');
+  const child = registerOwnedProcess(spawn(process.execPath, [...execArgv, fileURLToPath(self), '--serve', root,
+    JSON.stringify({ idleTimeoutMs: 600_000, checkpointMs: 1000, ...extra }), store, trainingId], { stdio: ['ignore', 'ignore', 'pipe'], env }), 'study service');
   let err = '';
   child.stderr.on('data', (chunk) => { err += chunk; });
   const closed = new Promise((resolve) => child.on('close', (code) => resolve({ code, err })));

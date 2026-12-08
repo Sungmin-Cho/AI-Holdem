@@ -1846,6 +1846,44 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     wanted.push([label, expected, 0, 1, judged ? true : null]);
   }
   assert.deepEqual(seen, wanted);
+  // With no lockHooks (production): the dead owner's pid file refused by the file system itself, at its open or at the
+  // read of the descriptor it opened, on Windows (stood in) — LOCKED, nothing entered, the pid file kept.
+  for (const [at, code] of [['open', 'EBUSY'], ['open', 'EPERM'], ['read', 'EBUSY'], ['read', 'EPERM']]) {
+    const store = createOwnedTempDir('lab-service');
+    deadLockAt(store);
+    const pidFile = path.join(training(store, 'drill.lock.d'), 'pid');
+    const fds = new Set();
+    let refusals = 0, entered = 0;
+    const realOpen = fs.openSync, realRead = fs.readFileSync;
+    const open = (file, ...rest) => {
+      if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
+        if (at === 'open') { refusals += 1; throw refused(code, 'open'); }
+        const fd = realOpen(file, ...rest);
+        fds.add(fd);
+        return fd;
+      }
+      return realOpen(file, ...rest);
+    };
+    const read = (file, ...rest) => {
+      if (typeof file === 'number' && fds.has(file)) { refusals += 1; throw refused(code, 'read'); }
+      return realRead(file, ...rest);
+    };
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    fs.openSync = open;
+    fs.readFileSync = read;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    let outcome;
+    try {
+      outcome = await labGate(store, { entered: () => { entered += 1; } }).then(() => 'entered', (error) => error.code);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      fs.openSync = realOpen;
+      fs.readFileSync = realRead;
+    }
+    seen.push([`no lockHooks, refused at the ${at} (${code})`, outcome, entered, refusals > 0, fs.readFileSync(pidFile, 'utf8')]);
+    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, '4194300']);
+  }
+  assert.deepEqual(seen.slice(-4), wanted.slice(-4));
   // One error object thrown by a judging read of one call, and again by a reclaim step of the next: only the first
   // call, whose acquire deferred it, fails LOCKED.
   const shared = refused('EBUSY');
