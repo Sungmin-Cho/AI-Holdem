@@ -74,8 +74,9 @@ export async function withDrillLock(storeDir, fn) {
 // on its next round; with no next round here, the engine throws that read's error at the deadline and tells us which
 // object it is (`onUnjudged`). That very error, before the section is entered, is contention like any other: LOCKED.
 // Anything else is thrown as it is — a reclaim step that failed after the lock was judged (its rmdir's EPERM after the
-// 2 s wait, a link or unlink error), a temporary directory that could not be made, the section's own errors. Those
-// were LOCKED too before #384 for EPERM, and could make the lab retry a 2 s synchronous wait thirty times.
+// 2 s wait, a link or unlink error), a temporary directory that could not be made, the section's own errors. Before
+// #384 an EPERM of those that came before entering was LOCKED too on Windows, and could make the lab retry a 2 s
+// synchronous wait thirty times.
 // `lockHooks` is a test seam for the engine's hooks (its `platform` decides the engine's Windows deferral); production
 // callers pass none.
 async function withDrillLockNow(storeDir, fn, lockHooks) {

@@ -487,7 +487,9 @@ export function sweepDeadReclaimAsides(dir, expected, {
 // verdict already made (the 6 s rule); the lifetime lock (whose record carries a start time) and the fallback without
 // a link are not re-checked. Costs, accepted: an unrelated process handed that pid between the judgement and this
 // look keeps the lock LOCKED for as long as it lives (as one handed it before the judgement already did); on Windows a
-// pin another program holds without delete sharing is left when its unlink fails, until this reclaimer exits.
+// pin another program holds without delete sharing is left when its unlink fails — never thrown — and, once the owner
+// has let go, a waiter takes it for a live reclaimer's name and backs off (LOCKED) until this reclaimer exits, then
+// sweeps it as a dead one's (#347).
 function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
@@ -551,8 +553,9 @@ function detachStalePidFile(dir, expected, hooks, recheck) {
         || (now.evidence ?? null) !== (expectedPidFile.evidence ?? null)) {
         matches = false;
       } else if (recheck && now.pid !== null && now.startTime === null && recheck(now.pid)) {
-        dropAside();
-        return false; // the pid is alive: a live owner's lock — the pin only, never the path
+        // The pid is alive: a live owner's lock — the pin only, never the path. The pin goes in the finally below,
+        // best effort: one that cannot be unlinked is left (an accepted cost), and the reclaim still backs off.
+        return false;
       }
     }
     if (!matches) {

@@ -1224,8 +1224,10 @@ export function checkParents(parents, read, { unread = null, note = null } = {})
 // #384, a stated boundary: the reads a new child makes as it starts — the descriptor and lock before taking the lock,
 // the start proof, the read again after clearing dead reclaimers' names, and its own lock in the first publish — are
 // not read again on a Windows sharing violation (a scanner or indexer that opens a new file at once). The start then
-// fails (STUDY_CHILD_FAILED, or STUDY_CHILD_STOPPED startup and then STUDY_CHILD_FAILED after the lock is taken) and
-// the client's ensure waits out its cold start budget. Reading them again needs every read-only start step retried,
+// fails (STUDY_CHILD_FAILED, or STUDY_CHILD_STOPPED startup and then STUDY_CHILD_FAILED after the lock is taken). The
+// client's ensure, seeing no owner or a dead one meanwhile, waits out its cold start budget; one that already saw the
+// new child alive waits for its service (waitForLiveService) and can fail sooner, once it reads that owner gone or
+// dead. Reading them again needs every read-only start step retried,
 // a decision on which reads inside the publish may start over before its first change, and the synchronous ownership
 // check right before each write kept — more than #384's judgement. A child that took a dead owner's lock and then
 // cannot read its own lock in the first publish nor at its stop's cleanup leaves its lock beside the dead owner's

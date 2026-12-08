@@ -1366,11 +1366,12 @@ test('#384: a parent attach is a mismatch only when the service says so; another
 });
 
 // #384: the same reading with a real service, on every platform: the client's request to attach its parent is
-// answered in its place where a case needs it (the service itself is real and running). All eight outcomes are
+// answered in its place where a case needs it (the service itself is real and running). All nine outcomes are
 // compared at once.
 // - A parsed refusal other than the explicit mismatch ends the attach at once: one request, the parent's lock not
 //   read again after the answer, the answer's status and code in the failure (the RED) — a 200 with a JSON null body
-//   too (main read the parent again).
+//   too (main read the parent again), and a code that is no string (one whose `toString` is null: printed as `none`,
+//   never converted).
 // - The rest is main's (#256) and pinned here as controls: a request that times out (the shared budget not spent) or
 //   is answered with a body that does not parse ends after one request and one read of the parent; one lost to
 //   `fetch failed` is sent again after the parent is read again (between the two requests), and ends a study failure
@@ -1407,6 +1408,7 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
   const once = (reply) => (n) => (n === 1 ? reply : null);
   const seen = [
     await attach({ answer: once(json(500, { ok: false, code: 'ERROR' })), detail: [/status=500/, /code=ERROR/] }),
+    await attach({ answer: once(json(500, { ok: false, code: { toString: null } })), detail: [/status=500/, /code=none/] }),
     await attach({ answer: once(() => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))) }),
     await attach({ answer: once(json(503)) }),
     await attach({ answer: once(json(200, null)) }),
@@ -1419,6 +1421,7 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       new Error('STUDY_DESCRIPTOR_CORRUPT before powershell:status=null error=ETIMEDOUT stderr='), { code: 'STUDY_DESCRIPTOR_CORRUPT' }) }),
   ];
   assert.deepEqual(seen, [
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
