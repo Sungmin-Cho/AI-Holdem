@@ -133,6 +133,14 @@ async function damagedHostTurn(t) {
     return { done: snapshot.status === 200 && decisionId !== null && state === 'playing', value: { decisionId, status: snapshot.status, state } };
   })).decisionId;
   const fold = (decisionId, requestId) => api('action', { method: 'POST', body: JSON.stringify({ decisionId, requestId, action: 'fold' }) });
+  // A game request the app refuses before it passes it to the relay, 503 RELAY_UNAVAILABLE: on a slow
+  // runner the relay's proof can fail, its listener check (up to 3 s) or its identity read
+  // (tools/relay-access.js:157-167; tools/app-server.js:785). The relay never saw that request: the same
+  // request is sent again, and that refusal, and only it, is waited out.
+  const forwarded = (what, send) => waitFor(what, async () => {
+    const answer = await send();
+    return { done: !isDeepStrictEqual(answer, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }), value: answer };
+  });
   // A fold whose answer may be lost, kept as it came back without judging it: the status and the
   // parsed body, or `cut` with the error name when the app ended the connection (its hostError
   // destroys a response it has begun). A timeout of this test's own budget is not caught.
@@ -192,7 +200,7 @@ async function damagedHostTurn(t) {
     await command('resume');
     await manager('playing');
   };
-  return { app, sessionDir, decisionId, api, fold, sendFold, hostDecision, nextHostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
+  return { app, sessionDir, decisionId, api, fold, forwarded, sendFold, hostDecision, nextHostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
 }
 
 // The hold above, without the loop, on a controlled clock: a killed relay that has gone releases
@@ -257,12 +265,12 @@ test('#383 path 1: a fold refused while the loop fails is received after resume,
   await game.restoreAndResume();
   // The same decision is open again, and the relay never received the fold.
   assert.equal(await game.hostDecision(), game.decisionId);
-  const status = await game.api('action-status');
+  const status = await game.forwarded('the action status', () => game.api('action-status'));
   assert.equal(status.status, 200);
   assert.deepEqual({ decisionId: status.body.decisionId, requestId: status.body.requestId, phase: status.body.phase ?? null },
     { decisionId: game.decisionId, requestId: null, phase: 'unreceived' });
   // The retry, with the original request, is accepted and the resumed loop applies it.
-  assert.deepEqual(await game.fold(game.decisionId, requestId), { status: 200, body: { ok: true } });
+  assert.deepEqual(await game.forwarded('the retry\'s answer', () => game.fold(game.decisionId, requestId)), { status: 200, body: { ok: true } });
   const applied = await waitFor('the retried fold to be applied', async () => {
     const row = game.receipt();
     return { done: row.requestId === requestId && row.phase === 'consumed', value: row };
@@ -302,6 +310,6 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   // so the retry below meets the relay at rest, not the next hand's state writes.
   assert.notEqual(await game.nextHostDecision(game.decisionId), game.decisionId);
   // The table's retry of that request now meets a closed decision.
-  assert.deepEqual(await game.fold(game.decisionId, requestId), { status: 409, body: { ok: false, code: 'STALE_DECISION' } });
+  assert.deepEqual(await game.forwarded('the retry\'s answer', () => game.fold(game.decisionId, requestId)), { status: 409, body: { ok: false, code: 'STALE_DECISION' } });
   assert.equal(game.receipt().phase, 'consumed');
 });
