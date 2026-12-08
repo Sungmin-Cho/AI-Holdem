@@ -2,10 +2,11 @@
 // HOLDEM_TEST_REFUSE_FLAG exists, this process's opens (`fs.openSync`) of the file named by HOLDEM_TEST_REFUSE_RECORD
 // throw an error with the code in HOLDEM_TEST_REFUSE_CODE — the way a Windows sharing violation (EBUSY) or pending
 // deletion (EPERM) refuses them; `none` throws one with no code at all — and each refusal appends a line to the file
-// named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal. When the process writes its
-// STUDY_CHILD_STOPPED line it appends `stopped` and its clock then, and when it exits, `exit` and its clock then. The
-// child's own code is not changed: it reads through the shared `fs` and writes through `process.stderr` as it always
-// does. Paths are compared by their folder's real name.
+// named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal; an open of that file it lets
+// through appends `read` and the clock then. When the process writes its STUDY_CHILD_STOPPED line it appends `stopped`
+// and its clock then, and when it exits, `exit` and its clock then. The child's own code is not changed: it reads
+// through the shared `fs` and writes through `process.stderr` as it always does. Paths are compared by their folder's
+// real name.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -30,7 +31,11 @@ if (record && flag && code && log) {
       if (code === 'none') throw new Error(`refused, open '${file}'`);
       throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, syscall: 'open', path: file });
     }
-    return realOpen.call(this, file, ...rest);
+    const fd = realOpen.call(this, file, ...rest);
+    if (typeof file === 'string' && path.basename(file) === path.basename(target) && canonical(file) === target) {
+      try { fs.appendFileSync(log, `read ${Date.now()}\n`); } catch { /* the test reads what is there */ }
+    }
+    return fd;
   };
   const realWrite = process.stderr.write;
   process.stderr.write = function stderrSeen(chunk, ...rest) {

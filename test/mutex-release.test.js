@@ -833,6 +833,34 @@ test('#384: onUnjudged is called with the very judging read a waiter deferred an
     }).then(() => null, (e) => e);
     assert.deepEqual([error === read.last, calls], [true, 1], 'an observer that throws');
   }
+  // The same with no hooks, through each waiting wrapper: Windows stood in, the pid file's open refused by the file
+  // system itself (`fs.openSync`, EBUSY), and an observer that throws: called once, the refusal itself thrown.
+  for (const [entry, name, call] of [
+    ['withNamedLock', NAME, (root, options) => withNamedLock(root, NAME, () => 'entered', options)],
+    ['withMutation', '.mutex', (root, options) => withMutation(root, () => 'entered', options)],
+    ['runExclusive', '.mutex', (root, options) => runExclusive(root, () => 'entered', options)],
+  ]) {
+    const root = createOwnedTempDir('holdem-mutex-unjudged');
+    deadLock(root, name);
+    const pidFile = path.join(root, name, 'pid');
+    const refusal = Object.assign(new Error('EBUSY: refused'), { code: 'EBUSY', syscall: 'open' });
+    const realOpen = fs.openSync;
+    fs.openSync = function openRefused(file, ...rest) {
+      if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) throw refusal;
+      return realOpen.call(this, file, ...rest);
+    };
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    let calls = 0, error;
+    try {
+      error = await Promise.resolve().then(() => call(root, { timeoutMs: 0, onUnjudged: () => { calls += 1; throw new Error('observer'); } }))
+        .then(() => null, (e) => e);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      fs.openSync = realOpen;
+    }
+    assert.deepEqual([error === refusal, calls], [true, 1], `${entry}: an observer that throws, with no hooks`);
+  }
   // Refused, then judged to the end of the wait as held by a live owner (this test's parent process): the wait ends
   // LOCKED, with no judging read deferred, and nothing is told.
   {
@@ -1580,6 +1608,7 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['the budget spent during the sweep', 1_000_000, BUDGET_MS, ['LOCKED', 0], { at: 'sweep' }],
     ['no options argument: the default budget spent', 1_000_000, DEFAULT_BUDGET_MS, ['LOCKED', 0], { options: false }],
     ['no options argument: one millisecond short of the default budget', 1_000_000, DEFAULT_BUDGET_MS - 1, ['waited', 1], { options: false }],
+    ['no options argument: half a millisecond short of the default budget, on a clock read in fractions', 1_000_000.75, DEFAULT_BUDGET_MS - 0.5, ['waited', 1], { options: false }],
     ['the pid file refused (EBUSY), the budget spent', 1_000_000, BUDGET_MS, ['EBUSY', 0], { refused: 'EBUSY' }],
     ['the pid file refused (EPERM), the budget spent', 1_000_000, BUDGET_MS, ['EPERM', 0], { refused: 'EPERM' }],
     ['the pid file refused (EBUSY), one millisecond short of the budget', 1_000_000, BUDGET_MS - 1, ['waited', 1], { refused: 'EBUSY' }],
@@ -1807,7 +1836,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   // (`lastError`).
   // `bare` (with `byProcessTable`, no budget): no hooks at all, as production callers pass none — the pin's link is seen
   // at `fs.linkSync`, and an install attempt at `fs.renameSync` from a temporary directory to the lock's path.
-  let waited = 0, lastError = null;
+  let waited = 0, lastError = null, killThrown = null;
   const attempt = async (root, alive, { refusePin = null, release = false, byProcessTable = null, budget = 0, rmdirRefusal = null, bare = false } = {}) => {
     const dir = path.join(root, NAME);
     const asked = [], touched = [], owner = [];
@@ -1854,7 +1883,10 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
       if ((release === true || release === 'pin gone') && linked) letGo();
       if (release === 'pin gone' && linked) realUnlink(path.join(dir, fs.readdirSync(dir).find((name) => ownPin.test(name))));
       if (alive && linked) {
-        if (byProcessTable === 'EPERM' || byProcessTable === 'EIO') throw Object.assign(new Error(`kill ${byProcessTable}`), { code: byProcessTable, syscall: 'kill' });
+        if (byProcessTable === 'EPERM' || byProcessTable === 'EIO') {
+          killThrown = Object.assign(new Error(`kill ${byProcessTable}`), { code: byProcessTable, syscall: 'kill' });
+          throw killThrown;
+        }
         return true;
       }
       throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill' });
@@ -1981,10 +2013,11 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     deadLock(root);
     const dir = path.join(root, NAME);
     const thrown = await attempt(root, true, { byProcessTable: 'EIO', bare: true });
-    const left = [listing(dir), record(dir), [lastError?.code, lastError?.syscall]];
+    const left = [listing(dir), record(dir), lastError === killThrown && killThrown !== null];
     if (!absent(path.join(dir, 'pid'))) fs.unlinkSync(path.join(dir, 'pid'));
     if (!absent(dir)) fs.rmdirSync(dir);
-    assert.deepEqual([thrown, left], [['failed EIO', looked, ['unpin'], []], [['pid'], String(DEAD_PID), ['EIO', 'kill']]]);
+    // The error thrown is the very one the process table threw.
+    assert.deepEqual([thrown, left], [['failed EIO', looked, ['unpin'], []], [['pid'], String(DEAD_PID), true]]);
   });
   // The unlink's refusal: a sharing violation, a pending deletion, or an I/O error — each one tried once more.
   for (const [code, times] of ['EBUSY', 'EPERM', 'EIO'].flatMap((code) => [[code, 1], [code, 2]])) {
@@ -2478,16 +2511,18 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
   for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK']) {
     assert.deepEqual(await run(deadLock, { link: () => { throw coded(code); } }), ['entered', [], true], `the fallback without a link (${code})`);
   }
-  // The same with no hooks at all, as production callers pass none: `fs.linkSync` itself refuses the pin with each, and
-  // the process table answers (`process.kill(pid, 0)`, recorded): the judging looks come before the link, none after it.
-  for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK']) {
+  // The same with no hooks at all, as production callers pass none: `fs.linkSync` itself refuses the pin with each — and
+  // with EINVAL three times, and EEXIST then EINVAL twice — and the process table answers (`process.kill(pid, 0)`,
+  // recorded): the judging looks come before the links, none after them.
+  for (const steps of [['EPERM'], ['ENOTSUP'], ['EOPNOTSUPP'], ['EXDEV'], ['EMLINK'], ['EINVAL', 'EINVAL', 'EINVAL'], ['EEXIST', 'EINVAL', 'EINVAL']]) {
     const root = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(root);
     const lockDir = path.join(root, NAME);
     const seen = [];
+    let tried = 0;
     const realLink = fs.linkSync, realKill = process.kill;
     fs.linkSync = function linkRefused(from, to, ...rest) {
-      if (path.dirname(path.resolve(String(from))) === path.resolve(lockDir)) { seen.push('link'); throw coded(code); }
+      if (path.dirname(path.resolve(String(from))) === path.resolve(lockDir)) { seen.push('link'); throw coded(steps[Math.min(tried++, steps.length - 1)]); }
       return realLink.call(this, from, to, ...rest);
     };
     process.kill = function killSeen(pid, signal, ...rest) {
@@ -2501,7 +2536,8 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
       fs.linkSync = realLink;
       process.kill = realKill;
     }
-    assert.deepEqual([outcome, seen, absent(lockDir)], ['entered', ['look', 'look', 'link'], true], `the fallback without a link (${code}), with no hooks`);
+    assert.deepEqual([outcome, seen, absent(lockDir)], ['entered', ['look', 'look', ...steps.map(() => 'link')], true],
+      `the fallback without a link (${steps.join(', ')}), with no hooks`);
   }
   // A record rewritten in place with another valid pid (the same file, so both inode numbers match) is no match: the
   // reclaim backs off as for any mismatch, and never asks about the new pid.
@@ -2516,20 +2552,26 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
   links = 0;
   assert.deepEqual([await run(deadLock, { link: () => { throw coded(sequence[links++]); } }), links], [['entered', [], true], 3],
     'the fallback after EEXIST, EINVAL, EINVAL');
-  // No hooks at all: the re-check is the process table's, which answers the dead owner's pid ESRCH — reclaimed.
+  // No hooks at all: the re-check is the process table's, which answers the dead owner's pid ESRCH — reclaimed. The
+  // pin's link (`fs.linkSync`, in the lock's directory) is recorded with the looks: two judging looks before it, and one
+  // look after it — the re-check — and no other.
   {
     const bare = createOwnedTempDir('holdem-mutex-recheck');
     deadLock(bare);
-    const realKill = process.kill;
+    const realKill = process.kill, realLink = fs.linkSync;
     const looks = [];
     process.kill = function killSeen(pid, signal, ...rest) {
       if (pid !== DEAD_PID || signal !== 0) return realKill.call(this, pid, signal, ...rest);
       try { return realKill.call(this, pid, signal, ...rest); } catch (error) { looks.push(error.code); throw error; }
     };
+    fs.linkSync = function linkSeen(from, to, ...rest) {
+      if (path.dirname(path.resolve(String(from))) === path.resolve(path.join(bare, NAME))) looks.push('link');
+      return realLink.call(this, from, to, ...rest);
+    };
     let outcome;
     try { outcome = await withNamedLock(bare, NAME, () => 'entered', { timeoutMs: 0 }).catch((error) => `failed ${error.code}`); }
-    finally { process.kill = realKill; }
-    assert.ok(looks.length >= 1 && looks.every((code) => code === 'ESRCH'), JSON.stringify(looks));
+    finally { process.kill = realKill; fs.linkSync = realLink; }
+    assert.deepEqual(looks, ['ESRCH', 'ESRCH', 'link', 'ESRCH'], 'two looks before the pin, one after it');
     assert.deepEqual([outcome, absent(path.join(bare, NAME))], ['entered', true], 'the process table answering ESRCH');
   }
   const root = createOwnedTempDir('holdem-mutex-recheck');

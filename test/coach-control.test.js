@@ -269,9 +269,10 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
     });
   }
   // The product's own check (the CLI host's `hasLiveLockHolder`, with no options), its read of the publish lock's pid
-  // file failing at the file system (`fs.readFileSync`): the same abort, the code as the reason.
-  for (const [code, errno] of [['EIO', -5], ['EACCES', -13]]) {
-    await t.test(`the product's check, its read failing ${code}`, async (t) => {
+  // file failing at the file system (`fs.readFileSync`): the same abort, the code as the reason. And a sharing
+  // violation's EBUSY outside Windows (`process.platform` stood in as Linux and as Darwin around the cutoff).
+  for (const [code, errno, stood] of [['EIO', -5, null], ['EACCES', -13, null], ['EBUSY', -16, 'linux'], ['EBUSY', -16, 'darwin']]) {
+    await t.test(`the product's check, its read failing ${code}${stood ? ` on ${stood}` : ''}`, async (t) => {
       const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
       fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
       await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
@@ -291,7 +292,12 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
       host.hasLiveLockHolder = hasLiveLockHolder;
       let writes = 0;
       const counted = createCoachControl({ now: () => clock.now(), writeAuthority(file, obj) { writes += 1; return writeJsonAtomic(file, obj); } });
-      const out = await counted.finalizeCutoff({ gameDir: dir, owner, completed: 1, snapshotFile, statsFile, host });
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      if (stood) Object.defineProperty(process, 'platform', { ...platform, value: stood });
+      let out;
+      try { out = await counted.finalizeCutoff({ gameDir: dir, owner, completed: 1, snapshotFile, statsFile, host }); } finally {
+        Object.defineProperty(process, 'platform', platform);
+      }
       t.mock.restoreAll();
       assert.deepEqual([out.ok, out.code, out.reason, out.reviewGate, writes, refused], [false, 'FINALIZATION_ABORTED', code, 'closed', 0, 1]);
       assert.equal(cc.loadAuthority(dir).finalization?.status === 'SEALED', false, 'sealed despite the failed check');
