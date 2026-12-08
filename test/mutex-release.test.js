@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { skipOnWin32, spawnSleeper } from './helpers/platform.js';
-import { withNamedLock, runExclusive, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
+import { withNamedLock, withMutation, runExclusive, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
 
 const STATE_HREF = new URL('../engine/state.js', import.meta.url).href;
 const NAME = 'drill.lock.d';
@@ -504,14 +504,15 @@ function changesAt(dir, call) {
   }
   try { return [call(), changes]; } finally { for (const [name, fn] of real) fs[name] = fn; }
 }
-// An acquire on a clock only its own waits move, so its rounds up to the deadline are exact: its judging reads and waits
-// land in `read.reads`. Returns its outcome (a promise) and the changes it made at the lock.
+// An acquire on clocks only its own waits move — the wall clock (`clock.now`, Date.now()) and the monotonic one
+// (`clock.mono`, hooks.monotonic) — so its rounds up to the deadline are exact, however the test process is scheduled:
+// its judging reads and waits land in `read.reads`. Returns its outcome (a promise) and the changes it made at the lock.
 function tracedAcquire(root, read, { timeoutMs, hooks = {}, fn = () => { throw new Error('entered'); } }) {
-  const clock = { now: Date.now() };
+  const clock = { now: Date.now(), mono: 0 };
   read.clock = clock;
-  const sleep = (ms) => { read.reads.push(`wait ${ms}`); clock.now += ms; };
+  const sleep = (ms) => { read.reads.push(`wait ${ms}`); clock.now += ms; clock.mono += ms; };
   return changesAt(path.join(root, NAME), () => onClock(clock, () => withNamedLock(root, NAME, fn,
-    { hooks: { platform: 'win32', judgeRead: read.judgeRead, sleep, ...hooks }, timeoutMs, retryMs: 20 })));
+    { hooks: { platform: 'win32', judgeRead: read.judgeRead, sleep, monotonic: () => clock.mono, ...hooks }, timeoutMs, retryMs: 20 })));
 }
 // The reads and waits of these rounds: one wait between one round and the next.
 const traceOf = (...rounds) => rounds.flatMap((round, i) => [...(i ? ['wait 20'] : []), ...round]);
@@ -617,7 +618,9 @@ test('#368: a waiter refused until its deadline takes the lock when the round th
       if (stage === 'decided' && refused < 2) { refused += 1; throw refusal('EBUSY'); }
     };
     const sleep = (ms) => { trace.push(`wait ${ms}`); if (++waits === 2) to(wake); };
-    const entered = onClock(clock, () => withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead, sleep }, timeoutMs: 300, retryMs: 1 }));
+    // The monotonic clock moves with the script too (it only moves forward), so the scheduler decides nothing (#385).
+    const monotonic = () => clock.now - base;
+    const entered = onClock(clock, () => withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead, sleep, monotonic }, timeoutMs: 300, retryMs: 1 }));
     assert.equal(await entered, String(process.pid), `woken at ${wake}`);
     assert.deepEqual(trace, ['present 0', 'decided 0', 'wait 1', 'present 0', 'decided 299', 'wait 1', `present ${wake}`, `decided ${wake}`, `confirmed ${wake}`], `woken at ${wake}`);
     assert.equal(absent(path.join(root, NAME)), true);
@@ -659,7 +662,7 @@ test('#368: only a Windows sharing violation or pending deletion is judged again
     const started = performance.now();
     // The very error the read threw, not another one with the same code (#384).
     await assert.rejects(withNamedLock(root, NAME, () => { throw new Error('entered'); }, { hooks: { platform, judgeRead: read.judgeRead }, timeoutMs: 3000 }),
-      (error) => { assert.strictEqual(error, read.last, `${platform} ${code}: not the error the read threw`); return true; }, `${platform} ${code}`);
+      (error) => { assert.equal(error.code, code, `${platform} ${code}`); assert.strictEqual(error, read.last, `${platform} ${code}: not the error the read threw`); return true; }, `${platform} ${code}`);
     assert.equal(read.refused, 1, `${platform} ${code}`);
     assert.ok(performance.now() - started < 1000, `${platform} ${code} waited`);
   }
@@ -682,6 +685,41 @@ test('#368: a reclaim step refused by a sharing violation is still thrown at onc
   assert.ok(performance.now() - started < 1000, 'the reclaim step\'s refusal was not thrown at once');
   assert.deepEqual([entered, linked, unlinks, waits], [false, 1, 1, 0]);
   assert.deepEqual(fs.readdirSync(path.join(root, NAME)), ['pid']);
+});
+
+// #384: a caller that tries a lock once (the lab gate) tells a judging read the engine deferred and then threw from
+// every other failure by `onUnjudged`: the acquire calls it with that very object right before throwing it, once — and
+// never for the same code thrown at once elsewhere, by a reclaim step, or by the critical section.
+test('#384: onUnjudged is called with the very judging read a waiter deferred and then threw, and for nothing else', async () => {
+  const attempt = async (platform, hooks, fn = () => { throw new Error('entered'); }) => {
+    const root = createOwnedTempDir('holdem-mutex-unjudged');
+    deadLock(root);
+    const told = [];
+    const error = await withNamedLock(root, NAME, fn, { hooks: { platform, ...hooks }, timeoutMs: 0, onUnjudged: (e) => { told.push(e); } })
+      .then(() => null, (e) => e);
+    return { error, told };
+  };
+  for (const code of ['EBUSY', 'EPERM']) {
+    const read = refusedRead('decided', Infinity, code);
+    const { error, told } = await attempt('win32', { judgeRead: read.judgeRead });
+    assert.strictEqual(error, read.last, code);
+    assert.equal(told.length, 1, `${code}: told once`);
+    assert.strictEqual(told[0], read.last, `${code}: told the very object thrown`);
+  }
+  const elsewhere = refusedRead('decided');
+  assert.deepEqual((await attempt('linux', { judgeRead: elsewhere.judgeRead })).told, [], 'EBUSY elsewhere is thrown at once');
+  const step = await attempt('win32', { beforeRmdir: () => { throw coded('EBUSY'); } });
+  assert.deepEqual([step.error?.code, step.told], ['EBUSY', []], 'a reclaim step');
+  const inside = coded('EBUSY');
+  const section = await attempt('win32', {}, () => { throw inside; });
+  assert.deepEqual([section.error === inside, section.told], [true, []], 'the critical section');
+  // Refused, then judged within the wait: the lock is taken and nothing is told.
+  const root = createOwnedTempDir('holdem-mutex-unjudged');
+  deadLock(root);
+  const twice = refusedRead('decided', 2);
+  const told = [];
+  assert.equal(await withNamedLock(root, NAME, ownPid(root), { hooks: { platform: 'win32', judgeRead: twice.judgeRead }, timeoutMs: 3000, retryMs: 20, onUnjudged: (e) => { told.push(e); } }), String(process.pid));
+  assert.deepEqual(told, []);
 });
 
 test('#368: a lock this process left is taken back although its holder refuses reads for a while (PR 366 review)', async () => {
@@ -964,6 +1002,236 @@ test('#369: the lifetime lock does not call the short mutex\'s identity or judge
   assert.deepEqual(calls, []);
 });
 
+// #385: the release of a lock that was taken away while it was held, arriving after this process installed another
+// lock at the same path. Installing that one needed the path empty, so the first lock's directory was gone from it by
+// then: whatever its release finds there now is not its own, though the file system may have handed its identities out
+// again (ext4 does) — here a hook reads them so.
+test('#385: the late release of a lock taken away meanwhile leaves alone the lock this process installed at the path since, though both identities were handed out again', async (t) => {
+  if (skipOnWin32(t, 'the first lock is removed by hand while it is held')) return;
+  const root = createOwnedTempDir('holdem-mutex-generation');
+  const dir = path.join(root, NAME);
+  const pidFile = path.join(dir, 'pid');
+  let first = null; // the first lock's directory and pid file, as the second's read while `first` is set
+  // From its temporary name on: the second lock records the first's identities as its own, so a guard that compares
+  // identities cannot tell the two apart — only which install is this process's current one can.
+  const isTmp = (file) => path.dirname(file) === root && path.basename(file).startsWith(`${NAME}.`) && file.endsWith('.tmp');
+  const ofDir = (file) => file === dir || isTmp(file);
+  const ofPid = (file) => path.basename(file) === 'pid' && ofDir(path.dirname(file));
+  const hooks = { identity: (file) => (first && ofDir(file) ? first.dir : first && ofPid(file) ? first.pid : identityOf(file)) };
+  let letGo, second;
+  await withNamedLock(root, NAME, async () => {
+    first = { dir: identityOf(dir), pid: identityOf(pidFile) };
+    fs.rmSync(dir, { recursive: true });
+    // The same process takes the path again and holds it (its acquire runs before the call returns).
+    second = withNamedLock(root, NAME, () => new Promise((resolve) => { letGo = resolve; }), { hooks });
+    assert.equal(typeof letGo, 'function', 'the second lock was not entered');
+  }, { hooks });
+  // The first release is done; the second lock is still held: nothing of it may be gone.
+  const kept = [absent(pidFile), absent(dir)];
+  const other = await takeFromAnotherProcess(root, 0);
+  // The second lock's record holds the identities read for it: they stay so through its own release.
+  letGo();
+  await second;
+  first = null;
+  assert.deepEqual(kept, [false, false], 'the late release removed the lock this process holds');
+  assert.equal(other, 'failed LOCKED', 'another process took the lock this process holds');
+  assert.equal(absent(dir), true, 'the second release did not remove its own lock');
+});
+
+test('#385: the late release of a lock taken away meanwhile does not drop the record of the lock this process installed and left at the path since, whose directory reads as the first', async (t) => {
+  if (skipOnWin32(t, 'the first lock is moved away by hand while it is held')) return;
+  const root = createOwnedTempDir('holdem-mutex-generation');
+  const dir = path.join(root, NAME);
+  const pidFile = path.join(dir, 'pid');
+  const unlink = heldUnlink();
+  let first = null;
+  // The second lock's directory, from its temporary name on, reads as the first's (its number handed out again); its
+  // pid file keeps its own identity.
+  const ofSecond = (file) => file === dir || (file.startsWith(`${dir}.`) && file.endsWith('.tmp'));
+  unlink.hooks.identity = (file) => (first && ofSecond(file) ? first.dir : identityOf(file));
+  await withNamedLock(root, NAME, async () => {
+    first = { dir: identityOf(dir) };
+    // Moved away, not removed: the first lock's pid file stays allocated, so the second's cannot be handed its number.
+    fs.renameSync(dir, path.join(root, 'moved-away'));
+    // The second lock's release is left for later: its pid file is held.
+    assert.equal(await withNamedLock(root, NAME, () => 'second', { hooks: unlink.hooks }), 'second');
+  });
+  // The second lock is still there, and so is its record: this process takes it back at once, as it is (no install —
+  // a lock removed by the late release would be installed afresh instead).
+  assert.equal(fs.readFileSync(pidFile, 'utf8'), String(process.pid), 'the late release removed the second lock\'s pid file');
+  let installs = 0;
+  const back = await withNamedLock(root, NAME, () => { unlink.held = false; return 'taken back'; },
+    { hooks: { ...unlink.hooks, beforeInstall: () => { installs += 1; } }, timeoutMs: 0 })
+    .catch((error) => `failed ${error.code ?? error.message}`);
+  assert.deepEqual([back, installs], ['taken back', 0], 'the record of the lock left at the path was dropped');
+  first = null;
+  assert.equal(absent(dir), true);
+});
+
+test('#385: the late release of a lock taken away meanwhile, which cannot look at the path, does not overwrite the record of the lock this process left there since', async (t) => {
+  if (skipOnWin32(t, 'the first lock is moved away by hand while it is held')) return;
+  const root = createOwnedTempDir('holdem-mutex-generation');
+  const dir = path.join(root, NAME);
+  const unlink = heldUnlink();
+  let refuseLook = false;
+  // The first lock's release looks at the path through this hook, and is refused while `refuseLook` is set.
+  const firstHooks = { platform: 'win32', identity: (file) => { if (refuseLook && file === dir) throw coded('EBUSY'); return identityOf(file); } };
+  await withNamedLock(root, NAME, async () => {
+    fs.renameSync(dir, path.join(root, 'moved-away'));
+    assert.equal(await withNamedLock(root, NAME, () => 'second', { hooks: unlink.hooks }), 'second');
+    refuseLook = true;
+  }, { hooks: firstHooks });
+  refuseLook = false;
+  let installs = 0;
+  const back = await withNamedLock(root, NAME, () => { unlink.held = false; return 'taken back'; },
+    { hooks: { ...unlink.hooks, beforeInstall: () => { installs += 1; } }, timeoutMs: 0 })
+    .catch((error) => `failed ${error.code ?? error.message}`);
+  assert.deepEqual([back, installs], ['taken back', 0], 'the record of the lock left at the path was overwritten');
+  assert.equal(absent(dir), true);
+});
+
+// #385: a take-back is not an install. Two locks left for later whose directories read alike (a file system that hands
+// out the same identity twice, as ReFS can): taking one back leaves the other's record, which is then taken back too.
+// And both ways of installing register the lock as this process's current one at its path: its own release dismantles it.
+test('#385: taking back one left lock leaves the record of another left lock whose directory reads alike; both installs register their lock', async () => {
+  const root = createOwnedTempDir('holdem-mutex-generation');
+  const unlink = heldUnlink();
+  const alike = { dev: 1n, ino: 77n };
+  const hooks = { ...unlink.hooks, identity: (file) => (identityOf(file) && path.basename(file) !== 'pid' ? alike : identityOf(file)) };
+  // Both held at once, so neither install meets the other's record (an install ends a record that reads alike, #369 D2);
+  // then both are left.
+  assert.equal(await withNamedLock(root, 'a.lock.d', () => withNamedLock(root, 'b.lock.d', () => 'both', { hooks }), { hooks }), 'both');
+  for (const name of ['a.lock.d', 'b.lock.d']) assert.equal(fs.readFileSync(path.join(root, name, 'pid'), 'utf8'), String(process.pid), `${name} not left`);
+  unlink.held = false;
+  for (const name of ['a.lock.d', 'b.lock.d']) {
+    let installs = 0;
+    const back = await withNamedLock(root, name, () => 'taken back', { hooks: { ...hooks, beforeInstall: () => { installs += 1; } }, timeoutMs: 0 })
+      .catch((error) => `failed ${error.code ?? error.message}`);
+    assert.deepEqual([back, installs], ['taken back', 0], name);
+    assert.equal(absent(path.join(root, name)), true, `${name} was not dismantled by its release`);
+  }
+  // Installed on a free path, and installed after reclaiming a dead owner's lock: each release dismantles its own lock.
+  deadLock(root);
+  for (const how of ['after a reclaim', 'on a free path']) {
+    assert.equal(await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 3000 }), String(process.pid), how);
+    assert.equal(absent(path.join(root, NAME)), true, `${how}: the release did not dismantle the lock`);
+  }
+});
+
+// #385: a waiter's deadline is on the wall clock, which can be set back while it waits — and the wait is synchronous:
+// the process's event loop is stopped all along. The wait also ends once `timeoutMs` has passed on a monotonic clock,
+// taken with the deadline before anything else; a clock set forward still ends it early, as it always did. The first
+// round that ends past either decides, as #368 has it. Both clocks move only through the test's waits (tracedAcquire);
+// `wall` moves the wall clock after a wait, `judged` before a judging read, `swept` during the sweep before the first
+// round.
+const HOUR = 3_600_000;
+function clockedAcquire(root, read, { timeoutMs = 300, wall = () => {}, judged = () => {}, swept = null, fn } = {}) {
+  let waits = 0;
+  const sleep = (ms) => { read.reads.push(`wait ${ms}`); read.clock.now += ms; read.clock.mono += ms; wall(read.clock, ++waits); };
+  const judgeRead = (at, dir) => { judged(read.clock, at); read.judgeRead(at, dir); };
+  if (!swept) return tracedAcquire(root, read, { timeoutMs, fn, hooks: { sleep, judgeRead } });
+  // The sweep lists the lock's parent first thing: that first listing stands in for the moment.
+  const realReaddir = fs.readdirSync;
+  fs.readdirSync = function readdirWatched(...args) {
+    fs.readdirSync = realReaddir;
+    swept(read.clock);
+    return realReaddir.apply(this, args);
+  };
+  try { return tracedAcquire(root, read, { timeoutMs, fn, hooks: { sleep, judgeRead } }); } finally { fs.readdirSync = realReaddir; }
+}
+// Each clock step marks the clock, so a step that never ran (one the engine swallowed, say) fails the case.
+const stepBack = (clock) => { clock.now -= HOUR; clock.steps = (clock.steps ?? 0) + 1; };
+const stepForward = (clock) => { clock.now += HOUR; clock.steps = (clock.steps ?? 0) + 1; };
+test('#385: a waiter on a live owner whose wall clock is set back ends at the monotonic cap; one set forward ends at once', async (t) => {
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  const cases = [
+    // [label, options, rounds, steps]. 300 in waits of 20: the 16th round ends at the cap.
+    ['set back within the third wait', { wall: (clock, waits) => { if (waits === 3) stepBack(clock); } }, 16, 1],
+    ['set forward within the third wait', { wall: (clock, waits) => { if (waits === 3) stepForward(clock); } }, 4, 1],
+    ['set back during the sweep, before the first round', { swept: stepBack }, 16, 1],
+    ['set back within the first round', { judged: (clock, at) => { if (at === 'present' && !clock.steps) stepBack(clock); } }, 16, 1],
+    ['set back to the same reading at every wait', { judged: (clock) => { clock.base ??= clock.now; }, wall: (clock) => { clock.now = clock.base; clock.steps = (clock.steps ?? 0) + 1; } }, 16, 15],
+    ['set back, trying once', { timeoutMs: 0, swept: stepBack }, 1, 1],
+    // The cap is taken before the sweep: monotonic time spent sweeping counts. (300 − 100) in waits of 20: 11 rounds.
+    ['monotonic time spent in the sweep, the wall clock set back', { swept: (clock) => { clock.mono += 100; stepBack(clock); } }, 11, 1],
+    // A wait that ends past the cap, not on it: the round after it is the last. 60 + 250 > 300 after the third wait.
+    ['one wait overshoots the cap, the wall clock set back', { wall: (clock, waits) => { if (waits === 3) { clock.mono += 250; stepBack(clock); } } }, 4, 1],
+  ];
+  // Every case runs, then all are compared at once: a first failure does not hide the controls.
+  const seen = [], wanted = [];
+  for (const [label, options, rounds, steps] of cases) {
+    const root = createOwnedTempDir('holdem-mutex-clock');
+    fs.mkdirSync(path.join(root, NAME));
+    fs.writeFileSync(path.join(root, NAME, 'pid'), String(sleeper.pid));
+    const read = refusedRead('none');
+    let outcome, changes;
+    try {
+      let attempt;
+      [attempt, changes] = clockedAcquire(root, read, options);
+      outcome = await attempt.then(() => 'entered', (error) => error.code ?? error.message);
+    } catch (error) { outcome = `threw ${error.message}`; changes = null; }
+    const roundsRead = read.reads.filter((entry) => entry === 'present').length;
+    const exact = JSON.stringify(read.reads) === JSON.stringify(traceOf(...Array(roundsRead).fill(ROUND_TO.decided)));
+    seen.push([label, outcome, roundsRead, exact, read.clock?.steps ?? 0, changes, fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8')]);
+    wanted.push([label, 'LOCKED', rounds, true, steps, [], String(sleeper.pid)]);
+  }
+  assert.deepEqual(seen, wanted);
+});
+
+const stepBackAtThirdWait = (clock, waits) => { if (waits === 3) stepBack(clock); };
+test('#385: at the monotonic cap the last round decides as at the deadline — the refusal it met', async () => {
+  const back = stepBackAtThirdWait;
+  // Refused to the end: the error the last round's read threw, that very object.
+  const root = createOwnedTempDir('holdem-mutex-clock');
+  deadLock(root);
+  const refused = refusedRead('decided');
+  const [attempt, changes] = clockedAcquire(root, refused, { wall: back });
+  await assert.rejects(attempt, (error) => { assert.strictEqual(error, refused.last); return true; });
+  assert.deepEqual([refused.reads, refused.clock.steps], [traceOf(...Array(16).fill(ROUND_TO.decided)), 1]);
+  assert.deepEqual(changes, []);
+});
+
+// Passes on main too, where the waiter goes on past the cap and its 16th round takes the lock just the same: it guards
+// the cap's last round against refusing a lock it could take.
+test('#385: at the monotonic cap the last round decides as at the deadline — the lock it took', async () => {
+  const back = stepBackAtThirdWait;
+  // Refused through the 15th round only: the 16th, which ends at the cap, judges the dead owner's lock and takes it —
+  // the section reads this process's pid in it.
+  const second = createOwnedTempDir('holdem-mutex-clock');
+  deadLock(second);
+  const lastWorks = refusedRead('decided', 15);
+  const [taken] = clockedAcquire(second, lastWorks, { wall: back, fn: ownPid(second) });
+  assert.equal(await taken, String(process.pid));
+  assert.deepEqual([lastWorks.reads, lastWorks.clock.steps], [traceOf(...Array(15).fill(ROUND_TO.decided), ROUND_TO.confirmed), 1]);
+  assert.equal(absent(path.join(second, NAME)), true);
+});
+
+test('#385: every waiting wrapper ends at the monotonic cap with its wall clock set back', async (t) => {
+  const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  const seen = [], wanted = [];
+  for (const wrapper of ['withMutation', 'runExclusive']) {
+    const gameDir = createOwnedTempDir('holdem-mutex-clock');
+    const dir = path.join(gameDir, '.mutex');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'pid'), String(sleeper.pid));
+    const clock = { now: Date.now(), mono: 0 };
+    let waits = 0;
+    // A waiter that waits past the cap fails at once rather than spinning for the hour it was set back.
+    const hooks = { sleep: (ms) => { if (++waits > 1000) throw new Error('waited past the monotonic cap'); clock.now += ms; clock.mono += ms; if (waits === 3) stepBack(clock); }, monotonic: () => clock.mono };
+    const call = wrapper === 'withMutation'
+      ? () => withMutation(gameDir, () => { throw new Error('entered'); }, { hooks, timeoutMs: 300, retryMs: 20 })
+      : () => runExclusive(gameDir, () => { throw new Error('entered'); }, { hooks, timeoutMs: 300, retryMs: 20 });
+    let outcome;
+    try { onClock(clock, call); outcome = 'returned'; } catch (error) { outcome = error.code ?? error.message; }
+    // 16 rounds: 15 waits between them, the wall clock set back once. Each wrapper runs; they are compared at once.
+    seen.push([wrapper, outcome, waits, clock.steps, fs.readFileSync(path.join(dir, 'pid'), 'utf8')]);
+    wanted.push([wrapper, 'LOCKED', 15, 1, String(sleeper.pid)]);
+  }
+  assert.deepEqual(seen, wanted);
+});
+
 // A wait that ends: what the promise settles to, or an error once `ms` have passed.
 function within(promise, ms, what) {
   let timer;
@@ -1069,4 +1337,82 @@ test('#368 Windows: a waiter refused a dead owner\'s pid file by a program holdi
     if (holder.pid && holder.exitCode === null && holder.signalCode === null) holder.kill();
     await within(closed, 10_000, 'the holder to exit').catch(() => {});
   }
+});
+
+// #385 (2b): a reclaimer preempted after judging a dead owner can wake after another reclaimer finished and a new owner
+// was handed the same pid — and, on a file system that hands numbers out again (ext4), the same directory and pid file
+// numbers. Pinning and comparing the record then match the dead owner judged; only the pid's being alive tells them
+// apart. The short mutex's reclaim asks once, after the pin matched, whether the pid of a valid one-line record is alive
+// (hooks.alive stands in for that look): alive, it releases its pin and backs off — the lock stays the live owner's.
+// Afterwards nothing of it is in the way: the owner's own release removes its directory, an installer then takes the
+// free path, and a reclaimer that finds the owner dead takes the lock as usual.
+test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check backs off, leaving the lock as it was and no pin', async () => {
+  const listing = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : null);
+  const attempt = (root, alive) => {
+    const asked = [];
+    return withNamedLock(root, NAME, () => 'entered', { hooks: { alive: (pid) => { asked.push(pid); return alive; } }, timeoutMs: 0 })
+      .then((value) => [value, asked], (error) => [`failed ${error.code ?? error.message}`, asked]);
+  };
+  // The owner lets go after the back-off, by its own release (pid file, then the directory — which a pin left behind
+  // would keep), and an installer takes the free path.
+  const released = createOwnedTempDir('holdem-mutex-recheck');
+  deadLock(released);
+  const dir = path.join(released, NAME);
+  const backedOff = await attempt(released, true);
+  const left = [listing(dir), fs.readFileSync(path.join(dir, 'pid'), 'utf8')];
+  fs.unlinkSync(path.join(dir, 'pid'));
+  fs.rmdirSync(dir);
+  const installer = await withNamedLock(released, NAME, ownPid(released), { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
+  // Or another reclaimer finds the owner dead after all.
+  const reclaimed = createOwnedTempDir('holdem-mutex-recheck');
+  deadLock(reclaimed);
+  const first = await attempt(reclaimed, true);
+  const then = await attempt(reclaimed, false);
+  assert.deepEqual([backedOff, left, installer, absent(dir)],
+    [['failed LOCKED', [DEAD_PID]], [['pid'], String(DEAD_PID)], String(process.pid), true]);
+  assert.deepEqual([first, then, absent(path.join(reclaimed, NAME))], [['failed LOCKED', [DEAD_PID]], ['entered', [DEAD_PID]], true]);
+});
+
+// #385 (2b): what the re-check leaves alone — the reclaim of an owner still dead at the re-check, records without a
+// valid one-line pid (judged by their age, the 6 s rule, as before), the fallback that cannot link (it never pins), and
+// the lifetime lock (its record carries a start time). A re-check that throws is thrown at once, unpinned, the record
+// as it was.
+test('#385: the re-check asks only about the valid one-line pid of a short mutex pinned by link, and a throw leaves no pin', async () => {
+  const run = async (prepare, hooks) => {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    prepare(root);
+    const asked = [];
+    const outcome = await withNamedLock(root, NAME, () => 'entered', { hooks: { alive: (pid) => { asked.push(pid); return false; }, ...hooks }, timeoutMs: 0 })
+      .catch((error) => `failed ${error.code ?? error.message}`);
+    return [outcome, asked, absent(path.join(root, NAME))];
+  };
+  const aged = (content) => (root) => {
+    const dir = path.join(root, NAME);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'pid'), content);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(dir, old, old);
+  };
+  assert.deepEqual(await run(deadLock, {}), ['entered', [DEAD_PID], true], 'still dead');
+  assert.deepEqual(await run(aged(''), {}), ['entered', [], true], 'an empty record');
+  assert.deepEqual(await run(aged('not-a-pid'), {}), ['entered', [], true], 'a malformed record');
+  assert.deepEqual(await run(deadLock, { link: () => { throw coded('ENOTSUP'); } }), ['entered', [], true], 'the fallback without a link');
+  const root = createOwnedTempDir('holdem-mutex-recheck');
+  deadLock(root);
+  const thrown = coded('EIO');
+  const error = await withNamedLock(root, NAME, () => 'entered', { hooks: { alive: () => { throw thrown; } }, timeoutMs: 0 }).then(() => null, (e) => e);
+  assert.deepEqual([error === thrown, fs.readdirSync(path.join(root, NAME)), fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8')],
+    [true, ['pid'], String(DEAD_PID)], 'a re-check that throws');
+  // The lifetime lock: a dead owner's record (a child that took the lock and exited) is reclaimed without the look.
+  const { acquireOwnedLock, releaseOwnedLock } = await import('../engine/state.js');
+  const owned = createOwnedTempDir('holdem-mutex-recheck');
+  const child = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { acquireOwnedLock } from ${JSON.stringify(STATE_HREF)}; acquireOwnedLock(process.argv[1], 'owned.lock.d');`, owned],
+  { stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', (chunk) => { err += chunk; });
+  assert.equal(await new Promise((resolve) => child.on('close', resolve)), 0, err);
+  const asked = [];
+  releaseOwnedLock(acquireOwnedLock(owned, 'owned.lock.d', { hooks: { alive: (pid) => { asked.push(pid); return true; } } }));
+  assert.deepEqual([asked, absent(path.join(owned, 'owned.lock.d'))], [[], true], 'the lifetime lock');
 });
