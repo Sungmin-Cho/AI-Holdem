@@ -22,6 +22,8 @@ const WINDOWS = process.platform === 'win32';
 // 60 s allowance) and publish them: WAIT_MS. These bound a stall; the tests take seconds.
 const COMMAND_MS = WINDOWS ? 300000 : 180000;
 const WAIT_MS = WINDOWS ? 300000 : 120000;
+// How long a killed relay may take to exit (the hold on the loop's failed poll).
+const GATE_MS = WINDOWS ? 30000 : 10000;
 const TIMEOUT = 3 * COMMAND_MS + 6 * WAIT_MS;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -36,29 +38,42 @@ async function waitFor(what, read, budgetMs = WAIT_MS) {
 const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
 
 // The loop runs in this process and parks on its relay in a long poll (/api/wait-action, global
-// fetch). A failure of that poll is held until the relay this test killed no longer answers
-// kill(pid, 0), so the loop's recovery meets a relay that is gone and not one still exiting (on
-// Windows an exiting process answers for a moment after its start time can no longer be read,
-// #319 F3·F5, and the loop's identity checks would then fail on that instead of the damage).
-function relayWaits(t) {
-  const original = globalThis.fetch;
-  const waits = { inFlight: 0, killed: null, relayGone: null };
-  globalThis.fetch = function (url, init) {
+// fetch). Once the test has killed the relay, a failure of that poll is held until the relay no
+// longer answers kill(pid, 0), so the loop's recovery meets a relay that is gone and not one
+// still exiting (on Windows an exiting process answers for a moment after its start time can no
+// longer be read, #319 F3·F5, and the loop's identity checks would then fail on that instead of
+// the damage). The loop also ends the poll at its own deadline, no earlier than `timeoutMs`
+// after it started (tools/game-loop.js waitOnlyForUser, boundedRelayCall): the hold ends
+// GATE_MARGIN_MS before that, gone or not, so the deadline never decides the poll's outcome.
+// The first released failure records whether the relay had gone, and `onRelease()` at that moment.
+const GATE_MARGIN_MS = 2000;
+function relayWaits(t, { alive = (pid) => !gone(pid), base = null } = {}) {
+  const previous = globalThis.fetch, original = base ?? previous;
+  const waits = { calls: [], killed: null, released: null, onRelease: () => null };
+  const wrapper = function (url, init) {
     if (!String(url).includes('/api/wait-action?')) return original.call(this, url, init);
-    waits.inFlight += 1;
-    return original.call(this, url, init).finally(() => { waits.inFlight -= 1; }).catch(async (error) => {
+    const start = Date.now();
+    const call = { start, deadline: start + Number(new URL(String(url)).searchParams.get('timeoutMs')), pending: true };
+    waits.calls.push(call);
+    return original.call(this, url, init).finally(() => { call.pending = false; }).catch(async (error) => {
       if (waits.killed !== null) {
-        for (const deadline = Date.now() + WAIT_MS; !gone(waits.killed) && Date.now() < deadline;) await sleep(20);
-        waits.relayGone = gone(waits.killed);
+        while (alive(waits.killed) && Date.now() < call.deadline - GATE_MARGIN_MS) await sleep(20);
+        waits.released ??= { relayGone: !alive(waits.killed), before: call.deadline - Date.now(), mark: waits.onRelease() };
       }
       throw error;
     });
   };
-  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = wrapper;
+  waits.restore = () => { if (globalThis.fetch === wrapper) globalThis.fetch = previous; };
+  t.after(waits.restore);
   return waits;
 }
-const loopEvents = (sessionDir) => fs.readFileSync(path.join(sessionDir, 'loop.log'), 'utf8')
-  .split('\n').filter(Boolean).map((line) => JSON.parse(line).event);
+// The pending poll the test may kill the relay under: one whose own deadline leaves room for the
+// exit gate. An older poll is let run out; the loop then starts a fresh one.
+const armablePoll = (calls, gateMs, now = Date.now()) =>
+  calls.findLast((call) => call.pending && call.deadline - GATE_MARGIN_MS - now >= gateMs) ?? null;
+const loopRows = (sessionDir) => fs.readFileSync(path.join(sessionDir, 'loop.log'), 'utf8')
+  .split('\n').filter(Boolean).map((line) => JSON.parse(line));
 
 // A heads-up cash game in which the host's decision is open, with the engine damaged under the
 // engine's mutex while the loop waits on the host (as the journey does).
@@ -137,20 +152,57 @@ async function damagedHostTurn(t) {
   return { app, sessionDir, decisionId, api, fold, hostDecision, failed, restoreAndResume, receipt, archivedAction, waits };
 }
 
+// The hold above against the loop's own deadline, without the loop: a poll whose relay never
+// exits still fails before its deadline (the test then sees relayGone false and stops), and one
+// whose relay exits is released as soon as it has gone.
+test('#383 path 1 gate: a held poll failure reaches the loop before the poll\'s own deadline', { timeout: 30000 }, async (t) => {
+  for (const exitsAfterMs of [null, 100]) {
+    const fails = [];
+    const base = () => new Promise((_, reject) => { fails.push(reject); });
+    let exitedAt = null;
+    const waits = relayWaits(t, { base, alive: () => exitsAfterMs === null || exitedAt === null || Date.now() < exitedAt });
+    const timeoutMs = GATE_MARGIN_MS + 600;
+    const poll = fetch(`http://127.0.0.1:9/api/wait-action?expectDecisionId=d-1-preflop-1&timeoutMs=${timeoutMs}`);
+    const outcome = poll.then(() => 'resolved', (error) => error.message);
+    let timer;
+    const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve('deadline'), timeoutMs); });
+    assert.equal(armablePoll(waits.calls, 1000), null, 'a poll this short leaves no room for a 1 s gate');
+    assert.equal(armablePoll(waits.calls, 0), waits.calls[0]);
+    waits.killed = 2 ** 22;
+    if (exitsAfterMs !== null) exitedAt = Date.now() + exitsAfterMs;
+    fails[0](new TypeError('fetch failed'));
+    const first = await Promise.race([outcome, deadline]).finally(() => clearTimeout(timer));
+    assert.equal(first, 'fetch failed', 'the failure reached the loop before the poll\'s deadline');
+    assert.equal(waits.released.relayGone, exitsAfterMs !== null);
+    waits.restore();
+  }
+});
+
 test('#383 path 1: a fold refused while the loop fails is received after resume, on the same open decision', { timeout: TIMEOUT }, async (t) => {
   const game = await damagedHostTurn(t);
   // A relay fault while the host waits: the loop's recovery read finds the damage before any fold.
-  // Kill the relay while the loop is parked on it, so the loop learns of the fault from that poll.
-  await waitFor('the loop parked on its relay', async () => ({ done: game.waits.inFlight > 0, value: game.waits.inFlight }));
+  // Kill the relay while the loop is parked on it, under a poll whose deadline leaves room for the
+  // relay to exit, so the loop learns of the fault from that poll's failure.
+  const armed = await waitFor('the loop parked on its relay with room for the exit gate', async () => {
+    const call = armablePoll(game.waits.calls, GATE_MS);
+    return { done: call !== null, value: call ?? game.waits.calls.at(-1) ?? null };
+  }, 2 * WAIT_MS);
   const lock = JSON.parse(fs.readFileSync(path.join(game.sessionDir, 'lock.json'), 'utf8'));
   assert.ok(Number.isSafeInteger(lock.serverPid) && lock.serverPid > 0 && lock.serverPid !== process.pid);
+  game.waits.onRelease = () => loopRows(game.sessionDir).length;
   game.waits.killed = lock.serverPid;
   process.kill(lock.serverPid, 'SIGKILL');
   await game.failed();
-  assert.equal(game.waits.relayGone, true, 'the loop learnt of the fault after the relay had gone');
-  const events = loopEvents(game.sessionDir);
-  const waitError = events.indexOf('user-wait-error'), recovered = events.indexOf('server-recovered');
-  assert.ok(waitError >= 0 && recovered > waitError, `the loop recovered the relay before it read the damage: ${JSON.stringify(events.slice(-12))}`);
+  assert.ok(armed.pending === false && game.waits.released !== null, 'the killed poll failed and was released');
+  assert.equal(game.waits.released.relayGone, true, `the relay had gone before the loop learnt of the fault: ${JSON.stringify(game.waits.released)}`);
+  const rows = loopRows(game.sessionDir);
+  const waitError = rows.findIndex((row) => row.event === 'user-wait-error');
+  const recovered = rows.findIndex((row) => row.event === 'server-recovered');
+  // The poll failed on the relay's socket, after the hold: a poll ended by its deadline would be
+  // logged with the deadline's own code (a TimeoutError), and before the hold was released.
+  assert.ok(waitError >= game.waits.released.mark, `the loop logged the wait error only after the hold: ${JSON.stringify(rows.slice(-12))}`);
+  assert.equal(rows[waitError].message, 'WAIT_FAILED', 'the poll failed on the relay socket, not on its deadline');
+  assert.ok(recovered > waitError, `the loop recovered the relay before it read the damage: ${JSON.stringify(rows.slice(-12).map((row) => row.event))}`);
   // The fold arrives while the loop is down: refused without cancellation proof, so the table
   // keeps the request and offers its retry.
   const requestId = randomUUID();
