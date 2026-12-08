@@ -468,7 +468,7 @@ const snapshotOf = (legal, revision) => ({ gameEpoch: 'game-a', revision, view: 
 // that decision is the fold's.
 const statusOf = (relay) => {
   const decisionId = relay.held.view.legal?.decisionId ?? null;
-  return decisionId === FOLD.decisionId && relay.receipt ? { ok: true, decisionId, requestId: relay.receipt, phase: 'accepted' }
+  return decisionId === FOLD.decisionId && relay.receipt ? { ok: true, decisionId, requestId: relay.receipt, phase: relay.receiptPhase ?? 'accepted' }
     : { ok: true, decisionId, requestId: null, phase: 'unreceived' };
 };
 // A later view of the same decision (another seat's update) changes no controller state, so app.js's
@@ -559,7 +559,7 @@ async function refusedAttempt(app, relay, where) {
 async function refusedFold() {
   const clock = fakeClock();
   const relay = { up: true, held: snapshotOf(FOLD, 1), receipt: null, gate: null, failNextRead: false, streamRefusal: null, detachedReads: 0,
-    holdAnswers: false, answers: [] };
+    holdAnswers: false, answers: [], refuseAction: false };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
@@ -568,6 +568,8 @@ async function refusedFold() {
       if (relay.gate) await relay.gate;
       // app-server.js:684-689 refuses an action while the loop is down; the resumed relay accepts it.
       if (!relay.up) return reply(409, { ok: false, code: 'GAME_PAUSED' });
+      // The app server's pinned read meets the engine replacing state.json: 503, and the relay never sees it.
+      if (relay.refuseAction) { relay.refuseAction = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
       relay.receipt = JSON.parse(body).requestId; return answered(relay, reply(200, { ok: true }));
     }
     if (!relay.up) return reply(503, { code: 'SESSION_UNAVAILABLE' });
@@ -603,15 +605,23 @@ async function refusedFold() {
 async function lostFold() {
   const clock = fakeClock();
   const relay = { mode: 'up', held: snapshotOf(FOLD, 1), receipt: null, applyAfterStatus: false, hold: null, failNextRead: false,
-    streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [] };
+    streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, holdDetachedReads: false, heldReads: [] };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
-    if ((endpoint === 'snapshot' || endpoint === 'action-status') && !app?.attached) relay.detachedReads += 1;
+    if ((endpoint === 'snapshot' || endpoint === 'action-status') && !app?.attached) {
+      relay.detachedReads += 1;
+      // A read started while no stream is attached, held on its way to the relay (the app server's pinned
+      // read waiting out a state.json replacement) and answered as the relay is when it is let go.
+      if (relay.holdDetachedReads) { const arrival = deferred(); relay.heldReads.push(arrival); await arrival.promise; }
+    }
     if (endpoint === 'action') {
       const request = JSON.parse(body);
       // The relay accepts the fold, the loop fails on the damage, and the answer never reaches the table.
       if (relay.receipt === null) { relay.receipt = request.requestId; relay.mode = 'down'; throw new TypeError('fetch failed'); }
+      // The app server's pinned read meets the engine replacing state.json (tools/relay-access.js:122,
+      // tools/app-server.js:756 and :788): 503 RELAY_UNAVAILABLE, and the relay never sees the request.
+      if (relay.refuseAction) { relay.refuseAction = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
       // server/action-receipts.js: the same request's idempotent 200 while the relay holds its decision;
       // STALE_DECISION when it holds another decision or none.
       return answered(relay, relay.held.view.legal?.decisionId === request.decisionId ? reply(200, { ok: true }) : reply(409, { ok: false, code: 'STALE_DECISION' }));
@@ -646,7 +656,7 @@ async function lostFold() {
   return { clock, relay, app };
 }
 
-// Path 1 in three orders of the table's reconnect (the transport's next attempt and app.js's onopen),
+// Path 1 in four orders of the table's reconnect (the transport's next attempt and app.js's onopen),
 // the poll's press of the retry, and the loop taking the accepted retry (the host's next decision):
 //   - 'reconnect': the stream reconnects first, as the refused-fold run recorded (PROBE_REFUSED in the
 //     review notes); the poll presses the retry the connected table offers; the next decision arrives on
@@ -656,6 +666,11 @@ async function lostFold() {
 //     arrives on the stream.
 //   - 'retry, then the next decision': as 'retry', but the loop takes the retry before the stream
 //     reconnects, so onopen's read finds the next decision.
+//   - 'retry refused by the 503, then the reconnect': the app server answers the retry with 503
+//     RELAY_UNAVAILABLE while the engine replaces state.json, so the relay never sees it; the
+//     controller's read finds no receipt and offers the retry again ('unreceived'). The stream then
+//     reconnects, onopen runs in that phase and connects the table, the poll presses the retry again,
+//     the relay accepts it, and the next decision opens.
 async function pathOne(order) {
   const { clock, relay, app } = await refusedFold();
   // The loop takes the accepted retry: the relay commits the host's next decision and broadcasts it.
@@ -664,35 +679,44 @@ async function pathOne(order) {
     relay.held = snapshotOf(NEXT, 2); app.commit(relay.held); app.broadcast();
   };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
-  const { steps, expected } = {
+  const { steps, expected, refuse = false } = {
     reconnect: { steps: [null, null, next], expected: ['waiting', 'open'] },
     retry: { steps: [null, null, reconnect, next], expected: ['waiting', 'waiting', 'open'] },
     'retry, then the next decision': { steps: [null, next, reconnect], expected: ['waiting', 'open'] },
+    'retry refused by the 503, then the reconnect': { refuse: true,
+      steps: [null, async () => {
+        assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, receipt: relay.receipt },
+          { phase: 'unreceived', canRetry: true, receipt: null }, 'the refused retry is offered again');
+        await reconnect();
+      }, null, next], expected: ['retry', 'waiting', 'open'] },
   }[order];
+  relay.refuseAction = refuse;
   if (order === 'reconnect') {
     await reconnect();
     assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: app.controller.state.notice },
       { phase: 'unreceived', canRetry: true, notice: { code: 'GAME_PAUSED' } }, 'the reconnected table still offers the retry');
   }
   const { answers, seen, result } = await pollAfterResume(app, clock, steps);
+  const presses = refuse ? 2 : 1;
   assert.match(answers[0], /^retry: /);
-  assert.deepEqual(answers.slice(1), expected);
+  if (refuse) assert.match(answers[1], /^retry: /);
+  assert.deepEqual(answers.slice(presses), refuse ? expected.slice(1) : expected);
   assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
-  assert.deepEqual(app.table.clicks, ['action-retry']);
-  assert.deepEqual(result.retries, [answers[0]]);
-  assert.equal(app.posts.length, 2);
-  assert.deepEqual(app.posts[1], app.posts[0], 'the retry is the refused fold\'s request');
+  assert.deepEqual(app.table.clicks, Array(presses).fill('action-retry'));
+  assert.deepEqual(result.retries, answers.slice(0, presses));
+  assert.equal(app.posts.length, 1 + presses);
+  assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every retry is the refused fold\'s request');
   assert.deepEqual({ decisionId: app.controller.state.decisionId, disabled: app.controller.state.disabled, connected: app.connected() },
     { decisionId: NEXT.decisionId, disabled: false, connected: true });
   await stillOpen(app, relay, clock);
   app.close();
 }
-for (const order of ['reconnect', 'retry', 'retry, then the next decision']) {
+for (const order of ['reconnect', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect']) {
   test(`#383 path 1 (${order}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
     () => pathOne(order));
 }
 
-// Path 3 in nine orders of the table's reconnect (the transport's next attempt and app.js's onopen), the
+// Path 3 in twelve orders of the table's reconnect (the transport's next attempt and app.js's onopen), the
 // loop applying the fold, and the poll's press of the retry:
 //   - 'reconnect in the 503': onopen's snapshot read sees the fold's decision; the loop then applies the
 //     fold, and connect()'s own read meets the app server's 503 while the engine replaces state.json
@@ -721,11 +745,25 @@ for (const order of ['reconnect', 'retry', 'retry, then the next decision']) {
 //     relay's STALE_DECISION is still on its way when the stream reconnects: onopen's reads run while the
 //     controller is sending, find the view with no host decision, and connect the table. The answer then
 //     arrives, and the next decision opens.
+//   - 'retry refused, its read held across the reconnect': the app server answers the retry with 503
+//     RELAY_UNAVAILABLE (the relay never sees it), and the controller's read that follows is held on its
+//     way while the stream reconnects: onopen's own reads run while the controller is reconciling, and
+//     connect() joins the held read. The read is let go and settles, onopen connects the table on that
+//     stream, and the next decision opens on it.
+//   - 'retry while the fold is delivered' and 'retry once the fold is consumed': the resumed loop has
+//     taken the fold the relay accepted (server/action-receipts.js marks it delivered), or applied it and
+//     acknowledged it (consumed) before the relay publishes the next view. The poll presses the retry on
+//     the disconnected table, the app server answers it with the 503 of a state.json replacement, and
+//     the controller's read that follows finds the fold's receipt in that phase. The stream then reconnects, onopen runs in that phase and connects the table with
+//     input shut; the loop's view with no host decision follows, then the next decision opens.
 //   - 'reconnect after the fold applied': onopen's read finds the view with no host decision; the table
 //     drops the fold's request and offers no retry, and the next decision opens.
 //   - 'reconnect before the fold applied': onopen's reads find the fold accepted; input stays shut with no
 //     retry; the loop then applies the fold, and the next decision opens.
-// `#383 app orders` below runs every order of these events.
+// `#383 app orders` below runs every order of these events. Across the named cases of both paths,
+// onopen runs with the controller in each phase #383's paths reach when the stream reconnects: unknown,
+// idle, sending, reconciling, unreceived, accepted, delivered and consumed (paused and rejected need a
+// cancellation proof or a rejection, which these paths do not produce).
 async function pathThree(order) {
   const { clock, relay, app } = await lostFold();
   // The loop applies the fold: the relay commits the view with no host decision, then the next
@@ -748,6 +786,11 @@ async function pathThree(order) {
       { decisionId: NEXT.decisionId, phase: 'unknown', disabled: true }, 'the overtaken read fails as stale and leaves input shut');
     relay.held = { ...relay.held, revision: 4 }; app.commit(relay.held); app.broadcast();
   };
+  // The controller's read after the retry found the loop's receipt; then the stream reconnects.
+  const receiptThenReconnect = (phase) => async () => {
+    assert.deepEqual({ phase: app.controller.state.phase, connected: app.connected() }, { phase, connected: false }, `the controller holds the ${phase} receipt`);
+    await reconnect();
+  };
   // The last step: the attempt fails, the loop commits the next decision, and the transport waits out
   // its back-off on the case's clock.
   const failedAttempt = (where) => async () => { staleShown(); await refusedAttempt(app, relay, where); nextDecision(); };
@@ -763,13 +806,22 @@ async function pathThree(order) {
     'retry, answered after the reconnect': { hold: true,
       steps: [null, reconnect, async () => assert.equal(await releaseAnswers(app, relay), true, 'the retry\'s answer was held'), nextDecision],
       expected: ['retry', 'waiting', 'waiting', 'open'] },
+    'retry refused, its read held across the reconnect': { refuse: true, holdReads: true,
+      steps: [null, async () => { assert.ok(relay.heldReads.length > 0, 'the controller\'s read is held'); relay.holdDetachedReads = false; await reconnect(); },
+        async () => { for (const arrival of relay.heldReads.splice(0)) arrival.resolve(); await app.settled(); }, nextDecision],
+      expected: ['retry', 'waiting', 'waiting', 'open'] },
+    'retry while the fold is delivered': { receiptPhase: 'delivered', refuse: true, steps: [null, receiptThenReconnect('delivered'), applied, nextDecision],
+      expected: ['retry', 'waiting', 'waiting', 'open'] },
+    'retry once the fold is consumed': { receiptPhase: 'consumed', refuse: true, steps: [null, receiptThenReconnect('consumed'), applied, nextDecision],
+      expected: ['retry', 'waiting', 'waiting', 'open'] },
     'retry, then the next decision': { steps: [null, null, () => { staleShown(); nextDecision(); return reconnect(); }],
       expected: ['retry', 'waiting: disconnected', 'open'] },
     'reconnect after the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     'reconnect before the fold applied': { steps: [null, applied, nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
-  const { steps, expected, hold = false } = plans[order];
+  const { steps, expected, hold = false, refuse = false, holdReads = false, receiptPhase = null } = plans[order];
   relay.holdAnswers = hold;
+  relay.refuseAction = refuse; relay.holdDetachedReads = holdReads;
   const retried = !order.startsWith('reconnect after') && !order.startsWith('reconnect before');
   if (order.startsWith('reconnect in the 503')) {
     relay.applyAfterStatus = true;
@@ -777,6 +829,8 @@ async function pathThree(order) {
     relay.mode = 'up';
     assert.deepEqual({ decisionId: app.controller.state.decisionId, canRetry: app.controller.state.canRetry, connected: app.connected() },
       { decisionId: FOLD.decisionId, canRetry: true, connected: true }, 'the connected old view offers the retry');
+  } else if (receiptPhase) {
+    relay.receiptPhase = receiptPhase;
   } else if (order.startsWith('retry')) {
     applied();
   } else if (order === 'reconnect after the fold applied') {
@@ -811,6 +865,10 @@ async function pathThree(order) {
     assert.deepEqual(retried ? answers.slice(1) : answers, retried ? expected.slice(1) : expected);
     assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
   }
+  if (holdReads) {
+    assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
+      'the held read settled, and the next decision opened on the stream the reconnect attached');
+  }
   assert.deepEqual(app.table.clicks, retried ? ['action-retry'] : []);
   assert.deepEqual(result.retries, retried ? [answers[0]] : []);
   assert.equal(app.posts.length, retried ? 2 : 1);
@@ -821,7 +879,8 @@ async function pathThree(order) {
   app.close();
 }
 for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
-  'retry, answered after the reconnect',
+  'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry while the fold is delivered',
+  'retry once the fold is consumed',
   'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied']) {
   test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
 }

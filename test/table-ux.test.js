@@ -625,6 +625,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       also fails, because it no longer finds the poll it models)
 //   m77 app.js's onopen returns after its snapshot read while the controller is sending
 //       (test/lobby-engine-fault.test.js)
+//   m78 app.js's onopen returns after its snapshot read while the controller is in one phase, for each
+//       phase #383's paths reach then: unknown, idle, sending, reconciling, unreceived, accepted, delivered,
+//       consumed (test/lobby-engine-fault.test.js; paused and rejected survive, as no #383 path reaches them)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
