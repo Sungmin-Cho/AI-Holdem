@@ -571,6 +571,9 @@ function appTable(network, clock) {
   // The first read the probe below holds on its way (the snapshot or the status), so the interval's
   // reconciliation is still pending when the table is read.
   let readHold = null;
+  // While the stream opens slowly (the boot's opening and each reconnect, below), each read of the
+  // table's waits here until it is let go. The boot's opening starts held.
+  let opening = [];
   // The table's reads (its snapshot and status requests) on their way.
   let reading = 0;
   // The attached stream on which a snapshot read the table started after that attach was last answered.
@@ -647,6 +650,7 @@ function appTable(network, clock) {
       if (isRead) reading += 1;
       try {
         if (isRead && readHold) { const hold = readHold; readHold = null; hold.taken = true; await hold.promise; }
+        if (isRead && opening) { const hold = deferred(); opening.push(hold); await hold.promise; }
         response = refused ?? await network(endpoint, init, serve);
       } catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; }
@@ -819,11 +823,28 @@ function appTable(network, clock) {
     get attaches() { return attaches; },
     // The transport's next attempt, now: its pending back-off timer fires. False when none is pending
     // (its stream is still attached).
-    reconnect: async () => {
+    // The stream's opening, let through slowly: each read the table starts is held until the one before
+    // it is answered, and while one is on its way the table must not show itself connected: the mark
+    // goes on only once the opening's reads are all answered. The boot's opening, once app.js has loaded.
+    async opened() {
+      const held = opening;
+      assert.ok(held !== null, 'an opening is held');
+      try {
+        await settled();
+        for (let released = 0; released < held.length; released += 1) {
+          assert.equal(this.connected(), false, `the table shows itself connected while its opening read ${released + 1} is on its way`);
+          held[released].resolve();
+          await settled();
+        }
+      } finally { opening = null; for (const hold of held) hold.resolve(); }
+    },
+    // The transport's pending reconnect, fired now, its opening let through as the boot's is.
+    async reconnect() {
       const pending = [...timers].find(([, timer]) => timer.ms < WATCHDOG);
       if (!pending) return false;
+      opening = [];
       timers.delete(pending[0]); pending[1].fn();
-      await settled();
+      await this.opened();
       return true;
     },
     automatic: () => { automatic = true; },
@@ -1214,7 +1235,7 @@ async function refusedFold({ note = '' } = {}) {
     throw new Error(`unexpected request ${endpoint}`);
   }, clock);
   app.commit(relay.held);
-  await app.loading; await app.settled();
+  await app.loading; await app.opened(); await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
   // The loop fails while the fold's POST is pending: the dying relay ends the stream first, then the
   // app server refuses the POST, and the controller's read fails.
@@ -1305,7 +1326,7 @@ async function lostFold({ admitted = 'delivered', note = '' } = {}) {
     throw new Error(`unexpected request ${endpoint}`);
   }, clock);
   app.commit(relay.held);
-  await app.loading; await app.settled();
+  await app.loading; await app.opened(); await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
   await (await app.pressFold(note)).sent;
   assertFoldPosted(app, note);
