@@ -1436,6 +1436,54 @@ test('#385: taking back one left lock leaves the record of another left lock who
   }
 });
 
+// The same with no hooks, as production callers pass none: each release is left for later by its pid file's unlink
+// refusing (`EBUSY`) on Windows (`process.platform` stood in around the critical sections), and the two directories
+// read alike at `fs.statSync` itself. Each take-back is the lock as it was — no rename installs it — and its release
+// dismantles it.
+test('#385: with no hooks, taking back one left lock leaves the record of another left lock whose directory reads alike', async (t) => {
+  const root = createOwnedTempDir('holdem-mutex-generation');
+  const lockish = /^[ab]\.lock\.d(?:\.\d+\.[0-9a-f]{8}\.tmp)?$/;
+  const inRoot = (file) => path.dirname(path.resolve(String(file))) === path.resolve(root);
+  const realStat = fs.statSync, realUnlink = fs.unlinkSync, realRename = fs.renameSync;
+  t.mock.method(fs, 'statSync', function statAlike(file, options, ...rest) {
+    const st = realStat.call(this, file, options, ...rest);
+    if (st && options?.bigint && inRoot(file) && lockish.test(path.basename(String(file)))) { st.dev = 1n; st.ino = 77n; }
+    return st;
+  });
+  let held = true, refused = 0;
+  t.mock.method(fs, 'unlinkSync', function unlinkHeld(file, ...rest) {
+    if (held && path.basename(String(file)) === 'pid' && inRoot(path.dirname(String(file))) && lockish.test(path.basename(path.dirname(String(file))))) {
+      refused += 1;
+      throw coded('EBUSY');
+    }
+    return realUnlink.call(this, file, ...rest);
+  });
+  // Both held at once, so neither install meets the other's record; then both are left.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  let both;
+  try { both = await withNamedLock(root, 'a.lock.d', () => withNamedLock(root, 'b.lock.d', () => 'both')); }
+  finally { Object.defineProperty(process, 'platform', platform); }
+  assert.deepEqual([both, refused > 1, ['a.lock.d', 'b.lock.d'].map((name) => fs.readFileSync(path.join(root, name, 'pid'), 'utf8'))],
+    ['both', true, [String(process.pid), String(process.pid)]]);
+  // The two directories read alike.
+  assert.deepEqual(['a.lock.d', 'b.lock.d'].map((name) => { const st = fs.statSync(path.join(root, name), { bigint: true }); return [st.dev, st.ino]; }),
+    [[1n, 77n], [1n, 77n]]);
+  held = false;
+  let installs = 0;
+  t.mock.method(fs, 'renameSync', function renameSeen(from, to, ...rest) {
+    if (String(from).endsWith('.tmp') && inRoot(to) && lockish.test(path.basename(String(to)))) installs += 1;
+    return realRename.call(this, from, to, ...rest);
+  });
+  const outcomes = [];
+  for (const name of ['a.lock.d', 'b.lock.d']) {
+    installs = 0;
+    const back = await withNamedLock(root, name, () => 'taken back', { timeoutMs: 0 }).catch((error) => `failed ${error.code ?? error.message}`);
+    outcomes.push([name, back, installs, absent(path.join(root, name))]);
+  }
+  assert.deepEqual(outcomes, [['a.lock.d', 'taken back', 0, true], ['b.lock.d', 'taken back', 0, true]]);
+});
+
 // #385: a waiter's deadline is on the wall clock, which can be set back while it waits — and the wait is synchronous:
 // the process's event loop is stopped all along. The wait also ends once `timeoutMs` has passed on a monotonic clock,
 // taken with the deadline before anything else; a clock set forward still ends it early, as it always did. The first
@@ -1914,7 +1962,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
   // pid exists but this process may not signal it). `refusePin`: the unlink of this reclaim's pin fails with `code`,
   // `times` times (every time if not given).
   // `release: 'at the refusal'`: the owner lets go right when this reclaim's unpin is refused (between the refusal and
-  // the cleanup's retry).
+  // the cleanup's retry); `'at the first refusal'`: only at the first of them.
   // `budget`: the acquire's timeoutMs (0: one round); the wait between rounds is counted (`waited`), not slept.
   // Every install attempt is a step of its own ('install'): a reclaim that backs off makes none that round.
   // `rmdirRefusal`: this reclaim's rmdir of the lock directory throws that very error. A failed attempt's error is kept
@@ -1952,7 +2000,7 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
           if (refusePin && refusals < (refusePin.times ?? Infinity)) {
             refusals += 1;
             seen('pin refused');
-            if (release === 'at the refusal') letGo();
+            if (release === 'at the refusal' || (release === 'at the first refusal' && refusals === 1)) letGo();
             throw Object.assign(new Error(`${refusePin.code}: unlink refused`), { code: refusePin.code });
           }
           seen('unpin');
@@ -2133,8 +2181,36 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
         [['failed LOCKED', looked, ['pin refused', 'unpin'], ['unlink pid', 'rmdir ENOTEMPTY']], [], 'failed LOCKED']);
     });
   }
+  // The owner lets go at the first refusal and the cleanup's retry is refused too, for each refusal: the pin is left,
+  // nothing else is tried — no rmdir, no install — and the reclaim backs off (`LOCKED`), not thrown.
+  for (const code of ['EBUSY', 'EPERM', 'EIO']) {
+    await t.test(`with no hooks: an unpin refused twice (${code}), the owner letting go at the first refusal`, async () => {
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      const dir = path.join(root, NAME);
+      const backedOff = await attempt(root, true, { byProcessTable: 'running', bare: true, refusePin: { code, times: 2 }, release: 'at the first refusal' });
+      const names = listing(dir) ?? [];
+      const keptRecord = record(dir);
+      for (const name of names) fs.unlinkSync(path.join(dir, name));
+      if (!absent(dir)) fs.rmdirSync(dir);
+      assert.deepEqual([backedOff, names.filter((name) => ownPin.test(name)).length, names.length, keptRecord],
+        [['failed LOCKED', looked, ['pin refused', 'pin refused'], ['unlink pid', 'rmdir ENOTEMPTY']], 1, 1, 'ENOENT']);
+    });
+  }
   // The rmdir after the unpin fails another way (EIO): that very error leaves, with no install attempt and no sweep,
   // the owner's lock as it was — as main's first rmdir throws it. A dead reclaimer's pin beside the owner's record stays.
+  // With hooks, and with none (the process table answering, the pin and the install seen at the file system).
+  await t.test('its rmdir fails another way, with no hooks', async () => {
+    assert.throws(() => process.kill(DEAD_RECLAIMER, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    deadLock(root);
+    pinOf(root, DEAD_RECLAIMER);
+    const dir = path.join(root, NAME);
+    const refusal = coded('EIO');
+    const outcome = await attempt(root, true, { rmdirRefusal: refusal, byProcessTable: 'running', bare: true });
+    assert.deepEqual([outcome, lastError === refusal, listing(dir), record(dir)],
+      [['failed EIO', [[DEAD_PID, true, 3]], ['unpin', 'rmdir EIO'], []], true, ['pid', `pid.reclaim.${DEAD_RECLAIMER}.0badc0de`], String(DEAD_PID)]);
+  });
   await t.test('its rmdir fails another way', async () => {
     assert.throws(() => process.kill(DEAD_RECLAIMER, 0), { code: 'ESRCH' }, 'the dead reclaimer pid must not be running');
     const root = createOwnedTempDir('holdem-mutex-recheck');
