@@ -28,6 +28,13 @@ import { withNamedLock } from ${JSON.stringify(STATE_HREF)};
 const [root, name, timeoutMs] = process.argv.slice(1);
 try { await withNamedLock(root, name, () => {}, { timeoutMs: Number(timeoutMs), retryMs: 20 }); process.stdout.write('acquired'); }
 catch (error) { process.stdout.write('failed ' + (error.code ?? error.message)); }`;
+// The largest double below a positive `x`: the clock reading just short of a bound, however a bound is computed.
+function below(x) {
+  const bits = new BigInt64Array(new Float64Array([x]).buffer);
+  bits[0] -= 1n;
+  return new Float64Array(bits.buffer)[0];
+}
+
 async function takeFromAnotherProcess(root, timeoutMs) {
   const child = registerOwnedProcess(spawn(process.execPath, ['--input-type=module', '-e', TAKER, root, NAME, String(timeoutMs)], { stdio: ['ignore', 'pipe', 'pipe'] }), 'mutex taker');
   let out = '', err = '';
@@ -823,27 +830,29 @@ test('#384: onUnjudged is called with the very judging read a waiter deferred an
   const section = await attempt('win32', {}, () => { throw inside; });
   assert.deepEqual([section.error === inside, section.told], [true, []], 'the critical section');
   // An observer that throws changes nothing: it is called once, and the acquire throws the deferred read itself.
-  {
+  // `EBUSY` and `EPERM`.
+  for (const code of ['EBUSY', 'EPERM']) {
     const root = createOwnedTempDir('holdem-mutex-unjudged');
     deadLock(root);
-    const read = refusedRead('decided', Infinity, 'EBUSY');
+    const read = refusedRead('decided', Infinity, code);
     let calls = 0;
     const error = await withNamedLock(root, NAME, () => 'entered', {
       hooks: { platform: 'win32', judgeRead: read.judgeRead }, timeoutMs: 0, onUnjudged: () => { calls += 1; throw new Error('observer'); },
     }).then(() => null, (e) => e);
-    assert.deepEqual([error === read.last, calls], [true, 1], 'an observer that throws');
+    assert.deepEqual([error === read.last, error?.code, calls], [true, code, 1], `an observer that throws, ${code}`);
   }
   // The same with no hooks, through each waiting wrapper: Windows stood in, the pid file's open refused by the file
-  // system itself (`fs.openSync`, EBUSY), and an observer that throws: called once, the refusal itself thrown.
-  for (const [entry, name, call] of [
+  // system itself (`fs.openSync`, `EBUSY` and `EPERM`), and an observer that throws: called once, the refusal itself
+  // thrown.
+  for (const [entry, name, call, code] of [
     ['withNamedLock', NAME, (root, options) => withNamedLock(root, NAME, () => 'entered', options)],
     ['withMutation', '.mutex', (root, options) => withMutation(root, () => 'entered', options)],
     ['runExclusive', '.mutex', (root, options) => runExclusive(root, () => 'entered', options)],
-  ]) {
+  ].flatMap((entry) => ['EBUSY', 'EPERM'].map((code) => [...entry, code]))) {
     const root = createOwnedTempDir('holdem-mutex-unjudged');
     deadLock(root, name);
     const pidFile = path.join(root, name, 'pid');
-    const refusal = Object.assign(new Error('EBUSY: refused'), { code: 'EBUSY', syscall: 'open' });
+    const refusal = Object.assign(new Error(`${code}: refused`), { code, syscall: 'open' });
     const realOpen = fs.openSync;
     fs.openSync = function openRefused(file, ...rest) {
       if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) throw refusal;
@@ -859,7 +868,7 @@ test('#384: onUnjudged is called with the very judging read a waiter deferred an
       Object.defineProperty(process, 'platform', platform);
       fs.openSync = realOpen;
     }
-    assert.deepEqual([error === refusal, calls], [true, 1], `${entry}: an observer that throws, with no hooks`);
+    assert.deepEqual([error === refusal, calls], [true, 1], `${entry}: an observer that throws, with no hooks, ${code}`);
   }
   // Refused, then judged to the end of the wait as held by a live owner (this test's parent process): the wait ends
   // LOCKED, with no judging read deferred, and nothing is told.
@@ -1609,6 +1618,11 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['no options argument: the default budget spent', 1_000_000, DEFAULT_BUDGET_MS, ['LOCKED', 0], { options: false }],
     ['no options argument: one millisecond short of the default budget', 1_000_000, DEFAULT_BUDGET_MS - 1, ['waited', 1], { options: false }],
     ['no options argument: half a millisecond short of the default budget, on a clock read in fractions', 1_000_000.75, DEFAULT_BUDGET_MS - 0.5, ['waited', 1], { options: false }],
+    // The clock reading just below the budget (the largest double short of it), from a clock read in fractions: with
+    // options and with none.
+    ['the clock just below the budget, from a clock read in fractions', 1_000_000.75, below(1_000_000.75 + BUDGET_MS) - 1_000_000.75, ['waited', 1]],
+    ['no options argument: the clock just below the default budget, from a clock read in fractions', 1_000_000.75,
+      below(1_000_000.75 + DEFAULT_BUDGET_MS) - 1_000_000.75, ['waited', 1], { options: false }],
     ['the pid file refused (EBUSY), the budget spent', 1_000_000, BUDGET_MS, ['EBUSY', 0], { refused: 'EBUSY' }],
     ['the pid file refused (EPERM), the budget spent', 1_000_000, BUDGET_MS, ['EPERM', 0], { refused: 'EPERM' }],
     ['the pid file refused (EBUSY), one millisecond short of the budget', 1_000_000, BUDGET_MS - 1, ['waited', 1], { refused: 'EBUSY' }],
@@ -2507,6 +2521,32 @@ test('#385: the re-check asks only about the valid one-line pid of a short mutex
     fs.writeFileSync(path.join(root, NAME, 'pid'), `${DEAD_PID}\nThu Jan  1 00:00:00 1970`);
   };
   assert.deepEqual(await run(twoLines, {}), ['entered', [], true], 'a two-line record');
+  // The same with no hooks, as production callers pass none: the process table (`process.kill(pid, 0)`, recorded)
+  // answers the pid dead until the pin is linked (`fs.linkSync` in the lock's directory) and alive after it. The record
+  // is judged by its own rule before the pin, and never asked about after it: reclaimed.
+  {
+    const root = createOwnedTempDir('holdem-mutex-recheck');
+    twoLines(root);
+    const lockDir = path.join(root, NAME);
+    const seen = [];
+    let linked = false;
+    const realLink = fs.linkSync, realKill = process.kill;
+    fs.linkSync = function linkSeen(from, to, ...rest) {
+      if (path.dirname(path.resolve(String(from))) === path.resolve(lockDir)) { seen.push('link'); linked = true; }
+      return realLink.call(this, from, to, ...rest);
+    };
+    process.kill = function killSeen(pid, signal, ...rest) {
+      if (pid !== DEAD_PID || signal !== 0) return realKill.call(this, pid, signal, ...rest);
+      seen.push(linked ? 'look after the link' : 'look');
+      if (linked) return true;
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill' });
+    };
+    let outcome;
+    try { outcome = await withNamedLock(root, NAME, () => 'entered', { timeoutMs: 0 }).catch((error) => `failed ${error.code ?? error.message}`); }
+    finally { fs.linkSync = realLink; process.kill = realKill; }
+    assert.deepEqual([outcome, seen.includes('link'), seen.filter((step) => step === 'look after the link'), absent(lockDir)],
+      ['entered', true, [], true], `a two-line record, with no hooks: ${seen}`);
+  }
   // Each link error that selects the no-link fallback (LINK_UNSUPPORTED): reclaimed, never re-checked.
   for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK']) {
     assert.deepEqual(await run(deadLock, { link: () => { throw coded(code); } }), ['entered', [], true], `the fallback without a link (${code})`);

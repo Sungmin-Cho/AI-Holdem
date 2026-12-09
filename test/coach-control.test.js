@@ -269,26 +269,33 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
     });
   }
   // The product's own check (the CLI host's `hasLiveLockHolder`, with no options), its read of the publish lock's pid
-  // file failing at the file system (`fs.readFileSync`): the same abort, the code as the reason. And a sharing
-  // violation's EBUSY outside Windows (`process.platform` stood in as Linux and as Darwin around the cutoff).
-  for (const [code, errno, stood] of [['EIO', -5, null], ['EACCES', -13, null], ['EBUSY', -16, 'linux'], ['EBUSY', -16, 'darwin']]) {
+  // file failing at the file system (`fs.readFileSync`; `EIO`, `EACCES`, too many open files): the same abort, the code
+  // as the reason. And a sharing
+  // violation's EBUSY outside Windows (`process.platform` stood in as Linux and as Darwin around the cutoff). The
+  // record is written once the cutoff's own preflight has taken and let go of the lock (while the live publishers are
+  // terminated), so it is there when its read is refused.
+  for (const [code, errno, stood] of [['EIO', -5, null], ['EACCES', -13, null], ['EMFILE', -24, null], ['EBUSY', -16, 'linux'], ['EBUSY', -16, 'darwin']]) {
     await t.test(`the product's check, its read failing ${code}${stood ? ` on ${stood}` : ''}`, async (t) => {
       const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
       fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
       await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
       const pidFile = path.join(dir, LOCK_NAME, 'pid');
-      fs.mkdirSync(path.dirname(pidFile));
-      fs.writeFileSync(pidFile, '4194300'); // a dead owner's one-line record, as the engine writes it
-      let refused = 0;
+      const present = [];
       const realRead = fs.readFileSync;
       t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
         if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
-          refused += 1;
+          present.push(fs.existsSync(pidFile));
           throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, errno, syscall: 'open', path: file });
         }
         return realRead.call(this, file, ...rest);
       });
       const host = publisherHost();
+      const terminate = host.terminateLive;
+      host.terminateLive = async (live) => {
+        fs.mkdirSync(path.dirname(pidFile));
+        fs.writeFileSync(pidFile, '4194300'); // a dead owner's one-line record, as the engine writes it
+        return terminate(live);
+      };
       host.hasLiveLockHolder = hasLiveLockHolder;
       let writes = 0;
       const counted = createCoachControl({ now: () => clock.now(), writeAuthority(file, obj) { writes += 1; return writeJsonAtomic(file, obj); } });
@@ -299,7 +306,7 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
         Object.defineProperty(process, 'platform', platform);
       }
       t.mock.restoreAll();
-      assert.deepEqual([out.ok, out.code, out.reason, out.reviewGate, writes, refused], [false, 'FINALIZATION_ABORTED', code, 'closed', 0, 1]);
+      assert.deepEqual([out.ok, out.code, out.reason, out.reviewGate, writes, present], [false, 'FINALIZATION_ABORTED', code, 'closed', 0, [true]]);
       assert.equal(cc.loadAuthority(dir).finalization?.status === 'SEALED', false, 'sealed despite the failed check');
     });
   }
