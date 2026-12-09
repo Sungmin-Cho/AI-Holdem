@@ -793,6 +793,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m204 app.js marks the reopened table connected before connect() reconciles when the controller is idle; m207 the
 //       first opening's the same way (test/lobby-engine-fault.test.js, every opening let through one read at a time,
 //       the mark off while any is on its way)
+//   m208 app.js's interval takes the connection mark off while an accepted action waits (test/lobby-engine-fault.test.js,
+//       the interval fired once after every accepted action on a connected table); m211 the mark put on before
+//       connect() on every reopening (the back-off's own attempts open one read at a time as well)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

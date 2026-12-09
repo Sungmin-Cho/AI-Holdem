@@ -568,12 +568,16 @@ function appTable(network, clock) {
   // either the refusal's code or the error that lost the answer. A later action replaces it.
   let refusal = null;
   let probes = 0;
+  // Set when the relay accepts an action the connected table sent: app.js's interval then fires once, at
+  // the next settle, in the window before the loop takes it (see settled below).
+  let acceptedWindow = false;
   // The first read the probe below holds on its way (the snapshot or the status), so the interval's
   // reconciliation is still pending when the table is read.
   let readHold = null;
   // While the stream opens slowly (the boot's opening and each reconnect, below), each read of the
-  // table's waits here until it is let go. The boot's opening starts held.
-  let opening = [];
+  // table's waits here until it is let go. The boot's opening starts held. `openingDue` is set when the
+  // transport's back-off fires on the case's clock (tick, below): the next settle lets that opening through.
+  let opening = [], openingDue = false;
   // The table's reads (its snapshot and status requests) on their way.
   let reading = 0;
   // The attached stream on which a snapshot read the table started after that attach was last answered.
@@ -655,7 +659,7 @@ function appTable(network, clock) {
       } catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; }
       if (endpoint === 'snapshot' && response.ok && readOn !== null && readOn === attached) answeredOn = readOn;
-      if (sent !== null && response.ok) acceptedFor = sent;
+      if (sent !== null && response.ok) { acceptedFor = sent; acceptedWindow = true; }
       if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
@@ -716,7 +720,17 @@ function appTable(network, clock) {
     // as the journey's predicate reads it (assertShown), and it has sent no action the player did not
     // press: a press of fold or of the retry sends one at most. Every case checks it wherever it waits.
     async settled() {
-      await settled(); assertShown(this);
+      await settled();
+      // An attempt the transport's back-off started on the case's clock opens as reconnect()'s does.
+      if (openingDue) { openingDue = false; await this.opened(); }
+      // app.js's interval, fired once in the window after the relay accepted an action and before
+      // anything else moves (its phase against the case's events is arbitrary), on a connected table:
+      // the checks below then hold after it as well.
+      if (acceptedWindow) {
+        acceptedWindow = false;
+        if (this.connected()) { ticks += 1; probes += 1; intervals[0].fn(); await settled(); }
+      }
+      assertShown(this);
       assert.ok(posts.length <= table.clicks.length, `no action without a press: ${posts.length} POSTs for the presses ${JSON.stringify(table.clicks)}`);
       // Once the table shows itself connected on a stream, it stays so while that stream is attached: only
       // the stream's end (or a later one's attach) takes the mark off.
@@ -821,8 +835,6 @@ function appTable(network, clock) {
     // how many times the relay has attached one.
     get attached() { return attached !== null; },
     get attaches() { return attaches; },
-    // The transport's next attempt, now: its pending back-off timer fires. False when none is pending
-    // (its stream is still attached).
     // The stream's opening, let through slowly: each read the table starts is held until the one before
     // it is answered, and while one is on its way the table must not show itself connected: the mark
     // goes on only once the opening's reads are all answered. The boot's opening, once app.js has loaded.
@@ -838,7 +850,8 @@ function appTable(network, clock) {
         }
       } finally { opening = null; for (const hold of held) hold.resolve(); }
     },
-    // The transport's pending reconnect, fired now, its opening let through as the boot's is.
+    // The transport's next attempt, now: its pending back-off timer fires, its opening let through as the
+    // boot's is. False when none is pending (its stream is still attached).
     async reconnect() {
       const pending = [...timers].find(([, timer]) => timer.ms < WATCHDOG);
       if (!pending) return false;
@@ -855,7 +868,9 @@ function appTable(network, clock) {
       while (attached && attached.nextBeat <= now()) { attached.nextBeat += 15000; send(':heartbeat\n\n'); }
       for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
         if (timer.at > now() || (timer.ms < WATCHDOG && !automatic)) continue;
-        timers.delete(id); timer.fn();
+        timers.delete(id);
+        if (timer.ms < WATCHDOG && opening === null) { opening = []; openingDue = true; }
+        timer.fn();
       }
       for (const interval of intervals) while (interval.next <= now()) { interval.next += interval.ms; ticks += 1; interval.fn(); }
     },
