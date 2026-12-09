@@ -555,6 +555,9 @@ function appTable(network, { now }) {
   let attached = null, attaches = 0, hintClears = 0;
   // The attached stream the table last showed itself connected on (settled()).
   let connectedOn = null;
+  // The decision the relay last accepted an action for (answered the POST 200), as the case's network
+  // decided it: independent of what the controller makes of the answer.
+  let acceptedFor = null;
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
@@ -607,6 +610,7 @@ function appTable(network, { now }) {
       // A browser's response.json() builds the body's objects in the table's own realm: parse the
       // relay's answer there, rather than hand app.js the harness's objects.
       const response = refused ?? await network(endpoint, init, serve);
+      if (endpoint === 'action' && response.ok) { try { acceptedFor = JSON.parse(body).decisionId ?? acceptedFor; } catch { /* not the table's body */ } }
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
@@ -671,6 +675,12 @@ function appTable(network, { now }) {
       // the stream's end (or a later one's attach) takes the mark off.
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
+      // Once the relay has accepted an action for the decision the table shows, the dock takes no more
+      // input until a later view replaces that decision, whatever the controller's state says.
+      if (acceptedFor !== null && context.heldView()?.legal?.decisionId === acceptedFor) {
+        assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only') },
+          { fold: false, check: false, call: false, raise: false, allIn: false }, 'the relay accepted an action for the decision the table shows: its dock takes no more input');
+      }
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
