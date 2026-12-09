@@ -784,6 +784,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m197 the 503's (test/lobby-engine-fault.test.js, the interval run on the connected table that shows the refused
 //       decision, its first read held). m192–m194, the same hides before the reconciliation starts, are shown again
 //       within the interval's own task, by the reconciliation's paint
+//   m198 action-controller.js offers the paused refusal's retry while its reconciliation is on its way; m199 any retry
+//       (test/lobby-engine-fault.test.js, no retry while a read of the table's is on its way)
+//   m200 app.js marks the table connected as soon as the stream reopens; m201 once the opening snapshot is read
+//       (test/lobby-engine-fault.test.js, the mark put on only on an attached stream, the table's reads answered)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

@@ -573,6 +573,17 @@ function appTable(network, clock) {
   let readHold = null;
   // The table's reads (its snapshot and status requests) on their way.
   let reading = 0;
+  // Each time app.js puts the connection mark on: whether a stream was attached, and how many of the
+  // table's reads were on their way, at that instant.
+  const markings = [];
+  {
+    const conn = tableNode('conn'), toggle = conn.classList.toggle;
+    conn.classList.toggle = function (name, on) {
+      const was = conn.classes.includes('on'), now = toggle.call(this, name, on);
+      if (name === 'on' && now && !was) markings.push({ attached: attached !== null, reading });
+      return now;
+    };
+  }
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
@@ -700,6 +711,11 @@ function appTable(network, clock) {
       assert.ok(posts.length <= table.clicks.length, `no action without a press: ${posts.length} POSTs for the presses ${JSON.stringify(table.clicks)}`);
       // Once the table shows itself connected on a stream, it stays so while that stream is attached: only
       // the stream's end (or a later one's attach) takes the mark off.
+      // And it puts the mark on only on an attached stream, with none of its reads on their way: until
+      // they are answered, the stream's opening has not settled what the table shows.
+      for (const marking of markings.splice(0)) {
+        assert.deepEqual(marking, { attached: true, reading: 0 }, 'the table shows itself connected only on an attached stream, its reads answered');
+      }
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
       // From the moment an action for the decision the table shows is on its way to the relay, and once the
@@ -707,6 +723,9 @@ function appTable(network, clock) {
       // replaces that decision, whatever the controller's state says.
       const shownDecision = context.heldView()?.legal?.decisionId;
       const sending = shownDecision !== undefined && onTheWay.includes(shownDecision);
+      // While a read of the table's is on its way, its reconciliation has not settled whether the relay
+      // holds the shown decision's action: no retry is offered.
+      if (reading > 0) assert.equal(this.offered('action-retry'), false, 'no retry is offered while a read of the table\'s is on its way');
       if (sending || (acceptedFor !== null && shownDecision === acceptedFor)) {
         assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only'), retry: this.offered('action-retry') },
           { fold: false, check: false, call: false, raise: false, allIn: false, retry: false },
