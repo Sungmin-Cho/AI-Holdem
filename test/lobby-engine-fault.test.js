@@ -380,10 +380,11 @@ function appSources() {
   const transport = fs.readFileSync(new URL('../server/public/app-transport.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   appScripts = {
     app: new vm.Script(`this.loading = (async () => {\n'use strict';\n${code}\n})();`),
-    // app-transport.js, run in each table's own context, as the page loads it into the table's realm:
+    // app-transport.js, run in each table's own context, as the page loads it into the table's realm, and
+// strict, as a module runs:
     // the events it hands app.js are that realm's objects. Its module scope becomes a function's, so its
     // declarations stay apart from app.js's.
-    transport: new vm.Script(`(() => {\n${transport}\nreturn eventStream;\n})()`),
+    transport: new vm.Script(`(() => {\n'use strict';\n${transport}\nreturn eventStream;\n})()`),
   };
   return appScripts;
 }
@@ -393,8 +394,9 @@ function appSources() {
 // the relay's hint-clear payload as `gameEpoch` (server/server.js:1237).
 const GAME_EPOCH = gameEpochOf('session-token-383');
 // The table's own copies of the server/public modules app.js imports that run for real here, as the
-// page loads them into the table's realm: each module's source as a function's body, its imports that
-// function's parameters (from the modules loaded before it), its exports returned.
+// page loads them into the table's realm: each module's source as the body of a strict function (a
+// module is strict), its imports that function's parameters (from the modules loaded before it), its
+// exports returned.
 const TABLE_MODULES = ['replay-format.js', 'action-controller.js', 'hint-format.js', 'seat-format.js', 'table-controls.js'];
 let tableModuleScripts = null;
 function tableModules(context) {
@@ -407,7 +409,7 @@ function tableModules(context) {
     assert.equal((source.match(/^export /gm) ?? []).length, exports.length, `${file} exports only functions and constants`);
     const params = imports.flatMap(({ names }) => names);
     const body = source.replace(/^import .*$/gm, '').replace(/^export /gm, '');
-    return { file, imports, script: new vm.Script(`((${params.join(', ')}) => {\n${body}\nreturn { ${exports.join(', ')} };\n})`, { filename: file }) };
+    return { file, imports, script: new vm.Script(`((${params.join(', ')}) => {\n'use strict';\n${body}\nreturn { ${exports.join(', ')} };\n})`, { filename: file }) };
   });
   const loaded = {};
   for (const { file, imports, script } of tableModuleScripts) {

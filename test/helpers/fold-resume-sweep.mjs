@@ -23,10 +23,11 @@
 // slower than a local run (Node 20, 18 s at 6b01dd0). So MORE and the resume's D are not combined in one
 // ordering: each runs with every other event, but not with the other. That leaves out about a quarter of
 // path 3's transitions (78,341 to 59,544) and of path 1's (31,400 to 21,587). For the same reason the
-// controller's 8 s deadline at resume (R<i>:timeout, a read's; S:timeout, a retry's) is swept in path 1
-// only: path 3's resume reads would take path 3 from 67,839 transitions to 115,257 (with its outage
-// reads, past the 150,000 cap), its resumed retries to 80,171, while path 1 with both, 58,424, runs
-// alongside in its own worker. Path 3's reads and resumed retries do not time out here.
+// controller's 8 s deadline at resume (R<i>:timeout, a read's; S:timeout and Y:timeout, a retry's) is
+// swept in path 1 only, and not in an ordering with MORE: path 3's resume reads would take path 3 from
+// 67,839 transitions to 115,257 (with its outage reads, past the 150,000 cap), its resumed retries to
+// 80,171; path 1's timeouts with MORE would take path 1 from 69,480 to 111,812. Path 3's reads and
+// resumed retries do not time out here.
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
@@ -84,11 +85,12 @@
 //               stream, if reopened, queues a hint-clear); STALE_DECISION on GAP and NEXT. Or the app
 //               server's 503 RELAY_UNAVAILABLE before the relay. Or (path 1) the controller's 8 s TIMEOUT
 //               while the app still proves the new relay, which then does not forward it.
-//   Y           that answer arriving
+//   Y           that answer arriving; Y:timeout (path 1, at resume, after S:ok) the controller's 8 s
+//               deadline passing before it, the relay having accepted the retry
 //   DELIVER     path 1: the resumed loop taking the accepted retry
 //   APPLY       the resumed loop applying the delivered fold (path 3: in the recovery's pause): GAP
 //   MORE        another publication with no host decision (GAP to GAP2), once, after PLAY, in an
-//               ordering with no D of the resume (the time bound above)
+//               ordering with no D of the resume and no timeout (the time bound above)
 //   TURN        the host's next decision opening (from GAP or GAP2), after PLAY
 //   O           the stream delivering the next item queued since it reopened, once booted: a view (the
 //               table renders it, and the controller observes it, only if newer than the view on
@@ -358,8 +360,10 @@ export async function exploreFoldResume(path) {
       if(end==='ok'){if(!w.world.receipt)setWorld(w,{receipt:'accepted'});if(w.opened)w.stream.push('HINT');else if(!w.disconnects)w.hints+=1;}
     }
     else if(kind==='Y'){const retry=pendingRetry(w);const current=d0&&controller.state.requestId===w.request.requestId;
-      answer(w.posts[retry.post],retry.result);retry.delivered=true;
-      if(retry.result==='ok'&&current){w.accepted=true;w.known=Math.max(w.known,RANK.accepted);}
+      // Y:timeout: the controller's deadline passing before the answer (see the resume's Y).
+      const lost=end==='timeout';if(lost)w.timeouts+=1;
+      answer(w.posts[retry.post],lost?'timeout':retry.result);retry.delivered=true;
+      if(retry.result==='ok'&&current&&!lost){w.accepted=true;w.known=Math.max(w.known,RANK.accepted);}
       if(retry.result==='stale'&&current)w.closed=true;
       if(retry.result==='paused')w.paused=true;}
     // app.js:2451-2461: onopen reads the snapshot (getSnapshot, app.js:2345, then a status read inside
@@ -490,7 +494,7 @@ export async function exploreFoldResume(path) {
       if(relay==='up'&&decision==='D0'&&receipt==='delivered')next.push('APPLY');
       // The loop's own steps after the fold run once the gate is open (the parked loop waits, game-loop.js
       // pauseBarrier).
-      if(gate==='playing'&&decision==='GAP'&&w.disconnects2<1)next.push('MORE');
+      if(gate==='playing'&&decision==='GAP'&&w.disconnects2<1&&!w.timeouts)next.push('MORE');
       if(gate==='playing'&&(decision==='GAP'||decision==='GAP2'))next.push('TURN');
       // The journey polls only once the game is playing again (lobby-session-journey.mjs:300,
       // await state('playing')), and presses the retry each time the table offers it
@@ -500,8 +504,10 @@ export async function exploreFoldResume(path) {
         // Path 1 (see Time bound): the app still proving the new relay (relay-access.js:157) when the
         // controller's 8 s deadline aborts the POST (action-controller.js bounded); the proxy then refuses
         // to forward it, its response gone (app-server.js revalidate: res.destroyed).
-        if(w.path===1&&w.timeouts<1)next.push('S:timeout');}
-      if(retry&&retry.result)next.push('Y');
+        if(w.path===1&&w.timeouts<1&&!w.more)next.push('S:timeout');}
+      // Or (path 1) the relay accepted it and the deadline passes before its answer arrives: the relay
+      // records the receipt before it answers (server.js:1684-1694), and the aborted POST loses the 200.
+      if(retry&&retry.result){next.push('Y');if(retry.result==='ok'&&w.path===1&&w.timeouts<1&&!w.more)next.push('Y:timeout');}
       if(!w.opened&&relay==='up')next.push('OPEN');
       if(w.opened&&!w.reconnected)for(const view of w.opening)next.push(`C:${view}`);
       // A reconnect attempt that began before the relay came back can still fail (app-transport.js:98),
@@ -533,7 +539,7 @@ export async function exploreFoldResume(path) {
       // Or, in path 1 (see Time bound), a GET waits on relay access's proof of the new relay
       // (relay-access.js use, :157) past the controller's deadline: the snapshot, or the status after the
       // snapshot answered.
-      if(w.path===1&&w.timeouts<1){next.push(`R${i}:timeout`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/timeout`);}
+      if(w.path===1&&w.timeouts<1&&!w.more){next.push(`R${i}:timeout`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/timeout`);}
     });
     return next;
   };

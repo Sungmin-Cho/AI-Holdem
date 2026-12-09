@@ -684,6 +684,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       after a GAME_PAUSED (the sweep)
 //   m106 app.js's notice painter hides a STALE_DECISION notice that is an object of the table's realm
 //       (test/lobby-engine-fault.test.js)
+//   m107 app-transport.js assigns the stream's cursor to a misspelled, undeclared name, which only a
+//       module's strict mode refuses (test/lobby-engine-fault.test.js)
+//   m108 send's catch releases the request and goes idle when a retry after a GAME_PAUSED times out and
+//       the read that follows finds the relay's receipt for it (the sweep)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
