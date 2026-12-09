@@ -403,6 +403,11 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // in the other orders); the gate's refusal of an action
 // (409 GAME_PAUSED with a durable cancellation, :1684-1692); the receipt's 'rejected' phase; the relay's
 // other refusals (:1697-1700). Relay outputs not on this list are not reproduced.
+// Nor is the browser's behaviour in general (CSS, hiding through the DOM, fetch), beyond what the fake
+// table and the page's fetch model: the dock's nesting and what hides its nodes (fakeTable), and a request
+// built as fetch builds it (a Request on the page's origin). A change that hides the retry or the notice,
+// or spoils a request, only through CSS selectors and layout, other DOM, or fetch's other rules is left to
+// the browser journey (test/browser/lobby-session-journey.mjs).
 // The named cases (`pathOne`, `pathThree`) run each path in orders their headers list, with every
 // answer of the poll checked; `#383 app orders` runs every order of the events after resume at that
 // grain (its header states the alphabet and bounds), checked as the journey needs.
