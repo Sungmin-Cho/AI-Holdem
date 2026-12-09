@@ -690,6 +690,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       the read that follows finds the relay's receipt for it (the sweep)
 //   m109 a receipt read accepted with the gate closed releases the request and goes idle (the sweep;
 //       test/lobby-engine-fault.test.js path 3 'reconnect before the fold drained')
+//   m110 app.js's postAction takes an error answer's HTTP reason phrase over its JSON code, so the
+//       retry's STALE_DECISION shows no closed-decision notice (test/lobby-engine-fault.test.js path 3)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

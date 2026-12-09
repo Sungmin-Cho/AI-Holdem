@@ -9,6 +9,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { STATUS_CODES } from 'node:http';
 import util from 'node:util';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
@@ -350,7 +351,9 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // The named cases (`pathOne`, `pathThree`) run each path in orders their headers list, with every
 // answer of the poll checked; `#383 app orders` runs every order of the events after resume at that
 // grain (its header states the alphabet and bounds), checked as the journey needs.
-const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => null }, json: async () => body });
+// An answer as fetch gives it: over HTTP/1.1 `statusText` is the reason phrase, Node's default for the
+// status (the app server and the relay set none of their own).
+const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, statusText: STATUS_CODES[status], headers: { get: () => null }, json: async () => body });
 const settled = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 let appScripts = null;
 function appSources() {
