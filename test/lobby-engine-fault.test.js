@@ -872,8 +872,9 @@ function appTable(network, clock) {
     // how many times the relay has attached one.
     get attached() { return attached !== null; },
     get attaches() { return attaches; },
-    // From now on the player edits the intent note each time the table reopens (not at the boot).
-    editNoteOnReopening() { editsNote = true; },
+    // From now on the player edits the intent note each time the table reopens (not at the boot): adds
+    // text to it ('append') or clears it ('clear').
+    editNoteOnReopening(mode = 'append') { editsNote = mode; },
     // The stream's opening, let through slowly: each read the table starts is held until the one before
     // it is answered, and while one is on its way the table must not show itself connected: the mark
     // goes on only once the opening's reads are all answered. The boot's opening, once app.js has loaded.
@@ -883,16 +884,29 @@ function appTable(network, clock) {
       try {
         await settled();
         for (let released = 0; released < held.length; released += 1) {
+          // A held answer a case lets through at a reopening ('opening:<phase>') reaches the table while
+          // one of the opening's reads is on its way, the first at which the controller is in that phase:
+          // the mark stays off until the opening's reads are all answered.
+          const during = late?.phase.startsWith('opening:') ? late.phase.slice('opening:'.length) : null;
+          if (reopening && during !== null && late.held() && context.actionController?.state?.phase === during) {
+            const { release } = late; late = null;
+            lateReleased = { phase: `opening:${during}`, decisionId: context.actionController?.state?.decisionId ?? null };
+            release(); await settled();
+          }
           assert.equal(this.connected(), false, `the table shows itself connected while its opening read ${released + 1} is on its way`);
           held[released].resolve();
           await settled();
         }
       } finally { opening = null; for (const hold of held) hold.resolve(); }
       // Once the table has reopened, the player edits the intent note, where a case asks for it (each
-      // named order runs both with the field left as the fold found it and with it edited): an action
-      // sent again (the retry) is still the request the table first sent, note included, whatever the
-      // field holds now, and is sent whatever it holds.
-      if (reopening && editsNote) { const field = tableNode('intent-note'); field.value = `${field.value} (edited after reopening ${++reopenings})`; await settled(); }
+      // named order runs with the field left as the fold found it, with text added to it, and with a
+      // typed note cleared): an action sent again (the retry) is still the request the table first sent,
+      // note included, whatever the field holds now, and is sent whatever it holds.
+      if (reopening && editsNote) {
+        const field = tableNode('intent-note');
+        field.value = editsNote === 'clear' ? '' : `${field.value} (edited after reopening ${++reopenings})`;
+        await settled();
+      }
     },
     // The transport's next attempt, now: its pending back-off timer fires, its opening let through as the
     // boot's is. False when none is pending (its stream is still attached).
@@ -1062,9 +1076,12 @@ const readTable = (app, expression, clock) => { assertShown(app); return run(exp
 const LATE_ANSWER_POINTS = ['sending', 'accepted', 'applied'];
 // The order sweep's orders, spread by their letters over the controller's phases: each lets a held answer
 // to the fold's decision through the first time the connected table's controller is in that phase holding
-// another decision (the view with none, or the next), at a settle or as a read goes out. One never met is let through once
-// the view after the next decision's fold is applied.
-const LATE_PHASES = ['sending', 'accepted', 'reconciling', 'idle', 'paused', 'unknown', 'unreceived', 'delivered', 'consumed'];
+// another decision (the view with none, or the next), at a settle or as a read goes out; or
+// ('opening:<phase>') while a read of the table's reopening is on its way, the first at which the
+// controller is in that phase (the phases met there). One never met is let through once the view after
+// the next decision's fold is applied.
+const LATE_PHASES = ['sending', 'accepted', 'reconciling', 'idle', 'paused', 'unknown', 'unreceived', 'delivered', 'consumed',
+  'opening:unknown', 'opening:reconciling', 'opening:sending', 'opening:accepted', 'opening:idle'];
 const stillOpen = async (app, relay, clock, { lateAnswer = 'sending' } = {}) => {
   assert.ok(LATE_ANSWER_POINTS.includes(lateAnswer));
   // At that point the stream stays live, and a press of fold or the retry sends nothing.
@@ -1451,9 +1468,9 @@ async function lostFold({ admitted = 'delivered', note = '' } = {}) {
 //     while the controller is reconciling, and connect() joins the held read. The read is let go and
 //     finds no receipt; onopen connects the table, the poll presses the retry again with the same
 //     request, the relay accepts it, and the next decision opens on that stream.
-async function pathOne(order, { editNote = false } = {}) {
-  const { clock, relay, app } = await refusedFold();
-  if (editNote) app.editNoteOnReopening();
+async function pathOne(order, { note = '', editNote = null } = {}) {
+  const { clock, relay, app } = await refusedFold({ note });
+  if (editNote) app.editNoteOnReopening(editNote);
   const attaches = app.attaches;
   // The loop waits (taking the retry the relay accepted), then applies it: the relay commits the view
   // with no host decision the fold leaves, and broadcasts it (apply). Later the relay commits the host's
@@ -1534,13 +1551,17 @@ async function pathOne(order, { editNote = false } = {}) {
 }
 const PATH_ONE_ORDERS = ['reconnect', 'reconnect, the loop already waiting', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect',
   'retry refused by the 503, its read held across the reconnect'];
-// Each named order runs with the note's field left as the fold found it (empty, as the journey has it)
-// and with the player editing it each time the table reopens.
-const NOTE_EDITS = [['', false], [', the note edited after each reopening', true]];
+// Each named order runs with the note's field left as the fold found it (empty, as the journey has it),
+// with the player adding to it each time the table reopens, and with a note typed for the fold that the
+// player clears once the table reopens. (The order sweep folds with a typed note and leaves it, adds to
+// it or clears it.)
+const TYPED_NOTE = 'folding to the 3-bet';
+const NOTE_EDITS = [['', {}], [', the note edited after each reopening', { editNote: 'append' }],
+  [', a typed note cleared after the reopening', { note: TYPED_NOTE, editNote: 'clear' }]];
 for (const order of PATH_ONE_ORDERS) {
-  for (const [edited, editNote] of NOTE_EDITS) {
+  for (const [edited, edit] of NOTE_EDITS) {
     test(`#383 path 1 (${order}${edited}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
-      () => pathOne(order, { editNote }));
+      () => pathOne(order, edit));
   }
 }
 
@@ -1613,9 +1634,9 @@ for (const order of PATH_ONE_ORDERS) {
 // reads a closed gate (the poll presses only once it is open), and nothing here yields a rejection,
 // which 'rejected' needs. ('paused' is reached inside onopen, by connect()'s own read, in 'reconnect
 // after the fold applied'.)
-async function pathThree(order, { editNote = false } = {}) {
-  const { clock, relay, app } = await lostFold(order === 'reconnect before the fold drained' ? { admitted: 'accepted' } : {});
-  if (editNote) app.editNoteOnReopening();
+async function pathThree(order, { note = '', editNote = null } = {}) {
+  const { clock, relay, app } = await lostFold({ ...(order === 'reconnect before the fold drained' ? { admitted: 'accepted' } : {}), note });
+  if (editNote) app.editNoteOnReopening(editNote);
   // The loop applies the fold: the relay commits the view with no host decision, then the next
   // decision, and broadcasts each.
   const applied = () => { relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); app.broadcast(); };
@@ -1675,6 +1696,14 @@ async function pathThree(order, { editNote = false } = {}) {
     'retry, answered after the reconnect': { hold: true,
       steps: [null, reconnect, async () => assert.equal(await releaseAnswers(app, relay), true, 'the retry\'s answer was held'), nextDecision],
       expected: ['retry', 'waiting', 'waiting', 'open'] },
+    // The retry's STALE_DECISION is held on its way back and reaches the table while one of the
+    // reconnect's opening reads is on its way: its first, the controller still sending the retry on the
+    // fold's decision (the only view it has), or the first after the opening's snapshot (the view with no
+    // host decision) has the controller reconciling it.
+    'retry, answered during the reconnect\'s opening read': { hold: true, late: 'opening:sending', lateOn: FOLD.decisionId,
+      steps: [null, reconnect, nextDecision], expected: ['retry', 'waiting', 'open'] },
+    'retry, answered during the reconnect\'s reconciling read': { hold: true, late: 'opening:reconciling', lateOn: null,
+      steps: [null, reconnect, nextDecision], expected: ['retry', 'waiting', 'open'] },
     'retry refused, its read held across the reconnect': { refuse: true, holdReads: true,
       steps: [null, async () => {
         assert.ok(relay.heldReads.length > 0, 'the controller\'s read is held');
@@ -1691,7 +1720,7 @@ async function pathThree(order, { editNote = false } = {}) {
     // The applied view's frame reaches the table only after the poll's first evaluation.
     'reconnect before the fold drained': { steps: [null, () => app.broadcast(), nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
-  const { steps, expected, hold = false, refuse = false, holdReads = false, late = null } = plans[order];
+  const { steps, expected, hold = false, refuse = false, holdReads = false, late = null, lateOn = null } = plans[order];
   relay.holdAnswers = hold;
   if (late) {
     app.lateAt(late, FOLD.decisionId, {
@@ -1766,8 +1795,8 @@ async function pathThree(order, { editNote = false } = {}) {
     assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
   }
   if (late) {
-    assert.deepEqual({ released: app.lateReleased, held: relay.answers.length }, { released: { phase: late, decisionId: null }, held: 0 },
-      `the retry's answer reached the connected table ${late} on the view with no host decision`);
+    assert.deepEqual({ released: app.lateReleased, held: relay.answers.length }, { released: { phase: late, decisionId: lateOn }, held: 0 },
+      `the retry's answer reached the table ${late} on ${lateOn ?? 'the view with no host decision'}`);
   }
   if (holdReads) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
@@ -1787,11 +1816,12 @@ async function pathThree(order, { editNote = false } = {}) {
 }
 const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overtaken', 'reconnect in the 503, its retry answered late',
   'reconnect in the 503, its retry answered late, once idle', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
-  'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
+  'retry, answered after the reconnect', 'retry, answered during the reconnect\'s opening read',
+  'retry, answered during the reconnect\'s reconciling read', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained'];
 for (const order of PATH_THREE_ORDERS) {
-  for (const [edited, editNote] of NOTE_EDITS) {
-    test(`#383 path 3 (${order}${edited}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order, { editNote }));
+  for (const [edited, edit] of NOTE_EDITS) {
+    test(`#383 path 3 (${order}${edited}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order, edit));
   }
 }
 // A free check (the host in the big blind, every AI seat calling) on the fold's decision
@@ -1803,9 +1833,9 @@ for (const order of PATH_THREE_ORDERS) {
 for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the recovered next decision', FREE_CHECK_NEXT_VIEWS]]) {
   for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
     for (const order of orders) {
-      for (const [edited, editNote] of NOTE_EDITS) {
+      for (const [edited, edit] of NOTE_EDITS) {
         test(`#383 path ${path} (${order}${edited}), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
-          () => withViews(views, () => run(order, { editNote })));
+          () => withViews(views, () => run(order, edit)));
       }
     }
   }
@@ -1925,7 +1955,6 @@ function* appOrders(path) {
   }
 }
 class RepeatedRun extends Error {}
-const TYPED_NOTE = 'folding to the 3-bet';
 async function runAppOrder(path, stretches) {
   // The named cases fold with the note's field empty, as the journey does; these orders with a note typed.
   const { clock, relay, app } = path === 1 ? await refusedFold({ note: TYPED_NOTE }) : await lostFold({ note: TYPED_NOTE });
@@ -1949,8 +1978,10 @@ async function runAppOrder(path, stretches) {
   relay.holdAnswers = stretches.some((stretch) => stretch.includes('P'));
   let spread = 0;
   for (const letter of stretches.join('|')) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
-  // Half the orders, by the same spread, have the player edit the typed note each time the table reopens.
-  if (Math.floor(spread / LATE_PHASES.length) % 2 === 1) app.editNoteOnReopening();
+  // By the same spread, a third of the orders leave the typed note alone, a third have the player add to
+  // it each time the table reopens, and a third have the player clear it.
+  const noteEdit = [null, 'append', 'clear'][Math.floor(spread / LATE_PHASES.length) % 3];
+  if (noteEdit) app.editNoteOnReopening(noteEdit);
   app.lateAt(LATE_PHASES[spread % LATE_PHASES.length], FOLD.decisionId, {
     held: () => relay.answers.length > 0,
     release: () => { relay.holdAnswers = false; for (const arrival of relay.answers.splice(0)) arrival.resolve(); },

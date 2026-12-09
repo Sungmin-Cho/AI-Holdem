@@ -816,6 +816,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       note (test/lobby-engine-fault.test.js, the player edits the note after each reopening, where a case asks)
 //   m242 app.js's retry listener retries only while the note's field holds text (test/lobby-engine-fault.test.js, each
 //       named order also runs with the field left empty)
+//   m244 app.js marks the table connected when a late STALE_DECISION reaches it reconciling inside a reopening
+//       (test/lobby-engine-fault.test.js, a held answer let through at a reopening read by the controller's phase there)
+//   m246 app.js sends a call for the retry once the player cleared a typed note (each named order also runs with a
+//       typed note cleared after the reopening)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
