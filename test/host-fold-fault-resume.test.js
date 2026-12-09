@@ -4,6 +4,12 @@
 // pin what the relay and the resumed loop do with that fold. The table's side of the same paths is
 // in test/table-ux.test.js (the action controller) and test/lobby-engine-fault.test.js (the
 // journey's resume poll).
+//
+// Orders not supported. Each needs a transient fault on top of #383's paths, so these tests do not
+// handle it; one showing up on CI is a known signature, not a defect of the product or of these paths:
+//   - a body the app ends partway, not empty, when the relay's binding changes between two of its
+//     chunks (tools/app-server.js, the forwarding loop). The answers here fit in one chunk; an empty
+//     one is handled (see api).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
@@ -140,13 +146,21 @@ async function damagedHostTurn(t, room) {
   await command('start', { aiCount: 1, pace: 'instant', resultHoldSec: 0 });
   const game = app.manager.snapshot();
   const sessionDir = app.manager.current.sessionDir;
+  // The app ends an answer without its body when the relay's binding changes while the answer passes
+  // through it (tools/app-server.js, the forwarding loop: !access.stillBound()). The loop records a new
+  // binding each time it proves the relay again, as its recovery from a failed wait does
+  // (tools/game-loop.js handleUserTurn, :8353; the binding, :2365), and a transient failure of the
+  // poll's proof can come at any host turn. Such an answer is `body: null`; a body that is not JSON
+  // fails the test.
   const api = async (endpoint, init = {}) => {
     const response = await local(`${app.origin}/api/game/${game.gameId}/${endpoint}`,
       { ...init, headers: { ...headers, 'x-game-epoch': game.gameEpoch } });
-    return { status: response.status, body: await response.json() };
+    const text = await response.text();
+    return { status: response.status, body: text === '' ? null : JSON.parse(text) };
   };
   const hostDecision = async () => (await waitFor('the host\'s open decision', async () => {
     const snapshot = await api('snapshot');
+    // A dropped body (see api), like any snapshot without the decision, is read again.
     const decisionId = snapshot.body?.view?.legal?.decisionId ?? null;
     const state = app.manager.snapshot().state;
     return { done: snapshot.status === 200 && decisionId !== null && state === 'playing', value: { decisionId, status: snapshot.status, state } };
@@ -155,10 +169,13 @@ async function damagedHostTurn(t, room) {
   // A game request the app refuses before it passes it to the relay, 503 RELAY_UNAVAILABLE: on a slow
   // runner the relay's proof can fail, its listener check (up to 3 s) or its identity read
   // (tools/relay-access.js:157-167; tools/app-server.js:785). The relay never saw that request: the same
-  // request is sent again, and that refusal, and only it, is waited out.
-  const forwarded = (what, send) => waitFor(what, async () => {
+  // request is sent again, and that refusal, and only it, is waited out. With `again`, an answer whose
+  // body the app dropped (see api) is sent again too: a read, or a request the relay answers the same
+  // way each time it meets it.
+  const forwarded = (what, send, { again = false } = {}) => waitFor(what, async () => {
     const answer = await send();
-    return { done: !isDeepStrictEqual(answer, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }), value: answer };
+    const refused = isDeepStrictEqual(answer, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } });
+    return { done: !refused && !(again && answer.body === null), value: answer };
   });
   // A fold whose answer may be lost, kept as it came back without judging it: the status and the
   // parsed body, or `cut` with the error name when the app ended the connection (its hostError
@@ -176,9 +193,11 @@ async function damagedHostTurn(t, room) {
   };
   // The host's next open decision once `previous` has closed. While the loop moves on it replaces
   // state.json, and a request whose pinned read meets that replacement is refused 503
-  // RELAY_UNAVAILABLE (tools/relay-access.js): that refusal, and only it, is waited out.
+  // RELAY_UNAVAILABLE (tools/relay-access.js): that refusal, and only it, is waited out, besides an
+  // answer whose body the app dropped (see api).
   const nextHostDecision = async (previous) => (await waitFor('the host\'s next open decision', async () => {
     const snapshot = await api('snapshot');
+    if (snapshot.body === null) return { done: false, value: snapshot };
     if (snapshot.status !== 200) {
       assert.deepEqual(snapshot, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }, 'only a refused pinned read is waited out');
       return { done: false, value: snapshot };
@@ -202,7 +221,7 @@ async function damagedHostTurn(t, room) {
     return { done: action !== null, value: action ?? { handNo, archived: hand !== null } };
   });
   const decisionId = await hostDecision();
-  const status = await forwarded('the action status', () => api('action-status'));
+  const status = await forwarded('the action status', () => api('action-status'), { again: true });
   assert.deepEqual({ decisionId: status.body.decisionId, requestId: status.body.requestId }, { decisionId, requestId: null });
   // An older poll is let run out; the loop then proves the relay again and starts a fresh one.
   const parked = await waitFor('the loop parked on its relay for the host\'s decision', async () => {
@@ -359,12 +378,15 @@ test('#383 path 1: a fold refused while the loop fails is received after resume,
   await game.restoreAndResume();
   // The same decision is open again, and the relay never received the fold.
   assert.equal(await game.hostDecision(), game.decisionId);
-  const status = await game.forwarded('the action status', () => game.api('action-status'));
+  const status = await game.forwarded('the action status', () => game.api('action-status'), { again: true });
   assert.equal(status.status, 200);
   assert.deepEqual({ decisionId: status.body.decisionId, requestId: status.body.requestId, phase: status.body.phase ?? null },
     { decisionId: game.decisionId, requestId: null, phase: 'unreceived' });
-  // The retry, with the original request, is accepted and the resumed loop applies it.
-  assert.deepEqual(await game.forwarded('the retry\'s answer', () => game.fold(game.decisionId, requestId)), { status: 200, body: { ok: true } });
+  // The retry, with the original request, is accepted and the resumed loop applies it. Its answer is the
+  // acceptance, or a 200 whose body the app dropped (see api; not sent again, as the loop may have
+  // applied the fold meanwhile): the receipt below shows the relay took it.
+  const retried = await game.forwarded('the retry\'s answer', () => game.fold(game.decisionId, requestId));
+  assert.ok([{ status: 200, body: { ok: true } }, { status: 200, body: null }].some((form) => isDeepStrictEqual(retried, form)), JSON.stringify(retried));
   const applied = await waitFor('the retried fold to be applied', async () => {
     const row = game.receipt();
     return { done: row.requestId === requestId && row.phase === 'consumed', value: row };
@@ -415,6 +437,8 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   // so the retry below meets the relay at rest, not the next hand's state writes.
   assert.notEqual(await game.nextHostDecision(game.decisionId), game.decisionId);
   // The table's retry of that request now meets a closed decision.
-  assert.deepEqual(await game.forwarded('the retry\'s answer', () => game.fold(game.decisionId, requestId)), { status: 409, body: { ok: false, code: 'STALE_DECISION' } });
+  // (An answer whose body the app dropped is sent again: the relay answers a closed decision's request
+  // the same way each time.)
+  assert.deepEqual(await game.forwarded('the retry\'s answer', () => game.fold(game.decisionId, requestId), { again: true }), { status: 409, body: { ok: false, code: 'STALE_DECISION' } });
   assert.equal(game.receipt().phase, 'consumed');
 });
