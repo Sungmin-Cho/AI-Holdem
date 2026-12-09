@@ -708,6 +708,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       sits in, what hides them, and its label)
 //   m120 app.js sends the retry as a PUT; m121 app-transport.js sends no game epoch (test/lobby-engine-fault.test.js,
 //       the requests through app-transport.js's own appFetch and the app server's gate)
+//   m122 app.js puts the offered retry off screen (sr-only); m123 hides its row by attribute; m124 by its
+//       style's text (test/lobby-engine-fault.test.js, the retry as the player sees it)
+//   m125 app.js sends the retry only from the cache, which fetch refuses (test/lobby-engine-fault.test.js,
+//       each request built as fetch builds it)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

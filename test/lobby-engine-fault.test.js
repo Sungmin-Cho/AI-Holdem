@@ -176,13 +176,33 @@ function fakeTable(initial = {}) {
   // player or take it from the player's hand: `hidden` (table.css makes it win), `inert`, and its style;
   // the row also its class: app.js marks it `is-routine` for a plain "your turn" line, and
   // table-mobile.css clips a routine row on a phone, the retry with it.
-  const styles = () => { const props = new Map(); return { props, setProperty(name, value) { props.set(name, String(value)); }, removeProperty(name) { props.delete(name); }, getPropertyValue: (name) => props.get(name) ?? '' }; };
+  const styles = () => {
+    const props = new Map();
+    return { props, setProperty(name, value) { props.set(name, String(value)); }, removeProperty(name) { props.delete(name); }, getPropertyValue: (name) => props.get(name) ?? '',
+      get cssText() { return [...props].map(([name, value]) => `${name}: ${value};`).join(' '); },
+      set cssText(text) { props.clear(); for (const rule of String(text).split(';')) { const at = rule.indexOf(':'); if (at > 0) props.set(rule.slice(0, at).trim(), rule.slice(at + 1).trim()); } } };
+  };
+  // The attributes app.js could set on these nodes, as the DOM reflects them on the node's properties.
+  const ATTRIBUTES = { hidden: 'hidden', inert: 'inert', disabled: 'disabled' };
   const box = (fields) => {
     const node = { id: '', hidden: false, inert: false, disabled: false, textContent: '', classes: [], style: styles(), parentElement: null, ...fields };
     node.classList = {
       toggle(name, on = !node.classes.includes(name)) { node.classes = node.classes.filter((c) => c !== name).concat(on ? [name] : []); return on; },
       add(name) { this.toggle(name, true); }, remove(name) { this.toggle(name, false); }, contains: (name) => node.classes.includes(name),
     };
+    node.setAttribute = (name, value = '') => {
+      if (Object.hasOwn(ATTRIBUTES, name)) node[ATTRIBUTES[name]] = true;
+      else if (name === 'class') node.classes = String(value).split(/\s+/).filter(Boolean);
+      else if (name === 'style') node.style.cssText = value;
+    };
+    node.removeAttribute = (name) => {
+      if (Object.hasOwn(ATTRIBUTES, name)) node[ATTRIBUTES[name]] = false;
+      else if (name === 'class') node.classes = [];
+      else if (name === 'style') node.style.cssText = '';
+    };
+    node.toggleAttribute = (name, force) => { const on = force ?? !node.hasAttribute(name); if (on) node.setAttribute(name); else node.removeAttribute(name); return on; };
+    node.hasAttribute = (name) => (Object.hasOwn(ATTRIBUTES, name) ? Boolean(node[ATTRIBUTES[name]]) : name === 'class' ? node.classes.length > 0 : false);
+    node.getAttribute = (name) => (node.hasAttribute(name) ? (name === 'class' ? node.classes.join(' ') : '') : null);
     node.closest = (selector) => {
       for (let at = node; at; at = at.parentElement) {
         if (selector.startsWith('.') ? at.classes.includes(selector.slice(1)) : selector === `#${at.id}`) return at;
@@ -196,8 +216,9 @@ function fakeTable(initial = {}) {
   const feedback = box({ classes: ['action-feedback'], parentElement: area });
   const el = (id, parentElement, fields) => { const node = box({ id, parentElement, ...fields }); node.click = () => { clicks.push(id); }; return node; };
   const value = (node, name) => node.style[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())] || node.style.props.get(name) || '';
+  // table.css's classes that take a node off the screen (`.sr-only`, `.sprite`) hide it too.
   const hides = (node) => node.hidden || node.inert || value(node, 'display') === 'none' || value(node, 'visibility') === 'hidden'
-    || value(node, 'opacity') === '0' || value(node, 'pointer-events') === 'none';
+    || value(node, 'opacity') === '0' || value(node, 'pointer-events') === 'none' || node.classes.some((name) => ['sr-only', 'sprite'].includes(name));
   // Whether the player sees the node and can reach it: neither it nor any node it sits in is hidden.
   const shown = (node) => { for (let at = node; at; at = at.parentElement) if (hides(at)) return false; return true; };
   const bar = el('action-bar', area, { hidden: true });
@@ -465,7 +486,7 @@ function tableModules(context) {
 // proxyGame), the host's token, the game's epoch, the query (only `after` and `ref`), and an action's
 // body (bodyOf: at most 16 KiB of JSON; the app server refuses a `token` in it, and the relay a body that
 // is not an object, server/server.js readJsonBody). Null when the request passes.
-const GAME_ROUTE = '/api/game/g-383/';
+const GAME_ROUTE = '/api/game/g-383/', PAGE_ORIGIN = 'http://127.0.0.1:8899/';
 function appServerGate(endpoint, search, init) {
   const headers = new Headers(init.headers);
   if ((init.method ?? 'GET').toUpperCase() !== (endpoint === 'action' ? 'POST' : 'GET')) return reply(405, { code: 'METHOD_NOT_ALLOWED' });
@@ -537,15 +558,19 @@ function appTable(network, { now }) {
     // deadline (action-controller.js bounded; app.js's own timers are outside the parts run here).
     Headers, AbortController, DOMException, TextDecoderStream, setTimeout, clearTimeout,
     // The page's fetch, which app-transport.js's own appFetch calls for app.js (with the token and the
-    // game's epoch). The app server's gate before the relay sees a request (tools/app-server.js proxyGame
-    // and bodyOf) is applied here, as it would refuse what the table sends; then the case's network
-    // answers as the relay or the app server does.
+    // game's epoch). It first builds the request as fetch does (a Request on the page's own origin: what
+    // the browser refuses to send, it rejects with a TypeError, and the server never sees it), then
+    // applies the app server's gate before the relay sees it (tools/app-server.js proxyGame and bodyOf),
+    // as it would refuse what the table sends; then the case's network answers as the relay or the app
+    // server does.
     fetch: async (url, init = {}) => {
+      const request = new Request(new URL(String(url), PAGE_ORIGIN), init);
       const [route, search = ''] = String(url).split('?');
       assert.ok(route.startsWith(GAME_ROUTE), `a request on the game's route: ${url}`);
       const endpoint = route.slice(GAME_ROUTE.length) + (search ? `?${search}` : '');
-      if (endpoint === 'action') { try { posts.push(JSON.parse(init.body)); } catch { posts.push(init.body); } }
-      const refused = appServerGate(route.slice(GAME_ROUTE.length), search, init);
+      const body = request.body === null ? null : await request.text();
+      if (endpoint === 'action') { try { posts.push(JSON.parse(body)); } catch { posts.push(body); } }
+      const refused = appServerGate(route.slice(GAME_ROUTE.length), search, { method: request.method, headers: request.headers, body });
       // A browser's response.json() builds the body's objects in the table's own realm: parse the
       // relay's answer there, rather than hand app.js the harness's objects.
       const response = refused ?? await network(endpoint, init, serve);
