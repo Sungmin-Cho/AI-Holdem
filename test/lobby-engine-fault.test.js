@@ -1041,6 +1041,15 @@ const stillOpen = async (app, relay, clock) => {
   const onItsWay = app.posts.length;
   app.clickFold(); await app.settled();
   assert.equal(app.posts.length, onItsWay, 'a second press while the fold is on its way sends nothing');
+  // An earlier action's answer still held on its way (the poll opened the next decision before a case let
+  // it through) reaches the table now, while this fold is on its way: the stream stays live, the dock
+  // still takes no input, and a press still sends nothing.
+  if (relay.answers.length > 0) {
+    assert.equal(await releaseAnswers(app, relay), true);
+    live('when an earlier action\'s answer arrives while the fold is on its way');
+    app.clickFold(); await app.settled();
+    assert.equal(app.posts.length, onItsWay, 'a press after the earlier answer, the fold still on its way, sends nothing');
+  }
   arrival.resolve(); relay.gate = null;
   // The send itself is not awaited: only its POST is checked here, whatever the relay answers it.
   void sent; await app.settled();
