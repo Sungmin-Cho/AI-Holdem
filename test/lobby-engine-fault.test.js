@@ -571,12 +571,12 @@ function appTable(network, clock) {
   // A case's still-held answer to an earlier action, let through the first time the table, showing itself
   // connected, has its controller in a given phase while it holds another decision (lateAt, below):
   // checked at every read the table starts, before it goes out, and at every settle.
-  let late = null;
+  let late = null, lateReleased = null;
   const lateDue = () => {
     if (!late || !late.held() || !tableNode('conn').classList.contains('on')) return false;
     const { phase, decisionId } = context.actionController?.state ?? {};
     if (phase !== late.phase || decisionId === late.decisionId) return false;
-    const { release } = late; late = null; release();
+    const { release } = late; late = null; lateReleased = { phase, decisionId }; release();
     return true;
   };
   // Set when the relay accepts an action the table sent, or answers a read of the action's status with the
@@ -732,6 +732,8 @@ function appTable(network, clock) {
     get controller() { return context.actionController; },
     // Arm the late answer above: `release` lets it through, `held` tells whether one is still held.
     lateAt: (phase, decisionId, { held, release }) => { late = { phase, decisionId, held, release }; },
+    // Where it was let through: the controller's phase and the decision it held then.
+    get lateReleased() { return lateReleased; },
     // Each time app.js has run to quiescence, the table shows what the controller painted and the dock
     // as the journey's predicate reads it (assertShown), and it has sent no action the player did not
     // press: a press of fold or of the retry sends one at most. Every case checks it wherever it waits.
@@ -786,6 +788,11 @@ function appTable(network, clock) {
       // While the table shows a decision whose last action was refused (any code: the retry is left to the
       // controller's reconciliation, but for GAME_PAUSED above) or whose answer the network lost, with
       // nothing sent since, the player sees that answer's notice.
+      // While the table shows a decision whose action the relay accepted, with nothing sent since and no
+      // later refusal of it, no notice is shown: an accepted action has no refusal to report.
+      if (acceptedFor !== null && shownDecision === acceptedFor && !sending && refusal?.decisionId !== shownDecision) {
+        assert.equal(this.notice().hidden, true, `the relay accepted the shown decision's action: no notice is shown (${JSON.stringify(this.notice())})`);
+      }
       if (refusal && shownDecision === refusal.decisionId && !sending) {
         const said = refusal.lost ?? refusal.code;
         assert.ok(Object.hasOwn(NOTICE_WORDS, said), `an answer these cases know the words of: ${said}`);
@@ -1629,6 +1636,13 @@ async function pathThree(order) {
     'reconnect in the 503': { steps: [null, null, async () => { await staleShown(); app.broadcast(); }, nextDecision],
       expected: ['retry', `waiting: notice ${STALE}`, 'waiting', 'open'] },
     'reconnect in the 503, overtaken': { steps: [null, null, async () => { await staleShown(); relay.hold = overtakenRead = deferred(); app.broadcast(); }, overtake] },
+    // The retry's STALE_DECISION is held on its way back; it reaches the connected table once the fold's
+    // view with no host decision, broadcast, has the controller reconciling it (as that reconciliation's
+    // read goes out), or idle on it.
+    'reconnect in the 503, its retry answered late': { hold: true, late: 'reconciling', steps: [null, null, () => app.broadcast(), nextDecision],
+      expected: ['retry', 'waiting', 'waiting', 'open'] },
+    'reconnect in the 503, its retry answered late, once idle': { hold: true, late: 'idle', steps: [null, null, () => app.broadcast(), nextDecision],
+      expected: ['retry', 'waiting', 'waiting', 'open'] },
     retry: { steps: [null, null, async () => { await staleShown(); return reconnect(); }, nextDecision],
       expected: ['retry', 'waiting: disconnected', 'waiting', 'open'] },
     'retry, then a refused stream request': { steps: [null, null, failedAttempt('stream')] },
@@ -1652,8 +1666,14 @@ async function pathThree(order) {
     // The applied view's frame reaches the table only after the poll's first evaluation.
     'reconnect before the fold drained': { steps: [null, () => app.broadcast(), nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
-  const { steps, expected, hold = false, refuse = false, holdReads = false } = plans[order];
+  const { steps, expected, hold = false, refuse = false, holdReads = false, late = null } = plans[order];
   relay.holdAnswers = hold;
+  if (late) {
+    app.lateAt(late, FOLD.decisionId, {
+      held: () => relay.answers.length > 0,
+      release: () => { relay.holdAnswers = false; for (const arrival of relay.answers.splice(0)) arrival.resolve(); },
+    });
+  }
   relay.refuseAction = refuse; relay.holdDetachedReads = holdReads;
   const retried = !order.startsWith('reconnect after') && !order.startsWith('reconnect before');
   if (order.startsWith('reconnect in the 503')) {
@@ -1720,6 +1740,10 @@ async function pathThree(order) {
     assert.deepEqual(retried ? answers.slice(1) : answers, retried ? expected.slice(1) : expected);
     assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
   }
+  if (late) {
+    assert.deepEqual({ released: app.lateReleased, held: relay.answers.length }, { released: { phase: late, decisionId: null }, held: 0 },
+      `the retry's answer reached the connected table ${late} on the view with no host decision`);
+  }
   if (holdReads) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
       'the held read settled, and the next decision opened on the stream the reconnect attached');
@@ -1736,7 +1760,8 @@ async function pathThree(order) {
   await stillOpen(app, relay, clock);
   app.close();
 }
-const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overtaken', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
+const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overtaken', 'reconnect in the 503, its retry answered late',
+  'reconnect in the 503, its retry answered late, once idle', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
   'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained'];
 for (const order of PATH_THREE_ORDERS) {
