@@ -966,10 +966,13 @@ function assertShown(app) {
     assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
     assert.equal(app.paintedView(), JSON.stringify(snapshotOf(view, 0).view), 'the open dock is painted from the view of the controller\'s decision');
     // Its other buttons offer the decision's legal actions, and only those: check when a check is free, call
-    // otherwise, and a raise (or the all-in a short stack has) when a raise is legal.
+    // otherwise; when a raise is legal, the raise over its range, or the all-in alone when the stack is too
+    // short for the minimum raise.
     const { legal } = view;
-    assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise') || app.offered('btn-allin-only') },
-      { check: Boolean(legal.canCheck), call: !legal.canCheck, raise: Boolean(legal.canRaise) }, 'the open dock offers the decision\'s legal actions');
+    const short = legal.minRaiseTo > legal.maxRaiseTo;
+    assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise'), allIn: app.offered('btn-allin-only') },
+      { check: Boolean(legal.canCheck), call: !legal.canCheck, raise: Boolean(legal.canRaise) && !short, allIn: Boolean(legal.canRaise) && short },
+      'the open dock offers the decision\'s legal actions');
   }
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
