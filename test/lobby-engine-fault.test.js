@@ -730,8 +730,8 @@ function appTable(network, { now }) {
     // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
     // button's `disabled`), and as the player sees it, the nodes the fold button sits in included.
     dock: () => ({ bar: !tableNode('action-bar').hidden, shown: table.shown('btn-fold'), fold: !tableNode('btn-fold').disabled }),
-    // The decision the table last painted its action bar for.
-    shownDecision: () => context.paintedView?.legal?.decisionId ?? null,
+    // The view the table last painted its action bar from, as JSON (it is the table realm's object).
+    paintedView: () => JSON.stringify(context.paintedView ?? null),
     // `hidden`: whether the player does not see it, the nodes it sits in included.
     notice: () => { const node = tableNode('action-notice'); return { hidden: !table.shown('action-notice'), text: node.textContent }; },
     get painted() { return painted; },
@@ -925,9 +925,14 @@ function assertShown(app) {
   // can act on, and the connection's mark stays in sight.
   const { bar, shown, fold } = app.dock();
   assert.deepEqual({ fold: shown, conn: app.table.shown('conn') }, { fold: bar, conn: true }, 'the player sees the dock as the journey reads it');
-  // A dock the journey reads as open is painted for the decision the controller holds: the player acts on
-  // the decision the table shows.
-  if (bar && fold) assert.equal(app.shownDecision(), app.controller.state.decisionId, 'the open dock shows the controller\'s decision');
+  // A dock the journey reads as open is painted from the engine's view of the decision the controller
+  // holds, whole (its hand, cards, board and legal actions, as the relay sent it): the player acts on the
+  // decision the table shows.
+  if (bar && fold) {
+    const view = [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === app.controller.state.decisionId);
+    assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
+    assert.equal(app.paintedView(), JSON.stringify(snapshotOf(view, 0).view), 'the open dock is painted from the view of the controller\'s decision');
+  }
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
   const retry = app.retry();
