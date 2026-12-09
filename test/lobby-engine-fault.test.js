@@ -445,6 +445,8 @@ function appSources() {
     part('function paintActionBar(view) {', '  syncStepper(legal);\n}'),
     // The view the table last painted its action bar from, as the case reads it (the painter runs as is).
     'const paintBar = paintActionBar; paintActionBar = (view) => { globalThis.paintedView = view; return paintBar(view); };',
+    // The revision of the last publication the table applied, as the case reads it.
+    'globalThis.appliedRevision = () => revision;',
     part('function paint({ keepMotion = false } = {}) {', '\nfunction upsertHandReplays(', { through: false }),
     part('function renderSnapshot(snap) {', '\nasync function sendAction(', { through: false }),
     part("$('action-retry').addEventListener('click',", '\n'),
@@ -739,6 +741,8 @@ function appTable(network, { now }) {
     foldButton: () => ({ label: tableNode('btn-fold').textContent, armed: tableNode('btn-fold').classList.contains('is-armed') }),
     // The view the table last painted its action bar from, as JSON (it is the table realm's object).
     paintedView: () => JSON.stringify(context.paintedView ?? null),
+    // The revision of the last publication the table applied.
+    revision: () => context.appliedRevision(),
     // `hidden`: whether the player does not see it, the nodes it sits in included.
     notice: () => { const node = tableNode('action-notice'); return { hidden: !table.shown('action-notice'), text: node.textContent }; },
     get painted() { return painted; },
@@ -788,6 +792,10 @@ function journeyViews(button) {
   const opensHand2 = legalFor(state).toAct === HOST_ID;
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
   const next = viewFor(state, HOST_ID), nextEvents = events;
+  // NEXT_APPLIED_VIEW: the view right after the host folds the next decision too (no host decision).
+  ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
+  const nextApplied = viewFor(state, HOST_ID), nextAppliedEvents = events;
+  assert.deepEqual([nextApplied.handNo, nextApplied.legal], [2, undefined], 'the host folds the next decision in hand 2');
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.legal, next.handNo, next.legal?.toAct],
     [1, HOST_ID, 1, undefined, 2, HOST_ID], 'the host folds in hand 1, and hand 2 opens on the host');
   assert.deepEqual([foldEvents, appliedEvents, nextEvents].map((list) => list.length > 0), [true, true, true], 'each step has public events');
@@ -796,19 +804,19 @@ function journeyViews(button) {
   assert.ok(fold.legal.stateVersion >= 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
     `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
   if (opensHand2) assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), 'hand 2 starts with its events');
-  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next,
-    EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents]]) };
+  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next, NEXT_APPLIED_VIEW: nextApplied,
+    EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents], [nextApplied, nextAppliedEvents]]) };
 }
 const JOURNEY_VIEWS = journeyViews(1), FREE_CHECK_VIEWS = journeyViews(3), FREE_CHECK_NEXT_VIEWS = journeyViews(2);
 assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].map(({ FOLD_VIEW, NEXT_VIEW }) => [FOLD_VIEW, NEXT_VIEW].map(({ legal }) => legal.canCheck)),
   [[false, false], [true, false], [false, true]], 'a free check: on neither decision, on the fold\'s, on the next');
 // The views the cases run on: the journey's (button on seat 1), or another set for the length of a case.
-let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
+let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
 const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].flatMap((views) => [...views.EVENTS_OF]));
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
 const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
 async function withViews(views, run) {
-  const use = (set) => { ({ FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW } = set); FOLD = FOLD_VIEW.legal; NEXT = NEXT_VIEW.legal; };
+  const use = (set) => { ({ FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW } = set); FOLD = FOLD_VIEW.legal; NEXT = NEXT_VIEW.legal; };
   use(views);
   try { return await run(); } finally { use(JOURNEY_VIEWS); }
 }
@@ -840,6 +848,7 @@ const stillOpen = async (app, relay, clock) => {
   relay.held = { ...relay.held, revision: relay.held.revision + 1 };
   app.commit(relay.held); app.broadcast();
   await app.settled();
+  assert.equal(app.revision(), relay.held.revision, 'the table applies the later view');
   assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'a later view of the same decision keeps it open');
   assertCleared(app);
   // app.js's 2.5 s poll runs on the open decision before the player acts: it sends nothing, and the
@@ -853,6 +862,13 @@ const stillOpen = async (app, relay, clock) => {
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
+  // The loop applies that fold: the relay commits the engine's view after it, on the same stream. The table
+  // applies it, and the next decision's bar closes with nothing left pending.
+  relay.held = snapshotOf(NEXT_APPLIED_VIEW, relay.held.revision + 1);
+  app.commit(relay.held); app.broadcast();
+  await app.settled();
+  assert.deepEqual({ revision: app.revision(), painted: app.paintedView(), bar: app.dock().bar, decisionId: app.controller.state.decisionId },
+    { revision: relay.held.revision, painted: JSON.stringify(relay.held.view), bar: false, decisionId: null }, 'the table applies the view after the next decision\'s fold, and its bar closes');
 };
 const deferred = () => { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve; }); return d; };
 

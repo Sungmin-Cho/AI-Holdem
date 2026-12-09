@@ -741,6 +741,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       old hand number (test/lobby-engine-fault.test.js, an open dock painted from the decision's whole view)
 //   m151 app.js labels the recovered fold button as a check or a call; m152 labels the armed fold as a check
 //       (test/lobby-engine-fault.test.js, an open dock's fold labelled as the action it takes)
+//   m153 app.js stops applying the relay's frames once the recovered decision is idle; m154 once its fold is
+//       pending (test/lobby-engine-fault.test.js, stillOpen's later publications reaching the table)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
