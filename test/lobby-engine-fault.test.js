@@ -573,14 +573,17 @@ function appTable(network, clock) {
   let readHold = null;
   // The table's reads (its snapshot and status requests) on their way.
   let reading = 0;
-  // Each time app.js puts the connection mark on: whether a stream was attached, and how many of the
-  // table's reads were on their way, at that instant.
+  // The attached stream on which a snapshot read the table started after that attach was last answered.
+  let answeredOn = null;
+  // Each time app.js puts the connection mark on: whether a stream was attached, how many of the table's
+  // reads were on their way, and whether a snapshot read started on that stream had been answered, at
+  // that instant.
   const markings = [];
   {
     const conn = tableNode('conn'), toggle = conn.classList.toggle;
     conn.classList.toggle = function (name, on) {
       const was = conn.classes.includes('on'), now = toggle.call(this, name, on);
-      if (name === 'on' && now && !was) markings.push({ attached: attached !== null, reading });
+      if (name === 'on' && now && !was) markings.push({ attached: attached !== null, reading, answered: attached !== null && answeredOn === attached });
       return now;
     };
   }
@@ -640,12 +643,14 @@ function appTable(network, clock) {
       if (endpoint === 'action') { try { sent = JSON.parse(body).decisionId ?? null; } catch { /* not the table's body */ } }
       if (sent !== null) onTheWay.push(sent);
       let response;
+      const readOn = attached;
       if (isRead) reading += 1;
       try {
         if (isRead && readHold) { const hold = readHold; readHold = null; hold.taken = true; await hold.promise; }
         response = refused ?? await network(endpoint, init, serve);
       } catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; }
+      if (endpoint === 'snapshot' && response.ok && readOn !== null && readOn === attached) answeredOn = readOn;
       if (sent !== null && response.ok) acceptedFor = sent;
       if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
@@ -711,10 +716,11 @@ function appTable(network, clock) {
       assert.ok(posts.length <= table.clicks.length, `no action without a press: ${posts.length} POSTs for the presses ${JSON.stringify(table.clicks)}`);
       // Once the table shows itself connected on a stream, it stays so while that stream is attached: only
       // the stream's end (or a later one's attach) takes the mark off.
-      // And it puts the mark on only on an attached stream, with none of its reads on their way: until
-      // they are answered, the stream's opening has not settled what the table shows.
+      // And it puts the mark on only on an attached stream, once a snapshot read started on that stream
+      // has been answered and with none of its reads on their way: until then, the stream's opening has not
+      // settled what the table shows.
       for (const marking of markings.splice(0)) {
-        assert.deepEqual(marking, { attached: true, reading: 0 }, 'the table shows itself connected only on an attached stream, its reads answered');
+        assert.deepEqual(marking, { attached: true, reading: 0, answered: true }, 'the table shows itself connected only on an attached stream, its opening read answered and no read on its way');
       }
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
