@@ -234,6 +234,17 @@ function throwLocked() {
 // (legacy) fd로 inode를 대조한 뒤 경로로 unlink한다. 검증과 unlink 사이에 경로가 산 락의
 // pid 파일로 재바인딩될 수 있으므로(#148) 하드링크를 만들 수 없는 파일시스템의 폴백과
 // 소유자 자신의 해제(자기 디렉터리는 자기 pid로 비어 있지 않아 재바인딩되지 않는다)에만 쓴다.
+// #385 (2a), a stated boundary: this fallback (no hard links — FAT, exFAT, or an errno in LINK_UNSUPPORTED — or EINVAL
+// on the link's third attempt, which APFS gives while a directory is being replaced) confirms the file by fd, closes it
+// and then unlinks by path. A reclaimer preempted in between — for as long as the scheduler likes — can wake after
+// another reclaimer finished and a new owner N installed: it removes N's pid file, and its own first rmdir (no identity
+// check) removes N's emptied directory, so it enters while N is inside — two holders at once, no number or pid reuse
+// needed. Node has no removal by handle (unlinkat on an fd, a FILE_DISPOSITION delete), so the window cannot be closed;
+// refusing to reclaim here would leave a dead owner's lock on such a file system LOCKED for good. A narrower check
+// before the first rmdir (the path's directory identity still the confirmed one) was weighed and not made: it stops
+// only this reclaimer's own entry — an installer stopped just before its rename, which overwrites N's emptied directory
+// on POSIX, still enters with N — and on a lifetime lock it leaves N's empty directory, which reads `unknown` and stays
+// LOCKED until someone removes it by hand.
 function unlinkStalePidFileLegacy(dir, expectedPidFile, hooks) {
   if (!expectedPidFile) return true;
   const pidPath = path.join(dir, 'pid');
@@ -468,7 +479,40 @@ export function sweepDeadReclaimAsides(dir, expected, {
  *     dir/pid는 판정한 그 파일이거나 이미 부재다. 그때만 dir/pid를 지우고 aside를 지운다.
  * rename은 쓰지 않는다: rename은 이동·교체 원시라 잘못 잡으면 산 락이 경로에서 사라진다.
  */
-function detachStalePidFile(dir, expected, hooks) {
+// What detachStalePidFile returns, for the short mutex only, when the pinned record's pid was alive at the re-check and
+// the pin is gone: the pid file is left in place, and the reclaim goes on to one non-recursive rmdir, no sweep.
+const LIVE_PID_KEPT = Symbol('live pid kept');
+
+// #385 (2b): `recheck` (the short mutex's reclaim only) is asked, once the pinned file and its record have matched the
+// dead owner judged, whether the pid of a valid one-line record is alive after all. A preempted reclaimer can wake
+// after another one finished and a new owner N — handed the same pid, on a file system that handed both numbers out
+// again — installed: everything then matches, and only N's being alive tells it apart. A live pid's file is never
+// unlinked: the reclaim releases its pin and tries one non-recursive rmdir (`removeDeletedLockDir`, main's first step,
+// never `rmdirReclaimed`'s sweep), which a live owner's pid file makes fail (LOCKED this round) and which removes the
+// directory of an owner that let go meanwhile. An empty or malformed record keeps the age verdict already made (the 6 s
+// rule); the lifetime lock (whose record carries a start time) and the fallback without a link are not re-checked.
+// Costs, accepted: an unrelated process handed that pid between the judgement and this look keeps the lock LOCKED for
+// as long as it lives (as one handed it before the judgement already did); a pin whose unlink fails and fails again at
+// the best-effort cleanup (as a throw's pin is cleaned up) is left, never thrown — on Windows one another program holds
+// without delete sharing, anywhere one refused twice. It is then a reclaim name left like any other, and waiters treat
+// it as they treat those (#347): what they do with it once the owner has let go — back off, remove it, fail on a
+// refused removal — is main's, unchanged here. A pin refused once backs the reclaim off even when the retry removes it;
+// an owner that let go in between leaves its directory to waiters: to the 6 s rule once empty, to the reclaim-name
+// rules while another reclaimer's pin is there. The pid file left in place can be pinned by another reclaimer
+// meanwhile; an owner that let go while the pin was in place beside a dead reclaimer's pin leaves a directory this
+// reclaim does not sweep: LOCKED this round (main enters in the same round). That dead pin is removed by main's #347
+// path, by the first waiter that later reads the directory and judges its reclaimer dead, at no fixed time (a deferred
+// read, or no budget left, puts it off to a later acquirer); that reclaimer's pid reused before then keeps the lock
+// LOCKED for as long as the new process lives (#347). On Windows the owner's pid file pending deletion is waited for
+// (#265 A) where main's unlink of it would fail EPERM at once.
+//
+// Returns false when the reclaim backs off this round; true when it is to go on to `rmdirReclaimed` (its rmdir, and its
+// sweep of dead reclaimers' names): the pid file judged stale was unlinked, or there was none — for either caller; and,
+// for the short mutex only (the lifetime lock passes no re-check), LIVE_PID_KEPT when the pinned record's pid is alive
+// and the pin's unlink succeeded (or the pin was gone already), the pid file left in place: the reclaim then tries one
+// non-recursive rmdir, no sweep (on Windows before Node 22 the pin's name can stay pending deletion while another
+// program holds it, a lock name `removeDeletedLockDir` waits for, bounded).
+function detachStalePidFile(dir, expected, hooks, recheck) {
   const expectedPidFile = expected?.pidFile;
   if (!expectedPidFile) return true; // pid-less stale dir: nothing to unlink
   const pidPath = path.join(dir, 'pid');
@@ -530,6 +574,15 @@ function detachStalePidFile(dir, expected, hooks) {
       if (!now || now.pid !== expectedPidFile.pid || now.startTime !== expectedPidFile.startTime
         || (now.evidence ?? null) !== (expectedPidFile.evidence ?? null)) {
         matches = false;
+      } else if (recheck && now.pid !== null && now.startTime === null && recheck(now.pid)) {
+        // The pid is alive: a live owner's lock. Its pid file is not unlinked; the pin goes, and the reclaim tries one
+        // non-recursive rmdir (LIVE_PID_KEPT), which decides: the live owner's pid file, while there, keeps it from
+        // removing anything (LOCKED this round), and an owner that let go meanwhile — whose own rmdir met this pin —
+        // leaves a directory it removes, as main's first rmdir does. A pin whose unlink fails is tried once more by the
+        // best-effort cleanup below, as a throw's pin is; one that still cannot be unlinked is left (an accepted cost).
+        // Either way the reclaim backs off without trying anything else.
+        try { dropAside(); } catch { pinned = true; return false; }
+        return LIVE_PID_KEPT;
       }
     }
     if (!matches) {
@@ -581,8 +634,14 @@ function reclaimMutex(dir, hooks, onPending) {
   const confirmed = readLockForWaiter(() => { hooks?.judgeRead?.('confirmed', dir); return mutexIdentity(dir); }, onPending, null);
   if (!isReclaimable(decided, confirmed)) return false;
   hooks?.afterJudge?.(dir);
-  if (!detachStalePidFile(dir, confirmed, hooks)) return false;
+  // hooks.alive: a test seam standing in for the pid's liveness at the re-check.
+  const detached = detachStalePidFile(dir, confirmed, hooks, (pid) => (hooks?.alive ?? isProcessAlive)(pid));
+  if (!detached) return false;
   hooks?.beforeRmdir?.(dir);
+  // #385 (2b): a live pid's file was left in place and the pin is gone. Nothing holds the directory for this reclaim
+  // any more, so it removes by path only what main's reclaim does first — one non-recursive rmdir — and never sweeps
+  // reclaim names (`rmdirReclaimed`): a sweep by path could act on a directory that has taken this one's place.
+  if (detached === LIVE_PID_KEPT) return removeDeletedLockDir(dir, confirmed);
   return rmdirReclaimed(dir, confirmed);
 }
 
@@ -638,6 +697,9 @@ function reclaimOwnedMutex(dir, startTimeOf = processStartTime, hooks) {
  * 경쟁이 없다(rename은 inode를 보존한다). mkdir→pid 기록 사이의 "빈 새 락" 창이 없으므로
  * 늦은 회수자의 rmdir이 새 락을 쓸어 갈 수 없다(ENOTEMPTY).
  */
+// #385 (4), a stated boundary: a lock's name must not be another lock's name followed by this suffix
+// (`x` and `x.<pid>.<hex8>.tmp`): the sweep of `x` would take the other for a dead process's temporary directory and
+// remove it. Every shipped lock name is a fixed literal ending in `.lock.d` or `.mutex`, so none is.
 const LOCK_TMP_SUFFIX = /^\.(\d+)\.[0-9a-f]{8}\.tmp$/;
 
 function tmpDirFor(dir) {
@@ -689,6 +751,13 @@ function prepareTmpDir(dir, content, state, identity) {
 const OCCUPIED = new Set(['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 
 // null = dir is occupied (held, stale, or a transient rename refusal); the caller judges and retries.
+// #385 (3), a stated boundary: a build from before #157 (installs by mkdir, then writes the pid by path) sharing a store
+// with this one — a rollback started anew is enough, no long-lived old process needed. After this waiter saw the path
+// free, the old acquirer's mkdir can come first; this rename then replaces that still-empty directory (POSIX renames
+// over an empty directory; Windows refuses) and both enter. The old build's reclaimers (fd check then unlink by path,
+// or recursive removal before #148) are a hazard of their own. Neither can be fixed from here: the old code is what it
+// is, Node has no rename that refuses to replace (RENAME_NOREPLACE), and going back to mkdir would bring back the
+// window #148 closed. Switch builds across #157 only with every lock user of the store stopped.
 function installMutex(dir, content, hooks, state, identity) {
   prepareTmpDir(dir, content, state, identity);
   hooks?.beforeInstall?.(dir, state.tmp);
@@ -709,6 +778,13 @@ function installMutex(dir, content, hooks, state, identity) {
   return mine;
 }
 
+const monotonicNow = () => performance.now();
+
+// The deadline (wall clock) and the cap (monotonic, #385 (6)) of a wait of `timeoutMs`, both taken before anything else.
+function waitBounds(timeoutMs, hooks) {
+  return { deadline: Date.now() + timeoutMs, cap: (hooks?.monotonic ?? monotonicNow)() + timeoutMs };
+}
+
 function acquireMutex(dir, ctx) {
   sweepDeadTmpDirs(dir);
   const state = { tmp: null, mine: null };
@@ -723,7 +799,7 @@ function acquireMutex(dir, ctx) {
       if (left) {
         let found = 'unknown';
         try { found = ownLock(dir, left.mine, left.hooks); } catch { /* looked at again next round */ }
-        if (found === 'mine') { unfinished.delete(dir); return left.mine; }
+        if (found === 'mine') { unfinished.delete(dir); installedNow.set(dir, left.mine); return left.mine; }
         if (found !== 'unknown') unfinished.delete(dir);
       }
       // On Windows a judging read that meets a name pending deletion or a sharing violation (see
@@ -740,8 +816,15 @@ function acquireMutex(dir, ctx) {
         mine = installMutex(dir, String(process.pid), ctx.hooks, state, ctx.hooks?.identity);
         if (mine) return installed(dir, mine);
       }
-      if (Date.now() >= ctx.deadline) {
-        if (pending) throw pending;
+      // #385 (6): the deadline is on the wall clock, which can be set back while this synchronous wait goes on; the cap,
+      // taken with it on a monotonic clock (hooks.monotonic: a test seam), ends the wait once timeoutMs has really
+      // passed. A clock set forward still ends it early, as it always did. The first round past either decides.
+      if (Date.now() >= ctx.deadline || (ctx.hooks?.monotonic ?? monotonicNow)() >= ctx.cap) {
+        if (pending) {
+          // #384: the caller is told which error is a judging read deferred and then thrown — this very object.
+          try { ctx.onUnjudged?.(pending); } catch { /* a notice only: the error thrown stays this one */ }
+          throw pending;
+        }
         throwLocked();
       }
       // hooks.sleep: a test seam standing in for the wait between rounds.
@@ -821,13 +904,24 @@ function unlinkOwnPid(dir, mine, hooks, read) {
 // A lock this process has just installed: a left entry of the same directory under another spelling of its
 // path (its inode number handed out again) is no longer anything of ours to finish. Records are keyed by the path
 // as the process spelled it: another spelling of the same lock — relative and absolute, a case-insensitive file
-// system, a link, an 8.3 name — is not taken back (#369), it is judged like any lock and finished by the timer
-// (a record the timer has parked is finished only by a take-back under its own key, or ends with the process).
+// system, a link, an 8.3 name — is not taken back (#369), it is judged like any lock and finished by the timer.
+// A record the timer has parked (#385 (5), a stated boundary) ends with a take-back under its own key, with an acquire
+// under its own key that finds it no longer ours, with an install that meets it here by an identity that collides,
+// or with the process; meanwhile an acquire of the same lock under another spelling judges it as any other acquire
+// judges a lock whose pid is alive — this process's own: it never enters (fail-closed) and ends as that acquire ends.
+// A caller mixes spellings in one process: training-control keys its admission queue by the session's real path but
+// takes the mutex under the spelling it was given.
 // The identity comparison is kept as it is, on the directory alone: where identities can collide (ReFS reports -1
 // for an id it cannot map, FAT, two volumes that share a serial), it can end the record of an unrelated left lock,
 // which then stays this process's own until it exits — a lock nobody can take, never one two can.
+// #385 (1): the lock this process has installed at each path (its key, as spelled) and not yet released — the very
+// `mine` object of that install, made afresh each time, so number reuse cannot confuse two installs. Set after the
+// record cleanup by every install (on a free path, after a reclaim) and by a take-back (which does not run that cleanup:
+// on a file system whose identities collide it would end the record of an unrelated left lock).
+const installedNow = new Map();
 function installed(dir, mine) {
   for (const [other, left] of [...unfinished]) if (other === dir || sameInode(left.mine, mine)) unfinished.delete(other);
+  installedNow.set(dir, mine);
   return mine;
 }
 
@@ -871,9 +965,17 @@ function finishUnfinished() {
 }
 
 function releaseMutex(dir, mine, hooks) {
-  // A record of this very lock (left by an earlier release of it) is ours to drop; one of another lock at the same
-  // path — a replacement this process installed and left meanwhile — is not.
-  if (sameInode(unfinished.get(dir)?.mine, mine)) unfinished.delete(dir);
+  // #385 (1): a release of a lock that is no longer this process's current one at its path does nothing. This process
+  // installs at a path only once it saw the path free or its own reclaim emptied it, and after that install succeeded
+  // the path names the new lock: nothing there is the old one's to take apart, though the file system may have handed
+  // its directory and pid file numbers out again (ext4 does), and the record of the new lock, if it was left for later,
+  // is not the old one's to drop or overwrite. Not covered: another spelling of the same path (keys are spellings), and
+  // another process's lock handed both numbers again.
+  if (installedNow.get(dir) !== mine) return;
+  try { releaseOwnInstall(dir, mine, hooks); } finally { if (installedNow.get(dir) === mine) installedNow.delete(dir); }
+}
+
+function releaseOwnInstall(dir, mine, hooks) {
   const windows = (hooks?.platform ?? process.platform) === 'win32';
   // Our pid is alive, so a cooperating reclaimer does not delete our lock (but for the narrow races named below,
   // where the pid file is found gone): while the path still names the
@@ -938,11 +1040,13 @@ function releaseMutex(dir, mine, hooks) {
 // state file under the new directory. Anchoring the paths once was weighed and not done: it changes how every
 // relative caller's path is looked up (a working directory whose name is not valid UTF-8, a search permission taken
 // from an ancestor, a working directory that cannot be read, a drive-relative Windows path), for a move no caller makes.
+// #385 (7) keeps it so, a stated boundary; test/working-directory-premise.test.js is a lexical tripwire for it (a product
+// source line that calls chdir by that name).
 export function withMutation(gameDir, fn, options) {
   const retryMs = options?.retryMs ?? MUTEX_RETRY_MS;
   const timeoutMs = options?.timeoutMs ?? MUTEX_TIMEOUT_MS;
   const dir = mutexPath(gameDir);
-  const mine = acquireMutex(dir, { deadline: Date.now() + timeoutMs, retryMs, hooks: options?.hooks });
+  const mine = acquireMutex(dir, { ...waitBounds(timeoutMs, options?.hooks), retryMs, hooks: options?.hooks, onUnjudged: options?.onUnjudged });
   try {
     const result = fn(loadState(gameDir));
     saveState(gameDir, result.state);
@@ -957,7 +1061,7 @@ export function runExclusive(gameDir, fn, options) {
   const timeoutMs = options?.timeoutMs ?? MUTEX_TIMEOUT_MS;
   fs.mkdirSync(gameDir, { recursive: true });
   const dir = mutexPath(gameDir);
-  const mine = acquireMutex(dir, { deadline: Date.now() + timeoutMs, retryMs, hooks: options?.hooks });
+  const mine = acquireMutex(dir, { ...waitBounds(timeoutMs, options?.hooks), retryMs, hooks: options?.hooks, onUnjudged: options?.onUnjudged });
   try {
     return fn();
   } finally {
@@ -981,7 +1085,7 @@ export async function withNamedLock(gameDir, name, fn, options) {
   const retryMs = options?.retryMs ?? MUTEX_RETRY_MS;
   const timeoutMs = options?.timeoutMs ?? MUTEX_TIMEOUT_MS;
   const dir = path.join(gameDir, name);
-  const mine = acquireMutex(dir, { deadline: Date.now() + timeoutMs, retryMs, hooks: options?.hooks });
+  const mine = acquireMutex(dir, { ...waitBounds(timeoutMs, options?.hooks), retryMs, hooks: options?.hooks, onUnjudged: options?.onUnjudged });
   try {
     return await fn();
   } finally {
