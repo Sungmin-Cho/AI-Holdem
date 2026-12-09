@@ -1456,8 +1456,11 @@ async function pathThree(order) {
   // bare predicate the poll used before #383 takes this table as open. A player who presses fold there,
   // through app.js's own handler (both clicks when it arms itself), sends nothing, with the note field
   // empty as the journey leaves it or with a note typed in it: the relay has closed that decision. The
-  // notice stays.
+  // notice stays, and so it does when app.js's 2.5 s interval runs before the applied fold's view reaches
+  // the table: the journey's poll keeps waiting on that view.
   const staleClicks = [];
+  // The interval runs staleShown adds, left out of the counts below of the poll's own runs.
+  let staleTicks = 0;
   const staleShown = async () => {
     assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'app.js shows the STALE_DECISION notice');
     assert.equal(readTable(app, HOST_TURN_OPEN, clock), true, 'the old view shows the bar with fold enabled');
@@ -1469,6 +1472,12 @@ async function pathThree(order) {
       assert.deepEqual({ posts: app.posts.length, notice: app.notice() }, { posts: before, notice: { hidden: false, text: STALE } },
         `a press of fold on the closed decision sends nothing, and its notice stays (note ${JSON.stringify(note)})`);
     }
+    const ticks = app.ticks;
+    clock.advance(2500); app.tick(); await app.settled();
+    staleTicks += app.ticks - ticks;
+    const read = run(resumePollScript(clock.now() + 60000), app.table.document, clock.now);
+    assert.deepEqual({ ticked: app.ticks > ticks, notice: app.notice(), waiting: /^waiting/.test(read) },
+      { ticked: true, notice: { hidden: false, text: STALE }, waiting: true }, `app.js's interval on the stale view leaves its notice, and the poll waits (${read})`);
   };
   let overtakenRead = null;
   const overtake = async () => {
@@ -1559,7 +1568,7 @@ async function pathThree(order) {
     assert.equal(answers[1], 'waiting: disconnected');
     assert.equal(answers.at(-1), 'open');
     assert.ok(answers.slice(2, -1).every((answer) => answer === 'waiting'), answers.join(' | '));
-    assert.ok(seen.at(-2).ticks >= 2, 'app.js\'s 2.5 s poll ran while the table was disconnected');
+    assert.ok(seen.at(-2).ticks - staleTicks >= 2, 'app.js\'s 2.5 s poll ran while the table was disconnected');
     assert.equal(relay.detachedReads, 0, 'no read while the table was disconnected');
     assert.equal(app.attaches - attaches, order.endsWith('stream request') ? 1 : 2, 'the transport\'s next attempt attached the stream again');
   } else if (order.endsWith('overtaken')) {
@@ -1567,11 +1576,11 @@ async function pathThree(order) {
     assert.equal(answers.at(-1), 'open');
     assert.ok(answers.slice(2, -1).every((answer) => answer === 'waiting'), answers.join(' | '));
     // Input stays shut until the poll's first run, and that run opens it.
-    assert.equal(seen.at(-2).ticks, 0, 'still waiting before the 2.5 s poll ran');
-    assert.equal(seen.at(-1).ticks, 1, 'the 2.5 s poll opened the decision');
+    assert.equal(seen.at(-2).ticks - staleTicks, 0, 'still waiting before the 2.5 s poll ran');
+    assert.equal(seen.at(-1).ticks - staleTicks, 1, 'the 2.5 s poll opened the decision');
   } else {
     assert.deepEqual(retried ? answers.slice(1) : answers, retried ? expected.slice(1) : expected);
-    assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
+    assert.equal(seen.at(-1).ticks - staleTicks, 0, 'app.js\'s 2.5 s poll did not run');
   }
   if (holdReads) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },

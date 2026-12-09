@@ -778,6 +778,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, the lost answer's notice kept while its decision is shown)
 //   m187 action-controller.js shows no notice for a 503 RELAY_UNAVAILABLE answer to an action; m188 none but for two codes
 //       (test/lobby-engine-fault.test.js, any refusal's notice kept while its decision is shown)
+//   m190 app.js's 2.5 s interval hides the STALE_DECISION notice; m191 hides any notice while the controller is idle
+//       (test/lobby-engine-fault.test.js, path 3 running that interval on the stale view)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
