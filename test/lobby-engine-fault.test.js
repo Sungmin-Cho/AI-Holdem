@@ -224,6 +224,8 @@ function fakeTable(initial = {}) {
   const bar = el('action-bar', area, { hidden: true });
   const nodes = {
     '#action-bar': bar, '#btn-fold': el('btn-fold', bar), '#conn': el('conn', root, { classes: ['off'] }),
+    // The intent note's field, empty as server/public/index.html ships it and as the journey leaves it.
+    '#intent-note': el('intent-note', bar, { value: '' }),
     '#action-notice': el('action-notice', area, { hidden: true }),
     '#action-retry': el('action-retry', feedback, { hidden: true, disabled: true, textContent: RETRY_LABEL }),
     '#action-status': el('action-status', feedback, { textContent: '현재 차례를 확인하는 중…' }),
@@ -432,12 +434,18 @@ function appSources() {
   const code = [
     part('const ui = {', '\n'),
     part('let revisionAtHintClear=-1;', '\nfunction paintHint()', { through: false }),
+    part('function paintHint() {', '\n}'),
     part('function remoteSessionLost() {', 'return response;\n}'),
     part('function setConn(on, text = null) {', '\n}'),
     part('function paintActionBar(view) {', '  syncStepper(legal);\n}'),
     part('function paint({ keepMotion = false } = {}) {', '\nfunction upsertHandReplays(', { through: false }),
     part('function renderSnapshot(snap) {', '\nasync function sendAction(', { through: false }),
     part("$('action-retry').addEventListener('click',", '\n'),
+    // The fold button's own path: its click handler (armed first when a check is free), sendAction, which
+    // reads the intent note from its field, then the controller.
+    part('async function sendAction(action, amount) {', '\n}'),
+    part('let foldArmedFor = null;', '\n}'),
+    part("$('btn-fold').addEventListener('click', () => {", '\n});'),
     stream.replace(uuidImport, "const { uuid } = await importModule('./uuid.js');"),
   ].join('\n');
   const transport = fs.readFileSync(new URL('../server/public/app-transport.js', import.meta.url), 'utf8').replace(/^export /gm, '');
@@ -511,13 +519,16 @@ function appTable(network, { now }) {
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
   const tableNode = (id) => table.document.querySelector('#table').contentDocument.querySelector(`#${id}`);
-  // The fake retry button dispatches a click to the listeners added to it, as a button does.
-  const retry = tableNode('action-retry'), listeners = [], press = retry.click;
-  retry.addEventListener = (type, listener) => { if (type === 'click') listeners.push(listener); };
-  retry.click = function () { press.call(this); for (const listener of listeners) listener({ type: 'click' }); };
+  // The fake retry and fold buttons dispatch a click to the listeners added to them, as a button does.
+  const listeners = {};
+  for (const id of ['action-retry', 'btn-fold']) {
+    const button = tableNode(id), added = listeners[id] = [], press = button.click;
+    button.addEventListener = (type, listener) => { if (type === 'click') added.push(listener); };
+    button.click = function () { press.call(this); for (const listener of added) listener({ type: 'click' }); };
+  }
   const others = new Map();
   const other = () => { const node = { hidden: false, disabled: false, textContent: '', value: '', dataset: {}, scrollTop: 0,
-    classList: { toggle() {}, add() {}, remove() {}, contains: () => false }, querySelectorAll: () => [], removeAttribute() {} };
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false }, querySelectorAll: () => [], removeAttribute() {}, replaceChildren() {}, append() {} };
   node.closest = () => node; return node; };
   const $ = (id) => tableNode(id) ?? others.get(id) ?? others.set(id, other()).get(id);
   const noop = () => {};
@@ -609,24 +620,44 @@ function appTable(network, { now }) {
   // The table realm's own JSON, which builds the objects a browser's response.json() would.
   const tableJSON = vm.runInContext('JSON', context);
   // What app.js imports: the real modules where the table's state depends on them, in the table's realm.
-  const { createActionController: realController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink } = tableModules(context);
+  const { createActionController: realController, formatActionNotice, createHintState, formatHint, hintPotPercent, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink } = tableModules(context);
   // The state the controller last gave app.js to paint (its onState), which is what the table should show.
   let painted = null;
-  const createActionController = (options) => realController({ ...options, onState: (state) => { painted = state; return options.onState?.(state); } });
-  Object.assign(context, { createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink });
+  // And the controller's last send, as app.js's own press started it, so that a case can wait for it.
+  let lastSend = null;
+  const createActionController = (options) => {
+    const controller = realController({ ...options, onState: (state) => { painted = state; return options.onState?.(state); } });
+    const send = controller.send;
+    controller.send = (...args) => (lastSend = send(...args));
+    return controller;
+  };
+  Object.assign(context, { createActionController, formatActionNotice, createHintState, formatHint, hintPotPercent, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink });
   // app.js's imports from app-transport.js: that module's own, run in the table's context.
   const { eventStream: tableEventStream, appFetch: transportFetch, appGameId, appEpoch, participantMode, authToken } = scripts.transport.runInContext(context);
   assert.deepEqual({ appGameId, appEpoch, participantMode, token: authToken() }, { appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, token: 'token-383' });
   Object.assign(context, { transportFetch, appGameId, appEpoch, participantMode, authToken });
   scripts.app.runInContext(context);
   assert.ok(es, 'app.js opens the event stream');
-  assert.equal(listeners.length, 1, 'app.js adds one click listener to the retry button');
+  assert.deepEqual({ retry: listeners['action-retry'].length, fold: listeners['btn-fold'].length }, { retry: 1, fold: 1 }, 'app.js adds one click listener to the retry button and one to fold');
   return {
     table, posts, loading: context.loading,
     get controller() { return context.actionController; },
     // Each time app.js has run to quiescence, the table shows what the controller painted and the dock
     // as the journey's predicate reads it (assertShown): every case checks it wherever it waits.
     async settled() { await settled(); assertShown(this); },
+    // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
+    // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
+    // handler sends the fold with the intent note in its field (`note`, empty unless a case types one).
+    // Returns the send that press started.
+    pressFold(note = '') {
+      const fold = tableNode('btn-fold');
+      assert.ok(table.shown('btn-fold') && !fold.disabled, 'the fold the journey presses is shown and enabled');
+      tableNode('intent-note').value = note;
+      lastSend = null;
+      fold.click(); if (fold.classList.contains('is-armed')) fold.click();
+      assert.ok(lastSend, 'the press sent an action');
+      return lastSend;
+    },
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
     // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
     // the public events of the step that produced it, and republishes a view it already published with
@@ -818,10 +849,10 @@ async function releaseAnswers(app, relay) {
 // The fold on the wire: the first POST the table sent is a fold for the fold's decision. The relay
 // here keys its receipt on the request and decision ids alone, and the cases compare each retry with
 // this POST, so without this a fold sent as another action would pass them.
-function assertFoldPosted(app) {
+function assertFoldPosted(app, note) {
   assert.equal(app.posts.length, 1);
-  const [{ action, decisionId, amount }] = app.posts;
-  assert.deepEqual({ action, decisionId, amount }, { action: 'fold', decisionId: FOLD.decisionId, amount: undefined }, 'the table sent the fold');
+  const [{ action, decisionId, amount, note: sent }] = app.posts;
+  assert.deepEqual({ action, decisionId, amount, note: sent }, { action: 'fold', decisionId: FOLD.decisionId, amount: undefined, note }, 'the table sent the fold, with the note in its field');
 }
 // What the player sees follows the state the controller last gave app.js to paint: the retry exactly
 // while it offers one (shown, enabled, and in a feedback row a phone does not clip), and the notice, in
@@ -883,7 +914,7 @@ async function refusedAttempt(app, relay, where) {
 // yet waiting (its resume-entry work, tools/game-loop.js:9586, can outlast the manager's report of
 // playing, tools/session-manager.js:738-743): the relay accepts the retry, and the loop takes it once it
 // waits.
-async function refusedFold() {
+async function refusedFold({ note = '' } = {}) {
   const clock = fakeClock();
   const relay = { up: true, held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, waiting: true, gate: null,
     failNextRead: false, streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, statusReads: [],
@@ -922,11 +953,11 @@ async function refusedFold() {
   // app server refuses the POST, and the controller's read fails.
   relay.up = false;
   const gate = deferred(); relay.gate = gate.promise;
-  const folding = app.controller.send('fold', undefined, 'folding to the 3-bet');
+  const folding = app.pressFold(note);
   app.drop(); await app.settled();
   gate.resolve(); relay.gate = null;
   await folding; await app.settled();
-  assertFoldPosted(app);
+  assertFoldPosted(app, note);
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
     { canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false }, 'the refused fold is kept and offered for a retry');
@@ -941,7 +972,7 @@ async function refusedFold() {
 // still closed, the loop applies the fold it had taken: the relay commits a view with no host decision.
 // The gate opens, and the loop goes on to the next decision. A retry of the fold's request is idempotent while
 // the relay holds the fold's decision, and STALE_DECISION after.
-async function lostFold({ admitted = 'delivered' } = {}) {
+async function lostFold({ admitted = 'delivered', note = '' } = {}) {
   const clock = fakeClock();
   const relay = { mode: 'up', held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, applyAfterStatus: false, hold: null, failNextRead: false,
     streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, holdDetachedReads: false, heldReads: [],
@@ -1007,8 +1038,8 @@ async function lostFold({ admitted = 'delivered' } = {}) {
   app.commit(relay.held);
   await app.loading; await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
-  await app.controller.send('fold', undefined, 'folding to the 3-bet');
-  assertFoldPosted(app);
+  await app.pressFold(note);
+  assertFoldPosted(app, note);
   app.drop(); await app.settled();
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: true, connected: false });
@@ -1102,7 +1133,7 @@ async function pathOne(order) {
   const presses = 1 + expected.filter((answer) => answer === 'retry').length;
   assert.deepEqual(answers.map((answer) => (/^retry: /.test(answer) ? 'retry' : answer)), ['retry', ...expected]);
   assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
-  assert.deepEqual(app.table.clicks, Array(presses).fill('action-retry'));
+  assert.deepEqual(app.table.clicks, ['btn-fold', ...Array(presses).fill('action-retry')], 'the drive\'s fold, then the poll\'s presses of the retry');
   assert.deepEqual(result.retries, answers.filter((answer) => /^retry: /.test(answer)));
   assert.equal(app.posts.length, 1 + presses);
   assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every retry is the refused fold\'s request');
@@ -1319,7 +1350,7 @@ async function pathThree(order) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
       'the held read settled, and the next decision opened on the stream the reconnect attached');
   }
-  assert.deepEqual(app.table.clicks, retried ? ['action-retry'] : []);
+  assert.deepEqual(app.table.clicks, ['btn-fold', ...(retried ? ['action-retry'] : [])], 'the drive\'s fold, then the poll\'s press of the retry');
   assert.deepEqual(result.retries, retried ? [answers[0]] : []);
   assert.equal(app.posts.length, retried ? 2 : 1);
   if (retried) assert.deepEqual(app.posts[1], app.posts[0], 'the retry is the lost fold\'s request');
@@ -1450,8 +1481,10 @@ function* appOrders(path) {
   }
 }
 class RepeatedRun extends Error {}
+const TYPED_NOTE = 'folding to the 3-bet';
 async function runAppOrder(path, stretches) {
-  const { clock, relay, app } = path === 1 ? await refusedFold() : await lostFold();
+  // The named cases fold with the note's field empty, as the journey does; these orders with a note typed.
+  const { clock, relay, app } = path === 1 ? await refusedFold({ note: TYPED_NOTE }) : await lostFold({ note: TYPED_NOTE });
   const events = {
     R: () => app.reconnect(),
     S: async () => { relay.streamRefusal = { status: 503, code: 'RELAY_UNAVAILABLE' }; await app.reconnect(); relay.streamRefusal = null; },

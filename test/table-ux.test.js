@@ -716,6 +716,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       m128 the bar off screen (sr-only) (test/lobby-engine-fault.test.js, the dock as the player sees it)
 //   m129 app.js hides the action bar on a later publication of the open decision; m130 shows the notice
 //       row there (test/lobby-engine-fault.test.js, the table checked each time app.js runs to quiescence)
+//   m131 app.js sends a call for a fold whose intent note is empty; m132 for one whose note is typed;
+//       m133 the fold button's handler sends a call (test/lobby-engine-fault.test.js, the fold pressed as
+//       the journey presses it, through app.js's handler and the note's field)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
