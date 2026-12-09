@@ -761,6 +761,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, an up dock taking input exactly when the controller's painted state allows it)
 //   m171 action-controller.js leaves the dock open once the recovered hand's fold is accepted
 //       (test/lobby-engine-fault.test.js, the dock locked while the relay has accepted an action for the shown decision)
+//   m173 action-controller.js leaves the dock open while the recovered hand's fold is on its way to the relay
+//       (test/lobby-engine-fault.test.js, stillOpen holding that fold, and the dock locked while an action is on its way)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

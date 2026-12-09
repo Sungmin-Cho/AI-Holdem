@@ -555,9 +555,11 @@ function appTable(network, { now }) {
   let attached = null, attaches = 0, hintClears = 0;
   // The attached stream the table last showed itself connected on (settled()).
   let connectedOn = null;
-  // The decision the relay last accepted an action for (answered the POST 200), as the case's network
-  // decided it: independent of what the controller makes of the answer.
+  // The decision the relay last accepted an action for (answered the POST 200), and the decisions of the
+  // action POSTs on their way (sent, not yet answered), as the case's network sees them: independent of
+  // what the controller makes of them.
   let acceptedFor = null;
+  const onTheWay = [];
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
@@ -609,8 +611,13 @@ function appTable(network, { now }) {
       const refused = appServerGate(route.slice(GAME_ROUTE.length), search, { method: request.method, headers: request.headers, body });
       // A browser's response.json() builds the body's objects in the table's own realm: parse the
       // relay's answer there, rather than hand app.js the harness's objects.
-      const response = refused ?? await network(endpoint, init, serve);
-      if (endpoint === 'action' && response.ok) { try { acceptedFor = JSON.parse(body).decisionId ?? acceptedFor; } catch { /* not the table's body */ } }
+      let sent = null;
+      if (endpoint === 'action') { try { sent = JSON.parse(body).decisionId ?? null; } catch { /* not the table's body */ } }
+      if (sent !== null) onTheWay.push(sent);
+      let response;
+      try { response = refused ?? await network(endpoint, init, serve); }
+      finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); }
+      if (sent !== null && response.ok) acceptedFor = sent;
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
@@ -675,11 +682,15 @@ function appTable(network, { now }) {
       // the stream's end (or a later one's attach) takes the mark off.
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
-      // Once the relay has accepted an action for the decision the table shows, the dock takes no more
-      // input until a later view replaces that decision, whatever the controller's state says.
-      if (acceptedFor !== null && context.heldView()?.legal?.decisionId === acceptedFor) {
+      // From the moment an action for the decision the table shows is on its way to the relay, and once the
+      // relay has accepted one, the dock takes no more input until a later view replaces that decision,
+      // whatever the controller's state says.
+      const shownDecision = context.heldView()?.legal?.decisionId;
+      const sending = shownDecision !== undefined && onTheWay.includes(shownDecision);
+      if (sending || (acceptedFor !== null && shownDecision === acceptedFor)) {
         assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only') },
-          { fold: false, check: false, call: false, raise: false, allIn: false }, 'the relay accepted an action for the decision the table shows: its dock takes no more input');
+          { fold: false, check: false, call: false, raise: false, allIn: false },
+          `${sending ? 'an action for the decision the table shows is on its way' : 'the relay accepted an action for the decision the table shows'}: its dock takes no more input`);
       }
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
@@ -711,6 +722,8 @@ function appTable(network, { now }) {
       assert.ok(lastSend, 'the press sent an action');
       return { sent: lastSend };
     },
+    // A plain click on fold, as a player's: no checks of its own (a disabled button ignores it).
+    clickFold: () => tableNode('btn-fold').click(),
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
     // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
     // the public events of the step that produced it, and republishes a view it already published with
@@ -893,8 +906,17 @@ const stillOpen = async (app, relay, clock) => {
   assert.equal(app.posts.length, before.length, 'the poll on the open decision sends no action');
   assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'the decision is still open after the poll');
   assertCleared(app);
-  // The press's send is not awaited: only its POST is checked here, whatever the relay answers it.
-  await app.pressFold(); await app.settled();
+  // The press's fold is held on its way to the relay first: the dock takes no input meanwhile (settled()
+  // checks it against the fixture's own record of the POST on its way), and a second press sends nothing.
+  const arrival = deferred(); relay.gate = arrival.promise;
+  const { sent } = await app.pressFold(); await app.settled();
+  live('while the fold is on its way');
+  const onItsWay = app.posts.length;
+  app.clickFold(); await app.settled();
+  assert.equal(app.posts.length, onItsWay, 'a second press while the fold is on its way sends nothing');
+  arrival.resolve(); relay.gate = null;
+  // The send itself is not awaited: only its POST is checked here, whatever the relay answers it.
+  void sent; await app.settled();
   live('after the press');
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
@@ -1130,7 +1152,7 @@ async function lostFold({ admitted = 'delivered', note = '' } = {}) {
   const clock = fakeClock();
   const relay = { mode: 'up', held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, applyAfterStatus: false, hold: null, failNextRead: false,
     streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, holdDetachedReads: false, heldReads: [],
-    gateOpening: 0, nullReads: 0 };
+    gateOpening: 0, nullReads: 0, gate: null };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
@@ -1141,6 +1163,8 @@ async function lostFold({ admitted = 'delivered', note = '' } = {}) {
       if (relay.holdDetachedReads) { const arrival = deferred(); relay.heldReads.push(arrival); await arrival.promise; }
     }
     if (endpoint === 'action') {
+      // As in refusedFold: an action held on its way to the relay until the case lets it go.
+      if (relay.gate) await relay.gate;
       const request = JSON.parse(body);
       // The relay accepts the fold and writes its 'hint-clear'; the loop fails on the damage, and the
       // answer never reaches the table. (The read 'hint-clear' starts meets the failed relay. One that
