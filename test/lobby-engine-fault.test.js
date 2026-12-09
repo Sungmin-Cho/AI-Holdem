@@ -567,6 +567,9 @@ function appTable(network, clock) {
   // The last answer the table's network gave an action it sent, other than an acceptance: its decision and
   // either the refusal's code or the error that lost the answer. A later action replaces it.
   let refusal = null;
+  // Each decision whose last answered action the network refused, or lost the answer to (none once an
+  // action of it is accepted).
+  const refusedDecisions = new Set();
   let probes = 0;
   // A case's still-held answer to an earlier action, let through the first time the table, showing itself
   // connected, has its controller in a given phase while it holds another decision (lateAt, below):
@@ -669,12 +672,13 @@ function appTable(network, clock) {
         if (isRead && readHold) { const hold = readHold; readHold = null; hold.taken = true; await hold.promise; }
         if (isRead && opening) { const hold = deferred(); opening.push(hold); await hold.promise; }
         response = refused ?? await network(endpoint, init, serve);
-      } catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
+      } catch (error) { if (sent !== null) { refusal = { decisionId: sent, lost: String(error?.message) }; refusedDecisions.add(sent); } throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; }
       if (endpoint === 'snapshot' && response.ok && readOn !== null && readOn === attached) answeredOn = readOn;
       if (endpoint === 'action-status' && response.ok && (await response.json())?.paused === true) intervalWindow = true;
       if (sent !== null && response.ok) { acceptedFor = sent; intervalWindow = true; }
       if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
+      if (sent !== null) { if (response.ok) refusedDecisions.delete(sent); else refusedDecisions.add(sent); }
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
@@ -788,10 +792,12 @@ function appTable(network, clock) {
       // While the table shows a decision whose last action was refused (any code: the retry is left to the
       // controller's reconciliation, but for GAME_PAUSED above) or whose answer the network lost, with
       // nothing sent since, the player sees that answer's notice.
-      // While the table shows no host decision, or one it has sent no action for, no notice is shown: the
+      // A notice is shown only on a decision whose own last answered action the network refused or lost
+      // the answer to: on no host decision, on one the table sent no action for, on one whose action is
+      // still on its way with no answer yet, or on one whose action the relay accepted, none is shown. The
       // answers to actions for other decisions (a late STALE_DECISION, say) have nothing to report on it.
-      if (!posts.some((post) => post.decisionId === shownDecision)) {
-        assert.equal(this.notice().hidden, true, `the table sent no action for the decision it shows (${shownDecision ?? 'none'}): no notice is shown (${JSON.stringify(this.notice())})`);
+      if (!refusedDecisions.has(shownDecision)) {
+        assert.equal(this.notice().hidden, true, `no action for the decision the table shows (${shownDecision ?? 'none'}) was refused or lost: no notice is shown (${JSON.stringify(this.notice())})`);
       }
       // While the table shows a decision whose action the relay accepted, with nothing sent since and no
       // later refusal of it, no notice is shown: an accepted action has no refusal to report.
