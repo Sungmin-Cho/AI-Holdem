@@ -726,6 +726,8 @@ function appTable(network, { now }) {
     // ignores it).
     clickFold: () => tableNode('btn-fold').click(),
     clickRetry: () => tableNode('action-retry').click(),
+    // The journey's two clicks on fold without its checks: once, and again if it armed itself.
+    driveFold: () => { const fold = tableNode('btn-fold'); fold.click(); if (fold.classList.contains('is-armed')) fold.click(); },
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
     // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
     // the public events of the step that produced it, and republishes a view it already published with
@@ -1423,10 +1425,17 @@ async function pathThree(order) {
   const nextDecision = () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // The old view after the retry's STALE_DECISION: the bar up, fold enabled, and the notice shown. The
-  // bare predicate the poll used before #383 takes this table as open.
-  const staleShown = () => {
+  // bare predicate the poll used before #383 takes this table as open. A player who presses fold there,
+  // through app.js's own handler (both clicks when it arms itself, the note field as the journey leaves
+  // it), sends nothing: the relay has closed that decision. The notice stays.
+  const staleClicks = [];
+  const staleShown = async () => {
     assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'app.js shows the STALE_DECISION notice');
     assert.equal(readTable(app, HOST_TURN_OPEN, clock), true, 'the old view shows the bar with fold enabled');
+    const before = app.posts.length, clicked = app.table.clicks.length;
+    app.driveFold(); staleClicks.push(...app.table.clicks.slice(clicked)); await app.settled();
+    assert.deepEqual({ posts: app.posts.length, notice: app.notice() }, { posts: before, notice: { hidden: false, text: STALE } },
+      'a press of fold on the closed decision sends nothing, and its notice stays');
   };
   let overtakenRead = null;
   const overtake = async () => {
@@ -1439,13 +1448,13 @@ async function pathThree(order) {
   };
   // The last step: the attempt fails, the loop commits the next decision, and the transport waits out
   // its back-off on the case's clock.
-  const failedAttempt = (where) => async () => { staleShown(); await refusedAttempt(app, relay, where); nextDecision(); };
+  const failedAttempt = (where) => async () => { await staleShown(); await refusedAttempt(app, relay, where); nextDecision(); };
   const plans = {
     // The fold's view with no host decision is committed inside onopen; the relay broadcasts it later.
-    'reconnect in the 503': { steps: [null, null, () => { staleShown(); app.broadcast(); }, nextDecision],
+    'reconnect in the 503': { steps: [null, null, async () => { await staleShown(); app.broadcast(); }, nextDecision],
       expected: ['retry', `waiting: notice ${STALE}`, 'waiting', 'open'] },
-    'reconnect in the 503, overtaken': { steps: [null, null, () => { staleShown(); relay.hold = overtakenRead = deferred(); app.broadcast(); }, overtake] },
-    retry: { steps: [null, null, () => { staleShown(); return reconnect(); }, nextDecision],
+    'reconnect in the 503, overtaken': { steps: [null, null, async () => { await staleShown(); relay.hold = overtakenRead = deferred(); app.broadcast(); }, overtake] },
+    retry: { steps: [null, null, async () => { await staleShown(); return reconnect(); }, nextDecision],
       expected: ['retry', 'waiting: disconnected', 'waiting', 'open'] },
     'retry, then a refused stream request': { steps: [null, null, failedAttempt('stream')] },
     'retry, then a failed opening read': { steps: [null, null, failedAttempt('read')] },
@@ -1456,7 +1465,7 @@ async function pathThree(order) {
       steps: [null, async () => { assert.ok(relay.heldReads.length > 0, 'the controller\'s read is held'); relay.holdDetachedReads = false; await reconnect(); },
         async () => { for (const arrival of relay.heldReads.splice(0)) arrival.resolve(); await app.settled(); }, nextDecision],
       expected: ['retry', 'waiting', 'waiting', 'open'] },
-    'retry, then the next decision': { steps: [null, null, () => { staleShown(); nextDecision(); return reconnect(); }],
+    'retry, then the next decision': { steps: [null, null, async () => { await staleShown(); nextDecision(); return reconnect(); }],
       expected: ['retry', 'waiting: disconnected', 'open'] },
     'reconnect after the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     'reconnect before the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
@@ -1535,7 +1544,8 @@ async function pathThree(order) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
       'the held read settled, and the next decision opened on the stream the reconnect attached');
   }
-  assert.deepEqual(app.table.clicks, [...driveClicks(), ...(retried ? ['action-retry'] : [])], 'the drive\'s fold, then the poll\'s press of the retry');
+  assert.deepEqual(app.table.clicks, [...driveClicks(), ...(retried ? ['action-retry'] : []), ...staleClicks],
+    'the drive\'s fold, then the poll\'s press of the retry (and the presses of fold on the closed decision)');
   assert.deepEqual(result.retries, retried ? [answers[0]] : []);
   assert.equal(app.posts.length, retried ? 2 : 1);
   if (retried) assert.deepEqual(app.posts[1], app.posts[0], 'the retry is the lost fold\'s request');
