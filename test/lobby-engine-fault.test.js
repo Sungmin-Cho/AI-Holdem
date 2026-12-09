@@ -1203,8 +1203,9 @@ async function pathOne(order) {
   await stillOpen(app, relay, clock);
   app.close();
 }
-for (const order of ['reconnect', 'reconnect, the loop already waiting', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect',
-  'retry refused by the 503, its read held across the reconnect']) {
+const PATH_ONE_ORDERS = ['reconnect', 'reconnect, the loop already waiting', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect',
+  'retry refused by the 503, its read held across the reconnect'];
+for (const order of PATH_ONE_ORDERS) {
   test(`#383 path 1 (${order}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
     () => pathOne(order));
 }
@@ -1409,20 +1410,24 @@ async function pathThree(order) {
   await stillOpen(app, relay, clock);
   app.close();
 }
-for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
+const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overtaken', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
   'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
-  'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained']) {
+  'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained'];
+for (const order of PATH_THREE_ORDERS) {
   test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
 }
 // A free check (the host in the big blind, every AI seat calling) on the fold's decision
 // (FREE_CHECK_VIEWS) or on the recovered next decision (FREE_CHECK_NEXT_VIEWS), as a journey whose
 // button lands there meets it: the first press arms fold and sends nothing, the second sends the fold
-// (FOLD_DRIVE; pressFold), and the path goes on as the journey's recorded order, to the player's press on
-// the next decision (stillOpen).
+// (FOLD_DRIVE; pressFold). Each named order of paths 1 and 3 runs on each, so the free-check decision
+// reaches the table by every route those orders take (a publication, the reconnect's snapshot, a read),
+// to the player's press on the next decision (stillOpen).
 for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the recovered next decision', FREE_CHECK_NEXT_VIEWS]]) {
-  for (const path of [1, 3]) {
-    test(`#383 path ${path} (retry), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
-      () => withViews(views, () => (path === 1 ? pathOne('retry') : pathThree('retry'))));
+  for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
+    for (const order of orders) {
+      test(`#383 path ${path} (${order}), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
+        () => withViews(views, () => run(order)));
+    }
   }
 }
 
