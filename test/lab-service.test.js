@@ -1851,30 +1851,35 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
   // read of the descriptor it opened, on Windows (stood in) — LOCKED, nothing entered, the pid file kept. And the read
   // that confirms the dead owner (`confirmed`, the pid file's opens after the first refused): LOCKED too. So are the
   // first look at the lock's directory (`fs.statSync`) and, for a lock with no pid file, the listing of its reclaim
-  // names (`fs.readdirSync`) refused.
+  // names (`fs.readdirSync`) refused. Each is refused once only, so a second round of the same call would read it: the
+  // gate's own acquisition budget is zero, so that call ends after its one round, refused once, LOCKED — and a separate
+  // call, the refusal gone, takes the lock (the lock with no pid file is older than main's 6 s rule).
   const judgingCells = [['open', 'EBUSY'], ['open', 'EPERM'], ['read', 'EBUSY'], ['read', 'EPERM'], ['confirmation', 'EBUSY'], ['confirmation', 'EPERM'],
     ['confirmation read', 'EBUSY'], ['confirmation read', 'EPERM'], ['look', 'EBUSY'], ['look', 'EPERM'], ['listing', 'EBUSY'], ['listing', 'EPERM']];
   for (const [at, code] of judgingCells) {
     const store = createOwnedTempDir('lab-service');
     const lockDir = training(store, 'drill.lock.d');
-    if (at === 'listing') fs.mkdirSync(lockDir, { recursive: true });
-    else deadLockAt(store);
+    if (at === 'listing') {
+      fs.mkdirSync(lockDir, { recursive: true });
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(lockDir, old, old);
+    } else deadLockAt(store);
     const pidFile = path.join(lockDir, 'pid');
     const fds = new Set();
     let refusals = 0, entered = 0, opens = 0, reads = 0;
     const realOpen = fs.openSync, realRead = fs.readFileSync, realStat = fs.statSync, realList = fs.readdirSync;
     const stat = (file, ...rest) => {
-      if (at === 'look' && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refusals += 1; throw refused(code, 'stat'); }
+      if (at === 'look' && refusals === 0 && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refusals += 1; throw refused(code, 'stat'); }
       return realStat(file, ...rest);
     };
     const list = (file, ...rest) => {
-      if (at === 'listing' && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refusals += 1; throw refused(code, 'scandir'); }
+      if (at === 'listing' && refusals === 0 && typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) { refusals += 1; throw refused(code, 'scandir'); }
       return realList(file, ...rest);
     };
     const open = (file, ...rest) => {
       if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
         opens += 1;
-        if (at === 'open' || (at === 'confirmation' && opens > 1)) { refusals += 1; throw refused(code, 'open'); }
+        if (refusals === 0 && (at === 'open' || (at === 'confirmation' && opens > 1))) { refusals += 1; throw refused(code, 'open'); }
         const fd = realOpen(file, ...rest);
         fds.add(fd);
         return fd;
@@ -1884,7 +1889,7 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     const read = (file, ...rest) => {
       if (typeof file === 'number' && fds.has(file)) {
         reads += 1;
-        if (at === 'read' || (at === 'confirmation read' && reads > 1)) { refusals += 1; throw refused(code, 'read'); }
+        if (refusals === 0 && (at === 'read' || (at === 'confirmation read' && reads > 1))) { refusals += 1; throw refused(code, 'read'); }
       }
       return realRead(file, ...rest);
     };
@@ -1894,9 +1899,14 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     fs.statSync = stat;
     fs.readdirSync = list;
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
-    let outcome;
+    let outcome, refusedThen, then, counts, enteredLater = 0, later;
     try {
       outcome = await labGate(store, { entered: () => { entered += 1; } }).then(() => 'entered', (error) => error.code);
+      refusedThen = refusals;
+      counts = [opens, reads, refusals];
+      then = at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8');
+      // A separate call: the one refusal is spent.
+      later = await labGate(store, { entered: () => { enteredLater += 1; } }).then(() => 'entered', (error) => error.code);
     } finally {
       Object.defineProperty(process, 'platform', platform);
       fs.openSync = realOpen;
@@ -1907,10 +1917,10 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     // The confirmation cells are refused at the confirming read itself: the record's second open, or that open's
     // descriptor read — once.
     const confirming = at.startsWith('confirmation');
-    seen.push([`no lockHooks, refused at the ${at} (${code})`, outcome, entered, refusals > 0, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8'),
-      confirming ? [opens, reads, refusals] : null]);
-    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, true, at === 'listing' ? [] : '4194300',
-      confirming ? [2, at === 'confirmation' ? 1 : 2, 1] : null]);
+    seen.push([`no lockHooks, refused at the ${at} (${code})`, outcome, entered, refusedThen, then,
+      confirming ? counts : null, later, enteredLater]);
+    wanted.push([`no lockHooks, refused at the ${at} (${code})`, 'LOCKED', 0, 1, at === 'listing' ? [] : '4194300',
+      confirming ? [2, at === 'confirmation' ? 1 : 2, 1] : null, 'entered', 1]);
   }
   assert.deepEqual(seen.slice(-judgingCells.length), wanted.slice(-judgingCells.length));
   // With no lockHooks either, a step after the judging reads fails as itself, never LOCKED for being a Windows EPERM
@@ -1986,11 +1996,21 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
   const second = await labGate(store, { lockHooks: { platform: 'win32', beforeRmdir: () => { throw shared; } } })
     .then(() => 'entered', (error) => error);
   assert.deepEqual([first?.code, second === shared], ['LOCKED', true]);
-  // Inside the lock an EBUSY is the section's own failure: it leaves as it was, and the lock is released.
+  // Inside the lock an EBUSY is the section's own failure: it leaves as it was, and the lock is released — with lock
+  // hooks, and with none (production), Windows stood in.
   const free = createOwnedTempDir('lab-service');
   const failure = Object.assign(new Error('busy inside'), { code: 'EBUSY' });
   await assert.rejects(labGate(free, { lockHooks: { platform: 'win32' }, entered: () => { throw failure; } }), (error) => error === failure);
   assert.equal(fs.existsSync(training(free, 'drill.lock.d')), false);
+  const bare = createOwnedTempDir('lab-service');
+  const bareFailure = Object.assign(new Error('busy inside'), { code: 'EBUSY' });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  let bareOutcome;
+  try {
+    bareOutcome = await labGate(bare, { entered: () => { throw bareFailure; } }).then(() => 'entered', (error) => error);
+  } finally { Object.defineProperty(process, 'platform', platform); }
+  assert.deepEqual([bareOutcome === bareFailure, fs.existsSync(training(bare, 'drill.lock.d'))], [true, false], 'no lock hooks');
 });
 
 // #384: before the gate enters, an install step that fails — the drill lock's temporary directory cannot be made, or

@@ -1595,9 +1595,9 @@ test('#385: by default the cap is on the real monotonic clock: a wall clock set 
 // #385: the same, with no hooks at all, as production callers pass none: the cap needs no test seam to be in force, and
 // it is the budget asked for. The process's monotonic clock (`performance.now()`, the default) is driven from outside:
 // the first look at the lock's directory (`fs.statSync`) sets the wall clock back an hour and moves the monotonic clock
-// on by exactly the budget, or by less (one millisecond, or half of one on a clock read in fractions, as
+// on by exactly the budget, past it, or by less (one millisecond, or half of one on a clock read in fractions, as
 // `performance.now()` is). The engine's wait between rounds (`Atomics.wait`, its synchronous sleep) is seen from outside
-// and refused: at the budget the acquire ends without one, short of it it waits. Through each of the three waiting
+// and refused: at or past the budget the acquire ends without one, short of it it waits. Through each of the three waiting
 // wrappers. The time can also be spent during the sweep of dead temporary directories that comes before the first
 // round (its listing of the lock's parent, `fs.readdirSync`, moves the clocks instead). And with no options argument at
 // all — as the production callers of the synchronous wrappers call them — the budget is the default one. And when the
@@ -1612,6 +1612,10 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['the budget spent', 1_000_000, BUDGET_MS, ['LOCKED', 0]],
     ['one millisecond short of it', 1_000_000, BUDGET_MS - 1, ['waited', 1]],
     ['the budget spent, on a clock read in fractions', 1_000_000.75, BUDGET_MS, ['LOCKED', 0]],
+    // The clock past the budget, not at it (a monotonic reading that jumps over it): with options and with none.
+    ['the budget overshot by a millisecond', 1_000_000, BUDGET_MS + 1, ['LOCKED', 0]],
+    ['the budget overshot by half a millisecond, on a clock read in fractions', 1_000_000.75, BUDGET_MS + 0.5, ['LOCKED', 0]],
+    ['no options argument: the default budget overshot by a millisecond', 1_000_000, DEFAULT_BUDGET_MS + 1, ['LOCKED', 0], { options: false }],
     ['half a millisecond short of it, on a clock read in fractions', 1_000_000.75, BUDGET_MS - 0.5, ['waited', 1]],
     ['half a millisecond short of it, from a quarter of a millisecond', 1_000_000.25, BUDGET_MS - 0.5, ['waited', 1]],
     ['the budget spent during the sweep', 1_000_000, BUDGET_MS, ['LOCKED', 0], { at: 'sweep' }],
@@ -1633,17 +1637,19 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     // wait at once, with options and with none.
     ['the wall clock set forward, the budget not spent', 1_000_000, 0, ['LOCKED', 0], { forward: true }],
     ['no options argument: the wall clock set forward', 1_000_000, 0, ['LOCKED', 0], { forward: true, options: false }],
-    // The owner dies during the wait that reaches the cap, its record left (a dead pid): the round at the cap still
-    // judges and reclaims it, and enters — with options and with none.
+    // The owner dies during the wait that reaches the cap, its record left as it was (from the wait on, the liveness
+    // lookup of its pid, `process.kill(pid, 0)`, answers ESRCH, as for a process that has exited): the round at the cap
+    // still judges and reclaims it, and enters holding the lock — its section reads this process's own record — with
+    // options and with none.
     ['the owner dies in the wait that reaches the cap', 1_000_000, 0, ['entered', 1], { dies: true }],
     ['no options argument: the owner dies in the wait that reaches the default cap', 1_000_000, 0, ['entered', 1], { dies: true, options: false }],
   ];
-  // `args`: the options argument, or none at all.
+  // `args`: the options argument, or none at all. `section`: what the critical section does (it reads the lock's record).
   const entries = [
-    ['withNamedLock', NAME, (engine, root, args) => engine.withNamedLock(root, NAME, () => 'entered', ...args)],
+    ['withNamedLock', NAME, (engine, root, args, section) => engine.withNamedLock(root, NAME, section, ...args)],
     // withMutation saves the state its section returns: one with a version to count up.
-    ['withMutation', '.mutex', (engine, root, args) => engine.withMutation(root, () => ({ state: { stateVersion: 0 } }), ...args)],
-    ['runExclusive', '.mutex', (engine, root, args) => engine.runExclusive(root, () => 'entered', ...args)],
+    ['withMutation', '.mutex', (engine, root, args, section) => engine.withMutation(root, () => { section(); return { state: { stateVersion: 0 } }; }, ...args)],
+    ['runExclusive', '.mutex', (engine, root, args, section) => engine.runExclusive(root, section, ...args)],
   ];
   for (const [[entry, name, call], [label, start, spent, expected, { at = 'look', options = true, refused = null, forward = false, observer = true, dies = false } = {}]] of entries.flatMap((e) => rows.map((r) => [e, r]))) {
     await t.test(`${entry}: ${label}`, async (t) => {
@@ -1654,9 +1660,13 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
       fs.mkdirSync(dir);
       fs.writeFileSync(path.join(dir, 'pid'), String(sleeper.pid));
       const RealDate = Date, realNow = Date.now, realStat = fs.statSync, realReaddir = fs.readdirSync, realOpen = fs.openSync;
-      let back = 0, waits = 0, mono = start;
+      let back = 0, waits = 0, mono = start, dead = false;
       let refusal = null, thrown = null;
-      const told = [];
+      const told = [], inside = [];
+      const section = () => {
+        inside.push(fs.existsSync(path.join(dir, 'pid')) ? fs.readFileSync(path.join(dir, 'pid'), 'utf8') : null);
+        return 'entered';
+      };
       const spend = () => { if (back === 0) { back = forward ? -HOUR : HOUR; mono += spent; } };
       class SetBackDate extends RealDate {
         constructor(...args) { if (args.length === 0) super(realNow() - back); else super(...args); }
@@ -1685,19 +1695,25 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
         const wait = t.mock.method(Atomics, 'wait', function waitSeen() {
           waits += 1;
           if (!dies) throw new Error('waited');
-          fs.writeFileSync(path.join(dir, 'pid'), String(DEAD_PID));
+          dead = true;
           mono = start + (options ? BUDGET_MS : DEFAULT_BUDGET_MS);
           return 'timed-out';
+        });
+        const realKill = process.kill;
+        const liveness = t.mock.method(process, 'kill', function killSeen(pid, signal, ...rest) {
+          if (dead && Number(pid) === sleeper.pid && signal === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', errno: -3, syscall: 'kill' });
+          return realKill.call(this, pid, signal, ...rest);
         });
         const platform = Object.getOwnPropertyDescriptor(process, 'platform');
         if (refused) Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
         try {
           const passed = refused && observer ? [{ timeoutMs: BUDGET_MS, onUnjudged: (e) => { told.push(e); } }] : options ? [{ timeoutMs: BUDGET_MS }] : [];
           // The synchronous wrappers throw where they are called; each outcome is read the same way.
-          outcome = await Promise.resolve().then(() => call(engine, root, passed))
+          outcome = await Promise.resolve().then(() => call(engine, root, passed, section))
             .then(() => 'entered', (error) => { thrown = error; return error.code ?? error.message; });
         } finally {
           Object.defineProperty(process, 'platform', platform);
+          liveness.mock.restore();
           wait.mock.restore();
           clock.mock.restore();
           opened?.mock.restore();
@@ -1709,7 +1725,50 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
       const toldRight = refused && expected[0] === refused
         ? thrown === refusal && told.length === (observer ? 1 : 0) && (!observer || told[0] === refusal) : told.length === 0;
       const record = fs.existsSync(path.join(dir, 'pid')) ? fs.readFileSync(path.join(dir, 'pid'), 'utf8') : null;
-      assert.deepEqual([outcome, waits, back, toldRight, record], [...expected, forward ? -HOUR : HOUR, true, dies ? null : String(sleeper.pid)]);
+      // A section that ran held the lock: the record it read is this process's own.
+      assert.deepEqual([outcome, waits, back, toldRight, record, inside],
+        [...expected, forward ? -HOUR : HOUR, true, dies ? null : String(sleeper.pid), expected[0] === 'entered' ? [String(process.pid)] : []]);
+    });
+  }
+});
+
+// #385 (6), a stated cost of the cap (design §6): a lock directory with no pid file — one a release left empty (D4) reads
+// the same — is judged by its age on the wall clock (main's 6 s rule). Set back an hour, the clock makes one a minute
+// old look young again. The waiter does not wait that out: with no hooks it ends LOCKED at its monotonic cap
+// (`performance.now()`, moved by its wait), nothing removed; a later acquisition, the clock as it was, reads the age
+// again and takes the lock.
+test('#385: a lock with no pid file that a wall clock set back makes look young ends the wait at the cap; a later acquisition takes it', async (t) => {
+  const BUDGET_MS = 40;
+  for (const options of [true, false]) {
+    await t.test(options ? 'with options' : 'no options argument', async (t) => {
+      const budget = options ? BUDGET_MS : 3000; // engine/state.js MUTEX_TIMEOUT_MS
+      const root = createOwnedTempDir('holdem-mutex-young');
+      const dir = path.join(root, NAME);
+      fs.mkdirSync(dir);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(dir, old, old);
+      const RealDate = Date, realNow = Date.now;
+      class SetBackDate extends RealDate {
+        constructor(...args) { if (args.length === 0) super(realNow() - HOUR); else super(...args); }
+        static now() { return realNow() - HOUR; }
+      }
+      let mono = 1_000_000, waits = 0, outcome;
+      globalThis.Date = SetBackDate;
+      try {
+        const engine = await import(`${STATE_HREF}?young=${randomUUID()}`);
+        const clock = t.mock.method(performance, 'now', () => mono);
+        const wait = t.mock.method(Atomics, 'wait', () => { waits += 1; mono += budget; return 'timed-out'; });
+        try {
+          outcome = await engine.withNamedLock(root, NAME, () => 'entered', ...(options ? [{ timeoutMs: BUDGET_MS }] : []))
+            .then((value) => value, (error) => error.code ?? error.message);
+        } finally {
+          wait.mock.restore();
+          clock.mock.restore();
+        }
+      } finally { globalThis.Date = RealDate; }
+      const kept = fs.existsSync(dir) ? fs.readdirSync(dir) : null;
+      const later = await withNamedLock(root, NAME, () => 'entered', { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
+      assert.deepEqual([outcome, waits, kept, later, fs.existsSync(dir)], ['LOCKED', 1, [], 'entered', false]);
     });
   }
 });
@@ -2059,17 +2118,21 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
         [['failed LOCKED', looked, times === 1 ? ['pin refused', 'unpin'] : ['pin refused', 'pin refused'], []], times === 1 ? 0 : 1, String(DEAD_PID)]);
     });
   }
-  await t.test('with no hooks: an unpin refused once while the owner lets go', async () => {
-    const root = createOwnedTempDir('holdem-mutex-recheck');
-    deadLock(root);
-    const dir = path.join(root, NAME);
-    const backedOff = await attempt(root, true, { byProcessTable: 'running', bare: true, refusePin: { code: 'EPERM', times: 1 }, release: 'at the refusal' });
-    const left = listing(dir);
-    const later = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
-    if (!absent(dir)) fs.rmdirSync(dir);
-    assert.deepEqual([backedOff, left, later],
-      [['failed LOCKED', looked, ['pin refused', 'unpin'], ['unlink pid', 'rmdir ENOTEMPTY']], [], 'failed LOCKED']);
-  });
+  // The owner lets go at the unpin's refusal, for each refusal the unpin can meet: the cleanup's unpin then succeeds, and
+  // the reclaim still backs off — the empty directory left, a later waiter LOCKED.
+  for (const code of ['EBUSY', 'EPERM', 'EIO']) {
+    await t.test(`with no hooks: an unpin refused once (${code}) while the owner lets go`, async () => {
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      const dir = path.join(root, NAME);
+      const backedOff = await attempt(root, true, { byProcessTable: 'running', bare: true, refusePin: { code, times: 1 }, release: 'at the refusal' });
+      const left = listing(dir);
+      const later = await withNamedLock(root, NAME, ownPid(root), { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
+      if (!absent(dir)) fs.rmdirSync(dir);
+      assert.deepEqual([backedOff, left, later],
+        [['failed LOCKED', looked, ['pin refused', 'unpin'], ['unlink pid', 'rmdir ENOTEMPTY']], [], 'failed LOCKED']);
+    });
+  }
   // The rmdir after the unpin fails another way (EIO): that very error leaves, with no install attempt and no sweep,
   // the owner's lock as it was — as main's first rmdir throws it. A dead reclaimer's pin beside the owner's record stays.
   await t.test('its rmdir fails another way', async () => {
@@ -2294,12 +2357,14 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
   const LAST = 'the owner lets go during the look, its pid file pending to the last try of the bound';
   const PAST = 'the owner lets go during the look, its pid file pending past the bound';
   const OTHER = 'the path names another directory by its rmdir';
-  // Its last refused try a fraction of a millisecond short of the bound (1,999.75 ms), the next one clear: the helper is
-  // given main's whole 2,000 ms bound, so it tries again and the reclaim goes on.
+  // Its last refused try a fraction of a millisecond short of the bound (1,999.75 ms, and the largest clock reading below
+  // 2,000 ms), the next one clear: the helper is given main's whole 2,000 ms bound, so it tries again and the reclaim
+  // goes on.
   const FRACTION = 'the owner lets go during the look, its pid file pending to a try a fraction of a millisecond short of the bound';
-  for (const by of ['the owner lets go during the look', LAST, PAST, OTHER, FRACTION]) {
+  const BELOW = 'the owner lets go during the look, its pid file pending to a try at the largest clock reading below the bound';
+  for (const by of ['the owner lets go during the look', LAST, PAST, OTHER, FRACTION, BELOW]) {
     await t.test(by, async (t) => {
-      const clearsAt = by === LAST || by === FRACTION ? 102 : by === PAST ? Infinity : 2;
+      const clearsAt = by === LAST || by === FRACTION || by === BELOW ? 102 : by === PAST ? Infinity : 2;
       const root = createOwnedTempDir('holdem-mutex-recheck');
       deadLock(root);
       const dir = path.join(root, NAME), pidFile = path.join(dir, 'pid');
@@ -2330,9 +2395,9 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
       // The driven clock, for the acquire only.
       // Each wait asked for is kept: the retry interval stays main's 20 ms whatever the clock does.
       const clocks = [], asked = [];
-      if (by === LAST || by === PAST || by === FRACTION) {
+      if (by === LAST || by === PAST || by === FRACTION || by === BELOW) {
         let mono = 0;
-        const short = by === FRACTION ? 1999.75 : 1999;
+        const short = by === FRACTION ? 1999.75 : by === BELOW ? below(2000) : 1999;
         clocks.push(t.mock.method(performance, 'now', () => mono), t.mock.method(Atomics, 'wait', (...args) => {
           asked.push(args[3]);
           mono = mono < 1980 ? mono + 20 : mono < short ? short : mono + 1;
@@ -2354,7 +2419,7 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
       assert.deepEqual([outcome, rmdirs, seen.installs, left, kept], by === OTHER ? ['failed LOCKED', 1, 0, ['pid'], String(DEAD_PID)]
         : by === PAST ? ['failed LOCKED', 102, 0, ['pid'], String(DEAD_PID)]
           : [`entered ${process.pid}`, clearsAt, 1, null, null]);
-      if (by === LAST || by === PAST || by === FRACTION) assert.deepEqual([asked.length, [...new Set(asked)]], [101, [20]], 'the waits asked for');
+      if (by === LAST || by === PAST || by === FRACTION || by === BELOW) assert.deepEqual([asked.length, [...new Set(asked)]], [101, [20]], 'the waits asked for');
     });
   }
 });

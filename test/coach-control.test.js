@@ -274,8 +274,10 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
   // violation's EBUSY outside Windows (`process.platform` stood in as Linux and as Darwin around the cutoff). The
   // record is written once the cutoff's own preflight has taken and let go of the lock (while the live publishers are
   // terminated), so it is there when its read is refused.
-  for (const [code, errno, stood] of [['EIO', -5, null], ['EACCES', -13, null], ['EMFILE', -24, null], ['EBUSY', -16, 'linux'], ['EBUSY', -16, 'darwin']]) {
-    await t.test(`the product's check, its read failing ${code}${stood ? ` on ${stood}` : ''}`, async (t) => {
+  // An I/O error at the read itself (`syscall: 'read'`) as well as at the open.
+  for (const [code, errno, stood, syscall = 'open'] of [['EIO', -5, null], ['EIO', -5, null, 'read'], ['EACCES', -13, null], ['EMFILE', -24, null],
+    ['EBUSY', -16, 'linux'], ['EBUSY', -16, 'darwin']]) {
+    await t.test(`the product's check, its ${syscall} failing ${code}${stood ? ` on ${stood}` : ''}`, async (t) => {
       const { dir, owner, cc, clock, snapshotFile, statsFile } = setup();
       fs.writeFileSync(statsFile, JSON.stringify({ perPlayer: { user: { sample: 1, vpip: 0.4 } } }));
       await reserveAll(cc, { dir, owner, completed: 1, statsFile, snapshotFile });
@@ -285,7 +287,7 @@ test('#384: a lock holder check that throws aborts the cutoff as designed (FINAL
       t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
         if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
           present.push(fs.existsSync(pidFile));
-          throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, errno, syscall: 'open', path: file });
+          throw Object.assign(new Error(`${code}: refused, ${syscall} '${file}'`), { code, errno, syscall, path: file });
         }
         return realRead.call(this, file, ...rest);
       });
