@@ -788,6 +788,11 @@ function appTable(network, clock) {
       // While the table shows a decision whose last action was refused (any code: the retry is left to the
       // controller's reconciliation, but for GAME_PAUSED above) or whose answer the network lost, with
       // nothing sent since, the player sees that answer's notice.
+      // While the table shows no host decision, or one it has sent no action for, no notice is shown: the
+      // answers to actions for other decisions (a late STALE_DECISION, say) have nothing to report on it.
+      if (!posts.some((post) => post.decisionId === shownDecision)) {
+        assert.equal(this.notice().hidden, true, `the table sent no action for the decision it shows (${shownDecision ?? 'none'}): no notice is shown (${JSON.stringify(this.notice())})`);
+      }
       // While the table shows a decision whose action the relay accepted, with nothing sent since and no
       // later refusal of it, no notice is shown: an accepted action has no refusal to report.
       if (acceptedFor !== null && shownDecision === acceptedFor && !sending && refusal?.decisionId !== shownDecision) {

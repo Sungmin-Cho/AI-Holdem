@@ -808,6 +808,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m229 the same while the connected table reconciles the view with no host decision (path 3's named cases whose
 //       retry is answered late); m233 the controller shows a GAME_PAUSED notice on an accepted action in hand 2
 //       (test/lobby-engine-fault.test.js, no notice while the shown decision's action is accepted)
+//   m234 the controller shows a late STALE_DECISION's notice on the view with no host decision (test/lobby-engine-fault
+//       .test.js, no notice while the table shows a decision it sent no action for, or none)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
