@@ -775,52 +775,88 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
 });
 
 // #384, #385: the same at the monotonic cap — the wall clock set back an hour at the first refused read, so the wall
-// deadline is never reached and the cap ends the wait. A lock with no pid file whose listing of its reclaim names
-// (`fs.readdirSync` of the lock's directory, `scandir`) is refused at every round; no hooks, Windows stood in; a zero
-// budget (one round, the real monotonic clock) and a 300 ms one (`performance.now()` moved only by the engine's waits,
-// `Atomics.wait`). Through each of the three waiting wrappers: that very object thrown, and told to `onUnjudged` once.
-test('#384: with no hooks, a listing refused to the monotonic cap under a wall clock set back is thrown and told once, as that very object', async (t) => {
+// deadline is never reached and the cap ends the wait. No hooks, Windows stood in; a zero budget (one round, the real
+// monotonic clock) and a 300 ms one (`performance.now()` moved only by the engine's waits, `Atomics.wait`). The judging
+// read refused at every round: a lock with no pid file, whose listing of its reclaim names (`fs.readdirSync` of the
+// lock's directory, `scandir`) is refused; the first look at the lock's directory (`fs.statSync`, `stat`); the dead
+// owner's pid file read through its descriptor (`fs.readFileSync` of the descriptor, `read`); and the read confirming
+// the owner dead (that file's descriptor reads after the first, which proved it dead). Through each of the three
+// waiting wrappers: that very object thrown, and told to `onUnjudged` once. Each refusal is its own object, and the
+// monotonic reading at each is recorded: the one thrown is the last round's, and that round is the first at or past the
+// cap (the round before it below the cap).
+test('#384: with no hooks, a judging read refused to the monotonic cap under a wall clock set back is thrown and told once, as that very object', async (t) => {
   const HOUR = 3_600_000;
   const entries = [
     ['withNamedLock', NAME, (root, options) => withNamedLock(root, NAME, () => 'entered', options)],
     ['withMutation', '.mutex', (root, options) => withMutation(root, () => 'entered', options)],
     ['runExclusive', '.mutex', (root, options) => runExclusive(root, () => 'entered', options)],
   ];
+  const stages = [['listing', 'scandir'], ['look', 'stat'], ['read', 'read'], ['confirmation read', 'read']];
   for (const [entry, name, call] of entries) {
-    for (const code of ['EBUSY', 'EPERM']) {
-      for (const budget of [0, 300]) {
-        await t.test(`${entry}: ${code}, a budget of ${budget} ms`, async (t) => {
-          const root = createOwnedTempDir('holdem-mutex-unjudged');
-          const lockDir = path.join(root, name);
-          fs.mkdirSync(lockDir);
-          const refusal = Object.assign(new Error(`${code}: refused`), { code, syscall: 'scandir' });
-          const realList = fs.readdirSync, realNow = Date.now;
-          let refused = 0, setBack = false, mono = 1_000_000, waits = 0;
-          t.mock.method(fs, 'readdirSync', function listSeen(file, ...rest) {
-            if (typeof file === 'string' && path.resolve(file) === path.resolve(lockDir)) {
+    for (const [at, syscall] of stages) {
+      for (const code of ['EBUSY', 'EPERM']) {
+        for (const budget of [0, 300]) {
+          await t.test(`${entry}: at its ${at}, ${code}, a budget of ${budget} ms`, async (t) => {
+            const root = createOwnedTempDir('holdem-mutex-unjudged');
+            const lockDir = path.join(root, name);
+            if (at === 'listing') fs.mkdirSync(lockDir);
+            else deadLock(root, name);
+            const pidFile = path.join(lockDir, 'pid');
+            const START = 1_000_000;
+            const realList = fs.readdirSync, realStat = fs.statSync, realOpen = fs.openSync, realRead = fs.readFileSync, realNow = Date.now;
+            let refused = 0, reads = 0, setBack = false, mono = START, waits = 0, refusal = null;
+            const refusedAt = [], fds = new Set();
+            const refuse = () => {
               refused += 1;
               setBack = true;
+              refusedAt.push(mono);
+              refusal = Object.assign(new Error(`${code}: refused (${refused})`), { code, syscall });
               throw refusal;
+            };
+            const isLockDir = (file) => typeof file === 'string' && path.resolve(file) === path.resolve(lockDir);
+            t.mock.method(fs, 'readdirSync', function listSeen(file, ...rest) {
+              if (at === 'listing' && isLockDir(file)) refuse();
+              return realList.call(this, file, ...rest);
+            });
+            t.mock.method(fs, 'statSync', function statSeen(file, ...rest) {
+              if (at === 'look' && isLockDir(file)) refuse();
+              return realStat.call(this, file, ...rest);
+            });
+            t.mock.method(fs, 'openSync', function openSeen(file, ...rest) {
+              const fd = realOpen.call(this, file, ...rest);
+              if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) fds.add(fd);
+              return fd;
+            });
+            t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
+              if (typeof file === 'number' && fds.has(file)) {
+                reads += 1;
+                if (at === 'read' || (at === 'confirmation read' && reads > 1)) refuse();
+              }
+              return realRead.call(this, file, ...rest);
+            });
+            t.mock.method(Date, 'now', () => realNow() - (setBack ? HOUR : 0));
+            if (budget > 0) {
+              t.mock.method(performance, 'now', () => mono);
+              t.mock.method(Atomics, 'wait', (array, index, value, ms) => { waits += 1; mono += ms; return 'timed-out'; });
             }
-            return realList.call(this, file, ...rest);
+            const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+            Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+            const told = [];
+            let error;
+            try {
+              error = await Promise.resolve().then(() => call(root, { timeoutMs: budget, onUnjudged: (e) => { told.push(e); } }))
+                .then(() => null, (e) => e);
+            } finally { Object.defineProperty(process, 'platform', platform); }
+            t.mock.restoreAll();
+            // The rounds' monotonic readings: the last at or past the cap, the one before it below.
+            const rounds = [...new Set(refusedAt)];
+            const ended = budget === 0 ? rounds.length === 1 : rounds.at(-1) >= START + budget && rounds.at(-2) < START + budget;
+            assert.deepEqual([error === refusal, told.length, told[0] === refusal, budget === 0 ? refused >= 1 : rounds.length > 1, budget === 0 ? waits === 0 : waits > 0, ended,
+              at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8')],
+            [true, 1, true, true, true, true, at === 'listing' ? [] : String(DEAD_PID)],
+            `${error?.code} told ${told.length}, refused ${refused}, waits ${waits}, rounds ${rounds.map((r) => r - START).join(',')}`);
           });
-          t.mock.method(Date, 'now', () => realNow() - (setBack ? HOUR : 0));
-          if (budget > 0) {
-            t.mock.method(performance, 'now', () => mono);
-            t.mock.method(Atomics, 'wait', (array, index, value, ms) => { waits += 1; mono += ms; return 'timed-out'; });
-          }
-          const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-          Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
-          const told = [];
-          let error;
-          try {
-            error = await Promise.resolve().then(() => call(root, { timeoutMs: budget, onUnjudged: (e) => { told.push(e); } }))
-              .then(() => null, (e) => e);
-          } finally { Object.defineProperty(process, 'platform', platform); }
-          t.mock.restoreAll();
-          assert.deepEqual([error === refusal, told.length, told[0] === refusal, budget === 0 ? refused === 1 : refused > 1, budget === 0 ? waits === 0 : waits > 0, fs.readdirSync(lockDir)],
-            [true, 1, true, true, true, []], `${error?.code} told ${told.length}, refused ${refused}, waits ${waits}`);
-        });
+        }
       }
     }
   }
@@ -2288,6 +2324,18 @@ test('#385: a reclaim whose pinned owner\'s pid is alive at the re-check never u
     assert.deepEqual([outcome, lastError === refusal, listing(dir), record(dir)],
       [['failed EIO', [[DEAD_PID, true, 3]], ['unpin', 'rmdir EIO'], []], true, ['pid', `pid.reclaim.${DEAD_RECLAIMER}.0badc0de`], String(DEAD_PID)]);
   });
+  // The rmdir after the unpin answers EEXIST, as some file systems say "not empty": the helper reads it as not empty —
+  // LOCKED this round, one removal attempt, no install, the owner's record as it was. With hooks, and with none.
+  for (const bare of [false, true]) {
+    await t.test(`its rmdir answers EEXIST${bare ? ', with no hooks' : ''}`, async () => {
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      const dir = path.join(root, NAME);
+      const refusal = coded('EEXIST');
+      const outcome = await attempt(root, true, bare ? { rmdirRefusal: refusal, byProcessTable: 'running', bare: true } : { rmdirRefusal: refusal });
+      assert.deepEqual([outcome, listing(dir), record(dir)], [['failed LOCKED', looked, ['unpin', 'rmdir EEXIST'], []], ['pid'], String(DEAD_PID)]);
+    });
+  }
   // Or another reclaimer finds the owner dead after all, and takes the lock as main does.
   await t.test('another reclaimer finds the owner dead after all', async () => {
     const root = createOwnedTempDir('holdem-mutex-recheck');
