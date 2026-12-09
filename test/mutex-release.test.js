@@ -682,6 +682,45 @@ test('#368: only a Windows sharing violation or pending deletion is judged again
   }
 });
 
+// #384: the same with no hooks at all, as production callers pass none: on Windows (stood in) the judging open of a
+// dead owner's pid file refused another way (`EACCES`, `EIO`) at `fs.openSync` is thrown at once as that very object —
+// one open, no wait (`Atomics.wait` observed), the pid file kept — through each waiting wrapper.
+test('#384: with no hooks, a judging open refused another way on Windows is thrown at once as that very object', async (t) => {
+  const entries = [
+    ['withNamedLock', NAME, (root, options) => withNamedLock(root, NAME, () => 'entered', options)],
+    ['withMutation', '.mutex', (root, options) => withMutation(root, () => 'entered', options)],
+    ['runExclusive', '.mutex', (root, options) => runExclusive(root, () => 'entered', options)],
+  ];
+  for (const [entry, name, call] of entries) {
+    for (const code of ['EACCES', 'EIO']) {
+      await t.test(`${entry}: ${code}`, async (t) => {
+        const root = createOwnedTempDir('holdem-mutex-read-refused');
+        deadLock(root, name);
+        const pidFile = path.join(root, name, 'pid');
+        let opens = 0, waits = 0, refusal = null;
+        const realOpen = fs.openSync;
+        t.mock.method(fs, 'openSync', function openSeen(file, ...rest) {
+          if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
+            opens += 1;
+            refusal = Object.assign(new Error(`${code}: refused, open '${file}'`), { code, syscall: 'open', path: file });
+            throw refusal;
+          }
+          return realOpen.call(this, file, ...rest);
+        });
+        t.mock.method(Atomics, 'wait', () => { waits += 1; return 'timed-out'; });
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+        Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+        let error;
+        try {
+          error = await Promise.resolve().then(() => call(root, { timeoutMs: 3000 })).then(() => null, (e) => e);
+        } finally { Object.defineProperty(process, 'platform', platform); }
+        t.mock.restoreAll();
+        assert.deepEqual([error === refusal && refusal !== null, error?.code, opens, waits, fs.readFileSync(pidFile, 'utf8')], [true, code, 1, 0, String(DEAD_PID)]);
+      });
+    }
+  }
+});
+
 test('#368: a reclaim step refused by a sharing violation is still thrown at once, never retried as a refused read', async () => {
   const root = createOwnedTempDir('holdem-mutex-read-refused');
   deadLock(root);
@@ -1775,6 +1814,7 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     ['the pid file refused (EBUSY), the budget spent', 1_000_000, BUDGET_MS, ['EBUSY', 0], { refused: 'EBUSY' }],
     ['the pid file refused (EPERM), the budget spent', 1_000_000, BUDGET_MS, ['EPERM', 0], { refused: 'EPERM' }],
     ['the pid file refused (EBUSY), one millisecond short of the budget', 1_000_000, BUDGET_MS - 1, ['waited', 1], { refused: 'EBUSY' }],
+    ['the pid file refused (EPERM), one millisecond short of the budget', 1_000_000, BUDGET_MS - 1, ['waited', 1], { refused: 'EPERM' }],
     // The same with no observer passed, as an ordinary caller passes none: the refusal itself, at once.
     ['the pid file refused (EBUSY), the budget spent, no observer', 1_000_000, BUDGET_MS, ['EBUSY', 0], { refused: 'EBUSY', observer: false }],
     ['the pid file refused (EPERM), the budget spent, no observer', 1_000_000, BUDGET_MS, ['EPERM', 0], { refused: 'EPERM', observer: false }],
@@ -2700,48 +2740,56 @@ test('#385: on Windows a reclaim that found the owner alive throws its rmdir\'s 
 });
 
 // #385 (2b), boundary D: on Windows the alive branch's rmdir that meets the owner's pid file pending deletion
-// (`ENOTEMPTY`, the name answering `EPERM`) waits for it only while the identity check before each retry sees the
-// directory it judged. Another directory that takes the path during the wait — an empty one, which a retried rmdir
+// (`ENOTEMPTY`, or `EEXIST`; the name answering `EPERM`) waits for it only while the identity check before each retry
+// sees the directory it judged. Another directory that takes the path during the wait — an empty one, which a retried rmdir
 // would remove — ends the wait: `LOCKED`, one rmdir of the path, nothing installed, the other directory left as it is
 // and the owner's as it was. No hooks at all, as production callers pass none (`watchProduction`; the platform is
 // Windows, stood in for).
 test('#385: on Windows a reclaim that found the owner alive and waits on its pending pid file is LOCKED when another directory takes the path during the wait', async (t) => {
-  const root = createOwnedTempDir('holdem-mutex-recheck');
-  deadLock(root);
-  const dir = path.join(root, NAME), pidFile = path.join(dir, 'pid');
-  let pending = false, replaced = false, rmdirs = 0;
-  // The owner lets go during the look: its pid file is deleted but stays, pending, behind another program.
-  const seen = watchProduction(t, dir, { onAlive: () => { pending = true; } });
-  const realLstat = fs.lstatSync, realRmdir = fs.rmdirSync;
-  t.mock.method(fs, 'lstatSync', function lstatSeen(file, ...rest) {
-    if (pending && !replaced && path.resolve(String(file)) === path.resolve(pidFile)) throw Object.assign(new Error('EPERM: pending deletion'), { code: 'EPERM' });
-    return realLstat.call(this, file, ...rest);
-  });
-  t.mock.method(fs, 'rmdirSync', function rmdirSeen(file, ...rest) {
-    if (seen.linked && path.resolve(String(file)) === path.resolve(dir)) rmdirs += 1;
-    return realRmdir.call(this, file, ...rest);
-  });
-  // The wait between tries: an empty directory takes the path.
-  const wait = t.mock.method(Atomics, 'wait', () => {
-    if (pending && !replaced) {
-      replaced = true;
-      fs.renameSync(dir, `${dir}.first`);
-      fs.mkdirSync(dir);
-    }
-    return 'timed-out';
-  });
-  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
-  let outcome;
-  try {
-    outcome = await withNamedLock(root, NAME, () => 'entered', { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
-  } finally {
-    Object.defineProperty(process, 'platform', platform);
-    wait.mock.restore();
+  // The first rmdir meets the pending pid file as `ENOTEMPTY`, or as `EEXIST` (as some file systems spell it).
+  for (const answer of ['ENOTEMPTY', 'EEXIST']) {
+    await t.test(answer, async (t) => {
+      const root = createOwnedTempDir('holdem-mutex-recheck');
+      deadLock(root);
+      const dir = path.join(root, NAME), pidFile = path.join(dir, 'pid');
+      let pending = false, replaced = false, rmdirs = 0;
+      // The owner lets go during the look: its pid file is deleted but stays, pending, behind another program.
+      const seen = watchProduction(t, dir, { onAlive: () => { pending = true; } });
+      const realLstat = fs.lstatSync, realRmdir = fs.rmdirSync;
+      t.mock.method(fs, 'lstatSync', function lstatSeen(file, ...rest) {
+        if (pending && !replaced && path.resolve(String(file)) === path.resolve(pidFile)) throw Object.assign(new Error('EPERM: pending deletion'), { code: 'EPERM' });
+        return realLstat.call(this, file, ...rest);
+      });
+      t.mock.method(fs, 'rmdirSync', function rmdirSeen(file, ...rest) {
+        if (seen.linked && path.resolve(String(file)) === path.resolve(dir)) {
+          rmdirs += 1;
+          if (answer === 'EEXIST' && pending && !replaced) throw Object.assign(new Error('EEXIST: directory not empty'), { code: 'EEXIST', syscall: 'rmdir' });
+        }
+        return realRmdir.call(this, file, ...rest);
+      });
+      // The wait between tries: an empty directory takes the path.
+      const wait = t.mock.method(Atomics, 'wait', () => {
+        if (pending && !replaced) {
+          replaced = true;
+          fs.renameSync(dir, `${dir}.first`);
+          fs.mkdirSync(dir);
+        }
+        return 'timed-out';
+      });
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      let outcome;
+      try {
+        outcome = await withNamedLock(root, NAME, () => 'entered', { timeoutMs: 0 }).catch((error) => `failed ${error.code}`);
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+        wait.mock.restore();
+      }
+      assert.deepEqual([outcome, replaced, rmdirs, seen.installs, fs.existsSync(dir) ? fs.readdirSync(dir) : null,
+        fs.readdirSync(`${dir}.first`), fs.readFileSync(path.join(`${dir}.first`, 'pid'), 'utf8')],
+      ['failed LOCKED', true, 1, 0, [], ['pid'], String(DEAD_PID)]);
+    });
   }
-  assert.deepEqual([outcome, replaced, rmdirs, seen.installs, fs.existsSync(dir) ? fs.readdirSync(dir) : null,
-    fs.readdirSync(`${dir}.first`), fs.readFileSync(path.join(`${dir}.first`, 'pid'), 'utf8')],
-  ['failed LOCKED', true, 1, 0, [], ['pid'], String(DEAD_PID)]);
 });
 
 // #385 (2b): the alive branch's rmdir meets a path already gone — the owner let go and another waiter removed the

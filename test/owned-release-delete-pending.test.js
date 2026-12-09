@@ -177,6 +177,15 @@ test('#265 A: removeDeletedLockDir waits only for deleted lock names, and only o
     r = decide(script);
     assert.equal(r.result, false); assert.equal(r.slept, 0, JSON.stringify(r.calls));
   }
+  // Each name is looked at by its own path: with two names, one gone (ENOENT) and the other readable (a live owner's
+  // pid, a live reclaimer's pin), in either order, the readable one ends it at once — one rmdir, no wait, each name
+  // looked at once.
+  const enoent = () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); };
+  for (const [names, gone] of [[['pid', aside], 'pid'], [[aside, 'pid'], aside]]) {
+    r = decide({ rmdir: () => 'ENOTEMPTY', readdir: () => names, lstat: (file) => (path.basename(file) === gone ? enoent() : {}) });
+    assert.deepEqual([r.result, r.slept, r.calls.filter((call) => call === 'rmdir').length, r.calls.filter((call) => call.startsWith('lstat'))],
+      [false, 0, 1, names.map((name) => `lstat ${name}`)], names.join(','));
+  }
   // A name that answered EPERM and then reads again (an ACL refusal, a live reclaimer's aside):
   // the wait ends, and nothing but rmdir was ever attempted.
   let asideReads = 0;
@@ -1546,6 +1555,8 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   const { checkParents } = await service();
   assert.equal(typeof checkParents, 'function', 'tools/study-service.js exports checkParents');
   const refused = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EBUSY' });
+  // A completed read in the whole shape `readLock` gives: `evidence`, and `exact`, the identity of the directory it read.
+  const full = (fields) => ({ ...PARENT, evidence: null, exact: fields.stat ?? PARENT.stat, ...fields });
   const cases = [
     // [label, read, counted alive, still registered]
     ['refused', () => { throw refused; }, false, true],
@@ -1553,18 +1564,18 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
     ['refused, access denied', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EACCES' }); }, false, true],
     // A read that throws without a file-system code (the lock directory's identity disagreeing) observes nothing too.
     ['refused without an fs code', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }); }, false, true],
-    ['alive', () => ({ ...PARENT, status: 'alive' }), true, true],
-    ['start time not proved', () => ({ ...PARENT, status: 'unknown' }), false, false],
+    ['alive', () => full({ status: 'alive' }), true, true],
+    ['start time not proved', () => full({ status: 'unknown' }), false, false],
     ['no pid file', () => ({ status: 'unknown', stat: PARENT.stat, exact: PARENT.stat }), false, false],
-    ['dead', () => ({ ...PARENT, status: 'dead' }), false, false],
+    ['dead', () => full({ status: 'dead' }), false, false],
     ['no lock', () => null, false, false],
-    ['another pid', () => ({ ...PARENT, pid: 4243, status: 'alive' }), false, false],
-    ['another directory', () => ({ ...PARENT, stat: { dev: 1n, ino: 8n }, status: 'alive' }), false, false],
-    ['another pid file', () => ({ ...PARENT, pidStat: { dev: 1n, ino: 9n }, status: 'alive' }), false, false],
+    ['another pid', () => full({ pid: 4243, status: 'alive' }), false, false],
+    ['another directory', () => full({ stat: { dev: 1n, ino: 8n }, status: 'alive' }), false, false],
+    ['another pid file', () => full({ pidStat: { dev: 1n, ino: 9n }, status: 'alive' }), false, false],
     // The same inode numbers on another device: another directory, another pid file.
-    ['another device, the directory\'s inode number the same', () => ({ ...PARENT, stat: { dev: 2n, ino: 2n }, status: 'alive' }), false, false],
-    ['another device, the pid file\'s inode number the same', () => ({ ...PARENT, pidStat: { dev: 2n, ino: 3n }, status: 'alive' }), false, false],
-    ['another start time', () => ({ ...PARENT, startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', status: 'alive' }), false, false],
+    ['another device, the directory\'s inode number the same', () => full({ stat: { dev: 2n, ino: 2n }, status: 'alive' }), false, false],
+    ['another device, the pid file\'s inode number the same', () => full({ pidStat: { dev: 2n, ino: 3n }, status: 'alive' }), false, false],
+    ['another start time', () => full({ startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', status: 'alive' }), false, false],
   ];
   // A checkpoint without the test option says nothing on its stderr, whatever its reads met.
   const written = [];
@@ -1572,9 +1583,10 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   process.stderr.write = function captured(chunk) { written.push(String(chunk)); return true; };
   let seen;
   try {
-    // Each case against a registration as a fixture holds it and as the child stores it (`status: 'alive'`, keyed
-    // `pid:startTime` as the attach handler keys it — the key a completed read of the same owner names too).
-    const shapes = [['fixture', PARENT, '4242:x'], ['stored', { ...PARENT, status: 'alive' }, `${PARENT.pid}:${PARENT.startTime}`]];
+    // Each case against a registration as a fixture holds it and as the child stores it (the whole shape `readLock`
+    // gives: `evidence`, `exact` and `status: 'alive'` too; keyed `pid:startTime` as the attach handler keys it — the
+    // key a completed read of the same owner names too).
+    const shapes = [['fixture', PARENT, '4242:x'], ['stored', { ...PARENT, evidence: null, exact: PARENT.stat, status: 'alive' }, `${PARENT.pid}:${PARENT.startTime}`]];
     seen = cases.flatMap(([label, read]) => shapes.map(([shape, entry, key]) => {
       const parents = new Map([[key, entry]]);
       return [`${label} (${shape})`, checkParents(parents, read), parents.has(key)];
@@ -1586,7 +1598,7 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   // that throws does not count it alive either, and keeps it.
   for (const fsCode of ['EBUSY', 'EPERM', 'EACCES', undefined]) {
     const key = `${PARENT.pid}:${PARENT.startTime}`;
-    const stored = new Map([[key, { ...PARENT, status: 'alive' }]]);
+    const stored = new Map([[key, { ...PARENT, evidence: null, exact: PARENT.stat, status: 'alive' }]]);
     const thrown = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', ...(fsCode && { fsCode }) });
     assert.deepEqual([checkParents(stored, () => { throw thrown; }), stored.has(key)], [false, true], `a stored registration, ${fsCode ?? 'no fsCode'}`);
   }
@@ -2311,6 +2323,9 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     await attach({ answer: once(json(200, { ok: true, code: 'PARENT_IDENTITY_MISMATCH' })), reads: true }),
     await attach({ answer: once(json(202, { ok: true })), detail: [/ status=202 code=none$/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })) }),
+    // The same with `ok: true`, and with no `ok` at all: the mismatch all the same.
+    await attach({ answer: once(json(409, { ok: true, code: 'PARENT_IDENTITY_MISMATCH' })) }),
+    await attach({ answer: once(json(409, { code: 'PARENT_IDENTITY_MISMATCH' })) }),
     await attach({ answer: once(() => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))) }),
     await attach({ answer: once(json(503)) }),
     await attach({ answer: once(json(200, null)), detail: [/ status=200 code=none$/] }),
@@ -2353,6 +2368,9 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       throw wrappedLoss();
     }), detail: [/fetch failed/] }),
     await attach({ answer: once(() => { fs.renameSync(record, moved); return json(200, { ok: true })(); }) }),
+    // After a 200, the parent's whole lock released (its directory gone too): the client's own check reads no lock, a
+    // mismatch.
+    await attach({ answer: once(() => { fs.renameSync(parent.dir, movedLock); return json(200, { ok: true })(); }) }),
     // After a 200, another live process holds the lock in the parent's place: the client's own check finds it, a mismatch.
     await attach({ answer: once(async () => {
       fs.renameSync(parent.dir, movedLock);
@@ -2386,7 +2404,9 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     // 200 `{ ok: true }` with the mismatch code: attached.
     ['attached', 1, true, 1],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
-    // The explicit mismatch.
+    // The explicit mismatch, with `ok: false`, with `ok: true` and with no `ok`.
+    ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
+    ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
     ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
@@ -2417,6 +2437,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     // The record is gone, so the check after the 200 finds nothing to open.
     ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
+    // The whole lock released after the 200: no lock, nothing to open, a mismatch.
+    ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
     // Another live owner after the 200: its record read once, a mismatch.
     ['PARENT_IDENTITY_MISMATCH', true, 1, 1, true],
     ['attached', 2, true, 'fail,open'],
@@ -2424,6 +2446,32 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
   ]);
+  // The attach's deadline passes after a lost request, once the read of the parent again has proved the same live
+  // parent (main's rule would send it again): no request is sent past the deadline — one request, the record read once
+  // after it, the attach ending a study failure. The platform clock the client reads (`platformNow`) is driven: an hour
+  // on from the attach loop's first reading after that read again (the frame that reads the clock is `attachParent`'s
+  // own, not the read's), so the read again itself runs on the clock as it was.
+  {
+    const HOUR = 3_600_000;
+    const watch = watchParentRecord(storeDir, { answer: once(() => Promise.reject(new TypeError('fetch failed'))) });
+    const real = () => performance.now();
+    let jumped = false;
+    const byAttachLoop = () => {
+      const frames = String(new Error().stack).split('\n');
+      const at = frames.findIndex((frame) => /\bplatformNow\b/.test(frame));
+      return at >= 0 && /^\s*at attachParent \(/.test(frames[at + 1] ?? '');
+    };
+    const now = () => {
+      if (!jumped && watch.afterPost() > 0 && byAttachLoop()) jumped = true;
+      return real() + (jumped ? HOUR : 0);
+    };
+    let expired;
+    try {
+      expired = await withPlatformDeadline(real() + 10 * HOUR, () => api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime }, existingOnly: true }), { now })
+        .then(() => ['attached', watch.posts], (error) => [error.code, watch.posts, watch.afterPost(), watch.atPost > 0]);
+    } finally { watch.restore(); putBack(); }
+    assert.deepEqual([jumped, expired], [true, ['STUDY_DESCRIPTOR_CORRUPT', 1, 1, true]], 'the deadline passed after the read again');
+  }
   // The same pid read again as another live process — another start time, as a reused pid reads: macOS, where a start
   // time is fixed at fork and a different one proves another process. After the lost request (or the 200) the parent's record is
   // rewritten with another start time, and `ps` (the client's start time lookup, `execFileSync`) is stood in to answer
@@ -2703,6 +2751,21 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
         assert.deepEqual([outcome === first, outcome?.code, outcome?.fsCode, reads], [true, 'STUDY_DESCRIPTOR_CORRUPT', fsCode, 2], `${fsCode} ${end} ${given ? 'given' : 'default'}`);
       }
     }
+  }
+  // Two refusals deferred in turn, of different codes, before the read again that spends the budget: the later refusal
+  // is the one thrown, that very object with its own code (`EBUSY` then `EPERM`, and `EPERM` then `EBUSY`).
+  const eperm = () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' });
+  for (const [makes, lastCode] of [[[busy, eperm], 'EPERM'], [[eperm, busy], 'EBUSY']]) {
+    let at = 0, reads = 0;
+    const refusals = [];
+    const outcome = await withPlatformDeadline(10_000, () => readSettled(() => {
+      reads += 1;
+      if (reads <= 2) { refusals.push(makes[reads - 1]()); throw refusals.at(-1); }
+      at = 500;
+      platformTimeout(1);
+      return 'late';
+    }, 400, { platform: 'win32' }), { now: () => at }).then((value) => value, (error) => error);
+    assert.deepEqual([outcome === refusals[1], outcome?.code, outcome?.fsCode, reads], [true, 'STUDY_DESCRIPTOR_CORRUPT', lastCode, 3], `then ${lastCode}`);
   }
   // Elsewhere either code fails at once, read once: with the platform passed, and with no third argument at all, as the
   // client's own calls make it (`process.platform` stood in as Linux and as Darwin around the call).
