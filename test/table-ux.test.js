@@ -672,6 +672,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       it) (the sweep)
 //   m100 app.js's hint-clear handler drops the stream's boot and marks the table disconnected on an
 //       epoch shaped like the relay's, a SHA-256 hex (test/lobby-engine-fault.test.js)
+//   m101 reconcile releases a request for a decision the snapshot no longer holds only on a status whose
+//       gate flag is not `paused: null` (test/lobby-engine-fault.test.js)
+//   m102 app.js's onopen returns, after a reconnect's snapshot read, on a view that is an object of the
+//       table's realm (test/lobby-engine-fault.test.js)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

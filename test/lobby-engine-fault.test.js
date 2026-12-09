@@ -457,7 +457,10 @@ function appTable(network, { now }) {
     appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, authToken: () => 'token-383',
     transportFetch: async (endpoint, options = {}) => {
       if (endpoint === 'action') posts.push(JSON.parse(options.body));
-      return network(endpoint, options, serve);
+      // A browser's response.json() builds the body's objects in the table's own realm: parse the
+      // relay's answer there, rather than hand app.js the harness's objects.
+      const response = await network(endpoint, options, serve);
+      return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
     eventStream: (endpoint, options) => (es = scripts.eventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
     recoverFinalSnapshot: async () => null, goToLogin: noop, HOST_TOKEN_KEY: 'holdem-host-token',
@@ -484,6 +487,8 @@ function appTable(network, { now }) {
     amountText: (value) => String(value), paintDecisionAid: noop, syncAmountUnit: noop, adoptDecision: noop, setBtnLabel: noop,
     bbRaiseTo: () => null, POSTFLOP_PRESETS: new Set(), syncRaisePanel: noop, syncStepper: noop,
   });
+  // The table realm's own JSON, which builds the objects a browser's response.json() would.
+  const tableJSON = vm.runInContext('JSON', context);
   scripts.app.runInContext(context);
   assert.ok(es, 'app.js opens the event stream');
   assert.equal(listeners.length, 1, 'app.js adds one click listener to the retry button');
@@ -754,7 +759,7 @@ async function lostFold() {
   const clock = fakeClock();
   const relay = { mode: 'up', held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, applyAfterStatus: false, hold: null, failNextRead: false,
     streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, holdDetachedReads: false, heldReads: [],
-    gateOpening: false, nullReads: 0 };
+    gateOpening: 0, nullReads: 0 };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
@@ -802,8 +807,12 @@ async function lostFold() {
       if (relay.applyAfterStatus) { relay.applyAfterStatus = false; relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); relay.mode = '503'; }
       // A read that crosses the gate's opening: the relay opened the control file just before the loop
       // replaced it, so the file it reads has no link left (tools/session-control.js:19-20) and
-      // readActionGatePaused answers null (:40-46). The gate is open from then.
-      if (relay.gateOpening) { relay.gateOpening = false; relay.paused = false; relay.nullReads += 1; return reply(200, { ...status, paused: null }); }
+      // readActionGatePaused answers null (:40-46). The gate is open from then. `gateOpening` counts
+      // the status reads up to that one: the reconcile that the applied fold's frame starts reads the
+      // status twice, first inside app.js's getSnapshot for the hint (app.js:2356), then the controller's
+      // own (action-controller.js:105), and the null goes to the controller's, the first answering
+      // before the rename with the gate still closed.
+      if (relay.gateOpening && --relay.gateOpening === 0) { relay.paused = false; relay.nullReads += 1; return reply(200, { ...status, paused: null }); }
       return reply(200, status);
     }
     throw new Error(`unexpected request ${endpoint}`);
@@ -1063,7 +1072,7 @@ async function pathThree(order) {
     assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, disabled: app.controller.state.disabled },
       { phase: 'delivered', canRetry: false, disabled: true }, 'the delivered fold shuts input with no retry');
     const across = order.endsWith('across its read');
-    relay.gateOpening = across;
+    relay.gateOpening = across ? 2 : 0;
     applied(); await app.settled();
     assert.deepEqual({ decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, canRetry: app.controller.state.canRetry,
       requestId: app.controller.state.requestId, connected: app.connected(), nullReads: relay.nullReads },

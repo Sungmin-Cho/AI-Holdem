@@ -112,7 +112,10 @@
 //               and the manager clearing the session, which X folds into one step: refused before
 //               forwarding, 503 RELAY_UNAVAILABLE
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
-// 503 is answered once at most in an ordering, to the retry or to a read (its snapshot or its status).
+// 503 RELAY_UNAVAILABLE is answered once at most in an ordering, to a retry (in the stop window or at
+// resume) or to a resume read (its snapshot or its status). The stop window's refusals of outage reads
+// (R<i>:stopping, R<i>:D0/stopping) are outside that bound: every outage read X has come for can meet
+// one, and the ordering can still take the bounded 503 after them.
 //
 // Checks. After each event: every POST is the fold's request; on the next decision no notice; on GAP
 // no retry offer; on the old one the request is kept unless STALE_DECISION reached it while it was
