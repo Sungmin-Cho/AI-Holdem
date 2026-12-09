@@ -796,6 +796,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m208 app.js's interval takes the connection mark off while an accepted action waits (test/lobby-engine-fault.test.js,
 //       the interval fired once after every accepted action on a connected table); m211 the mark put on before
 //       connect() on every reopening (the back-off's own attempts open one read at a time as well)
+//   m212 app.js's interval takes the connection mark off while an action is on its way; m213-m215, m217-m219 the
+//       same in each other phase the VM reaches (test/lobby-engine-fault.test.js, the interval fired on a connected
+//       table at every settle with a request on its way, after an acceptance, and after a paused status read)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

@@ -568,9 +568,10 @@ function appTable(network, clock) {
   // either the refusal's code or the error that lost the answer. A later action replaces it.
   let refusal = null;
   let probes = 0;
-  // Set when the relay accepts an action the connected table sent: app.js's interval then fires once, at
-  // the next settle, in the window before the loop takes it (see settled below).
-  let acceptedWindow = false;
+  // Set when the relay accepts an action the table sent, or answers a read of the action's status with the
+  // game paused: app.js's interval then fires once at the next settle on a connected table, in the window
+  // before anything else moves (see settled below).
+  let intervalWindow = false;
   // The first read the probe below holds on its way (the snapshot or the status), so the interval's
   // reconciliation is still pending when the table is read.
   let readHold = null;
@@ -659,7 +660,8 @@ function appTable(network, clock) {
       } catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; }
       if (endpoint === 'snapshot' && response.ok && readOn !== null && readOn === attached) answeredOn = readOn;
-      if (sent !== null && response.ok) { acceptedFor = sent; acceptedWindow = true; }
+      if (endpoint === 'action-status' && response.ok && (await response.json())?.paused === true) intervalWindow = true;
+      if (sent !== null && response.ok) { acceptedFor = sent; intervalWindow = true; }
       if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
@@ -723,13 +725,15 @@ function appTable(network, clock) {
       await settled();
       // An attempt the transport's back-off started on the case's clock opens as reconnect()'s does.
       if (openingDue) { openingDue = false; await this.opened(); }
-      // app.js's interval, fired once in the window after the relay accepted an action and before
-      // anything else moves (its phase against the case's events is arbitrary), on a connected table:
-      // the checks below then hold after it as well.
-      if (acceptedWindow) {
-        acceptedWindow = false;
-        if (this.connected()) { ticks += 1; probes += 1; intervals[0].fn(); await settled(); }
-      }
+      // app.js's interval, fired once more on a connected table at every settle where one of its requests
+      // is on its way (an action, or a read), and at the settle after the relay accepted an action or
+      // answered a status read with the game paused, before anything else moves: its phase against the case's events is arbitrary, so it runs as it is, off the
+      // case's clock, and the checks below then hold after it as well. (Elsewhere the cases' own timing is
+      // what they check: a notice shown until the interval's next read, say.) These runs are left out of
+      // `ticks`, the poll's own runs.
+      const window = intervalWindow || onTheWay.length > 0 || reading > 0;
+      intervalWindow = false;
+      if (window && this.connected() && intervals.length === 1) { ticks += 1; probes += 1; intervals[0].fn(); await settled(); }
       assertShown(this);
       assert.ok(posts.length <= table.clicks.length, `no action without a press: ${posts.length} POSTs for the presses ${JSON.stringify(table.clicks)}`);
       // Once the table shows itself connected on a stream, it stays so while that stream is attached: only
