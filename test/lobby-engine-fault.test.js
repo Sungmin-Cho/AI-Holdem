@@ -14,7 +14,6 @@ import util from 'node:util';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
-import { formatActionNotice } from '../server/public/action-controller.js';
 import { publicSnapshot } from '../server/server.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
@@ -168,9 +167,12 @@ test('#383 the engine damage checks the loop inside the mutex and writes nothing
 // A table frame for the poll's browser expression. The expression reads only these elements.
 function fakeTable(initial = {}) {
   const clicks = [];
+  // The dock's feedback row (`.action-feedback`, the status's closest): app.js marks it `is-routine` for
+  // a plain "your turn" line, and table-mobile.css clips a routine row on a phone, the retry with it.
+  const feedback = { classes: [], classList: { toggle(name, on) { feedback.classes = feedback.classes.filter((c) => c !== name).concat(on ? [name] : []); } } };
   const el = (id, fields) => ({ id, hidden: false, disabled: false, textContent: '', classes: [],
     classList: { contains(name) { return this.owner.classes.includes(name); } }, click() { clicks.push(id); },
-    closest: () => ({ classList: { toggle() {} } }), ...fields });
+    closest: () => feedback, ...fields });
   const nodes = {
     '#action-bar': el('action-bar', { hidden: true }), '#btn-fold': el('btn-fold'), '#conn': el('conn', { classes: ['off'] }),
     '#action-notice': el('action-notice', { hidden: true }), '#action-retry': el('action-retry', { hidden: true, disabled: true }),
@@ -188,7 +190,7 @@ function fakeTable(initial = {}) {
   set(initial);
   const contentDocument = { querySelector: (selector) => nodes[selector] ?? null };
   const document = { querySelector: (selector) => (selector === '#table' ? { contentDocument } : null) };
-  return { document, clicks, set };
+  return { document, clicks, set, routine: () => feedback.classes.includes('is-routine') };
 }
 const run = (expression, document, now) => new Function('document', 'Date', `return ${expression};`)(document, { now });
 // `sleep` advances the clock and refuses to run more than `limit` times, so a poll that never stops
@@ -206,9 +208,13 @@ const POLL = { timeout: 10000 };
 // recorded it): the bar stays up for the retained decision, fold is disabled while the action is
 // pending, the retry is offered, and the refusal's notice stays shown (the controller keeps it on
 // the same decision until a post succeeds). Fold stays disabled until the next decision opens.
-const REFUSED = { bar: true, fold: false, connected: true, retry: true, notice: formatActionNotice({ code: 'GAME_PAUSED' }) };
-const STALE = formatActionNotice({ code: 'STALE_DECISION' }), CLOSED = formatActionNotice({ code: 'DECISION_CLOSED' });
-const CANCELLED = formatActionNotice({ code: 'ACTION_CANCELLED' });
+// The notices are the words the player reads (server/public/action-controller.js NOTICE_MESSAGES),
+// written out here rather than taken from formatActionNotice, so that a notice given another code's
+// words fails these tests, the journey's closed-decision notices included.
+const PAUSED = '일시정지로 이 액션을 보내지 못했을 수 있어요. 재개되면 같은 액션을 다시 보내거나 상태를 확인하세요.';
+const REFUSED = { bar: true, fold: false, connected: true, retry: true, notice: PAUSED };
+const STALE = '차례가 바뀌었습니다. 현재 화면을 확인하세요.', CLOSED = '이 차례는 이미 끝났습니다. 다음 차례를 기다려 주세요.';
+const CANCELLED = '일시정지로 이 액션은 취소됐어요. 재개되면 다시 고를 수 있어요.';
 
 test('#383 path 3: a stale decision is not open, whatever its buttons show', () => {
   const clock = fakeClock();
@@ -578,6 +584,8 @@ function appTable(network, { now }) {
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
     notice: () => { const node = tableNode('action-notice'); return { hidden: node.hidden, text: node.textContent }; },
+    // The retry as the player meets it: shown, enabled, and in a feedback row a phone does not clip.
+    retry: () => { const node = tableNode('action-retry'); return { hidden: node.hidden, disabled: node.disabled, routine: table.routine() }; },
   };
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -714,6 +722,12 @@ function assertFoldPosted(app) {
   const [{ action, decisionId, amount }] = app.posts;
   assert.deepEqual({ action, decisionId, amount }, { action: 'fold', decisionId: FOLD.decisionId, amount: undefined }, 'the table sent the fold');
 }
+// What the player sees once the next decision is open: no retry and no notice left from the fold.
+function assertCleared(app) {
+  const { hidden, disabled } = app.retry();
+  assert.deepEqual({ retry: { hidden, disabled }, notice: app.notice() }, { retry: { hidden: true, disabled: true }, notice: { hidden: true, text: '' } },
+    'the retry and the fold\'s notice are gone');
+}
 async function outageAttempt(app) {
   const attaches = app.attaches;
   assert.equal(await app.reconnect(), true, 'the transport tries again during the outage');
@@ -788,6 +802,8 @@ async function refusedFold() {
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
     { canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false }, 'the refused fold is kept and offered for a retry');
+  assert.deepEqual({ retry: app.retry(), notice: app.notice() }, { retry: { hidden: false, disabled: false, routine: false }, notice: { hidden: false, text: PAUSED } },
+    'the player sees the retry and the refusal\'s notice, on a phone too');
   Object.assign(relay, { up: true, paused: true, waiting: false, statusReads: [] });
   return { clock, relay, app };
 }
@@ -868,6 +884,7 @@ async function lostFold({ admitted = 'delivered' } = {}) {
   app.drop(); await app.settled();
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: true, connected: false });
+  assert.deepEqual(app.retry(), { hidden: false, disabled: false, routine: false }, 'the player sees the retry, on a phone too');
   // The resumed relay, its gate closed until the loop resumes play.
   Object.assign(relay, { mode: 'up', paused: true });
   return { clock, relay, app };
@@ -971,6 +988,7 @@ async function pathOne(order) {
   }
   assert.deepEqual({ decisionId: app.controller.state.decisionId, disabled: app.controller.state.disabled, connected: app.connected() },
     { decisionId: NEXT.decisionId, disabled: false, connected: true });
+  assertCleared(app);
   if (holdReads) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
       'the held read settled, and the next decision opened on the stream the reconnect attached');
@@ -1180,6 +1198,7 @@ async function pathThree(order) {
   assert.equal(app.hintClears, 1, 'the relay wrote one hint-clear, when it accepted the fold');
   assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: noticeOf(app), disabled: app.controller.state.disabled, connected: app.connected() },
     { decisionId: NEXT.decisionId, notice: null, disabled: false, connected: true });
+  assertCleared(app);
   await stillOpen(app, relay, clock);
   app.close();
 }
@@ -1333,6 +1352,7 @@ async function runAppOrder(path, stretches) {
     assert.equal(relay.held.view.legal?.decisionId, NEXT.decisionId, 'the relay holds the next decision');
     assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: noticeOf(app), disabled: app.controller.state.disabled, connected: app.connected() },
       { decisionId: NEXT.decisionId, notice: null, disabled: false, connected: true }, 'the poll opened only the next decision');
+    assertCleared(app);
     assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every POST is the fold\'s request');
     assert.ok(result.retries.length <= 1 && app.posts.length === 1 + result.retries.length, `retries ${JSON.stringify(result.retries)}`);
     if (path === 1) assert.equal(result.retries.length, 1);

@@ -694,6 +694,12 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       retry's STALE_DECISION shows no closed-decision notice (test/lobby-engine-fault.test.js path 3)
 //   m111 app.js's postAction sends a fold as a call (test/lobby-engine-fault.test.js, the first POST of
 //       paths 1 and 3)
+//   m112 action-controller.js gives STALE_DECISION the GAME_PAUSED notice's words (test/lobby-engine-fault.test.js
+//       path 3 and the journey's closed-decision notices)
+//   m113 app.js marks the feedback row routine while a GAME_PAUSED retry is offered, so a phone clips
+//       the retry (test/lobby-engine-fault.test.js path 1)
+//   m114 app.js keeps the retry button shown once the next decision is open (test/lobby-engine-fault.test.js
+//       paths 1 and 3, app orders)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
