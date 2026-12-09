@@ -657,6 +657,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       another decision than the one in view (the sweep)
 //   m92 reconcile goes idle on a status with `paused: false` and a snapshot older than the view while
 //       the request is for another decision than the one in view (the sweep)
+//   m93 reconcile releases the request when its status read meets 503 RELAY_UNAVAILABLE (the sweep)
+//   m94 a send refused with 503 RELAY_UNAVAILABLE releases the request when the notice is the empty
+//       body's 'Unexpected end of JSON input' (the sweep)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

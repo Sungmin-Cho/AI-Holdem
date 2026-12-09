@@ -5,12 +5,13 @@
 // Scope. This sweep explores every state reachable with the event alphabet and bounds below, and every
 // event enabled in each state, and nothing beyond them. Orderings that reach a state already explored
 // continue as one. The dedup key is the controller's observable state (phase, whether it holds the
-// fold's request or none, decision, canRetry, disabled, notice class), the view on screen, the relay's world, the sends
+// fold's request or none, decision, canRetry, disabled, the notice and the error code) and the request it
+// keeps in session storage, the view on screen, the relay's world, the sends
 // still unsettled, the read still pending with what it may yet answer, the stream's queue, and the
 // counters that bound what may still happen. The outage's history is dropped from it once the outage
 // ends, and so are the retries already answered and settled (their number is checked along each
 // ordering). So it checks every reachable state and transition, not every path between them. There is
-// no depth cut: the bounds make the graph finite, and more than 80,000 transitions fails the test
+// no depth cut: the bounds make the graph finite, and more than 150,000 transitions fails the test
 // instead of truncating it. Events outside the alphabet are not covered: a second outage after the
 // resume, a retry the network cuts after the relay is back, the stream failing after connect() (the
 // transport's watchdog aborting while connect()'s read is pending), another tab, other actions, other
@@ -86,8 +87,11 @@
 //               false otherwise. An outage read fails (503 SESSION_UNAVAILABLE), or (path 3, started before X, so
 //               forwarded to the relay before it closed) answers the receipt.
 //   R<i>:fail   a resume read refused with the same 503 RELAY_UNAVAILABLE as the retry's
+//   R<i>:<snapshot>/fail  the snapshot answering (as above), and the status, a GET of its own (app.js
+//               getStatus), refused: at resume the same 503 RELAY_UNAVAILABLE; in the outage (path 3, a
+//               read started before X) 503 SESSION_UNAVAILABLE once X has come
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
-// 503 is answered once at most in an ordering, to the retry or to a read.
+// 503 is answered once at most in an ordering, to the retry or to a read (its snapshot or its status).
 //
 // Checks. After each event: every POST is the fold's request; on the next decision no notice; on GAP
 // no retry offer; on the old one the request is kept unless STALE_DECISION reached it while it was
@@ -134,7 +138,7 @@ function fixture(options) {
     getStatus: async () => options.status(),
     onSnapshot: (snapshot) => options.onSnapshot(snapshot),
   });
-  return { controller, sent };
+  return { values, controller, sent };
 }
 
 // Explores one path and returns its counts and its first failures.
@@ -172,6 +176,10 @@ export async function exploreFoldResume(path) {
   const RESULT={paused:{ok:false,code:'GAME_PAUSED'},ok:{ok:true},cut:new TypeError('Failed to fetch'),
     empty:new SyntaxError('Unexpected end of JSON input'),unavailable:{ok:false,code:'APP_UNAVAILABLE'},
     timeout:new Error('TIMEOUT'),stale:{ok:false,code:'STALE_DECISION'},refused:{ok:false,code:'RELAY_UNAVAILABLE'}};
+  // app.js getSnapshot and getStatus turn a refusal into AUTHORITY_UNAVAILABLE with the body's code (one
+  // object for each, as the controller reads only `message` and `code`).
+  const REFUSED={1:Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}),
+    2:Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'RELAY_UNAVAILABLE'})};
   const answer=(post,name)=>RESULT[name] instanceof Error?post.reject(RESULT[name]):post.resolve(RESULT[name]);
   const RANK={accepted:1,delivered:2};
   const POLLED=pollPhases();
@@ -332,9 +340,12 @@ export async function exploreFoldResume(path) {
       // body's code. The outage's read meets the app server's 503 SESSION_UNAVAILABLE once the manager has
       // cleared the session; a resume read the same 503 RELAY_UNAVAILABLE as the retry's
       // (tools/app-server.js:785, the proxy refusing while the relay it would pin is replaced).
-      if(end==='fail'){if(read.stage===2)w.refusals+=1;
-        read.d.reject(Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:read.stage===2?'RELAY_UNAVAILABLE':'SESSION_UNAVAILABLE'}));return;}
+      const refused=()=>REFUSED[read.stage];
+      if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(refused());return;}
       const [snapshot,seen]=end.split('/');
+      // The status is a GET of its own (app.js getStatus), so the snapshot can answer and the status meet
+      // the refusal.
+      if(seen==='fail'){if(read.stage===2)w.refusals+=1;const error=refused();w.status=()=>{throw error;};read.d.resolve(VIEWS[snapshot]);return;}
       w.status=()=>status(w,seen);read.d.resolve(VIEWS[snapshot]);
       const {receipt}=parseSeen(seen);
       if(RANK[receipt]&&read.disconnects===w.disconnects&&d0){w.accepted=true;w.known=Math.max(w.known,RANK[receipt]);}
@@ -434,13 +445,15 @@ export async function exploreFoldResume(path) {
       // An outage read fails (app-server.js:691-712, or the closing relay's cut connection); in path 3
       // a read the app forwarded before the relay closed can still answer with the receipt after the
       // stream failed, as in the rows marked +.
-      if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFailure)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);return;}
+      if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFailure)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);
+        // Its status GET, sent once the snapshot answered, meets the app server's refusal after X.
+        if(w.path===3&&read.beforeFailure&&w.loopFailed)next.push(`R${i}:D0/fail`);return;}
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();
       seen.forEach((status,j)=>{for(const earlier of seen.slice(0,j+1))labels.add(`R${i}:${parseSeen(earlier).decision}/${status}`);});
       next.push(...labels);
-      if(w.refusals<1)next.push(`R${i}:fail`);
+      if(w.refusals<1){next.push(`R${i}:fail`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/fail`);}
     });
     return next;
   };
@@ -452,7 +465,7 @@ export async function exploreFoldResume(path) {
   // sendAction's GAME_PAUSED branch needs a cancellation proof, which no answer here carries).
   const signature=(w)=>{const state=w.f.controller.state;return JSON.stringify([state.phase,state.requestId===w.request.requestId,
     state.requestId===null,state.decisionId,state.canRetry,state.disabled,
-    state.notice?(['STALE_DECISION','DECISION_CLOSED'].includes(state.notice.code)?'closed':'shown'):null,
+    state.notice,state.errorCode,[...w.f.values],
     w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.shown,w.rendered,w.appliedOther,
     w.stage===1?[w.loopFailed,Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,w.booted,w.stream],
     w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled,retry.beforeFailure]),
@@ -476,7 +489,7 @@ export async function exploreFoldResume(path) {
     let w;transitions+=1;
     // An ordering whose replay throws is a failure of that ordering, not of the sweep.
     try{w=await replay(path,events);}catch(error){fail(events,[`threw ${error.message}`]);continue;}
-    if(transitions>80000)throw new Error(`path ${path}: more than 80000 transitions`);
+    if(transitions>150000)throw new Error(`path ${path}: more than 150000 transitions`);
     fail(events,w.errors.slice(w.lastMark));
     const key=signature(w);
     if(parent!==null)next.get(parent).add(key);
@@ -499,4 +512,9 @@ export async function exploreFoldResume(path) {
 
 // test/table-ux.test.js runs each path in a worker thread: node:test tracks every promise of its own
 // thread (async hooks), which made the sweep several times slower there.
-if (!isMainThread && workerData?.foldResumeSweep) parentPort.postMessage(await exploreFoldResume(workerData.path));
+// In its worker no error needs a stack: the sweep reports orderings, not throw sites, and capturing a
+// stack for each refused read and each error the controller throws was a third of the sweep's time.
+if (!isMainThread && workerData?.foldResumeSweep) {
+  Error.stackTraceLimit = 0;
+  parentPort.postMessage(await exploreFoldResume(workerData.path));
+}
