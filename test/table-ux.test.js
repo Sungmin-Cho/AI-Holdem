@@ -795,8 +795,8 @@ test('#383 sweep: every reachable state of paths 1 and 3, through the outage and
   });
   const results=await Promise.all([1,3].map(sweep));
   for(const [i,path] of [1,3].entries())await t.test(`path ${path}`,()=>{
-    const {states,transitions,ends,failures,failed}=results[i];
-    t.diagnostic(`path ${path}: ${states} states, ${transitions} transitions, ${ends} reach the next decision`);
+    const {states,transitions,replays,ms,ends,failures,failed}=results[i];
+    t.diagnostic(`path ${path}: ${states} states, ${transitions} transitions (${replays} replayed from the start, ${ms} ms), ${ends} reach the next decision`);
     assert.deepEqual(failed,[],`${failures} failures in ${transitions} transitions`);
   });
 });

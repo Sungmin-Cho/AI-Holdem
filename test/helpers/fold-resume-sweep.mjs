@@ -10,12 +10,19 @@
 // still unsettled, the read still pending with what it may yet answer, the stream's queue, and the
 // counters that bound what may still happen. The outage's history is dropped from it once the outage
 // ends, and so are the retries already answered and settled (their number is checked along each
-// ordering). So it checks every reachable state and transition, not every path between them. There is
+// ordering). So it checks every reachable state and transition, not every path between them. Each
+// ordering is replayed from the start, or continues in its parent's world when that world is still live
+// and the parent's checks left its dedup key as it was (the explore loop). There is
 // no depth cut: the bounds make the graph finite, and more than 150,000 transitions fails the test
 // instead of truncating it. Events outside the alphabet are not covered: a second outage after the
 // resume, a retry the network cuts after the relay is back, the stream failing after connect() (the
 // transport's watchdog aborting while connect()'s read is pending), another tab, other actions, other
 // human seats (the lobby game's other seats are AI).
+//
+// Time bound. One test file must finish within 10 s on Windows CI, which ran this sweep about four times
+// slower than a local run (Node 20, 18 s at 6b01dd0). So MORE and the resume's D are not combined in one
+// ordering: each runs with every other event, but not with the other. That leaves out about a quarter of
+// path 3's transitions (78,341 to 59,544) and of path 1's (31,400 to 21,587).
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
@@ -52,9 +59,9 @@
 //   PLAY        the manager resuming play (the gate opens; the journey's state('playing')): path 1 any
 //               time after UP, path 3 only after APPLY (the paused loop drains the receipt the relay
 //               holds before it parks)
-//   D           a reconnect attempt failing before connect(), once: before OPEN (the relay not yet
-//               back), or after it (the app server refusing onopen's snapshot read; the stream then
-//               opens again)
+//   D           a reconnect attempt failing before connect(), once, in an ordering with no MORE (the
+//               time bound above): before OPEN (the relay not yet back), or after it (the app server
+//               refusing onopen's snapshot read; the stream then opens again)
 //   OPEN        the stream reopening: onopen starts its snapshot read (app.js getSnapshot, which also
 //               reads the action status before it returns); views published from here on are queued.
 //               The relay's attach also replays the publications committed before OPEN that the table
@@ -73,7 +80,8 @@
 //   Y           that answer arriving
 //   DELIVER     path 1: the resumed loop taking the accepted retry
 //   APPLY       the resumed loop applying the delivered fold (path 3: in the recovery's pause): GAP
-//   MORE        another publication with no host decision (GAP to GAP2), once, after PLAY
+//   MORE        another publication with no host decision (GAP to GAP2), once, after PLAY, in an
+//               ordering with no D of the resume (the time bound above)
 //   TURN        the host's next decision opening (from GAP or GAP2), after PLAY
 //   O           the stream delivering the next item queued since it reopened, once booted: a view (the
 //               table renders it, and the controller observes it, only if newer than the view on
@@ -152,12 +160,16 @@ export async function exploreFoldResume(path) {
   // Microtasks only, as in the rows: no timer runs during an ordering, so the request timeout cannot fire.
   // Every event's work settles within twenty-four turns: thirteen is the least that passes on Node 22, 24
   // and 26 alike (twelve fail settledAfter), twenty-four leave a margin, and thirty explore the same graph.
-  const flush=async()=>{for(let turn=0;turn<24;turn+=1)await Promise.resolve();};
+  // Awaiting the one resolved promise takes the same single turn as awaiting a new one each time.
+  const tick=Promise.resolve();
+  const flush=async()=>{for(let turn=0;turn<24;turn+=1)await tick;};
   // The replay's last event must have settled: twenty-four more turns change nothing. Every event of an
-  // ordering was the last event of an ordering explored before it, so this covers every event.
+  // ordering was the last event of an ordering explored before it, so this covers every event. It looks
+  // at all the world holds that can change without an event: the controller's state and its storage,
+  // the sends and the reads, the views the table applied (onSnapshot), the boot and the settled sends.
   const settledAfter=async(w,at)=>{
-    const look=()=>JSON.stringify([w.f.controller.state,w.f.sent.length,w.posts.length,w.reads.length,w.booted,
-      w.firstSettled,w.retries.map((retry)=>retry.settled)]);
+    const look=()=>JSON.stringify([w.f.controller.state,[...w.f.values],w.f.sent.length,w.posts.length,w.reads.length,w.booted,
+      w.firstSettled,w.retries.map((retry)=>retry.settled),w.rendered,w.shown,w.appliedOther]);
     const before=look();await flush();
     if(look()!==before)w.errors.push(`${at}: the event was still running after the flush`);
   };
@@ -218,6 +230,18 @@ export async function exploreFoldResume(path) {
   };
   const pendingRetry=(w)=>w.retries.find((retry)=>!retry.delivered);
   const stage1Done=(w)=>w.answered&&w.disconnects>0&&w.firstSettled&&w.retries.every((retry)=>retry.settled);
+  // An ordering's i-th event: applied, then flushed; the ordering's last one is also checked.
+  const step=async(w,event,i,last)=>{
+    const {f}=w;
+    w.lastMark=w.errors.length;await apply(w,event);await flush();if(last){await settledAfter(w,event);await probe(w,event);}
+    if(w.stage===1&&stage1Done(w)){
+      w.stage=2;w.stage2At=i+1;
+      // The outage's end: one POST for the fold and one for each press, and the retry is offered
+      // exactly when no 200 ok and no receipt read (a read started before X) was seen.
+      if(f.sent.length!==1+w.retries.length)w.errors.push(`${f.sent.length} POSTs for ${w.retries.length} presses when the outage settled`);
+      if(f.controller.state.canRetry===w.accepted)w.errors.push(`the retry is ${w.accepted?'':'not '}offered when the outage settled`);
+    }
+  };
   const replay=async(path,events)=>{
     // Path 1: the app server refuses the fold while the loop is down (app-server.js:684-689), so the
     // relay holds no receipt for it. Path 3: the relay accepted the fold before the fault and keeps its
@@ -256,16 +280,7 @@ export async function exploreFoldResume(path) {
     // retry() return before any change).
     if(!events.length){await settledAfter(w,'the POST went out');await probe(w,'the POST went out');}
     w.lastMark=0;
-    for(const [i,event] of events.entries()){
-      w.lastMark=w.errors.length;await apply(w,event);await flush();if(i===events.length-1){await settledAfter(w,event);await probe(w,event);}
-      if(w.stage===1&&stage1Done(w)){
-        w.stage=2;w.stage2At=i+1;
-        // The outage's end: one POST for the fold and one for each press, and the retry is offered
-        // exactly when no 200 ok and no receipt read (a read started before X) was seen.
-        if(f.sent.length!==1+w.retries.length)w.errors.push(`${f.sent.length} POSTs for ${w.retries.length} presses when the outage settled`);
-        if(f.controller.state.canRetry===w.accepted)w.errors.push(`the retry is ${w.accepted?'':'not '}offered when the outage settled`);
-      }
-    }
+    for(const [i,event] of events.entries())await step(w,event,i,i===events.length-1);
     return w;
   };
   const apply=async(w,event)=>{
@@ -301,7 +316,7 @@ export async function exploreFoldResume(path) {
     // engine then applies the fold and publishes views with no host decision (GAP), then the host's next.
     else if(kind==='DELIVER')setWorld(w,{receipt:'delivered'});
     else if(kind==='APPLY')setWorld(w,{decision:'GAP',receipt:null});
-    else if(kind==='MORE')setWorld(w,{decision:'GAP2'});
+    else if(kind==='MORE'){w.more=true;setWorld(w,{decision:'GAP2'});}
     else if(kind==='TURN')setWorld(w,{decision:'NEXT'});
     else if(kind==='P'){const retry={post:w.posts.length,settled:false,result:null,delivered:false,beforeFailure:!w.loopFailed};w.retries.push(retry);
       if(w.stage===1&&w.paused)w.pressedAfterPaused=true;
@@ -393,7 +408,8 @@ export async function exploreFoldResume(path) {
       w.errors.push(`${at}: a retry is offered ${unsettled?'while a send is unsettled':w.accepted?'after the acceptance was seen':'on the closed decision'}`);
     if(unsettled||w.accepted||closed||back){
       // Neither is awaited: a press that wrongly sends leaves its POST pending.
-      const before=sent.length;void controller.retry();void controller.send('fold');await flush();
+      const key=signature(w);const before=sent.length;void controller.retry();void controller.send('fold');await flush();
+      if(signature(w)!==key)w.pressed=true;
       if(sent.length!==before){w.errors.push(`${at}: a press sent a POST`);w.retries.push({settled:true,delivered:true});}
     }
   };
@@ -437,7 +453,7 @@ export async function exploreFoldResume(path) {
       if(relay==='up'&&decision==='D0'&&receipt==='delivered')next.push('APPLY');
       // The loop's own steps after the fold run once the gate is open (the parked loop waits, game-loop.js
       // pauseBarrier).
-      if(gate==='playing'&&decision==='GAP')next.push('MORE');
+      if(gate==='playing'&&decision==='GAP'&&w.disconnects2<1)next.push('MORE');
       if(gate==='playing'&&(decision==='GAP'||decision==='GAP2'))next.push('TURN');
       // The journey polls only once the game is playing again (lobby-session-journey.mjs:300,
       // await state('playing')), and presses the retry each time the table offers it
@@ -449,7 +465,7 @@ export async function exploreFoldResume(path) {
       if(w.opened&&!w.reconnected)for(const view of w.opening)next.push(`C:${view}`);
       // A reconnect attempt that began before the relay came back can still fail (app-transport.js:98),
       // as can one whose snapshot the app server refuses (app.js onopen's catch: disconnect()).
-      if(!w.reconnected&&w.disconnects2<1)next.push('D');
+      if(!w.reconnected&&w.disconnects2<1&&!w.more)next.push('D');
       if(w.booted&&w.stream.length)next.push('O');
       if(w.booted&&POLLED.has(state.phase)&&!reading)next.push('Q');
     }
@@ -482,7 +498,7 @@ export async function exploreFoldResume(path) {
     state.requestId===null,state.decisionId,state.canRetry,state.disabled,
     state.notice,state.errorCode,[...w.f.values],
     w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.shown,w.rendered,w.appliedOther,
-    w.stage===1?[w.loopFailed,Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,w.booted,w.stream],
+    w.stage===1?[w.loopFailed,Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,Boolean(w.more),w.booted,w.stream],
     w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled,retry.beforeFailure]),
     w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFailure,read.disconnects===w.disconnects,[...read.window]])]);};
   const finish=async(w)=>{
@@ -498,12 +514,18 @@ export async function exploreFoldResume(path) {
   // The explored graph: each state's successors and the first ordering that reached it.
   const next=new Map(),first=new Map(),endStates=new Set();
   const fail=(events,errors)=>{if(errors.length)failed.push(`${events.join(' ')} → ${[...new Set(errors)].join('; ')}`);};
-  const queue=[[[],null]];
+  // The ordering pushed last is popped next, and continues in its parent's world, still live, instead of
+  // a replay from the start, unless the parent's press changed the dedup key: the parent's last event
+  // has settled (settledAfter), so the next event meets the world a replay gives it.
+  let parentWorld=null,replays=0;const started=performance.now();
+  const queue=[[[],null,null]];
   while(queue.length){
-    const [events,parent]=queue.pop();
+    const [events,parent,from]=queue.pop();
+    const continued=parentWorld!==null&&from===parentWorld.events&&!parentWorld.w.pressed?parentWorld.w:null;parentWorld=null;
     let w;transitions+=1;
     // An ordering whose replay throws is a failure of that ordering, not of the sweep.
-    try{w=await replay(path,events);}catch(error){fail(events,[`threw ${error.message}`]);continue;}
+    try{if(continued){w=continued;await step(w,events.at(-1),events.length-1,true);}else{replays+=1;w=await replay(path,events);}}
+    catch(error){fail(events,[`threw ${error.message}`]);continue;}
     if(transitions>150000)throw new Error(`path ${path}: more than 150000 transitions`);
     fail(events,w.errors.slice(w.lastMark));
     const key=signature(w);
@@ -513,7 +535,8 @@ export async function exploreFoldResume(path) {
     if(finished(w)){ends+=1;endStates.add(key);const mark=w.errors.length;await finish(w);fail(events,w.errors.slice(mark));continue;}
     const possible=enabled(w);
     if(!possible.length){fail(events,[`stuck: ${JSON.stringify(w.f.controller.state)} ${JSON.stringify(w.world)}`]);continue;}
-    for(const event of possible)queue.push([[...events,event],key]);
+    for(const event of possible)queue.push([[...events,event],key,events]);
+    parentWorld={events,w};
   }
   // Liveness: from every state the sweep reached, some ordering still opens the next decision. A
   // state that only cycles (a poll that keeps reading the same answer) fails here.
@@ -522,14 +545,19 @@ export async function exploreFoldResume(path) {
   const live=new Set(endStates);const work=[...endStates];
   while(work.length)for(const state of back.get(work.pop()))if(!live.has(state)){live.add(state);work.push(state);}
   for(const state of seen)if(!live.has(state))fail(first.get(state),['from here the next decision never opens']);
-  return {states:seen.size,transitions,ends,failures:failed.length,failed:failed.slice(0,3)};
+  return {states:seen.size,transitions,replays,ms:Math.round(performance.now()-started),ends,failures:failed.length,failed:failed.slice(0,3)};
 }
 
 // test/table-ux.test.js runs each path in a worker thread: node:test tracks every promise of its own
 // thread (async hooks), which made the sweep several times slower there.
 // In its worker no error needs a stack: the sweep reports orderings, not throw sites, and capturing a
 // stack for each refused read and each error the controller throws was a third of the sweep's time.
+// Nor does any request timer fire: the sweep runs in microtasks alone, so the event loop never turns
+// while it explores, and the controller's AbortController is never aborted. Building a real one for
+// each read and send was a fifth of the sweep's time on Node 20; a stand-in holds one signal.
 if (!isMainThread && workerData?.foldResumeSweep) {
   Error.stackTraceLimit = 0;
+  const signal = new AbortController().signal;
+  globalThis.AbortController = class { signal = signal; abort() {} };
   parentPort.postMessage(await exploreFoldResume(workerData.path));
 }
