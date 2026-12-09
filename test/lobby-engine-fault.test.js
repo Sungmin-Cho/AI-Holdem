@@ -451,6 +451,8 @@ function appSources() {
     'const paintBar = paintActionBar; paintActionBar = (view) => { globalThis.paintedView = view; return paintBar(view); };',
     // The revision of the last publication the table applied, as the case reads it.
     'globalThis.appliedRevision = () => revision;',
+    // The view the table holds (ui.view), as the case reads it.
+    'globalThis.heldView = () => ui.view;',
     part('function paint({ keepMotion = false } = {}) {', '\nfunction upsertHandReplays(', { through: false }),
     part('function renderSnapshot(snap) {', '\nasync function sendAction(', { through: false }),
     part("$('action-retry').addEventListener('click',", '\n'),
@@ -755,6 +757,10 @@ function appTable(network, { now }) {
     paintedView: () => JSON.stringify(context.paintedView ?? null),
     // The revision of the last publication the table applied.
     revision: () => context.appliedRevision(),
+    // The view the table holds, as JSON, and whether it is the host's decision (it has legal actions and
+    // the game goes on): the dock is up exactly then, whatever its controls allow.
+    heldView: () => JSON.stringify(context.heldView() ?? null),
+    holdsDecision: () => { const view = context.heldView(); return Boolean(view?.legal) && !view?.gameOver; },
     // `hidden`: whether the player does not see it, the nodes it sits in included.
     notice: () => { const node = tableNode('action-notice'); return { hidden: !table.shown('action-notice'), text: node.textContent }; },
     get painted() { return painted; },
@@ -970,6 +976,11 @@ function assertShown(app) {
   // can act on, and the connection's mark stays in sight.
   const { bar, shown, fold } = app.dock();
   assert.deepEqual({ fold: shown, conn: app.table.shown('conn') }, { fold: bar, conn: true }, 'the player sees the dock as the journey reads it');
+  // The dock is up exactly while the table holds the host's decision, blocked or not (a pending or
+  // refused request disables its controls; it does not take the dock away), and an up dock is painted
+  // from the view the table holds.
+  assert.equal(bar, app.holdsDecision(), 'the dock is up exactly while the table holds the host\'s decision');
+  if (bar) assert.equal(app.paintedView(), app.heldView(), 'the dock is painted from the view the table holds');
   // A dock the journey reads as open is painted from the engine's view of the decision the controller
   // holds, whole (its hand, cards, board and legal actions, as the relay sent it): the player acts on the
   // decision the table shows.
