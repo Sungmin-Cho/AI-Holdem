@@ -747,6 +747,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, an open dock offering the decision's legal actions)
 //   m157 app.js offers only the all-in on the recovered hand, its raise range hidden; m158 after any reconnect
 //       (test/lobby-engine-fault.test.js, the raise and the short all-in each checked against the legal range)
+//   m159 app.js leaves call enabled while a request is held after a reconnect; m160 the same for check
+//       (test/lobby-engine-fault.test.js, a dock that is down or blocked offering no action)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

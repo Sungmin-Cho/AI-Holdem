@@ -973,6 +973,11 @@ function assertShown(app) {
     assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise'), allIn: app.offered('btn-allin-only') },
       { check: Boolean(legal.canCheck), call: !legal.canCheck, raise: Boolean(legal.canRaise) && !short, allIn: Boolean(legal.canRaise) && short },
       'the open dock offers the decision\'s legal actions');
+  } else {
+    // A dock that is down, or up with its input blocked (fold disabled while a request is pending or
+    // unresolved), offers no action at all.
+    assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise'), allIn: app.offered('btn-allin-only') },
+      { check: false, call: false, raise: false, allIn: false }, 'a dock that is down or blocked offers no action');
   }
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
