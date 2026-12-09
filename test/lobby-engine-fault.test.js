@@ -851,9 +851,12 @@ const readTable = (app, expression, clock) => { assertShown(app); return run(exp
 // stays open, and the player still sees it as the next decision opened (assertCleared). Then the player
 // acts on it: the journey's drive presses fold there, and app.js sends one new request, for that decision.
 const stillOpen = async (app, relay, clock) => {
+  // The stream stays live from here to the end: at every step the table shows itself connected.
+  const live = (step) => assert.equal(app.connected(), true, `the table on the live stream shows itself connected ${step}`);
   relay.held = { ...relay.held, revision: relay.held.revision + 1 };
   app.commit(relay.held); app.broadcast();
   await app.settled();
+  live('after a later view');
   assert.equal(app.revision(), relay.held.revision, 'the table applies the later view');
   assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'a later view of the same decision keeps it open');
   assertCleared(app);
@@ -861,10 +864,13 @@ const stillOpen = async (app, relay, clock) => {
   // decision stays open to the press.
   const before = app.posts.slice();
   clock.advance(2500); app.tick(); await app.settled();
+  live('after the poll');
   assert.equal(app.posts.length, before.length, 'the poll on the open decision sends no action');
+  assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'the decision is still open after the poll');
   assertCleared(app);
   // The press's send is not awaited: only its POST is checked here, whatever the relay answers it.
   await app.pressFold(); await app.settled();
+  live('after the press');
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
@@ -873,6 +879,10 @@ const stillOpen = async (app, relay, clock) => {
   relay.held = snapshotOf(NEXT_APPLIED_VIEW, relay.held.revision + 1);
   app.commit(relay.held); app.broadcast();
   await app.settled();
+  live('after the view that follows the fold');
+  // And the poll after it, with nothing pending, leaves it connected too.
+  clock.advance(2500); app.tick(); await app.settled();
+  live('after the poll that follows the fold');
   assert.deepEqual({ revision: app.revision(), painted: app.paintedView(), bar: app.dock().bar, decisionId: app.controller.state.decisionId },
     { revision: relay.held.revision, painted: JSON.stringify(relay.held.view), bar: false, decisionId: null }, 'the table applies the view after the next decision\'s fold, and its bar closes');
 };
