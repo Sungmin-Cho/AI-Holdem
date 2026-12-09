@@ -421,7 +421,7 @@ function appSources() {
 // strict, as a module runs:
     // the events it hands app.js are that realm's objects. Its module scope becomes a function's, so its
     // declarations stay apart from app.js's.
-    transport: new vm.Script(`(() => {\n'use strict';\n${transport}\nreturn eventStream;\n})()`),
+    transport: new vm.Script(`(() => {\n'use strict';\n${transport}\nreturn { eventStream, appFetch, appGameId, appEpoch, participantMode, authToken };\n})()`),
   };
   return appScripts;
 }
@@ -460,6 +460,26 @@ function tableModules(context) {
 }
 // The controller's notice, an object of the table's realm, copied into the test's, where strict deep
 // equality compares prototypes too.
+// The host's table's game route (app-transport.js gamePrefix), and the app server's checks of a request on
+// it before the relay sees it (tools/app-server.js): the method (an action is a POST, every read a GET,
+// proxyGame), the host's token, the game's epoch, the query (only `after` and `ref`), and an action's
+// body (bodyOf: at most 16 KiB of JSON; the app server refuses a `token` in it, and the relay a body that
+// is not an object, server/server.js readJsonBody). Null when the request passes.
+const GAME_ROUTE = '/api/game/g-383/';
+function appServerGate(endpoint, search, init) {
+  const headers = new Headers(init.headers);
+  if ((init.method ?? 'GET').toUpperCase() !== (endpoint === 'action' ? 'POST' : 'GET')) return reply(405, { code: 'METHOD_NOT_ALLOWED' });
+  if (headers.get('authorization') !== 'Bearer token-383') return reply(401, { code: 'UNAUTHORIZED' });
+  if (headers.get('x-game-epoch') !== GAME_EPOCH) return reply(409, { code: 'STALE_GAME' });
+  if ([...new URLSearchParams(search).keys()].some((key) => !['after', 'ref'].includes(key))) return reply(400, { code: 'BAD_QUERY' });
+  if (endpoint !== 'action') return init.body == null ? null : reply(400, { code: 'BAD_QUERY' });
+  if (typeof init.body !== 'string' || Buffer.byteLength(init.body) > 16384) return reply(413, { code: 'PAYLOAD_TOO_LARGE' });
+  let body;
+  try { body = JSON.parse(init.body); } catch { return reply(400, { code: 'BAD_JSON' }); }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return reply(400, { ok: false, code: 'BAD_JSON' });
+  if ('token' in body) return reply(400, { code: 'BAD_COMMAND' });
+  return null;
+}
 const noticeOf = (app) => { const { notice } = app.controller.state; return notice === null ? null : { ...notice }; };
 function appTable(network, { now }) {
   const scripts = appSources();
@@ -475,7 +495,8 @@ function appTable(network, { now }) {
   node.closest = () => node; return node; };
   const $ = (id) => tableNode(id) ?? others.get(id) ?? others.set(id, other()).get(id);
   const noop = () => {};
-  const values = new Map(), posts = [], intervals = [];
+  // The host's app token, where the lobby leaves it for the table (app-transport.js authToken).
+  const values = new Map([['holdem-app-token', 'token-383']]), posts = [], intervals = [];
   let ticks = 0, es = null;
   // The relay's event stream.
   const encoder = new TextEncoder(), history = [];
@@ -515,12 +536,19 @@ function appTable(network, { now }) {
     // The browser APIs app-transport.js uses besides those, and the timers of the controller's 8 s
     // deadline (action-controller.js bounded; app.js's own timers are outside the parts run here).
     Headers, AbortController, DOMException, TextDecoderStream, setTimeout, clearTimeout,
-    appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, authToken: () => 'token-383',
-    transportFetch: async (endpoint, options = {}) => {
-      if (endpoint === 'action') posts.push(JSON.parse(options.body));
+    // The page's fetch, which app-transport.js's own appFetch calls for app.js (with the token and the
+    // game's epoch). The app server's gate before the relay sees a request (tools/app-server.js proxyGame
+    // and bodyOf) is applied here, as it would refuse what the table sends; then the case's network
+    // answers as the relay or the app server does.
+    fetch: async (url, init = {}) => {
+      const [route, search = ''] = String(url).split('?');
+      assert.ok(route.startsWith(GAME_ROUTE), `a request on the game's route: ${url}`);
+      const endpoint = route.slice(GAME_ROUTE.length) + (search ? `?${search}` : '');
+      if (endpoint === 'action') { try { posts.push(JSON.parse(init.body)); } catch { posts.push(init.body); } }
+      const refused = appServerGate(route.slice(GAME_ROUTE.length), search, init);
       // A browser's response.json() builds the body's objects in the table's own realm: parse the
       // relay's answer there, rather than hand app.js the harness's objects.
-      const response = await network(endpoint, options, serve);
+      const response = refused ?? await network(endpoint, init, serve);
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
@@ -556,7 +584,10 @@ function appTable(network, { now }) {
   let painted = null;
   const createActionController = (options) => realController({ ...options, onState: (state) => { painted = state; return options.onState?.(state); } });
   Object.assign(context, { createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink });
-  const tableEventStream = scripts.transport.runInContext(context);
+  // app.js's imports from app-transport.js: that module's own, run in the table's context.
+  const { eventStream: tableEventStream, appFetch: transportFetch, appGameId, appEpoch, participantMode, authToken } = scripts.transport.runInContext(context);
+  assert.deepEqual({ appGameId, appEpoch, participantMode, token: authToken() }, { appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, token: 'token-383' });
+  Object.assign(context, { transportFetch, appGameId, appEpoch, participantMode, authToken });
   scripts.app.runInContext(context);
   assert.ok(es, 'app.js opens the event stream');
   assert.equal(listeners.length, 1, 'app.js adds one click listener to the retry button');
