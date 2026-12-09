@@ -100,9 +100,11 @@
 //   R<i>:<snapshot>/fail  the snapshot answering (as above), and the status, a GET of its own (app.js
 //               getStatus), refused: at resume the same 503 RELAY_UNAVAILABLE; in the outage (path 3, a
 //               read started before X) 503 SESSION_UNAVAILABLE once X has come
-//   R<i>:cut, R<i>:D0/cut  path 3, a read started before X, once X has come: its snapshot GET, or its
-//               status GET after the snapshot answered, forwarded before the relay closed and cut by its
-//               shutdown, which the app answers 409 APP_UNAVAILABLE
+//   R<i>:<lost>, R<i>:D0/<lost>  path 3, a read started before X, once X has come: its snapshot GET, or
+//               its status GET after the snapshot answered, forwarded before the relay closed and lost in
+//               its shutdown: cut before the relay's headers, which the app answers 409 APP_UNAVAILABLE;
+//               empty, a 200 whose body the app withholds (a SyntaxError in response.json()); reset, a
+//               200 whose connection the app ends mid-body (a TypeError)
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
 // 503 is answered once at most in an ordering, to the retry or to a read (its snapshot or its status).
 //
@@ -367,13 +369,18 @@ export async function exploreFoldResume(path) {
       // (tools/app-server.js:785, the proxy refusing while the relay it would pin is replaced).
       const refused=()=>REFUSED[read.stage];
       if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(refused());return;}
-      // A GET the app forwarded before the relay closed, cut by its shutdown before the relay's headers:
-      // the proxy answers 409 APP_UNAVAILABLE (app-server.js openUpstream :66, hostError :975-996).
-      if(end==='cut'){read.d.reject(CUT);return;}
+      // A GET the app forwarded before the relay closed, lost in its shutdown: cut before the relay's
+      // headers, which the proxy answers 409 APP_UNAVAILABLE (app-server.js openUpstream :66, hostError
+      // :975-996); or after them, a 200 whose body the proxy withholds once the game is no longer the
+      // manager's or the relay no longer bound (proxyGame's forwarding loop, :826-829, then res.end()),
+      // which app.js's response.json() fails as a SyntaxError; or a 200 whose connection it ends when the
+      // closing relay ends the upstream mid-body (hostError: res.destroy()), a TypeError.
+      const LOST={cut:CUT,empty:RESULT.empty,reset:RESULT.cut};
+      if(LOST[end]){read.d.reject(LOST[end]);return;}
       const [snapshot,seen]=end.split('/');
       // The status is a GET of its own (app.js getStatus), so the snapshot can answer and the status meet
-      // the refusal, or the cut.
-      if(seen==='fail'||seen==='cut'){if(read.stage===2)w.refusals+=1;const error=seen==='cut'?CUT:refused();w.status=()=>{throw error;};read.d.resolve(VIEWS[snapshot]);return;}
+      // the refusal, or be lost.
+      if(seen==='fail'||LOST[seen]){if(seen==='fail'&&read.stage===2)w.refusals+=1;const error=LOST[seen]??refused();w.status=()=>{throw error;};read.d.resolve(VIEWS[snapshot]);return;}
       w.status=()=>status(w,seen);read.d.resolve(VIEWS[snapshot]);
       const {receipt}=parseSeen(seen);
       if(RANK[receipt]&&read.disconnects===w.disconnects&&d0){w.accepted=true;w.known=Math.max(w.known,RANK[receipt]);}
@@ -475,10 +482,10 @@ export async function exploreFoldResume(path) {
       // a read the app forwarded before the relay closed can still answer with the receipt after the
       // stream failed, as in the rows marked +.
       if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFailure)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);
-        // Once X has come, the read's GETs the app forwarded before the relay closed can be cut (its
-        // snapshot, or its status after the snapshot answered), and its status GET, sent once the snapshot
-        // answered, can meet the app server's refusal.
-        if(w.path===3&&read.beforeFailure&&w.loopFailed)next.push(`R${i}:cut`,`R${i}:D0/cut`,`R${i}:D0/fail`);return;}
+        // Once X has come, the read's GETs the app forwarded before the relay closed can be lost in its
+        // shutdown (its snapshot, or its status after the snapshot answered), and its status GET, sent
+        // once the snapshot answered, can meet the app server's refusal.
+        if(w.path===3&&read.beforeFailure&&w.loopFailed){for(const lost of ['cut','empty','reset'])next.push(`R${i}:${lost}`,`R${i}:D0/${lost}`);next.push(`R${i}:D0/fail`);}return;}
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();

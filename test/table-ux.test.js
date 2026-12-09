@@ -663,6 +663,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m95 reconcile releases the request on an unreceived status whose gate flag is `paused: null` (the sweep)
 //   m96 reconcile's catch releases the request on a read cut by the relay's shutdown, 409 APP_UNAVAILABLE
 //       (the sweep)
+//   m97 reconcile's catch releases the request on a SyntaxError (a 200 read whose body the app withheld)
+//       (the sweep)
+//   m98 reconcile's catch releases the request on a TypeError (a 200 read whose connection the app ended)
+//       (the sweep)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
