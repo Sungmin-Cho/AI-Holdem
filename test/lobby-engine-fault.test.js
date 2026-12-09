@@ -164,23 +164,49 @@ test('#383 the engine damage checks the loop inside the mutex and writes nothing
   assert.deepEqual(await releases.settled(), [false], 'the mutex is released, with nothing written');
 });
 
+// The retry's label (server/public/index.html).
+const RETRY_LABEL = '같은 액션 다시 보내기';
 // A table frame for the poll's browser expression. The expression reads only these elements.
 function fakeTable(initial = {}) {
   const clicks = [];
-  // The dock's feedback row (`.action-feedback`, the status's closest): app.js marks it `is-routine` for
-  // a plain "your turn" line, and table-mobile.css clips a routine row on a phone, the retry with it.
-  const feedback = { classes: [], classList: {
-    toggle(name, on = !feedback.classes.includes(name)) { feedback.classes = feedback.classes.filter((c) => c !== name).concat(on ? [name] : []); return on; },
-    add(name) { this.toggle(name, true); }, remove(name) { this.toggle(name, false); }, contains: (name) => feedback.classes.includes(name) } };
-  const el = (id, fields) => ({ id, hidden: false, disabled: false, textContent: '', classes: [],
-    classList: { contains(name) { return this.owner.classes.includes(name); } }, click() { clicks.push(id); },
-    closest: () => feedback, ...fields });
-  const nodes = {
-    '#action-bar': el('action-bar', { hidden: true }), '#btn-fold': el('btn-fold'), '#conn': el('conn', { classes: ['off'] }),
-    '#action-notice': el('action-notice', { hidden: true }), '#action-retry': el('action-retry', { hidden: true, disabled: true }),
-    '#action-status': el('action-status', { textContent: '현재 차례를 확인하는 중…' }),
+  // The dock as server/public/index.html nests it: the feedback row (`.action-feedback`) holds the status
+  // and the retry; the action area (`.action-area`) holds that row, the notice and the bar; the root
+  // stands for every ancestor above the area (the stage, the body). `closest` walks up as the DOM's does
+  // and gives the root for a selector nothing here matches. Each node keeps what can hide it from the
+  // player or take it from the player's hand: `hidden` (table.css makes it win), `inert`, and its style;
+  // the row also its class: app.js marks it `is-routine` for a plain "your turn" line, and
+  // table-mobile.css clips a routine row on a phone, the retry with it.
+  const styles = () => { const props = new Map(); return { props, setProperty(name, value) { props.set(name, String(value)); }, removeProperty(name) { props.delete(name); }, getPropertyValue: (name) => props.get(name) ?? '' }; };
+  const box = (fields) => {
+    const node = { id: '', hidden: false, inert: false, disabled: false, textContent: '', classes: [], style: styles(), parentElement: null, ...fields };
+    node.classList = {
+      toggle(name, on = !node.classes.includes(name)) { node.classes = node.classes.filter((c) => c !== name).concat(on ? [name] : []); return on; },
+      add(name) { this.toggle(name, true); }, remove(name) { this.toggle(name, false); }, contains: (name) => node.classes.includes(name),
+    };
+    node.closest = (selector) => {
+      for (let at = node; at; at = at.parentElement) {
+        if (selector.startsWith('.') ? at.classes.includes(selector.slice(1)) : selector === `#${at.id}`) return at;
+      }
+      return root;
+    };
+    return node;
   };
-  for (const node of Object.values(nodes)) node.classList.owner = node;
+  const root = box({ classes: ['stage'] });
+  const area = box({ classes: ['action-area'], parentElement: root });
+  const feedback = box({ classes: ['action-feedback'], parentElement: area });
+  const el = (id, parentElement, fields) => { const node = box({ id, parentElement, ...fields }); node.click = () => { clicks.push(id); }; return node; };
+  const value = (node, name) => node.style[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())] || node.style.props.get(name) || '';
+  const hides = (node) => node.hidden || node.inert || value(node, 'display') === 'none' || value(node, 'visibility') === 'hidden'
+    || value(node, 'opacity') === '0' || value(node, 'pointer-events') === 'none';
+  // Whether the player sees the node and can reach it: neither it nor any node it sits in is hidden.
+  const shown = (node) => { for (let at = node; at; at = at.parentElement) if (hides(at)) return false; return true; };
+  const bar = el('action-bar', area, { hidden: true });
+  const nodes = {
+    '#action-bar': bar, '#btn-fold': el('btn-fold', bar), '#conn': el('conn', root, { classes: ['off'] }),
+    '#action-notice': el('action-notice', area, { hidden: true }),
+    '#action-retry': el('action-retry', feedback, { hidden: true, disabled: true, textContent: RETRY_LABEL }),
+    '#action-status': el('action-status', feedback, { textContent: '현재 차례를 확인하는 중…' }),
+  };
   const set = ({ bar, fold, connected, notice, retry, status }) => {
     if (bar !== undefined) nodes['#action-bar'].hidden = !bar;
     if (fold !== undefined) nodes['#btn-fold'].disabled = !fold;
@@ -192,7 +218,7 @@ function fakeTable(initial = {}) {
   set(initial);
   const contentDocument = { querySelector: (selector) => nodes[selector] ?? null };
   const document = { querySelector: (selector) => (selector === '#table' ? { contentDocument } : null) };
-  return { document, clicks, set, routine: () => feedback.classes.includes('is-routine') };
+  return { document, clicks, set, routine: () => feedback.classes.includes('is-routine'), shown: (id) => shown(nodes[`#${id}`]) };
 }
 const run = (expression, document, now) => new Function('document', 'Date', `return ${expression};`)(document, { now });
 // `sleep` advances the clock and refuses to run more than `limit` times, so a poll that never stops
@@ -439,8 +465,6 @@ function appTable(network, { now }) {
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
   const tableNode = (id) => table.document.querySelector('#table').contentDocument.querySelector(`#${id}`);
-  // #conn as setConn toggles it: one class, 'on' or 'off'.
-  tableNode('conn').classList.toggle = function (name, on) { const owner = this.owner; owner.classes = owner.classes.filter((c) => c !== name).concat(on ? [name] : []); };
   // The fake retry button dispatches a click to the listeners added to it, as a button does.
   const retry = tableNode('action-retry'), listeners = [], press = retry.click;
   retry.addEventListener = (type, listener) => { if (type === 'click') listeners.push(listener); };
@@ -588,10 +612,11 @@ function appTable(network, { now }) {
     get ticks() { return ticks; },
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
-    notice: () => { const node = tableNode('action-notice'); return { hidden: node.hidden, text: node.textContent }; },
+    // `hidden`: whether the player does not see it, the nodes it sits in included.
+    notice: () => { const node = tableNode('action-notice'); return { hidden: !table.shown('action-notice'), text: node.textContent }; },
     get painted() { return painted; },
     // The retry as the player meets it: shown, enabled, and in a feedback row a phone does not clip.
-    retry: () => { const node = tableNode('action-retry'); return { hidden: node.hidden, disabled: node.disabled, routine: table.routine() }; },
+    retry: () => { const node = tableNode('action-retry'); return { hidden: !table.shown('action-retry'), disabled: node.disabled, routine: table.routine(), label: node.textContent }; },
   };
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -745,7 +770,7 @@ function assertShown(app) {
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
   const retry = app.retry();
   assert.deepEqual({ retry, notice: app.notice() }, {
-    retry: canRetry ? { hidden: false, disabled: false, routine: false } : { hidden: true, disabled: true, routine: retry.routine },
+    retry: canRetry ? { hidden: false, disabled: false, routine: false, label: RETRY_LABEL } : { hidden: true, disabled: true, routine: retry.routine, label: retry.label },
     notice: notice ? { hidden: false, text: NOTICE_WORDS[notice.code] } : { hidden: true, text: '' },
   }, 'the table shows the retry and the notice the controller holds');
 }
@@ -829,7 +854,7 @@ async function refusedFold() {
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
     { canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false }, 'the refused fold is kept and offered for a retry');
-  assert.deepEqual({ retry: app.retry(), notice: app.notice() }, { retry: { hidden: false, disabled: false, routine: false }, notice: { hidden: false, text: PAUSED } },
+  assert.deepEqual({ retry: app.retry(), notice: app.notice() }, { retry: { hidden: false, disabled: false, routine: false, label: RETRY_LABEL }, notice: { hidden: false, text: PAUSED } },
     'the player sees the retry and the refusal\'s notice, on a phone too');
   Object.assign(relay, { up: true, paused: true, waiting: false, statusReads: [] });
   return { clock, relay, app };
@@ -911,7 +936,7 @@ async function lostFold({ admitted = 'delivered' } = {}) {
   app.drop(); await app.settled();
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: true, connected: false });
-  assert.deepEqual(app.retry(), { hidden: false, disabled: false, routine: false }, 'the player sees the retry, on a phone too');
+  assert.deepEqual(app.retry(), { hidden: false, disabled: false, routine: false, label: RETRY_LABEL }, 'the player sees the retry, on a phone too');
   // The resumed relay, its gate closed until the loop resumes play.
   Object.assign(relay, { mode: 'up', paused: true });
   return { clock, relay, app };
