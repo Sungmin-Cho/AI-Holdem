@@ -667,6 +667,11 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (the sweep)
 //   m98 reconcile's catch releases the request on a TypeError (a 200 read whose connection the app ended)
 //       (the sweep)
+//   m99 reconcile's catch releases the request on a 503 RELAY_UNAVAILABLE while a POST is pending and
+//       before the stream has dropped (the loop's stop refusing a hint-clear's read before forwarding
+//       it) (the sweep)
+//   m100 app.js's hint-clear handler drops the stream's boot and marks the table disconnected on an
+//       epoch shaped like the relay's, a SHA-256 hex (test/lobby-engine-fault.test.js)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

@@ -18,6 +18,7 @@ import { publicSnapshot } from '../server/server.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
 import { viewFor } from '../engine/views.js';
+import { gameEpochOf } from '../publish-contract.js';
 import { HOST_ID } from '../shared/seat-roles.js';
 import { createHintState } from '../server/public/hint-format.js';
 import { isSpectating, viewerId } from '../server/public/seat-format.js';
@@ -393,6 +394,11 @@ function appSources() {
   };
   return appScripts;
 }
+// The game's epoch, the SHA-256 hex of its session token, as the relay derives it (publish-contract.js
+// gameEpochOf :155; server/server.js:1216) and the manager does (tools/session-manager.js:351-355): the
+// lobby's table link carries it as `epoch` (server/public/lobby.js:260, read at app-transport.js:4) and
+// the relay's hint-clear payload as `gameEpoch` (server/server.js:1237).
+const GAME_EPOCH = gameEpochOf('session-token-383');
 function appTable(network, { now }) {
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
@@ -448,7 +454,7 @@ function appTable(network, { now }) {
     $, console, URLSearchParams, Date,
     // What app.js imports: the real modules where the table's state depends on them.
     createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink,
-    appGameId: 'g-383', appEpoch: 'game-a', participantMode: false, authToken: () => 'token-383',
+    appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, authToken: () => 'token-383',
     transportFetch: async (endpoint, options = {}) => {
       if (endpoint === 'action') posts.push(JSON.parse(options.body));
       return network(endpoint, options, serve);
@@ -456,7 +462,7 @@ function appTable(network, { now }) {
     eventStream: (endpoint, options) => (es = scripts.eventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
     recoverFinalSnapshot: async () => null, goToLogin: noop, HOST_TOKEN_KEY: 'holdem-host-token',
     importModule: async (specifier) => ({ uuid: () => '00000000-0000-4000-8000-000000000001', specifier }),
-    location: { search: '?appGame=g-383&epoch=game-a' }, window: { addEventListener: noop },
+    location: { search: `?appGame=g-383&epoch=${GAME_EPOCH}` }, window: { addEventListener: noop },
     sessionStorage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) },
     document: { body: { classList: { toggle: noop, add: noop } }, querySelectorAll: () => [], createElement: () => other() },
     setInterval: (fn, ms) => { intervals.push({ fn, ms, next: now() + ms }); return intervals.length; }, clearInterval: noop,
@@ -500,7 +506,7 @@ function appTable(network, { now }) {
     hintClear: (decisionId) => {
       if (!attached) return;
       hintClears += 1;
-      send(`event: hint-clear\ndata: ${JSON.stringify({ gameEpoch: 'game-a', decisionId })}\n\n`);
+      send(`event: hint-clear\ndata: ${JSON.stringify({ gameEpoch: GAME_EPOCH, decisionId })}\n\n`);
     },
     get hintClears() { return hintClears; },
     // The dying relay ends the attached stream.

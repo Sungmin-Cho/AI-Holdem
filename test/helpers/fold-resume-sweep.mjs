@@ -41,11 +41,13 @@
 //   X           path 3: the loop failing, once: its relay closes, then the manager clears the session
 //               and reports error (path 1's loop is down before the fold). From then the app server
 //               answers a POST GAME_PAUSED and a read 503 SESSION_UNAVAILABLE without reaching a relay.
+//               X folds the two into one step; a GET or a POST reaching the app between them is refused
+//               before forwarding, 503 RELAY_UNAVAILABLE (R<i>:stopping, S:refused).
 //   P           the journey's drive pressing the retry the table offers (FOLD_DRIVE), each time it is
 //               offered until a GAME_PAUSED answer has arrived, and once more after it
 //   S:<answer>  that press's POST met: path 1 GAME_PAUSED; path 3, pressed before X, the first POST's
 //               answers (200 ok only before X), the 503, and after X GAME_PAUSED; pressed after X,
-//               GAME_PAUSED only
+//               GAME_PAUSED, or the 503 between the loop's failure and the session's clearing (see X)
 //   Y           that answer arriving
 //   H           path 3: a hint-clear's read before the first disconnect, once for each hint-clear the
 //               relay emitted: on accepting the fold, and on each 200 ok to a press
@@ -105,6 +107,10 @@
 //               its shutdown: cut before the relay's headers, which the app answers 409 APP_UNAVAILABLE;
 //               empty, a 200 whose body the app withholds (a SyntaxError in response.json()); reset, a
 //               200 whose connection the app ends mid-body (a TypeError)
+//   R<i>:stopping, R<i>:D0/stopping  path 3, once X has come: its snapshot GET, or (a read started before
+//               X) its status GET after the snapshot answered, reaching the app between the loop's failure
+//               and the manager clearing the session, which X folds into one step: refused before
+//               forwarding, 503 RELAY_UNAVAILABLE
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
 // 503 is answered once at most in an ordering, to the retry or to a read (its snapshot or its status).
 //
@@ -376,6 +382,12 @@ export async function exploreFoldResume(path) {
       // which app.js's response.json() fails as a SyntaxError; or a 200 whose connection it ends when the
       // closing relay ends the upstream mid-body (hostError: res.destroy()), a TypeError.
       const LOST={cut:CUT,empty:RESULT.empty,reset:RESULT.cut};
+      // Or a GET that reaches the proxy once the loop has failed but before the manager has cleared the
+      // session: relay access refuses it before forwarding while the loop's stop is requested (game-loop.js
+      // requestStop :8553 sets stopRequested, which relay-access.js observe :106 denies as STOPPING), and
+      // the proxy answers 503 RELAY_UNAVAILABLE (app-server.js:785), as it does a resume read; the manager
+      // clears the session only after requestStop (session-manager.js:485-502).
+      LOST.stopping=REFUSED[2];
       if(LOST[end]){read.d.reject(LOST[end]);return;}
       const [snapshot,seen]=end.split('/');
       // The status is a GET of its own (app.js getStatus), so the snapshot can answer and the status meet
@@ -441,8 +453,9 @@ export async function exploreFoldResume(path) {
       if(retry&&!retry.result){
         // Path 3: before the loop fails, the press reaches the relay (200 ok, or the answers of the relay
         // closing under it). After, the app server answers GAME_PAUSED at once; a press sent before can
-        // still meet the closing relay or time out, one sent after meets only GAME_PAUSED.
-        const names=w.path===1||(w.loopFailed&&!retry.beforeFailure)?['paused']:[...(w.loopFailed?['paused']:[]),'cut','empty','unavailable',...(w.world.relay==='up'?['ok']:[]),
+        // still meet the closing relay or time out, one sent after meets GAME_PAUSED, or the stop's 503
+        // before the manager clears the session (relay-access.js:106 STOPPING; app-server.js:785).
+        const names=w.path===1?['paused']:w.loopFailed&&!retry.beforeFailure?['paused',...(w.refusals<1?['refused']:[])]:[...(w.loopFailed?['paused']:[]),'cut','empty','unavailable',...(w.world.relay==='up'?['ok']:[]),
           ...(w.disconnects?['timeout']:[]),...(w.refusals<1?['refused']:[])];
         for(const name of names)next.push(`S:${name}`);
       }
@@ -485,7 +498,10 @@ export async function exploreFoldResume(path) {
         // Once X has come, the read's GETs the app forwarded before the relay closed can be lost in its
         // shutdown (its snapshot, or its status after the snapshot answered), and its status GET, sent
         // once the snapshot answered, can meet the app server's refusal.
-        if(w.path===3&&read.beforeFailure&&w.loopFailed){for(const lost of ['cut','empty','reset'])next.push(`R${i}:${lost}`,`R${i}:D0/${lost}`);next.push(`R${i}:D0/fail`);}return;}
+        if(w.path===3&&read.beforeFailure&&w.loopFailed){for(const lost of ['cut','empty','reset'])next.push(`R${i}:${lost}`,`R${i}:D0/${lost}`);next.push(`R${i}:D0/fail`);}
+        // Once X has come, any of its GETs not yet forwarded can meet the stop's refusal: the snapshot, or
+        // (a read started before X whose snapshot answered) the status.
+        if(w.path===3&&w.loopFailed){next.push(`R${i}:stopping`);if(read.beforeFailure)next.push(`R${i}:D0/stopping`);}return;}
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();
