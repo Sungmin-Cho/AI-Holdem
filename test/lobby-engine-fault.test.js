@@ -709,11 +709,14 @@ function appTable(network, { now }) {
         assert.deepEqual({ notice: this.notice(), retry: this.offered('action-retry') },
           { notice: { hidden: false, text: NOTICE_WORDS[refusal.code] }, retry: true }, `the refusal (${refusal.code}) of the shown decision's action stays on the table`);
       }
-      // While the table shows a decision whose last action's answer the network lost, with nothing sent
-      // since, the player sees that the action's result is unknown.
-      if (refusal?.lost !== undefined && shownDecision === refusal.decisionId && !sending) {
-        assert.deepEqual(this.notice(), { hidden: false, text: NOTICE_WORDS[refusal.lost] },
-          `the lost answer (${refusal.lost}) to the shown decision's action stays on the table`);
+      // While the table shows a decision whose last action was refused (any code: the retry is left to the
+      // controller's reconciliation, but for GAME_PAUSED above) or whose answer the network lost, with
+      // nothing sent since, the player sees that answer's notice.
+      if (refusal && shownDecision === refusal.decisionId && !sending) {
+        const said = refusal.lost ?? refusal.code;
+        assert.ok(Object.hasOwn(NOTICE_WORDS, said), `an answer these cases know the words of: ${said}`);
+        assert.deepEqual(this.notice(), { hidden: false, text: NOTICE_WORDS[said] },
+          `the answer (${said}) to the shown decision's action stays on the table`);
       }
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
