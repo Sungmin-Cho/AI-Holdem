@@ -767,6 +767,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, no retry while an action for the shown decision is on its way or accepted)
 //   m177 action-controller.js lets a fold with a note through on the decision the relay has closed
 //       (test/lobby-engine-fault.test.js, path 3 pressing fold through app.js's handler on every stale view)
+//   m179 action-controller.js lets a fold with a typed note through on the closed decision; m180 the same, spelled apart
+//       (test/lobby-engine-fault.test.js, those presses made with the note field empty and with a note typed)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

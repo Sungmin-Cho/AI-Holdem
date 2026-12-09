@@ -726,6 +726,8 @@ function appTable(network, { now }) {
     // ignores it).
     clickFold: () => tableNode('btn-fold').click(),
     clickRetry: () => tableNode('action-retry').click(),
+    // The intent note's field.
+    noteField: () => tableNode('intent-note'),
     // The journey's two clicks on fold without its checks: once, and again if it armed itself.
     driveFold: () => { const fold = tableNode('btn-fold'); fold.click(); if (fold.classList.contains('is-armed')) fold.click(); },
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
@@ -1426,16 +1428,21 @@ async function pathThree(order) {
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // The old view after the retry's STALE_DECISION: the bar up, fold enabled, and the notice shown. The
   // bare predicate the poll used before #383 takes this table as open. A player who presses fold there,
-  // through app.js's own handler (both clicks when it arms itself, the note field as the journey leaves
-  // it), sends nothing: the relay has closed that decision. The notice stays.
+  // through app.js's own handler (both clicks when it arms itself), sends nothing, with the note field
+  // empty as the journey leaves it or with a note typed in it: the relay has closed that decision. The
+  // notice stays.
   const staleClicks = [];
   const staleShown = async () => {
     assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'app.js shows the STALE_DECISION notice');
     assert.equal(readTable(app, HOST_TURN_OPEN, clock), true, 'the old view shows the bar with fold enabled');
-    const before = app.posts.length, clicked = app.table.clicks.length;
-    app.driveFold(); staleClicks.push(...app.table.clicks.slice(clicked)); await app.settled();
-    assert.deepEqual({ posts: app.posts.length, notice: app.notice() }, { posts: before, notice: { hidden: false, text: STALE } },
-      'a press of fold on the closed decision sends nothing, and its notice stays');
+    for (const note of ['', 'typed on the closed decision']) {
+      const before = app.posts.length, clicked = app.table.clicks.length, field = app.noteField(), left = field.value;
+      field.value = note;
+      app.driveFold(); staleClicks.push(...app.table.clicks.slice(clicked)); await app.settled();
+      field.value = left;
+      assert.deepEqual({ posts: app.posts.length, notice: app.notice() }, { posts: before, notice: { hidden: false, text: STALE } },
+        `a press of fold on the closed decision sends nothing, and its notice stays (note ${JSON.stringify(note)})`);
+    }
   };
   let overtakenRead = null;
   const overtake = async () => {
