@@ -751,6 +751,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, a dock that is down or blocked offering no action)
 //   m161 app.js's poll marks the recovered table disconnected once its decision is idle; m162 once it holds none
 //       (test/lobby-engine-fault.test.js, stillOpen's connection mark through each step and poll)
+//   m163 app.js marks the reconnected table disconnected while the held retry of a paused fold is pending
+//       (test/lobby-engine-fault.test.js, a table connected on a stream staying so while that stream is attached)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

@@ -551,6 +551,8 @@ function appTable(network, { now }) {
   // The relay's event stream.
   const encoder = new TextEncoder(), history = [];
   let attached = null, attaches = 0, hintClears = 0;
+  // The attached stream the table last showed itself connected on (settled()).
+  let connectedOn = null;
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
@@ -663,6 +665,10 @@ function appTable(network, { now }) {
     async settled() {
       await settled(); assertShown(this);
       assert.ok(posts.length <= table.clicks.length, `no action without a press: ${posts.length} POSTs for the presses ${JSON.stringify(table.clicks)}`);
+      // Once the table shows itself connected on a stream, it stays so while that stream is attached: only
+      // the stream's end (or a later one's attach) takes the mark off.
+      if (this.connected()) connectedOn = attached;
+      else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
