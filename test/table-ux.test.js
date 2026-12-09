@@ -803,6 +803,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       on its way (test/lobby-engine-fault.test.js, a still-held earlier answer let through while that fold is held)
 //   m222 the same once the next fold is accepted (the sweep's orders let a still-held answer through while the next
 //       fold is on its way, once it is accepted, or once the view after it is applied)
+//   m226 the same while the next decision is reconciling (the sweep's orders let a held answer through the first time
+//       the connected table's controller is in a phase, spread over the phases, while it holds another decision)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

@@ -568,6 +568,17 @@ function appTable(network, clock) {
   // either the refusal's code or the error that lost the answer. A later action replaces it.
   let refusal = null;
   let probes = 0;
+  // A case's still-held answer to an earlier action, let through the first time the table, showing itself
+  // connected, has its controller in a given phase while it holds another decision (lateAt, below):
+  // checked at every read the table starts, before it goes out, and at every settle.
+  let late = null;
+  const lateDue = () => {
+    if (!late || !late.held() || !tableNode('conn').classList.contains('on')) return false;
+    const { phase, decisionId } = context.actionController?.state ?? {};
+    if (phase !== late.phase || decisionId === late.decisionId) return false;
+    const { release } = late; late = null; release();
+    return true;
+  };
   // Set when the relay accepts an action the table sent, or answers a read of the action's status with the
   // game paused: app.js's interval then fires once at the next settle on a connected table, in the window
   // before anything else moves (see settled below).
@@ -654,6 +665,7 @@ function appTable(network, clock) {
       const readOn = attached;
       if (isRead) reading += 1;
       try {
+        if (isRead && lateDue()) await settled();
         if (isRead && readHold) { const hold = readHold; readHold = null; hold.taken = true; await hold.promise; }
         if (isRead && opening) { const hold = deferred(); opening.push(hold); await hold.promise; }
         response = refused ?? await network(endpoint, init, serve);
@@ -718,11 +730,14 @@ function appTable(network, clock) {
   return {
     table, posts, loading: context.loading,
     get controller() { return context.actionController; },
+    // Arm the late answer above: `release` lets it through, `held` tells whether one is still held.
+    lateAt: (phase, decisionId, { held, release }) => { late = { phase, decisionId, held, release }; },
     // Each time app.js has run to quiescence, the table shows what the controller painted and the dock
     // as the journey's predicate reads it (assertShown), and it has sent no action the player did not
     // press: a press of fold or of the retry sends one at most. Every case checks it wherever it waits.
     async settled() {
       await settled();
+      if (lateDue()) await settled();
       // An attempt the transport's back-off started on the case's clock opens as reconnect()'s does.
       if (openingDue) { openingDue = false; await this.opened(); }
       // app.js's interval, fired once more on a connected table at every settle where one of its requests
@@ -1018,8 +1033,13 @@ const readTable = (app, expression, clock) => { assertShown(app); return run(exp
 // An earlier action's answer still held on its way (the poll opened the next decision before a case let it
 // through) reaches the table at one point of the next decision's fold: while that fold is on its way
 // ('sending'), once the relay has accepted it ('accepted'), or once the view after it is applied
-// ('applied'). The order sweep spreads its orders over the three.
+// ('applied'). The order sweep lets it through earlier, in a phase of the controller's (LATE_PHASES).
 const LATE_ANSWER_POINTS = ['sending', 'accepted', 'applied'];
+// The order sweep's orders, spread by their letters over the controller's phases: each lets a held answer
+// to the fold's decision through the first time the connected table's controller is in that phase holding
+// another decision (the view with none, or the next), at a settle or as a read goes out. One never met is let through once
+// the view after the next decision's fold is applied.
+const LATE_PHASES = ['sending', 'accepted', 'reconciling', 'idle', 'paused', 'unknown', 'unreceived', 'delivered', 'consumed'];
 const stillOpen = async (app, relay, clock, { lateAnswer = 'sending' } = {}) => {
   assert.ok(LATE_ANSWER_POINTS.includes(lateAnswer));
   // At that point the stream stays live, and a press of fold or the retry sends nothing.
@@ -1868,10 +1888,17 @@ async function runAppOrder(path, stretches) {
     T: () => { relay.waiting = true; if (relay.receiptPhase === 'accepted') relay.receiptPhase = 'delivered'; },
     N: () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); },
     D: () => app.broadcast(1),
-    // A P before any retry was sent: this run repeats the run without P from here on.
+    // A P before any retry was sent, or after the held answer was let through late: this run repeats
+    // another from here on.
     P: async () => { if (!await releaseAnswers(app, relay)) throw new RepeatedRun(); },
   };
   relay.holdAnswers = stretches.some((stretch) => stretch.includes('P'));
+  let spread = 0;
+  for (const letter of stretches.join('|')) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
+  app.lateAt(LATE_PHASES[spread % LATE_PHASES.length], FOLD.decisionId, {
+    held: () => relay.answers.length > 0,
+    release: () => { relay.holdAnswers = false; for (const arrival of relay.answers.splice(0)) arrival.resolve(); },
+  });
   const steps = stretches.map((stretch) => async () => { for (const letter of stretch) { await events[letter](); await app.settled(); } });
   try {
     const { answers, seen, result } = await pollAfterResume(app, clock, steps);
@@ -1887,11 +1914,7 @@ async function runAppOrder(path, stretches) {
     assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every POST is the fold\'s request');
     assert.ok(result.retries.length <= 1 && app.posts.length === 1 + result.retries.length, `retries ${JSON.stringify(result.retries)}`);
     if (path === 1) assert.equal(result.retries.length, 1);
-    // Each order lets a still-held answer through at one point of the next fold, by its letters.
-    const letters = stretches.join('|');
-    let spread = 0;
-    for (const letter of letters) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
-    await stillOpen(app, relay, clock, { lateAnswer: LATE_ANSWER_POINTS[spread % LATE_ANSWER_POINTS.length] });
+    await stillOpen(app, relay, clock, { lateAnswer: 'applied' });
   } finally { app.close(); }
 }
 // Each path's orders run on each view set, so each of the two host decisions the table shows after resume
