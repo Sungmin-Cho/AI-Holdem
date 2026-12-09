@@ -2135,6 +2135,47 @@ test('#384: over HTTP a lab request whose retry meets a reclaim step that fails 
     ['refused', 'spot', 409, { ok: false, code: 'LOCKED' }, true, 0, 0],
     ['refused', 'gate', 200, { ok: true, locked: false, retry: true }, true, 0, 0],
   ]);
+  // An install step refused before the gate enters (the temporary directory's `mkdir`, the pid write into it; `EPERM`)
+  // leaves as its error over HTTP too: content 503 LAB_RECORD_FAILED, the poll 500 ERROR; nothing recorded or sent.
+  const installs = [];
+  for (const [step, route] of [['mkdir', 'spot'], ['mkdir', 'gate'], ['pid', 'spot'], ['pid', 'gate']]) {
+    const store = createOwnedTempDir('lab-service');
+    const isTmp = (file) => path.basename(file).startsWith('drill.lock.d.') && file.endsWith('.tmp');
+    let refused = 0;
+    const refusal = () => Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM', syscall: step === 'mkdir' ? 'mkdir' : 'open' });
+    const { service } = lab(t, { store, limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2 } });
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
+    t.after(() => handle.close());
+    const realMkdir = fs.mkdirSync, realWrite = fs.writeFileSync;
+    const mkdir = t.mock.method(fs, 'mkdirSync', function mkdirRefused(file, ...rest) {
+      if (step === 'mkdir' && isTmp(String(file))) { refused += 1; throw refusal(); }
+      return realMkdir.call(this, file, ...rest);
+    });
+    const write = t.mock.method(fs, 'writeFileSync', function writeRefused(file, ...rest) {
+      if (step === 'pid' && typeof file === 'string' && path.basename(file) === 'pid' && isTmp(path.dirname(file))) { refused += 1; throw refusal(); }
+      return realWrite.call(this, file, ...rest);
+    });
+    const content = route === 'spot';
+    let response, answer;
+    try {
+      response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, {
+        method: content ? 'POST' : 'GET',
+        headers: { 'x-drill-token': TOKEN, ...(content ? { 'content-type': 'application/json' } : {}) },
+        body: content ? JSON.stringify(RIVER) : undefined,
+      });
+      answer = await response.json();
+    } finally {
+      mkdir.mock.restore();
+      write.mock.restore();
+    }
+    installs.push([step, route, response.status, answer, refused > 0, ledgerRows(store).length, recent(store).length]);
+  }
+  assert.deepEqual(installs, [
+    ['mkdir', 'spot', 503, { ok: false, code: 'LAB_RECORD_FAILED' }, true, 0, 0],
+    ['mkdir', 'gate', 500, { ok: false, code: 'ERROR' }, true, 0, 0],
+    ['pid', 'spot', 503, { ok: false, code: 'LAB_RECORD_FAILED' }, true, 0, 0],
+    ['pid', 'gate', 500, { ok: false, code: 'ERROR' }, true, 0, 0],
+  ]);
 });
 
 // #384: a reclaim that leaves the lock's directory (its rmdir meets a name that is not the lock's) is the engine's

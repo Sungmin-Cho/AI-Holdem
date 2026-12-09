@@ -1633,14 +1633,19 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
     // wait at once, with options and with none.
     ['the wall clock set forward, the budget not spent', 1_000_000, 0, ['LOCKED', 0], { forward: true }],
     ['no options argument: the wall clock set forward', 1_000_000, 0, ['LOCKED', 0], { forward: true, options: false }],
+    // The owner dies during the wait that reaches the cap, its record left (a dead pid): the round at the cap still
+    // judges and reclaims it, and enters — with options and with none.
+    ['the owner dies in the wait that reaches the cap', 1_000_000, 0, ['entered', 1], { dies: true }],
+    ['no options argument: the owner dies in the wait that reaches the default cap', 1_000_000, 0, ['entered', 1], { dies: true, options: false }],
   ];
   // `args`: the options argument, or none at all.
   const entries = [
     ['withNamedLock', NAME, (engine, root, args) => engine.withNamedLock(root, NAME, () => 'entered', ...args)],
-    ['withMutation', '.mutex', (engine, root, args) => engine.withMutation(root, () => 'entered', ...args)],
+    // withMutation saves the state its section returns: one with a version to count up.
+    ['withMutation', '.mutex', (engine, root, args) => engine.withMutation(root, () => ({ state: { stateVersion: 0 } }), ...args)],
     ['runExclusive', '.mutex', (engine, root, args) => engine.runExclusive(root, () => 'entered', ...args)],
   ];
-  for (const [[entry, name, call], [label, start, spent, expected, { at = 'look', options = true, refused = null, forward = false, observer = true } = {}]] of entries.flatMap((e) => rows.map((r) => [e, r]))) {
+  for (const [[entry, name, call], [label, start, spent, expected, { at = 'look', options = true, refused = null, forward = false, observer = true, dies = false } = {}]] of entries.flatMap((e) => rows.map((r) => [e, r]))) {
     await t.test(`${entry}: ${label}`, async (t) => {
       const sleeper = registerOwnedProcess(spawnSleeper(30_000), 'mutex owner');
       t.after(() => { sleeper.kill(); });
@@ -1677,7 +1682,13 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
           return realOpen.call(this, file, ...rest);
         }) : null;
         const clock = t.mock.method(performance, 'now', () => mono);
-        const wait = t.mock.method(Atomics, 'wait', function waitSeen() { waits += 1; throw new Error('waited'); });
+        const wait = t.mock.method(Atomics, 'wait', function waitSeen() {
+          waits += 1;
+          if (!dies) throw new Error('waited');
+          fs.writeFileSync(path.join(dir, 'pid'), String(DEAD_PID));
+          mono = start + (options ? BUDGET_MS : DEFAULT_BUDGET_MS);
+          return 'timed-out';
+        });
         const platform = Object.getOwnPropertyDescriptor(process, 'platform');
         if (refused) Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
         try {
@@ -1697,7 +1708,8 @@ test('#385: by default the cap is in force with no hooks: a wall clock set back 
       // A refusal at the cap is thrown as that very object, told once to an observer passed; none is told otherwise.
       const toldRight = refused && expected[0] === refused
         ? thrown === refusal && told.length === (observer ? 1 : 0) && (!observer || told[0] === refusal) : told.length === 0;
-      assert.deepEqual([outcome, waits, back, toldRight, fs.readFileSync(path.join(dir, 'pid'), 'utf8')], [...expected, forward ? -HOUR : HOUR, true, String(sleeper.pid)]);
+      const record = fs.existsSync(path.join(dir, 'pid')) ? fs.readFileSync(path.join(dir, 'pid'), 'utf8') : null;
+      assert.deepEqual([outcome, waits, back, toldRight, record], [...expected, forward ? -HOUR : HOUR, true, dies ? null : String(sleeper.pid)]);
     });
   }
 });
@@ -2282,9 +2294,12 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
   const LAST = 'the owner lets go during the look, its pid file pending to the last try of the bound';
   const PAST = 'the owner lets go during the look, its pid file pending past the bound';
   const OTHER = 'the path names another directory by its rmdir';
-  for (const by of ['the owner lets go during the look', LAST, PAST, OTHER]) {
+  // Its last refused try a fraction of a millisecond short of the bound (1,999.75 ms), the next one clear: the helper is
+  // given main's whole 2,000 ms bound, so it tries again and the reclaim goes on.
+  const FRACTION = 'the owner lets go during the look, its pid file pending to a try a fraction of a millisecond short of the bound';
+  for (const by of ['the owner lets go during the look', LAST, PAST, OTHER, FRACTION]) {
     await t.test(by, async (t) => {
-      const clearsAt = by === LAST ? 102 : by === PAST ? Infinity : 2;
+      const clearsAt = by === LAST || by === FRACTION ? 102 : by === PAST ? Infinity : 2;
       const root = createOwnedTempDir('holdem-mutex-recheck');
       deadLock(root);
       const dir = path.join(root, NAME), pidFile = path.join(dir, 'pid');
@@ -2315,11 +2330,12 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
       // The driven clock, for the acquire only.
       // Each wait asked for is kept: the retry interval stays main's 20 ms whatever the clock does.
       const clocks = [], asked = [];
-      if (by === LAST || by === PAST) {
+      if (by === LAST || by === PAST || by === FRACTION) {
         let mono = 0;
+        const short = by === FRACTION ? 1999.75 : 1999;
         clocks.push(t.mock.method(performance, 'now', () => mono), t.mock.method(Atomics, 'wait', (...args) => {
           asked.push(args[3]);
-          mono = mono < 1980 ? mono + 20 : mono < 1999 ? 1999 : mono + 1;
+          mono = mono < 1980 ? mono + 20 : mono < short ? short : mono + 1;
           return 'timed-out';
         }));
       }
@@ -2338,7 +2354,7 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
       assert.deepEqual([outcome, rmdirs, seen.installs, left, kept], by === OTHER ? ['failed LOCKED', 1, 0, ['pid'], String(DEAD_PID)]
         : by === PAST ? ['failed LOCKED', 102, 0, ['pid'], String(DEAD_PID)]
           : [`entered ${process.pid}`, clearsAt, 1, null, null]);
-      if (by === LAST || by === PAST) assert.deepEqual([asked.length, [...new Set(asked)]], [101, [20]], 'the waits asked for');
+      if (by === LAST || by === PAST || by === FRACTION) assert.deepEqual([asked.length, [...new Set(asked)]], [101, [20]], 'the waits asked for');
     });
   }
 });
