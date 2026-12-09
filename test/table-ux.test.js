@@ -680,6 +680,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       realm (test/lobby-engine-fault.test.js)
 //   m104 reconcile's catch releases the request on a read that outlasted the controller's deadline,
 //       TIMEOUT (the sweep)
+//   m105 send's catch releases the request on a retry that outlasted the controller's deadline, TIMEOUT,
+//       after a GAME_PAUSED (the sweep)
+//   m106 app.js's notice painter hides a STALE_DECISION notice that is an object of the table's realm
+//       (test/lobby-engine-fault.test.js)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

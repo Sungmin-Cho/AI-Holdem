@@ -13,16 +13,13 @@ import util from 'node:util';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
-import { createActionController, formatActionNotice } from '../server/public/action-controller.js';
+import { formatActionNotice } from '../server/public/action-controller.js';
 import { publicSnapshot } from '../server/server.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
 import { viewFor } from '../engine/views.js';
 import { gameEpochOf } from '../publish-contract.js';
 import { HOST_ID } from '../shared/seat-roles.js';
-import { createHintState } from '../server/public/hint-format.js';
-import { isSpectating, viewerId } from '../server/public/seat-format.js';
-import { retainTurnDeadline, serverClockOffset, studyLink } from '../server/public/table-controls.js';
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../engine/cli.js');
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
@@ -395,6 +392,36 @@ function appSources() {
 // lobby's table link carries it as `epoch` (server/public/lobby.js:260, read at app-transport.js:4) and
 // the relay's hint-clear payload as `gameEpoch` (server/server.js:1237).
 const GAME_EPOCH = gameEpochOf('session-token-383');
+// The table's own copies of the server/public modules app.js imports that run for real here, as the
+// page loads them into the table's realm: each module's source as a function's body, its imports that
+// function's parameters (from the modules loaded before it), its exports returned.
+const TABLE_MODULES = ['replay-format.js', 'action-controller.js', 'hint-format.js', 'seat-format.js', 'table-controls.js'];
+let tableModuleScripts = null;
+function tableModules(context) {
+  tableModuleScripts ??= TABLE_MODULES.map((file) => {
+    const source = fs.readFileSync(new URL(`../server/public/${file}`, import.meta.url), 'utf8');
+    const imports = [...source.matchAll(/^import \{([^}]+)\} from '\.\/([\w-]+\.js)';$/gm)]
+      .map((match) => ({ names: match[1].split(',').map((name) => name.trim()), from: match[2] }));
+    assert.equal((source.match(/^import /gm) ?? []).length, imports.length, `${file} imports only names from modules here`);
+    const exports = [...source.matchAll(/^export (?:async )?(?:function|const) ([\w$]+)/gm)].map((match) => match[1]);
+    assert.equal((source.match(/^export /gm) ?? []).length, exports.length, `${file} exports only functions and constants`);
+    const params = imports.flatMap(({ names }) => names);
+    const body = source.replace(/^import .*$/gm, '').replace(/^export /gm, '');
+    return { file, imports, script: new vm.Script(`((${params.join(', ')}) => {\n${body}\nreturn { ${exports.join(', ')} };\n})`, { filename: file }) };
+  });
+  const loaded = {};
+  for (const { file, imports, script } of tableModuleScripts) {
+    const args = imports.flatMap(({ names, from }) => names.map((name) => {
+      assert.ok(loaded[from] && Object.hasOwn(loaded[from], name), `${file} imports ${name} from ${from}, loaded before it`);
+      return loaded[from][name];
+    }));
+    loaded[file] = script.runInContext(context)(...args);
+  }
+  return Object.assign({}, ...Object.values(loaded));
+}
+// The controller's notice, an object of the table's realm, copied into the test's, where strict deep
+// equality compares prototypes too.
+const noticeOf = (app) => { const { notice } = app.controller.state; return notice === null ? null : { ...notice }; };
 function appTable(network, { now }) {
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
@@ -448,10 +475,9 @@ function appTable(network, { now }) {
   const cancel = (id) => { timers.delete(id); };
   const context = vm.createContext({
     $, console, URLSearchParams, Date,
-    // The browser APIs app-transport.js uses besides those.
-    Headers, AbortController, DOMException, TextDecoderStream,
-    // What app.js imports: the real modules where the table's state depends on them.
-    createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink,
+    // The browser APIs app-transport.js uses besides those, and the timers of the controller's 8 s
+    // deadline (action-controller.js bounded; app.js's own timers are outside the parts run here).
+    Headers, AbortController, DOMException, TextDecoderStream, setTimeout, clearTimeout,
     appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, authToken: () => 'token-383',
     transportFetch: async (endpoint, options = {}) => {
       if (endpoint === 'action') posts.push(JSON.parse(options.body));
@@ -487,6 +513,9 @@ function appTable(network, { now }) {
   });
   // The table realm's own JSON, which builds the objects a browser's response.json() would.
   const tableJSON = vm.runInContext('JSON', context);
+  // What app.js imports: the real modules where the table's state depends on them, in the table's realm.
+  const { createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink } = tableModules(context);
+  Object.assign(context, { createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink });
   const tableEventStream = scripts.transport.runInContext(context);
   scripts.app.runInContext(context);
   assert.ok(es, 'app.js opens the event stream');
@@ -743,7 +772,7 @@ async function refusedFold() {
   gate.resolve(); relay.gate = null;
   await folding; await app.settled();
   await outageAttempt(app);
-  assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: app.controller.state.notice, connected: app.connected() },
+  assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
     { canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false }, 'the refused fold is kept and offered for a retry');
   Object.assign(relay, { up: true, paused: true, waiting: false, statusReads: [] });
   return { clock, relay, app };
@@ -900,7 +929,7 @@ async function pathOne(order) {
   relay.refuseAction = refuse; relay.holdDetachedReads = holdReads;
   if (order.startsWith('reconnect')) {
     await reconnect();
-    assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: app.controller.state.notice, paused: relay.paused },
+    assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: noticeOf(app), paused: relay.paused },
       { phase: 'unreceived', canRetry: true, notice: { code: 'GAME_PAUSED' }, paused: true }, 'the reconnected table still offers the retry while the gate is closed');
   }
   // The loop resumes play: the gate opens. The manager then reports playing, and the journey starts its
@@ -1112,7 +1141,7 @@ async function pathThree(order) {
   assert.equal(app.posts.length, retried ? 2 : 1);
   if (retried) assert.deepEqual(app.posts[1], app.posts[0], 'the retry is the lost fold\'s request');
   assert.equal(app.hintClears, 1, 'the relay wrote one hint-clear, when it accepted the fold');
-  assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: app.controller.state.notice, disabled: app.controller.state.disabled, connected: app.connected() },
+  assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: noticeOf(app), disabled: app.controller.state.disabled, connected: app.connected() },
     { decisionId: NEXT.decisionId, notice: null, disabled: false, connected: true });
   await stillOpen(app, relay, clock);
   app.close();
@@ -1265,7 +1294,7 @@ async function runAppOrder(path, stretches) {
       assert.equal(seen.slice(0, steps.length).at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run before the last event');
     }
     assert.equal(relay.held.view.legal?.decisionId, NEXT.decisionId, 'the relay holds the next decision');
-    assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: app.controller.state.notice, disabled: app.controller.state.disabled, connected: app.connected() },
+    assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: noticeOf(app), disabled: app.controller.state.disabled, connected: app.connected() },
       { decisionId: NEXT.decisionId, notice: null, disabled: false, connected: true }, 'the poll opened only the next decision');
     assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every POST is the fold\'s request');
     assert.ok(result.retries.length <= 1 && app.posts.length === 1 + result.retries.length, `retries ${JSON.stringify(result.retries)}`);

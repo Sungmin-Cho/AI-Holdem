@@ -22,11 +22,11 @@
 // Time bound. One test file must finish within 10 s on Windows CI, which ran this sweep about four times
 // slower than a local run (Node 20, 18 s at 6b01dd0). So MORE and the resume's D are not combined in one
 // ordering: each runs with every other event, but not with the other. That leaves out about a quarter of
-// path 3's transitions (78,341 to 59,544) and of path 1's (31,400 to 21,587). For the same reason a
-// read's timeout at the controller's deadline (R<i>:timeout) is swept in path 1's resume only: in path
-// 3's resume too it would take path 3 from 67,839 transitions to 115,257 (and its outage reads past the
-// 150,000 cap), while path 1 with it, 51,098, runs alongside in its own worker. Path 3's reads do not
-// time out here.
+// path 3's transitions (78,341 to 59,544) and of path 1's (31,400 to 21,587). For the same reason the
+// controller's 8 s deadline at resume (R<i>:timeout, a read's; S:timeout, a retry's) is swept in path 1
+// only: path 3's resume reads would take path 3 from 67,839 transitions to 115,257 (with its outage
+// reads, past the 150,000 cap), its resumed retries to 80,171, while path 1 with both, 58,424, runs
+// alongside in its own worker. Path 3's reads and resumed retries do not time out here.
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
@@ -82,7 +82,8 @@
 //               is offered
 //   S:<answer>  the relay meeting that retry: 200 ok on D0 (the relay then holds the receipt, and the
 //               stream, if reopened, queues a hint-clear); STALE_DECISION on GAP and NEXT. Or the app
-//               server's 503 RELAY_UNAVAILABLE before the relay.
+//               server's 503 RELAY_UNAVAILABLE before the relay. Or (path 1) the controller's 8 s TIMEOUT
+//               while the app still proves the new relay, which then does not forward it.
 //   Y           that answer arriving
 //   DELIVER     path 1: the resumed loop taking the accepted retry
 //   APPLY       the resumed loop applying the delivered fold (path 3: in the recovery's pause): GAP
@@ -123,8 +124,8 @@
 // 503 RELAY_UNAVAILABLE is answered once at most in an ordering, to a retry (in the stop window or at
 // resume) or to a resume read (its snapshot or its status). The stop window's refusals of outage reads
 // (R<i>:stopping, R<i>:D0/stopping) are outside that bound: every outage read X has come for can meet
-// one, and the ordering can still take the bounded 503 after them. A read times out once at most in an
-// ordering.
+// one, and the ordering can still take the bounded 503 after them. At resume a read or a retry times out
+// once at most in an ordering (path 1).
 //
 // Checks. After each event: every POST is the fold's request; on the next decision no notice; on GAP
 // no retry offer; on the old one the request is kept unless STALE_DECISION reached it while it was
@@ -353,7 +354,7 @@ export async function exploreFoldResume(path) {
       // cancellation proof); before, it forwards the press like the fold (see A), and the relay, still
       // up, answers the same request's idempotent 200 and emits a hint-clear to the stream it still has.
       const retry=pendingRetry(w);
-      retry.result=end;if(end==='refused')w.refusals+=1;
+      retry.result=end;if(end==='refused')w.refusals+=1;if(end==='timeout'&&w.stage===2)w.timeouts+=1;
       if(end==='ok'){if(!w.world.receipt)setWorld(w,{receipt:'accepted'});if(w.opened)w.stream.push('HINT');else if(!w.disconnects)w.hints+=1;}
     }
     else if(kind==='Y'){const retry=pendingRetry(w);const current=d0&&controller.state.requestId===w.request.requestId;
@@ -495,7 +496,11 @@ export async function exploreFoldResume(path) {
       // await state('playing')), and presses the retry each time the table offers it
       // (lobby-engine-fault.mjs resumePollScript).
       if(!retry&&relay==='up'&&gate==='playing'&&state.canRetry)next.push('P');
-      if(retry&&!retry.result){next.push(`S:${decision==='D0'?'ok':'stale'}`);if(w.refusals<1)next.push('S:refused');}
+      if(retry&&!retry.result){next.push(`S:${decision==='D0'?'ok':'stale'}`);if(w.refusals<1)next.push('S:refused');
+        // Path 1 (see Time bound): the app still proving the new relay (relay-access.js:157) when the
+        // controller's 8 s deadline aborts the POST (action-controller.js bounded); the proxy then refuses
+        // to forward it, its response gone (app-server.js revalidate: res.destroyed).
+        if(w.path===1&&w.timeouts<1)next.push('S:timeout');}
       if(retry&&retry.result)next.push('Y');
       if(!w.opened&&relay==='up')next.push('OPEN');
       if(w.opened&&!w.reconnected)for(const view of w.opening)next.push(`C:${view}`);
