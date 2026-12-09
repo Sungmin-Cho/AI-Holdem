@@ -592,7 +592,7 @@ function appTable(network, clock) {
   // While the stream opens slowly (the boot's opening and each reconnect, below), each read of the
   // table's waits here until it is let go. The boot's opening starts held. `openingDue` is set when the
   // transport's back-off fires on the case's clock (tick, below): the next settle lets that opening through.
-  let opening = [], openingDue = false;
+  let opening = [], openingDue = false, reopenings = 0;
   // The table's reads (its snapshot and status requests) on their way.
   let reading = 0;
   // The attached stream on which a snapshot read the table started after that attach was last answered.
@@ -745,7 +745,7 @@ function appTable(network, clock) {
       await settled();
       if (lateDue()) await settled();
       // An attempt the transport's back-off started on the case's clock opens as reconnect()'s does.
-      if (openingDue) { openingDue = false; await this.opened(); }
+      if (openingDue) { openingDue = false; await this.opened({ reopening: true }); }
       // app.js's interval, fired once more on a connected table at every settle where one of its requests
       // is on its way (an action, or a read), and at the settle after the relay accepted an action or
       // answered a status read with the game paused, before anything else moves: its phase against the case's events is arbitrary, so it runs as it is, off the
@@ -875,7 +875,7 @@ function appTable(network, clock) {
     // The stream's opening, let through slowly: each read the table starts is held until the one before
     // it is answered, and while one is on its way the table must not show itself connected: the mark
     // goes on only once the opening's reads are all answered. The boot's opening, once app.js has loaded.
-    async opened() {
+    async opened({ reopening = false } = {}) {
       const held = opening;
       assert.ok(held !== null, 'an opening is held');
       try {
@@ -886,6 +886,9 @@ function appTable(network, clock) {
           await settled();
         }
       } finally { opening = null; for (const hold of held) hold.resolve(); }
+      // Once the table has reopened, the player edits the intent note: an action sent again (the retry)
+      // is still the request the table first sent, note included, whatever the field holds now.
+      if (reopening) { const field = tableNode('intent-note'); field.value = `${field.value} (edited after reopening ${++reopenings})`; await settled(); }
     },
     // The transport's next attempt, now: its pending back-off timer fires, its opening let through as the
     // boot's is. False when none is pending (its stream is still attached).
@@ -894,7 +897,7 @@ function appTable(network, clock) {
       if (!pending) return false;
       opening = [];
       timers.delete(pending[0]); pending[1].fn();
-      await this.opened();
+      await this.opened({ reopening: true });
       return true;
     },
     automatic: () => { automatic = true; },

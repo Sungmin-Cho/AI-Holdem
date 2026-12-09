@@ -812,6 +812,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       .test.js, no notice while the table shows a decision it sent no action for, or none)
 //   m237 the same on the recovered decision while its own first fold is on its way (a notice only on a decision whose
 //       own last answered action the network refused or lost the answer to)
+//   m240 app.js sends a call for the retry when the note field changed since the fold; m241 the retry takes the edited
+//       note (test/lobby-engine-fault.test.js, the player edits the note after every reopening)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
