@@ -468,7 +468,7 @@ const GAME_EPOCH = gameEpochOf('session-token-383');
 // page loads them into the table's realm: each module's source as the body of a strict function (a
 // module is strict), its imports that function's parameters (from the modules loaded before it), its
 // exports returned.
-const TABLE_MODULES = ['replay-format.js', 'action-controller.js', 'hint-format.js', 'seat-format.js', 'table-controls.js'];
+const TABLE_MODULES = ['replay-format.js', 'action-controller.js', 'hint-format.js', 'seat-format.js', 'table-controls.js', 'uuid.js'];
 let tableModuleScripts = null;
 function tableModules(context) {
   tableModuleScripts ??= TABLE_MODULES.map((file) => {
@@ -594,7 +594,9 @@ function appTable(network, { now }) {
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
     recoverFinalSnapshot: async () => null, goToLogin: noop, HOST_TOKEN_KEY: 'holdem-host-token',
-    importModule: async (specifier) => ({ uuid: () => '00000000-0000-4000-8000-000000000001', specifier }),
+    // initializeController's dynamic import: uuid.js itself, from the table's modules (with the page's crypto).
+    importModule: async (specifier) => { assert.equal(specifier, './uuid.js'); return { uuid: tableUuid }; },
+    crypto: globalThis.crypto,
     location: { search: `?appGame=g-383&epoch=${GAME_EPOCH}` }, window: { addEventListener: noop },
     sessionStorage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) },
     document: { body: { classList: { toggle: noop, add: noop } }, querySelectorAll: () => [], createElement: () => other() },
@@ -620,7 +622,7 @@ function appTable(network, { now }) {
   // The table realm's own JSON, which builds the objects a browser's response.json() would.
   const tableJSON = vm.runInContext('JSON', context);
   // What app.js imports: the real modules where the table's state depends on them, in the table's realm.
-  const { createActionController: realController, formatActionNotice, createHintState, formatHint, hintPotPercent, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink } = tableModules(context);
+  const { createActionController: realController, formatActionNotice, createHintState, formatHint, hintPotPercent, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink, uuid: tableUuid } = tableModules(context);
   // The state the controller last gave app.js to paint (its onState), which is what the table should show.
   let painted = null;
   // And the controller's last send, as app.js's own press started it, so that a case can wait for it.
@@ -785,13 +787,20 @@ const statusOf = (relay) => {
 const readTable = (app, expression, clock) => { assertShown(app); return run(expression, app.table.document, clock.now); };
 // A later publication of the same decision (the loop republishing its view, with no events) changes no
 // controller state, so app.js's paint after render() is the last to paint the action bar: the decision
-// stays open, and the player still sees it as the next decision opened (assertCleared).
+// stays open, and the player still sees it as the next decision opened (assertCleared). Then the player
+// acts on it: the journey's drive presses fold there, and app.js sends one new request, for that decision.
 const stillOpen = async (app, relay, clock) => {
   relay.held = { ...relay.held, revision: relay.held.revision + 1 };
   app.commit(relay.held); app.broadcast();
   await app.settled();
   assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'a later view of the same decision keeps it open');
   assertCleared(app);
+  const before = app.posts.slice();
+  // The press's send is not awaited: only its POST is checked here, whatever the relay answers it.
+  app.pressFold(); await app.settled();
+  const next = app.posts.slice(before.length);
+  assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
+  assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
 };
 const deferred = () => { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve; }); return d; };
 
