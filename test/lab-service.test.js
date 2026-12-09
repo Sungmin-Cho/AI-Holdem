@@ -2011,6 +2011,31 @@ test('#384: only a judging read of the drill lock that the engine deferred fails
     bareOutcome = await labGate(bare, { entered: () => { throw bareFailure; } }).then(() => 'entered', (error) => error);
   } finally { Object.defineProperty(process, 'platform', platform); }
   assert.deepEqual([bareOutcome === bareFailure, fs.existsSync(training(bare, 'drill.lock.d'))], [true, false], 'no lock hooks');
+  // Outside Windows (the platform as it is, no lockHooks): the judging open of a dead owner's pid file refused (`EBUSY`,
+  // `EPERM`) is not deferred, so it is no contention either: that very error leaves the gate after one refused open,
+  // nothing entered, the pid file kept.
+  if (process.platform !== 'win32') {
+    for (const code of ['EBUSY', 'EPERM']) {
+      const posix = createOwnedTempDir('lab-service');
+      deadLockAt(posix);
+      const pidFile = path.join(training(posix, 'drill.lock.d'), 'pid');
+      const realOpen = fs.openSync;
+      let opens = 0, entered = 0, thrown = null;
+      fs.openSync = (file, ...rest) => {
+        if (typeof file === 'string' && path.resolve(file) === path.resolve(pidFile)) {
+          opens += 1;
+          if (opens === 1) { thrown = refused(code, 'open'); throw thrown; }
+        }
+        return realOpen(file, ...rest);
+      };
+      let outcome;
+      try {
+        outcome = await labGate(posix, { entered: () => { entered += 1; } }).then(() => 'entered', (error) => error);
+      } finally { fs.openSync = realOpen; }
+      assert.deepEqual([outcome === thrown && thrown !== null, opens, entered, fs.readFileSync(pidFile, 'utf8')], [true, 1, 0, '4194300'],
+        `no lock hooks, ${process.platform}, the judging open refused (${code}): ${outcome?.code}`);
+    }
+  }
 });
 
 // #384: before the gate enters, an install step that fails — the drill lock's temporary directory cannot be made, or

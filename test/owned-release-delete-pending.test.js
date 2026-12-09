@@ -1600,13 +1600,16 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   const endedAfter = checkParents(mixed, (parent) => (parent.pid === PARENT.pid ? { ...PARENT, status: 'alive' } : null));
   assert.deepEqual([endedAfter, [...mixed.keys()]], [true, ['a']]);
   // Two registrations, both reads completing with the same live lock — B's (A let go and B took it): B counts alive and
-  // stays; A, whose lock that is not, goes — in either order of the two.
+  // stays; A, whose lock that is not, goes — in either order of the two, the entries as a fixture holds them and as the
+  // child stores them (`status: 'alive'`).
   const B = { ...PARENT, pid: 4243, startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', stat: { dev: 1n, ino: 12n }, pidStat: { dev: 1n, ino: 13n } };
-  for (const order of [['a', 'b'], ['b', 'a']]) {
-    const both = new Map(order.map((key) => [key, key === 'a' ? PARENT : B]));
-    let bothReads = 0;
-    const handedOver = checkParents(both, () => { bothReads += 1; return { ...B, status: 'alive' }; });
-    assert.deepEqual([handedOver, [...both.keys()], bothReads], [true, ['b'], 2], `both reads find B's lock, ${order.join(' then ')}`);
+  for (const [shape, entryOf] of [['fixture', (entry) => entry], ['stored', (entry) => ({ ...entry, status: 'alive' })]]) {
+    for (const order of [['a', 'b'], ['b', 'a']]) {
+      const both = new Map(order.map((key) => [key, entryOf(key === 'a' ? PARENT : B)]));
+      let bothReads = 0;
+      const handedOver = checkParents(both, () => { bothReads += 1; return { ...B, status: 'alive' }; });
+      assert.deepEqual([handedOver, [...both.keys()], bothReads], [true, ['b'], 2], `both reads find B's lock, ${order.join(' then ')} (${shape})`);
+    }
   }
 });
 
@@ -1771,17 +1774,18 @@ test('#384: a real checkpoint keeps a parent whose loop lock record cannot be re
 // lock record refused with `code` while the flag file exists (only in its checkpoints with `scope: 'checkpoint'`). The
 // preload's log holds one line per refused open, its code and the child's clock at it; one per open it lets through
 // (`read`); and the child's clock when it writes its STUDY_CHILD_STOPPED line and at its exit — each with the async id
-// of the callback it was written in (`cb`: one checkpoint's lines share it).
+// of the callback it was written in (`cb`: one checkpoint's lines share it); and `done` when a checkpoint that wrote a
+// `read` or refusal line has returned.
 const REFUSE_PRELOAD = new URL('./helpers/refuse-record-preload.mjs', import.meta.url).href;
 const refusalEntriesIn = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
   .map((line) => { const [code, at, cb] = line.split(' '); return { code, at: Number(at), cb }; });
-const refusalsIn = (log) => refusalEntriesIn(log).filter((entry) => !['exit', 'stopped', 'read'].includes(entry.code));
+const refusalsIn = (log) => refusalEntriesIn(log).filter((entry) => !['exit', 'stopped', 'read', 'done'].includes(entry.code));
 const readsIn = (log) => refusalEntriesIn(log).filter((entry) => entry.code === 'read').map((entry) => entry.at);
 const stoppedIn = (log) => refusalEntriesIn(log).find((entry) => entry.code === 'stopped')?.at;
 const stopEntryIn = (log) => refusalEntriesIn(log).find((entry) => entry.code === 'stopped');
 // A store prepared by a launch, its first service stopped; a child serving it with the preload (`config`, its test
-// options); the parent attached by the client, as in production.
-async function serveRefusedRecord(t, code, config, { scope = null } = {}) {
+// options); the parent attached by the client, as in production (`attach: false`: no parent attached yet).
+async function serveRefusedRecord(t, code, config, { scope = null, attach = true } = {}) {
   const { storeDir, handle, api } = await launch(t, { testOptions: { idleTimeoutMs: 60_000 } });
   await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
   const parent = acquireOwnedLock(storeDir, 'loop.lock.d');
@@ -1795,7 +1799,7 @@ async function serveRefusedRecord(t, code, config, { scope = null } = {}) {
   });
   await until(() => readOwnedLock(path.join(storeDir, '.training'), 'study.lock.d')?.status === 'alive'
     && fs.existsSync(descriptorPath(storeDir)));
-  const attached = await api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime } });
+  const attached = attach ? await api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime } }) : null;
   return { storeDir, api, parent, flag, log, attached, ...served };
 }
 
@@ -1931,43 +1935,64 @@ test('#384: a real child with the parent lines option takes a parent attached ag
 
 // #384 (§2.3, main's rule kept): with no test option, a parent attached again after the same process took its lock
 // anew is registered against the new lock. A real child, checkpoints 1,000 ms apart, an idle timeout of 3 s; nothing is
-// refused (the preload only logs the record's opens). Right after a checkpoint's read of the parent's record, the
-// parent's lock directory is moved aside — so the new lock's directory and record cannot read as the old ones — and the
-// same process takes the lock anew and is attached again: the same pid and start time, the same registration key. The
-// same child then reads the new record at checkpoints past its idle timeout after that attach, still serving, with no
-// request reaching it meanwhile (a request counts as activity). A child that kept the old registration would find the
-// new lock unlike it at its next checkpoint, drop it, and idle out. The attach comes before the next checkpoint (within
-// 700 ms of the read it follows), or the case says so: a checkpoint in between would end the old registration first.
-// Not on Windows: a lock directory moved aside under a running child there meets its checkpoint's ACL proof of the
-// parent's lock, the boundary stated for a parent that lets its lock go; the attach handler is the same code there.
+// refused (the preload only logs the record's opens, and when a checkpoint that read it has returned). Once a
+// checkpoint that read the parent's record has returned, the lock is taken anew so that it reads unlike the old one —
+// its directory moved aside and a new lock taken by the same process (a new directory and pid file), or its pid file
+// replaced in place by a new file with the same bytes (the directory the same, as a file system that hands the same
+// directory number out again would have it) — and the parent is attached again: the same pid and start time, the same
+// registration key. The same child then reads the new record at checkpoints past its idle timeout after that attach,
+// still serving, with no request reaching it meanwhile (a request counts as activity). A child that kept the old
+// registration (or refreshed only some of it) would find the new lock unlike it at its next checkpoint, drop it, and
+// idle out. The attach comes before the next checkpoint (within 700 ms of the read), or the case says so: a checkpoint
+// in between would end the old registration first. Not on Windows: a lock directory moved aside or a pid file
+// replaced under a running child there meets its checkpoint's ACL proof of the parent's lock, the boundary stated for a
+// parent that lets its lock go; the attach handler is the same code there.
 test('#384: with no option, a parent attached again after it took its lock anew stays registered against its new lock', {
-  timeout: 2 * STOP_BUDGET, skip: process.platform === 'win32' && 'a parent replacing its lock on Windows meets the ACL proof\'s stated boundary',
+  timeout: 4 * STOP_BUDGET, skip: process.platform === 'win32' && 'a parent replacing its lock on Windows meets the ACL proof\'s stated boundary',
 }, async (t) => {
   const IDLE = 3000;
-  const { storeDir, api, parent, log, attached, stderr, closed, child } = await serveRefusedRecord(t, 'EBUSY', { idleTimeoutMs: IDLE, checkpointMs: 1000 });
-  // Just after a checkpoint read the record: the old lock moved aside, the lock taken anew, the parent attached again.
-  const counted = readsIn(log).length;
-  await until(() => readsIn(log).length > counted, 30_000);
-  const lastRead = readsIn(log).at(-1);
-  const aside = path.join(storeDir, 'loop.lock.d.aside');
-  fs.renameSync(parent.dir, aside);
-  let again = null;
-  try {
-    again = acquireOwnedLock(storeDir, 'loop.lock.d');
-    const old = fs.statSync(aside, { bigint: true }), fresh = fs.statSync(again.dir, { bigint: true });
-    await api.ensureStudyService(storeDir, { parentIdentity: { pid: again.pid, startTime: again.startTime }, existingOnly: true });
-    const reattached = Date.now();
-    await until(() => readsIn(log).some((at) => at >= reattached + IDLE + 1000) || /^STUDY_CHILD_STOPPED /m.test(stderr()), 60_000);
-    const stillServing = !/^STUDY_CHILD_STOPPED /m.test(stderr());
-    const kept = stillServing && await api.inspectStudyService(storeDir).then((found) => found.instanceId === attached.instanceId, () => false);
-    child.kill('SIGTERM');
-    await closed;
-    assert.deepEqual([reattached - lastRead < 700, again.pid === parent.pid && again.startTime === parent.startTime, old.ino !== fresh.ino || old.dev !== fresh.dev, stillServing, kept],
-      [true, true, true, true, true], `attached ${reattached - lastRead} ms after the read\n${stderr()}`);
-  } finally {
-    // The old lock put back, for the fixture's own release.
-    if (again) releaseOwnedLock(again);
-    if (!fs.existsSync(parent.dir)) fs.renameSync(aside, parent.dir);
+  for (const how of ['a new directory', 'the same directory, a new pid file']) {
+    await t.test(how, async (t) => {
+      const { storeDir, api, parent, log, attached, stderr, closed, child } = await serveRefusedRecord(t, 'EBUSY', { idleTimeoutMs: IDLE, checkpointMs: 1000 });
+      // A checkpoint reads the record and returns: then the lock is taken anew and the parent attached again.
+      const counted = readsIn(log).length;
+      await until(() => readsIn(log).length > counted, 30_000);
+      const lastRead = refusalEntriesIn(log).filter((entry) => entry.code === 'read').at(-1);
+      await until(() => refusalEntriesIn(log).some((entry) => entry.code === 'done' && entry.cb === lastRead.cb), 30_000);
+      const record = path.join(parent.dir, 'pid');
+      const before = { dir: fs.statSync(parent.dir, { bigint: true }), pid: fs.statSync(record, { bigint: true }) };
+      const aside = path.join(storeDir, 'loop.lock.d.aside');
+      let again = null;
+      try {
+        if (how === 'a new directory') {
+          fs.renameSync(parent.dir, aside);
+          again = acquireOwnedLock(storeDir, 'loop.lock.d');
+        } else {
+          // The same bytes and the same mode, a new file.
+          const mode = Number(before.pid.mode & 0o777n);
+          fs.writeFileSync(`${record}.new`, fs.readFileSync(record), { mode });
+          fs.chmodSync(`${record}.new`, mode);
+          fs.renameSync(`${record}.new`, record);
+        }
+        const after = { dir: fs.statSync(parent.dir, { bigint: true }), pid: fs.statSync(record, { bigint: true }) };
+        const owner = again ?? parent;
+        await api.ensureStudyService(storeDir, { parentIdentity: { pid: owner.pid, startTime: owner.startTime }, existingOnly: true });
+        const reattached = Date.now();
+        await until(() => readsIn(log).some((at) => at >= reattached + IDLE + 1000) || /^STUDY_CHILD_STOPPED /m.test(stderr()), 60_000);
+        const stillServing = !/^STUDY_CHILD_STOPPED /m.test(stderr());
+        const kept = stillServing && await api.inspectStudyService(storeDir).then((found) => found.instanceId === attached.instanceId, () => false);
+        child.kill('SIGTERM');
+        await closed;
+        const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+        assert.deepEqual([reattached - lastRead.at < 700, owner.pid === parent.pid && owner.startTime === parent.startTime,
+          how === 'a new directory' ? !same(before.dir, after.dir) : same(before.dir, after.dir), !same(before.pid, after.pid), stillServing, kept],
+        [true, true, true, true, true, true], `attached ${reattached - lastRead.at} ms after the read\n${stderr()}`);
+      } finally {
+        // The old lock put back, for the fixture's own release.
+        if (again) releaseOwnedLock(again);
+        if (!fs.existsSync(parent.dir) && fs.existsSync(aside)) fs.renameSync(aside, parent.dir);
+      }
+    });
   }
 });
 
@@ -2187,9 +2212,10 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 //   `fetch failed` is sent again after the parent is read again (between the two requests), and ends a study failure
 //   naming it if the parent let its lock go meanwhile, or if another live process holds the lock in its place, or if
 //   the parent's owner cannot be proved (its record gone, or on macOS its start time not provable); after a 200, the client's own check that finds the parent's
-//   record gone is a mismatch; after a 200, a PowerShell timeout in that check is followed by another read of the
-//   parent and the request sent again; after a lost request, a read of the parent again that fails ends the attach
-//   with that failure, nothing sent again.
+//   record gone is a mismatch, and so is one that finds another live process holding the lock in the parent's place;
+//   after a 200, a PowerShell timeout in that check is followed by another read of the parent and the request sent
+//   again; after a lost request (in either form), a read of the parent again that fails ends the attach with that
+//   failure, nothing sent again.
 // Every case reads the parent's record before its request (`atPost` > 0), so a zero after it is a real count.
 test('#384: a real service\'s parent attach refused another way ends at once; the transport retries are main\'s', { timeout: STOP_BUDGET }, async (t) => {
   const { watchParentRecord } = await import('./helpers/parent-record-watch.mjs');
@@ -2288,11 +2314,21 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       throw wrappedLoss();
     }), detail: [/fetch failed/] }),
     await attach({ answer: once(() => { fs.renameSync(record, moved); return json(200, { ok: true })(); }) }),
+    // After a 200, another live process holds the lock in the parent's place: the client's own check finds it, a mismatch.
+    await attach({ answer: once(async () => {
+      fs.renameSync(parent.dir, movedLock);
+      replacement = await liveOwnedLock(storeDir, 'loop.lock.d');
+      return json(200, { ok: true })();
+    }) }),
     await attach({ failAfterPost: () => Object.assign(
       new Error('STUDY_DESCRIPTOR_CORRUPT before powershell:status=null error=ETIMEDOUT stderr='), { code: 'STUDY_DESCRIPTOR_CORRUPT' }) }),
     // A lost request, and the read of the parent again after it fails (its open refused, EACCES): that failure ends the
     // attach — the parent is not taken as alive, and nothing is sent again.
     await attach({ answer: once(() => Promise.reject(new TypeError('fetch failed'))),
+      failAfterPost: () => Object.assign(new Error(`EACCES: permission denied, open '${record}'`), { code: 'EACCES', errno: -13, syscall: 'open', path: record }),
+      detail: [/EACCES/] }),
+    // The same after the lost request in its wrapped form.
+    await attach({ answer: once(() => Promise.reject(wrappedLoss())),
       failAfterPost: () => Object.assign(new Error(`EACCES: permission denied, open '${record}'`), { code: 'EACCES', errno: -13, syscall: 'open', path: record }),
       detail: [/EACCES/] }),
   ];
@@ -2336,8 +2372,11 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     // The record is gone, so the check after the 200 finds nothing to open.
     ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
+    // Another live owner after the 200: its record read once, a mismatch.
+    ['PARENT_IDENTITY_MISMATCH', true, 1, 1, true],
     ['attached', 2, true, 'fail,open'],
-    // The read again after a lost request fails: one request, no open of the record after it.
+    // The read again after a lost request fails: one request, no open of the record after it — in either form of the loss.
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
   ]);
   // The same pid read again as another live process — another start time, as a reused pid reads: macOS, where a start
@@ -2400,12 +2439,13 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
 // reaching the child, not answered in its place. The preload refuses the record's opens in the child (EBUSY, EPERM)
 // while the flag exists; this process's client is watched as above. The child answers 500 STUDY_DESCRIPTOR_CORRUPT on
 // the wire, and the client ends with that failure at once: one attach request, the answer's status and code in its
-// message, no open of the parent's record after it.
-test('#384: a real child whose own read of the parent record is refused at an attach answers 500 STUDY_DESCRIPTOR_CORRUPT, final', { timeout: 2 * STOP_BUDGET }, async (t) => {
+// message, no open of the parent's record after it. With the parent already attached, and as the first attach of a
+// child with no parent registered (a new game's).
+test('#384: a real child whose own read of the parent record is refused at an attach answers 500 STUDY_DESCRIPTOR_CORRUPT, final', { timeout: 4 * STOP_BUDGET }, async (t) => {
   const { watchParentRecord } = await import('./helpers/parent-record-watch.mjs');
-  for (const code of ['EBUSY', 'EPERM']) {
-    await t.test(code, async () => {
-      const { storeDir, api, parent, flag, log, closed, child } = await serveRefusedRecord(t, code, { idleTimeoutMs: 60_000, checkpointMs: 1000 });
+  for (const [code, first] of [['EBUSY', false], ['EPERM', false], ['EBUSY', true], ['EPERM', true]]) {
+    await t.test(`${code}${first ? ', the first attach' : ''}`, async () => {
+      const { storeDir, api, parent, flag, log, closed, child } = await serveRefusedRecord(t, code, { idleTimeoutMs: 60_000, checkpointMs: 1000 }, { attach: !first });
       fs.writeFileSync(flag, '');
       let answered = null;
       const realFetch = globalThis.fetch;
@@ -2558,6 +2598,23 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
         throw refusal;
       }, 600_000, ...(given ? [{ platform: 'win32' }] : [])), { now: () => at }).then((value) => value, (error) => error));
       assert.deepEqual([outcome === refusal, begun], [true, [0, 40]], `${refusal?.fsCode} ${given ? 'platform passed' : 'no third argument'}`);
+    }
+  }
+  // The platform budget spent by the first refused read itself (60 ms; the read takes 100 ms): the bound cannot be set,
+  // and that refusal is thrown — that very object, with its fsCode — after one read, `EBUSY` and `EPERM` alike, with the
+  // platform passed and with no third argument.
+  for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
+    for (const given of [true, false]) {
+      let at = 0, refusal = null;
+      const begun = [];
+      const outcome = await around(given, () => withPlatformDeadline(60, () => readSettled(() => {
+        begun.push(at);
+        at += 100;
+        if (begun.length > 1) return 'read';
+        refusal = make();
+        throw refusal;
+      }, 600_000, ...(given ? [{ platform: 'win32' }] : [])), { now: () => at }).then((value) => value, (error) => error));
+      assert.deepEqual([outcome === refusal, outcome?.fsCode, begun], [true, refusal?.fsCode, [0]], `${refusal?.fsCode} ${given ? 'platform passed' : 'no third argument'}`);
     }
   }
   // The budget runs out during a read again (`platformTimeout` inside it throws a spent budget, which names no fsCode):

@@ -5,13 +5,15 @@
 // named by HOLDEM_TEST_REFUSE_LOG: the code and this process's `Date.now()` at the refusal; an open of that file it lets
 // through appends `read` and the clock then. When the process writes its STUDY_CHILD_STOPPED line it appends `stopped`
 // and its clock then, and when it exits, `exit` and its clock then. Each line ends with the async id of the callback it
-// was written in (`executionAsyncId()`): a timer's own, so two lines written in one checkpoint carry the same id. With
+// was written in (`executionAsyncId()`): a timer's own, so two lines written in one checkpoint carry the same id. A
+// timer's callback that wrote a `read` or refusal line appends `done`, its clock and that id once it has returned (an
+// async hook's `after`): the checkpoint has judged what it read. With
 // HOLDEM_TEST_REFUSE_SCOPE=checkpoint only opens made in a timer's callback (a checkpoint) are refused; one made while
 // a request is handled goes through. The child's own code is not changed: it reads through the shared `fs` and writes
 // through `process.stderr` as it always does. Paths are compared by their folder's real name.
 import fs from 'node:fs';
 import path from 'node:path';
-import { executionAsyncId, executionAsyncResource } from 'node:async_hooks';
+import { createHook, executionAsyncId, executionAsyncResource } from 'node:async_hooks';
 
 const record = process.env.HOLDEM_TEST_REFUSE_RECORD;
 const flag = process.env.HOLDEM_TEST_REFUSE_FLAG;
@@ -30,16 +32,25 @@ function canonical(file) {
 if (record && flag && code && log) {
   const target = canonical(record);
   const realOpen = fs.openSync;
+  // The timer callbacks that wrote a line, told when they return.
+  const marked = new Set();
+  const mark = () => { if (inTimer()) marked.add(executionAsyncId()); };
+  createHook({ after(asyncId) {
+    if (!marked.delete(asyncId)) return;
+    try { fs.appendFileSync(log, `done ${Date.now()} ${asyncId}\n`); } catch { /* the test reads what is there */ }
+  } }).enable();
   fs.openSync = function openRefused(file, ...rest) {
     if (typeof file === 'string' && path.basename(file) === path.basename(target) && canonical(file) === target && fs.existsSync(flag)
       && (!inCheckpointOnly || inTimer())) {
       fs.appendFileSync(log, `${code} ${Date.now()} ${executionAsyncId()}\n`);
+      mark();
       if (code === 'none') throw new Error(`refused, open '${file}'`);
       throw Object.assign(new Error(`${code}: refused, open '${file}'`), { code, syscall: 'open', path: file });
     }
     const fd = realOpen.call(this, file, ...rest);
     if (typeof file === 'string' && path.basename(file) === path.basename(target) && canonical(file) === target) {
       try { fs.appendFileSync(log, `read ${Date.now()} ${executionAsyncId()}\n`); } catch { /* the test reads what is there */ }
+      mark();
     }
     return fd;
   };
