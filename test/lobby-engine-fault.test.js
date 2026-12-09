@@ -226,9 +226,13 @@ function fakeTable(initial = {}) {
   // Whether the player sees the node and can reach it: neither it nor any node it sits in is hidden.
   const shown = (node) => { for (let at = node; at; at = at.parentElement) if (hides(at)) return false; return true; };
   const bar = el('action-bar', area, { hidden: true });
+  // The bar's action buttons as server/public/index.html nests and ships them: fold, check and call in its
+  // `.act-group`, then raise, and all-in (for a short all-in), hidden.
+  const group = box({ classes: ['act-group'], parentElement: bar });
   const nodes = {
-    // The fold button with its label as server/public/index.html ships it.
-    '#action-bar': bar, '#btn-fold': el('btn-fold', bar, { textContent: FOLD_LABEL }), '#conn': el('conn', root, { classes: ['off'] }),
+    '#action-bar': bar, '#btn-fold': el('btn-fold', group, { textContent: FOLD_LABEL }), '#conn': el('conn', root, { classes: ['off'] }),
+    '#btn-check': el('btn-check', group, { textContent: '체크' }), '#btn-call': el('btn-call', group, { textContent: '콜' }),
+    '#btn-raise': el('btn-raise', bar, { textContent: '레이즈' }), '#btn-allin-only': el('btn-allin-only', bar, { hidden: true, textContent: '올인' }),
     // The intent note's field, empty as server/public/index.html ships it and as the journey leaves it.
     '#intent-note': el('intent-note', bar, { value: '' }),
     '#action-notice': el('action-notice', area, { hidden: true }),
@@ -737,6 +741,8 @@ function appTable(network, { now }) {
     // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
     // button's `disabled`), and as the player sees it, the nodes the fold button sits in included.
     dock: () => ({ bar: !tableNode('action-bar').hidden, shown: table.shown('btn-fold'), fold: !tableNode('btn-fold').disabled }),
+    // Whether the player can take the action a bar button offers: it is shown and enabled.
+    offered: (id) => table.shown(id) && !tableNode(id).disabled,
     // The fold button as the player reads it: its label, and whether it is armed.
     foldButton: () => ({ label: tableNode('btn-fold').textContent, armed: tableNode('btn-fold').classList.contains('is-armed') }),
     // The view the table last painted its action bar from, as JSON (it is the table realm's object).
@@ -959,6 +965,11 @@ function assertShown(app) {
     const view = [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === app.controller.state.decisionId);
     assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
     assert.equal(app.paintedView(), JSON.stringify(snapshotOf(view, 0).view), 'the open dock is painted from the view of the controller\'s decision');
+    // Its other buttons offer the decision's legal actions, and only those: check when a check is free, call
+    // otherwise, and a raise (or the all-in a short stack has) when a raise is legal.
+    const { legal } = view;
+    assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise') || app.offered('btn-allin-only') },
+      { check: Boolean(legal.canCheck), call: !legal.canCheck, raise: Boolean(legal.canRaise) }, 'the open dock offers the decision\'s legal actions');
   }
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
