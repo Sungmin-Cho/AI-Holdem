@@ -24,13 +24,13 @@
 // worker), about five times a local run, and 6.0 s on Node 20; the file took 9 s. So MORE and the
 // resume's D are not combined in one ordering, nor the controller's 8 s deadline at resume
 // (R<i>:timeout, a read's; S:timeout and Y:timeout, a retry's) with either of them, and MORE and a
-// resume read's timeout run in path 1 only. The sweep takes 44,320 transitions in path 1 and 56,378 in
+// resume read's timeout run in path 1 only. The sweep takes 44,320 transitions in path 1 and 56,527 in
 // path 3; with each of these it would take:
 //   - MORE with the resume's D: path 1, 54,577;
 //   - a timeout with MORE: path 1, 86,652;
-//   - a timeout with the resume's D: path 1, 69,480; path 3, 59,801;
-//   - MORE in path 3: 78,515;
-//   - a resume read's timeout in path 3: 70,323.
+//   - a timeout with the resume's D: path 1, 69,480; path 3, 59,950;
+//   - MORE in path 3: 78,664;
+//   - a resume read's timeout in path 3: 70,472.
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
@@ -281,8 +281,8 @@ export async function exploreFoldResume(path) {
     // loop's poll took the receipt (delivered), or, when the fold came between two polls
     // (test/host-fold-fault-resume.test.js path 3), none did and it stays accepted until the resumed
     // loop drains it (UP:accepted, DELIVER). The outage's reads that reach the relay report the receipt
-    // delivered, so UP:accepted is swept only in an ordering where none did (`reported`); reads that find
-    // the fold still accepted before X are not swept.
+    // delivered, so UP:accepted is swept only in an ordering where none did (`reported`, kept in the
+    // signature until UP); reads that find the fold still accepted before X are not swept.
     const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null,gate:'playing'},stage:1,stage2At:null,
       loopFailed:path===1,posts:[],reads:[],retries:[],answered:null,firstSettled:false,hints:path===3?1:0,hinted:0,paused:false,pressedAfterPaused:false,disconnects:0,since:0,
       opened:false,opening:null,reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,timeouts:0,reported:false,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
@@ -566,7 +566,7 @@ export async function exploreFoldResume(path) {
   const signature=(w)=>{const state=w.f.controller.state;return JSON.stringify([state.phase,state.requestId===w.request.requestId,
     state.requestId===null,state.decisionId,state.canRetry,state.disabled,
     state.notice,state.errorCode,[...w.f.values],
-    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.timeouts,w.stage===1&&w.reported,w.shown,w.rendered,w.appliedOther,
+    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.timeouts,(w.stage===1||w.world.relay==='down')&&w.reported,w.shown,w.rendered,w.appliedOther,
     w.stage===1?[w.loopFailed,Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,Boolean(w.more),w.booted,w.stream],
     w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled,retry.beforeFailure]),
     w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFailure,read.disconnects===w.disconnects,[...read.window]])]);};

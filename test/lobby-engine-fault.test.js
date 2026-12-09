@@ -785,7 +785,7 @@ async function refusedFold() {
 // still closed, the loop applies the fold it had taken: the relay commits a view with no host decision.
 // The gate opens, and the loop goes on to the next decision. A retry of the fold's request is idempotent while
 // the relay holds the fold's decision, and STALE_DECISION after.
-async function lostFold() {
+async function lostFold({ admitted = 'delivered' } = {}) {
   const clock = fakeClock();
   const relay = { mode: 'up', held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, applyAfterStatus: false, hold: null, failNextRead: false,
     streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, holdDetachedReads: false, heldReads: [],
@@ -803,12 +803,13 @@ async function lostFold() {
       const request = JSON.parse(body);
       // The relay accepts the fold and writes its 'hint-clear'; the loop fails on the damage, and the
       // answer never reaches the table. (The read 'hint-clear' starts meets the failed relay. One that
-      // reached the relay first would find the fold delivered, but the stream's end and the lost answer
+      // reached the relay first would find the fold admitted, but the stream's end and the lost answer
       // that follow leave the controller where this leaves it: disconnect() and the failed read both
       // end in 'unknown', with the retry offered.)
-      // The loop was waiting on the host's decision, so it took the fold at once (delivered).
+      // The loop was waiting on the host's decision, so it took the fold at once (delivered); or the fold
+      // came between two of its polls, and the relay keeps it accepted (`admitted`) until a loop drains it.
       if (relay.receipt === null) {
-        relay.receipt = request.requestId; relay.receiptPhase = 'delivered'; app.hintClear(relay.held.view.legal?.decisionId ?? null);
+        relay.receipt = request.requestId; relay.receiptPhase = admitted; app.hintClear(relay.held.view.legal?.decisionId ?? null);
         relay.mode = 'down'; throw new TypeError('fetch failed');
       }
       // The app server's pinned read meets the engine replacing state.json (tools/relay-access.js:122,
@@ -1040,7 +1041,7 @@ for (const order of ['reconnect', 'reconnect, the loop already waiting', 'retry'
 // which 'rejected' needs. ('paused' is reached inside onopen, by connect()'s own read, in 'reconnect
 // after the fold applied'.)
 async function pathThree(order) {
-  const { clock, relay, app } = await lostFold();
+  const { clock, relay, app } = await lostFold(order === 'reconnect before the fold drained' ? { admitted: 'accepted' } : {});
   // The loop applies the fold: the relay commits the view with no host decision, then the next
   // decision, and broadcasts each.
   const applied = () => { relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); app.broadcast(); };
@@ -1108,7 +1109,7 @@ async function pathThree(order) {
       { decisionId: null, phase: 'paused', canRetry: false, requestId: null, connected: true }, 'the view with no host decision drops the fold\'s request while the gate is closed');
   } else if (order === 'reconnect before the fold drained') {
     // No poll of the loop took the fold before the fault: the resumed relay still holds it accepted.
-    relay.receiptPhase = 'accepted';
+    assert.equal(relay.receiptPhase, 'accepted');
     await reconnect();
     assert.deepEqual({ decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, canRetry: app.controller.state.canRetry,
       requestId: app.controller.state.requestId, disabled: app.controller.state.disabled, connected: app.connected() },
