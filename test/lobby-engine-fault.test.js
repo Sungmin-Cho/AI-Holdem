@@ -439,6 +439,8 @@ function appSources() {
     part('function remoteSessionLost() {', 'return response;\n}'),
     part('function setConn(on, text = null) {', '\n}'),
     part('function paintActionBar(view) {', '  syncStepper(legal);\n}'),
+    // The view the table last painted its action bar from, as the case reads it (the painter runs as is).
+    'const paintBar = paintActionBar; paintActionBar = (view) => { globalThis.paintedView = view; return paintBar(view); };',
     part('function paint({ keepMotion = false } = {}) {', '\nfunction upsertHandReplays(', { through: false }),
     part('function renderSnapshot(snap) {', '\nasync function sendAction(', { through: false }),
     part("$('action-retry').addEventListener('click',", '\n'),
@@ -728,6 +730,8 @@ function appTable(network, { now }) {
     // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
     // button's `disabled`), and as the player sees it, the nodes the fold button sits in included.
     dock: () => ({ bar: !tableNode('action-bar').hidden, shown: table.shown('btn-fold'), fold: !tableNode('btn-fold').disabled }),
+    // The decision the table last painted its action bar for.
+    shownDecision: () => context.paintedView?.legal?.decisionId ?? null,
     // `hidden`: whether the player does not see it, the nodes it sits in included.
     notice: () => { const node = tableNode('action-notice'); return { hidden: !table.shown('action-notice'), text: node.textContent }; },
     get painted() { return painted; },
@@ -919,8 +923,11 @@ function assertShown(app) {
   // The journey's predicate judges the table by the bar's `hidden` alone: the player sees the fold
   // button exactly when that says the bar is up, so whatever the predicate reads as open the player
   // can act on, and the connection's mark stays in sight.
-  const { bar, shown } = app.dock();
+  const { bar, shown, fold } = app.dock();
   assert.deepEqual({ fold: shown, conn: app.table.shown('conn') }, { fold: bar, conn: true }, 'the player sees the dock as the journey reads it');
+  // A dock the journey reads as open is painted for the decision the controller holds: the player acts on
+  // the decision the table shows.
+  if (bar && fold) assert.equal(app.shownDecision(), app.controller.state.decisionId, 'the open dock shows the controller\'s decision');
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
   const retry = app.retry();
