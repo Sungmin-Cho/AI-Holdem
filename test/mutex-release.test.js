@@ -776,11 +776,12 @@ test('#384: with no hooks, a pid file read refused at its open or at its descrip
 
 // #384, #385: the same at the monotonic cap — the wall clock set back an hour at the first refused read, so the wall
 // deadline is never reached and the cap ends the wait. No hooks, Windows stood in; a zero budget (one round, the real
-// monotonic clock) and a 300 ms one (`performance.now()` moved only by the engine's waits, `Atomics.wait`). The judging
+// monotonic clock, `Atomics.wait` observed: no wait) and a 300 ms one (`performance.now()` moved only by the engine's
+// waits, `Atomics.wait`). The judging
 // read refused at every round: a lock with no pid file, whose listing of its reclaim names (`fs.readdirSync` of the
 // lock's directory, `scandir`) is refused; the first look at the lock's directory (`fs.statSync`, `stat`); the dead
 // owner's pid file read through its descriptor (`fs.readFileSync` of the descriptor, `read`); and the read confirming
-// the owner dead (that file's descriptor reads after the first, which proved it dead). Through each of the three
+// the owner dead (in every round, that file's second descriptor read, the first having proved it dead). Through each of the three
 // waiting wrappers: that very object thrown, and told to `onUnjudged` once. Each refusal is its own object, and the
 // monotonic reading at each is recorded: the one thrown is the last round's, and that round is the first at or past the
 // cap (the round before it below the cap).
@@ -804,8 +805,8 @@ test('#384: with no hooks, a judging read refused to the monotonic cap under a w
             const pidFile = path.join(lockDir, 'pid');
             const START = 1_000_000;
             const realList = fs.readdirSync, realStat = fs.statSync, realOpen = fs.openSync, realRead = fs.readFileSync, realNow = Date.now;
-            let refused = 0, reads = 0, setBack = false, mono = START, waits = 0, refusal = null;
-            const refusedAt = [], fds = new Set();
+            let refused = 0, reads = 0, setBack = false, mono = START, waits = 0, refusal = null, roundAt = null;
+            const refusedAt = [], fds = new Set(), readsByRound = new Map();
             const refuse = () => {
               refused += 1;
               setBack = true;
@@ -829,16 +830,20 @@ test('#384: with no hooks, a judging read refused to the monotonic cap under a w
             });
             t.mock.method(fs, 'readFileSync', function readSeen(file, ...rest) {
               if (typeof file === 'number' && fds.has(file)) {
+                // The pid file's descriptor reads counted per round (a round's own monotonic reading).
+                if (mono !== roundAt) { roundAt = mono; reads = 0; }
                 reads += 1;
-                if (at === 'read' || (at === 'confirmation read' && reads > 1)) refuse();
+                const outcomes = readsByRound.get(mono) ?? [];
+                readsByRound.set(mono, outcomes);
+                if (at === 'read' || (at === 'confirmation read' && reads > 1)) { outcomes.push('refused'); refuse(); }
+                outcomes.push('read');
               }
               return realRead.call(this, file, ...rest);
             });
             t.mock.method(Date, 'now', () => realNow() - (setBack ? HOUR : 0));
-            if (budget > 0) {
-              t.mock.method(performance, 'now', () => mono);
-              t.mock.method(Atomics, 'wait', (array, index, value, ms) => { waits += 1; mono += ms; return 'timed-out'; });
-            }
+            if (budget > 0) t.mock.method(performance, 'now', () => mono);
+            // Every wait is observed; with a budget, it moves the driven monotonic clock.
+            t.mock.method(Atomics, 'wait', (array, index, value, ms) => { waits += 1; if (budget > 0) mono += ms; return 'timed-out'; });
             const platform = Object.getOwnPropertyDescriptor(process, 'platform');
             Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
             const told = [];
@@ -851,10 +856,14 @@ test('#384: with no hooks, a judging read refused to the monotonic cap under a w
             // The rounds' monotonic readings: the last at or past the cap, the one before it below.
             const rounds = [...new Set(refusedAt)];
             const ended = budget === 0 ? rounds.length === 1 : rounds.at(-1) >= START + budget && rounds.at(-2) < START + budget;
-            assert.deepEqual([error === refusal, told.length, told[0] === refusal, budget === 0 ? refused >= 1 : rounds.length > 1, budget === 0 ? waits === 0 : waits > 0, ended,
-              at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8')],
-            [true, 1, true, true, true, true, at === 'listing' ? [] : String(DEAD_PID)],
-            `${error?.code} told ${told.length}, refused ${refused}, waits ${waits}, rounds ${rounds.map((r) => r - START).join(',')}`);
+            // Each round refused once, at the read it names: the descriptor read its first; the confirming read its second,
+            // after a first read that proved the owner dead.
+            const perRound = { read: ['refused'], 'confirmation read': ['read', 'refused'] }[at];
+            const readsHeld = perRound ? [...readsByRound.values()].every((outcomes) => outcomes.join() === perRound.join()) && readsByRound.size === rounds.length : true;
+            assert.deepEqual([error === refusal, told.length, told[0] === refusal, budget === 0 ? refused === 1 : rounds.length > 1 && refused === rounds.length,
+              budget === 0 ? waits === 0 : waits > 0, ended, readsHeld, at === 'listing' ? fs.readdirSync(lockDir) : fs.readFileSync(pidFile, 'utf8')],
+            [true, 1, true, true, true, true, true, at === 'listing' ? [] : String(DEAD_PID)],
+            `${error?.code} told ${told.length}, refused ${refused}, waits ${waits}, rounds ${rounds.map((r) => r - START).join(',')}, reads ${JSON.stringify([...readsByRound.values()])}`);
           });
         }
       }
@@ -2543,19 +2552,21 @@ function watchProduction(t, dir, { onAlive = () => {} } = {}) {
 // leaves the reclaim LOCKED, the owner's record as it was. A path that names another directory by then (one whose pid
 // file is pending deletion too) is left as it is after one rmdir — whether it came during that rmdir or right after the
 // unpin, before the helper is called (the identity the helper checks is the one judged before the pin, not one looked
-// up again: no wait, no install). No hooks at all, as production callers pass none (`watchProduction`; the platform is
-// Windows, stood in for).
+// up again: no wait, no install). The same wait when the rmdir answers `EEXIST` for the name pending deletion (as some
+// file systems spell "not empty"): it enters once the name goes. No hooks at all, as production callers pass none
+// (`watchProduction`; the platform is Windows, stood in for).
 test('#385: on Windows a reclaim that found the owner alive waits for a pid file pending deletion in the directory it judged', async (t) => {
   const LAST = 'the owner lets go during the look, its pid file pending to the last try of the bound';
   const PAST = 'the owner lets go during the look, its pid file pending past the bound';
   const OTHER = 'the path names another directory by its rmdir';
   const AFTER_UNPIN = 'the path names another directory right after the unpin';
+  const EEXIST_ALIAS = 'the owner lets go during the look, its rmdir answering EEXIST while the pid file is pending';
   // Its last refused try a fraction of a millisecond short of the bound (1,999.75 ms, and the largest clock reading below
   // 2,000 ms), the next one clear: the helper is given main's whole 2,000 ms bound, so it tries again and the reclaim
   // goes on.
   const FRACTION = 'the owner lets go during the look, its pid file pending to a try a fraction of a millisecond short of the bound';
   const BELOW = 'the owner lets go during the look, its pid file pending to a try at the largest clock reading below the bound';
-  for (const by of ['the owner lets go during the look', LAST, PAST, OTHER, AFTER_UNPIN, FRACTION, BELOW]) {
+  for (const by of ['the owner lets go during the look', LAST, PAST, OTHER, AFTER_UNPIN, FRACTION, BELOW, EEXIST_ALIAS]) {
     await t.test(by, async (t) => {
       const clearsAt = by === LAST || by === FRACTION || by === BELOW ? 102 : by === PAST ? Infinity : 2;
       const root = createOwnedTempDir('holdem-mutex-recheck');
@@ -2600,6 +2611,7 @@ test('#385: on Windows a reclaim that found the owner alive waits for a pid file
         if (pending && path.resolve(String(file)) === path.resolve(dir)) {
           rmdirs += 1;
           if (rmdirs >= clearsAt) { pending = false; fs.unlinkSync(pidFile); } // the other program closes its handle: the name goes
+          else if (by === EEXIST_ALIAS) throw Object.assign(new Error('EEXIST: directory not empty'), { code: 'EEXIST', syscall: 'rmdir' });
         }
         return realRmdir.call(this, file, ...rest);
       });

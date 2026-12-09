@@ -157,6 +157,9 @@ test('#265 A: removeDeletedLockDir waits only for deleted lock names, and only o
   // The pid, and an aside, still pending (EPERM), then gone — whoever deleted them.
   r = decide({ rmdir: (n) => (n <= 3 ? 'ENOTEMPTY' : null), readdir: () => ['pid', aside] });
   assert.equal(r.result, true); assert.equal(r.slept, 3);
+  // The same when the rmdir answers EEXIST for them (as some file systems spell "not empty").
+  r = decide({ rmdir: (n) => (n <= 2 ? 'EEXIST' : null), readdir: () => ['pid'] });
+  assert.equal(r.result, true); assert.equal(r.slept, 2);
   // A pending name that vanished between readdir and lstat is gone.
   r = decide({ rmdir: (n) => (n === 1 ? 'ENOTEMPTY' : null), lstat: () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } });
   assert.equal(r.result, true);
@@ -1569,10 +1572,12 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   process.stderr.write = function captured(chunk) { written.push(String(chunk)); return true; };
   let seen;
   try {
-    // Each case against a registration as a fixture holds it and as the child stores it (`status: 'alive'`).
-    seen = cases.flatMap(([label, read]) => [['fixture', PARENT], ['stored', { ...PARENT, status: 'alive' }]].map(([shape, entry]) => {
-      const parents = new Map([['4242:x', entry]]);
-      return [`${label} (${shape})`, checkParents(parents, read), parents.has('4242:x')];
+    // Each case against a registration as a fixture holds it and as the child stores it (`status: 'alive'`, keyed
+    // `pid:startTime` as the attach handler keys it — the key a completed read of the same owner names too).
+    const shapes = [['fixture', PARENT, '4242:x'], ['stored', { ...PARENT, status: 'alive' }, `${PARENT.pid}:${PARENT.startTime}`]];
+    seen = cases.flatMap(([label, read]) => shapes.map(([shape, entry, key]) => {
+      const parents = new Map([[key, entry]]);
+      return [`${label} (${shape})`, checkParents(parents, read), parents.has(key)];
     }));
   } finally { process.stderr.write = realWrite; }
   assert.deepEqual(seen, cases.flatMap(([label, , alive, kept]) => ['fixture', 'stored'].map((shape) => [`${label} (${shape})`, alive, kept])));
@@ -1580,9 +1585,10 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   // A registration as the child stores it — the parent's lock as the attach read it, `status: 'alive'` included: a read
   // that throws does not count it alive either, and keeps it.
   for (const fsCode of ['EBUSY', 'EPERM', 'EACCES', undefined]) {
-    const stored = new Map([['4242:x', { ...PARENT, status: 'alive' }]]);
+    const key = `${PARENT.pid}:${PARENT.startTime}`;
+    const stored = new Map([[key, { ...PARENT, status: 'alive' }]]);
     const thrown = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', ...(fsCode && { fsCode }) });
-    assert.deepEqual([checkParents(stored, () => { throw thrown; }), stored.has('4242:x')], [false, true], `a stored registration, ${fsCode ?? 'no fsCode'}`);
+    assert.deepEqual([checkParents(stored, () => { throw thrown; }), stored.has(key)], [false, true], `a stored registration, ${fsCode ?? 'no fsCode'}`);
   }
   // Two parents: one refused, one alive — the checkpoint counts the live one and keeps both.
   const parents = new Map([['a', PARENT], ['b', { ...PARENT, pid: 4243 }]]);
@@ -2232,7 +2238,8 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 //   naming it if the parent let its lock go meanwhile, or if another live process holds the lock in its place, or if
 //   the parent's owner cannot be proved (its record gone, or on macOS its start time not provable); after a 200, the client's own check that finds the parent's
 //   record gone is a mismatch, and so is one that finds another live process holding the lock in the parent's place
-//   (on macOS also the same pid with another start time);
+//   (on macOS also the same pid with another start time), the parent dead with its record in place, or (on macOS) its
+//   start time not provable; a 200 with `ok: true` is the attach whatever code it carries;
 //   after a 200, a PowerShell timeout in that check is followed by another read of the parent and the request sent
 //   again; after a lost request (in either form), a read of the parent again that fails ends the attach with that
 //   failure, nothing sent again.
@@ -2251,11 +2258,13 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
   let replacement = null;
   t.after(async () => { await replacement?.stop(); putBack(); releaseOwnedLock(parent); });
   const { api } = await launch(t, {}, storeDir);
-  const attach = async ({ answer = null, failAfterPost = null, detail = [] } = {}) => {
+  // `reads`: an attach that succeeds reports the opens of the record after its first request instead of the events
+  // between its first two requests.
+  const attach = async ({ answer = null, failAfterPost = null, detail = [], reads = false } = {}) => {
     const watch = watchParentRecord(storeDir, { answer, failAfterPost });
     try {
       return await api.ensureStudyService(storeDir, { parentIdentity: { pid: parent.pid, startTime: parent.startTime }, existingOnly: true })
-        .then(() => ['attached', watch.posts, watch.atPost > 0, watch.betweenPosts()], (error) => [error.code,
+        .then(() => ['attached', watch.posts, watch.atPost > 0, reads ? watch.afterPost() : watch.betweenPosts()], (error) => [error.code,
           detail.every((pattern) => pattern.test(String(error.message))), watch.posts, watch.afterPost(), watch.atPost > 0]);
     } finally {
       watch.restore();
@@ -2270,7 +2279,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     { code: 'STUDY_DESCRIPTOR_CORRUPT' });
   // The parent dead after the lost request, its record left as it was: from the request on, the client's liveness
   // lookup of the parent's pid (`process.kill(pid, 0)`) answers ESRCH, as for a process that has exited.
-  const deadAfterPost = async (loss) => {
+  // `answered`: the request answered 200 `{ ok: true }` instead of lost, so the client's own check after it decides.
+  const deadAfterPost = async (loss, answered = false) => {
     const realKill = process.kill;
     let dead = false;
     process.kill = function killSeen(pid, signal, ...rest) {
@@ -2278,7 +2288,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       return realKill.call(this, pid, signal, ...rest);
     };
     try {
-      return await attach({ answer: once(() => { dead = true; return Promise.reject(loss()); }), detail: [/fetch failed/] });
+      return await attach(answered ? { answer: once(() => { dead = true; return json(200, { ok: true })(); }) }
+        : { answer: once(() => { dead = true; return Promise.reject(loss()); }), detail: [/fetch failed/] });
     } finally { process.kill = realKill; }
   };
   const seen = [
@@ -2290,10 +2301,14 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     await attach({ answer: once(json(500, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })),
       detail: [/ status=500 code=PARENT_IDENTITY_MISMATCH$/] }),
     await attach({ answer: once(json(401, { ok: false, code: 'UNAUTHORIZED' })), detail: [/ status=401 code=UNAUTHORIZED$/] }),
+    // The mismatch code under a 400: not the mismatch, and its code named whole in the failure.
+    await attach({ answer: once(json(400, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })), detail: [/ status=400 code=PARENT_IDENTITY_MISMATCH$/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'LOCKED' })), detail: [/ status=409 code=LOCKED$/] }),
     await attach({ answer: once(json(200, { ok: false })), detail: [/ status=200 code=none$/] }),
     // The mismatch code under a 200: not the mismatch, and its code named whole in the failure.
     await attach({ answer: once(json(200, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })), detail: [/ status=200 code=PARENT_IDENTITY_MISMATCH$/] }),
+    // A 200 with `ok: true` is the attach, whatever code it also carries: one request, the record read once after it.
+    await attach({ answer: once(json(200, { ok: true, code: 'PARENT_IDENTITY_MISMATCH' })), reads: true }),
     await attach({ answer: once(json(202, { ok: true })), detail: [/ status=202 code=none$/] }),
     await attach({ answer: once(json(409, { ok: false, code: 'PARENT_IDENTITY_MISMATCH' })) }),
     await attach({ answer: once(() => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))) }),
@@ -2328,6 +2343,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     // either form of the loss.
     await deadAfterPost(() => new TypeError('fetch failed')),
     await deadAfterPost(wrappedLoss),
+    // The parent dead after a 200, its record in place: the client's own check finds the owner dead, a mismatch.
+    await deadAfterPost(null, true),
     // The same two, the lost request in its wrapped form: not sent again either.
     await attach({ answer: once(() => { fs.renameSync(parent.dir, movedLock); return Promise.reject(wrappedLoss()); }), detail: [/fetch failed/] }),
     await attach({ answer: once(async () => {
@@ -2360,11 +2377,14 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
-    // 401, 409 LOCKED, 200 without `ok: true` (and with the mismatch code), 202: refusals, final.
+    // 401, 400 with the mismatch code, 409 LOCKED, 200 without `ok: true` (and with the mismatch code), 202: refusals, final.
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
+    // 200 `{ ok: true }` with the mismatch code: attached.
+    ['attached', 1, true, 1],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     // The explicit mismatch.
     ['PARENT_IDENTITY_MISMATCH', true, 1, 0, true],
@@ -2390,6 +2410,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     // The parent dead, its record in place: one request, the record read once after it.
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
+    // The parent dead after a 200: a mismatch, one request, the record read once after it.
+    ['PARENT_IDENTITY_MISMATCH', true, 1, 1, true],
     // The same, after the wrapped form.
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true],
@@ -2462,6 +2484,14 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
     }
     assert.deepEqual([fs.readFileSync(record, 'utf8'), unproved], [original, [['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true], ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 1, true]]],
       'the same record, its start time not provable');
+    // The same record whose start time cannot be proved, found by the client's own check after a 200: not the parent
+    // proved, a mismatch — one request, the record opened once after it.
+    let unprovedAfterOk;
+    try {
+      unprovedAfterOk = await attach({ answer: once(() => { inconclusive(); return json(200, { ok: true })(); }) });
+    } finally { restore(); }
+    assert.deepEqual([fs.readFileSync(record, 'utf8'), unprovedAfterOk], [original, ['PARENT_IDENTITY_MISMATCH', true, 1, 1, true]],
+      'after a 200, the same record, its start time not provable');
   }
 });
 
@@ -2652,9 +2682,10 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
   // the refusal deferred before it is thrown, that very object, `EBUSY` and `EPERM` alike — once on a clock past the
   // bound, once a fraction of a millisecond short of it (the budget's whole milliseconds gone, #306 r1). With the
   // platform passed, and with no third argument at all, as the client's own calls make it (`process.platform`, stood
-  // in as Windows around the call).
+  // in as Windows around the call). The codes the refusal carries are fixed before the call and compared with the
+  // outcome's after it.
   const platformOf = Object.getOwnPropertyDescriptor(process, 'platform');
-  for (const make of [busy, () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]) {
+  for (const [fsCode, make] of [['EBUSY', busy], ['EPERM', () => Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT fs=EPERM'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EPERM' })]]) {
     for (const [start, end, bound] of [[0, 400, 200], [0.25, 100, 100.5]]) {
       for (const given of [true, false]) {
         let at = start, first = null, reads = 0;
@@ -2669,7 +2700,7 @@ test('#384: a study lock read refused by a Windows sharing violation is read aga
             return 'late';
           }, bound, ...(given ? [{ platform: 'win32' }] : [])), { now: () => at }).then((value) => value, (error) => error);
         } finally { Object.defineProperty(process, 'platform', platformOf); }
-        assert.deepEqual([outcome === first, outcome?.fsCode, reads], [true, first?.fsCode, 2], `${first?.fsCode} ${end} ${given ? 'given' : 'default'}`);
+        assert.deepEqual([outcome === first, outcome?.code, outcome?.fsCode, reads], [true, 'STUDY_DESCRIPTOR_CORRUPT', fsCode, 2], `${fsCode} ${end} ${given ? 'given' : 'default'}`);
       }
     }
   }
