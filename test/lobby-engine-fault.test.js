@@ -447,6 +447,9 @@ function appSources() {
     part('function remoteSessionLost() {', 'return response;\n}'),
     part('function setConn(on, text = null) {', '\n}'),
     part('function paintActionBar(view) {', '  syncStepper(legal);\n}'),
+    // The painter's adoption of a new decision as it runs: it disarms fold and clears the intent note (its
+    // amount editor and display helpers are stubs).
+    part('function adoptDecision(legal, view = ui.view) {', '\n  }\n}'),
     // The view the table last painted its action bar from, as the case reads it (the painter runs as is).
     'const paintBar = paintActionBar; paintActionBar = (view) => { globalThis.paintedView = view; return paintBar(view); };',
     // The revision of the last publication the table applied, as the case reads it.
@@ -644,7 +647,8 @@ function appTable(network, { now }) {
     panelInView: () => true, showCoachToast: noop, showBootError: noop,
     turnPrompt: () => null, paintEndedControls: noop, setOptionsExpanded: noop, paintSheetStatus: noop,
     aggregatePot: () => ({ kind: 'ready', total: 0 }), cardLabel: (value) => value, formatCard: (value) => value,
-    amountText: (value) => String(value), paintDecisionAid: noop, syncAmountUnit: noop, adoptDecision: noop, setBtnLabel: noop,
+    amountText: (value) => String(value), paintDecisionAid: noop, syncAmountUnit: noop, setBtnLabel: noop,
+    amountEditor: { adopt: () => ({ value: 0 }), state: { text: '' } }, defaultRaiseTo: () => 0, markAmountValid: noop, bigDecision: () => false, raiseTo: 0,
     bbRaiseTo: () => null, POSTFLOP_PRESETS: new Set(), syncRaisePanel: noop, syncStepper: noop,
   });
   // The table realm's own JSON, which builds the objects a browser's response.json() would.
