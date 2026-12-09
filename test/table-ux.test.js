@@ -733,6 +733,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       out (test/lobby-engine-fault.test.js, pressFold dispatching both clicks synchronously)
 //   m143 app.js's armed fold disables itself, so the drive's second click is not dispatched; m144 hides it
 //       (test/lobby-engine-fault.test.js, a click on a disabled button doing nothing, as HTMLElement.click())
+//   m145 app.js marks the table disconnected when an old retry's STALE_DECISION arrives on a new free-check
+//       decision; m146 on a decision with a call to face (test/lobby-engine-fault.test.js, app orders per view set)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

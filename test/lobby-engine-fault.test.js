@@ -1586,21 +1586,26 @@ async function runAppOrder(path, stretches) {
     await stillOpen(app, relay, clock);
   } finally { app.close(); }
 }
-test('#383 app orders: every order of the events after resume, through app.js and its event stream, opens the next decision and only it', { timeout: 60000 }, async (t) => {
+// Each path's orders run on each view set, so each of the two host decisions the table shows after resume
+// meets the orders with a call to face and with a free check (about 7.6 s for path 1 and 2.2 s for path 3
+// per set, locally).
+for (const [where, views] of [['', JOURNEY_VIEWS], [', a free check on the fold\'s decision', FREE_CHECK_VIEWS], [', a free check on the recovered next decision', FREE_CHECK_NEXT_VIEWS]]) {
   for (const path of [1, 3]) {
-    let runs = 0, repeated = 0;
-    const failures = [];
-    for (const stretches of appOrders(path)) {
-      runs += 1;
-      const label = stretches.map((stretch) => stretch.join('')).join(' E ');
-      try { await runAppOrder(path, stretches); } catch (error) {
-        if (error instanceof RepeatedRun) repeated += 1; else failures.push(`${label}: ${String(error?.message).split('\n')[0]}`);
+    test(`#383 app orders (path ${path}${where}): every order of the events after resume, through app.js and its event stream, opens the next decision and only it`, { timeout: 60000 }, (t) => withViews(views, async () => {
+      let runs = 0, repeated = 0;
+      const failures = [];
+      for (const stretches of appOrders(path)) {
+        runs += 1;
+        const label = stretches.map((stretch) => stretch.join('')).join(' E ');
+        try { await runAppOrder(path, stretches); } catch (error) {
+          if (error instanceof RepeatedRun) repeated += 1; else failures.push(`${label}: ${String(error?.message).split('\n')[0]}`);
+        }
       }
-    }
-    t.diagnostic(`path ${path}: ${runs} runs (${repeated} skipped as repeats), ${failures.length} failures`);
-    assert.deepEqual(failures.slice(0, 5), [], `path ${path}: ${failures.length} of ${runs} runs failed`);
+      t.diagnostic(`path ${path}: ${runs} runs (${repeated} skipped as repeats), ${failures.length} failures`);
+      assert.deepEqual(failures.slice(0, 5), [], `path ${path}: ${failures.length} of ${runs} runs failed`);
+    }));
   }
-});
+}
 
 // The lost-response run (PROBE_LOST in the review notes): the table's reconnect is held while the
 // resumed loop applies the fold, so the old view offers the retry on a disconnected table. The poll
