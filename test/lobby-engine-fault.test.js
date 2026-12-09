@@ -673,6 +673,9 @@ function appTable(network, { now }) {
     get ticks() { return ticks; },
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
+    // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
+    // button's `disabled`), and as the player sees it, the nodes the fold button sits in included.
+    dock: () => ({ bar: !tableNode('action-bar').hidden, shown: table.shown('btn-fold'), fold: !tableNode('btn-fold').disabled }),
     // `hidden`: whether the player does not see it, the nodes it sits in included.
     notice: () => { const node = tableNode('action-notice'); return { hidden: !table.shown('action-notice'), text: node.textContent }; },
     get painted() { return painted; },
@@ -827,6 +830,11 @@ function assertFoldPosted(app) {
 const NOTICE_WORDS = { GAME_PAUSED: PAUSED, STALE_DECISION: STALE, DECISION_CLOSED: CLOSED, ACTION_CANCELLED: CANCELLED,
   RELAY_UNAVAILABLE: '게임 연결을 복구하고 있습니다. 잠시 기다려 주세요.', 'fetch failed': '요청 결과를 확인하지 못했습니다. 연결 상태를 확인해 주세요.' };
 function assertShown(app) {
+  // The journey's predicate judges the table by the bar's `hidden` alone: the player sees the fold
+  // button exactly when that says the bar is up, so whatever the predicate reads as open the player
+  // can act on, and the connection's mark stays in sight.
+  const { bar, shown } = app.dock();
+  assert.deepEqual({ fold: shown, conn: app.table.shown('conn') }, { fold: bar, conn: true }, 'the player sees the dock as the journey reads it');
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
   const retry = app.retry();
@@ -835,11 +843,13 @@ function assertShown(app) {
     notice: notice ? { hidden: false, text: NOTICE_WORDS[notice.code] } : { hidden: true, text: '' },
   }, 'the table shows the retry and the notice the controller holds');
 }
-// What the player sees once the next decision is open: no retry and no notice left from the fold.
+// What the player sees once the next decision is open: no retry and no notice left from the fold, and
+// a fold button they can see and press.
 function assertCleared(app) {
   const { hidden, disabled } = app.retry();
-  assert.deepEqual({ retry: { hidden, disabled }, notice: app.notice() }, { retry: { hidden: true, disabled: true }, notice: { hidden: true, text: '' } },
-    'the retry and the fold\'s notice are gone');
+  assert.deepEqual({ retry: { hidden, disabled }, notice: app.notice(), dock: app.dock() },
+    { retry: { hidden: true, disabled: true }, notice: { hidden: true, text: '' }, dock: { bar: true, shown: true, fold: true } },
+    'the retry and the fold\'s notice are gone, and the player can act on the next decision');
 }
 async function outageAttempt(app) {
   const attaches = app.attaches;

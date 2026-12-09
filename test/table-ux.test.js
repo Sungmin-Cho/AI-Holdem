@@ -712,6 +712,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       style's text (test/lobby-engine-fault.test.js, the retry as the player sees it)
 //   m125 app.js sends the retry only from the cache, which fetch refuses (test/lobby-engine-fault.test.js,
 //       each request built as fetch builds it)
+//   m126 app.js hides the action bar by its style after a reconnect; m127 the fold button's visibility;
+//       m128 the bar off screen (sr-only) (test/lobby-engine-fault.test.js, the dock as the player sees it)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
