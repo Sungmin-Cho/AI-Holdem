@@ -533,7 +533,8 @@ function appServerGate(endpoint, search, init) {
   return null;
 }
 const noticeOf = (app) => { const { notice } = app.controller.state; return notice === null ? null : { ...notice }; };
-function appTable(network, { now }) {
+function appTable(network, clock) {
+  const { now } = clock;
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
   const tableNode = (id) => table.document.querySelector('#table').contentDocument.querySelector(`#${id}`);
@@ -566,6 +567,12 @@ function appTable(network, { now }) {
   // The last answer the table's network gave an action it sent, other than an acceptance: its decision and
   // either the refusal's code or the error that lost the answer. A later action replaces it.
   let refusal = null;
+  let probes = 0;
+  // The first read the probe below holds on its way (the snapshot or the status), so the interval's
+  // reconciliation is still pending when the table is read.
+  let readHold = null;
+  // The table's reads (its snapshot and status requests) on their way.
+  let reading = 0;
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
@@ -613,6 +620,7 @@ function appTable(network, { now }) {
       assert.ok(route.startsWith(GAME_ROUTE), `a request on the game's route: ${url}`);
       const endpoint = route.slice(GAME_ROUTE.length) + (search ? `?${search}` : '');
       const body = request.body === null ? null : await request.text();
+      const isRead = endpoint === 'snapshot' || endpoint === 'action-status';
       if (endpoint === 'action') { try { posts.push(JSON.parse(body)); } catch { posts.push(body); } }
       const refused = appServerGate(route.slice(GAME_ROUTE.length), search, { method: request.method, headers: request.headers, body });
       // A browser's response.json() builds the body's objects in the table's own realm: parse the
@@ -621,9 +629,12 @@ function appTable(network, { now }) {
       if (endpoint === 'action') { try { sent = JSON.parse(body).decisionId ?? null; } catch { /* not the table's body */ } }
       if (sent !== null) onTheWay.push(sent);
       let response;
-      try { response = refused ?? await network(endpoint, init, serve); }
-      catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
-      finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); }
+      if (isRead) reading += 1;
+      try {
+        if (isRead && readHold) { const hold = readHold; readHold = null; hold.taken = true; await hold.promise; }
+        response = refused ?? await network(endpoint, init, serve);
+      } catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
+      finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; }
       if (sent !== null && response.ok) acceptedFor = sent;
       if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
@@ -702,10 +713,11 @@ function appTable(network, { now }) {
           `${sending ? 'an action for the decision the table shows is on its way' : 'the relay accepted an action for the decision the table shows'}: its dock takes no more input`);
       }
       // While the table shows a decision whose last action the app server refused as paused (409
-      // GAME_PAUSED: the relay never saw it, so it has no receipt for it), with nothing sent since, the
-      // player sees that refusal's notice and is offered the retry. A 503 RELAY_UNAVAILABLE is not such a
-      // refusal for the table, which cannot tell whether the relay saw the action.
-      if (refusal?.code === 'GAME_PAUSED' && shownDecision === refusal.decisionId && !sending) {
+      // GAME_PAUSED: the relay never saw it, so it has no receipt for it), with nothing sent since and no
+      // read of the table's on its way (a pending reconciliation withholds the retry), the player sees
+      // that refusal's notice and is offered the retry. A 503 RELAY_UNAVAILABLE is not such a refusal for
+      // the table, which cannot tell whether the relay saw the action.
+      if (refusal?.code === 'GAME_PAUSED' && shownDecision === refusal.decisionId && !sending && reading === 0) {
         assert.deepEqual({ notice: this.notice(), retry: this.offered('action-retry') },
           { notice: { hidden: false, text: NOTICE_WORDS[refusal.code] }, retry: true }, `the refusal (${refusal.code}) of the shown decision's action stays on the table`);
       }
@@ -801,7 +813,25 @@ function appTable(network, { now }) {
       }
       for (const interval of intervals) while (interval.next <= now()) { interval.next += interval.ms; ticks += 1; interval.fn(); }
     },
-    get ticks() { return ticks; },
+    get ticks() { return ticks - probes; },
+    // app.js's 2.5 s interval firing now, while the connected table (the interval does nothing on a
+    // detached one) shows a decision whose last action the network refused or lost the answer to: the
+    // settle's checks then require that answer's notice, both while the first read the interval starts (if
+    // it starts one) is still on its way and once it is answered. The interval's phase against the case's
+    // events is arbitrary, so it runs as it is, off the case's clock: the transport's timers and the
+    // interval's own schedule stay where they are. These runs are left out of `ticks`, the poll's own runs.
+    async intervalOnAnswer() {
+      const shown = context.heldView()?.legal?.decisionId ?? null;
+      assert.ok(refusal !== null && refusal.decisionId === shown && !onTheWay.includes(shown) && this.connected(),
+        'the connected table shows the decision whose last action the network refused or lost the answer to');
+      assert.equal(intervals.length, 1, 'app.js runs one interval');
+      const hold = deferred();
+      readHold = hold;
+      ticks += 1; probes += 1; intervals[0].fn();
+      await this.settled();
+      readHold = null; hold.resolve();
+      await this.settled();
+    },
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
     // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
@@ -1325,11 +1355,13 @@ async function pathOne(order) {
         await reconnect();
         assert.deepEqual({ phase: app.controller.state.phase, attached: app.attached }, { phase: 'reconciling', attached: true },
           'onopen ran while the controller\'s read was pending');
+        if (app.connected()) await app.intervalOnAnswer();
       }, async () => {
         for (const arrival of relay.heldReads.splice(0)) arrival.resolve();
         await app.settled();
         assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, connected: app.connected() },
           { phase: 'unreceived', canRetry: true, connected: true }, 'the held read found no receipt, and onopen connected the table');
+        await app.intervalOnAnswer();
       }, apply, deal], expected: ['waiting', 'retry', 'waiting', 'open'] },
   }[order];
   relay.refuseAction = refuse; relay.holdDetachedReads = holdReads;
@@ -1337,6 +1369,7 @@ async function pathOne(order) {
     await reconnect();
     assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: noticeOf(app), paused: relay.paused },
       { phase: 'unreceived', canRetry: true, notice: { code: 'GAME_PAUSED' }, paused: true }, 'the reconnected table still offers the retry while the gate is closed');
+    await app.intervalOnAnswer();
   }
   // The loop resumes play: the gate opens. The manager then reports playing, and the journey starts its
   // poll.
@@ -1459,8 +1492,6 @@ async function pathThree(order) {
   // notice stays, and so it does when app.js's 2.5 s interval runs before the applied fold's view reaches
   // the table: the journey's poll keeps waiting on that view.
   const staleClicks = [];
-  // The interval runs staleShown adds, left out of the counts below of the poll's own runs.
-  let staleTicks = 0;
   const staleShown = async () => {
     assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'app.js shows the STALE_DECISION notice');
     assert.equal(readTable(app, HOST_TURN_OPEN, clock), true, 'the old view shows the bar with fold enabled');
@@ -1472,12 +1503,10 @@ async function pathThree(order) {
       assert.deepEqual({ posts: app.posts.length, notice: app.notice() }, { posts: before, notice: { hidden: false, text: STALE } },
         `a press of fold on the closed decision sends nothing, and its notice stays (note ${JSON.stringify(note)})`);
     }
-    const ticks = app.ticks;
-    clock.advance(2500); app.tick(); await app.settled();
-    staleTicks += app.ticks - ticks;
+    if (app.connected()) await app.intervalOnAnswer();
     const read = run(resumePollScript(clock.now() + 60000), app.table.document, clock.now);
-    assert.deepEqual({ ticked: app.ticks > ticks, notice: app.notice(), waiting: /^waiting/.test(read) },
-      { ticked: true, notice: { hidden: false, text: STALE }, waiting: true }, `app.js's interval on the stale view leaves its notice, and the poll waits (${read})`);
+    assert.deepEqual({ notice: app.notice(), waiting: /^waiting/.test(read) },
+      { notice: { hidden: false, text: STALE }, waiting: true }, `app.js's interval on the stale view leaves its notice, and the poll waits (${read})`);
   };
   let overtakenRead = null;
   const overtake = async () => {
@@ -1504,7 +1533,11 @@ async function pathThree(order) {
       steps: [null, reconnect, async () => assert.equal(await releaseAnswers(app, relay), true, 'the retry\'s answer was held'), nextDecision],
       expected: ['retry', 'waiting', 'waiting', 'open'] },
     'retry refused, its read held across the reconnect': { refuse: true, holdReads: true,
-      steps: [null, async () => { assert.ok(relay.heldReads.length > 0, 'the controller\'s read is held'); relay.holdDetachedReads = false; await reconnect(); },
+      steps: [null, async () => {
+        assert.ok(relay.heldReads.length > 0, 'the controller\'s read is held');
+        relay.holdDetachedReads = false; await reconnect();
+        if (app.connected()) await app.intervalOnAnswer();
+      },
         async () => { for (const arrival of relay.heldReads.splice(0)) arrival.resolve(); await app.settled(); }, nextDecision],
       expected: ['retry', 'waiting', 'waiting', 'open'] },
     'retry, then the next decision': { steps: [null, null, async () => { await staleShown(); nextDecision(); return reconnect(); }],
@@ -1522,6 +1555,7 @@ async function pathThree(order) {
   if (order.startsWith('reconnect in the 503')) {
     relay.applyAfterStatus = true;
     await reconnect();
+    await app.intervalOnAnswer();
     relay.mode = 'up';
     assert.deepEqual({ decisionId: app.controller.state.decisionId, canRetry: app.controller.state.canRetry, connected: app.connected() },
       { decisionId: FOLD.decisionId, canRetry: true, connected: true }, 'the connected old view offers the retry');
@@ -1568,7 +1602,7 @@ async function pathThree(order) {
     assert.equal(answers[1], 'waiting: disconnected');
     assert.equal(answers.at(-1), 'open');
     assert.ok(answers.slice(2, -1).every((answer) => answer === 'waiting'), answers.join(' | '));
-    assert.ok(seen.at(-2).ticks - staleTicks >= 2, 'app.js\'s 2.5 s poll ran while the table was disconnected');
+    assert.ok(seen.at(-2).ticks >= 2, 'app.js\'s 2.5 s poll ran while the table was disconnected');
     assert.equal(relay.detachedReads, 0, 'no read while the table was disconnected');
     assert.equal(app.attaches - attaches, order.endsWith('stream request') ? 1 : 2, 'the transport\'s next attempt attached the stream again');
   } else if (order.endsWith('overtaken')) {
@@ -1576,11 +1610,11 @@ async function pathThree(order) {
     assert.equal(answers.at(-1), 'open');
     assert.ok(answers.slice(2, -1).every((answer) => answer === 'waiting'), answers.join(' | '));
     // Input stays shut until the poll's first run, and that run opens it.
-    assert.equal(seen.at(-2).ticks - staleTicks, 0, 'still waiting before the 2.5 s poll ran');
-    assert.equal(seen.at(-1).ticks - staleTicks, 1, 'the 2.5 s poll opened the decision');
+    assert.equal(seen.at(-2).ticks, 0, 'still waiting before the 2.5 s poll ran');
+    assert.equal(seen.at(-1).ticks, 1, 'the 2.5 s poll opened the decision');
   } else {
     assert.deepEqual(retried ? answers.slice(1) : answers, retried ? expected.slice(1) : expected);
-    assert.equal(seen.at(-1).ticks - staleTicks, 0, 'app.js\'s 2.5 s poll did not run');
+    assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
   }
   if (holdReads) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },

@@ -780,6 +780,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, any refusal's notice kept while its decision is shown)
 //   m190 app.js's 2.5 s interval hides the STALE_DECISION notice; m191 hides any notice while the controller is idle
 //       (test/lobby-engine-fault.test.js, path 3 running that interval on the stale view)
+//   m195 app.js's interval hides the GAME_PAUSED notice after its reconciliation starts; m196 the lost answer's;
+//   m197 the 503's (test/lobby-engine-fault.test.js, the interval run on the connected table that shows the refused
+//       decision, its first read held). m192–m194, the same hides before the reconciliation starts, are shown again
+//       within the interval's own task, by the reconciliation's paint
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
