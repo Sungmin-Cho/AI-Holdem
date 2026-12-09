@@ -563,6 +563,9 @@ function appTable(network, { now }) {
   // what the controller makes of them.
   let acceptedFor = null;
   const onTheWay = [];
+  // The relay's last refusal of an action (its decision and code), as the case's network answered it; a
+  // later action for that decision replaces it.
+  let refusal = null;
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
@@ -621,6 +624,7 @@ function appTable(network, { now }) {
       try { response = refused ?? await network(endpoint, init, serve); }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); }
       if (sent !== null && response.ok) acceptedFor = sent;
+      if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
@@ -695,6 +699,14 @@ function appTable(network, { now }) {
         assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only'), retry: this.offered('action-retry') },
           { fold: false, check: false, call: false, raise: false, allIn: false, retry: false },
           `${sending ? 'an action for the decision the table shows is on its way' : 'the relay accepted an action for the decision the table shows'}: its dock takes no more input`);
+      }
+      // While the table shows a decision whose last action the app server refused as paused (409
+      // GAME_PAUSED: the relay never saw it, so it has no receipt for it), with nothing sent since, the
+      // player sees that refusal's notice and is offered the retry. A 503 RELAY_UNAVAILABLE is not such a
+      // refusal for the table, which cannot tell whether the relay saw the action.
+      if (refusal?.code === 'GAME_PAUSED' && shownDecision === refusal.decisionId && !sending) {
+        assert.deepEqual({ notice: this.notice(), retry: this.offered('action-retry') },
+          { notice: { hidden: false, text: NOTICE_WORDS[refusal.code] }, retry: true }, `the refusal (${refusal.code}) of the shown decision's action stays on the table`);
       }
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
