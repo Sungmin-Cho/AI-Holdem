@@ -692,6 +692,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       test/lobby-engine-fault.test.js path 3 'reconnect before the fold drained')
 //   m110 app.js's postAction takes an error answer's HTTP reason phrase over its JSON code, so the
 //       retry's STALE_DECISION shows no closed-decision notice (test/lobby-engine-fault.test.js path 3)
+//   m111 app.js's postAction sends a fold as a call (test/lobby-engine-fault.test.js, the first POST of
+//       paths 1 and 3)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

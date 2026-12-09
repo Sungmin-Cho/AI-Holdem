@@ -706,6 +706,14 @@ async function releaseAnswers(app, relay) {
 // RELAY_UNAVAILABLE when the relay it would pin is gone, :788). Neither is a terminal code in
 // app-transport.js (TERMINAL_CODES), so the transport goes on trying. One such attempt, refused by the
 // case's network while the relay is down.
+// The fold on the wire: the first POST the table sent is a fold for the fold's decision. The relay
+// here keys its receipt on the request and decision ids alone, and the cases compare each retry with
+// this POST, so without this a fold sent as another action would pass them.
+function assertFoldPosted(app) {
+  assert.equal(app.posts.length, 1);
+  const [{ action, decisionId, amount }] = app.posts;
+  assert.deepEqual({ action, decisionId, amount }, { action: 'fold', decisionId: FOLD.decisionId, amount: undefined }, 'the table sent the fold');
+}
 async function outageAttempt(app) {
   const attaches = app.attaches;
   assert.equal(await app.reconnect(), true, 'the transport tries again during the outage');
@@ -776,6 +784,7 @@ async function refusedFold() {
   app.drop(); await app.settled();
   gate.resolve(); relay.gate = null;
   await folding; await app.settled();
+  assertFoldPosted(app);
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
     { canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false }, 'the refused fold is kept and offered for a retry');
@@ -855,6 +864,7 @@ async function lostFold({ admitted = 'delivered' } = {}) {
   await app.loading; await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
   await app.controller.send('fold', undefined, 'folding to the 3-bet');
+  assertFoldPosted(app);
   app.drop(); await app.settled();
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: true, connected: false });
