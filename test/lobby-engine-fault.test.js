@@ -654,15 +654,26 @@ function appTable(network, { now }) {
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
     // handler sends the fold with the intent note in its field (`note`, empty unless a case types one).
-    // Returns the send that press started.
-    pressFold(note = '') {
+    // Fold arms itself exactly when a check is free, and that first press sends nothing. Resolves to
+    // `{ sent }`, the send the press started.
+    async pressFold(note = '') {
       const fold = tableNode('btn-fold');
       assert.ok(table.shown('btn-fold') && !fold.disabled, 'the fold the journey presses is shown and enabled');
+      const legal = [FOLD, NEXT].find(({ decisionId }) => decisionId === context.actionController.state.decisionId);
+      assert.ok(legal, 'the press is on the fold\'s decision or the next');
       tableNode('intent-note').value = note;
       lastSend = null;
-      fold.click(); if (fold.classList.contains('is-armed')) fold.click();
+      const before = posts.length;
+      fold.click();
+      const armed = fold.classList.contains('is-armed');
+      assert.equal(armed, Boolean(legal.canCheck), 'fold arms itself first exactly when a check is free');
+      if (armed) {
+        await this.settled();
+        assert.deepEqual({ posts: posts.length, sent: lastSend }, { posts: before, sent: null }, 'the first press of an armed fold sends nothing');
+        fold.click();
+      }
       assert.ok(lastSend, 'the press sent an action');
-      return lastSend;
+      return { sent: lastSend };
     },
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
     // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
@@ -740,7 +751,11 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // changes the state saves it one version up (engine/state.js:63-64, saveState; init saves the new game,
 // engine/game-archive.js), and a view's `legal` carries that saved version (engine/cli.js:178-189; the
 // loop's peeks change nothing and carry the same one): so `save` follows each call here.
-const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
+// `button` places the host: on seat 1 the host acts second in hand 1 and first in hand 2; on seat 3 the
+// host is hand 1's big blind, every AI seat calls, and the host's decision is a free check (the AI seats
+// before the host then act first in hand 2: NEXT_VIEW is the host's decision after them, with the events of
+// the step that opened it; the publications between are not reproduced).
+function journeyViews(button) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
   const aiActs = (state) => { const legal = legalFor(state); return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call')); };
@@ -748,7 +763,7 @@ const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
   const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
   let { state } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
-    dealBias: 'strong', hostName: '나', button: 1 })), { rng }));
+    dealBias: 'strong', hostName: '나', button })), { rng }));
   let events = [];
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
   const fold = viewFor(state, HOST_ID), foldEvents = events;
@@ -756,6 +771,8 @@ const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
   const applied = viewFor(state, HOST_ID), appliedEvents = events;
   while (state.hand && legalFor(state).toAct) ({ state } = aiActs(state));
   ({ state, events } = step(startHand(state, { rng })));
+  const opensHand2 = legalFor(state).toAct === HOST_ID;
+  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
   const next = viewFor(state, HOST_ID), nextEvents = events;
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.legal, next.handNo, next.legal?.toAct],
     [1, HOST_ID, 1, undefined, 2, HOST_ID], 'the host folds in hand 1, and hand 2 opens on the host');
@@ -764,11 +781,23 @@ const { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, EVENTS_OF } = (() => {
     Array(3).fill(['cash-training', 20, 'strong']), 'the views carry the journey\'s setup');
   assert.ok(fold.legal.stateVersion > 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
     `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
-  assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), 'hand 2 starts with its events');
+  if (opensHand2) assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), 'hand 2 starts with its events');
   return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next,
     EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents]]) };
-})();
-const FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
+}
+const JOURNEY_VIEWS = journeyViews(1), FREE_CHECK_VIEWS = journeyViews(3);
+assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS].map(({ FOLD_VIEW: { legal } }) => legal.canCheck), [false, true], 'the fold\'s decision: a call to face, then a free check');
+assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS].map(({ NEXT_VIEW: { legal } }) => legal.canCheck), [false, false], 'the next decision: a call to face');
+// The views the cases run on: the journey's (button on seat 1), or another set for the length of a case.
+let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
+const EVENTS_OF = new Map([...JOURNEY_VIEWS.EVENTS_OF, ...FREE_CHECK_VIEWS.EVENTS_OF]);
+// The drive's clicks of fold on the fold's decision: two when the first arms it.
+const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
+async function withViews(views, run) {
+  const use = (set) => { ({ FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW } = set); FOLD = FOLD_VIEW.legal; NEXT = NEXT_VIEW.legal; };
+  use(views);
+  try { return await run(); } finally { use(JOURNEY_VIEWS); }
+}
 // The host's snapshot as the relay builds it (server/server.js publicSnapshot): hint null with hints off,
 // as in the lobby journey, and an empty log, coach and training.
 const snapshotOf = (view, revision) => publicSnapshot({ revision, view, log: [], coach: [], training: [],
@@ -806,7 +835,7 @@ const stillOpen = async (app, relay, clock) => {
   assert.equal(app.posts.length, before.length, 'the poll on the open decision sends no action');
   assertCleared(app);
   // The press's send is not awaited: only its POST is checked here, whatever the relay answers it.
-  app.pressFold(); await app.settled();
+  await app.pressFold(); await app.settled();
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
@@ -971,7 +1000,7 @@ async function refusedFold({ note = '' } = {}) {
   // app server refuses the POST, and the controller's read fails.
   relay.up = false;
   const gate = deferred(); relay.gate = gate.promise;
-  const folding = app.pressFold(note);
+  const { sent: folding } = await app.pressFold(note);
   app.drop(); await app.settled();
   gate.resolve(); relay.gate = null;
   await folding; await app.settled();
@@ -1056,7 +1085,7 @@ async function lostFold({ admitted = 'delivered', note = '' } = {}) {
   app.commit(relay.held);
   await app.loading; await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
-  await app.pressFold(note);
+  await (await app.pressFold(note)).sent;
   assertFoldPosted(app, note);
   app.drop(); await app.settled();
   await outageAttempt(app);
@@ -1151,7 +1180,7 @@ async function pathOne(order) {
   const presses = 1 + expected.filter((answer) => answer === 'retry').length;
   assert.deepEqual(answers.map((answer) => (/^retry: /.test(answer) ? 'retry' : answer)), ['retry', ...expected]);
   assert.equal(seen.at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run');
-  assert.deepEqual(app.table.clicks, ['btn-fold', ...Array(presses).fill('action-retry')], 'the drive\'s fold, then the poll\'s presses of the retry');
+  assert.deepEqual(app.table.clicks, [...driveClicks(), ...Array(presses).fill('action-retry')], 'the drive\'s fold, then the poll\'s presses of the retry');
   assert.deepEqual(result.retries, answers.filter((answer) => /^retry: /.test(answer)));
   assert.equal(app.posts.length, 1 + presses);
   assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every retry is the refused fold\'s request');
@@ -1368,7 +1397,7 @@ async function pathThree(order) {
     assert.deepEqual({ held: relay.heldReads.length, attaches: app.attaches - attaches }, { held: 0, attaches: 1 },
       'the held read settled, and the next decision opened on the stream the reconnect attached');
   }
-  assert.deepEqual(app.table.clicks, ['btn-fold', ...(retried ? ['action-retry'] : [])], 'the drive\'s fold, then the poll\'s press of the retry');
+  assert.deepEqual(app.table.clicks, [...driveClicks(), ...(retried ? ['action-retry'] : [])], 'the drive\'s fold, then the poll\'s press of the retry');
   assert.deepEqual(result.retries, retried ? [answers[0]] : []);
   assert.equal(app.posts.length, retried ? 2 : 1);
   if (retried) assert.deepEqual(app.posts[1], app.posts[0], 'the retry is the lost fold\'s request');
@@ -1383,6 +1412,13 @@ for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 
   'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained']) {
   test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
+}
+// The fold's decision a free check (FREE_CHECK_VIEWS: the host in the big blind, every AI seat calling),
+// as a journey whose button lands there meets it: the drive's first press arms fold and sends nothing,
+// its second sends the fold (FOLD_DRIVE), and the path goes on as the journey's recorded order.
+for (const path of [1, 3]) {
+  test(`#383 path ${path} (retry), the fold's decision a free check: the drive's second press sends the fold, and the next decision opens`, POLL,
+    () => withViews(FREE_CHECK_VIEWS, () => (path === 1 ? pathOne('retry') : pathThree('retry'))));
 }
 
 // Every order of the events after resume, at the grain of the cases above, through app.js's code and
