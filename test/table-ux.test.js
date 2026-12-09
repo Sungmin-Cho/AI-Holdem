@@ -774,6 +774,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m183 action-controller.js drops the GAME_PAUSED notice once a status read says the game is no longer paused;
 //   m184 the same, inside the unreceived branch
 //       (test/lobby-engine-fault.test.js, the paused refusal's notice and retry kept while its decision is shown)
+//   m185 action-controller.js shows no notice when the network loses an action's answer; m186 drops it after the read
+//       (test/lobby-engine-fault.test.js, the lost answer's notice kept while its decision is shown)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

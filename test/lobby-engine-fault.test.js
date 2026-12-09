@@ -563,8 +563,8 @@ function appTable(network, { now }) {
   // what the controller makes of them.
   let acceptedFor = null;
   const onTheWay = [];
-  // The relay's last refusal of an action (its decision and code), as the case's network answered it; a
-  // later action for that decision replaces it.
+  // The last answer the table's network gave an action it sent, other than an acceptance: its decision and
+  // either the refusal's code or the error that lost the answer. A later action replaces it.
   let refusal = null;
   const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
   const broadcast = (count = Infinity) => {
@@ -622,6 +622,7 @@ function appTable(network, { now }) {
       if (sent !== null) onTheWay.push(sent);
       let response;
       try { response = refused ?? await network(endpoint, init, serve); }
+      catch (error) { if (sent !== null) refusal = { decisionId: sent, lost: String(error?.message) }; throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); }
       if (sent !== null && response.ok) acceptedFor = sent;
       if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null };
@@ -707,6 +708,12 @@ function appTable(network, { now }) {
       if (refusal?.code === 'GAME_PAUSED' && shownDecision === refusal.decisionId && !sending) {
         assert.deepEqual({ notice: this.notice(), retry: this.offered('action-retry') },
           { notice: { hidden: false, text: NOTICE_WORDS[refusal.code] }, retry: true }, `the refusal (${refusal.code}) of the shown decision's action stays on the table`);
+      }
+      // While the table shows a decision whose last action's answer the network lost, with nothing sent
+      // since, the player sees that the action's result is unknown.
+      if (refusal?.lost !== undefined && shownDecision === refusal.decisionId && !sending) {
+        assert.deepEqual(this.notice(), { hidden: false, text: NOTICE_WORDS[refusal.lost] },
+          `the lost answer (${refusal.lost}) to the shown decision's action stays on the table`);
       }
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
