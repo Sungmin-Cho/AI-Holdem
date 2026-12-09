@@ -169,7 +169,9 @@ function fakeTable(initial = {}) {
   const clicks = [];
   // The dock's feedback row (`.action-feedback`, the status's closest): app.js marks it `is-routine` for
   // a plain "your turn" line, and table-mobile.css clips a routine row on a phone, the retry with it.
-  const feedback = { classes: [], classList: { toggle(name, on) { feedback.classes = feedback.classes.filter((c) => c !== name).concat(on ? [name] : []); } } };
+  const feedback = { classes: [], classList: {
+    toggle(name, on = !feedback.classes.includes(name)) { feedback.classes = feedback.classes.filter((c) => c !== name).concat(on ? [name] : []); return on; },
+    add(name) { this.toggle(name, true); }, remove(name) { this.toggle(name, false); }, contains: (name) => feedback.classes.includes(name) } };
   const el = (id, fields) => ({ id, hidden: false, disabled: false, textContent: '', classes: [],
     classList: { contains(name) { return this.owner.classes.includes(name); } }, click() { clicks.push(id); },
     closest: () => feedback, ...fields });
@@ -525,7 +527,10 @@ function appTable(network, { now }) {
   // The table realm's own JSON, which builds the objects a browser's response.json() would.
   const tableJSON = vm.runInContext('JSON', context);
   // What app.js imports: the real modules where the table's state depends on them, in the table's realm.
-  const { createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink } = tableModules(context);
+  const { createActionController: realController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink } = tableModules(context);
+  // The state the controller last gave app.js to paint (its onState), which is what the table should show.
+  let painted = null;
+  const createActionController = (options) => realController({ ...options, onState: (state) => { painted = state; return options.onState?.(state); } });
   Object.assign(context, { createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink });
   const tableEventStream = scripts.transport.runInContext(context);
   scripts.app.runInContext(context);
@@ -584,6 +589,7 @@ function appTable(network, { now }) {
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
     notice: () => { const node = tableNode('action-notice'); return { hidden: node.hidden, text: node.textContent }; },
+    get painted() { return painted; },
     // The retry as the player meets it: shown, enabled, and in a feedback row a phone does not clip.
     retry: () => { const node = tableNode('action-retry'); return { hidden: node.hidden, disabled: node.disabled, routine: table.routine() }; },
   };
@@ -680,6 +686,7 @@ async function pollAfterResume(app, clock, steps) {
         if (index >= steps.length) app.automatic();
         try { await step?.(); } catch (error) { failedStep ??= error; }
         await app.settled();
+        try { assertShown(app); } catch (error) { failedStep ??= error; }
         const answer = run(expression, app.table.document, clock.now);
         seen.push({ answer, ticks: app.ticks });
         return answer;
@@ -721,6 +728,26 @@ function assertFoldPosted(app) {
   assert.equal(app.posts.length, 1);
   const [{ action, decisionId, amount }] = app.posts;
   assert.deepEqual({ action, decisionId, amount }, { action: 'fold', decisionId: FOLD.decisionId, amount: undefined }, 'the table sent the fold');
+}
+// What the player sees follows the state the controller last gave app.js to paint: the retry exactly
+// while it offers one (shown, enabled, and in a feedback row a phone does not clip), and the notice, in
+// its words, exactly while it holds one. Checked at each of the poll's evaluations, so a later change to
+// the table (a reconnect's, say) that hides either fails. The controller can change its state before it
+// next paints (connect() clears a notice and joins a read already under way), so this reads what it
+// painted, not its state.
+// The codes these cases meet: the refusals and answers above, the 503 a retry meets while the engine
+// replaces state.json, and the lost answer's network error, whose message the controller keeps as its
+// code and which has the generic words.
+const NOTICE_WORDS = { GAME_PAUSED: PAUSED, STALE_DECISION: STALE, DECISION_CLOSED: CLOSED, ACTION_CANCELLED: CANCELLED,
+  RELAY_UNAVAILABLE: '게임 연결을 복구하고 있습니다. 잠시 기다려 주세요.', 'fetch failed': '요청 결과를 확인하지 못했습니다. 연결 상태를 확인해 주세요.' };
+function assertShown(app) {
+  const { canRetry, notice } = app.painted;
+  if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
+  const retry = app.retry();
+  assert.deepEqual({ retry, notice: app.notice() }, {
+    retry: canRetry ? { hidden: false, disabled: false, routine: false } : { hidden: true, disabled: true, routine: retry.routine },
+    notice: notice ? { hidden: false, text: NOTICE_WORDS[notice.code] } : { hidden: true, text: '' },
+  }, 'the table shows the retry and the notice the controller holds');
 }
 // What the player sees once the next decision is open: no retry and no notice left from the fold.
 function assertCleared(app) {

@@ -700,6 +700,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       the retry (test/lobby-engine-fault.test.js path 1)
 //   m114 app.js keeps the retry button shown once the next decision is open (test/lobby-engine-fault.test.js
 //       paths 1 and 3, app orders)
+//   m115 app.js's setConn(true) hides the notice; m116 it marks the feedback row routine (a phone clips
+//       the retry) (test/lobby-engine-fault.test.js, the table checked against what the controller
+//       painted at each of the poll's evaluations)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
