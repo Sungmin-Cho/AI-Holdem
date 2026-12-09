@@ -739,6 +739,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, an open dock painted for the controller's decision at every settle)
 //   m149 app.js keeps the old hand's view with the new decision's legal actions on a reconnect; m150 keeps the
 //       old hand number (test/lobby-engine-fault.test.js, an open dock painted from the decision's whole view)
+//   m151 app.js labels the recovered fold button as a check or a call; m152 labels the armed fold as a check
+//       (test/lobby-engine-fault.test.js, an open dock's fold labelled as the action it takes)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

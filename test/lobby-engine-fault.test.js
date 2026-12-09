@@ -166,6 +166,9 @@ test('#383 the engine damage checks the loop inside the mutex and writes nothing
 
 // The retry's label (server/public/index.html).
 const RETRY_LABEL = '같은 액션 다시 보내기';
+// The fold button's label (server/public/index.html), and its label while armed on a free check, the first
+// press asking for the second (server/public/app.js, the fold button's click handler).
+const FOLD_LABEL = '폴드', ARMED_FOLD_LABEL = '체크 가능 — 다시 누르면 폴드';
 // A table frame for the poll's browser expression. The expression reads only these elements.
 function fakeTable(initial = {}) {
   const clicks = [];
@@ -224,7 +227,8 @@ function fakeTable(initial = {}) {
   const shown = (node) => { for (let at = node; at; at = at.parentElement) if (hides(at)) return false; return true; };
   const bar = el('action-bar', area, { hidden: true });
   const nodes = {
-    '#action-bar': bar, '#btn-fold': el('btn-fold', bar), '#conn': el('conn', root, { classes: ['off'] }),
+    // The fold button with its label as server/public/index.html ships it.
+    '#action-bar': bar, '#btn-fold': el('btn-fold', bar, { textContent: FOLD_LABEL }), '#conn': el('conn', root, { classes: ['off'] }),
     // The intent note's field, empty as server/public/index.html ships it and as the journey leaves it.
     '#intent-note': el('intent-note', bar, { value: '' }),
     '#action-notice': el('action-notice', area, { hidden: true }),
@@ -673,6 +677,7 @@ function appTable(network, { now }) {
       assert.equal(armed, Boolean(legal.canCheck), 'fold arms itself first exactly when a check is free');
       if (armed) {
         assert.deepEqual({ posts: posts.length, sent: lastSend }, { posts: before, sent: null }, 'the first press of an armed fold sends nothing');
+        assert.equal(fold.textContent, ARMED_FOLD_LABEL, 'the armed fold says the next press folds');
         assert.ok(table.shown('btn-fold') && !fold.disabled, 'the armed fold stays shown and enabled for the drive\'s second click');
         fold.click();
       }
@@ -730,6 +735,8 @@ function appTable(network, { now }) {
     // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
     // button's `disabled`), and as the player sees it, the nodes the fold button sits in included.
     dock: () => ({ bar: !tableNode('action-bar').hidden, shown: table.shown('btn-fold'), fold: !tableNode('btn-fold').disabled }),
+    // The fold button as the player reads it: its label, and whether it is armed.
+    foldButton: () => ({ label: tableNode('btn-fold').textContent, armed: tableNode('btn-fold').classList.contains('is-armed') }),
     // The view the table last painted its action bar from, as JSON (it is the table realm's object).
     paintedView: () => JSON.stringify(context.paintedView ?? null),
     // `hidden`: whether the player does not see it, the nodes it sits in included.
@@ -929,6 +936,10 @@ function assertShown(app) {
   // holds, whole (its hand, cards, board and legal actions, as the relay sent it): the player acts on the
   // decision the table shows.
   if (bar && fold) {
+    // The button the journey presses says what it does: fold, or, armed on a free check, that the next
+    // press folds.
+    const { label, armed } = app.foldButton();
+    assert.equal(label, armed ? ARMED_FOLD_LABEL : FOLD_LABEL, 'the open dock\'s fold button is labelled as the action it takes');
     const view = [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === app.controller.state.decisionId);
     assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
     assert.equal(app.paintedView(), JSON.stringify(snapshotOf(view, 0).view), 'the open dock is painted from the view of the controller\'s decision');
