@@ -78,7 +78,12 @@ function relayWaits(t, { alive = (pid) => !gone(pid), base = null, now = Date.no
     const query = new URL(String(url)).searchParams;
     const call = { start, deadline: start + Number(query.get('timeoutMs')), decisionId: query.get('expectDecisionId'), pending: true };
     waits.calls.push(call);
-    return original.call(this, url, init).finally(() => { call.pending = false; }).catch(async (error) => {
+    // The relay's answer, read from a copy of the body the loop reads: the action it delivered, or
+    // `{ timeout: true }` at the poll's deadline (server/server.js attachWait).
+    return original.call(this, url, init).then((response) => {
+      response.clone().json().then((answer) => { call.answer = answer; }, () => {});
+      return response;
+    }).finally(() => { call.pending = false; }).catch(async (error) => {
       if (waits.killed !== null) {
         while (alive(waits.killed) && now() < call.deadline - GATE_MARGIN_MS) await wait(20);
         waits.released ??= { relayGone: !alive(waits.killed), at: now(), mark: waits.onRelease() };
@@ -308,8 +313,17 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   // retry would; the first answer that got past the proxy is the one classified below.
   const sent = await game.forwarded('the fold\'s first answer', () => game.sendFold(game.decisionId, requestId));
   await game.failed();
-  // The relay woke that poll with the fold: the loop started no other poll after the damage.
-  assert.equal(game.waits.calls.at(-1), game.parked, 'the loop took the fold from the poll the damage went in under');
+  // The relay delivered the fold to a poll for the host's decision: the one the damage went in under or,
+  // when slow proofs took the fold past that poll's deadline, the next one, which the loop starts on the
+  // same decision after the timeout (tools/game-loop.js handleUserTurn) without reading the engine.
+  const since = game.waits.calls.slice(game.waits.calls.indexOf(game.parked));
+  assert.ok(since.every((call) => call.decisionId === game.decisionId), `every poll since the damage expected the host's decision: ${JSON.stringify(since)}`);
+  const taker = await waitFor('the poll that took the fold', async () => {
+    const index = since.findIndex((call) => call.answer?.requestId !== undefined);
+    return { done: index >= 0, value: index >= 0 ? { index, answer: since[index].answer } : since.map((call) => call.answer ?? null) };
+  }, HTTP_MS);
+  assert.deepEqual({ requestId: taker.answer.requestId, decisionId: taker.answer.decisionId }, { requestId, decisionId: game.decisionId });
+  assert.ok(since.slice(0, taker.index).every((call) => call.answer?.timeout === true), 'the polls before it ran out');
   const admitted = game.receipt();
   assert.deepEqual({ requestId: admitted.requestId, decisionId: admitted.decisionId }, { requestId, decisionId: game.decisionId });
   assert.ok(['accepted', 'delivered'].includes(admitted.phase), `the receipt holds the fold, not yet applied: ${JSON.stringify(admitted)}`);

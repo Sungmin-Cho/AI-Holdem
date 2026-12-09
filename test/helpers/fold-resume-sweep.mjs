@@ -83,13 +83,18 @@
 // Both stages:
 //   R<i>:<snapshot>/<status>  read i settling. The snapshot, then the action status, each answer what
 //               the relay held at some moment while the read was pending, the status no earlier than
-//               the snapshot; a status carries the gate's paused flag: true read in the recovery's pause (+paused),
-//               false otherwise. An outage read fails (503 SESSION_UNAVAILABLE), or (path 3, started before X, so
-//               forwarded to the relay before it closed) answers the receipt.
-//   R<i>:fail   a resume read refused with the same 503 RELAY_UNAVAILABLE as the retry's
+//               the snapshot; a status carries the gate's paused flag: true read in the recovery's pause
+//               (+paused), null read across PLAY's replacement of the control file (+null), false otherwise.
+//               An outage read fails (503 SESSION_UNAVAILABLE), or (path 3, started before X, so forwarded to
+//               the relay before it closed) answers the receipt.
+//   R<i>:fail   an outage read refused (above); a resume read refused with the same 503
+//               RELAY_UNAVAILABLE as the retry's
 //   R<i>:<snapshot>/fail  the snapshot answering (as above), and the status, a GET of its own (app.js
 //               getStatus), refused: at resume the same 503 RELAY_UNAVAILABLE; in the outage (path 3, a
 //               read started before X) 503 SESSION_UNAVAILABLE once X has come
+//   R<i>:cut, R<i>:D0/cut  path 3, a read started before X, once X has come: its snapshot GET, or its
+//               status GET after the snapshot answered, forwarded before the relay closed and cut by its
+//               shutdown, which the app answers 409 APP_UNAVAILABLE
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
 // 503 is answered once at most in an ordering, to the retry or to a read (its snapshot or its status).
 //
@@ -180,6 +185,7 @@ export async function exploreFoldResume(path) {
   // object for each, as the controller reads only `message` and `code`).
   const REFUSED={1:Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'}),
     2:Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'RELAY_UNAVAILABLE'})};
+  const CUT=Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'APP_UNAVAILABLE'});
   const answer=(post,name)=>RESULT[name] instanceof Error?post.reject(RESULT[name]):post.resolve(RESULT[name]);
   const RANK={accepted:1,delivered:2};
   const POLLED=pollPhases();
@@ -187,8 +193,8 @@ export async function exploreFoldResume(path) {
   // <decision>[:<receipt on D0>][+paused]. parseSeen reads it back.
   const seenAs=(world)=>world.relay==='down'?'fail'
     :`${world.decision!=='D0'?world.decision:`D0:${world.receipt??'none'}`}${world.gate==='paused'?'+paused':''}`;
-  const parseSeen=(seen)=>{const paused=seen.endsWith('+paused');const [decision,receipt=null]=(paused?seen.slice(0,-'+paused'.length):seen).split(':');
-    return {decision,receipt,paused};};
+  const parseSeen=(seen)=>{const flag=/\+(paused|null)$/.exec(seen);const [decision,receipt=null]=(flag?seen.slice(0,flag.index):seen).split(':');
+    return {decision,receipt,paused:flag?(flag[1]==='paused'?true:null):false};};
   // The relay's action-status (server.js:1781-1798, action-receipts.js status): on D0 the receipt it
   // holds, on GAP and GAP2 no decision, on NEXT unreceived with no request. The managed loop runs with
   // control protocol 1 (session-manager.js recoverPaused), so the status carries the action gate's
@@ -286,7 +292,11 @@ export async function exploreFoldResume(path) {
     // (waitOnlyForUser with drain: no wait, game-loop.js:8129-8150, :8289-8299): path 3's fold is applied
     // in the pause, so the gate opens only after APPLY there; path 1's relay holds none.
     else if(kind==='UP')setWorld(w,{relay:'up',gate:'paused'});
-    else if(kind==='PLAY')setWorld(w,{gate:'playing'});
+    // resumePlay replaces the control file by a rename (game-loop.js:8193, app-files.js writePrivateJson);
+    // a status read that opened the old file just before fails its fstat check (nlink 0) and reports
+    // `paused: null` (readActionGatePaused, session-control.js:19-20, :40-46): any read pending across
+    // PLAY may answer that, with the relay's world just before it.
+    else if(kind==='PLAY'){for(const read of w.reads)if(!read.done&&w.world.relay==='up')read.window.add(`${seenAs(w.world).replace(/\+paused$/,'')}+null`);setWorld(w,{gate:'playing'});}
     // The resumed loop's wait takes the receipt (server.js deliverSlot, action-receipts.js:381-385); the
     // engine then applies the fold and publishes views with no host decision (GAP), then the host's next.
     else if(kind==='DELIVER')setWorld(w,{receipt:'delivered'});
@@ -342,10 +352,13 @@ export async function exploreFoldResume(path) {
       // (tools/app-server.js:785, the proxy refusing while the relay it would pin is replaced).
       const refused=()=>REFUSED[read.stage];
       if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(refused());return;}
+      // A GET the app forwarded before the relay closed, cut by its shutdown before the relay's headers:
+      // the proxy answers 409 APP_UNAVAILABLE (app-server.js openUpstream :66, hostError :975-996).
+      if(end==='cut'){read.d.reject(CUT);return;}
       const [snapshot,seen]=end.split('/');
       // The status is a GET of its own (app.js getStatus), so the snapshot can answer and the status meet
-      // the refusal.
-      if(seen==='fail'){if(read.stage===2)w.refusals+=1;const error=refused();w.status=()=>{throw error;};read.d.resolve(VIEWS[snapshot]);return;}
+      // the refusal, or the cut.
+      if(seen==='fail'||seen==='cut'){if(read.stage===2)w.refusals+=1;const error=seen==='cut'?CUT:refused();w.status=()=>{throw error;};read.d.resolve(VIEWS[snapshot]);return;}
       w.status=()=>status(w,seen);read.d.resolve(VIEWS[snapshot]);
       const {receipt}=parseSeen(seen);
       if(RANK[receipt]&&read.disconnects===w.disconnects&&d0){w.accepted=true;w.known=Math.max(w.known,RANK[receipt]);}
@@ -446,8 +459,10 @@ export async function exploreFoldResume(path) {
       // a read the app forwarded before the relay closed can still answer with the receipt after the
       // stream failed, as in the rows marked +.
       if(read.stage===1){next.push(`R${i}:fail`);if(w.path===3&&read.beforeFailure)next.push(`R${i}:D0/D0:accepted`,`R${i}:D0/D0:delivered`);
-        // Its status GET, sent once the snapshot answered, meets the app server's refusal after X.
-        if(w.path===3&&read.beforeFailure&&w.loopFailed)next.push(`R${i}:D0/fail`);return;}
+        // Once X has come, the read's GETs the app forwarded before the relay closed can be cut (its
+        // snapshot, or its status after the snapshot answered), and its status GET, sent once the snapshot
+        // answered, can meet the app server's refusal.
+        if(w.path===3&&read.beforeFailure&&w.loopFailed)next.push(`R${i}:cut`,`R${i}:D0/cut`,`R${i}:D0/fail`);return;}
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();
