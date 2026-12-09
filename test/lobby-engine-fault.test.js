@@ -214,7 +214,8 @@ function fakeTable(initial = {}) {
   const root = box({ classes: ['stage'] });
   const area = box({ classes: ['action-area'], parentElement: root });
   const feedback = box({ classes: ['action-feedback'], parentElement: area });
-  const el = (id, parentElement, fields) => { const node = box({ id, parentElement, ...fields }); node.click = () => { clicks.push(id); }; return node; };
+  // A click as HTMLElement.click() makes it: none at all on a disabled button.
+  const el = (id, parentElement, fields) => { const node = box({ id, parentElement, ...fields }); node.click = () => { if (!node.disabled) clicks.push(id); }; return node; };
   const value = (node, name) => node.style[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())] || node.style.props.get(name) || '';
   // table.css's classes that take a node off the screen (`.sr-only`, `.sprite`) hide it too.
   const hides = (node) => node.hidden || node.inert || value(node, 'display') === 'none' || value(node, 'visibility') === 'hidden'
@@ -524,7 +525,7 @@ function appTable(network, { now }) {
   for (const id of ['action-retry', 'btn-fold']) {
     const button = tableNode(id), added = listeners[id] = [], press = button.click;
     button.addEventListener = (type, listener) => { if (type === 'click') added.push(listener); };
-    button.click = function () { press.call(this); for (const listener of added) listener({ type: 'click' }); };
+    button.click = function () { if (this.disabled) return; press.call(this); for (const listener of added) listener({ type: 'click' }); };
   }
   const others = new Map();
   const other = () => { const node = { hidden: false, disabled: false, textContent: '', value: '', dataset: {}, scrollTop: 0,
@@ -670,6 +671,7 @@ function appTable(network, { now }) {
       assert.equal(armed, Boolean(legal.canCheck), 'fold arms itself first exactly when a check is free');
       if (armed) {
         assert.deepEqual({ posts: posts.length, sent: lastSend }, { posts: before, sent: null }, 'the first press of an armed fold sends nothing');
+        assert.ok(table.shown('btn-fold') && !fold.disabled, 'the armed fold stays shown and enabled for the drive\'s second click');
         fold.click();
       }
       assert.ok(lastSend, 'the press sent an action');
