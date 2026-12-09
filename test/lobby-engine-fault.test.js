@@ -993,6 +993,10 @@ function assertShown(app) {
   // from the view the table holds.
   assert.equal(bar, app.holdsDecision(), 'the dock is up exactly while the table holds the host\'s decision');
   if (bar) assert.equal(app.paintedView(), app.heldView(), 'the dock is painted from the view the table holds');
+  // An up dock takes input exactly when the controller's painted state allows it: a request in flight or
+  // unresolved (accepted, delivered, refused, ...) disables it, and so does a controller that has painted
+  // nothing yet.
+  if (bar) assert.equal(fold, app.painted ? !app.painted.disabled : false, `the dock takes input exactly when the controller allows it (${app.painted?.phase})`);
   // A dock the journey reads as open is painted from the engine's view of the decision the controller
   // holds, whole (its hand, cards, board and legal actions, as the relay sent it): the player acts on the
   // decision the table shows.
