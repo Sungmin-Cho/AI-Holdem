@@ -430,6 +430,14 @@ function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized =
     assertContext(ctx);
     if (allowOversized && opened.size > maxBytes) return { text: null, stat: opened };
     const bytes = Buffer.alloc(opened.size);
+    // #384, a stated boundary: one readSync, and only what it returned is parsed, as it always was. A record of this
+    // build is written once in a temporary directory and renamed into place, never written in place — but a transfer
+    // can still come back short (a FUSE file opened direct-I/O may return fewer bytes than its size): a four-line
+    // record (#256) cut inside its last number — the start tick read with digits missing — can read `dead` for
+    // `alive` (another tick in the same namespaces is death). The fix there is reading on to the size or
+    // EOF, not refusing. A build from before #157 writes its three-line record in place, and a strict prefix of it
+    // does not parse (`unknown`); fstat sees only what is written so far, so a length check cannot tell. Refusing a
+    // short read was weighed and withdrawn: the refusal becomes a thrown read with its own new boundaries.
     const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
     const after = fstatExact(fd);
     const afterRefusal = !sameInode(opened, statOrNull(file)) ? 'replaced'
@@ -698,31 +706,68 @@ function validateParent(ctx, identity) {
   if (actual?.status !== 'alive' || actual.pid !== identity.pid || actual.startTime !== identity.startTime) fail('PARENT_IDENTITY_MISMATCH');
   return actual;
 }
+// #384: the service's parsed answer to a parent attach — null for an attach (200, `ok: true`), the code to fail with
+// otherwise. Only the service's explicit refusal of the parent (409 PARENT_IDENTITY_MISMATCH) is a mismatch: where the
+// game loop can read and parse its loop lock's evidence line (#256), it reads that as a service from before that lock
+// and says to stop it; otherwise it reports the mismatch as it is. Any other parsed answer — the
+// child's own read refused (500 STUDY_DESCRIPTOR_CORRUPT), 500 ERROR, 401, 409 LOCKED, a body that is JSON null or a
+// primitive — is a study failure. Never throws, whatever the body.
+const isObject = (value) => value !== null && typeof value === 'object';
+export function attachAnswer(response) {
+  const body = response?.body;
+  if (response?.status === 200 && isObject(body) && body.ok === true) return null;
+  if (response?.status === 409 && isObject(body) && body.code === 'PARENT_IDENTITY_MISMATCH') return 'PARENT_IDENTITY_MISMATCH';
+  return 'STUDY_DESCRIPTOR_CORRUPT';
+}
+function attachAnswerDetail(response) {
+  const code = isObject(response?.body) && typeof response.body.code === 'string' ? response.body.code : 'none';
+  return `parent attach answered status=${String(response?.status)} code=${code}`;
+}
 async function attachParent(ctx, value, identity, deadline) {
   await readSettled(() => validateParent(ctx, identity), deadline);
   while (platformNow() < deadline) {
+    // A parsed refusal is final (#384): classified outside the try, it is neither sent again nor followed by another
+    // read of the parent. A request that got no parsed answer, and the check of the parent after a 200, go through
+    // main's catch (`attachFailedOnce`), whose rule decides whether the request is sent again.
+    let response = null;
     try {
-      const response = await httpJson(value, '/internal/parent-attach', { control: true, body: identity, deadline });
-      if (response.status !== 200 || response.body.ok !== true) fail('PARENT_IDENTITY_MISMATCH');
-      await readSettled(() => validateParent(ctx, identity), deadline);
-      return;
+      response = await httpJson(value, '/internal/parent-attach', { control: true, body: identity, deadline });
     } catch (error) {
-      if (error?.code === 'PARENT_IDENTITY_MISMATCH') throw error;
-      const after = await readSettled(() => readLock(ctx, true), deadline);
-      if (!isStudyTransportFailure(error) || after?.status !== 'alive'
-        || after.pid !== identity.pid || after.startTime !== identity.startTime) {
-        fail('STUDY_DESCRIPTOR_CORRUPT', transportDetail(error));
+      await attachFailedOnce(ctx, identity, deadline, error);
+    }
+    if (response) {
+      const refused = attachAnswer(response);
+      if (refused === 'PARENT_IDENTITY_MISMATCH') fail(refused);
+      if (refused) fail(refused, attachAnswerDetail(response));
+      try {
+        await readSettled(() => validateParent(ctx, identity), deadline);
+        return;
+      } catch (error) {
+        await attachFailedOnce(ctx, identity, deadline, error);
       }
     }
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
   }
   fail();
 }
+// main's rule (#256), unchanged: a request with no parsed answer is sent again only after a transport failure, and only
+// while the parent's lock, read again (`after`), names the same live process — the same pid and the same start time.
+export function resendsAttach(error, after, identity) {
+  return isStudyTransportFailure(error) && after?.status === 'alive'
+    && after.pid === identity.pid && after.startTime === identity.startTime;
+}
+// main's catch (#256): a mismatch is thrown as it is; any other failure reads the parent again and returns (to send
+// the request again) only when `resendsAttach` says so.
+async function attachFailedOnce(ctx, identity, deadline, error) {
+  if (error?.code === 'PARENT_IDENTITY_MISMATCH') throw error;
+  const after = await readSettled(() => readLock(ctx, true), deadline);
+  if (!resendsAttach(error, after, identity)) fail('STUDY_DESCRIPTOR_CORRUPT', transportDetail(error));
+}
 function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -737,13 +782,19 @@ function optionsForChild(options) {
   // solver lab cannot confirm its worker gone, so a test can see the stop clean up after it all the same.
   const closeFailure = testOptions.closeFailure ?? false;
   if (closeFailure !== false && closeFailure !== true) throw new TypeError('invalid study lifetime');
+  // #384 test seam (`noteParents`): the child says on its stderr when a registered parent's lock reads start throwing
+  // and when one completes again (STUDY_CHILD_PARENT_UNREAD / _READ), so a test can see the child's refused read. A
+  // production child writes neither; carried to the child only when true, as `closeFailure` is (an older child refuses
+  // a key it does not know).
+  const { noteParents } = testOptions;
+  if (noteParents !== undefined && noteParents !== false && noteParents !== true) throw new TypeError('invalid study test options');
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 100 || idleTimeoutMs > 600000
     || !Number.isSafeInteger(checkpointMs) || checkpointMs < 25 || checkpointMs > 1000
     || !Number.isSafeInteger(publishDelayMs) || publishDelayMs < 0 || publishDelayMs > 5000
     || (reclaimHoldFile !== undefined && (typeof reclaimHoldFile !== 'string' || !path.isAbsolute(reclaimHoldFile)))
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
   return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
-    ...(closeFailure && { closeFailure }) };
+    ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -762,10 +813,17 @@ function optionsForChild(options) {
 // bound is a wait policy, not a promise that a release ends inside it.
 // #319 F4: a lock's pid file refused for a second name while a reclaim's aside sits beside it is the
 // same kind of moment, on every platform: read again under the same bound, then refused as before.
+// #384: a Windows sharing violation (EBUSY: another program, an antivirus or backup tool, holds the file open without
+// read sharing) is read again the same way: it says only that someone has the file open, nothing of the lock.
+// #384, a stated boundary: while a #148 reclaim pins the pid file (two names), the read is refused for its link count
+// and the reclaim's names are looked for in the directory listing. A listing that fails (EBUSY included) is not read
+// again from here: its errno is dropped and, if a fresh stat still sees that multi-link file, the read fails at once
+// with the stage that saw it (`read:<stage>:nlink`, no fsCode). Carrying the listing's errno as an fsCode would also
+// make a stop's cleanup step (transientCleanupError) retry for its whole budget a step it tries once.
 const PENDING_READ_WAIT_MS = 2 * DELETE_PENDING_WAIT_MS;
 export function isPendingReadFailure(error, platform = process.platform) {
   if (error?.code !== 'STUDY_DESCRIPTOR_CORRUPT') return false;
-  return error.reclaimPending === true || (platform === 'win32' && error.fsCode === 'EPERM');
+  return error.reclaimPending === true || (platform === 'win32' && (error.fsCode === 'EPERM' || error.fsCode === 'EBUSY'));
 }
 export async function readSettled(read, deadline, { platform = process.platform } = {}) {
   let bound = null;
@@ -1066,6 +1124,13 @@ export function stopStudyService(storeDir, options = {}) {
   return withClientPhase('stop', () => withClientDeadline(() => stopStudyServiceWithinBudget(storeDir, options)));
 }
 
+// #384, a stated boundary: the checkpoint and the check before every authorized, same-origin API or internal request
+// (a static page such as lab.html is served without it; an unauthorized request is answered 401 before it) read the
+// service's own lifetime lock here, and a refused read — a Windows sharing violation included — stops the service
+// (STUDY_CHILD_STOPPED checkpoint/request …). The check before a request is the synchronous proof that the service
+// still holds its lock (#256, #347 rely on it, right before a lab request in particular); deferring it would serve a
+// request without that proof. The cost: the request in progress fails and what lived only in memory (a solve under
+// way, edited ranges) is lost; while the holder keeps the file, an ensure right after can fail too.
 function assertOwnLock(ctx, own) {
   const current = readLock(ctx);
   if (current?.status !== 'alive' || current.pid !== own.pid || current.startTime !== own.startTime
@@ -1135,6 +1200,46 @@ function holdUntilFile(file) {
   const end = Date.now() + 60_000;
   while (!fs.existsSync(file) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
 }
+// #384: one checkpoint's look at the registered parents — true when one of them is proved alive. A read that throws (a
+// sharing violation, a name pending deletion, any failure) observes nothing: the registration stays, though it does
+// not count as alive this time. What a completed read returns is judged as before: the same live lock counts, anything
+// else (no lock, an owner not proved, a dead owner, another lock) ends the registration. `unread` (a WeakSet of
+// registration entries) and `note(kind, key, parent, error)` say once when an entry's reads start throwing ('unread')
+// and once when one completes again ('read'); a note that throws changes nothing decided here.
+// Stated boundaries, main's and unchanged: a completed read's value decides without other evidence — a directory left
+// without its pid file in a #148 fallback window or a start time that cannot be looked up (`unknown`), a directory
+// check that failed and then found the path gone or replaced (`null`) all end the registration. (Two directory checks
+// that both completed and disagree throw: the registration stays.) And the ACL transaction
+// around the checkpoint proves the parent's loop.lock.d and pid as candidates too: a parent that lets its lock go while
+// its pid file is pending deletion (Node 20, no POSIX delete) makes that proof answer EPERM and stops the service —
+// fixing that means splitting the service's own-lock proof from its watch of parents (a lifetime lock change).
+export function checkParents(parents, read, { unread = null, note = null } = {}) {
+  const tell = (...args) => { try { note?.(...args); } catch { /* a note only */ } };
+  let liveParent = false;
+  for (const [key, parent] of parents) {
+    let current;
+    try { current = read(parent); } catch (error) {
+      if (unread && !unread.has(parent)) { unread.add(parent); tell('unread', key, parent, error); }
+      continue;
+    }
+    if (unread?.has(parent)) { unread.delete(parent); tell('read', key, parent); }
+    if (current?.status === 'alive' && sameLock(parent, current)) liveParent = true;
+    else parents.delete(key);
+  }
+  return liveParent;
+}
+
+// #384, a stated boundary: the reads a new child makes as it starts — the descriptor and lock before taking the lock,
+// the start proof, the read again after clearing dead reclaimers' names, and its own lock in the first publish — are
+// not read again on a Windows sharing violation (a scanner or indexer that opens a new file at once). The start then
+// fails (STUDY_CHILD_FAILED, or STUDY_CHILD_STOPPED startup and then STUDY_CHILD_FAILED after the lock is taken). The
+// client's ensure polls on as main's does: toward its cold start deadline while its reads keep returning an absent or
+// dead owner; into waitForLiveService once it observes the child alive; and a poll that fails follows that failure's
+// own error and retry rules. Reading them again needs every read-only start step retried,
+// a decision on which reads inside the publish may start over before its first change, and the synchronous ownership
+// check right before each write kept — more than #384's judgement. A child that took a dead owner's lock and then
+// cannot read its own lock in the first publish nor at its stop's cleanup leaves its lock beside the dead owner's
+// descriptor (as a child ended without cleanup always did); the next ensure may refuse that pair.
 async function runService(storeDir, config, expectedStore, expectedTraining) {
   setProofPhase('runService');
   let ctx;
@@ -1162,6 +1267,13 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   } : undefined);
   let server, timer, value, stopping = false, instanceId;
   const parents = new Map();
+  // #384: the lines the test option `noteParents` asks for; none without it.
+  const parentNotes = config.noteParents ? {
+    unread: new WeakSet(),
+    note: (kind, key, parent, error) => writeStderr(kind === 'unread'
+      ? `STUDY_CHILD_PARENT_UNREAD pid=${process.pid} parent=${parent.pid} code=${typeof error?.code === 'string' ? error.code : 'none'} fs=${typeof error?.fsCode === 'string' ? error.fsCode : 'none'}\n`
+      : `STUDY_CHILD_PARENT_READ pid=${process.pid} parent=${parent.pid}\n`),
+  } : {};
   let lastActivity = Date.now();
   let hadLiveParent = false;
   // A service that ends on its own is invisible to its client, which can only
@@ -1208,13 +1320,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
         assertOwnLock(ctx, own);
         const descriptor = readDescriptor(ctx);
         if (descriptor.state !== 'valid' || JSON.stringify(descriptor.value) !== JSON.stringify(value)) publish(ctx, own, value);
-        let liveParent = false;
-        for (const [key, parent] of parents) {
-          let current;
-          try { current = readLock(ctx, true); } catch { current = null; }
-          if (current?.status === 'alive' && sameLock(parent, current)) liveParent = true;
-          else parents.delete(key);
-        }
+        const liveParent = checkParents(parents, () => readLock(ctx, true), parentNotes);
         if (liveParent || hadLiveParent) lastActivity = Date.now();
         hadLiveParent = liveParent;
       });

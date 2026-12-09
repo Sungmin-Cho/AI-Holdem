@@ -140,7 +140,11 @@ const HOLDER_PENDING_RETRY_MS = 20;
 // own handle — and opening it answers EPERM. That is the lock's release in progress, not a holder,
 // so the read is retried within DELETE_PENDING_WAIT_MS; a pid file still unreadable at the end is
 // reported held, as before (fail-closed). A kill(0) EPERM is a live process this user may not
-// signal, and stays held at once. The wait is synchronous: nothing else in the calling process runs
+// signal, and stays held at once.
+// #384: a Windows sharing violation (EBUSY: another program, an antivirus or backup tool, holds the pid file open
+// without read sharing) says only that someone has the file open at that moment, nothing about the owner's life. It is
+// read again like EPERM, within the same one bound (the two may alternate), and a file still unreadable at the end is
+// held. EBUSY elsewhere is not a sharing violation and is thrown. The wait is synchronous: nothing else in the calling process runs
 // during it (its own timers and close callbacks included). The product calls this from the
 // finalize-cutoff CLI child, whose parent bounds that child by the finalization budget left. The
 // seams are for the decision tests only.
@@ -156,7 +160,8 @@ export function hasLiveLockHolder(gameDir, {
       raw = readFile(pidPath, 'utf8');
     } catch (error) {
       if (error.code === 'ENOENT') return false;
-      if (error.code !== 'EPERM') throw error;
+      if (error.code === 'EBUSY' && platform !== 'win32') throw error;
+      if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error;
       if (platform !== 'win32' || now() >= deadline) return true;
       sleep(HOLDER_PENDING_RETRY_MS);
       continue;
@@ -1730,7 +1735,20 @@ export function createCoachControl(deps = {}) {
         reviewGate: 'closed',
       };
     }
-    if (host.hasLiveLockHolder(gameDir)) {
+    // #384: a check that cannot read the lock's pid file (EIO, too many open files, a sharing violation outside
+    // Windows) aborts as designed, as the locked steps around it do, rather than surfacing as an internal error.
+    let held;
+    try {
+      held = host.hasLiveLockHolder(gameDir);
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'FINALIZATION_ABORTED',
+        reason: error.code ?? error.message,
+        reviewGate: 'closed',
+      };
+    }
+    if (held) {
       return {
         ok: false,
         code: 'FINALIZATION_ABORTED',
