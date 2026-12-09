@@ -383,14 +383,10 @@ function appSources() {
   const transport = fs.readFileSync(new URL('../server/public/app-transport.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   appScripts = {
     app: new vm.Script(`this.loading = (async () => {\n'use strict';\n${code}\n})();`),
-    // app-transport.js keeps no state between streams (its module scope holds only the page's
-    // parameters and constants), so one context serves every table.
-    eventStream: (() => {
-      const context = { URLSearchParams, Headers, AbortController, DOMException, TextDecoderStream, Promise, Math,
-        location: { search: '' }, sessionStorage: { getItem: () => '' } };
-      new vm.Script(`${transport}\nthis.eventStream = eventStream;`).runInNewContext(context);
-      return context.eventStream;
-    })(),
+    // app-transport.js, run in each table's own context, as the page loads it into the table's realm:
+    // the events it hands app.js are that realm's objects. Its module scope becomes a function's, so its
+    // declarations stay apart from app.js's.
+    transport: new vm.Script(`(() => {\n${transport}\nreturn eventStream;\n})()`),
   };
   return appScripts;
 }
@@ -452,6 +448,8 @@ function appTable(network, { now }) {
   const cancel = (id) => { timers.delete(id); };
   const context = vm.createContext({
     $, console, URLSearchParams, Date,
+    // The browser APIs app-transport.js uses besides those.
+    Headers, AbortController, DOMException, TextDecoderStream,
     // What app.js imports: the real modules where the table's state depends on them.
     createActionController, formatActionNotice, createHintState, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink,
     appGameId: 'g-383', appEpoch: GAME_EPOCH, participantMode: false, authToken: () => 'token-383',
@@ -462,7 +460,7 @@ function appTable(network, { now }) {
       const response = await network(endpoint, options, serve);
       return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
     },
-    eventStream: (endpoint, options) => (es = scripts.eventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
+    eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
     recoverFinalSnapshot: async () => null, goToLogin: noop, HOST_TOKEN_KEY: 'holdem-host-token',
     importModule: async (specifier) => ({ uuid: () => '00000000-0000-4000-8000-000000000001', specifier }),
     location: { search: `?appGame=g-383&epoch=${GAME_EPOCH}` }, window: { addEventListener: noop },
@@ -489,6 +487,7 @@ function appTable(network, { now }) {
   });
   // The table realm's own JSON, which builds the objects a browser's response.json() would.
   const tableJSON = vm.runInContext('JSON', context);
+  const tableEventStream = scripts.transport.runInContext(context);
   scripts.app.runInContext(context);
   assert.ok(es, 'app.js opens the event stream');
   assert.equal(listeners.length, 1, 'app.js adds one click listener to the retry button');

@@ -676,6 +676,10 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       gate flag is not `paused: null` (test/lobby-engine-fault.test.js)
 //   m102 app.js's onopen returns, after a reconnect's snapshot read, on a view that is an object of the
 //       table's realm (test/lobby-engine-fault.test.js)
+//   m103 app.js's stream handler drops, after a reconnect, a frame whose event is an object of the table's
+//       realm (test/lobby-engine-fault.test.js)
+//   m104 reconcile's catch releases the request on a read that outlasted the controller's deadline,
+//       TIMEOUT (the sweep)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

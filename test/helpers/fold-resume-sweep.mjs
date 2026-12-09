@@ -22,7 +22,11 @@
 // Time bound. One test file must finish within 10 s on Windows CI, which ran this sweep about four times
 // slower than a local run (Node 20, 18 s at 6b01dd0). So MORE and the resume's D are not combined in one
 // ordering: each runs with every other event, but not with the other. That leaves out about a quarter of
-// path 3's transitions (78,341 to 59,544) and of path 1's (31,400 to 21,587).
+// path 3's transitions (78,341 to 59,544) and of path 1's (31,400 to 21,587). For the same reason a
+// read's timeout at the controller's deadline (R<i>:timeout) is swept in path 1's resume only: in path
+// 3's resume too it would take path 3 from 67,839 transitions to 115,257 (and its outage reads past the
+// 150,000 cap), while path 1 with it, 51,098, runs alongside in its own worker. Path 3's reads do not
+// time out here.
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
@@ -111,11 +115,16 @@
 //               X) its status GET after the snapshot answered, reaching the app between the loop's failure
 //               and the manager clearing the session, which X folds into one step: refused before
 //               forwarding, 503 RELAY_UNAVAILABLE
+//   R<i>:timeout, R<i>:<snapshot>/timeout  path 1, a resume read: its snapshot GET, or its status GET
+//               after the snapshot answered, waiting on relay access's proof of the new relay
+//               (relay-access.js:157) past the controller's 8 s deadline (action-controller.js bounded, one
+//               per GET), which rejects it with TIMEOUT
 // A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
 // 503 RELAY_UNAVAILABLE is answered once at most in an ordering, to a retry (in the stop window or at
 // resume) or to a resume read (its snapshot or its status). The stop window's refusals of outage reads
 // (R<i>:stopping, R<i>:D0/stopping) are outside that bound: every outage read X has come for can meet
-// one, and the ordering can still take the bounded 503 after them.
+// one, and the ordering can still take the bounded 503 after them. A read times out once at most in an
+// ordering.
 //
 // Checks. After each event: every POST is the fold's request; on the next decision no notice; on GAP
 // no retry offer; on the old one the request is kept unless STALE_DECISION reached it while it was
@@ -260,7 +269,7 @@ export async function exploreFoldResume(path) {
     // (lobby-engine-fault.mjs:41-43); its relay closes at the outage, as path 1's already has.
     const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null,gate:'playing'},stage:1,stage2At:null,
       loopFailed:path===1,posts:[],reads:[],retries:[],answered:null,firstSettled:false,hints:path===3?1:0,hinted:0,paused:false,pressedAfterPaused:false,disconnects:0,since:0,
-      opened:false,opening:null,reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
+      opened:false,opening:null,reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,timeouts:0,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
       shown:1,rendered:0,appliedOther:false,
       snapshot:()=>VIEWS.D0,status:()=>status(w,'D0:none')};
     w.post=()=>{const post=deferred();w.posts.push(post);return post.promise;};
@@ -378,6 +387,10 @@ export async function exploreFoldResume(path) {
       // (tools/app-server.js:785, the proxy refusing while the relay it would pin is replaced).
       const refused=()=>REFUSED[read.stage];
       if(end==='fail'){if(read.stage===2)w.refusals+=1;read.d.reject(refused());return;}
+      // A GET that outlasts the controller's 8 s deadline (action-controller.js bounded, :86-96, one for
+      // the snapshot and one for the status), which rejects it with TIMEOUT and aborts it.
+      if(end==='timeout'){w.timeouts+=1;read.d.reject(RESULT.timeout);return;}
+      if(end.endsWith('/timeout')){w.timeouts+=1;w.status=()=>{throw RESULT.timeout;};read.d.resolve(VIEWS[end.split('/')[0]]);return;}
       // A GET the app forwarded before the relay closed, lost in its shutdown: cut before the relay's
       // headers, which the proxy answers 409 APP_UNAVAILABLE (app-server.js openUpstream :66, hostError
       // :975-996); or after them, a 200 whose body the proxy withholds once the game is no longer the
@@ -504,13 +517,18 @@ export async function exploreFoldResume(path) {
         if(w.path===3&&read.beforeFailure&&w.loopFailed){for(const lost of ['cut','empty','reset'])next.push(`R${i}:${lost}`,`R${i}:D0/${lost}`);next.push(`R${i}:D0/fail`);}
         // Once X has come, any of its GETs not yet forwarded can meet the stop's refusal: the snapshot, or
         // (a read started before X whose snapshot answered) the status.
-        if(w.path===3&&w.loopFailed){next.push(`R${i}:stopping`);if(read.beforeFailure)next.push(`R${i}:D0/stopping`);}return;}
+        if(w.path===3&&w.loopFailed){next.push(`R${i}:stopping`);if(read.beforeFailure)next.push(`R${i}:D0/stopping`);}
+        return;}
       // A resume read starts with the relay up and sees its world move forward only (the window is in
       // that order): the snapshot is any decision held up to the moment the status is read.
       const seen=[...read.window];const labels=new Set();
       seen.forEach((status,j)=>{for(const earlier of seen.slice(0,j+1))labels.add(`R${i}:${parseSeen(earlier).decision}/${status}`);});
       next.push(...labels);
       if(w.refusals<1){next.push(`R${i}:fail`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/fail`);}
+      // Or, in path 1 (see Time bound), a GET waits on relay access's proof of the new relay
+      // (relay-access.js use, :157) past the controller's deadline: the snapshot, or the status after the
+      // snapshot answered.
+      if(w.path===1&&w.timeouts<1){next.push(`R${i}:timeout`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/timeout`);}
     });
     return next;
   };
@@ -523,7 +541,7 @@ export async function exploreFoldResume(path) {
   const signature=(w)=>{const state=w.f.controller.state;return JSON.stringify([state.phase,state.requestId===w.request.requestId,
     state.requestId===null,state.decisionId,state.canRetry,state.disabled,
     state.notice,state.errorCode,[...w.f.values],
-    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.shown,w.rendered,w.appliedOther,
+    w.stage,w.world,w.accepted,w.known,w.closed,w.refusals,w.timeouts,w.shown,w.rendered,w.appliedOther,
     w.stage===1?[w.loopFailed,Boolean(w.answered),w.firstSettled,w.hints-w.hinted,w.paused,w.pressedAfterPaused,w.disconnects,w.since>0]:[w.opened,w.opening&&[...w.opening],w.reconnected,w.disconnects2,Boolean(w.more),w.booted,w.stream],
     w.retries.filter((retry)=>!retry.settled||!retry.delivered).map((retry)=>[retry.result,retry.delivered,retry.settled,retry.beforeFailure]),
     w.reads.filter((read)=>!read.done).map((read)=>[read.stage,read.beforeFailure,read.disconnects===w.disconnects,[...read.window]])]);};
