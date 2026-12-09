@@ -592,7 +592,7 @@ function appTable(network, clock) {
   // While the stream opens slowly (the boot's opening and each reconnect, below), each read of the
   // table's waits here until it is let go. The boot's opening starts held. `openingDue` is set when the
   // transport's back-off fires on the case's clock (tick, below): the next settle lets that opening through.
-  let opening = [], openingDue = false, reopenings = 0;
+  let opening = [], openingDue = false, reopenings = 0, editsNote = false;
   // The table's reads (its snapshot and status requests) on their way.
   let reading = 0;
   // The attached stream on which a snapshot read the table started after that attach was last answered.
@@ -872,6 +872,8 @@ function appTable(network, clock) {
     // how many times the relay has attached one.
     get attached() { return attached !== null; },
     get attaches() { return attaches; },
+    // From now on the player edits the intent note each time the table reopens (not at the boot).
+    editNoteOnReopening() { editsNote = true; },
     // The stream's opening, let through slowly: each read the table starts is held until the one before
     // it is answered, and while one is on its way the table must not show itself connected: the mark
     // goes on only once the opening's reads are all answered. The boot's opening, once app.js has loaded.
@@ -886,9 +888,11 @@ function appTable(network, clock) {
           await settled();
         }
       } finally { opening = null; for (const hold of held) hold.resolve(); }
-      // Once the table has reopened, the player edits the intent note: an action sent again (the retry)
-      // is still the request the table first sent, note included, whatever the field holds now.
-      if (reopening) { const field = tableNode('intent-note'); field.value = `${field.value} (edited after reopening ${++reopenings})`; await settled(); }
+      // Once the table has reopened, the player edits the intent note, where a case asks for it (each
+      // named order runs both with the field left as the fold found it and with it edited): an action
+      // sent again (the retry) is still the request the table first sent, note included, whatever the
+      // field holds now, and is sent whatever it holds.
+      if (reopening && editsNote) { const field = tableNode('intent-note'); field.value = `${field.value} (edited after reopening ${++reopenings})`; await settled(); }
     },
     // The transport's next attempt, now: its pending back-off timer fires, its opening let through as the
     // boot's is. False when none is pending (its stream is still attached).
@@ -1447,8 +1451,9 @@ async function lostFold({ admitted = 'delivered', note = '' } = {}) {
 //     while the controller is reconciling, and connect() joins the held read. The read is let go and
 //     finds no receipt; onopen connects the table, the poll presses the retry again with the same
 //     request, the relay accepts it, and the next decision opens on that stream.
-async function pathOne(order) {
+async function pathOne(order, { editNote = false } = {}) {
   const { clock, relay, app } = await refusedFold();
+  if (editNote) app.editNoteOnReopening();
   const attaches = app.attaches;
   // The loop waits (taking the retry the relay accepted), then applies it: the relay commits the view
   // with no host decision the fold leaves, and broadcasts it (apply). Later the relay commits the host's
@@ -1529,9 +1534,14 @@ async function pathOne(order) {
 }
 const PATH_ONE_ORDERS = ['reconnect', 'reconnect, the loop already waiting', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect',
   'retry refused by the 503, its read held across the reconnect'];
+// Each named order runs with the note's field left as the fold found it (empty, as the journey has it)
+// and with the player editing it each time the table reopens.
+const NOTE_EDITS = [['', false], [', the note edited after each reopening', true]];
 for (const order of PATH_ONE_ORDERS) {
-  test(`#383 path 1 (${order}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
-    () => pathOne(order));
+  for (const [edited, editNote] of NOTE_EDITS) {
+    test(`#383 path 1 (${order}${edited}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
+      () => pathOne(order, { editNote }));
+  }
 }
 
 // Path 3 in eleven orders of the table's reconnect (the transport's next attempt and app.js's onopen), the
@@ -1603,8 +1613,9 @@ for (const order of PATH_ONE_ORDERS) {
 // reads a closed gate (the poll presses only once it is open), and nothing here yields a rejection,
 // which 'rejected' needs. ('paused' is reached inside onopen, by connect()'s own read, in 'reconnect
 // after the fold applied'.)
-async function pathThree(order) {
+async function pathThree(order, { editNote = false } = {}) {
   const { clock, relay, app } = await lostFold(order === 'reconnect before the fold drained' ? { admitted: 'accepted' } : {});
+  if (editNote) app.editNoteOnReopening();
   // The loop applies the fold: the relay commits the view with no host decision, then the next
   // decision, and broadcasts each.
   const applied = () => { relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); app.broadcast(); };
@@ -1779,7 +1790,9 @@ const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overta
   'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained'];
 for (const order of PATH_THREE_ORDERS) {
-  test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
+  for (const [edited, editNote] of NOTE_EDITS) {
+    test(`#383 path 3 (${order}${edited}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order, { editNote }));
+  }
 }
 // A free check (the host in the big blind, every AI seat calling) on the fold's decision
 // (FREE_CHECK_VIEWS) or on the recovered next decision (FREE_CHECK_NEXT_VIEWS), as a journey whose
@@ -1790,8 +1803,10 @@ for (const order of PATH_THREE_ORDERS) {
 for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the recovered next decision', FREE_CHECK_NEXT_VIEWS]]) {
   for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
     for (const order of orders) {
-      test(`#383 path ${path} (${order}), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
-        () => withViews(views, () => run(order)));
+      for (const [edited, editNote] of NOTE_EDITS) {
+        test(`#383 path ${path} (${order}${edited}), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
+          () => withViews(views, () => run(order, { editNote })));
+      }
     }
   }
 }
@@ -1934,6 +1949,8 @@ async function runAppOrder(path, stretches) {
   relay.holdAnswers = stretches.some((stretch) => stretch.includes('P'));
   let spread = 0;
   for (const letter of stretches.join('|')) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
+  // Half the orders, by the same spread, have the player edit the typed note each time the table reopens.
+  if (Math.floor(spread / LATE_PHASES.length) % 2 === 1) app.editNoteOnReopening();
   app.lateAt(LATE_PHASES[spread % LATE_PHASES.length], FOLD.decisionId, {
     held: () => relay.answers.length > 0,
     release: () => { relay.holdAnswers = false; for (const arrival of relay.answers.splice(0)) arrival.resolve(); },
