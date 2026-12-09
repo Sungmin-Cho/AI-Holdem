@@ -683,13 +683,13 @@ function appTable(network, { now }) {
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
       // From the moment an action for the decision the table shows is on its way to the relay, and once the
-      // relay has accepted one, the dock takes no more input until a later view replaces that decision,
-      // whatever the controller's state says.
+      // relay has accepted one, the dock takes no more input, and no retry is offered, until a later view
+      // replaces that decision, whatever the controller's state says.
       const shownDecision = context.heldView()?.legal?.decisionId;
       const sending = shownDecision !== undefined && onTheWay.includes(shownDecision);
       if (sending || (acceptedFor !== null && shownDecision === acceptedFor)) {
-        assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only') },
-          { fold: false, check: false, call: false, raise: false, allIn: false },
+        assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only'), retry: this.offered('action-retry') },
+          { fold: false, check: false, call: false, raise: false, allIn: false, retry: false },
           `${sending ? 'an action for the decision the table shows is on its way' : 'the relay accepted an action for the decision the table shows'}: its dock takes no more input`);
       }
     },
@@ -722,8 +722,10 @@ function appTable(network, { now }) {
       assert.ok(lastSend, 'the press sent an action');
       return { sent: lastSend };
     },
-    // A plain click on fold, as a player's: no checks of its own (a disabled button ignores it).
+    // A plain click on fold, or on the retry, as a player's: no checks of its own (a disabled button
+    // ignores it).
     clickFold: () => tableNode('btn-fold').click(),
+    clickRetry: () => tableNode('action-retry').click(),
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
     // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
     // the public events of the step that produced it, and republishes a view it already published with
@@ -918,6 +920,10 @@ const stillOpen = async (app, relay, clock) => {
   // The send itself is not awaited: only its POST is checked here, whatever the relay answers it.
   void sent; await app.settled();
   live('after the press');
+  // Answered, with the decision still on the table: neither fold nor the retry sends it again.
+  const answered = app.posts.length;
+  app.clickFold(); app.clickRetry(); await app.settled();
+  assert.equal(app.posts.length, answered, 'a press of fold or the retry after the answer sends nothing');
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
