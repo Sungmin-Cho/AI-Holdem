@@ -693,6 +693,9 @@ function appTable(network, { now }) {
         assert.deepEqual({ posts: posts.length, sent: lastSend }, { posts: before, sent: null }, 'the first press of an armed fold sends nothing');
         assert.equal(fold.textContent, ARMED_FOLD_LABEL, 'the armed fold says the next press folds');
         assert.ok(table.shown('btn-fold') && !fold.disabled, 'the armed fold stays shown and enabled for the drive\'s second click');
+        // Arming is not a choice: between the clicks the dock still offers the decision's legal actions, the
+        // free check among them.
+        assertOffers(this, legal, ' while fold is armed');
         fold.click();
       }
       assert.ok(lastSend, 'the press sent an action');
@@ -970,6 +973,15 @@ function assertFoldPosted(app, note) {
 // code and which has the generic words.
 const NOTICE_WORDS = { GAME_PAUSED: PAUSED, STALE_DECISION: STALE, DECISION_CLOSED: CLOSED, ACTION_CANCELLED: CANCELLED,
   RELAY_UNAVAILABLE: '게임 연결을 복구하고 있습니다. 잠시 기다려 주세요.', 'fetch failed': '요청 결과를 확인하지 못했습니다. 연결 상태를 확인해 주세요.' };
+// An open dock's other buttons offer the decision's legal actions, and only those: check when a check is
+// free, call otherwise; when a raise is legal, the raise over its range, or the all-in alone when the stack
+// is too short for the minimum raise.
+function assertOffers(app, legal, when = '') {
+  const short = legal.minRaiseTo > legal.maxRaiseTo;
+  assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise'), allIn: app.offered('btn-allin-only') },
+    { check: Boolean(legal.canCheck), call: !legal.canCheck, raise: Boolean(legal.canRaise) && !short, allIn: Boolean(legal.canRaise) && short },
+    `the open dock offers the decision's legal actions${when}`);
+}
 function assertShown(app) {
   // The journey's predicate judges the table by the bar's `hidden` alone: the player sees the fold
   // button exactly when that says the bar is up, so whatever the predicate reads as open the player
@@ -992,14 +1004,7 @@ function assertShown(app) {
     const view = [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === app.controller.state.decisionId);
     assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
     assert.equal(app.paintedView(), JSON.stringify(snapshotOf(view, 0).view), 'the open dock is painted from the view of the controller\'s decision');
-    // Its other buttons offer the decision's legal actions, and only those: check when a check is free, call
-    // otherwise; when a raise is legal, the raise over its range, or the all-in alone when the stack is too
-    // short for the minimum raise.
-    const { legal } = view;
-    const short = legal.minRaiseTo > legal.maxRaiseTo;
-    assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise'), allIn: app.offered('btn-allin-only') },
-      { check: Boolean(legal.canCheck), call: !legal.canCheck, raise: Boolean(legal.canRaise) && !short, allIn: Boolean(legal.canRaise) && short },
-      'the open dock offers the decision\'s legal actions');
+    assertOffers(app, view.legal);
   } else {
     // A dock that is down, or up with its input blocked (fold disabled while a request is pending or
     // unresolved), offers no action at all.
