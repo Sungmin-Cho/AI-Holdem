@@ -1015,7 +1015,22 @@ const readTable = (app, expression, clock) => { assertShown(app); return run(exp
 // controller state, so app.js's paint after render() is the last to paint the action bar: the decision
 // stays open, and the player still sees it as the next decision opened (assertCleared). Then the player
 // acts on it: the journey's drive presses fold there, and app.js sends one new request, for that decision.
-const stillOpen = async (app, relay, clock) => {
+// An earlier action's answer still held on its way (the poll opened the next decision before a case let it
+// through) reaches the table at one point of the next decision's fold: while that fold is on its way
+// ('sending'), once the relay has accepted it ('accepted'), or once the view after it is applied
+// ('applied'). The order sweep spreads its orders over the three.
+const LATE_ANSWER_POINTS = ['sending', 'accepted', 'applied'];
+const stillOpen = async (app, relay, clock, { lateAnswer = 'sending' } = {}) => {
+  assert.ok(LATE_ANSWER_POINTS.includes(lateAnswer));
+  // At that point the stream stays live, and a press of fold or the retry sends nothing.
+  const late = async (point, step) => {
+    if (lateAnswer !== point || relay.answers.length === 0) return;
+    const posts = app.posts.length;
+    assert.equal(await releaseAnswers(app, relay), true);
+    live(`when an earlier action's answer arrives ${step}`);
+    app.clickFold(); app.clickRetry(); await app.settled();
+    assert.equal(app.posts.length, posts, `a press after the earlier answer, ${step}, sends nothing`);
+  };
   // The stream stays live from here to the end: at every step the table shows itself connected.
   const live = (step) => assert.equal(app.connected(), true, `the table on the live stream shows itself connected ${step}`);
   relay.held = { ...relay.held, revision: relay.held.revision + 1 };
@@ -1035,21 +1050,14 @@ const stillOpen = async (app, relay, clock) => {
   assertCleared(app);
   // The press's fold is held on its way to the relay first: the dock takes no input meanwhile (settled()
   // checks it against the fixture's own record of the POST on its way), and a second press sends nothing.
-  const arrival = deferred(); relay.gate = arrival.promise;
+  // Its answer is not held on its way back, though an earlier one may still be (late, above).
+  const arrival = deferred(); relay.gate = arrival.promise; relay.holdAnswers = false;
   const { sent } = await app.pressFold(); await app.settled();
   live('while the fold is on its way');
   const onItsWay = app.posts.length;
   app.clickFold(); await app.settled();
   assert.equal(app.posts.length, onItsWay, 'a second press while the fold is on its way sends nothing');
-  // An earlier action's answer still held on its way (the poll opened the next decision before a case let
-  // it through) reaches the table now, while this fold is on its way: the stream stays live, the dock
-  // still takes no input, and a press still sends nothing.
-  if (relay.answers.length > 0) {
-    assert.equal(await releaseAnswers(app, relay), true);
-    live('when an earlier action\'s answer arrives while the fold is on its way');
-    app.clickFold(); await app.settled();
-    assert.equal(app.posts.length, onItsWay, 'a press after the earlier answer, the fold still on its way, sends nothing');
-  }
+  await late('sending', 'while the fold is on its way');
   arrival.resolve(); relay.gate = null;
   // The send itself is not awaited: only its POST is checked here, whatever the relay answers it.
   void sent; await app.settled();
@@ -1061,12 +1069,14 @@ const stillOpen = async (app, relay, clock) => {
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }], 'the next decision takes the press: one fold, for it');
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
+  await late('accepted', 'after the relay accepted the fold');
   // The loop applies that fold: the relay commits the engine's view after it, on the same stream. The table
   // applies it, and the next decision's bar closes with nothing left pending.
   relay.held = snapshotOf(NEXT_APPLIED_VIEW, relay.held.revision + 1);
   app.commit(relay.held); app.broadcast();
   await app.settled();
   live('after the view that follows the fold');
+  await late('applied', 'after the view that follows the fold');
   // And the poll after it, with nothing pending, leaves it connected too.
   clock.advance(2500); app.tick(); await app.settled();
   live('after the poll that follows the fold');
@@ -1877,7 +1887,11 @@ async function runAppOrder(path, stretches) {
     assert.ok(app.posts.every((post) => util.isDeepStrictEqual(post, app.posts[0])), 'every POST is the fold\'s request');
     assert.ok(result.retries.length <= 1 && app.posts.length === 1 + result.retries.length, `retries ${JSON.stringify(result.retries)}`);
     if (path === 1) assert.equal(result.retries.length, 1);
-    await stillOpen(app, relay, clock);
+    // Each order lets a still-held answer through at one point of the next fold, by its letters.
+    const letters = stretches.join('|');
+    let spread = 0;
+    for (const letter of letters) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
+    await stillOpen(app, relay, clock, { lateAnswer: LATE_ANSWER_POINTS[spread % LATE_ANSWER_POINTS.length] });
   } finally { app.close(); }
 }
 // Each path's orders run on each view set, so each of the two host decisions the table shows after resume

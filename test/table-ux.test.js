@@ -801,6 +801,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       table at every settle with a request on its way, after an acceptance, and after a paused status read)
 //   m220 app.js takes the connection mark off when an earlier retry's STALE_DECISION arrives while the next fold is
 //       on its way (test/lobby-engine-fault.test.js, a still-held earlier answer let through while that fold is held)
+//   m222 the same once the next fold is accepted (the sweep's orders let a still-held answer through while the next
+//       fold is on its way, once it is accepted, or once the view after it is applied)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
