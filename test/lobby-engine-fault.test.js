@@ -752,19 +752,20 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // engine/game-archive.js), and a view's `legal` carries that saved version (engine/cli.js:178-189; the
 // loop's peeks change nothing and carry the same one): so `save` follows each call here.
 // `button` places the host: on seat 1 the host acts second in hand 1 and first in hand 2; on seat 3 the
-// host is hand 1's big blind, every AI seat calls, and the host's decision is a free check (the AI seats
-// before the host then act first in hand 2: NEXT_VIEW is the host's decision after them, with the events of
-// the step that opened it; the publications between are not reproduced).
+// host is hand 1's big blind, every AI seat calls, and the fold's decision is a free check; on seat 2 the
+// host acts first in hand 1 and is hand 2's big blind, every AI seat calls, and the next decision is a
+// free check. When AI seats act before the host in hand 2, NEXT_VIEW is the host's decision after them,
+// with the events of the step that opened it (the publications between are not reproduced).
 function journeyViews(button) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
   const aiActs = (state) => { const legal = legalFor(state); return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call')); };
   const rng = mulberry32(383);
   const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
-  let { state } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
+  // Hand 1's start, the step that opens the host's decision when the host acts first.
+  let { state, events } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
     dealBias: 'strong', hostName: '나', button })), { rng }));
-  let events = [];
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
@@ -779,18 +780,18 @@ function journeyViews(button) {
   assert.deepEqual([foldEvents, appliedEvents, nextEvents].map((list) => list.length > 0), [true, true, true], 'each step has public events');
   assert.deepEqual([fold, applied, next].map((view) => [view.mode, view.handLimit, view.dealBias]),
     Array(3).fill(['cash-training', 20, 'strong']), 'the views carry the journey\'s setup');
-  assert.ok(fold.legal.stateVersion > 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
+  assert.ok(fold.legal.stateVersion >= 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
     `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
   if (opensHand2) assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), 'hand 2 starts with its events');
   return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next,
     EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents]]) };
 }
-const JOURNEY_VIEWS = journeyViews(1), FREE_CHECK_VIEWS = journeyViews(3);
-assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS].map(({ FOLD_VIEW: { legal } }) => legal.canCheck), [false, true], 'the fold\'s decision: a call to face, then a free check');
-assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS].map(({ NEXT_VIEW: { legal } }) => legal.canCheck), [false, false], 'the next decision: a call to face');
+const JOURNEY_VIEWS = journeyViews(1), FREE_CHECK_VIEWS = journeyViews(3), FREE_CHECK_NEXT_VIEWS = journeyViews(2);
+assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].map(({ FOLD_VIEW, NEXT_VIEW }) => [FOLD_VIEW, NEXT_VIEW].map(({ legal }) => legal.canCheck)),
+  [[false, false], [true, false], [false, true]], 'a free check: on neither decision, on the fold\'s, on the next');
 // The views the cases run on: the journey's (button on seat 1), or another set for the length of a case.
 let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
-const EVENTS_OF = new Map([...JOURNEY_VIEWS.EVENTS_OF, ...FREE_CHECK_VIEWS.EVENTS_OF]);
+const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].flatMap((views) => [...views.EVENTS_OF]));
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
 const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
 async function withViews(views, run) {
@@ -1413,12 +1414,16 @@ for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained']) {
   test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
 }
-// The fold's decision a free check (FREE_CHECK_VIEWS: the host in the big blind, every AI seat calling),
-// as a journey whose button lands there meets it: the drive's first press arms fold and sends nothing,
-// its second sends the fold (FOLD_DRIVE), and the path goes on as the journey's recorded order.
-for (const path of [1, 3]) {
-  test(`#383 path ${path} (retry), the fold's decision a free check: the drive's second press sends the fold, and the next decision opens`, POLL,
-    () => withViews(FREE_CHECK_VIEWS, () => (path === 1 ? pathOne('retry') : pathThree('retry'))));
+// A free check (the host in the big blind, every AI seat calling) on the fold's decision
+// (FREE_CHECK_VIEWS) or on the recovered next decision (FREE_CHECK_NEXT_VIEWS), as a journey whose
+// button lands there meets it: the first press arms fold and sends nothing, the second sends the fold
+// (FOLD_DRIVE; pressFold), and the path goes on as the journey's recorded order, to the player's press on
+// the next decision (stillOpen).
+for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the recovered next decision', FREE_CHECK_NEXT_VIEWS]]) {
+  for (const path of [1, 3]) {
+    test(`#383 path ${path} (retry), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
+      () => withViews(views, () => (path === 1 ? pathOne('retry') : pathThree('retry'))));
+  }
 }
 
 // Every order of the events after resume, at the grain of the cases above, through app.js's code and
