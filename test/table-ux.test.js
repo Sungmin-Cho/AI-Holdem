@@ -729,6 +729,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       (test/lobby-engine-fault.test.js, a free check on the recovered next decision per path)
 //   m141 app.js's onopen drops a reconnect's snapshot that brings a new free-check decision
 //       (test/lobby-engine-fault.test.js, every named order of paths 1 and 3 on each free-check view set)
+//   m142 app.js's fold arms itself in a later microtask, so the drive's two clicks in one evaluation cancel
+//       out (test/lobby-engine-fault.test.js, pressFold dispatching both clicks synchronously)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

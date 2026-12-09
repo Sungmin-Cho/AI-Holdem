@@ -655,7 +655,7 @@ function appTable(network, { now }) {
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
     // handler sends the fold with the intent note in its field (`note`, empty unless a case types one).
     // Fold arms itself exactly when a check is free, and that first press sends nothing. Resolves to
-    // `{ sent }`, the send the press started.
+    // `{ sent }`, the send the press started (each caller then requires the one fold POST it made).
     async pressFold(note = '') {
       const fold = tableNode('btn-fold');
       assert.ok(table.shown('btn-fold') && !fold.disabled, 'the fold the journey presses is shown and enabled');
@@ -664,11 +664,11 @@ function appTable(network, { now }) {
       tableNode('intent-note').value = note;
       lastSend = null;
       const before = posts.length;
+      // Both clicks in one evaluation, as FOLD_DRIVE dispatches them: nothing runs between them.
       fold.click();
       const armed = fold.classList.contains('is-armed');
       assert.equal(armed, Boolean(legal.canCheck), 'fold arms itself first exactly when a check is free');
       if (armed) {
-        await this.settled();
         assert.deepEqual({ posts: posts.length, sent: lastSend }, { posts: before, sent: null }, 'the first press of an armed fold sends nothing');
         fold.click();
       }
