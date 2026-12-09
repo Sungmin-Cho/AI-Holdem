@@ -62,7 +62,9 @@
 //               or a read is pending
 // Stage 2, the resume:
 //   UP          the resumed relay listening, once every read from the outage has settled, with the
-//               recovery's action gate paused
+//               recovery's action gate paused; UP:accepted (path 3) the same with the fold's receipt still
+//               accepted, no poll having taken it before X: the manager exposes the new relay
+//               (session-manager.js:593) before the pause barrier drains the receipt (DELIVER)
 //   PLAY        the manager resuming play (the gate opens; the journey's state('playing')): path 1 any
 //               time after UP, path 3 only after APPLY (the paused loop drains the receipt the relay
 //               holds before it parks)
@@ -87,7 +89,9 @@
 //               while the app still proves the new relay, which then does not forward it.
 //   Y           that answer arriving; Y:timeout (path 1, at resume, after S:ok) the controller's 8 s
 //               deadline passing before it, the relay having accepted the retry
-//   DELIVER     path 1: the resumed loop taking the accepted retry
+//   DELIVER     path 1: the resumed loop taking the accepted retry; path 3 after UP:accepted: the
+//               resumed loop draining the accepted fold in the recovery's pause (game-loop.js
+//               pauseBarrier, :8289)
 //   APPLY       the resumed loop applying the delivered fold (path 3: in the recovery's pause): GAP
 //   MORE        another publication with no host decision (GAP to GAP2), once, after PLAY, in an
 //               ordering with no D of the resume and no timeout (the time bound above)
@@ -269,7 +273,11 @@ export async function exploreFoldResume(path) {
     // Path 1: the app server refuses the fold while the loop is down (app-server.js:684-689), so the
     // relay holds no receipt for it. Path 3: the relay accepted the fold before the fault and keeps its
     // receipt (server.js:1689-1694 records it before the POST answers), which the resumed loop applies
-    // (lobby-engine-fault.mjs:41-43); its relay closes at the outage, as path 1's already has.
+    // (lobby-engine-fault.mjs:41-43); its relay closes at the outage, as path 1's already has. The
+    // loop's poll took the receipt (delivered), or, when the fold came between two polls
+    // (test/host-fold-fault-resume.test.js path 3), none did and it stays accepted until the resumed
+    // loop drains it (UP:accepted, DELIVER). Nothing the table sees in the outage tells the two apart (a
+    // read the relay answered before X can report either receipt), so the choice is made at UP.
     const w={path,events,world:{relay:path===1?'down':'up',decision:'D0',receipt:path===3?'delivered':null,gate:'playing'},stage:1,stage2At:null,
       loopFailed:path===1,posts:[],reads:[],retries:[],answered:null,firstSettled:false,hints:path===3?1:0,hinted:0,paused:false,pressedAfterPaused:false,disconnects:0,since:0,
       opened:false,opening:null,reconnected:false,booted:false,stream:[],disconnects2:0,refusals:0,timeouts:0,closed:false,accepted:false,known:0,checkedPosts:0,errors:[],
@@ -329,7 +337,7 @@ export async function exploreFoldResume(path) {
     // manager reports playing. Before parking, the barrier drains a receipt the relay already holds
     // (waitOnlyForUser with drain: no wait, game-loop.js:8129-8150, :8289-8299): path 3's fold is applied
     // in the pause, so the gate opens only after APPLY there; path 1's relay holds none.
-    else if(kind==='UP')setWorld(w,{relay:'up',gate:'paused'});
+    else if(kind==='UP')setWorld(w,{relay:'up',gate:'paused',...(end==='accepted'?{receipt:'accepted'}:{})});
     // resumePlay replaces the control file by a rename (game-loop.js:8193, app-files.js writePrivateJson);
     // a status read that opened the old file just before fails its fstat check (nlink 0) and reports
     // `paused: null` (readActionGatePaused, session-control.js:19-20, :40-46): any read pending across
@@ -488,7 +496,8 @@ export async function exploreFoldResume(path) {
       // when the relay is gone (app-server.js:691-712), and the closing relay ends every connection
       // (server.js:1919), which the app server answers APP_UNAVAILABLE (app-server.js openUpstream).
       const {gate}=w.world;
-      if(relay==='down'&&!w.reads.some((read)=>!read.done&&read.stage===1))next.push('UP');
+      if(relay==='down'&&!w.reads.some((read)=>!read.done&&read.stage===1)){next.push('UP');
+        if(w.path===3&&w.world.decision==='D0'&&w.world.receipt==='delivered')next.push('UP:accepted');}
       if(relay==='up'&&gate==='paused'&&(w.path===1||decision!=='D0'))next.push('PLAY');
       if(relay==='up'&&decision==='D0'&&receipt==='accepted')next.push('DELIVER');
       if(relay==='up'&&decision==='D0'&&receipt==='delivered')next.push('APPLY');

@@ -1018,6 +1018,13 @@ for (const order of ['reconnect', 'reconnect, the loop already waiting', 'retry'
 //     answers `paused: null` (the relay read the control file as the loop replaced it). The controller
 //     ends the request and goes 'idle' on that view, connected; the gate is open from then, and the next
 //     decision opens.
+//   - 'reconnect before the fold drained': the fold came between two of the loop's polls
+//     (test/host-fold-fault-resume.test.js path 3), so the resumed relay still holds it accepted when the
+//     manager exposes it (tools/session-manager.js:593), before the pause barrier drains it
+//     (tools/game-loop.js:8289). The stream reconnects then: onopen's reads find the fold accepted with
+//     the gate closed, and input stays shut with no retry. The loop drains and applies the fold and the
+//     gate opens, and the poll's first evaluation runs before the applied view's frame reaches the
+//     table: it waits on the old view. The frame arrives, then the next decision opens.
 // In every case the loop applies the fold before the gate opens (tools/game-loop.js:8292-8299, the pause
 // barrier; :8193), and the gate opens before the poll starts: the manager reports playing after that
 // (tools/session-manager.js:738-743), and the journey starts its poll only then
@@ -1078,6 +1085,8 @@ async function pathThree(order) {
     'reconnect after the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     'reconnect before the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     'reconnect before the fold applied, the gate opening across its read': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
+    // The applied view's frame reaches the table only after the poll's first evaluation.
+    'reconnect before the fold drained': { steps: [null, () => app.broadcast(), nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
   const { steps, expected, hold = false, refuse = false, holdReads = false } = plans[order];
   relay.holdAnswers = hold;
@@ -1097,6 +1106,18 @@ async function pathThree(order) {
     assert.deepEqual({ decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, canRetry: app.controller.state.canRetry,
       requestId: app.controller.state.requestId, connected: app.connected() },
       { decisionId: null, phase: 'paused', canRetry: false, requestId: null, connected: true }, 'the view with no host decision drops the fold\'s request while the gate is closed');
+  } else if (order === 'reconnect before the fold drained') {
+    // No poll of the loop took the fold before the fault: the resumed relay still holds it accepted.
+    relay.receiptPhase = 'accepted';
+    await reconnect();
+    assert.deepEqual({ decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, canRetry: app.controller.state.canRetry,
+      requestId: app.controller.state.requestId, disabled: app.controller.state.disabled, connected: app.connected() },
+      { decisionId: FOLD.decisionId, phase: 'accepted', canRetry: false, requestId: app.posts[0].requestId, disabled: true, connected: true },
+      'the accepted fold, read with the gate closed, keeps the request and shuts input with no retry');
+    // The pause barrier drains the receipt and the loop applies the fold: the relay commits the view with
+    // no host decision, its frame not yet sent. The gate then opens.
+    relay.receiptPhase = 'delivered';
+    relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held);
   } else {
     await reconnect();
     assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, disabled: app.controller.state.disabled },
@@ -1150,7 +1171,7 @@ async function pathThree(order) {
 }
 for (const order of ['reconnect in the 503', 'reconnect in the 503, overtaken', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
   'retry, answered after the reconnect', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
-  'reconnect before the fold applied, the gate opening across its read']) {
+  'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained']) {
   test(`#383 path 3 (${order}): app.js's table reaches the next decision, and the poll opens it only there`, POLL, () => pathThree(order));
 }
 

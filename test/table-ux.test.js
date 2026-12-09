@@ -688,6 +688,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       module's strict mode refuses (test/lobby-engine-fault.test.js)
 //   m108 send's catch releases the request and goes idle when a retry after a GAME_PAUSED times out and
 //       the read that follows finds the relay's receipt for it (the sweep)
+//   m109 a receipt read accepted with the gate closed releases the request and goes idle (the sweep;
+//       test/lobby-engine-fault.test.js path 3 'reconnect before the fold drained')
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
