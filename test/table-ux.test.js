@@ -721,6 +721,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       the journey presses it, through app.js's handler and the note's field)
 //   m134 app.js's fold handler does nothing after a reconnect (on a strong deal bias); m135 after any
 //       reconnect (test/lobby-engine-fault.test.js, the player folding on the recovered next decision)
+//   m136 app.js's 2.5 s poll folds the open decision by itself after a reconnect; m137 checks it
+//       (test/lobby-engine-fault.test.js, no action without a press, and the poll run on the open decision)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

@@ -645,8 +645,12 @@ function appTable(network, { now }) {
     table, posts, loading: context.loading,
     get controller() { return context.actionController; },
     // Each time app.js has run to quiescence, the table shows what the controller painted and the dock
-    // as the journey's predicate reads it (assertShown): every case checks it wherever it waits.
-    async settled() { await settled(); assertShown(this); },
+    // as the journey's predicate reads it (assertShown), and it has sent no action the player did not
+    // press: a press of fold or of the retry sends one at most. Every case checks it wherever it waits.
+    async settled() {
+      await settled(); assertShown(this);
+      assert.ok(posts.length <= table.clicks.length, `no action without a press: ${posts.length} POSTs for the presses ${JSON.stringify(table.clicks)}`);
+    },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
     // handler sends the fold with the intent note in its field (`note`, empty unless a case types one).
@@ -795,7 +799,12 @@ const stillOpen = async (app, relay, clock) => {
   await app.settled();
   assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'a later view of the same decision keeps it open');
   assertCleared(app);
+  // app.js's 2.5 s poll runs on the open decision before the player acts: it sends nothing, and the
+  // decision stays open to the press.
   const before = app.posts.slice();
+  clock.advance(2500); app.tick(); await app.settled();
+  assert.equal(app.posts.length, before.length, 'the poll on the open decision sends no action');
+  assertCleared(app);
   // The press's send is not awaited: only its POST is checked here, whatever the relay answers it.
   app.pressFold(); await app.settled();
   const next = app.posts.slice(before.length);
