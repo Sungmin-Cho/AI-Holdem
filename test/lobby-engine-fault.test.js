@@ -624,7 +624,9 @@ function appTable(network, { now }) {
   return {
     table, posts, loading: context.loading,
     get controller() { return context.actionController; },
-    settled,
+    // Each time app.js has run to quiescence, the table shows what the controller painted and the dock
+    // as the journey's predicate reads it (assertShown): every case checks it wherever it waits.
+    async settled() { await settled(); assertShown(this); },
     // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
     // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
     // the public events of the step that produced it, and republishes a view it already published with
@@ -747,14 +749,18 @@ const statusOf = (relay) => {
     : { requestId: null, phase: 'unreceived' };
   return { ok: true, decisionId, ...receipt, paused: relay.paused };
 };
+// The journey's predicate on app.js's table, read as the player sees it: the table is first checked
+// against what the controller painted and the dock against what the predicate reads (assertShown).
+const readTable = (app, expression, clock) => { assertShown(app); return run(expression, app.table.document, clock.now); };
 // A later publication of the same decision (the loop republishing its view, with no events) changes no
 // controller state, so app.js's paint after render() is the last to paint the action bar: the decision
-// stays open.
+// stays open, and the player still sees it as the next decision opened (assertCleared).
 const stillOpen = async (app, relay, clock) => {
   relay.held = { ...relay.held, revision: relay.held.revision + 1 };
   app.commit(relay.held); app.broadcast();
   await app.settled();
-  assert.equal(run(resumePollScript(clock.now() + 60000), app.table.document, clock.now), 'open', 'a later view of the same decision keeps it open');
+  assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'a later view of the same decision keeps it open');
+  assertCleared(app);
 };
 const deferred = () => { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve; }); return d; };
 
@@ -770,12 +776,11 @@ async function pollAfterResume(app, clock, steps) {
     result = await pollResumedTurn({
       now: clock.now, sleep: clock.sleep,
       evaluate: async (expression) => {
-        await app.settled(); app.tick(); await app.settled();
+        try { await app.settled(); app.tick(); await app.settled(); } catch (error) { failedStep ??= error; }
         const step = steps[index++];
         if (index >= steps.length) app.automatic();
         try { await step?.(); } catch (error) { failedStep ??= error; }
-        await app.settled();
-        try { assertShown(app); } catch (error) { failedStep ??= error; }
+        try { await app.settled(); } catch (error) { failedStep ??= error; }
         const answer = run(expression, app.table.document, clock.now);
         seen.push({ answer, ticks: app.ticks });
         return answer;
@@ -1205,7 +1210,7 @@ async function pathThree(order) {
   // bare predicate the poll used before #383 takes this table as open.
   const staleShown = () => {
     assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'app.js shows the STALE_DECISION notice');
-    assert.equal(run(HOST_TURN_OPEN, app.table.document, clock.now), true, 'the old view shows the bar with fold enabled');
+    assert.equal(readTable(app, HOST_TURN_OPEN, clock), true, 'the old view shows the bar with fold enabled');
   };
   let overtakenRead = null;
   const overtake = async () => {
