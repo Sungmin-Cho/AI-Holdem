@@ -824,6 +824,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       -fault.test.js, path 1's poll presses the retry during that read)
 //   m251 app.js sends a call for the recovered decision's fold when it carries a note (the recovered fold also runs
 //       with a note typed for it)
+//   m253 app.js hides the retry once a reopening's snapshot is parsed, while its hint-status read is on its way
+//       (test/lobby-engine-fault.test.js, paths 1 and 3 poll during each of an opening's own reads)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

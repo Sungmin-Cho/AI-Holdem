@@ -592,12 +592,14 @@ function appTable(network, clock) {
   // While the stream opens slowly (the boot's opening and each reconnect, below), each read of the
   // table's waits here until it is let go. The boot's opening starts held. `openingDue` is set when the
   // transport's back-off fires on the case's clock (tick, below): the next settle lets that opening through.
-  let opening = [], openingDue = false, reopenings = 0, editsNote = false;
+  // `openingNext`: the first of the opening's held reads not yet let through.
+  let opening = [], openingNext = 0, openingDue = false, reopenings = 0, editsNote = false;
   // The table's reads (its snapshot and status requests) on their way; and of them, those other than an
-  // opening's own snapshot read (the first read started on a stream just attached, which app.js's onopen
-  // sends before it hands the controller anything): the reconciliations' reads.
+  // opening's own reads (on a stream just attached, its first read, the snapshot, and the status read that
+  // follows it, which app.js's onopen sends before it hands the controller anything): the
+  // reconciliations' reads.
   let reading = 0, reconciling = 0;
-  const readStartedOn = new WeakSet();
+  const readsStartedOn = new WeakMap(), openedWithSnapshot = new WeakSet();
   // The attached stream on which a snapshot read the table started after that attach was last answered.
   let answeredOn = null;
   // Each time app.js puts the connection mark on: whether a stream was attached, how many of the table's
@@ -669,10 +671,12 @@ function appTable(network, clock) {
       if (sent !== null) onTheWay.push(sent);
       let response;
       const readOn = attached;
-      const opensStream = isRead && endpoint === 'snapshot' && attached !== null && !readStartedOn.has(attached);
-      if (isRead && attached !== null) readStartedOn.add(attached);
+      const started = isRead && attached !== null ? (readsStartedOn.get(attached) ?? 0) : null;
+      if (started === 0 && endpoint === 'snapshot') openedWithSnapshot.add(attached);
+      const preliminary = (started === 0 && endpoint === 'snapshot') || (started === 1 && endpoint === 'action-status' && openedWithSnapshot.has(attached));
+      if (started !== null) readsStartedOn.set(attached, started + 1);
       if (isRead) reading += 1;
-      if (isRead && !opensStream) reconciling += 1;
+      if (isRead && !preliminary) reconciling += 1;
       try {
         if (isRead && lateDue()) await settled();
         if (isRead && readHold) { const hold = readHold; readHold = null; hold.taken = true; await hold.promise; }
@@ -681,7 +685,7 @@ function appTable(network, clock) {
         if (isRead && opening && !tableNode('conn').classList.contains('on')) { const hold = deferred(); opening.push(hold); await hold.promise; }
         response = refused ?? await network(endpoint, init, serve);
       } catch (error) { if (sent !== null) { refusal = { decisionId: sent, lost: String(error?.message) }; refusedDecisions.add(sent); } throw error; }
-      finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; if (isRead && !opensStream) reconciling -= 1; }
+      finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; if (isRead && !preliminary) reconciling -= 1; }
       if (endpoint === 'snapshot' && response.ok && readOn !== null && readOn === attached) answeredOn = readOn;
       if (endpoint === 'action-status' && response.ok && (await response.json())?.paused === true) intervalWindow = true;
       if (sent !== null && response.ok) { acceptedFor = sent; intervalWindow = true; }
@@ -781,9 +785,9 @@ function appTable(network, clock) {
       const shownDecision = context.heldView()?.legal?.decisionId;
       const sending = shownDecision !== undefined && onTheWay.includes(shownDecision);
       // While a reconciliation's read of the table's is on its way, it has not settled whether the relay
-      // holds the shown decision's action: no retry is offered. (An opening's own snapshot read settles
-      // nothing about the action: until it is answered the table offers what it offered disconnected, and
-      // a press of the retry sends the refused request again.)
+      // holds the shown decision's action: no retry is offered. (An opening's own reads settle nothing
+      // about the action: until the controller has the opening's snapshot the table offers what it offered
+      // disconnected, and a press of the retry sends the refused request again.)
       if (reconciling > 0) assert.equal(this.offered('action-retry'), false, 'no retry is offered while a reconciliation\'s read of the table\'s is on its way');
       if (sending || (acceptedFor !== null && shownDecision === acceptedFor)) {
         assert.deepEqual({ fold: this.dock().fold, check: this.offered('btn-check'), call: this.offered('btn-call'), raise: this.offered('btn-raise'), allIn: this.offered('btn-allin-only'), retry: this.offered('action-retry') },
@@ -893,7 +897,7 @@ function appTable(network, clock) {
       assert.ok(held !== null, 'an opening is held');
       try {
         await settled();
-        for (let released = 0; released < held.length; released += 1) {
+        for (; openingNext < held.length; openingNext += 1) {
           // A held answer a case lets through at a reopening ('opening:<phase>') reaches the table while
           // one of the opening's reads is on its way, the first at which the controller is in that phase:
           // the mark stays off until the opening's reads are all answered.
@@ -903,8 +907,8 @@ function appTable(network, clock) {
             lateReleased = { phase: `opening:${during}`, decisionId: context.actionController?.state?.decisionId ?? null };
             release(); await settled();
           }
-          assert.equal(this.connected(), false, `the table shows itself connected while its opening read ${released + 1} is on its way`);
-          held[released].resolve();
+          assert.equal(this.connected(), false, `the table shows itself connected while its opening read ${openingNext + 1} is on its way`);
+          held[openingNext].resolve();
           await settled();
         }
       } finally { opening = null; for (const hold of held) hold.resolve(); }
@@ -926,17 +930,27 @@ function appTable(network, clock) {
       return true;
     },
     // The transport's next attempt begun, its opening's reads (once its stream opens) held on their way
-    // until the case lets the opening through (opened). False as reconnect.
-    async beginReopening() {
+    // until the case lets the opening through (opened), its first `through` of them let through one by
+    // one now. False as reconnect.
+    async beginReopening({ through = 0 } = {}) {
       const pending = [...timers].find(([, timer]) => timer.ms < WATCHDOG);
       if (!pending) return false;
-      opening = [];
+      opening = []; openingNext = 0;
       timers.delete(pending[0]); pending[1].fn();
       await settled();
+      for (let read = 0; read < through; read += 1) await this.letOpeningRead();
       return true;
     },
-    // The opening's reads on their way, held (0 when no opening is held).
-    get openingHeld() { return opening?.length ?? 0; },
+    // The opening's next held read let through, the table not showing itself connected while it was on
+    // its way.
+    async letOpeningRead() {
+      assert.ok(opening !== null && openingNext < opening.length, 'an opening read is held');
+      assert.equal(this.connected(), false, `the table shows itself connected while its opening read ${openingNext + 1} is on its way`);
+      opening[openingNext].resolve(); openingNext += 1;
+      await settled();
+    },
+    // The opening's reads on their way, held and not yet let through (0 when no opening is held).
+    get openingHeld() { return opening === null ? 0 : opening.length - openingNext; },
     automatic: () => { automatic = true; },
     close: () => es.close(),
     // The relay's heartbeat on an attached stream, the transport's timers that are due, and app.js's
@@ -946,7 +960,7 @@ function appTable(network, clock) {
       for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
         if (timer.at > now() || (timer.ms < WATCHDOG && !automatic)) continue;
         timers.delete(id);
-        if (timer.ms < WATCHDOG && opening === null) { opening = []; openingDue = true; }
+        if (timer.ms < WATCHDOG && opening === null) { opening = []; openingNext = 0; openingDue = true; }
         timer.fn();
       }
       for (const interval of intervals) while (interval.next <= now()) { interval.next += interval.ms; ticks += 1; interval.fn(); }
@@ -1504,12 +1518,14 @@ async function pathOne(order, { note = '', editNote = null, nextNote = '' } = {}
   const deal = () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // `expected`: the poll's answers after its first, a press of the retry; 'retry' marks another press.
-  const { steps, expected, refuse = false, holdReads = false } = {
+  const { steps, expected, refuse = false, holdReads = false, through = null } = {
     reconnect: { steps: [null, null, apply, deal], expected: ['waiting', 'waiting', 'open'] },
-    // The transport's attempt has begun but its opening's first read (the snapshot) is still on its way
-    // when the poll first runs: the table, the mark off, still offers the refused fold's retry, and the
-    // poll presses it; the opening is then let through.
-    'reconnect, the retry pressed during its opening read': { steps: [null, () => app.opened({ reopening: true }), apply, deal],
+    // The transport's attempt has begun but one of its opening's own reads is still on its way when the
+    // poll first runs (its first, the snapshot, or the status read that follows it): the table, the mark
+    // off, still offers the refused fold's retry, and the poll presses it; the opening is then let through.
+    'reconnect, the retry pressed during its opening read': { through: 0, steps: [null, () => app.opened({ reopening: true }), apply, deal],
+      expected: ['waiting', 'waiting', 'open'] },
+    'reconnect, the retry pressed during its opening status read': { through: 1, steps: [null, () => app.opened({ reopening: true }), apply, deal],
       expected: ['waiting', 'waiting', 'open'] },
     'reconnect, the loop already waiting': { steps: [null, null, apply, deal], expected: ['waiting', 'waiting', 'open'] },
     retry: { steps: [null, null, reconnect, apply, deal], expected: ['waiting', 'waiting', 'waiting', 'open'] },
@@ -1538,10 +1554,11 @@ async function pathOne(order, { note = '', editNote = null, nextNote = '' } = {}
       }, apply, deal], expected: ['waiting', 'retry', 'waiting', 'open'] },
   }[order];
   relay.refuseAction = refuse; relay.holdDetachedReads = holdReads;
-  if (order === 'reconnect, the retry pressed during its opening read') {
-    assert.equal(await app.beginReopening(), true, 'the transport was waiting to reconnect');
-    assert.deepEqual({ held: app.openingHeld, canRetry: app.controller.state.canRetry, connected: app.connected() }, { held: 1, canRetry: true, connected: false },
-      'the table, its reopening\'s first read on its way, still offers the refused fold\'s retry');
+  if (through !== null) {
+    assert.equal(await app.beginReopening({ through }), true, 'the transport was waiting to reconnect');
+    assert.deepEqual({ held: app.openingHeld, canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
+      { held: 1, canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false },
+      `the table, its reopening's read ${through + 1} on its way, still shows the refusal and offers the refused fold's retry`);
   } else if (order.startsWith('reconnect')) {
     await reconnect();
     assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: noticeOf(app), paused: relay.paused },
@@ -1579,7 +1596,8 @@ async function pathOne(order, { note = '', editNote = null, nextNote = '' } = {}
   await stillOpen(app, relay, clock, { nextNote });
   app.close();
 }
-const PATH_ONE_ORDERS = ['reconnect', 'reconnect, the retry pressed during its opening read', 'reconnect, the loop already waiting', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect',
+const PATH_ONE_ORDERS = ['reconnect', 'reconnect, the retry pressed during its opening read', 'reconnect, the retry pressed during its opening status read',
+  'reconnect, the loop already waiting', 'retry', 'retry, then the next decision', 'retry refused by the 503, then the reconnect',
   'retry refused by the 503, its read held across the reconnect'];
 // Each named order runs with the note's field left as the fold found it (empty, as the journey has it),
 // with the player adding to it each time the table reopens, and with a note typed for the fold that the
@@ -1725,6 +1743,14 @@ async function pathThree(order, { note = '', editNote = null, nextNote = '' } = 
       expected: ['retry', 'waiting: disconnected', 'waiting', 'open'] },
     'retry, then a refused stream request': { steps: [null, null, failedAttempt('stream')] },
     'retry, then a failed opening read': { steps: [null, null, failedAttempt('read')] },
+    // The transport's attempt has begun but one of its opening's own reads is still on its way when the
+    // poll first runs (its first, the snapshot, or the status read that follows it): the table, the mark
+    // off and its stream down when the fold's answer was lost, still offers the retry, and the poll
+    // presses it; the opening is then let through.
+    'retry, pressed during the reconnect\'s opening read': { through: 0, steps: [null, () => app.opened({ reopening: true }), nextDecision],
+      expected: ['retry', 'waiting', 'open'] },
+    'retry, pressed during the reconnect\'s opening status read': { through: 1, steps: [null, () => app.opened({ reopening: true }), nextDecision],
+      expected: ['retry', 'waiting', 'open'] },
     'retry, answered after the reconnect': { hold: true,
       steps: [null, reconnect, async () => assert.equal(await releaseAnswers(app, relay), true, 'the retry\'s answer was held'), nextDecision],
       expected: ['retry', 'waiting', 'waiting', 'open'] },
@@ -1752,7 +1778,7 @@ async function pathThree(order, { note = '', editNote = null, nextNote = '' } = 
     // The applied view's frame reaches the table only after the poll's first evaluation.
     'reconnect before the fold drained': { steps: [null, () => app.broadcast(), nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
-  const { steps, expected, hold = false, refuse = false, holdReads = false, late = null, lateOn = null } = plans[order];
+  const { steps, expected, hold = false, refuse = false, holdReads = false, late = null, lateOn = null, through = null } = plans[order];
   relay.holdAnswers = hold;
   if (late) {
     app.lateAt(late, FOLD.decisionId, {
@@ -1771,6 +1797,11 @@ async function pathThree(order, { note = '', editNote = null, nextNote = '' } = 
       { decisionId: FOLD.decisionId, canRetry: true, connected: true }, 'the connected old view offers the retry');
   } else if (order.startsWith('retry')) {
     applied();
+    if (through !== null) {
+      assert.equal(await app.beginReopening({ through }), true, 'the transport was waiting to reconnect');
+      assert.deepEqual({ held: app.openingHeld, canRetry: app.controller.state.canRetry, connected: app.connected() }, { held: 1, canRetry: true, connected: false },
+        `the table, its reopening's read ${through + 1} on its way, still offers the lost fold's retry`);
+    }
   } else if (order === 'reconnect after the fold applied') {
     applied();
     await reconnect();
@@ -1848,6 +1879,7 @@ async function pathThree(order, { note = '', editNote = null, nextNote = '' } = 
 }
 const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overtaken', 'reconnect in the 503, its retry answered late',
   'reconnect in the 503, its retry answered late, once idle', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
+  'retry, pressed during the reconnect\'s opening read', 'retry, pressed during the reconnect\'s opening status read',
   'retry, answered after the reconnect', 'retry, answered during the reconnect\'s opening read',
   'retry, answered during the reconnect\'s reconciling read', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained'];
