@@ -838,6 +838,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m262–m265 app.js closes the transport when its stream ends at a point among path 3's fold events that no case ended it at
 //       before: the fold's reconciliation failed, the fold on its way (m262); the lost fold's reconciliation on its way (m263);
 //       the fold read delivered after its answer was lost (m264); the fold read accepted (m265) (lostFold's LOSS_SCHEDULES)
+//   m266 app.js disables fold on a later hand's decision that faces a raise; m267, on any decision that does; m268 it
+//       disables call there (test/lobby-engine-fault.test.js, RAISED_VIEWS and RAISED_NEXT_VIEWS in every named order
+//       of paths 1 and 3 and in the order sweep)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

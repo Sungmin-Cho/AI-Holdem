@@ -1039,25 +1039,34 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // host acts first in hand 1 and is hand 2's big blind, every AI seat calls, and the next decision is a
 // free check. When AI seats act before the host in hand 2, NEXT_VIEW is the host's decision after them,
 // with the events of the step that opened it (the publications between are not reproduced).
-function journeyViews(button) {
+// `raiseIn` (hand 1 or 2): there the first AI seat to act before the host raises, by the least the engine
+// allows, as the lobby's policy may (its other seats call or check): the host's decision in that hand
+// faces a raise, more than the big blind to call.
+function journeyViews(button, { raiseIn = null } = {}) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
-  const aiActs = (state) => { const legal = legalFor(state); return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call')); };
+  let raised = false;
+  const aiActs = (state, hand = null) => {
+    const legal = legalFor(state);
+    if (hand !== null && hand === raiseIn && !raised && legal.canRaise) { raised = true; return step(applyAction(state, legal.toAct, 'raise', legal.minRaiseTo)); }
+    return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call'));
+  };
   const rng = mulberry32(383);
   const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
   // Hand 1's start, the step that opens the host's decision when the host acts first.
   let { state, events } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
     dealBias: 'strong', hostName: '나', button })), { rng }));
-  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
+  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, 1));
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const applied = viewFor(state, HOST_ID), appliedEvents = events;
   while (state.hand && legalFor(state).toAct) ({ state } = aiActs(state));
   ({ state, events } = step(startHand(state, { rng })));
   const opensHand2 = legalFor(state).toAct === HOST_ID;
-  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state));
+  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, 2));
   const next = viewFor(state, HOST_ID), nextEvents = events;
+  assert.equal(raised, raiseIn !== null, `an AI seat raised in hand ${raiseIn} before the host`);
   // NEXT_APPLIED_VIEW: the view right after the host folds the next decision too (no host decision).
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const nextApplied = viewFor(state, HOST_ID), nextAppliedEvents = events;
@@ -1074,11 +1083,16 @@ function journeyViews(button) {
     EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents], [nextApplied, nextAppliedEvents]]) };
 }
 const JOURNEY_VIEWS = journeyViews(1), FREE_CHECK_VIEWS = journeyViews(3), FREE_CHECK_NEXT_VIEWS = journeyViews(2);
+// A raised pot: on the fold's decision (the host acts second in hand 1, after the AI seat that raises), or
+// on the recovered next decision (button on seat 4: AI seats act before the host in hand 2).
+const RAISED_VIEWS = journeyViews(1, { raiseIn: 1 }), RAISED_NEXT_VIEWS = journeyViews(4, { raiseIn: 2 });
 assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].map(({ FOLD_VIEW, NEXT_VIEW }) => [FOLD_VIEW, NEXT_VIEW].map(({ legal }) => legal.canCheck)),
   [[false, false], [true, false], [false, true]], 'a free check: on neither decision, on the fold\'s, on the next');
+assert.deepEqual([RAISED_VIEWS, RAISED_NEXT_VIEWS].map(({ FOLD_VIEW, NEXT_VIEW }) => [FOLD_VIEW, NEXT_VIEW].map((view) => view.legal.callAmount > view.blinds[1])),
+  [[true, false], [false, true]], 'a raise to face: on the fold\'s decision, on the next');
 // The views the cases run on: the journey's (button on seat 1), or another set for the length of a case.
 let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
-const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].flatMap((views) => [...views.EVENTS_OF]));
+const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS, RAISED_VIEWS, RAISED_NEXT_VIEWS].flatMap((views) => [...views.EVENTS_OF]));
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
 const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
 async function withViews(views, run) {
@@ -2049,6 +2063,19 @@ for (const order of PATH_THREE_ORDERS) {
     }
   }
 }
+// A raised pot on the fold's decision or on the recovered next decision: each named order of paths 1 and
+// 3, with each of its drops, so the raised decision reaches the table by every route those orders take
+// (a publication, the reconnect's snapshot, a read), to the player's press of fold on the next decision.
+for (const [where, views] of [['the fold\'s decision', RAISED_VIEWS], ['the recovered next decision', RAISED_NEXT_VIEWS]]) {
+  for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
+    for (const order of orders) {
+      for (const [dropped, drop] of path === 1 ? REFUSAL_DROPS : Object.hasOwn(LEARNED_ORDERS, order) ? ADMISSIONS : LOSS_DROPS) {
+        test(`#383 path ${path} (${order}${dropped}), ${where} facing a raise: the poll opens the next decision, and fold sends the fold`, POLL,
+          () => withViews(views, () => run(order, drop)));
+      }
+    }
+  }
+}
 // Each named order of paths 1 and 3 with a longer outage, in each view set.
 for (const [where, views] of [['', null], [', the fold\'s decision a free check', FREE_CHECK_VIEWS], [', the recovered next decision a free check', FREE_CHECK_NEXT_VIEWS]]) {
   for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
@@ -2253,9 +2280,10 @@ async function runAppOrder(path, stretches) {
   } finally { app.close(); }
 }
 // Each path's orders run on each view set, so each of the two host decisions the table shows after resume
-// meets the orders with a call to face and with a free check (about 7.6 s for path 1 and 2.2 s for path 3
-// per set, locally).
-for (const [where, views] of [['', JOURNEY_VIEWS], [', a free check on the fold\'s decision', FREE_CHECK_VIEWS], [', a free check on the recovered next decision', FREE_CHECK_NEXT_VIEWS]]) {
+// meets the orders with a call to face, with a free check, and with a raise to face (about 7.6 s for path
+// 1 and 2.2 s for path 3 per set, locally).
+for (const [where, views] of [['', JOURNEY_VIEWS], [', a free check on the fold\'s decision', FREE_CHECK_VIEWS], [', a free check on the recovered next decision', FREE_CHECK_NEXT_VIEWS],
+  [', a raise to face on the fold\'s decision', RAISED_VIEWS], [', a raise to face on the recovered next decision', RAISED_NEXT_VIEWS]]) {
   for (const path of [1, 3]) {
     test(`#383 app orders (path ${path}${where}): every order of the events after resume, through app.js and its event stream, opens the next decision and only it`, { timeout: 60000 }, (t) => withViews(views, async () => {
       let runs = 0, repeated = 0;
