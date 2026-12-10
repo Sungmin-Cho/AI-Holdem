@@ -831,6 +831,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       reconciliation and the fold are on their way, that reconciliation's reads failing or answered)
 //   m257 app.js closes the transport when its stream ends with the fold read delivered (path 3's fold read delivered
 //       by its 'hint-clear' reconciliation before the stream dropped)
+//   m259 app.js closes the transport when its stream ends with the refusal's notice shown (path 1's refusal reaching
+//       the table before the stream dropped, after its reconciliation or while that reconciliation's read is on its way)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

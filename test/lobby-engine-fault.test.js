@@ -1337,11 +1337,11 @@ async function refusedAttempt(app, relay, where) {
 // yet waiting (its resume-entry work, tools/game-loop.js:9586, can outlast the manager's report of
 // playing, tools/session-manager.js:738-743): the relay accepts the retry, and the loop takes it once it
 // waits.
-async function refusedFold({ note = '' } = {}) {
+async function refusedFold({ note = '', dropAt = null } = {}) {
   const clock = fakeClock();
   const relay = { up: true, held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, waiting: true, gate: null,
     failNextRead: false, streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, statusReads: [],
-    holdDetachedReads: false, heldReads: [] };
+    holdDetachedReads: false, heldReads: [], holdRead: null };
   let app = null;
   app = appTable(async (endpoint, { body, signal } = {}, serve) => {
     if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
@@ -1362,6 +1362,10 @@ async function refusedFold({ note = '' } = {}) {
       app.hintClear(relay.held.view.legal?.decisionId ?? null);
       return answered(relay, reply(200, { ok: true }));
     }
+    // Where a case asks, the read the refusal's reconciliation starts held on its way until it lets it go.
+    if ((endpoint === 'snapshot' || endpoint === 'action-status') && relay.holdRead && !relay.holdRead.taken) {
+      relay.holdRead.taken = true; await relay.holdRead.promise;
+    }
     if (!relay.up) return reply(503, { code: 'SESSION_UNAVAILABLE' });
     if (endpoint.startsWith('events?')) return serve(endpoint, signal);
     if (endpoint === 'snapshot' && relay.failNextRead) { relay.failNextRead = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
@@ -1373,13 +1377,31 @@ async function refusedFold({ note = '' } = {}) {
   await app.loading; await app.opened(); await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
   // The loop fails while the fold's POST is pending: the dying relay ends the stream first, then the
-  // app server refuses the POST, and the controller's read fails.
+  // app server refuses the POST, and the controller's read fails. The POST and the stream are separate
+  // requests, so the refusal can also reach the table first (`dropAt`): the stream then ends once the
+  // refusal and its reconciliation have settled ('after the refusal'), or while that reconciliation's
+  // read is on its way ('during the reconciliation'), the read failing after the stream has ended.
   relay.up = false;
-  const gate = deferred(); relay.gate = gate.promise;
-  const { sent: folding } = await app.pressFold(note);
-  app.drop(); await app.settled();
-  gate.resolve(); relay.gate = null;
-  await folding; await app.settled();
+  if (dropAt === null) {
+    const gate = deferred(); relay.gate = gate.promise;
+    const { sent: folding } = await app.pressFold(note);
+    app.drop(); await app.settled();
+    gate.resolve(); relay.gate = null;
+    await folding; await app.settled();
+  } else {
+    assert.ok(['after the refusal', 'during the reconciliation'].includes(dropAt));
+    const during = dropAt === 'during the reconciliation';
+    if (during) relay.holdRead = deferred();
+    const { sent: folding } = await app.pressFold(note);
+    if (!during) await folding;
+    await app.settled();
+    // The relay is down: the refusal's reconciliation reads fail, or one is held on its way.
+    assert.deepEqual({ phase: app.controller.state.phase, read: relay.holdRead?.taken === true, notice: noticeOf(app), connected: app.connected() },
+      { phase: during ? 'reconciling' : 'unknown', read: during, notice: { code: 'GAME_PAUSED' }, connected: true },
+      `the refusal reached the connected table first (${dropAt})`);
+    app.drop(); await app.settled();
+    if (during) { relay.holdRead.resolve(); await folding; await app.settled(); }
+  }
   assertFoldPosted(app, note);
   await outageAttempt(app);
   assert.deepEqual({ canRetry: app.controller.state.canRetry, notice: noticeOf(app), connected: app.connected() },
@@ -1545,8 +1567,8 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
 //     while the controller is reconciling, and connect() joins the held read. The read is let go and
 //     finds no receipt; onopen connects the table, the poll presses the retry again with the same
 //     request, the relay accepts it, and the next decision opens on that stream.
-async function pathOne(order, { note = '', editNote = null, nextNote = '' } = {}) {
-  const { clock, relay, app } = await refusedFold({ note });
+async function pathOne(order, { note = '', editNote = null, nextNote = '', dropAt = null } = {}) {
+  const { clock, relay, app } = await refusedFold({ note, dropAt });
   if (editNote) app.editNoteOnReopening(editNote);
   const attaches = app.attaches;
   // The loop waits (taking the retry the relay accepted), then applies it: the relay commits the view
@@ -1650,10 +1672,16 @@ const TYPED_NOTE = 'folding to the 3-bet';
 const NEXT_NOTE = 'too loose to defend this one';
 const NOTE_EDITS = [['', {}], [', the note edited after each reopening, a note for the next decision', { editNote: 'append', nextNote: NEXT_NOTE }],
   [', a typed note cleared after the reopening', { note: TYPED_NOTE, editNote: 'clear' }]];
+// Path 1's refused fold, the stream ended before the refusal reached the table, after the refusal and
+// its reconciliation, or while that reconciliation's read was on its way.
+const REFUSAL_DROPS = [['', {}], [', the stream dropped after the refusal', { dropAt: 'after the refusal' }],
+  [', the stream dropped during the refusal\'s reconciliation', { dropAt: 'during the reconciliation' }]];
 for (const order of PATH_ONE_ORDERS) {
   for (const [edited, edit] of NOTE_EDITS) {
-    test(`#383 path 1 (${order}${edited}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
-      () => pathOne(order, edit));
+    for (const [dropped, drop] of REFUSAL_DROPS) {
+      test(`#383 path 1 (${order}${edited}${dropped}): app.js offers the refused fold's retry, the poll presses it through app.js's handler, and the next decision opens`, POLL,
+        () => pathOne(order, { ...edit, ...drop }));
+    }
   }
 }
 
@@ -1961,7 +1989,7 @@ for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the 
   for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
     for (const order of orders) {
       for (const [edited, edit] of NOTE_EDITS) {
-        for (const [dropped, drop] of path === 3 && !order.startsWith('reconnect after the fold read delivered') ? LOSS_DROPS : [['', {}]]) {
+        for (const [dropped, drop] of path === 1 ? REFUSAL_DROPS : !order.startsWith('reconnect after the fold read delivered') ? LOSS_DROPS : [['', {}]]) {
           test(`#383 path ${path} (${order}${edited}${dropped}), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
             () => withViews(views, () => run(order, { ...edit, ...drop })));
         }
@@ -2088,10 +2116,13 @@ async function runAppOrder(path, stretches) {
   let spread = 0;
   for (const letter of stretches.join('|')) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
   // The named cases fold with the note's field empty, as the journey does; these orders with a note typed.
-  // A third of path 3's, by the spread below, end the stream while the fold's reconciliation is on its
-  // way, its reads failing; a third, its reads answered.
-  const dropReconciling = [null, 'failed', 'answered'][Math.floor(spread / (LATE_PHASES.length * 6)) % 3];
-  const { clock, relay, app } = path === 1 ? await refusedFold({ note: TYPED_NOTE }) : await lostFold({ note: TYPED_NOTE, dropReconciling });
+  // By the spread below, a third of path 3's end the stream while the fold's reconciliation is on its
+  // way, its reads failing, and a third, its reads answered; a third of path 1's end it after the
+  // refusal, and a third during the refusal's reconciliation.
+  const dropWhen = Math.floor(spread / (LATE_PHASES.length * 6)) % 3;
+  const dropReconciling = [null, 'failed', 'answered'][dropWhen];
+  const dropAt = [null, 'after the refusal', 'during the reconciliation'][dropWhen];
+  const { clock, relay, app } = path === 1 ? await refusedFold({ note: TYPED_NOTE, dropAt }) : await lostFold({ note: TYPED_NOTE, dropReconciling });
   const events = {
     R: () => app.reconnect(),
     S: async () => { relay.streamRefusal = { status: 503, code: 'RELAY_UNAVAILABLE' }; await app.reconnect(); relay.streamRefusal = null; },
