@@ -1477,10 +1477,24 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
   // (`dropReconciling`) while the read its 'hint-clear' started has the controller reconciling, that read
   // and the fold itself both still on their way, both settled only after the stream has ended: that
   // reconciliation's reads meet the failed relay ('failed'), or reached the relay before the fault and
-  // are answered as it stood, the fold admitted ('answered'); the fold's answer is lost after them.
-  if (dropReconciling) { relay.holdLoss = deferred(); relay.holdRead = deferred(); }
+  // are answered as it stood, the fold admitted ('answered'); the fold's answer is lost after them. Or
+  // that reconciliation reaches the relay and its answers reach the table, the fold admitted, before the
+  // fault: the fold's answer is then lost after the stream ends ('delivered'), or before ('delivered,
+  // lost first'). The table knows the relay took the fold: it offers no retry.
+  const delivered = dropReconciling?.startsWith('delivered') ?? false;
+  if (dropReconciling) relay.holdLoss = deferred();
+  if (dropReconciling && !delivered) relay.holdRead = deferred();
+  if (delivered) relay.readsUp = true;
   const { sent } = await app.pressFold(note);
-  if (dropReconciling) {
+  if (delivered) {
+    await app.settled();
+    relay.readsUp = false;
+    assert.deepEqual({ phase: app.controller.state.phase, sending: app.controller.state.disabled, connected: app.connected() },
+      { phase: admitted, sending: true, connected: true }, 'the fold\'s \'hint-clear\' reconciliation read it admitted, the fold itself still on its way');
+    if (dropReconciling === 'delivered, lost first') { relay.holdLoss.resolve(); await app.settled(); }
+    app.drop(); await app.settled();
+    relay.holdLoss.resolve(); await app.settled();
+  } else if (dropReconciling) {
     await app.settled();
     assert.deepEqual({ phase: app.controller.state.phase, read: relay.holdRead.taken === true, connected: app.connected() },
       { phase: 'reconciling', read: true, connected: true }, 'the fold\'s \'hint-clear\' has the controller reconciling, its read and the fold on their way');
@@ -1494,8 +1508,9 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
   assertFoldPosted(app, note);
   if (!dropReconciling) { app.drop(); await app.settled(); }
   await outageAttempt(app);
-  assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: true, connected: false });
-  assert.deepEqual(app.retry(), { hidden: false, disabled: false, routine: false, label: RETRY_LABEL }, 'the player sees the retry, on a phone too');
+  assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: !delivered, connected: false });
+  if (delivered) assert.equal(app.offered('action-retry'), false, 'no retry of the fold the table read delivered');
+  else assert.deepEqual(app.retry(), { hidden: false, disabled: false, routine: false, label: RETRY_LABEL }, 'the player sees the retry, on a phone too');
   // The resumed relay, its gate closed until the loop resumes play.
   Object.assign(relay, { mode: 'up', paused: true });
   return { clock, relay, app };
@@ -1711,7 +1726,9 @@ for (const order of PATH_ONE_ORDERS) {
 // reads a closed gate (the poll presses only once it is open), and nothing here yields a rejection,
 // which 'rejected' needs. ('paused' is reached inside onopen, by connect()'s own read, in 'reconnect
 // after the fold applied'.)
-async function pathThree(order, { note = '', editNote = null, nextNote = '', dropReconciling = null } = {}) {
+async function pathThree(order, { note = '', editNote = null, nextNote = '', dropReconciling: dropped = null } = {}) {
+  const readDelivered = order.startsWith('reconnect after the fold read delivered');
+  const dropReconciling = readDelivered ? (order.endsWith('lost first') ? 'delivered, lost first' : 'delivered') : dropped;
   const { clock, relay, app } = await lostFold({ ...(order === 'reconnect before the fold drained' ? { admitted: 'accepted' } : {}), note, dropReconciling });
   if (editNote) app.editNoteOnReopening(editNote);
   // The loop applies the fold: the relay commits the view with no host decision, then the next
@@ -1800,12 +1817,20 @@ async function pathThree(order, { note = '', editNote = null, nextNote = '', dro
     'retry, then the next decision': { steps: [null, null, async () => { await staleShown(); nextDecision(); return reconnect(); }],
       expected: ['retry', 'waiting: disconnected', 'open'] },
     'reconnect after the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
+    // The fold's 'hint-clear' reconciliation read it delivered before the fault ended the stream (its
+    // answer lost after the stream ended, or before): the table, its input shut, offers no retry, and the
+    // poll waits; the loop applies the fold, the stream reconnects on the view with no host decision,
+    // then the next decision.
+    'reconnect after the fold read delivered': { drop: 'delivered', steps: [null, reconnect, nextDecision], expected: ['waiting', 'waiting', 'open'] },
+    'reconnect after the fold read delivered, its answer lost first': { drop: 'delivered, lost first', steps: [null, reconnect, nextDecision],
+      expected: ['waiting', 'waiting', 'open'] },
     'reconnect before the fold applied': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     'reconnect before the fold applied, the gate opening across its read': { steps: [null, nextDecision], expected: ['waiting', 'open'] },
     // The applied view's frame reaches the table only after the poll's first evaluation.
     'reconnect before the fold drained': { steps: [null, () => app.broadcast(), nextDecision], expected: ['waiting', 'waiting', 'open'] },
   };
   const { steps, expected, hold = false, refuse = false, holdReads = false, late = null, lateOn = null, through = null } = plans[order];
+  assert.equal(plans[order].drop ?? null, readDelivered ? dropReconciling : null, 'the fold was set up as the order has it');
   relay.holdAnswers = hold;
   if (late) {
     app.lateAt(late, FOLD.decisionId, {
@@ -1829,6 +1854,8 @@ async function pathThree(order, { note = '', editNote = null, nextNote = '', dro
       assert.deepEqual({ held: app.openingHeld, canRetry: app.controller.state.canRetry, connected: app.connected() }, { held: 1, canRetry: true, connected: false },
         `the table, its reopening's read ${through + 1} on its way, still offers the lost fold's retry`);
     }
+  } else if (readDelivered) {
+    applied();
   } else if (order === 'reconnect after the fold applied') {
     applied();
     await reconnect();
@@ -1908,7 +1935,8 @@ const PATH_THREE_ORDERS = ['reconnect in the 503', 'reconnect in the 503, overta
   'reconnect in the 503, its retry answered late, once idle', 'retry', 'retry, then a refused stream request', 'retry, then a failed opening read',
   'retry, pressed during the reconnect\'s opening read', 'retry, pressed during the reconnect\'s opening status read',
   'retry, answered after the reconnect', 'retry, answered during the reconnect\'s opening read',
-  'retry, answered during the reconnect\'s reconciling read', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied', 'reconnect before the fold applied',
+  'retry, answered during the reconnect\'s reconciling read', 'retry refused, its read held across the reconnect', 'retry, then the next decision', 'reconnect after the fold applied',
+  'reconnect after the fold read delivered', 'reconnect after the fold read delivered, its answer lost first', 'reconnect before the fold applied',
   'reconnect before the fold applied, the gate opening across its read', 'reconnect before the fold drained'];
 // Path 3's lost fold, the stream ended after its reconciliation failed, or while that reconciliation's
 // read and the fold were both still on their way (its reads then failing, or answered with the fold
@@ -1917,7 +1945,7 @@ const LOSS_DROPS = [['', {}], [', the stream dropped while the fold\'s reconcili
   [', the stream dropped while the fold\'s reconciliation is on its way, its reads answered', { dropReconciling: 'answered' }]];
 for (const order of PATH_THREE_ORDERS) {
   for (const [edited, edit] of NOTE_EDITS) {
-    for (const [dropped, drop] of LOSS_DROPS) {
+    for (const [dropped, drop] of order.startsWith('reconnect after the fold read delivered') ? LOSS_DROPS.slice(0, 1) : LOSS_DROPS) {
       test(`#383 path 3 (${order}${edited}${dropped}): app.js's table reaches the next decision, and the poll opens it only there`, POLL,
         () => pathThree(order, { ...edit, ...drop }));
     }
@@ -1933,7 +1961,7 @@ for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the 
   for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
     for (const order of orders) {
       for (const [edited, edit] of NOTE_EDITS) {
-        for (const [dropped, drop] of path === 3 ? LOSS_DROPS : [['', {}]]) {
+        for (const [dropped, drop] of path === 3 && !order.startsWith('reconnect after the fold read delivered') ? LOSS_DROPS : [['', {}]]) {
           test(`#383 path ${path} (${order}${edited}${dropped}), ${where} a free check: the second press sends the fold, and the next decision opens`, POLL,
             () => withViews(views, () => run(order, { ...edit, ...drop })));
         }
