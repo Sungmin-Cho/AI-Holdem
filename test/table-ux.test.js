@@ -855,6 +855,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m279 app.js disables fold, after the table's first reopening, on a hand-3 decision outside the blinds; m280 on any
 //       decision past hand 1 before it (SHAPE_SETS' opening walk: hand 1 won by the host's big blind without a decision,
 //       the fold's decision in hand 2 and the recovered one in hand 3)
+//   m282 app.js disables fold, after the table's first reopening, where two seats have bet more than the big blind (a raise
+//       and a flat call); m284 where two seats' raises differ (a 3-bet) (test/lobby-engine-fault.test.js POLICY_SETS: the
+//       lobby's policy v3 personas, a run for each decision shape a sweep of 1000 seeds found, POLICY_SHAPES)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

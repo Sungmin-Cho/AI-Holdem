@@ -17,6 +17,10 @@ import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumed
 import { publicSnapshot } from '../server/server.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
+import { snapshotDecision } from '../engine/decision.js';
+import { seedFrom, xorshift32 } from '../shared/poker-eval.js';
+import { distributionV3 } from '../training/policies/strategy-v3.js';
+import { PERSONA_ARCHETYPES_V3, personaConfigV3 } from '../training/policies/personas-v3.js';
 import { viewFor } from '../engine/views.js';
 import { gameEpochOf } from '../publish-contract.js';
 import { HOST_ID } from '../shared/seat-roles.js';
@@ -1053,7 +1057,11 @@ const RAISE_SHAPES = {
 // `walkIn` (hand 1 or 2): that hand ends without a decision of the host's, every AI seat folding to its
 // big blind. In hand 1 the fold's decision (the host's first) is then in hand 2, the recovered next
 // decision in hand 3; in hand 2 the fold's decision is in hand 1 and the recovered decision in hand 3.
-function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null } = {}) {
+// `policySeed`: instead, the AI seats act as the lobby's policy v3 personas do (one archetype a seat,
+// rotated by the seed), each action sampled from the persona's distribution by a stream seeded by the
+// seed and the button, the deck dealt by the seed; the fold's decision is the host's first, in whatever
+// hand it comes, and the recovered decision the host's next.
+function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null, policySeed = null } = {}) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
   const raised = new Set(), before = { 1: 0, 2: 0, 3: 0 };
@@ -1081,25 +1089,56 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null 
     if (shape && raised.has(hand) && !legal.canCheck && legal.toAct !== HOST_ID) return step(applyAction(state, legal.toAct, 'fold'));
     return step(applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call'));
   };
-  const rng = mulberry32(383);
+  const rng = mulberry32(policySeed ?? 383);
+  const policy = policySeed === null ? null : (() => {
+    const next = xorshift32(seedFrom(`catalogue:${policySeed}:${button}`));
+    const personas = Object.fromEntries([1, 2, 3, 4, 5].map((i) => [`p${i}`, personaConfigV3(PERSONA_ARCHETYPES_V3[(i + policySeed) % PERSONA_ARCHETYPES_V3.length])]));
+    return (state) => {
+      const legal = legalFor(state), pid = legal.toAct;
+      assert.notEqual(pid, HOST_ID, 'the policy acts for the AI seats only');
+      const items = distributionV3(snapshotDecision(state, pid, null, { blinds: state.config.blinds0, legal }), legal, personas[pid]);
+      const unit = next() / 4294967296;
+      let sum = 0;
+      const picked = items.find(({ frequency }) => unit < (sum += frequency)) ?? items.at(-1);
+      return step(applyAction(state, pid, picked.action, picked.action === 'raise' ? picked.amount : undefined));
+    };
+  })();
+  // With the policy: AI seats act until the host is to act, a hand that ends first (a walk to the host's
+  // big blind) followed by the next. Whether the host's decision opened with its hand's start.
+  let opened = false;
+  const untilHost = (state, events) => {
+    for (opened = false; ;) {
+      if (!state.hand || !legalFor(state).toAct) { ({ state, events } = step(startHand(state, { rng }))); opened = true; continue; }
+      if (legalFor(state).toAct === HOST_ID) return { state, events };
+      ({ state, events } = policy(state)); opened = false;
+    }
+  };
   const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
   // Hand 1's start, the step that opens the host's decision when the host acts first.
   let { state, events } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
     dealBias: 'strong', hostName: '나', button })), { rng }));
   if (walkIn === 1) ({ state, events } = walkOver(state, 1));
-  const foldHand = walkIn === 1 ? 2 : 1;
+  if (policy) ({ state, events } = untilHost(state, events));
+  const foldHand = policy ? state.handNo : walkIn === 1 ? 2 : 1;
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, foldHand));
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const applied = viewFor(state, HOST_ID), appliedEvents = events;
-  while (state.hand && legalFor(state).toAct) ({ state } = aiActs(state));
-  ({ state, events } = step(startHand(state, { rng })));
-  if (walkIn === 2) ({ state, events } = walkOver(state, 2));
-  const nextHand = walkIn === null ? 2 : 3;
-  const opensNext = legalFor(state).toAct === HOST_ID;
+  while (state.hand && legalFor(state).toAct) ({ state } = policy ? policy(state) : aiActs(state));
+  let opensNext;
+  if (policy) {
+    ({ state, events } = untilHost(state, events));
+    opensNext = opened;
+  } else {
+    ({ state, events } = step(startHand(state, { rng })));
+    if (walkIn === 2) ({ state, events } = walkOver(state, 2));
+    opensNext = legalFor(state).toAct === HOST_ID;
+  }
+  const nextHand = policy ? state.handNo : walkIn === null ? 2 : 3;
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, nextHand));
   const next = viewFor(state, HOST_ID), nextEvents = events;
+  assert.ok(nextHand > foldHand && nextHand <= foldHand + 2, `the recovered decision is in the hand after the fold's, or the one after a walk: hands ${foldHand} and ${nextHand}`);
   // A hand whose first action is the host's has no raise before it.
   assert.deepEqual([foldHand, nextHand].map((hand) => raised.has(hand)), [foldHand, nextHand].map((hand) => Boolean(raises[hand]) && before[hand] > 0), 'an AI seat raised before the host where one acted first');
   if (strictShapes) {
@@ -1168,8 +1207,67 @@ assert.deepEqual(SHAPE_SETS.filter(([, { NEXT_VIEW }]) => NEXT_VIEW.handNo === 3
   [...FACINGS.map((facing) => `hands 2 and 3: small blind, ${facing}; no blind, ${facing}`),
     ...FACINGS.map((facing) => `hands 1 and 3: no blind, the blind to call; small blind, ${facing}`)].sort(),
   'past a walk in hand 1 or hand 2, each decision meets each thing its position can face');
-const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS, ...RAISE_SETS.map(([, views]) => views), ...SHAPE_SETS.map(([, views]) => views)]
-  .flatMap((views) => [...views.EVENTS_OF]));
+// The decisions the lobby's own policy brings the host to. A decision's shape is what the host's view of
+// the table shows: the host's position, each other seat by its state (folded, all-in, its bet: none, the
+// small blind, the big blind, the most bet, or less than the most), and what the host can raise. A sweep
+// of 1000 policy seeds, the button on each seat (journeyViews with policySeed; the sweep itself is in the
+// review notes), found 33 shapes of the fold's decision and 34 of the recovered one, among them a raise
+// with flat callers, a 3-bet, limpers, and an all-in the host cannot raise over; POLICY_RUNS is the runs
+// that first met each, and POLICY_SHAPES each shape, marked f where a fold's decision has it and n where
+// a recovered one does.
+const tableShape = (view) => {
+  const [small, big] = view.blinds, most = Math.max(...view.seats.map(({ bet }) => bet));
+  const host = view.seats.find(({ playerId }) => playerId === HOST_ID);
+  const state = (seat) => (seat.folded ? 'folded' : seat.allIn ? 'all-in' : seat.bet === 0 ? '0' : seat.bet === small ? 'sb'
+    : seat.bet === big ? 'bb' : seat.bet === most ? 'max' : 'below-max');
+  const position = host.bet === big ? 'BB' : host.bet === small ? 'SB' : 'none';
+  return `${position} | ${view.seats.filter(({ playerId }) => playerId !== HOST_ID).map(state).sort().join(',')} | canRaise=${view.legal.canRaise} short=${view.legal.minRaiseTo > view.legal.maxRaiseTo}`;
+};
+const POLICY_RUNS = [[0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [3, 2], [4, 2], [5, 2], [0, 3], [3, 4], [1, 5], [2, 5], [3, 5], [3, 7], [2, 8], [4, 8], [0, 10], [5, 10], [0, 11], [2, 12], [3, 12], [4, 12], [5, 12], [3, 13], [0, 16], [3, 17], [4, 17], [4, 18], [1, 22], [5, 23], [2, 36], [4, 37], [4, 46], [3, 47], [3, 48], [4, 52], [0, 60], [4, 60], [2, 76], [2, 79], [5, 79], [5, 106], [2, 113], [3, 113], [4, 113], [5, 126], [3, 136], [4, 163], [5, 169], [0, 171], [3, 188], [4, 241], [2, 244], [4, 311], [0, 371], [3, 410], [2, 419], [5, 851], [5, 900]];
+const POLICY_SHAPES = [
+  ["fn", "BB | all-in,below-max,below-max,folded,folded | canRaise=false short=true"],
+  ["fn", "BB | bb,bb,bb,folded,folded | canRaise=true short=false"],
+  ["fn", "BB | bb,bb,folded,folded,folded | canRaise=true short=false"],
+  ["fn", "BB | bb,folded,folded,folded,folded | canRaise=true short=false"],
+  ["fn", "BB | bb,folded,folded,folded,max | canRaise=true short=false"],
+  ["fn", "BB | below-max,folded,folded,folded,max | canRaise=true short=false"],
+  ["fn", "BB | folded,folded,folded,folded,max | canRaise=true short=false"],
+  ["fn", "BB | folded,folded,folded,max,max | canRaise=true short=false"],
+  ["fn", "BB | folded,folded,max,max,max | canRaise=true short=false"],
+  ["n", "BB | folded,max,max,max,max | canRaise=true short=false"],
+  ["f", "SB | bb,bb,bb,bb,folded | canRaise=true short=false"],
+  ["fn", "SB | bb,bb,bb,folded,folded | canRaise=true short=false"],
+  ["fn", "SB | bb,bb,folded,folded,folded | canRaise=true short=false"],
+  ["fn", "SB | bb,below-max,folded,folded,max | canRaise=true short=false"],
+  ["fn", "SB | bb,folded,folded,folded,folded | canRaise=true short=false"],
+  ["fn", "SB | bb,folded,folded,folded,max | canRaise=true short=false"],
+  ["fn", "SB | bb,folded,folded,max,max | canRaise=true short=false"],
+  ["fn", "SB | bb,folded,max,max,max | canRaise=true short=false"],
+  ["fn", "none | 0,0,0,bb,sb | canRaise=true short=false"],
+  ["fn", "none | 0,0,bb,bb,sb | canRaise=true short=false"],
+  ["fn", "none | 0,0,bb,folded,sb | canRaise=true short=false"],
+  ["fn", "none | 0,0,bb,max,sb | canRaise=true short=false"],
+  ["fn", "none | 0,bb,bb,bb,sb | canRaise=true short=false"],
+  ["fn", "none | 0,bb,bb,folded,sb | canRaise=true short=false"],
+  ["fn", "none | 0,bb,below-max,max,sb | canRaise=true short=false"],
+  ["fn", "none | 0,bb,folded,folded,sb | canRaise=true short=false"],
+  ["fn", "none | 0,bb,folded,max,sb | canRaise=true short=false"],
+  ["fn", "none | 0,bb,max,max,sb | canRaise=true short=false"],
+  ["n", "none | all-in,bb,below-max,below-max,sb | canRaise=false short=true"],
+  ["fn", "none | bb,bb,bb,folded,sb | canRaise=true short=false"],
+  ["fn", "none | bb,bb,folded,folded,sb | canRaise=true short=false"],
+  ["fn", "none | bb,below-max,folded,max,sb | canRaise=true short=false"],
+  ["fn", "none | bb,folded,folded,folded,sb | canRaise=true short=false"],
+  ["fn", "none | bb,folded,folded,max,sb | canRaise=true short=false"],
+  ["fn", "none | bb,folded,max,max,sb | canRaise=true short=false"],
+];
+const POLICY_SETS = POLICY_RUNS.map(([button, seed]) => [`the button on seat ${button}, the lobby's policy (seed ${seed})`,
+  journeyViews(button, { policySeed: seed, strictShapes: false })]);
+assert.deepEqual(['f', 'n'].map((mark) => [...new Set(POLICY_SETS.map(([, views]) => tableShape(mark === 'f' ? views.FOLD_VIEW : views.NEXT_VIEW)))].sort()),
+  ['f', 'n'].map((mark) => POLICY_SHAPES.filter(([marks]) => marks.includes(mark)).map(([, shape]) => shape)),
+  'the policy runs meet each shape the sweep found, on the fold\'s decision and on the recovered one');
+const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS, ...RAISE_SETS.map(([, views]) => views), ...SHAPE_SETS.map(([, views]) => views),
+  ...POLICY_SETS.map(([, views]) => views)].flatMap((views) => [...views.EVENTS_OF]));
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
 const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
 async function withViews(views, run) {
@@ -2164,7 +2262,7 @@ for (const [where, views] of RAISE_SETS) {
 // Each named order of paths 1 and 3 on each of the catalogue's sets, so each decision the host can meet
 // reaches the table as the fold's decision and as the recovered next decision, by every route those
 // orders take, to the player's press of fold.
-for (const [where, views] of SHAPE_SETS) {
+for (const [where, views] of [...SHAPE_SETS, ...POLICY_SETS]) {
   for (const [path, orders, run] of [[1, PATH_ONE_ORDERS, pathOne], [3, PATH_THREE_ORDERS, pathThree]]) {
     for (const order of orders) {
       test(`#383 path ${path} (${order}), ${where}: the poll opens the next decision, and fold sends the fold`, POLL,
