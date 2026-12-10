@@ -173,6 +173,12 @@ const RETRY_LABEL = '같은 액션 다시 보내기';
 // The fold button's label (server/public/index.html), and its label while armed on a free check, the first
 // press asking for the second (server/public/app.js, the fold button's click handler).
 const FOLD_LABEL = '폴드', ARMED_FOLD_LABEL = '체크 가능 — 다시 누르면 폴드';
+// The connection mark's words beside it (app.js setConn): connected, or reconnecting, with the attempt
+// the transport is on once it has failed one ('재접속 중… (N번째)'). shownAttempt: that number, null
+// where the words show none; reconnectingAttempt: the same, 0 for none.
+const CONNECTED_WORDS = '연결됨', RECONNECTING_WORDS = /^재접속 중…(?: \((\d+)번째\))?$/;
+const shownAttempt = (app) => { const shown = RECONNECTING_WORDS.exec(app.connText())?.[1]; return shown === undefined ? null : Number(shown); };
+const reconnectingAttempt = (app) => shownAttempt(app) ?? 0;
 // A table frame for the poll's browser expression. The expression reads only these elements.
 function fakeTable(initial = {}) {
   const clicks = [];
@@ -557,7 +563,7 @@ function appTable(network, clock) {
   const noop = () => {};
   // The host's app token, where the lobby leaves it for the table (app-transport.js authToken).
   const values = new Map([['holdem-app-token', 'token-383']]), posts = [], intervals = [];
-  let ticks = 0, es = null;
+  let ticks = 0, es = null, connWords = false, attemptShown = 0;
   // The relay's event stream.
   const encoder = new TextEncoder(), history = [];
   let attached = null, attaches = 0, hintClears = 0;
@@ -787,6 +793,24 @@ function appTable(network, clock) {
       }
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
+      // The mark's words say what its class does: connected, or reconnecting (with the transport's attempt
+      // once it has failed one), from the first time the table sets them. The attempts count from the
+      // first after the table was last connected: none the words show is below the 1st, or below one they
+      // showed since (the transport's attempts between two settles go uncounted here; outageAttempt and
+      // refusedAttempt check each one).
+      const words = this.connText();
+      if (words !== '' || connWords) {
+        connWords = true;
+        if (this.connected()) { assert.equal(words, CONNECTED_WORDS, 'the connected mark says it is connected'); attemptShown = 0; }
+        else {
+          assert.match(words, RECONNECTING_WORDS, 'the disconnected mark says it is reconnecting');
+          const attempt = shownAttempt(this);
+          if (attempt !== null) {
+            assert.ok(attempt >= Math.max(1, attemptShown), `the reconnecting mark counts attempts up from the 1st since connected: ${attemptShown} then ${attempt}`);
+            attemptShown = attempt;
+          }
+        }
+      }
       // From the moment an action for the decision the table shows is on its way to the relay, and once the
       // relay has accepted one, the dock takes no more input, and no retry is offered, until a later view
       // replaces that decision, whatever the controller's state says.
@@ -999,6 +1023,8 @@ function appTable(network, clock) {
     },
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
+    // The words the connection mark shows beside it (#conn-text).
+    connText: () => $('conn-text').textContent,
     // The dock as the journey's predicate reads it (HOST_TURN_OPEN: the bar's `hidden`, the fold
     // button's `disabled`), and as the player sees it, the nodes the fold button sits in included.
     dock: () => ({ bar: !tableNode('action-bar').hidden, shown: table.shown('btn-fold'), fold: !tableNode('btn-fold').disabled }),
@@ -1516,9 +1542,10 @@ function assertCleared(app) {
 // stream request 503 SESSION_UNAVAILABLE while the loop is down, for as long as the outage lasts.
 async function outageAttempt(app, attempts = 1) {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const attaches = app.attaches;
+    const attaches = app.attaches, before = reconnectingAttempt(app);
     assert.equal(await app.reconnect(), true, `the transport tries again during the outage (attempt ${attempt})`);
     assert.deepEqual({ attached: app.attached, attaches: app.attaches - attaches }, { attached: false, attaches: 0 }, `the outage refuses attempt ${attempt}`);
+    assert.equal(reconnectingAttempt(app), before + 1, `the mark counts the refused attempt (${attempt}) as the transport's next: ${app.connText()}`);
   }
 }
 // How long the outage lasts: the attempts it refuses before resume. Twenty go past the transport's
@@ -1533,10 +1560,11 @@ const OUTAGES = [['', {}], [', the outage refusing two attempts', { outage: 2 }]
 async function refusedAttempt(app, relay, where) {
   if (where === 'stream') relay.streamRefusal = { status: 503, code: 'RELAY_UNAVAILABLE' };
   else relay.failNextRead = true;
-  const attaches = app.attaches;
+  const attaches = app.attaches, before = reconnectingAttempt(app);
   assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   assert.deepEqual({ refused: relay.streamRefusal, failNextRead: relay.failNextRead, attached: app.attached, connected: app.connected(), attaches: app.attaches - attaches },
     { refused: null, failNextRead: false, attached: false, connected: false, attaches: where === 'stream' ? 0 : 1 }, `the attempt failed in its ${where} and the table stays disconnected`);
+  assert.equal(reconnectingAttempt(app), before + 1, `the mark, reconnecting, counts the failed attempt as the transport's next: ${app.connText()}`);
   relay.detachedReads = 0;
 }
 
