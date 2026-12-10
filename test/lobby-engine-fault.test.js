@@ -793,6 +793,9 @@ function appTable(network, clock) {
       }
       if (this.connected()) connectedOn = attached;
       else assert.ok(attached === null || attached !== connectedOn, 'the table shows itself disconnected on the live stream it was connected on');
+      // The mark carries one of its two states, never both: `off` exactly while it is not `on` (table.css
+      // colours each), through an outage and once a reopening connects it again.
+      assert.equal(tableNode('conn').classList.contains('off'), !this.connected(), `the mark is either on or off: ${tableNode('conn').classes}`);
       // The mark's words say what its class does: connected, or reconnecting (with the transport's attempt
       // once it has failed one), from the first time the table sets them. The attempts count from the
       // first after the table was last connected: none the words show is below the 1st, or below one they

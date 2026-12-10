@@ -862,6 +862,8 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       one below the transport's; m288 swaps setConn's default words (test/lobby-engine-fault.test.js appTable settle: the
 //       mark's words agree with its class, the attempt from the 1st since connected; outageAttempt and refusedAttempt: one
 //       more for each refused attempt)
+//   m289 app.js's setConn leaves the mark's `off` class as it was; m290 inverts it; m291 always adds it
+//       (test/lobby-engine-fault.test.js appTable settle: the mark is `off` exactly while it is not `on`)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
