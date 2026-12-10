@@ -826,6 +826,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //       with a note typed for it)
 //   m253 app.js hides the retry once a reopening's snapshot is parsed, while its hint-status read is on its way
 //       (test/lobby-engine-fault.test.js, paths 1 and 3 poll during each of an opening's own reads)
+//   m255 app.js closes the transport when its stream ends with the controller reconciling; m256 it leaves that
+//       reconciliation standing (test/lobby-engine-fault.test.js, path 3's stream dropped while the fold's
+//       reconciliation and the fold are on their way, that reconciliation's reads failing or answered)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
