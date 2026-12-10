@@ -17,7 +17,8 @@ export const PRE_RUN = [GATE, ...RELAY_GATE];
 // and has grown fastest, gets no more than learning-a. Pin a heavy new file in NAMED.
 export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 };
 export const NAMED = {
-  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js'],
+  // lobby-engine-fault (#383): 8.7 / 5.2 min on Windows Node 20 / 22 and 6.7 / 4.2 on Linux at 5e60360; unnamed, it put learning-b at 37 and Linux rest at 36 of 40.
+  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js'],
   'study-b': ['study-service-recovery.test.js', 'room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
