@@ -852,6 +852,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m277 app.js clears the intent note on a new decision only before the table's first reopening; m278 never (test/lobby-
 //       engine-fault.test.js stillOpen: the recovered fold with its note field left as the table holds it, empty, and
 //       NOTE_EDITS' typed note left in its field to the next decision)
+//   m279 app.js disables fold, after the table's first reopening, on a hand-3 decision outside the blinds; m280 on any
+//       decision past hand 1 before it (SHAPE_SETS' opening walk: hand 1 won by the host's big blind without a decision,
+//       the fold's decision in hand 2 and the recovered one in hand 3)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other

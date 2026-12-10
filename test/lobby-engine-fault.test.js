@@ -1050,12 +1050,23 @@ const RAISE_SHAPES = {
   short: (legal) => legal.canRaise && legal.minRaiseTo > legal.maxRaiseTo,
   'all-in': (legal) => !legal.canRaise && legal.callAmount > 0,
 };
-// `walk`: hand 2 ends without a decision of the host's, every AI seat folding to its big blind, so the
-// recovered next decision is the host's first in hand 3.
-function journeyViews(button, { raises = {}, strictShapes = true, walk = false } = {}) {
+// `walkIn` (hand 1 or 2): that hand ends without a decision of the host's, every AI seat folding to its
+// big blind. In hand 1 the fold's decision (the host's first) is then in hand 2, the recovered next
+// decision in hand 3; in hand 2 the fold's decision is in hand 1 and the recovered decision in hand 3.
+function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null } = {}) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
   const raised = new Set(), before = { 1: 0, 2: 0, 3: 0 };
+  // The hand the host wins without a decision: its big blind, every AI seat folding to it.
+  const walkOver = (state, hand) => {
+    assert.deepEqual([state.handNo, state.hand.bets[HOST_ID]], [hand, 50], `the host posts the big blind in hand ${hand}`);
+    while (state.hand && legalFor(state).toAct) {
+      assert.notEqual(legalFor(state).toAct, HOST_ID, `hand ${hand} ends without a decision of the host's`);
+      ({ state } = step(applyAction(state, legalFor(state).toAct, 'fold')));
+    }
+    assert.deepEqual([state.handNo, state.hand, state.lastHand?.handNo], [hand, null, hand], `hand ${hand} is over, won by the host's big blind`);
+    return step(startHand(state, { rng }));
+  };
   const aiActs = (state, hand = null) => {
     if (hand !== null) before[hand] += 1;
     const legal = legalFor(state);
@@ -1076,27 +1087,21 @@ function journeyViews(button, { raises = {}, strictShapes = true, walk = false }
   let { state, events } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
     dealBias: 'strong', hostName: '나', button })), { rng }));
-  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, 1));
+  if (walkIn === 1) ({ state, events } = walkOver(state, 1));
+  const foldHand = walkIn === 1 ? 2 : 1;
+  while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, foldHand));
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const applied = viewFor(state, HOST_ID), appliedEvents = events;
   while (state.hand && legalFor(state).toAct) ({ state } = aiActs(state));
   ({ state, events } = step(startHand(state, { rng })));
-  const nextHand = walk ? 3 : 2;
-  if (walk) {
-    assert.equal(state.hand.bets[HOST_ID], 50, 'the host posts the big blind in hand 2');
-    while (state.hand && legalFor(state).toAct) {
-      assert.notEqual(legalFor(state).toAct, HOST_ID, 'hand 2 ends without a decision of the host\'s');
-      ({ state } = step(applyAction(state, legalFor(state).toAct, 'fold')));
-    }
-    assert.deepEqual([state.handNo, state.hand, state.lastHand?.handNo], [2, null, 2], 'hand 2 is over, won by the host\'s big blind');
-    ({ state, events } = step(startHand(state, { rng })));
-  }
+  if (walkIn === 2) ({ state, events } = walkOver(state, 2));
+  const nextHand = walkIn === null ? 2 : 3;
   const opensNext = legalFor(state).toAct === HOST_ID;
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, nextHand));
   const next = viewFor(state, HOST_ID), nextEvents = events;
   // A hand whose first action is the host's has no raise before it.
-  assert.deepEqual([1, nextHand].map((hand) => raised.has(hand)), [1, nextHand].map((hand) => Boolean(raises[hand]) && before[hand] > 0), 'an AI seat raised before the host where one acted first');
+  assert.deepEqual([foldHand, nextHand].map((hand) => raised.has(hand)), [foldHand, nextHand].map((hand) => Boolean(raises[hand]) && before[hand] > 0), 'an AI seat raised before the host where one acted first');
   if (strictShapes) {
     assert.deepEqual([fold, next].map((view) => (raised.has(view.handNo) ? RAISE_SHAPES[raises[view.handNo]](view.legal) : 'none')),
       [fold, next].map((view) => (raised.has(view.handNo) ? true : 'none')), `the host faces the raises ${JSON.stringify(raises)}: ${JSON.stringify([fold.legal, next.legal])}`);
@@ -1106,7 +1111,7 @@ function journeyViews(button, { raises = {}, strictShapes = true, walk = false }
   const nextApplied = viewFor(state, HOST_ID), nextAppliedEvents = events;
   assert.deepEqual([nextApplied.handNo, nextApplied.legal], [nextHand, undefined], `the host folds the next decision in hand ${nextHand}`);
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.legal, next.handNo, next.legal?.toAct],
-    [1, HOST_ID, 1, undefined, nextHand, HOST_ID], `the host folds in hand 1, and hand ${nextHand} opens on the host`);
+    [foldHand, HOST_ID, foldHand, undefined, nextHand, HOST_ID], `the host folds in hand ${foldHand}, and hand ${nextHand} opens on the host`);
   assert.deepEqual([foldEvents, appliedEvents, nextEvents].map((list) => list.length > 0), [true, true, true], 'each step has public events');
   assert.deepEqual([fold, applied, next].map((view) => [view.mode, view.handLimit, view.dealBias]),
     Array(3).fill(['cash-training', 20, 'strong']), 'the views carry the journey\'s setup');
@@ -1134,12 +1139,15 @@ let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW } = JOURNEY_VIEWS, F
 // included, in each hand), and before the host either calls only or a raise of each shape (the raise as
 // the stacks after hand 1 allow it). SHAPES_MET checks the catalogue holds each position against each
 // thing it can face.
-// The host gets no decision in a hand only when every AI seat folds to its big blind: with the button on
-// seat 2 the host posts it in hand 2, and the walk sets have hand 2 end so, the recovered next decision
-// the host's first in hand 3.
-const SHAPE_SETS = [...[0, 1, 2, 3, 4, 5].map((button) => [button, false]), [2, true]].flatMap(([button, walk]) => [null, 'least', 'short', 'all-in'].map((facing) => [
-  `the button on seat ${button}${walk ? ', hand 2 won by the host\'s big blind without a decision' : ''}, ${facing ? `a raise (${facing}) before the host` : 'calls before the host'}`,
-  journeyViews(button, { raises: facing ? { 1: facing, 2: facing, 3: facing } : {}, strictShapes: false, walk })]));
+// The host gets no decision in a hand only when every AI seat folds to its big blind, which it posts once
+// in six hands. The journey folds the host's first decision and recovers its next, so the two are in
+// hands 1 and 2, or one hand further on past such a walk: in hand 1 (the button on seat 3 puts the host's
+// big blind there; the fold's decision is then in hand 2, in the small blind, and the recovered one in
+// hand 3, on the button), or in hand 2 (the button on seat 2; the recovered decision is in hand 3, in the
+// small blind).
+const SHAPE_SETS = [...[0, 1, 2, 3, 4, 5].map((button) => [button, null]), [3, 1], [2, 2]].flatMap(([button, walkIn]) => [null, 'least', 'short', 'all-in'].map((facing) => [
+  `the button on seat ${button}${walkIn ? `, hand ${walkIn} won by the host's big blind without a decision` : ''}, ${facing ? `a raise (${facing}) before the host` : 'calls before the host'}`,
+  journeyViews(button, { raises: facing ? { 1: facing, 2: facing, 3: facing } : {}, strictShapes: false, walkIn })]));
 const decisionShape = (view) => {
   // The host has not acted in the hand yet: its bet is the blind it posted, if any.
   const { legal, blinds: [small, big] } = view, posted = view.seats.find(({ playerId }) => playerId === HOST_ID).bet;
@@ -1152,9 +1160,14 @@ const SHAPES_MET = new Set(SHAPE_SETS.flatMap(([, { FOLD_VIEW, NEXT_VIEW }]) => 
 assert.deepEqual([...SHAPES_MET].sort(), ['big blind', 'small blind', 'no blind'].flatMap((position) => [
   ...(position === 'big blind' ? ['a free check'] : ['the blind to call']), 'a raise', 'a raise answered all-in only', 'an all-in covering the host']
   .map((facing) => `${position}, ${facing}`)).sort(), 'every position meets every thing it can face');
-assert.deepEqual(SHAPE_SETS.filter(([, { NEXT_VIEW }]) => NEXT_VIEW.handNo === 3).map(([, { NEXT_VIEW }]) => decisionShape(NEXT_VIEW)),
-  ['small blind, the blind to call', 'small blind, a raise', 'small blind, a raise answered all-in only', 'small blind, an all-in covering the host'],
-  'after a hand won without a decision, the recovered decision in hand 3 meets each thing it can face');
+// Past a walk, the two decisions' hands and the host's positions in them, each decision against everything
+// that position can face (with the button on seat 2 the host acts first in hand 1: only the blind before it).
+const FACINGS = ['the blind to call', 'a raise', 'a raise answered all-in only', 'an all-in covering the host'];
+assert.deepEqual(SHAPE_SETS.filter(([, { NEXT_VIEW }]) => NEXT_VIEW.handNo === 3)
+  .map(([, { FOLD_VIEW, NEXT_VIEW }]) => `hands ${FOLD_VIEW.handNo} and ${NEXT_VIEW.handNo}: ${decisionShape(FOLD_VIEW)}; ${decisionShape(NEXT_VIEW)}`).sort(),
+  [...FACINGS.map((facing) => `hands 2 and 3: small blind, ${facing}; no blind, ${facing}`),
+    ...FACINGS.map((facing) => `hands 1 and 3: no blind, the blind to call; small blind, ${facing}`)].sort(),
+  'past a walk in hand 1 or hand 2, each decision meets each thing its position can face');
 const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS, ...RAISE_SETS.map(([, views]) => views), ...SHAPE_SETS.map(([, views]) => views)]
   .flatMap((views) => [...views.EVENTS_OF]));
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
