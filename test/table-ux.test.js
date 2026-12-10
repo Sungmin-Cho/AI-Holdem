@@ -844,6 +844,9 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 //   m269 app.js disables fold, after the table's first opening, on a decision that cannot be raised; m270 on any; m271 on one
 //       raised only all-in (test/lobby-engine-fault.test.js, RAISE_SETS: the least raise, a raise answered all-in only, and
 //       an all-in covering the host, each on the fold's decision and on the recovered next decision)
+//   m272 app.js disables fold for the big blind facing a raise (test/lobby-engine-fault.test.js, SHAPE_SETS: the button on
+//       each seat, and calls or each shape of raise before the host; SHAPES_MET holds each position against each thing it
+//       can face, on the fold's decision and the recovered next decision, in every named order of paths 1 and 3)
 // Not pinned here, because no #383 path produces them: a disconnect in paused, rejected or consumed;
 // a terminal answer at the disconnect (ACTION_CANCELLED, ACTION_REJECTED, GAME_PAUSED with its
 // cancellation proof, DECISION_CLOSED); another tab's receipts; a storage failure; actions other
