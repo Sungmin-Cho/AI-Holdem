@@ -834,15 +834,16 @@ function appTable(network, clock) {
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
-    // handler sends the fold with the intent note in its field (`note`, empty unless a case types one).
-    // Fold arms itself exactly when a check is free, and that first press sends nothing. Resolves to
-    // `{ sent }`, the send the press started (each caller then requires the one fold POST it made).
+    // handler sends the fold with the intent note in its field: `note` typed into it first, or the field
+    // left as the table holds it (`note` null). Fold arms itself exactly when a check is free, and that
+    // first press sends nothing. Resolves to `{ sent }`, the send the press started (each caller then
+    // requires the one fold POST it made).
     async pressFold(note = '') {
       const fold = tableNode('btn-fold');
       assert.ok(table.shown('btn-fold') && !fold.disabled, 'the fold the journey presses is shown and enabled');
       const legal = [FOLD, NEXT].find(({ decisionId }) => decisionId === context.actionController.state.decisionId);
       assert.ok(legal, 'the press is on the fold\'s decision or the next');
-      tableNode('intent-note').value = note;
+      if (note !== null) tableNode('intent-note').value = note;
       lastSend = null;
       const before = posts.length;
       // Both clicks in one evaluation, as FOLD_DRIVE dispatches them: nothing runs between them.
@@ -1200,7 +1201,11 @@ const LATE_ANSWER_POINTS = ['sending', 'accepted', 'applied'];
 // the next decision's fold is applied.
 const LATE_PHASES = ['sending', 'accepted', 'reconciling', 'idle', 'paused', 'unknown', 'unreceived', 'delivered', 'consumed',
   'opening:unknown', 'opening:reconciling', 'opening:sending', 'opening:accepted', 'opening:idle'];
-const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote = '' } = {}) => {
+// `nextNote`: the note the player types for the next decision before pressing fold ('' clears the field),
+// or null: the player leaves the field as the table holds it, which is empty, the table having cleared
+// the fold's note when it adopted the next decision (app.js adoptDecision), whatever route that decision
+// took to the table and however many times it reopened.
+const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote = null } = {}) => {
   assert.ok(LATE_ANSWER_POINTS.includes(lateAnswer));
   // At that point the stream stays live, and a press of fold or the retry sends nothing.
   const late = async (point, step) => {
@@ -1232,6 +1237,7 @@ const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote =
   // checks it against the fixture's own record of the POST on its way), and a second press sends nothing.
   // Its answer is not held on its way back, though an earlier one may still be (late, above).
   const arrival = deferred(); relay.gate = arrival.promise; relay.holdAnswers = false;
+  if (nextNote === null) assert.equal(app.noteField().value, '', 'the next decision\'s note field is empty: the table cleared the fold\'s note when it adopted it');
   const { sent } = await app.pressFold(nextNote); await app.settled();
   live('while the fold is on its way');
   const onItsWay = app.posts.length;
@@ -1248,8 +1254,8 @@ const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote =
   assert.equal(app.posts.length, answered, 'a press of fold or the retry after the answer sends nothing');
   const next = app.posts.slice(before.length);
   assert.deepEqual(next.map(({ action, decisionId, amount, note }) => ({ action, decisionId, amount, note })),
-    [{ action: 'fold', decisionId: NEXT.decisionId, amount: undefined, note: nextNote }],
-    `the next decision takes the press: one fold, for it, with the note in its field (${JSON.stringify(nextNote)})`);
+    [{ action: 'fold', decisionId: NEXT.decisionId, amount: undefined, note: nextNote ?? '' }],
+    `the next decision takes the press: one fold, for it, with the note in its field (${nextNote === null ? 'left as the table holds it' : JSON.stringify(nextNote)})`);
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
   await late('accepted', 'after the relay accepted the fold');
   // The loop applies that fold: the relay commits the engine's view after it, on the same stream. The table
@@ -1696,7 +1702,7 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
 //     while the controller is reconciling, and connect() joins the held read. The read is let go and
 //     finds no receipt; onopen connects the table, the poll presses the retry again with the same
 //     request, the relay accepts it, and the next decision opens on that stream.
-async function pathOne(order, { note = '', editNote = null, nextNote = '', dropAt = null, outage = 1 } = {}) {
+async function pathOne(order, { note = '', editNote = null, nextNote = null, dropAt = null, outage = 1 } = {}) {
   const { clock, relay, app } = await refusedFold({ note, dropAt, outage });
   if (editNote) app.editNoteOnReopening(editNote);
   const attaches = app.attaches;
@@ -1794,13 +1800,16 @@ const PATH_ONE_ORDERS = ['reconnect', 'reconnect, the retry pressed during its o
   'retry refused by the 503, its read held across the reconnect'];
 // Each named order runs with the note's field left as the fold found it (empty, as the journey has it),
 // with the player adding to it each time the table reopens, and with a note typed for the fold that the
-// player clears once the table reopens; and the player folds the recovered decision with its field
-// empty, or with a note typed for it. (The order sweep folds with a typed note and leaves it, adds to it
-// or clears it, and folds the recovered decision with or without a note.)
+// player clears once the table reopens, and with a note typed for the fold and left in its field; and the
+// player folds the recovered decision with its field left as the table holds it (empty: the table clears
+// the fold's note when it adopts the next decision), or with a note typed for it. (The order sweep folds
+// with a typed note and leaves it, adds to it or clears it, and folds the recovered decision with its
+// field left, cleared, or with a note typed for it.)
 const TYPED_NOTE = 'folding to the 3-bet';
 const NEXT_NOTE = 'too loose to defend this one';
 const NOTE_EDITS = [['', {}], [', the note edited after each reopening, a note for the next decision', { editNote: 'append', nextNote: NEXT_NOTE }],
-  [', a typed note cleared after the reopening', { note: TYPED_NOTE, editNote: 'clear' }]];
+  [', a typed note cleared after the reopening', { note: TYPED_NOTE, editNote: 'clear' }],
+  [', a typed note left in its field to the next decision', { note: TYPED_NOTE }]];
 // Path 1's refused fold, the stream ended before the refusal reached the table, after the refusal and
 // its reconciliation, or while that reconciliation's read was on its way.
 const REFUSAL_DROPS = [['', {}], [', the stream dropped after the refusal', { dropAt: 'after the refusal' }],
@@ -1890,7 +1899,7 @@ const LEARNED_ORDERS = {
   'reconnect after the fold read delivered, its answer lost, the stream dropped during that loss\'s reconciliation': 'delivered, lost, its reconciliation on its way',
   'reconnect after the fold read delivered after its answer was lost': 'delivered after the loss',
 };
-async function pathThree(order, { note = '', editNote = null, nextNote = '', dropReconciling: dropped = null, admitted = null, outage = 1 } = {}) {
+async function pathThree(order, { note = '', editNote = null, nextNote = null, dropReconciling: dropped = null, admitted = null, outage = 1 } = {}) {
   const learned = Object.hasOwn(LEARNED_ORDERS, order) ? LEARNED_ORDERS[order] : null;
   const readDelivered = learned !== null;
   assert.ok(admitted === null || readDelivered, 'only a fold the table read admitted is set up as accepted or delivered');
@@ -2329,8 +2338,10 @@ async function runAppOrder(path, stretches) {
   // it each time the table reopens, and a third have the player clear it.
   const noteEdit = [null, 'append', 'clear'][Math.floor(spread / LATE_PHASES.length) % 3];
   if (noteEdit) app.editNoteOnReopening(noteEdit);
-  // And half, by it too, fold the recovered decision with a note typed for it.
-  const nextNote = Math.floor(spread / (LATE_PHASES.length * 3)) % 2 === 1 ? NEXT_NOTE : '';
+  // And half, by it too, fold the recovered decision with a note typed for it; the rest leave its field as
+  // the table holds it, or clear it where the player has added to the note after a reopening (which may
+  // have been after the table adopted the next decision).
+  const nextNote = Math.floor(spread / (LATE_PHASES.length * 3)) % 2 === 1 ? NEXT_NOTE : noteEdit === 'append' ? '' : null;
   app.lateAt(LATE_PHASES[spread % LATE_PHASES.length], FOLD.decisionId, {
     held: () => relay.answers.length > 0,
     release: () => { relay.holdAnswers = false; for (const arrival of relay.answers.splice(0)) arrival.resolve(); },
