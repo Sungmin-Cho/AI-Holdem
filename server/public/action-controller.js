@@ -43,11 +43,14 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   // applies (onSnapshot) and every stream view it renders, then calls observe() with it whatever its
   // revision; it never paints onopen's snapshot (connect()). Its dock sends the controller's decision,
   // so input and the retry stay shut while the two differ, and a notice, set on the decision shown,
-  // goes when the table shows another.
+  // goes when the table shows another. A notice set before the first paint (an answer to a reload's
+  // retry) is about the decision it was sent on (noticeOn), and stays if the first paint shows that one.
   let shown;
+  let noticeOn;
   const showing = (decisionId) => {
     if (decisionId === shown) return false;
-    shown = decisionId; notice = null; return true;
+    if (!(shown === undefined && decisionId === noticeOn)) notice = null;
+    shown = decisionId; return true;
   };
   const unpainted = () => shown !== undefined && shown !== currentId();
   const receiptRank = { accepted: 1, delivered: 2, consumed: 3 };
@@ -234,7 +237,7 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
     const stillCurrent = () => requestGeneration === generation && request === captured && currentId() === captured.decisionId;
     // The answer is about the decision the POST was sent on. If the table has since painted another
     // (a stream view), the notice it shows is that decision's: the answer neither sets nor clears it.
-    const tell = (next) => { if (!unpainted()) notice = next; };
+    const tell = (next) => { if (!unpainted()) { notice = next; noticeOn = captured.decisionId; } };
     sendingCount += 1;
     setPhase('sending');
     try {

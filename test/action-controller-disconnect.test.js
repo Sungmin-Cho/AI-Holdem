@@ -381,10 +381,25 @@ test('#396: a press on the decision the table still shows never acts on the one 
       assert.equal(r.values.size, 0);
     });
   }
-  // The retry pressed before the first paint is answered after the stream painted an older view: the
-  // answer is about D1, which the table does not show, so no notice of it lands on what it shows, and none
-  // is cleared there (review r3). One case per answer the send path writes a notice for.
+  // A reload whose opening read fails while D1 is still current: the saved request's retry is offered
+  // before anything is painted, and the relay can still answer it as D1's.
   const saved = { decisionId: D1, requestId: '00000000-0000-4000-8000-0000000000aa', action: 'fold' };
+  async function reloadRetry(st) {
+    const r = rig(st, { values: new Map([['holdem.action.v1.game-a', JSON.stringify(saved)]]) });
+    const connecting = r.controller.connect(snap(3, D1));
+    await settle();
+    await r.refuse(r.pending()[0]);
+    await connecting;
+    assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: saved.requestId, input: false, retry: true, notice: null });
+    const retrying = r.controller.retry();
+    await settle();
+    assert.equal(r.posts.length, 1);
+    assert.equal(r.posts[0].body.requestId, saved.requestId, 'the retry resends the saved request');
+    return { r, retrying };
+  }
+  // The retry is answered after the stream painted an older view: the answer is about D1, which the
+  // table does not show, so no notice of it lands on what it shows, and none is cleared there (review r3).
+  // One case per answer the send path writes a notice for.
   for (const [label, settleRetry] of [
     ['STALE_DECISION', (r, post) => r.reply(post, { ok: false, code: 'STALE_DECISION' })],
     ['ACTION_REJECTED', (r, post) => r.reply(post, { ok: false, code: 'ACTION_REJECTED' })],
@@ -392,23 +407,19 @@ test('#396: a press on the decision the table still shows never acts on the one 
     ['a network cut', (r, post) => r.cut(post)],
   ]) {
     await t.test(`after a reload, a retry pressed before the first paint and answered (${label}) over an older view puts no notice on it`, async (st) => {
-      const r = rig(st, { values: new Map([['holdem.action.v1.game-a', JSON.stringify(saved)]]) });
-      const connecting = r.controller.connect(snap(3, D1));
-      await settle();
-      await r.answer(r.pending()[0], snap(3, D1), status(D2));
-      await connecting;
-      const retrying = r.controller.retry();
-      await settle();
-      assert.equal(r.posts.length, 1);
-      assert.equal(r.posts[0].body.requestId, saved.requestId, 'the retry resends the saved request');
+      const { r, retrying } = await reloadRetry(st);
       r.controller.observe(viewOf(D0), { revision: 1 });
       const painted = r.emitted.length;
       await settleRetry(r, r.posts[0]);
       assert.deepEqual(r.emitted.slice(painted).map((state) => state.notice), r.emitted.slice(painted).map(() => null),
         'the table shows D0: no notice of D1\'s answer is shown on it');
       assert.equal(r.state.disabled, true, 'input stays shut on D0');
-      // The read the answer started (or the next poll's) reads D2 and paints it: input opens there.
-      if (!r.pending().length) void r.controller.reconcile();
+      // D2 arrives as app.js would bring it: the read the answer started, the poll, or (from idle,
+      // which no poll reads) the stream.
+      if (!r.pending().length) {
+        if (POLLED.has(r.state.phase)) void r.controller.reconcile();
+        else r.controller.observe(viewOf(D2), { revision: 5 });
+      }
       await settle();
       await r.answer(r.pending()[0], snap(5, D2), status(D2));
       await retrying;
@@ -416,6 +427,56 @@ test('#396: a press on the decision the table still shows never acts on the one 
       assert.equal(r.values.size, 0, 'the saved request is gone');
     });
   }
+  // The retry is answered before anything is painted: the notice is about D1, so the first paint keeps it
+  // if it shows D1 and drops it if it shows anything else (review r4; main keeps it on D1 too).
+  for (const [label, paint, decisionId, notice] of [
+    ['the poll paints that decision', async (r) => {
+      void r.controller.reconcile(); await settle(); await r.answer(r.pending()[0], snap(3, D1), status(D1));
+    }, D1, 'ACTION_CANCELLED'],
+    ['the poll paints the next decision', async (r) => {
+      void r.controller.reconcile(); await settle(); await r.answer(r.pending()[0], snap(5, D2), status(D2));
+    }, D2, null],
+    ['a reconnect takes the next decision and its read paints it', async (r) => {
+      r.controller.disconnect();
+      const connecting = r.controller.connect(snap(5, D2));
+      await settle(); await r.answer(r.pending()[0], snap(5, D2), status(D2)); await connecting;
+    }, D2, null],
+    ['the stream paints an older view first', async (r) => {
+      r.controller.observe(viewOf(D0), { revision: 1 });
+      assert.equal(r.emitted.at(-1).notice, null, 'the first paint shows D0: D1\'s notice goes');
+      void r.controller.reconcile(); await settle(); await r.answer(r.pending()[0], snap(3, D1), status(D1));
+    }, D1, null],
+  ]) {
+    await t.test(`after a reload, a notice the retry got before the first paint: ${label}`, async (st) => {
+      const { r, retrying } = await reloadRetry(st);
+      await r.reply(r.posts[0], { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D1, requestId: saved.requestId } });
+      await retrying;
+      assert.equal(r.applied.length, 0, 'nothing is painted yet');
+      assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D1, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
+      await paint(r);
+      assert.deepEqual(visible(r.state), { phase: 'idle', decisionId, requestId: null, input: true, retry: false, notice });
+      assert.equal(r.emitted.at(-1).notice?.code ?? null, notice, 'as app.js paints it');
+    });
+  }
+  // Only the first paint keeps a notice for its decision: once the table shows a decision, a notice is
+  // that decision's and goes when the table shows another, whatever an earlier notice was about.
+  await t.test('a notice of the decision shown goes when the table shows an older view, the decision of an earlier notice', async (st) => {
+    const r = rig(st);
+    await boot(r);
+    const sending = r.controller.send('fold');
+    await settle();
+    await r.cut(r.posts[0]);
+    await r.refuse(r.pending()[0]);
+    await sending;
+    assert.equal(r.state.notice?.code, 'Failed to fetch', 'a notice about D0, shown on D0');
+    r.controller.observe(viewOf(D1), { revision: 2 });
+    await settle();
+    await r.answer(r.pending()[0], snap(2, D1), status(D1, { requestId: '00000000-0000-4000-8000-0000000000ff', phase: 'rejected', reason: 'ILLEGAL_ACTION' }));
+    assert.deepEqual(visible(r.state), { phase: 'rejected', decisionId: D1, requestId: null, input: true, retry: false, notice: 'ILLEGAL_ACTION' });
+    r.controller.observe(viewOf(D0), { revision: 1 });
+    assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'rejected', decisionId: D1, requestId: null, input: false, retry: false, notice: null },
+      'the table shows D0: D1\'s notice goes and input shuts');
+  });
   await t.test('a read whose session storage fails before the paint leaves the old notice on the old decision', async (st) => {
     const broken = { reads: false };
     const r = rig(st, { broken });
@@ -524,6 +585,23 @@ test('#396: connect() takes a snapshot as new as its view or newer at once, a fi
       }
     });
   }
+});
+
+test('#396: connect() with the relay\'s startup snapshot (revision 0) after a newer view keeps the decision', async (t) => {
+  const r = rig(t);
+  await boot(r, 2, D1);
+  const connecting = r.controller.connect({ revision: 0, view: null });
+  assert.equal(r.state.decisionId, D1, 'revision 0 is older than 2: the view stays');
+  await settle();
+  await r.answer(r.pending()[0], snap(2, D1), status(D1));
+  await connecting;
+  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+  const again = r.controller.connect(snap(1, D0));
+  assert.equal(r.state.decisionId, D1, 'and the view revision is still 2: revision 1 is older too');
+  await settle();
+  await r.answer(r.pending()[0], snap(2, D1), status(D1));
+  await again;
+  assert.equal(r.state.decisionId, D1);
 });
 
 test('#396: connect() that takes a newer snapshot keeps its revision when the read it starts fails', async (t) => {
@@ -799,6 +877,7 @@ test('#396: a POST that times out before the outage: the read decides, and its l
     r.controller.disconnect();
     await r.reply(timedOut, { ok: true });
     assert.deepEqual(visible(r.state), { phase: 'accepted', decisionId: D0, requestId: timedOut.body.requestId, input: false, retry: false, notice: null });
+    assert.deepEqual(visible(r.emitted.at(-1)), visible(r.state), 'and app.js paints the acceptance without the TIMEOUT notice');
   });
   await t.test('the read is refused; the POST\'s late refusal changes nothing', async (st) => {
     const r = rig(st);
