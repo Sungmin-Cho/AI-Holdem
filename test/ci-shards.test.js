@@ -241,6 +241,29 @@ test('each Windows job runs its own matrix shard under the 60-minute cap', () =>
   assert.equal(pkg.scripts['test:ci:windows'], 'node test/helpers/ci-shards.mjs run');
 });
 
+test('Linux and Windows jobs run on their matrix OS and set up the matrix Node version first', () => {
+  const linux = workflowJob('test');
+  const windows = workflowJob('windows');
+  assert.match(linux.body, /^    runs-on: \$\{\{ matrix\.os \}\}\r?$/m);
+  const oses = [...linux.body.match(/^\s+os:\r?\n((?:[ \t]+- [a-z0-9.-]+\r?\n)+)/m)[1].matchAll(/- ([a-z0-9.-]+)/g)].map((m) => m[1]);
+  assert.deepEqual(oses, ['ubuntu-latest']);
+  assert.match(windows.body, /^    runs-on: windows-latest\r?$/m);
+  const nodes = [...windows.body.match(/^\s+node-version:\r?\n((?:[ \t]+- [0-9.x]+\r?\n)+)/m)[1].matchAll(/- ([0-9.x]+)/g)].map((m) => m[1]);
+  assert.deepEqual(nodes, ['20.x', '22.x']);
+  for (const [label, job] of [['Linux', linux], ['Windows', windows]]) {
+    const setups = job.steps.map((step, index) => ({ step, index })).filter(({ step }) => /^\s*uses: actions\/setup-node@/m.test(step));
+    assert.equal(setups.length, 1, `${label}: one setup-node step`);
+    const [{ step, index }] = setups;
+    const inputs = step.split(/\r?\n/).filter((line) => /^\s+node-version[a-z-]*:/.test(line)).map((line) => line.trim());
+    assert.deepEqual(inputs, ['node-version: ${{ matrix.node-version }}'], label);
+    const firstRun = job.steps.findIndex((other) => /^\s*run: /m.test(other));
+    assert.ok(firstRun > index, `${label}: Node is set up before the first run step`);
+  }
+  for (const name of ['test', 'linux-suite', 'windows', 'windows-suite']) {
+    assert.doesNotMatch(workflowJob(name).body, /continue-on-error/, name);
+  }
+});
+
 test('Windows suite keeps its required name and fails unless every Windows shard succeeds', () => {
   const suite = workflowJob('windows-suite');
   assert.match(suite.body, /^    name: Windows suite\r?$/m);
