@@ -310,6 +310,26 @@ test('importing the helper runs nothing', () => {
   assert.equal(imported.stderr, '');
 });
 
+// The process exit status is the partition run's, so a failing partition fails the workflow step.
+test('the CLI exits with the status of the partition it ran', (t) => {
+  for (const [label, body, ok] of [
+    ['passing', "import test from 'node:test';\ntest('passes', () => {});\n", true],
+    ['failing', "import test from 'node:test';\ntest('fails', () => { throw new Error('boom'); });\n", false],
+  ]) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-linux-cli-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const helpers = path.join(root, 'test', 'helpers');
+    fs.mkdirSync(helpers, { recursive: true });
+    fs.copyFileSync(HELPER, path.join(helpers, 'ci-linux-partitions.mjs'));
+    fs.copyFileSync(path.join(path.dirname(HELPER), 'ci-shards.mjs'), path.join(helpers, 'ci-shards.mjs'));
+    // An unnamed file runs in rest, alongside the two helper modules (which define no tests).
+    fs.writeFileSync(path.join(root, 'test', 'cli-status.test.js'), body);
+    const run = spawnSync(process.execPath, [path.join(helpers, 'ci-linux-partitions.mjs'), 'run', 'rest'], { cwd: root, encoding: 'utf8', env: cliEnv() });
+    if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
+    else assert.equal(run.status, 1, `${label}: ${run.stdout}${run.stderr}`);
+  }
+});
+
 test('the CLI rejects bad input and a foreign cwd without running any test', () => {
   const badName = spawnSync(process.execPath, [HELPER, 'run', 'shard'], { cwd: ROOT, encoding: 'utf8', env: cliEnv() });
   assert.equal(badName.status, 2);
@@ -363,8 +383,12 @@ test('Linux aggregate preserves both required check names and fails unless every
   assert.match(body, /^    name: Node \$\{\{ matrix.node-version \}\} \(ubuntu-latest\)$/m);
   assert.match(body, /^    needs: test$/m);
   assert.match(body, /^    if: always\(\)$/m);
-  assert.match(body, /^          - 20\.x$/m);
-  assert.match(body, /^          - 22\.x$/m);
+  // The node-version axis renders exactly the two required check names.
+  const versions = [...body.match(/^\s+node-version:\r?\n((?:[ \t]+- [0-9.x]+\r?\n)+)/m)[1].matchAll(/- ([0-9.x]+)/g)].map((m) => m[1]);
+  assert.deepEqual(versions, ['20.x', '22.x']);
+  const nameTemplate = body.match(/^    name: (.*?)\r?$/m)[1];
+  assert.deepEqual(versions.map((version) => nameTemplate.replaceAll('${{ matrix.node-version }}', version)),
+    ['Node 20.x (ubuntu-latest)', 'Node 22.x (ubuntu-latest)']);
   // The whole value, so a suffix cannot turn every result into one the command rejects or accepts.
   const values = [...body.matchAll(/^\s+PARTITION_RESULT: (.*?)\r?$/gm)].map((match) => match[1]);
   assert.deepEqual(values, ['${{ needs.test.result }}']);

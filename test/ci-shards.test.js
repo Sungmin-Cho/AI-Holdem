@@ -254,13 +254,65 @@ test('Linux and Windows jobs run on their matrix OS and set up the matrix Node v
     const setups = job.steps.map((step, index) => ({ step, index })).filter(({ step }) => /^\s*uses: actions\/setup-node@/m.test(step));
     assert.equal(setups.length, 1, `${label}: one setup-node step`);
     const [{ step, index }] = setups;
-    const inputs = step.split(/\r?\n/).filter((line) => /^\s+node-version[a-z-]*:/.test(line)).map((line) => line.trim());
+    const lines = step.split(/\r?\n/);
+    const inputs = lines.filter((line) => /^\s+node-version[a-z-]*:/.test(line)).map((line) => line.trim());
     assert.deepEqual(inputs, ['node-version: ${{ matrix.node-version }}'], label);
+    // The input sits under the step's `with:`, so setup-node receives it (an `env:` entry would not).
+    const indent = (line) => line.length - line.trimStart().length;
+    const withAt = lines.findIndex((line) => line.trim() === 'with:');
+    assert.ok(withAt >= 0, `${label}: setup-node has a with: block`);
+    const withInputs = [];
+    for (const line of lines.slice(withAt + 1)) {
+      if (!line.trim()) continue;
+      if (indent(line) <= indent(lines[withAt])) break;
+      withInputs.push(line.trim());
+    }
+    assert.ok(withInputs.includes('node-version: ${{ matrix.node-version }}'), `${label}: ${withInputs.join(' | ')}`);
     const firstRun = job.steps.findIndex((other) => /^\s*run: /m.test(other));
     assert.ok(firstRun > index, `${label}: Node is set up before the first run step`);
   }
   for (const name of ['test', 'linux-suite', 'windows', 'windows-suite']) {
     assert.doesNotMatch(workflowJob(name).body, /continue-on-error/, name);
+  }
+});
+
+test('a Windows step that runs a named test file runs in the shard that owns it', () => {
+  const windows = workflowJob('windows');
+  const parts = partition(fs.readdirSync(TEST_DIR).filter((name) => name.endsWith('.test.js')));
+  const owner = (file) => Object.entries(parts).find(([, files]) => files.includes(file))?.[0];
+  let checked = 0;
+  for (const step of windows.steps) {
+    const run = step.split(/\r?\n/).find((line) => /^\s*run: /.test(line))?.trim().slice('run: '.length);
+    if (!run || run.includes('test:ci:windows')) continue;
+    const files = [...run.matchAll(/test\/([\w.-]+\.test\.js)/g)].map((match) => match[1]);
+    if (!files.length) continue;
+    const shard = step.match(/^\s+if: matrix\.shard == '([a-z-]+)'\r?$/m)?.[1];
+    for (const file of files) {
+      // PRE_RUN files are in no shard and run before rest; any other file runs with its own shard.
+      assert.equal(shard, PRE_RUN.includes(file) ? 'rest' : owner(file), `${file}: ${run}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked > PRE_RUN.length, `only ${checked} targeted files checked`);
+});
+
+// The process exit status is the shard run's, so a failing shard fails the workflow step.
+test('the CLI exits with the status of the shard it ran', (t) => {
+  for (const [label, body, ok] of [
+    ['passing', "import test from 'node:test';\ntest('passes', () => {});\n", true],
+    ['failing', "import test from 'node:test';\ntest('fails', () => { throw new Error('boom'); });\n", false],
+  ]) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-shards-cli-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'test', 'helpers'), { recursive: true });
+    const helper = path.join(root, 'test', 'helpers', 'ci-shards.mjs');
+    fs.copyFileSync(HELPER, helper);
+    // `loop` is the one NAMED shard with a single file and no hash-spread files.
+    assert.deepEqual(NAMED.loop, ['game-loop.test.js']);
+    fs.writeFileSync(path.join(root, 'test', 'game-loop.test.js'), body);
+    const run = spawnSync(process.execPath, [helper, 'run', 'loop'], { cwd: root, encoding: 'utf8', env: cliEnv() });
+    if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
+    else assert.equal(run.status, 1, `${label}: ${run.stdout}${run.stderr}`);
   }
 });
 
