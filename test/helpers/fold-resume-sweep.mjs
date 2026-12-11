@@ -454,7 +454,12 @@ export async function exploreFoldResume(path, { depth: wanted = {}, limit = 1500
     // Off D0 the request goes only with a read the table applied (a stale one keeps it), or a close.
     if(state.decisionId!==legal.decisionId&&state.requestId===null&&!w.appliedOther&&!w.closed)
       w.errors.push(`${at}: the request was released with no current read`);
-    if(state.decisionId===NEXT_ID){if(state.notice)w.errors.push(`${at}: the next decision shows ${state.notice.code}`);return;}
+    // app.js's dock sends the controller's decision (sendAction passes none): while the table shows another
+    // (connect() took a view no read has applied yet), input is shut (#396).
+    const onScreen={0:null,1:legal.decisionId,2:null,3:null,4:NEXT_ID}[w.rendered];
+    if(state.decisionId!==onScreen&&!state.disabled)w.errors.push(`${at}: input is open on ${state.decisionId??'no decision'} while the table shows ${onScreen??'no decision'}`);
+    // A notice belongs to the decision on screen: once the table shows the next decision it shows none.
+    if(state.decisionId===NEXT_ID){if(state.notice&&onScreen===NEXT_ID)w.errors.push(`${at}: the next decision shows ${state.notice.code}`);return;}
     // GAP and GAP2: no retry is offered (the journey would press it).
     if(state.decisionId!==legal.decisionId){if(state.canRetry)w.errors.push(`${at}: a retry is offered on GAP`);return;}
     // The decision is closed once STALE_DECISION reached the request while it was current: the old view

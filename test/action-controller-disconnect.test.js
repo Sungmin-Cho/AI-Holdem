@@ -222,37 +222,105 @@ test('#396: a poll while the reconnect\'s read is pending joins it, also after t
   assert.equal(r.applied.length, 2);
 });
 
-// The other half of observation 2, kept: connect() joining a read that is still current (one started
-// after the outage began, as the reconcile button's or a refused retry's) paints nothing until that read
-// settles. app.js renders onopen's snapshot only when a read applies it (onSnapshot), so until then the
-// table shows the decision it had, and the notice of that decision's refused or lost action must stay
-// with it (test/lobby-engine-fault.test.js: "the answer ... to the shown decision's action stays on the
-// table"). The read's answer then paints the new decision, its view and the cleared notice together.
-test('#396: connect() joining a read that is still current paints nothing until that read applies the new decision', async (t) => {
-  const r = rig(t);
-  await boot(r);
-  const sending = r.controller.send('fold');
-  await settle();
-  await r.reply(r.posts[0], { ok: false, code: 'GAME_PAUSED' });
-  await r.refuse(r.pending()[0]);
-  await sending;
-  assert.equal(r.state.notice.code, 'GAME_PAUSED');
-  r.controller.disconnect();
-  // During the outage the player presses the reconcile button: a read that the outage did not stale.
-  void r.controller.reconcile();
-  await settle();
-  const current = r.pending()[0];
-  const painted = r.emitted.length;
-  // The stream reopens on the next decision (the relay applied the fold meanwhile).
-  const connecting = r.controller.connect(snap(3, D1));
-  await settle();
-  assert.equal(r.reads.length, 3, 'connect() joins the current read');
-  assert.equal(r.emitted.length, painted, 'and paints nothing: the table still shows D0 and its notice');
-  assert.equal(r.emitted.at(-1).notice?.code, 'GAME_PAUSED');
-  await r.answer(current, snap(3, D1), status(D1));
-  await connecting;
-  assert.equal(r.applied.at(-1).view.legal.decisionId, D1, 'the read hands the table the new view');
-  assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+// The other half of observation 2. app.js paints onopen's snapshot only once a read applies it
+// (onSnapshot): until then the table shows the decision it had, and its dock sends the controller's
+// decision (app.js sendAction passes no decision id). So when connect() takes a snapshot of another
+// decision, input shuts at once — the controller is reconciling, whether it starts a read or joins one —
+// and stays shut until a view of that decision is applied; the notice of the decision the table shows
+// stays with it until then (test/lobby-engine-fault.test.js: "the answer ... to the shown decision's
+// action stays on the table"), and goes when the new decision is painted.
+test('#396: a press on the decision the table still shows never acts on the one connect() took', async (t) => {
+  // [label, whether a hint-clear's read is pending (and made stale) when the stream fails]
+  for (const [label, hintClear] of [['the reconcile button\'s read joined', false], ['beside a stale hint-clear read', true]]) {
+    await t.test(label, async (st) => {
+      const r = rig(st);
+      await boot(r);
+      const sending = r.controller.send('fold');
+      await settle();
+      if (hintClear) { void r.controller.reconcile(); await settle(); }
+      r.controller.disconnect();
+      // The player presses the reconcile button ("상태 확인"): a read the outage did not stale.
+      void r.controller.reconcile();
+      await settle();
+      const current = r.reads.at(-1);
+      if (hintClear) await r.answer(r.reads.at(-2), snap(1, D0), status(D0));
+      // The resumed loop had applied the fold: STALE_DECISION. D0's dock reopens and sends nothing.
+      await r.reply(r.posts[0], { ok: false, code: 'STALE_DECISION' });
+      await sending;
+      assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D0, requestId: null, input: true, retry: false, notice: 'STALE_DECISION' });
+      // The stream reopens on D1. The table still shows D0 until the read applies D1.
+      const reads = r.reads.length;
+      const connecting = r.controller.connect(snap(3, D1));
+      await settle();
+      assert.equal(r.reads.length, reads, 'connect() joins the current read');
+      for (const [action, amount] of [['fold'], ['check'], ['call'], ['raise', 300]]) void r.controller.send(action, amount);
+      await settle();
+      assert.deepEqual(r.posts.slice(1).map((post) => `${post.body.action} on ${post.body.decisionId}`), [], 'a press on the dock the table still shows sends nothing');
+      assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'reconciling', decisionId: D1, requestId: null, input: false, retry: false, notice: 'STALE_DECISION' },
+        'input shuts at once; the notice stays with the decision the table shows');
+      await r.answer(current, snap(3, D1), status(D1));
+      await connecting;
+      assert.equal(r.applied.at(-1).view.legal.decisionId, D1, 'the read hands the table the new view');
+      assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+      const folding = r.controller.send('fold');
+      await settle();
+      assert.deepEqual({ count: r.posts.length, decisionId: r.posts.at(-1).body.decisionId }, { count: 2, decisionId: D1 }, 'D1\'s own press sends one fold for D1');
+      // D1's own refusal is D1's notice: the read after it keeps it (D1 is painted).
+      await r.reply(r.posts.at(-1), { ok: false, code: 'GAME_PAUSED' });
+      await r.answer(r.pending()[0], snap(3, D1), status(D1, { phase: 'unreceived' }));
+      await folding;
+      assert.deepEqual(visible(r.state), { phase: 'unreceived', decisionId: D1, requestId: r.posts.at(-1).body.requestId, input: false, retry: true, notice: 'GAME_PAUSED' });
+    });
+  }
+  await t.test('a snapshot of the same decision joins and paints nothing', async (st) => {
+    const r = rig(st);
+    await boot(r);
+    const lost = await lostFold(r);
+    r.controller.disconnect();
+    void r.controller.reconcile();
+    await settle();
+    const painted = r.emitted.length;
+    const connecting = r.controller.connect(snap(1, D0));
+    await settle();
+    assert.equal(r.emitted.length, painted, 'the table shows the decision the controller has: nothing to repaint');
+    assert.equal(r.reads.length, 3, 'connect() joins the current read');
+    await r.answer(r.pending()[0], snap(1, D0), status(D0, { phase: 'unreceived' }));
+    await connecting;
+    assert.deepEqual(visible(r.state), { phase: 'unreceived', decisionId: D0, requestId: lost.requestId, input: false, retry: true, notice: 'Failed to fetch' });
+  });
+  await t.test('a read of its own, and the read failing', async (st) => {
+    const r = rig(st);
+    await boot(r);
+    const lost = await lostFold(r);
+    r.controller.disconnect();
+    const connecting = r.controller.connect(snap(3, D1));
+    assert.deepEqual(visible(r.state), { phase: 'reconciling', decisionId: D1, requestId: lost.requestId, input: false, retry: false, notice: 'Failed to fetch' });
+    await settle();
+    await r.refuse(r.pending()[0]);
+    await connecting;
+    // The table still shows D0 with its notice; the poll reads again (unknown is polled).
+    assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: lost.requestId, input: false, retry: false, notice: 'Failed to fetch' });
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(3, D1), status(D1));
+    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+  });
+  await t.test('a stream view of the new decision painted before the read answers', async (st) => {
+    const r = rig(st);
+    await boot(r);
+    const lost = await lostFold(r);
+    r.controller.disconnect();
+    const connecting = r.controller.connect(snap(3, D1));
+    await settle();
+    // app.js renders the stream's view, then observe(): the table now shows D1, so D0's notice goes.
+    r.controller.observe(viewOf(D1), { revision: 4 });
+    assert.deepEqual({ decisionId: r.emitted.at(-1).decisionId, input: !r.emitted.at(-1).disabled, notice: r.emitted.at(-1).notice },
+      { decisionId: D1, input: false, notice: null });
+    await r.answer(r.pending()[0], snap(4, D1), status(D1));
+    await connecting;
+    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+    assert.notEqual(lost.decisionId, D1);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -525,14 +593,18 @@ test('#396: another tab: its receipt locks this tab, its rejection does not rele
     assert.deepEqual({ ...visible(r.state), errorCode: r.state.errorCode },
       { phase: 'unknown', decisionId: D0, requestId: lost.requestId, input: false, retry: true, notice: 'Failed to fetch', errorCode: 'RECEIPT_MISMATCH' });
   });
-  await t.test('another tab\'s correction superseded this tab\'s request: released, the rejection shown, input open', async (st) => {
+  await t.test('another tab\'s correction superseded this tab\'s request: released, the rejection shown, the decision locked by the correction', async (st) => {
     const r = rig(st);
     await boot(r);
     const lost = await lostFold(r);
     r.controller.disconnect();
-    await boot(r, 1, D0, status(D0, { phase: 'unreceived', rejected: [lost.requestId] }));
-    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D0, requestId: null, input: true, retry: false, notice: 'ACTION_REJECTED' });
+    // The relay's status (action-receipts.js status): the receipt row is the other tab's accepted
+    // correction, and its rejections list this tab's request.
+    await boot(r, 1, D0, status(D0, { requestId: OTHER, phase: 'accepted', rejected: [lost.requestId] }));
+    assert.deepEqual(visible(r.state), { phase: 'accepted', decisionId: D0, requestId: null, input: false, retry: false, notice: 'ACTION_REJECTED' });
     assert.equal(r.values.size, 0, 'the released request leaves session storage');
+    await r.controller.retry(); await r.controller.send('fold');
+    assert.equal(r.posts.length, 1, 'nothing is sent on the decision the correction took');
   });
 });
 

@@ -39,6 +39,9 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   let sendingCount = 0;
   let storageLoaded = false;
   let closedDecisionId = null;
+  // connect() took a view the table has not painted yet (app.js paints it once a read applies it): the
+  // notice still belongs to the decision the table shows, and goes when a view of the new one is painted.
+  let unpainted = false;
   const receiptRank = { accepted: 1, delivered: 2, consumed: 3 };
   const key = typeof gameEpoch === 'string' && gameEpoch ? `holdem.action.v1.${gameEpoch}` : null;
   const currentId = () => view?.legal?.decisionId ?? null;
@@ -113,7 +116,8 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         if (Number.isInteger(snapshot.revision) && snapshot.revision < viewRevision) throw new Error('STALE_SNAPSHOT');
         const decisionId = snapshot.view?.legal?.decisionId ?? null;
         if (receipt.decisionId !== decisionId) throw new Error('STALE_STATUS');
-        if(decisionId!==currentId())notice=null;
+        if(decisionId!==currentId()||unpainted)notice=null;
+        unpainted = false;
         view = snapshot.view;
         if (Number.isInteger(snapshot.revision)) viewRevision = snapshot.revision;
         // An unreceived server read cannot replace an unread local intent.
@@ -168,15 +172,22 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   return {
     get state() { return state(); },
     async connect(snapshot) {
+      const before = currentId();
       // onopen's snapshot can be older than a view a later read already applied: like observe()
-      // and reconcile, never take the view (or its decision's notice) back.
+      // and reconcile, never take the view back.
       if (!(Number.isInteger(snapshot?.revision) && snapshot.revision < viewRevision)) {
-        if((snapshot?.view?.legal?.decisionId??null)!==currentId())notice=null;
         view = snapshot?.view ?? null;
         if (Number.isInteger(snapshot?.revision)) viewRevision = snapshot.revision;
       }
+      // Until a read applies it the table shows `before`, with its notice, and its dock sends the
+      // controller's decision: on another decision, input shuts now, joined read or new.
+      const changed = currentId() !== before;
+      if (changed) unpainted = true;
       try { load(); } catch (error) {return setPhase('unknown', error.message); }
-      return reconcile();
+      const joining = Boolean(inflight) && inflightTicket === revision;
+      const read = reconcile();
+      if (joining && changed) setPhase('reconciling');
+      return read;
     },
     observe(nextView, { revision: nextRevision } = {}) {
       if (Number.isInteger(nextRevision)) {
@@ -185,6 +196,8 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
       }
       const before = currentId();
       view = nextView;
+      // app.js painted this view before observe(): the table no longer shows the notice's decision.
+      if (unpainted) { unpainted = false; notice = null; }
       if (currentId() !== closedDecisionId) closedDecisionId = null;
       if (currentId() !== before) { notice=null;setPhase('unknown'); void reconcile(); }
       else emit();
