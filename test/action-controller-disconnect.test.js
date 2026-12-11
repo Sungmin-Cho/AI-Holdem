@@ -688,6 +688,61 @@ test('#396: a POST accepted while a reconnect snapshot has no view for the seat 
   assert.equal(r.state.phase, 'accepted');
 });
 
+test('#396: an acceptance during a viewless reconnect holds against a read that took the status before it', async (t) => {
+  const r = rig(t);
+  await boot(r, 2, D1);
+  const sending = r.controller.send('fold');
+  await settle();
+  const [post] = r.posts;
+  r.controller.disconnect();
+  const connecting = r.controller.connect({ revision: 3, view: null });
+  await settle();
+  await r.answer(r.pending()[0], { revision: 3, view: null }, status(D1));
+  await connecting;
+  // The poll reads (unknown is polled): its snapshot shows D1 again, and its status was taken before the
+  // relay accepted the fold. The 200 arrives between the two, while the controller still has no decision (review r7).
+  void r.controller.reconcile();
+  await settle();
+  const read = r.pending()[0];
+  read.settled = true;
+  read.snapshot.resolve(snap(4, D1));
+  await settle();
+  await r.reply(post, { ok: true });
+  await sending;
+  read.status.resolve(status(D1, { phase: 'unreceived' }));
+  await settle();
+  assert.deepEqual(visible(r.state), { phase: 'accepted', decisionId: D1, requestId: post.body.requestId, input: false, retry: false, notice: null },
+    'the acceptance is D1\'s: the read keeps the request and does not go back to unreceived');
+  await r.controller.send('fold'); await r.controller.retry();
+  assert.equal(r.posts.length, 1, 'neither the accepted fold nor a new one is sent');
+});
+
+test('#396: a stream view that brings back the held request\'s decision offers no retry while its read is pending', async (t) => {
+  const r = rig(t);
+  await boot(r, 2, D1);
+  const lost = await lostFold(r);
+  r.controller.disconnect();
+  const connecting = r.controller.connect({ revision: 3, view: null });
+  await settle();
+  await r.answer(r.pending()[0], { revision: 3, view: null }, status(D1));
+  await connecting;
+  assert.equal(r.state.canRetry, false, 'no decision in view: no retry');
+  // The stream republishes D1 (review r7).
+  r.controller.observe(viewOf(D1), { revision: 4 });
+  assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'reconciling', decisionId: D1, requestId: lost.requestId, input: false, retry: false, notice: 'Failed to fetch' });
+  await r.controller.retry();
+  assert.equal(r.posts.length, 1, 'a press while the read is pending sends nothing');
+  await settle();
+  await r.answer(r.pending()[0], snap(4, D1), status(D1, { phase: 'unreceived' }));
+  assert.deepEqual(visible(r.state), { phase: 'unreceived', decisionId: D1, requestId: lost.requestId, input: false, retry: true, notice: 'Failed to fetch' });
+  const again = r.controller.retry();
+  await settle();
+  assert.deepEqual(r.posts.at(-1).body, lost, 'the retry resends the identical request');
+  await r.reply(r.posts.at(-1), { ok: true });
+  await again;
+  assert.equal(r.state.phase, 'accepted');
+});
+
 test('#396: connect() with an older snapshot of another decision, joining a pending read, changes nothing on screen', async (t) => {
   const r = rig(t);
   await boot(r, 2, D1);
