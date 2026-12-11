@@ -871,7 +871,7 @@ test('#383: a fold whose POST is answered after the table disconnected is accept
 // synchronous section that hands the fold to the loop, and once the relay is gone the app fails the
 // POST at once, so no #383 path leaves it unanswered for the controller's timeout; 3c pins TIMEOUT
 // after the disconnect as the catch branch's third input). They belong to a contract test of the
-// controller's whole disconnect state machine (follow-up).
+// controller's whole disconnect state machine: test/action-controller-disconnect.test.js (#396).
 test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its retry resends it unchanged, an accepted one is never resent',async(t)=>{
   const unavailable=()=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code:'SESSION_UNAVAILABLE'});
   const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
@@ -892,11 +892,15 @@ test('#383: every disconnect ordering of paths 1 and 3 keeps the request; its re
   const pendingRead=(post,answers=false)=>async(f,io)=>{const read=deferred();io.post=post;f.setStatus(read.promise);const sent=f.controller.send('fold',undefined,NOTE);
     await until('the read after the POST is pending',()=>f.sent.length===1&&f.controller.state.phase==='reconciling');
     return {settle:async()=>{endRead(read,f,answers);await sent;}};};
-  // A hint-clear's read (app.js: hint-clear → reconcile) starts while the POST is pending.
+  // A hint-clear's read (app.js: hint-clear → reconcile) starts while the POST is pending. The POST is
+  // cut after the disconnect; the read it then starts (#396: not the stale hint-clear read) reaches
+  // no relay, as every read started after the relay closed, and fails.
   const hintClearRead=(answers=false)=>async(f,io)=>{const post=deferred();const read=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);
     f.setStatus(read.promise);const reading=f.controller.reconcile();
-    return {settle:async()=>{post.reject(cut());endRead(read,f,answers);await sent;await reading;}};};
+    // Let that read reach its status request (the relay's), before any later read is answered.
+    for(let turns=0;turns<20;turns+=1)await Promise.resolve();
+    return {settle:async()=>{f.setStatus(unavailable());post.reject(cut());endRead(read,f,answers);await sent;await reading;}};};
   // That read saw the relay's receipt while the POST is pending; the POST is cut after the disconnect.
   const receiptSeen=(receipt)=>async(f,io)=>{const post=deferred();io.post=()=>post.promise;const sent=f.controller.send('fold',undefined,NOTE);
     await until('the POST went out',()=>f.sent.length===1);

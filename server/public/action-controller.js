@@ -32,6 +32,7 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   let notice = null;
   let revision = 0;
   let inflight = null;
+  let inflightTicket = 0;
   let viewRevision = 0;
   let requestGeneration = 0;
   let knownReceipt = null;
@@ -96,10 +97,13 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
     } finally { clearTimeout(timer); }
   }
   async function reconcile() {
-    if (inflight) return inflight;
+    // Join a read only while its answer can still be applied. One that a disconnect (or a
+    // cancellation proof) made stale ends with no change, so joining it would leave the caller
+    // as it was: connect() learning nothing, a failed send resting in 'sending'.
+    if (inflight && inflightTicket === revision) return inflight;
     const ticket = ++revision;
     setPhase('reconciling');
-    inflight = (async () => {
+    const read = (async () => {
       try {
         const snapshot = await bounded(getSnapshot);
         const receipt = await bounded(getStatus);
@@ -156,16 +160,21 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
       } catch (error) {
         if (ticket === revision) return setPhase('unknown', error.message);
         return state();
-      } finally { inflight = null; }
+      } finally { if (inflight === read) inflight = null; }
     })();
-    return inflight;
+    inflight = read; inflightTicket = ticket;
+    return read;
   }
   return {
     get state() { return state(); },
     async connect(snapshot) {
-      if((snapshot?.view?.legal?.decisionId??null)!==currentId())notice=null;
-      view = snapshot?.view ?? null;
-      if (Number.isInteger(snapshot?.revision)) viewRevision = Math.max(viewRevision, snapshot.revision);
+      // onopen's snapshot can be older than a view a later read already applied: like observe()
+      // and reconcile, never take the view (or its decision's notice) back.
+      if (!(Number.isInteger(snapshot?.revision) && snapshot.revision < viewRevision)) {
+        if((snapshot?.view?.legal?.decisionId??null)!==currentId())notice=null;
+        view = snapshot?.view ?? null;
+        if (Number.isInteger(snapshot?.revision)) viewRevision = snapshot.revision;
+      }
       try { load(); } catch (error) {return setPhase('unknown', error.message); }
       return reconcile();
     },

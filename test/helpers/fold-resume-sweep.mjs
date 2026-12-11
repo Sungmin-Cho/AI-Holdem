@@ -17,15 +17,17 @@
 // instead of truncating it. Events outside the alphabet are not covered: a second outage after the
 // resume, a retry the network cuts after the relay is back, the stream failing after connect() (the
 // transport's watchdog aborting while connect()'s read is pending), another tab, other actions, other
-// human seats (the lobby game's other seats are AI).
+// human seats (the lobby game's other seats are AI). test/action-controller-disconnect.test.js (#396)
+// pins the first five on the controller itself.
 //
 // Time bound. One test file must finish within 10 s on Windows CI. There, at 07133f7, this sweep took
 // 8.8 s on Node 22 (path 1, 51,098 transitions, 8.1 s; path 3, 67,839, 8.6 s; each path runs in its own
 // worker), about five times a local run, and 6.0 s on Node 20; the file took 9 s. So MORE and the
 // resume's D are not combined in one ordering, nor the controller's 8 s deadline at resume
 // (R<i>:timeout, a read's; S:timeout and Y:timeout, a retry's) with either of them, and MORE and a
-// resume read's timeout run in path 1 only. The sweep takes 44,320 transitions in path 1 and 56,527 in
-// path 3; with each of these it would take:
+// resume read's timeout run in path 1 only. The sweep takes 44,170 transitions in path 1 and 57,227 in
+// path 3 (#396; 44,320 and 56,527 before a read started beside a stale one); with each of these it
+// would take (at 44,320 and 56,527):
 //   - MORE with the resume's D: path 1, 54,577;
 //   - a timeout with MORE: path 1, 86,652;
 //   - a timeout with the resume's D: path 1, 69,480; path 3, 59,950;
@@ -130,7 +132,10 @@
 //               after the snapshot answered, waiting on relay access's proof of the new relay
 //               (relay-access.js:157) past the controller's 8 s deadline (action-controller.js bounded, one
 //               per GET), which rejects it with TIMEOUT
-// A read starts only while no read is pending: a start while one is pending joins it (reconcile). The
+// A poll's or a hint-clear's read starts only while no read is pending: a start while a read whose answer
+// can still be applied is pending joins it (reconcile). A start while only a stale read is pending (one a
+// disconnect came after) starts a new read beside it (#396): connect(), and the reconcile after a failed
+// send, then wait on the new one. The
 // 503 RELAY_UNAVAILABLE is answered once at most in an ordering, to a retry (in the stop window or at
 // resume) or to a resume read (its snapshot or its status). The stop window's refusals of outage reads
 // (R<i>:stopping, R<i>:D0/stopping) are outside that bound: every outage read X has come for can meet
@@ -448,18 +453,15 @@ export async function exploreFoldResume(path) {
     // or sends nothing more.
     const {closed}=w;
     if(closed&&!['STALE_DECISION','DECISION_CLOSED'].includes(state.notice?.code))w.errors.push(`${at}: the closed decision shows ${state.notice?.code??'no notice'}`);
-    // connect() takes the view it is given without comparing revisions (action-controller.js connect), so
-    // onopen's snapshot, read before a read the controller applied, takes it back to D0 after that read
-    // released the request (a controller follow-up, reported). The table keeps painting the newer view
-    // (app.js paints the bar from its rendered view, which onSnapshot's revision check keeps); input stays
-    // shut and a press sends nothing until the read connect() started settles.
-    const back=!closed&&w.rendered>VIEWS.D0.revision&&w.appliedOther&&state.requestId===null;
-    if(state.requestId!==w.request.requestId&&!closed&&!back)w.errors.push(`${at}: the request was released`);
-    if(back&&(!state.disabled||state.canRetry))w.errors.push(`${at}: input is open on D0 after the table had a newer view`);
+    // connect() keeps a view newer than the snapshot it is handed (action-controller.js connect, #396), as
+    // observe() and a read do: once the table applied a snapshot with no D0 decision, onopen's older
+    // snapshot of D0 does not take the controller back to it.
+    if(w.appliedOther)w.errors.push(`${at}: the controller went back to D0 after it applied a newer view`);
+    else if(state.requestId!==w.request.requestId&&!closed)w.errors.push(`${at}: the request was released`);
     const unsettled=!w.firstSettled||w.retries.some((retry)=>!retry.settled);
     if(state.canRetry&&(unsettled||w.accepted||closed))
       w.errors.push(`${at}: a retry is offered ${unsettled?'while a send is unsettled':w.accepted?'after the acceptance was seen':'on the closed decision'}`);
-    if(unsettled||w.accepted||closed||back){
+    if(unsettled||w.accepted||closed){
       // Neither is awaited: a press that wrongly sends leaves its POST pending.
       const key=signature(w);const before=sent.length;void controller.retry();void controller.send('fold');await flush();
       if(signature(w)!==key)w.pressed=true;
@@ -472,7 +474,8 @@ export async function exploreFoldResume(path) {
       if(!w.answered)for(const name of (w.path===1?['paused']:['ok','cut','empty','unavailable',...(w.disconnects?['timeout']:[])]))next.push(`A:${name}`);
       // A read starts while the table is connected: the hint-clear the relay emits on accepting the
       // fold (server.js:1694, app.js:2437; path 3, once, in any phase), or the 2.5 s poll in a
-      // waiting phase (app.js:2495), as often as it fires. A start while a read is pending joins it.
+      // waiting phase (app.js:2495), as often as it fires. A start while a current read is pending joins
+      // it; neither is swept while any read is pending.
       if(!w.disconnects&&w.hinted<w.hints&&!reading)next.push('H');
       if(!w.disconnects&&POLLED.has(state.phase)&&!reading)next.push('Q');
       // Path 3's loop fails once (X); the stream fails only after its relay has closed.
