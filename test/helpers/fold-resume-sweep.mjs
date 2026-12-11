@@ -18,7 +18,8 @@
 // resume, a retry the network cuts after the relay is back, the stream failing after connect() (the
 // transport's watchdog aborting while connect()'s read is pending), another tab, other actions, other
 // human seats (the lobby game's other seats are AI). test/action-controller-disconnect.test.js (#396)
-// pins the first five on the controller itself.
+// pins the first five on the controller itself, and test/fold-resume-sweep-depth.test.js runs this sweep
+// with the depth the time bound below leaves out.
 //
 // Time bound. One test file must finish within 10 s on Windows CI. There, at 07133f7, this sweep took
 // 8.8 s on Node 22 (path 1, 51,098 transitions, 8.1 s; path 3, 67,839, 8.6 s; each path runs in its own
@@ -27,12 +28,13 @@
 // (R<i>:timeout, a read's; S:timeout and Y:timeout, a retry's) with either of them, and MORE and a
 // resume read's timeout run in path 1 only. The sweep takes 44,170 transitions in path 1 and 57,227 in
 // path 3 (#396; 44,320 and 56,527 before a read started beside a stale one); with each of these it
-// would take (at 44,320 and 56,527):
-//   - MORE with the resume's D: path 1, 54,577;
-//   - a timeout with MORE: path 1, 86,652;
-//   - a timeout with the resume's D: path 1, 69,480; path 3, 59,950;
-//   - MORE in path 3: 78,664;
-//   - a resume read's timeout in path 3: 70,472.
+// takes (the DEPTH_FLAGS flag that turns it on):
+//   - MORE with the resume's D (moreWithResumeD): path 1, 54,427;
+//   - a timeout with MORE (timeoutWithMore): path 1, 86,091;
+//   - a timeout with the resume's D (timeoutWithResumeD): path 1, 71,668; path 3, 60,668;
+//   - MORE in path 3 (moreInPath3): 78,811;
+//   - a resume read's timeout in path 3 (readTimeoutInPath3): 71,136.
+// test/fold-resume-sweep-depth.test.js runs each of them, in a file of its own.
 //
 // The model. The relay's world is up or down; its open decision: D0 (the fold's), GAP then GAP2 (none
 // for the host: the hand going on without it, the hand's end, the next hand before the host is to act)
@@ -190,8 +192,15 @@ function fixture(options) {
   return { values, controller, sent };
 }
 
-// Explores one path and returns its counts and its first failures.
-export async function exploreFoldResume(path) {
+// The depth the time bound leaves out, one flag each (all off: the sweep test/table-ux.test.js runs).
+// test/fold-resume-sweep-depth.test.js turns them on.
+export const DEPTH_FLAGS = ['moreWithResumeD', 'timeoutWithMore', 'timeoutWithResumeD', 'moreInPath3', 'readTimeoutInPath3'];
+
+// Explores one path and returns its counts and its first failures. `depth` turns on flags of DEPTH_FLAGS;
+// `limit` is the transition count past which the sweep fails instead of truncating.
+export async function exploreFoldResume(path, { depth: wanted = {}, limit = 150000 } = {}) {
+  for (const flag of Object.keys(wanted)) if (!DEPTH_FLAGS.includes(flag)) throw new Error(`unknown sweep depth flag ${flag}`);
+  const depth = Object.fromEntries(DEPTH_FLAGS.map((flag) => [flag, wanted[flag] === true]));
   const deferred=()=>{const d={};d.promise=new Promise((resolve,reject)=>{d.resolve=resolve;d.reject=reject;});return d;};
   // Microtasks only, as in the rows: no timer runs during an ordering, so the request timeout cannot fire.
   // Every event's work settles within twenty-four turns: thirteen is the least that passes on Node 22, 24
@@ -511,7 +520,7 @@ export async function exploreFoldResume(path) {
       if(relay==='up'&&decision==='D0'&&receipt==='delivered')next.push('APPLY');
       // The loop's own steps after the fold run once the gate is open (the parked loop waits, game-loop.js
       // pauseBarrier).
-      if(w.path===1&&gate==='playing'&&decision==='GAP'&&w.disconnects2<1&&!w.timeouts)next.push('MORE');
+      if((w.path===1||depth.moreInPath3)&&gate==='playing'&&decision==='GAP'&&(w.disconnects2<1||depth.moreWithResumeD)&&(!w.timeouts||depth.timeoutWithMore))next.push('MORE');
       if(gate==='playing'&&(decision==='GAP'||decision==='GAP2'))next.push('TURN');
       // The journey polls only once the game is playing again (lobby-session-journey.mjs:300,
       // await state('playing')), and presses the retry each time the table offers it
@@ -521,15 +530,15 @@ export async function exploreFoldResume(path) {
         // Or (see Time bound) the app still proving the new relay (relay-access.js:157) when the
         // controller's 8 s deadline aborts the POST (action-controller.js bounded); the proxy then refuses
         // to forward it, its response gone (app-server.js revalidate: res.destroyed).
-        if(w.timeouts<1&&!w.more&&w.disconnects2<1)next.push('S:timeout');}
+        if(w.timeouts<1&&(!w.more||depth.timeoutWithMore)&&(w.disconnects2<1||depth.timeoutWithResumeD))next.push('S:timeout');}
       // Or the relay accepted it and the deadline passes before its answer arrives: the relay
       // records the receipt before it answers (server.js:1684-1694), and the aborted POST loses the 200.
-      if(retry&&retry.result){next.push('Y');if(retry.result==='ok'&&w.timeouts<1&&!w.more&&w.disconnects2<1)next.push('Y:timeout');}
+      if(retry&&retry.result){next.push('Y');if(retry.result==='ok'&&w.timeouts<1&&(!w.more||depth.timeoutWithMore)&&(w.disconnects2<1||depth.timeoutWithResumeD))next.push('Y:timeout');}
       if(!w.opened&&relay==='up')next.push('OPEN');
       if(w.opened&&!w.reconnected)for(const view of w.opening)next.push(`C:${view}`);
       // A reconnect attempt that began before the relay came back can still fail (app-transport.js:98),
       // as can one whose snapshot the app server refuses (app.js onopen's catch: disconnect()).
-      if(!w.reconnected&&w.disconnects2<1&&!w.more&&!w.timeouts)next.push('D');
+      if(!w.reconnected&&w.disconnects2<1&&(!w.more||depth.moreWithResumeD)&&(!w.timeouts||depth.timeoutWithResumeD))next.push('D');
       if(w.booted&&w.stream.length)next.push('O');
       if(w.booted&&POLLED.has(state.phase)&&!reading)next.push('Q');
     }
@@ -556,7 +565,7 @@ export async function exploreFoldResume(path) {
       // Or, in path 1 (see Time bound), a GET waits on relay access's proof of the new relay
       // (relay-access.js use, :157) past the controller's deadline: the snapshot, or the status after the
       // snapshot answered.
-      if(w.path===1&&w.timeouts<1&&!w.more&&w.disconnects2<1){next.push(`R${i}:timeout`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/timeout`);}
+      if((w.path===1||depth.readTimeoutInPath3)&&w.timeouts<1&&(!w.more||depth.timeoutWithMore)&&(w.disconnects2<1||depth.timeoutWithResumeD)){next.push(`R${i}:timeout`);for(const decision of new Set(seen.map((status)=>parseSeen(status).decision)))next.push(`R${i}:${decision}/timeout`);}
     });
     return next;
   };
@@ -598,7 +607,7 @@ export async function exploreFoldResume(path) {
     // An ordering whose replay throws is a failure of that ordering, not of the sweep.
     try{if(continued){w=continued;await step(w,events.at(-1),events.length-1,true);}else{replays+=1;w=await replay(path,events);}}
     catch(error){fail(events,[`threw ${error.message}`]);continue;}
-    if(transitions>150000)throw new Error(`path ${path}: more than 150000 transitions`);
+    if(transitions>limit)throw new Error(`path ${path}: more than ${limit} transitions`);
     fail(events,w.errors.slice(w.lastMark));
     const key=signature(w);
     if(parent!==null)next.get(parent).add(key);
@@ -631,5 +640,5 @@ if (!isMainThread && workerData?.foldResumeSweep) {
   Error.stackTraceLimit = 0;
   const signal = new AbortController().signal;
   globalThis.AbortController = class { signal = signal; abort() {} };
-  parentPort.postMessage(await exploreFoldResume(workerData.path));
+  parentPort.postMessage(await exploreFoldResume(workerData.path, { depth: workerData.depth, limit: workerData.limit }));
 }
