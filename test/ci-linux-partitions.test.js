@@ -347,11 +347,14 @@ test('Linux aggregate preserves both required check names and fails unless every
   assert.match(body, /^          - 22\.x$/m);
   assert.match(body, /PARTITION_RESULT: \$\{\{ needs.test.result \}\}/);
   assert.match(body, /run: test "\$PARTITION_RESULT" = "success"/);
+  // The command the workflow runs, not a copy of it.
+  const commands = body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
+  assert.equal(commands.length, 1);
   // The aggregate itself runs on Ubuntu; Windows still checks its workflow
   // contract above without requiring a POSIX shell in the Windows test shard.
   if (process.platform === 'win32') return;
   for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
-    const check = spawnSync('sh', ['-c', 'test "$PARTITION_RESULT" = "success"'], {
+    const check = spawnSync('sh', ['-c', commands[0]], {
       env: { ...process.env, PARTITION_RESULT: result },
     });
     assert.equal(check.status === 0, result === 'success', `aggregate accepted ${result}`);

@@ -149,6 +149,12 @@ test('run warns only over 35 minutes on Actions and preserves child outcomes', a
     assert.equal(quiet.code, 3);
     assert.equal(quiet.output, '');
   }
+  // Just over the line warns too: the comparison is with the minutes as measured, not rounded.
+  for (const elapsed of [35.01, 35.25]) {
+    const justOver = await runWithClock({ elapsed, outcome: { code: 0 } });
+    assert.equal(justOver.code, 0);
+    assert.match(justOver.output, /^::warning title=Windows shard test time::rest ran its tests for 35\.\d min \(over 35\);/);
+  }
   for (const env of [{}, { GITHUB_ACTIONS: 'false' }]) assert.equal((await runWithClock({ elapsed: 36, env })).output, '');
   const signal = await runWithClock({ elapsed: 36, outcome: { signal: 'SIGTERM' } });
   assert.equal(signal.code, 1);
@@ -173,6 +179,57 @@ function workflowJob(name) {
   assert.ok(body, `${name} job missing`);
   return { body, steps: body.split(/\n      - /).slice(1) };
 }
+
+test('run hands the child the 45-minute file timeout unless --test-timeout overrides it', async () => {
+  const calls = [];
+  const spawnFn = (command, args, options) => {
+    calls.push({ command, args, options });
+    const child = new EventEmitter();
+    setImmediate(() => child.emit('exit', 0, null));
+    return child;
+  };
+  const sink = { write: () => {} };
+  const run = (argv) => main(argv, { cwd: ROOT, root: ROOT, spawnFn, env: {}, stdout: sink, stderr: sink });
+  assert.equal(await run(['run', 'study-b']), 0);
+  assert.equal(await run(['run', 'study-b', '--test-timeout=1234']), 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].command, process.execPath);
+  assert.deepEqual(calls[0].args, runArgv('study-b', { testDir: TEST_DIR }).slice(1));
+  assert.ok(calls[0].args.includes(`--test-timeout=${DEFAULT_FILE_TIMEOUT_MS}`));
+  assert.deepEqual(calls[1].args, runArgv('study-b', { testDir: TEST_DIR, timeoutMs: 1234 }).slice(1));
+  assert.deepEqual(calls[0].options, { stdio: 'inherit', cwd: ROOT });
+});
+
+// The single `run:` command of a job, as the workflow spells it.
+function runCommands(body) {
+  return body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
+}
+
+test('each Windows job runs its own matrix shard under the 60-minute cap', () => {
+  const windows = workflowJob('windows');
+  assert.match(windows.body, /^    name: Node \$\{\{ matrix\.node-version \}\} \(windows-latest, \$\{\{ matrix\.shard \}\}\)\r?$/m);
+  assert.match(windows.body, /^    timeout-minutes: 60\r?$/m);
+  const shardRuns = runCommands(windows.body).filter((command) => command.includes('test:ci:windows'));
+  assert.deepEqual(shardRuns, ['npm run test:ci:windows -- ${{ matrix.shard }}']);
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['test:ci:windows'], 'node test/helpers/ci-shards.mjs run');
+});
+
+test('Windows suite keeps its required name and fails unless every Windows shard succeeds', () => {
+  const suite = workflowJob('windows-suite');
+  assert.match(suite.body, /^    name: Windows suite\r?$/m);
+  assert.match(suite.body, /^    needs: windows\r?$/m);
+  assert.match(suite.body, /^    if: always\(\)\r?$/m);
+  const commands = runCommands(suite.body);
+  assert.equal(commands.length, 1);
+  assert.ok(commands[0].includes('${{ needs.windows.result }}'), commands[0]);
+  // The aggregate runs on Ubuntu; Windows checks the shape above without a POSIX shell.
+  if (process.platform === 'win32') return;
+  for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
+    const check = spawnSync('sh', ['-c', commands[0].replaceAll('${{ needs.windows.result }}', result)]);
+    assert.equal(check.status === 0, result === 'success', `Windows suite accepted ${JSON.stringify(result)}`);
+  }
+});
 
 test('workflow runs every PRE_RUN file once per Linux partition job and once in Windows rest', () => {
   const gateRun = `run: node --test --test-concurrency=1 test/${GATE}`;
