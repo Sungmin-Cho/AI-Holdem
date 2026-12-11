@@ -16,17 +16,25 @@ export const PRE_RUN = [GATE, ...RELAY_GATE];
 // (#317: about 15, 10, 8 and 18), rounded so rest, which also runs the pre-steps
 // and has grown fastest, gets no more than learning-a. Pin a heavy new file in NAMED.
 export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 };
+// #394 re-measured 11 runs that include PR 389 (the test.yml header has every shard's
+// median/max): the max test time reached 40.5 min in study-b, 36.8 in learning-a and
+// 35.7 in Linux services (Node 20). Moved then, with Windows Node 20 median/max minutes:
+// study-service-recovery (5.2/6.2) and mutex-release (4.9/5.8) from study-b to recovery,
+// game-loop-body-deadline (5.1/5.3) from learning-a to loop-b, timed-levels-loop
+// (2.0/2.2) from learning-a to study-a. Summed per run, every shard's max is then
+// 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
+// Pin a heavy new file in the NAMED shard with the lowest max in that table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
 export const NAMED = {
   // lobby-engine-fault (#383): 8.7 / 5.2 min on Windows Node 20 / 22 and 6.7 / 4.2 on Linux at 5e60360; unnamed, it put learning-b at 37 and Linux rest at 36 of 40.
-  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js'],
-  'study-b': ['study-service-recovery.test.js', 'room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
+  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js', 'timed-levels-loop.test.js'],
+  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
   loop: ['game-loop.test.js'],
-  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js'],
-  // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 at aa65a85; unnamed, it went to study-b, at 37.2 / 39.1 already the heaviest (recovery: 14.8 / 14.9). On Linux it moves from rest (job 30.5 / 29.2 min) to services (36.0 / 29.8, under the 40-minute target).
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'fold-resume-sweep-depth.test.js'],
+  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js', 'game-loop-body-deadline.test.js'],
+  // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. recovery has the lowest NAMED max in the #394 table (27.1 / 27.2) and runs on Linux in loops (21.9 / 20.1).
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'fold-resume-sweep-depth.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;

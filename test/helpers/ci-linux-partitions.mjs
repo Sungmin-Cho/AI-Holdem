@@ -4,14 +4,27 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PRE_RUN, NAMED, repoRootFrom } from './ci-shards.mjs';
 
-// CI-only Linux split. Each Linux Node job runs one of two complete partitions
-// so that neither exceeds the 40-minute job cap. The inventory is what plain
+// CI-only Linux split. Each Linux Node job runs one of three complete partitions
+// so that none comes near the 40-minute job cap. The inventory is what plain
 // `node --test` auto-discovery executed under test/: every .js/.mjs/.cjs module,
 // recursively, not only top-level *.test.js. That keeps helper, browser and
 // fixture module executions that the old `npm run test:ci` performed (the real
-// browser journeys still run in their own job). PRE_RUN is excluded from both
-// partitions because the workflow runs those tests before each partition.
-export const LINUX_PARTITION_NAMES = ['services', 'rest'];
+// browser journeys still run in their own job). PRE_RUN is excluded from every
+// partition because the workflow runs those tests before each partition.
+// A file pinned in a NAMED Windows shard runs in the Linux partition that
+// LINUX_NAMED_PARTITION gives that shard; every other module runs in rest.
+// With one partition for all of NAMED, each Windows pin grew it toward the cap
+// (#394: Node 20 at 30.1 min median, 35.7 max over 11 runs).
+export const LINUX_PARTITION_NAMES = ['services', 'loops', 'rest'];
+export const LINUX_NAMED_PARTITION = {
+  'study-a': 'services',
+  'study-b': 'services',
+  'learning-a': 'services',
+  'learning-b': 'services',
+  loop: 'loops',
+  'loop-b': 'loops',
+  recovery: 'loops',
+};
 export const LINUX_FILE_TIMEOUT_MS = 900_000;
 const MODULE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
 
@@ -33,15 +46,22 @@ export function testInventory(testDir) {
 
 export function linuxPartition(files, name) {
   if (!LINUX_PARTITION_NAMES.includes(name)) throw new Error(`unknown linux partition: ${name}`);
-  const inventory = new Set(files);
-  const services = Object.values(NAMED).flat();
+  // A NAMED shard without a named partition would drop its files from every partition.
+  const namedPartitions = LINUX_PARTITION_NAMES.filter((partition) => partition !== 'rest');
+  const unmapped = Object.keys(NAMED).filter((shard) => !Object.hasOwn(LINUX_NAMED_PARTITION, shard)
+    || !namedPartitions.includes(LINUX_NAMED_PARTITION[shard]));
+  if (unmapped.length) throw new Error(`NAMED shard has no linux partition: ${unmapped.join(', ')}`);
   if (name === 'rest') {
-    const named = new Set(services);
+    const named = new Set(Object.values(NAMED).flat());
     return files.filter((file) => !PRE_RUN.includes(file) && !named.has(file)).sort();
   }
-  const missing = services.filter((file) => !inventory.has(file));
+  const list = Object.entries(NAMED)
+    .filter(([shard]) => LINUX_NAMED_PARTITION[shard] === name)
+    .flatMap(([, group]) => group);
+  const inventory = new Set(files);
+  const missing = list.filter((file) => !inventory.has(file));
   if (missing.length) throw new Error(`named test file missing: ${missing.join(', ')}`);
-  return services;
+  return list;
 }
 
 export function linuxFiles(testDir, name) {
