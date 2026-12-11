@@ -208,7 +208,8 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
       const before = currentId();
       view = nextView;
       if (currentId() !== closedDecisionId) closedDecisionId = null;
-      if (currentId() !== before) { notice=null;setPhase('unknown'); void reconcile(); }
+      // The notice is the shown decision's: showing() above clears it when the table shows another.
+      if (currentId() !== before) { setPhase('unknown'); void reconcile(); }
       else emit();
     },
     disconnect() { ++revision; return setPhase('unknown'); },

@@ -593,15 +593,43 @@ test('#396: connect() with the relay\'s startup snapshot (revision 0) after a ne
   const connecting = r.controller.connect({ revision: 0, view: null });
   assert.equal(r.state.decisionId, D1, 'revision 0 is older than 2: the view stays');
   await settle();
-  await r.answer(r.pending()[0], snap(2, D1), status(D1));
-  await connecting;
-  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+  // Before its read answers (an answer would set the revision again), the view revision is still 2:
+  // a snapshot at revision 1 is older too. connect() changes the view and its revision together or not at all.
   const again = r.controller.connect(snap(1, D0));
-  assert.equal(r.state.decisionId, D1, 'and the view revision is still 2: revision 1 is older too');
+  assert.equal(r.state.decisionId, D1, 'revision 1 is older than 2 as well');
   await settle();
+  assert.equal(r.pending().length, 1, 'the second connect() joins the pending read');
   await r.answer(r.pending()[0], snap(2, D1), status(D1));
-  await again;
-  assert.equal(r.state.decisionId, D1);
+  await connecting; await again;
+  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+});
+
+test('#396: a notice stays while the table shows its decision, also when the controller\'s decision left it and came back unpainted', async (t) => {
+  // A relay recovering without this seat's saved projection: onopen's snapshot has no view for the seat
+  // while its action status still names D1. The table keeps showing D1 (connect() paints nothing; the
+  // read fails STALE_STATUS) and the stream then republishes D1 (review r5).
+  const r = rig(t);
+  await boot(r, 2, D1);
+  const sending = r.controller.send('fold');
+  await settle();
+  const [post] = r.posts;
+  await r.reply(post, { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D1, requestId: post.body.requestId } });
+  await sending;
+  assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D1, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
+  r.controller.disconnect();
+  const from = r.emitted.length;
+  const connecting = r.controller.connect({ revision: 3, view: null });
+  await settle();
+  await r.answer(r.pending()[0], { revision: 3, view: null }, status(D1, { paused: true, cancelled: [post.body.requestId] }));
+  await connecting;
+  assert.equal(r.state.decisionId, null, 'the controller took the viewless snapshot');
+  r.controller.observe(viewOf(D1), { revision: 4 });
+  await settle();
+  await r.answer(r.pending()[0], snap(4, D1), status(D1, { paused: true, cancelled: [post.body.requestId] }));
+  assert.deepEqual(r.applied.slice(1).map((snapshot) => snapshot.view.legal.decisionId), [D1], 'the table only ever showed D1');
+  assert.deepEqual(r.emitted.slice(from).map((state) => state.notice?.code ?? null), r.emitted.slice(from).map(() => 'ACTION_CANCELLED'),
+    'D1 is on screen throughout, and so is its notice');
+  assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D1, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
 });
 
 test('#396: connect() that takes a newer snapshot keeps its revision when the read it starts fails', async (t) => {
@@ -752,12 +780,25 @@ test('#396: the stream failing after connect(): its read, pending at the failure
   await connecting;
   assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D0, requestId: lost.requestId, input: false, retry: true, notice: 'Failed to fetch' });
   assert.equal(r.applied.length, 1, 'the stale read applied no snapshot');
-  // The next reconnect: its read answers; a still older read answering after it changes nothing.
+  // The next reconnect's read is made stale too, by another failure. The reconnect after it reads first,
+  // and the stale read answering after that read changes nothing: no state emitted, no snapshot painted.
   const again = r.controller.connect(snap(1, D0));
   await settle();
-  await r.answer(r.pending()[0], snap(1, D0), status(D0, { phase: 'unreceived' }));
+  const older = r.pending()[0];
+  r.controller.disconnect();
+  const third = r.controller.connect(snap(1, D0));
+  await settle();
+  await r.answer(r.pending().find((pending) => pending !== older), snap(1, D0), status(D0, { phase: 'unreceived' }));
+  await third;
+  const settled = visible(r.state);
+  assert.deepEqual(settled, { phase: 'unreceived', decisionId: D0, requestId: lost.requestId, input: false, retry: true, notice: 'Failed to fetch' });
+  const emitted = r.emitted.length;
+  const painted = r.applied.length;
+  await r.answer(older, snap(1, D0), status(D0, { requestId: lost.requestId, phase: 'accepted' }));
   await again;
-  assert.deepEqual(visible(r.state), { phase: 'unreceived', decisionId: D0, requestId: lost.requestId, input: false, retry: true, notice: 'Failed to fetch' });
+  assert.deepEqual(visible(r.state), settled);
+  assert.equal(r.emitted.length, emitted, 'the stale answer emits no state');
+  assert.equal(r.applied.length, painted, 'and paints no snapshot');
 });
 
 test('#396: another tab: its receipt locks this tab, its rejection does not release this tab\'s request, its correction does', async (t) => {
