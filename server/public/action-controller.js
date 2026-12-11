@@ -235,7 +235,8 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
     })) return state();
     const captured = request;
     const generation = requestGeneration;
-    const stillCurrent = () => requestGeneration === generation && request === captured && currentId() === captured.decisionId;
+    const held = () => requestGeneration === generation && request === captured;
+    const stillCurrent = () => held() && currentId() === captured.decisionId;
     // The answer is about the decision the POST was sent on. If the table has since painted another
     // (a stream view), the notice it shows is that decision's: the answer neither sets nor clears it.
     const tell = (next) => { if (!unpainted()) { notice = next; noticeOn = captured.decisionId; } };
@@ -246,12 +247,14 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         const response = await postAction(captured, options);
         // Observe a late settlement even after the timeout race has ended, but
         // never resurrect a request terminalized by rejection/advancement.
-        if (stillCurrent() && response?.ok === true) {
-          tell(null);
+        // The acceptance of the request still held is kept even while the controller's view has left its
+        // decision (a reconnect snapshot with no view for this seat): it must never be sent again. The
+        // phase and the notice speak of the decision in view, so they wait for it.
+        if (held() && response?.ok === true) {
           if (!knownReceipt || knownReceipt.requestId === captured.requestId) {
             rememberReceipt({ decisionId: captured.decisionId, requestId: captured.requestId, phase: 'accepted' });
           }
-          setPhase(knownReceipt.phase);
+          if (stillCurrent()) { tell(null); setPhase(knownReceipt.phase); }
         }
         return response;
       });

@@ -632,6 +632,107 @@ test('#396: a notice stays while the table shows its decision, also when the con
   assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D1, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
 });
 
+test('#396: a stream view of the next decision clears the notice on screen at once, also when it joins a pending read', async (t) => {
+  const r = rig(t);
+  await boot(r);
+  const sending = r.controller.send('fold');
+  await settle();
+  const [post] = r.posts;
+  await r.reply(post, { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D0, requestId: post.body.requestId } });
+  await sending;
+  assert.equal(r.state.notice?.code, 'ACTION_CANCELLED');
+  // The 2.5 s poll reads (paused is polled); the stream paints D1 while that read is pending (review r6).
+  void r.controller.reconcile();
+  await settle();
+  const before = r.emitted.length;
+  r.controller.observe(viewOf(D1), { revision: 2 });
+  assert.ok(r.emitted.length > before, 'the change is emitted at once, not when the read ends');
+  assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'unknown', decisionId: D1, requestId: null, input: false, retry: false, notice: null },
+    'D0\'s notice is gone from the D1 the table shows');
+  await settle();
+  assert.equal(r.pending().length, 1, 'observe() joined the poll\'s read');
+  await r.answer(r.pending()[0], snap(2, D1), status(D1));
+  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+});
+
+test('#396: a POST accepted while a reconnect snapshot has no view for the seat is never sent again', async (t) => {
+  const r = rig(t);
+  await boot(r, 2, D1);
+  const sending = r.controller.send('fold');
+  await settle();
+  const [post] = r.posts;
+  r.controller.disconnect();
+  // The relay recovered without this seat's saved projection: onopen's snapshot has no view for the seat
+  // while its status still names D1, so the read fails STALE_STATUS and the table keeps showing D1 (review r6).
+  const connecting = r.controller.connect({ revision: 3, view: null });
+  await settle();
+  await r.answer(r.pending()[0], { revision: 3, view: null }, status(D1));
+  await connecting;
+  assert.equal(r.state.decisionId, null, 'the controller took the viewless snapshot');
+  const before = visible(r.state);
+  await r.reply(post, { ok: true });
+  await sending;
+  assert.deepEqual(visible(r.state), before, 'the phase and the notice wait for the decision to come back');
+  // The stream republishes D1; the read it starts is refused.
+  r.controller.observe(viewOf(D1), { revision: 4 });
+  await settle();
+  await r.refuse(r.pending()[0]);
+  assertLive(r.state, 'after the refused read');
+  assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: post.body.requestId, input: false, retry: false, notice: null },
+    'the acceptance was kept: no retry is offered');
+  await r.controller.retry(); await r.controller.send('fold');
+  assert.equal(r.posts.length, 1, 'the accepted fold is never sent again');
+  void r.controller.reconcile();
+  await settle();
+  await r.answer(r.pending()[0], snap(4, D1), status(D1, { requestId: post.body.requestId, phase: 'accepted' }));
+  assert.equal(r.state.phase, 'accepted');
+});
+
+test('#396: connect() with an older snapshot of another decision, joining a pending read, changes nothing on screen', async (t) => {
+  const r = rig(t);
+  await boot(r, 2, D1);
+  const sending = r.controller.send('fold');
+  await settle();
+  r.controller.disconnect();
+  const reconnecting = r.controller.connect(snap(2, D1));
+  await settle();
+  // The POST's answer closes D1 while the reconnect's read is still pending: the dock is idle on D1.
+  await r.reply(r.posts[0], { ok: false, code: 'STALE_DECISION' });
+  await sending;
+  const settled = visible(r.state);
+  assert.deepEqual(settled, { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: 'STALE_DECISION' });
+  // A late opening snapshot of D0, older than the view (review r6).
+  const count = r.emitted.length;
+  const late = r.controller.connect(snap(1, D0));
+  assert.equal(r.emitted.length, count, 'it emits nothing');
+  assert.deepEqual(visible(r.state), settled, 'and the dock is as it was');
+  await settle();
+  assert.equal(r.pending().length, 1, 'it joins the pending read');
+  await r.answer(r.pending()[0], snap(2, D1), status(D1));
+  await reconnecting; await late;
+  assert.deepEqual(visible(r.state), settled);
+  await r.controller.send('fold');
+  assert.equal(r.posts.length, 1, 'a press on the closed decision sends nothing');
+});
+
+test('#396: a read whose session storage fails before the paint still keeps its revision: an older stream view is dropped', async (t) => {
+  const broken = { reads: false };
+  const r = rig(t, { broken });
+  await boot(r);
+  r.controller.disconnect();
+  broken.reads = true;
+  await r.controller.connect(snap(1, D0));
+  // The poll's read takes D1 at revision 4, then load() throws before onSnapshot (review r6).
+  void r.controller.reconcile();
+  await settle();
+  await r.answer(r.pending()[0], snap(4, D1), status(D1));
+  assert.equal(r.applied.length, 1, 'nothing new is painted');
+  assert.equal(r.state.decisionId, D1);
+  // A delayed stream publication of D0 at revision 2.
+  r.controller.observe(viewOf(D0), { revision: 2 });
+  assert.equal(r.state.decisionId, D1, 'revision 2 is older than the read\'s 4: the view stays');
+});
+
 test('#396: connect() that takes a newer snapshot keeps its revision when the read it starts fails', async (t) => {
   const r = rig(t);
   await boot(r, 1, D0);
