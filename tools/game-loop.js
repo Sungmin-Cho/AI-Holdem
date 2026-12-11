@@ -32,10 +32,11 @@ import {
   serverProcessStartTime,
   readOwnedLock,
   releaseOwnedLock,
+  validOwnedIdentity,
   verifyOwnedLock,
   writeJsonAtomic,
 } from '../engine/state.js';
-import { terminateWin32ProcessStartedAt } from '../engine/process-identity.js';
+import { terminateWin32ProcessStartedAt, win32OwnedFileTime } from '../engine/process-identity.js';
 import { createListenerOwnedBy } from './listener-ownership.js';
 import { createRelayAccess } from './relay-access.js';
 import { createRelayRootOwner, writeRelayJsonAtomic } from '../server/action-receipts.js';
@@ -148,7 +149,7 @@ import {
   resolveCurrentSession,
 } from '../engine/session-catalog.js';
 import { projectNotices } from './notice-projection.js';
-import { failureDiagnostic, projectDiagnosticCode } from './diagnostic-codes.js';
+import { SERVER_IDENTITY_CHANGE_TOKENS, failureDiagnostic, projectDiagnosticCode } from './diagnostic-codes.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -319,6 +320,68 @@ function serverIdentityUnavailable(site, message, pid = null) {
   const extra = { site, ...(pid === null ? {} : { pidAfter: processAlive(pid) ? 'alive' : 'gone' }) };
   recordDiagnosticEvent('server-identity-unavailable', extra);
   return codedError('SERVER_IDENTITY_UNAVAILABLE', message, extra);
+}
+
+// #395: the kind of a start time ('none' for no value, 'invalid' for one that is not an owned identity).
+function startKindOf(value) {
+  if (value === undefined || value === null) return 'none';
+  return validOwnedIdentity(value) ? value.slice(0, value.indexOf(':')) : 'invalid';
+}
+
+// #395: the closed tokens of what one SERVER_IDENTITY_CHANGED check compared (see SERVER_IDENTITY_CHANGED_SITES),
+// built only from the values that check itself used: `changed`, the first comparison that failed; `start`,
+// the start time it compared against (`recorded`) and the one it read (`observed`: no such key when it read
+// none, null when its reader returned null); `goneBy`, why the relay had been found gone. Never a pid, a start
+// time or a token.
+export function serverIdentityChangeFields({ changed, start, goneBy } = {}) {
+  const fields = {};
+  if (SERVER_IDENTITY_CHANGE_TOKENS.changed.includes(changed)) fields.changed = changed;
+  if (SERVER_IDENTITY_CHANGE_TOKENS.goneBy.includes(goneBy)) fields.goneBy = goneBy;
+  if (!start) return fields;
+  const { recorded, observed } = start;
+  fields.recordedStart = startKindOf(recorded);
+  if (!Object.hasOwn(start, 'observed')) fields.observedStart = 'not-read';
+  else if (observed === null) fields.observedStart = 'unreadable';
+  else if (!validOwnedIdentity(observed)) fields.observedStart = 'invalid';
+  else if (startKindOf(observed) !== fields.recordedStart) fields.observedStart = 'other-kind';
+  else fields.observedStart = observed === recorded ? 'same' : 'other';
+  if (fields.observedStart === 'other' && fields.recordedStart === 'win32-v1') {
+    // FILETIME ticks (100 ns): 1 ms is 10^4 of them, 1 s 10^7. Exact wire only, or no gap.
+    const a = win32OwnedFileTime(recorded);
+    const b = win32OwnedFileTime(observed);
+    if (a !== null && b !== null) {
+      const gap = a > b ? a - b : b - a;
+      fields.startGap = gap < 10_000n ? 'under-1ms' : gap < 10_000_000n ? 'under-1s' : 'at-least-1s';
+    }
+  }
+  return fields;
+}
+
+// #395: the first of a lock's pid, port and session token (`token`, by default the expected lock's) that differs
+// from `expected`, in the order the checks compare them — 'absent' for no lock — or null.
+export function serverLockChangeOf(expected, current, token = expected.sessionToken) {
+  if (!current) return 'absent';
+  if (current.serverPid !== expected.serverPid) return 'pid';
+  if (current.port !== expected.port) return 'port';
+  if (current.sessionToken !== token) return 'token';
+  return null;
+}
+
+// #395: every SERVER_IDENTITY_CHANGED names its check (a closed site) and what that check compared. Where the
+// start time it read was unreadable, it also says whether `pid` still answered a signal-0 probe just after —
+// at best: a probe that throws leaves that field out. The same checked fields go on the error and into the
+// diagnostic event; a projection that fails leaves the site alone, and the error is thrown either way.
+function serverIdentityChanged(site, message, compared = {}, pid = null) {
+  let fields = { site };
+  try {
+    fields = { ...serverIdentityChangeFields(compared), site };
+    if (fields.observedStart === 'unreadable' && pid !== null) {
+      try { fields.pidAfter = processAlive(pid) ? 'alive' : 'gone'; } catch { /* best effort */ }
+    }
+  } catch { fields = { site }; }
+  const diagnostic = failureDiagnostic({ ...fields, code: 'SERVER_IDENTITY_CHANGED' }) ?? {};
+  recordDiagnosticEvent('server-identity-changed', diagnostic);
+  return codedError('SERVER_IDENTITY_CHANGED', message, diagnostic);
 }
 
 // #274: what the publisher said about a relay refusal, re-validated (a child's stdout is not
@@ -847,6 +910,14 @@ function isoNow(now) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// #392: waits for `exit` or `ms`, whichever comes first, and clears the timer either way, so a child that has
+// exited holds no timer for the rest of the wait.
+function exitWithin(exit, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+  return Promise.race([exit, timeout]).finally(() => clearTimeout(timer));
 }
 
 function sha256Text(value) {
@@ -2185,12 +2256,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   const assertSameForceServer = async (expected) => {
     const current = readServerLock();
-    if (
-      current?.serverPid !== expected.serverPid
-      || current.port !== expected.port
-      || current.sessionToken !== expected.sessionToken
-    ) {
-      throw codedError('SERVER_IDENTITY_CHANGED', '정지 대상 server lock이 바뀌어 시그널을 보내지 않습니다.');
+    const changed = serverLockChangeOf(expected, current);
+    if (changed) {
+      throw serverIdentityChanged('force-lock-before-signal', '정지 대상 server lock이 바뀌어 시그널을 보내지 않습니다.', { changed });
     }
     if (!identityStillAlive(expected.serverPid, expected.startTime)) {
       throw codedError('SERVER_IDENTITY_MISMATCH', '정지 대상 server pid가 재사용되어 시그널을 보내지 않습니다.');
@@ -2200,12 +2268,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   const signalSameForceServer = (expected, signal) => {
     const current = readServerLock();
-    if (
-      current?.serverPid !== expected.serverPid
-      || current.port !== expected.port
-      || current.sessionToken !== expected.sessionToken
-    ) {
-      throw codedError('SERVER_IDENTITY_CHANGED', '시그널 직전 server lock이 바뀌었습니다.');
+    const changed = serverLockChangeOf(expected, current);
+    if (changed) {
+      throw serverIdentityChanged('force-lock-at-signal', '시그널 직전 server lock이 바뀌었습니다.', { changed });
     }
     if (recordedTerminates(expected)) return terminateRecorded(expected.serverPid, expected.startTime, SERVER_TERMINATE_CODES);
     // listener/token 검증은 await를 포함하므로, 그 뒤 신호 직전에
@@ -2218,7 +2283,17 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   // #265 B: a lock's pid is its recorded relay unless a start time fixed at creation proves
   // the pid reused (`relayMayBeAlive`); then the lock is stale and no signal goes to that pid.
-  const recordedRelayAlive = (lock) => relayMayBeAlive(lock, { alive: processAlive, startTimeOf: serverStartTimeOf });
+  // #395: the same verdict with what it sampled — whether the pid answered (`alive`) and, if it read one, the
+  // start time it read (`read`, with `observed`) — so a check that fails on it reports what it saw.
+  const recordedRelayCheck = (lock) => {
+    const seen = { read: false };
+    const mayBeAlive = relayMayBeAlive(lock, {
+      alive: (pid) => (seen.alive = processAlive(pid)),
+      startTimeOf: (pid) => { seen.read = true; return (seen.observed = serverStartTimeOf(pid)); },
+    });
+    return { mayBeAlive, ...seen };
+  };
+  const recordedRelayAlive = (lock) => recordedRelayCheck(lock).mayBeAlive;
   // The start time of a recorded relay, or null once the pid stops answering (it is gone). `unknown`
   // means it still answered with no readable start time when the re-check ran out.
   // A stop or an expired finalization deadline ends it before every read (a Windows read is a
@@ -2238,12 +2313,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   };
   const removeStoppedForceServerLock = (expected, pin) => {
     const current = assertPinnedServerLock(pin);
-    if (
-      current.serverPid !== expected.serverPid
-      || current.port !== expected.port
-      || current.sessionToken !== expected.sessionToken
-    ) {
-      throw codedError('SERVER_IDENTITY_CHANGED', '종료 확인 후 server lock이 바뀌었습니다.');
+    const changed = serverLockChangeOf(expected, current);
+    if (changed) {
+      throw serverIdentityChanged('force-lock-after-stop-replaced', '종료 확인 후 server lock이 바뀌었습니다.', { changed });
     }
     if (recordedRelayAlive(current)) {
       if (expected.startTime !== undefined) {
@@ -2328,35 +2400,42 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         if (existing.sessionToken !== sessionToken || (existing.controlProtocolVersion ?? null) !== (managed ? 1 : null)) {
           throw codedError('SERVER_LOCK_MISMATCH', '기존 server lock의 sessionToken이 현재 게임과 다릅니다.');
         }
-        const recorded = recordedRelayAlive(existing)
+        const first = recordedRelayCheck(existing);
+        // #395: why this relay was found gone, reported if the re-check before its lock is retired fails.
+        let goneBy = first.mayBeAlive ? null : first.alive ? 'reused' : 'not-alive';
+        const recorded = first.mayBeAlive
           ? await recordedRelayStartTime(existing.serverPid, { recovery, stopAware })
           : { gone: true };
         if (recorded.unknown) {
           throw serverIdentityUnavailable('reuse-start-time', '재사용 서버 startTime을 확인할 수 없습니다.', existing.serverPid);
         }
+        goneBy ??= recorded.gone ? 'unreadable-then-gone' : null;
         if (!recorded.gone) {
           const { startTime } = recorded;
           await assertServerBinding(existing, { stopAware });
           if (stopAware) assertNotStopping();
           const confirmed = assertPinnedServerLock(pin);
-          if (
-            confirmed.serverPid !== existing.serverPid
-            || confirmed.port !== existing.port
-            || confirmed.sessionToken !== sessionToken
-            || serverStartTimeOf(existing.serverPid) !== startTime
-          ) {
-            throw codedError('SERVER_IDENTITY_CHANGED', '재사용 서버 identity가 adoption 중 바뀌었습니다.');
+          const lockChanged = serverLockChangeOf(existing, confirmed, sessionToken);
+          const confirmedStart = lockChanged ? undefined : serverStartTimeOf(existing.serverPid);
+          if (lockChanged || confirmedStart !== startTime) {
+            throw serverIdentityChanged('adopt-lock-confirm', '재사용 서버 identity가 adoption 중 바뀌었습니다.', lockChanged
+              ? { changed: lockChanged }
+              : { changed: 'start', start: { recorded: startTime, observed: confirmedStart } }, existing.serverPid);
           }
           const snapshot = await assertServerBinding(confirmed, { stopAware });
           if (stopAware) assertNotStopping();
-          if (serverStartTimeOf(existing.serverPid) !== startTime) {
-            throw codedError('SERVER_IDENTITY_CHANGED', '재사용 서버 identity가 binding 재검증 뒤 바뀌었습니다.');
+          const boundStart = serverStartTimeOf(existing.serverPid);
+          if (boundStart !== startTime) {
+            throw serverIdentityChanged('adopt-after-binding', '재사용 서버 identity가 binding 재검증 뒤 바뀌었습니다.',
+              { start: { recorded: startTime, observed: boundStart } }, existing.serverPid);
           }
           const compatible = study || managed ? await matchesStoreRelay(confirmed, snapshot, study, { stopAware }) : true;
           if (study || managed) {
             assertPinnedServerLock(pin);
-            if (serverStartTimeOf(existing.serverPid) !== startTime) {
-              throw codedError('SERVER_IDENTITY_CHANGED', 'store relay identity가 capability 검증 중 바뀌었습니다.');
+            const capableStart = serverStartTimeOf(existing.serverPid);
+            if (capableStart !== startTime) {
+              throw serverIdentityChanged('adopt-after-capability', 'store relay identity가 capability 검증 중 바뀌었습니다.',
+                { start: { recorded: startTime, observed: capableStart } }, existing.serverPid);
             }
           }
           serverChild = serverChild?.pid === existing.serverPid ? serverChild : null;
@@ -2369,14 +2448,19 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
           // Ownership/authentication is already proved. Retire only this pinned
           // relay when it lacks receipts or the current service capability URL.
           await stopServer({ boundToFinalizationDeadline: recovery });
+          // The stop of this incompatible relay returned (it may have exited before it was signalled).
+          goneBy = 'stopped';
           if (recovery) d9Checkpoint('after-incompatible-relay-stop');
           else if (stopAware) assertNotStopping();
           log('server-capability-replaced', { pid: existing.serverPid });
         }
 
         const confirmed = assertPinnedServerLock(pin);
-        if (recordedRelayAlive(confirmed)) {
-          throw codedError('SERVER_IDENTITY_CHANGED', '죽은 server pid가 확인 중 다시 살아났습니다.');
+        const second = recordedRelayCheck(confirmed);
+        if (second.mayBeAlive) {
+          throw serverIdentityChanged('retire-relay-alive', '죽은 server pid가 확인 중 다시 살아났습니다.',
+            { goneBy, start: { recorded: confirmed.serverStartTime, ...(second.read ? { observed: second.observed } : {}) } },
+            confirmed.serverPid);
         }
         if (recovery) d9Checkpoint('before-retire-existing');
         else if (stopAware) assertNotStopping();
@@ -2436,11 +2520,12 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
           if (startTime === null) {
             throw serverIdentityUnavailable('startup-start-time', '새 server child startTime을 확인할 수 없습니다.', lock.serverPid);
           }
-          if (
-            serverIdentity?.pid !== lock.serverPid
-            || serverIdentity.startTime !== startTime
-          ) {
-            throw codedError('SERVER_IDENTITY_CHANGED', '새 server child identity가 startup 중 바뀌었습니다.');
+          const pidChanged = serverIdentity?.pid !== lock.serverPid;
+          if (pidChanged || serverIdentity.startTime !== startTime) {
+            throw serverIdentityChanged('startup-start-time-changed', '새 server child identity가 startup 중 바뀌었습니다.',
+              pidChanged
+                ? { changed: 'pid' }
+                : { changed: 'start', start: { recorded: serverIdentity.startTime, observed: startTime } }, lock.serverPid);
           }
           // Keep a fresh inode/bytes pin across listener, token and study URL
           // checks, then revalidate both the child and the pinned lock.
@@ -2458,16 +2543,25 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
           }
           if (stopAware) assertNotStopping();
           const confirmed = assertPinnedServerLock(pin);
-          if (child.exitCode !== null || child.signalCode !== null || serverStartTimeOf(child.pid) !== spawnedStartTime) {
-            throw codedError('SERVER_IDENTITY_CHANGED', '새 server child identity가 binding 뒤 바뀌었습니다.');
+          const childExited = child.exitCode !== null || child.signalCode !== null;
+          const boundStart = childExited ? undefined : serverStartTimeOf(child.pid);
+          if (childExited || boundStart !== spawnedStartTime) {
+            throw serverIdentityChanged('startup-after-binding', '새 server child identity가 binding 뒤 바뀌었습니다.', childExited
+              ? { changed: 'exited' }
+              : { changed: 'start', start: { recorded: spawnedStartTime, observed: boundStart } }, child.pid);
           }
           closeServerLockPin(pin);
           pin = null;
           writeRelayJsonAtomic(startupRootOwner, 'lock.json', { ...confirmed, serverStartTime: spawnedStartTime });
           const merged = readServerLock();
-          if (merged?.serverStartTime !== spawnedStartTime || merged.serverPid !== child.pid
-            || merged.port !== confirmed.port || merged.sessionToken !== sessionToken) {
-            throw codedError('SERVER_IDENTITY_CHANGED', 'serverStartTime 병합이 서버 lock을 바꾸었습니다.');
+          const mergeChanged = !merged ? 'absent'
+            : merged.serverStartTime !== spawnedStartTime ? 'start'
+              : merged.serverPid !== child.pid ? 'pid'
+                : merged.port !== confirmed.port ? 'port'
+                  : merged.sessionToken !== sessionToken ? 'token'
+                    : null;
+          if (mergeChanged) {
+            throw serverIdentityChanged('startup-lock-merge', 'serverStartTime 병합이 서버 lock을 바꾸었습니다.', { changed: mergeChanged });
           }
           serverBindingVerified = { pid: child.pid, startTime: spawnedStartTime, port: merged.port, sessionToken };
           return merged.port;
@@ -2482,6 +2576,17 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     }
   };
 
+  // #192 I1/sJ4: what a coach-capable adapter (`oneshotStart`) declares about its disposal — 'none' (not coach-capable),
+  // 'no-dispose', 'undeclared' (a `dispose` without `disposeConfirmsChildren === true`) or 'confirmed'. #395: a
+  // disposal may leave the adapter unreadable; a declaration that cannot be read is 'undeclared', so the stop goes on
+  // to end the other children (and record its failures) and the closure receipt is not written.
+  const adapterClosureOf = (adapter) => {
+    try {
+      if (typeof adapter.oneshotStart !== 'function') return 'none';
+      if (typeof adapter.dispose !== 'function') return 'no-dispose';
+      return adapter.disposeConfirmsChildren === true ? 'confirmed' : 'undeclared';
+    } catch { return 'undeclared'; }
+  };
   const startAdapterDisposal = (adapter) => {
     if (!adapter || adapterDisposals.has(adapter)) return adapterDisposals.get(adapter) ?? Promise.resolve();
     let disposal;
@@ -2834,17 +2939,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         resolve();
       }));
       signalDirectChild('SIGTERM');
-      await Promise.race([
-        exit,
-        sleep(boundToFinalizationDeadline ? assertAndBoundFinalizationMs(1_000) : 1_000),
-      ]);
+      await exitWithin(exit, boundToFinalizationDeadline ? assertAndBoundFinalizationMs(1_000) : 1_000);
       if (!exited && child.exitCode === null && child.signalCode === null) {
         if (boundToFinalizationDeadline) assertFinalizationDeadline();
         signalDirectChild('SIGKILL');
-        await Promise.race([
-          exit,
-          sleep(boundToFinalizationDeadline ? assertAndBoundFinalizationMs(1_000) : 1_000),
-        ]);
+        await exitWithin(exit, boundToFinalizationDeadline ? assertAndBoundFinalizationMs(1_000) : 1_000);
       }
       if (!exited && child.exitCode === null && child.signalCode === null) {
         throw codedError('SERVER_STOP_UNCONFIRMED', '직접 server child 종료를 확인하지 못했습니다.');
@@ -3605,7 +3704,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
         if (recordedRelayAlive(expected)) {
           if (expected.serverPid !== serverPid) {
-            throw codedError('SERVER_IDENTITY_CHANGED', '게시 복구 중 검증하지 못한 server lock 소유자가 살아 있습니다.');
+            throw serverIdentityChanged('publish-recovery-owner', '게시 복구 중 검증하지 못한 server lock 소유자가 살아 있습니다.',
+              { changed: serverPid === null || serverPid === undefined ? 'loop-none' : 'pid' });
           }
           assertPinnedServerLock(pin);
           await stopServer({ boundToFinalizationDeadline: true });
@@ -7679,10 +7779,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     try {
       fs.unlinkSync(sessionsPath);
     } catch (error) {
-      if (error.code !== 'ENOENT') {
-        persistCleanupFailure(error);
-        throw error;
-      }
+      if (error.code !== 'ENOENT') throw recordedStopFailure(error);
     }
     playerSessions = null;
     restoredPlayerSessions.clear();
@@ -8140,7 +8237,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       lock=assertPinnedServerLock(pin);
     } catch(error){if(drain)throw error;return {...current,waitError:error.code??'WAIT_FAILED'};} finally {closeServerLockPin(pin);}
     if (!lock || lock.sessionToken !== readLoopState()?.sessionToken || lock.serverPid !== serverPid) throw serverIdentityUnavailable('wait-relay-lock', 'relay identity unavailable');
-    if(pauseRequested&&!drain)return {...current,controlInterrupted:true};
+    // #392: a pause or a stop that came while the relay was checked (no controller to abort yet) ends the wait here,
+    // before its long poll, as one during the long poll does (its controller's abort). A drain is not interrupted.
+    if((pauseRequested||stopRequested)&&!drain)return {...current,controlInterrupted:true};
     const controller = new AbortController();
     if (!drain) waitController = controller;
     const timeoutMs = Number(opts.actionTimeoutMs) || 0;
@@ -8441,7 +8540,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       exited = true;
       resolve();
     }));
-    await Promise.race([exit, sleep(timeoutMs)]);
+    await exitWithin(exit, timeoutMs);
     return exited || child.exitCode !== null || child.signalCode !== null;
   };
 
@@ -8502,7 +8601,184 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     lastRunFailure = { code, ...rejectionFieldsOf(error) };
   };
 
-  const persistCleanupFailure = (error) => {
+  // #395: one read of a field of a failure a stop collected — an adapter's or the JEV runtime's error, which need not
+  // be an Error at all. A read that throws is a field that is absent.
+  const stopFailureField = (error, name) => {
+    try { return error?.[name]; } catch { return undefined; }
+  };
+  // The readings below take a field the way the code that later reads it takes it, each value read once, so the error a
+  // stop throws answers every later read with the same plain value.
+  const isObjectValue = (value) => value !== null && typeof value === 'object';
+  const definedEntries = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
+  // The JSON value of `value` written under `key` — its `toJSON` gets that key, as when the object holding it is
+  // written — or undefined when nothing is written there. Throws when it cannot be written.
+  const jsonEntry = (key, value) => {
+    const written = JSON.parse(JSON.stringify({ [key]: value }));
+    return Object.hasOwn(written, key) ? written[key] : undefined;
+  };
+  // `source`'s own enumerable entries, each read once (an entry in `known` was read already) and kept as its JSON
+  // value; an entry that cannot be read or written is left out. As an array (`array`), an entry JSON writes as null
+  // is kept as null and the length is kept. Throws only when the entries cannot be listed.
+  const jsonEntries = (source, { known = {}, array = false } = {}) => {
+    const keys = Object.keys(source);
+    const out = array ? [] : {};
+    for (const key of keys) {
+      let value;
+      try { value = jsonEntry(key, Object.hasOwn(known, key) ? known[key] : source[key]); } catch { continue; }
+      if (value === undefined && !array) continue;
+      // Defined, not assigned: an own `__proto__` entry stays an entry.
+      Object.defineProperty(out, key, { value: value === undefined ? null : value, enumerable: true, writable: true, configurable: true });
+    }
+    if (array) {
+      try {
+        const { length } = source;
+        if (Number.isSafeInteger(length) && length > out.length) out.length = length;
+      } catch { /* the entries that were read */ }
+    }
+    return out;
+  };
+  // A failure's `details`: what loop-state records of them (`recorded`: their JSON value, through their own `toJSON`,
+  // read entry by entry so that an entry that cannot be read or written is the only thing left out; details that
+  // cannot be read are none) and, `withTuple`, the refusal tuple the rejection readers take from them by name
+  // (`tuple`). Each property is read once: a tuple entry that is also an entry is recorded as it was read. Their own
+  // `toJSON` runs before the tuple is read, as loop-state wrote them before a run's failure record read them.
+  const detailsReadingOf = (value, withTuple) => {
+    let tuple = null;
+    const readTuple = () => {
+      tuple ??= { httpStatus: stopFailureField(value, 'httpStatus'), serverCode: stopFailureField(value, 'serverCode') };
+      return tuple;
+    };
+    let recorded;
+    try {
+      if (!isObjectValue(value)) {
+        recorded = jsonEntry('details', value);
+      } else {
+        const toJSON = value.toJSON;
+        if (typeof toJSON === 'function') {
+          const own = toJSON.call(value, 'details');
+          recorded = isObjectValue(own) ? jsonEntries(own, { array: Array.isArray(own) }) : jsonEntry('details', own);
+        } else {
+          recorded = jsonEntries(value, { known: withTuple ? readTuple() : {}, array: Array.isArray(value) });
+        }
+      }
+    } catch { recorded = undefined; }
+    return { recorded, tuple: withTuple ? readTuple() : null };
+  };
+  // A failure's `details` as a JEV loop spreads them into its own: each own enumerable entry, read once, kept as its
+  // JSON value. Details that cannot be listed spread nothing.
+  const spreadDetails = (value) => {
+    if (value === null || value === undefined) return {};
+    try { return jsonEntries(value); } catch { return {}; }
+  };
+  // A refusal tuple as the rejection readers take it (`publish-contract.js`, the session manager's `closedTuple`): an
+  // object's `httpStatus` and `serverCode`; any other value is no tuple.
+  const tupleReading = (value) => (isObjectValue(value)
+    ? definedEntries({ httpStatus: stopFailureField(value, 'httpStatus'), serverCode: stopFailureField(value, 'serverCode') })
+    : undefined);
+  // A failure's `errorDetail` as the session manager takes it (`publicDetail`): an object's `run`, `cleanup` and two
+  // refusal tuples. A value it takes as no detail (an array, or a value that is not an object) is kept as `false`,
+  // which it also takes as no detail; a missing or unreadable one is none, so the manager falls back as it does.
+  const errorDetailReading = (value) => {
+    if (value === null || value === undefined) return undefined;
+    try {
+      if (!isObjectValue(value) || Array.isArray(value)) return false;
+      return definedEntries({
+        run: stopFailureField(value, 'run'),
+        cleanup: stopFailureField(value, 'cleanup'),
+        rejection: tupleReading(stopFailureField(value, 'rejection')),
+        recheckRejection: tupleReading(stopFailureField(value, 'recheckRejection')),
+      });
+    } catch { return undefined; }
+  };
+  // A field the session manager or a halt takes only the `code` of (`cleanupFailure`, a deadline's `cause`): present,
+  // with its `code`.
+  const codeReading = (value) => (value === null || value === undefined
+    ? undefined
+    : definedEntries({ code: stopFailureField(value, 'code') }));
+  // The refusal fields `rejectionFieldsOf` takes when a stop's failure becomes a run's failure (a stop inside `run`):
+  // the two attached tuples; the publisher's `envelope` — an object, or any value whose properties it reads (a
+  // function), kept as such since only an object envelope stands for the failure's own tuple — with its attached
+  // tuples and, for the codes whose own tuple is read, its status and code; and for those codes the failure's own
+  // status and code.
+  const OWN_TUPLE_CODES = new Set(['PUBLISH_REJECTED', 'REJECTION_AUDIT_FAILED']);
+  const refusalReading = (error, code) => {
+    const ownTuple = OWN_TUPLE_CODES.has(code);
+    const envelope = stopFailureField(error, 'envelope');
+    const envelopeFields = () => definedEntries({
+      rejection: tupleReading(stopFailureField(envelope, 'rejection')),
+      recheckRejection: tupleReading(stopFailureField(envelope, 'recheckRejection')),
+      ...(ownTuple ? { httpStatus: stopFailureField(envelope, 'httpStatus'), serverCode: stopFailureField(envelope, 'serverCode') } : {}),
+    });
+    return definedEntries({
+      rejection: tupleReading(stopFailureField(error, 'rejection')),
+      recheckRejection: tupleReading(stopFailureField(error, 'recheckRejection')),
+      envelope: isObjectValue(envelope) ? envelopeFields()
+        : typeof envelope === 'function' ? Object.assign(function envelopeReading() {}, envelopeFields()) : undefined,
+      ...(ownTuple ? { httpStatus: stopFailureField(error, 'httpStatus'), serverCode: stopFailureField(error, 'serverCode') } : {}),
+    });
+  };
+  // #395: the one reading of a failure that a stop throws as its own (any failure but a JEV loop's disposals, which
+  // its re-wrap reads): every field the repository reads from a stop's failure, each read once and the way its reader
+  // reads it. `record` is what loop-state records (`persistCleanupFailure`): the code, the message or else the failure
+  // as text, the details' JSON value when the failure has details, and the diagnostic — read, as before, before the
+  // details' own `toJSON` runs. `error` is what the stop throws: a failure that is not an object (and not null or
+  // undefined) as it is, since it has no field to read twice; otherwise an Error with the failure's own code and
+  // message (each absent when the failure has none, as before) and the fields its later readers take — the details
+  // (for `PENDING_ANNOTATION_BLOCKED`, the tuple the rejection readers take from them, in a value of their shape),
+  // `errorDetail`, `cleanupFailure`, an existing `runError`, a deadline's `cause`, and for an object failure the
+  // refusal fields (`rejectionFieldsOf` takes none from any other value) — so every reader answers as it did on the
+  // failure itself.
+  const stopFailureReadingOf = (failure) => {
+    const code = stopFailureField(failure, 'code');
+    const message = stopFailureField(failure, 'message');
+    let recordMessage;
+    try { recordMessage = message ?? String(failure); } catch { recordMessage = 'Cleanup failed'; }
+    const rawDetails = stopFailureField(failure, 'details');
+    const diagnostic = failureDiagnostic(failure, code ?? 'ERROR') ?? {};
+    const tupleInDetails = code === 'PENDING_ANNOTATION_BLOCKED'
+      && (isObjectValue(rawDetails) || typeof rawDetails === 'function');
+    const { recorded, tuple } = detailsReadingOf(rawDetails, tupleInDetails);
+    const recordsDetails = Boolean(rawDetails) && recorded !== undefined;
+    const record = { code, message: recordMessage, ...(recordsDetails ? { details: recorded } : {}), diagnostic };
+    if (thrownAsItIs(failure)) return { record, error: failure };
+    let details;
+    if (tupleInDetails) {
+      details = Object.assign(typeof rawDetails === 'function' ? function details() {} : {},
+        isObjectValue(recorded) ? recorded : {}, { httpStatus: tuple.httpStatus, serverCode: tuple.serverCode });
+    } else if (recordsDetails) {
+      details = recorded;
+    }
+    const fields = {
+      ...(code !== undefined ? { code } : {}),
+      ...diagnostic,
+      ...definedEntries({
+        details,
+        errorDetail: errorDetailReading(stopFailureField(failure, 'errorDetail')),
+        cleanupFailure: codeReading(stopFailureField(failure, 'cleanupFailure')),
+        runError: stopFailureField(failure, 'runError'),
+        cause: code === 'FINALIZATION_DEADLINE_EXCEEDED' ? codeReading(stopFailureField(failure, 'cause')) : undefined,
+      }),
+      ...(isObjectValue(failure) ? refusalReading(failure, code) : {}),
+    };
+    const error = Object.defineProperty(Object.assign(new Error(), fields), 'message', { value: message, writable: true, configurable: true });
+    return { record, error };
+  };
+  // A failure a stop throws as it always did: one that is not an object (and not null or undefined) has no field to
+  // read twice.
+  const thrownAsItIs = (failure) => failure !== null && failure !== undefined && typeof failure !== 'object' && typeof failure !== 'function';
+  // Its message as a string: its own, else `fallback`, else the failure itself as text (what loop-state recorded for
+  // a failure without a message).
+  const stopFailureMessage = (error, fallback) => {
+    const message = stopFailureField(error, 'message');
+    try {
+      if (message !== undefined && message !== null) return String(message);
+      return fallback ?? String(error);
+    } catch { return fallback ?? 'Cleanup failed'; }
+  };
+
+  // `record` is a failure's reading (`stopFailureReadingOf`, or the JEV re-wrap's): its code, message, recorded details
+  // and diagnostic.
+  const persistCleanupFailure = (record) => {
     if (!lifecycleStarted) return null;
     // #192 L2: re-validate lock ownership before writing a cleanupError, exactly like the
     // success path does before its own final writeLoopState (design memo §11) — a stale
@@ -8519,11 +8795,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       logLoopLockLostOnStop();
     }
     const cleanupError = {
-      code: error.code ?? 'ERROR',
-      message: error.message ?? String(error),
-      ...(error.details ? { details: error.details } : {}),
-      // #319 F5: the closed site of a SERVER_IDENTITY_UNAVAILABLE.
-      ...(failureDiagnostic(error) ?? {}),
+      code: record.code ?? 'ERROR',
+      message: record.message,
+      ...(Object.hasOwn(record, 'details') ? { details: record.details } : {}),
+      // #319 F5: the closed site of a SERVER_IDENTITY_UNAVAILABLE (#395: and of a SERVER_IDENTITY_CHANGED).
+      ...record.diagnostic,
       // #273: the failure that ended the run, beside the cleanup failure that followed it.
       ...(lastRunFailure ? { runError: lastRunFailure } : {}),
     };
@@ -8545,6 +8821,13 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       });
     } catch { /* 원래 cleanup failure와 lock ownership을 보존한다 */ }
     return null;
+  };
+  // #395: records a failure of the stop (or of the cleanup that ends a game) and returns what to throw for it: the one
+  // reading that was recorded.
+  const recordedStopFailure = (failure) => {
+    const { record, error } = stopFailureReadingOf(failure);
+    persistCleanupFailure(record);
+    return error;
   };
 
   const requestStop = ({ finalStatePatch = null } = {}) => {
@@ -8610,15 +8893,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       // `disposeConfirmsChildren === true`. Snapshot both checks now, before `adapters.clear()`
       // below empties the set, so a coach-runtime-closure receipt is only ever written when
       // every such adapter's disposal was truly confirmed.
-      const coachCapableAdapters = [...adapters].filter((adapter) => (
-        adapter && typeof adapter.oneshotStart === 'function'
-      ));
-      const hasCoachAdapterWithoutDispose = coachCapableAdapters.some((adapter) => (
-        typeof adapter.dispose !== 'function'
-      ));
-      const hasCoachAdapterWithUndeclaredConfirmation = coachCapableAdapters.some((adapter) => (
-        typeof adapter.dispose === 'function' && adapter.disposeConfirmsChildren !== true
-      ));
+      const closures = [...adapters].filter(Boolean).map(adapterClosureOf);
+      const hasCoachAdapterWithoutDispose = closures.includes('no-dispose');
+      const hasCoachAdapterWithUndeclaredConfirmation = closures.includes('undeclared');
       const undisposableCoachAdapter = hasCoachAdapterWithoutDispose || hasCoachAdapterWithUndeclaredConfirmation;
       const disposalResults = await Promise.allSettled([...adapterDisposals.values()]);
       const disposalFailure = disposalResults.find((result) => result.status === 'rejected');
@@ -8660,15 +8937,28 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         }
       }
       if (stopErrors.length) {
-        let stopError = stopErrors[0];
-        if (jevRuntime) stopError = Object.assign(codedError(stopError.code ?? 'ERROR', stopError.message ?? 'Cleanup failed'), {
-          // #319 F5: the closed site of a SERVER_IDENTITY_UNAVAILABLE survives this re-wrap.
-          ...(failureDiagnostic(stopError) ?? {}),
-          details: {...stopError.details, stopAttempt,
-            jevClosureOnly: stopErrors.length === 1 && stopError.code === 'JEV_REQUEST_CLOSE_UNCONFIRMED',
-            stopFailures: stopErrors.map(error => ({code:error.code ?? 'ERROR'}))},
-        });
-        throw persistCleanupFailure(stopError) ?? stopError;
+        // #395: the stop's failures are read here, once (a read that throws is a field that is absent), and what
+        // loop-state records and what this throws are that one reading, so a boundary after this one (the launcher,
+        // the session manager's headline, its cleanup detail and journal, a run's failure record) reads plain values
+        // that agree with the record. Any failure but a JEV loop's: `recordedStopFailure`. A JEV loop re-wraps its first
+        // failure as it always did, adding the attempt and the code of every failure to the details: its code is read
+        // once, then its message and diagnostic, then its details are spread.
+        const [first] = stopErrors;
+        if (!jevRuntime) throw recordedStopFailure(first);
+        const code = stopFailureField(first, 'code');
+        const stopCode = code ?? 'ERROR';
+        const message = stopFailureMessage(first, 'Cleanup failed');
+        // #319 F5: the closed site of a SERVER_IDENTITY_UNAVAILABLE survives this re-wrap.
+        const diagnostic = failureDiagnostic(first, stopCode) ?? {};
+        const details = { ...spreadDetails(stopFailureField(first, 'details')), stopAttempt,
+          jevClosureOnly: stopErrors.length === 1 && stopCode === 'JEV_REQUEST_CLOSE_UNCONFIRMED',
+          stopFailures: stopErrors.map((error, index) => ({ code: index === 0 ? stopCode : stopFailureField(error, 'code') ?? 'ERROR' })) };
+        persistCleanupFailure({ code: stopCode, message, details, diagnostic });
+        // A failure that is null or undefined, first or not, made this re-wrap fail before #395 with a TypeError that
+        // had no code (and recorded nothing). It is recorded now, and the stop still throws an error without a code, so
+        // a caller falls back as it did.
+        const codeless = stopErrors.some((error) => error === null || error === undefined);
+        throw Object.assign(new Error(message), { ...(codeless ? {} : { code: stopCode }), ...diagnostic, details });
       }
 
       // #192 L2: read again after the try/catch settles, to decide whether this attempt must
@@ -8754,7 +9044,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         // starting loop), and every later resume must still report that first cause.
         if (!lockLostOnStop) lastRunFailure = null;
       } catch (error) {
-        throw persistCleanupFailure(error) ?? error;
+        // #395: as for the failures above — the stop throws the one reading of this failure that it recorded.
+        throw recordedStopFailure(error);
       }
       if (lockLostOnStop) {
         // #192 L2: thrown *outside* the try/catch above so this never routes back through
