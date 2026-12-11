@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   GATE, RELAY_GATE, PRE_RUN, NAMED, SPREAD, SHARD_NAMES, SHARD_WARN_MINUTES, DEFAULT_FILE_TIMEOUT_MS, partition, shardFiles, runArgv, repoRootFrom, unnamedFiles, spreadShard, main,
 } from './helpers/ci-shards.mjs';
-import { linuxPartition, testInventory } from './helpers/ci-linux-partitions.mjs';
+import { LINUX_PARTITION_NAMES, linuxPartition, testInventory } from './helpers/ci-linux-partitions.mjs';
 
 const ROOT = repoRootFrom();
 const TEST_DIR = path.join(ROOT, 'test');
@@ -73,10 +73,10 @@ test('run argv includes concurrency 1 and the 45-minute file timeout', () => {
 test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery']));
   assert.deepEqual(NAMED.loop, ['game-loop.test.js']);
-  assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js']);
-  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js']);
-  assert.deepEqual(NAMED['study-a'], ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js']);
-  assert.deepEqual(NAMED['study-b'], ['study-service-recovery.test.js', 'room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js']);
+  assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js', 'game-loop-body-deadline.test.js']);
+  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js']);
+  assert.deepEqual(NAMED['study-a'], ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js', 'timed-levels-loop.test.js']);
+  assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js']);
   assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js']);
   assert.deepEqual(NAMED['learning-b'], ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js']);
 });
@@ -198,7 +198,7 @@ test('workflow runs every PRE_RUN file once per Linux partition job and once in 
   const files = fs.readdirSync(TEST_DIR).filter((file) => file.endsWith('.test.js'));
   for (const name of [GATE, ...RELAY_GATE]) {
     assert.equal(Object.values(partition(files)).flat().includes(name), false, `Windows shard lists ${name}`);
-    for (const partitionName of ['services', 'rest']) {
+    for (const partitionName of LINUX_PARTITION_NAMES) {
       assert.equal(linuxPartition(testInventory(TEST_DIR), partitionName).includes(name), false, `Linux ${partitionName} lists ${name}`);
     }
   }
