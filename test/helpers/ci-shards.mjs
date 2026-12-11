@@ -25,7 +25,8 @@ export const NAMED = {
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
   loop: ['game-loop.test.js'],
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js'],
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js'],
+  // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 at aa65a85; unnamed, it went to study-b, at 37.2 / 39.1 already the heaviest (recovery: 14.8 / 14.9). On Linux it moves from rest (job 30.5 / 29.2 min) to services (36.0 / 29.8, under the 40-minute target).
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'fold-resume-sweep-depth.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
