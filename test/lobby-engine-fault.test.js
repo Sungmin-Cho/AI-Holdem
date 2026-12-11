@@ -2357,8 +2357,8 @@ for (const [where, views] of [['the fold\'s decision', FREE_CHECK_VIEWS], ['the 
 //      not already send).
 //   P  the relay's answer to the poll's retry reaches the table. In a run with P the relay takes the retry
 //      when it arrives, as in every run, but its answer is held on the way until P; in a run without P
-//      it arrives before the next event. (After some evaluation: the poll presses the retry. A run whose
-//      P comes before any retry was sent repeats the same run without P, and is skipped.)
+//      it arrives before the next event. (After some evaluation: the poll presses the retry. A P that comes
+//      before any retry was sent lets nothing through, and the run goes on to every final check.)
 // A run is one order of these, cut into the stretches between the poll's evaluations. The first stretch
 // runs before the poll starts, and holds G: the manager reports playing after the gate opens, and the
 // journey starts its poll only then; reads before G see `paused: true`. Before each
@@ -2444,7 +2444,6 @@ function* appOrders(path) {
     }
   }
 }
-class RepeatedRun extends Error {}
 async function runAppOrder(path, stretches) {
   let spread = 0;
   for (const letter of stretches.join('|')) spread = (spread * 31 + letter.charCodeAt(0)) % 9973;
@@ -2471,9 +2470,9 @@ async function runAppOrder(path, stretches) {
     T: () => { relay.waiting = true; if (relay.receiptPhase === 'accepted') relay.receiptPhase = 'delivered'; },
     N: () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); },
     D: () => app.broadcast(1),
-    // A P before any retry was sent, or after the held answer was let through late: this run repeats
-    // another from here on.
-    P: async () => { if (!await releaseAnswers(app, relay)) throw new RepeatedRun(); },
+    // A P before any retry was sent, or after the held answer was let through late, lets nothing through:
+    // the run goes on as the same run without P from here, and meets every final check (#396).
+    P: () => releaseAnswers(app, relay),
   };
   relay.holdAnswers = stretches.some((stretch) => stretch.includes('P'));
   // By the same spread, a third of the orders leave the typed note alone, a third have the player add to
@@ -2513,16 +2512,14 @@ for (const [where, views] of [['', JOURNEY_VIEWS], [', a free check on the fold\
   ...RAISE_SETS.map(([where, views]) => [`, ${where}`, views])]) {
   for (const path of [1, 3]) {
     test(`#383 app orders (path ${path}${where}): every order of the events after resume, through app.js and its event stream, opens the next decision and only it`, { timeout: 60000 }, (t) => withViews(views, async () => {
-      let runs = 0, repeated = 0;
+      let runs = 0;
       const failures = [];
       for (const stretches of appOrders(path)) {
         runs += 1;
         const label = stretches.map((stretch) => stretch.join('')).join(' E ');
-        try { await runAppOrder(path, stretches); } catch (error) {
-          if (error instanceof RepeatedRun) repeated += 1; else failures.push(`${label}: ${String(error?.message).split('\n')[0]}`);
-        }
+        try { await runAppOrder(path, stretches); } catch (error) { failures.push(`${label}: ${String(error?.message).split('\n')[0]}`); }
       }
-      t.diagnostic(`path ${path}: ${runs} runs (${repeated} skipped as repeats), ${failures.length} failures`);
+      t.diagnostic(`path ${path}: ${runs} runs, ${failures.length} failures`);
       assert.deepEqual(failures.slice(0, 5), [], `path ${path}: ${failures.length} of ${runs} runs failed`);
     }));
   }
