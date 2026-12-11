@@ -17,8 +17,11 @@
 //      handed an older snapshot;
 //   2. reconcile() joins a read only while that read's answer can still be applied: a read a disconnect()
 //      (or a cancellation proof) made stale changes nothing when it ends, so a new call starts a new read.
-// And connect() joining a read that is still current paints nothing: app.js paints onopen's snapshot only
-// once a read applies it (onSnapshot), so the decision shown, its view and its notice change together.
+// And a third, of what the table shows: app.js paints the view a read applies (onSnapshot) and every
+// stream view it renders (then observe(), whatever the view's revision), never onopen's snapshot, and
+// its dock sends the controller's decision. So:
+//   3. input and the retry are open only on the decision the table shows, and a notice stays while the
+//      table shows the decision it was set on and goes when it shows another.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -36,6 +39,7 @@ const TIMEOUT_MS = 8000;
 
 const D0 = 'd-1-preflop-1';
 const D1 = 'd-1-flop-2';
+const D2 = 'd-1-turn-3';
 const legalFor = (decisionId) => ({ decisionId, potTotal: 150, callAmount: 50, minRaiseTo: 100, maxRaiseTo: 1000, canRaise: true });
 const viewOf = (decisionId) => ({ legal: decisionId ? legalFor(decisionId) : null, gameOver: false });
 const snap = (revision, decisionId) => ({ revision, view: viewOf(decisionId) });
@@ -51,9 +55,9 @@ function deferred() {
 }
 
 // The controller with hand-settled reads and POSTs, wired as app.js wires it (initializeController).
-function rig(t, { values = new Map() } = {}) {
+function rig(t, { values = new Map(), broken = { reads: false } } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: (key) => values.delete(key) };
+  const storage = { getItem: (key) => { if (broken.reads) throw new Error('SecurityError'); return values.get(key) ?? null; }, setItem: (key, value) => values.set(key, String(value)), removeItem: (key) => values.delete(key) };
   const reads = [];
   const posts = [];
   const emitted = [];
@@ -222,13 +226,14 @@ test('#396: a poll while the reconnect\'s read is pending joins it, also after t
   assert.equal(r.applied.length, 2);
 });
 
-// The other half of observation 2. app.js paints onopen's snapshot only once a read applies it
-// (onSnapshot): until then the table shows the decision it had, and its dock sends the controller's
-// decision (app.js sendAction passes no decision id). So when connect() takes a snapshot of another
-// decision, input shuts at once — the controller is reconciling, whether it starts a read or joins one —
-// and stays shut until a view of that decision is applied; the notice of the decision the table shows
-// stays with it until then (test/lobby-engine-fault.test.js: "the answer ... to the shown decision's
-// action stays on the table"), and goes when the new decision is painted.
+// The other half of observation 2, and invariant 3. app.js paints onopen's snapshot only once a read
+// applies it (onSnapshot): until then the table shows the decision it had, and its dock sends the
+// controller's decision (app.js sendAction passes no decision id). So when connect() takes a snapshot of
+// another decision, input shuts at once — the controller is reconciling, whether it starts a read or
+// joins one — and stays shut until a view of that decision is painted; the notice of the decision the
+// table shows stays with it until then (test/lobby-engine-fault.test.js: "the answer ... to the shown
+// decision's action stays on the table"), and goes when the table shows another decision. A stream view
+// app.js paints is on screen even when it is older than the controller's view (review r2).
 test('#396: a press on the decision the table still shows never acts on the one connect() took', async (t) => {
   // [label, whether a hint-clear's read is pending (and made stale) when the stream fails]
   for (const [label, hintClear] of [['the reconcile button\'s read joined', false], ['beside a stale hint-clear read', true]]) {
@@ -320,6 +325,84 @@ test('#396: a press on the decision the table still shows never acts on the one 
     await connecting;
     assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
     assert.notEqual(lost.decisionId, D1);
+  });
+  await t.test('a stream view of that decision older than connect()\'s snapshot retires the old notice', async (st) => {
+    const r = rig(st);
+    await boot(r);
+    const sending = r.controller.send('fold');
+    await settle();
+    r.controller.disconnect();
+    void r.controller.reconcile();
+    await settle();
+    const held = r.reads.at(-1);
+    await r.reply(r.posts[0], { ok: false, code: 'STALE_DECISION' });
+    await sending;
+    const connecting = r.controller.connect(snap(4, D1));
+    await settle();
+    // The read the reconcile button started answers D1 at revision 3, older than onopen's 4.
+    await r.answer(held, snap(3, D1), status(D1));
+    await connecting;
+    assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: null, input: false, retry: false, notice: 'STALE_DECISION' },
+      'STALE_SNAPSHOT: nothing painted, the table shows D0 with its notice');
+    // The stream catches up: app.js paints D1 at revision 3 (newer than what it shows), then observe().
+    r.controller.observe(viewOf(D1), { revision: 3 });
+    assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'unknown', decisionId: D1, requestId: null, input: false, retry: false, notice: null },
+      'the table shows D1: D0\'s notice goes at once, not at the next poll');
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(4, D1), status(D1));
+    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
+  });
+  await t.test('after a reload, a stream view of an older decision shuts input and the retry', async (st) => {
+    const saved = { decisionId: D1, requestId: '00000000-0000-4000-8000-0000000000aa', action: 'fold' };
+    const r = rig(st, { values: new Map([['holdem.action.v1.game-a', JSON.stringify(saved)]]) });
+    const connecting = r.controller.connect(snap(3, D1));
+    await settle();
+    // The status read is already on D2: STALE_STATUS, nothing painted (the table shows no decision).
+    await r.answer(r.pending()[0], snap(3, D1), status(D2));
+    await connecting;
+    assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: saved.requestId, input: false, retry: true, notice: null },
+      'before any paint the reload offers the saved request\'s retry, as before');
+    // The stream's first frames lag: app.js paints D0 at revision 1, then observe().
+    r.controller.observe(viewOf(D0), { revision: 1 });
+    assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'unknown', decisionId: D1, requestId: saved.requestId, input: false, retry: false, notice: null },
+      'the table shows D0: no retry of D1\'s request on it, no input');
+    await r.controller.retry();
+    for (const [action, amount] of [['fold'], ['check'], ['call'], ['raise', 300]]) await r.controller.send(action, amount);
+    assert.equal(r.posts.length, 0, 'nothing is sent while the table shows another decision');
+    // The poll reads D2: the saved D1 request goes, the table paints D2, input opens on it.
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(5, D2), status(D2));
+    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D2, requestId: null, input: true, retry: false, notice: null });
+    assert.equal(r.applied.at(-1).view.legal.decisionId, D2);
+    assert.equal(r.values.size, 0);
+  });
+  await t.test('a read whose session storage fails before the paint leaves the old notice on the old decision', async (st) => {
+    const broken = { reads: false };
+    const r = rig(st, { broken });
+    await boot(r);
+    const sending = r.controller.send('fold');
+    await settle();
+    r.controller.disconnect();
+    await r.reply(r.posts[0], { ok: false, code: 'STALE_DECISION' });
+    await sending;
+    broken.reads = true;
+    await r.controller.connect(snap(3, D1));
+    assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: null, input: false, retry: false, notice: 'STALE_DECISION' });
+    // The poll's read answers D1, then load() throws before onSnapshot: the table still shows D0.
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(3, D1), status(D1));
+    assert.equal(r.applied.length, 1, 'nothing new is painted');
+    assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D1, requestId: null, input: false, retry: false, notice: 'STALE_DECISION' },
+      'D0 keeps its notice while it is on screen');
+    broken.reads = false;
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(3, D1), status(D1));
+    assert.equal(r.applied.at(-1).view.legal.decisionId, D1);
+    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: null });
   });
 });
 
@@ -422,9 +505,12 @@ test('#396: observe() and a read keep the view revision monotonic too', async (t
   const r = rig(t);
   await boot(r, 3, D1);
   const painted = r.emitted.length;
+  r.controller.observe(viewOf(D1), { revision: 2 });
+  assert.equal(r.emitted.length, painted, 'an older stream view of the decision shown changes nothing');
   r.controller.observe(viewOf(D0), { revision: 2 });
   assert.equal(r.state.decisionId, D1, 'an older stream view is dropped');
-  assert.equal(r.emitted.length, painted, 'and paints nothing');
+  // app.js calls observe() with what it painted: the table shows D0 now, so D1's input shuts (invariant 3).
+  assert.deepEqual(visible(r.emitted.at(-1)), { phase: 'idle', decisionId: D1, requestId: null, input: false, retry: false, notice: null });
   void r.controller.reconcile();
   await settle();
   await r.answer(r.pending()[0], snap(2, D0), status(D0));
