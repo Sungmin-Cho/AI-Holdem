@@ -330,10 +330,30 @@ test('linux workflow job has the three partitions, unchanged Node versions, and 
 
 test('linux workflow runs the platform gate before the partition run', () => {
   const job = linuxJob();
-  const gate = job.indexOf(`run: node --test --test-concurrency=1 test/${GATE}`);
-  const run = job.indexOf('run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}');
-  assert.ok(gate > 0 && run > gate, 'gate must precede partition run');
+  // Whole `run:` commands, so a suffix such as `|| true` cannot hide a failing partition.
+  const commands = job.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
+  const gate = commands.indexOf(`node --test --test-concurrency=1 test/${GATE}`);
+  const run = commands.indexOf('node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}');
+  assert.ok(gate >= 0 && run > gate, 'gate must precede partition run');
+  assert.equal(commands.filter((command) => command.includes('ci-linux-partitions.mjs')).length, 1);
   assert.equal(job.match(/ci-linux-partitions\.mjs run/g).length, 1);
+});
+
+test('main gives each Linux partition its own modules, and the partitions together run every module once', async () => {
+  const inventory = realInventory();
+  const ran = [];
+  for (const name of LINUX_PARTITION_NAMES) {
+    const { calls, spawnFn } = fakeSpawn({ code: 0 });
+    assert.equal(await main(['run', name], { cwd: ROOT, root: ROOT, spawnFn, stderr: quietStderr() }), 0, name);
+    assert.equal(calls.length, 1, name);
+    const { args } = calls[0];
+    assert.deepEqual(args.slice(0, 3), ['--test', '--test-concurrency=1', `--test-timeout=${15 * 60_000}`], name);
+    const files = args.slice(3).map((file) => path.relative(TEST_DIR, file).split(path.sep).join('/'));
+    assert.deepEqual(files, linuxPartition(inventory, name), name);
+    ran.push(...files);
+  }
+  assert.equal(new Set(ran).size, ran.length, 'a module ran in two partitions');
+  assert.deepEqual([...ran, ...PRE_RUN].sort(), inventory);
 });
 
 test('Linux aggregate preserves both required check names and fails unless every partition succeeds', () => {
@@ -345,7 +365,9 @@ test('Linux aggregate preserves both required check names and fails unless every
   assert.match(body, /^    if: always\(\)$/m);
   assert.match(body, /^          - 20\.x$/m);
   assert.match(body, /^          - 22\.x$/m);
-  assert.match(body, /PARTITION_RESULT: \$\{\{ needs.test.result \}\}/);
+  // The whole value, so a suffix cannot turn every result into one the command rejects or accepts.
+  const values = [...body.matchAll(/^\s+PARTITION_RESULT: (.*?)\r?$/gm)].map((match) => match[1]);
+  assert.deepEqual(values, ['${{ needs.test.result }}']);
   assert.match(body, /run: test "\$PARTITION_RESULT" = "success"/);
   // The command the workflow runs, not a copy of it.
   const commands = body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
@@ -355,7 +377,7 @@ test('Linux aggregate preserves both required check names and fails unless every
   if (process.platform === 'win32') return;
   for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
     const check = spawnSync('sh', ['-c', commands[0]], {
-      env: { ...process.env, PARTITION_RESULT: result },
+      env: { ...process.env, PARTITION_RESULT: values[0].replaceAll('${{ needs.test.result }}', result) },
     });
     assert.equal(check.status === 0, result === 'success', `aggregate accepted ${result}`);
   }

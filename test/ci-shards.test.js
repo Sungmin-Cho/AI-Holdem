@@ -200,6 +200,32 @@ test('run hands the child the 45-minute file timeout unless --test-timeout overr
   assert.deepEqual(calls[0].options, { stdio: 'inherit', cwd: ROOT });
 });
 
+test('run gives each Windows shard its own files, and the shards together run every file once', async () => {
+  const inventory = fs.readdirSync(TEST_DIR).filter((name) => name.endsWith('.test.js')).sort();
+  const expected = partition(inventory);
+  const sink = { write: () => {} };
+  const ran = [];
+  for (const shard of SHARD_NAMES) {
+    const calls = [];
+    const spawnFn = (command, args) => {
+      calls.push(args);
+      const child = new EventEmitter();
+      setImmediate(() => child.emit('exit', 0, null));
+      return child;
+    };
+    assert.equal(await main(['run', shard], { cwd: ROOT, root: ROOT, spawnFn, env: {}, stdout: sink, stderr: sink }), 0);
+    assert.equal(calls.length, 1, shard);
+    const [args] = calls;
+    assert.deepEqual(args.slice(0, 3), ['--test', '--test-concurrency=1', `--test-timeout=${45 * 60_000}`], shard);
+    const files = args.slice(3);
+    for (const file of files) assert.equal(path.dirname(file), TEST_DIR, file);
+    assert.deepEqual(files.map((file) => path.basename(file)), expected[shard], shard);
+    ran.push(...files.map((file) => path.basename(file)));
+  }
+  assert.equal(new Set(ran).size, ran.length, 'a file ran in two shards');
+  assert.deepEqual([...ran, ...PRE_RUN].sort(), inventory);
+});
+
 // The single `run:` command of a job, as the workflow spells it.
 function runCommands(body) {
   return body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
