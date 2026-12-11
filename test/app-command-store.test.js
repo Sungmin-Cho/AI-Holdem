@@ -12,6 +12,7 @@ import {
   readPreparation,
 } from "../tools/session-preparation.js";
 import { normalizeSetup } from "../shared/game-setup.js";
+import { postUserAction, preferredUserAction } from "./helpers/game-loop-fixtures.mjs";
 const resolver = async () => ({ player: null, upper: null, notices: [] });
 const payload = (manager, kind = "start") => {
   const s = manager.snapshot();
@@ -713,4 +714,293 @@ test("#319 F5: a stored diagnostic is re-checked on read and dropped by a recove
   const end = payload(manager, "end");
   manager.command(end);
   await succeeded(manager, end.requestId);
+});
+
+// #395: SERVER_IDENTITY_CHANGED names its check too, with closed tokens of what that check compared. They reach the
+// command's journal row and receipt() — the failure message commandState prints, beside the manager's state — and
+// never an HTTP answer: not the command receipt (GET, or a replayed POST), not /api/app (which the remote-host
+// listener serves as well), and not the manager's public errorDetail. Two failures carry every field between them:
+// `pidAfter` belongs to an unreadable start time, `startGap` to a different one.
+test("#395: a SERVER_IDENTITY_CHANGED diagnostic reaches receipt() and the failure message, never an HTTP answer", { timeout: process.platform === "win32" ? 300000 : 30000 }, async (t) => {
+  let thrown = null;
+  const root = createOwnedTempDir("lobby-identity-changed");
+  const manager = createSessionManager({ storeDir: root, resolver: async () => { throw thrown; } });
+  t.after(() => manager.close());
+  await manager.initialize();
+  const { startAppServer } = await import("../tools/app-server.js");
+  const app = await startAppServer({ manager, token: "identity-changed", storeDir: root, publicPort: 0 });
+  t.after(() => app.close());
+  const auth = { authorization: "Bearer identity-changed" };
+  const names = ["diagnostic", "goneBy", "recordedStart", "observedStart", "pidAfter", "startGap", "retire-relay-alive", "startup-after-binding"];
+  const leaked = (value) => names.filter((name) => JSON.stringify(value ?? null).includes(`"${name}`));
+  const cases = [
+    // The field that does not belong to the reading (startGap beside `unreadable`) is not kept.
+    [{ site: "retire-relay-alive", goneBy: "reused", recordedStart: "win32-v1", observedStart: "unreadable", pidAfter: "gone" }, { startGap: "at-least-1s" }],
+    [{ site: "startup-after-binding", changed: "start", recordedStart: "win32-v1", observedStart: "other", startGap: "under-1ms" }, { pidAfter: "alive", goneBy: "reused" }],
+  ];
+  for (const [diagnostic, dropped] of cases) {
+    thrown = Object.assign(new Error("SERVER_IDENTITY_CHANGED /private/store pid 4242"), { code: "SERVER_IDENTITY_CHANGED", ...diagnostic, ...dropped });
+    const kind = manager.snapshot().allowedCommands.includes("start") ? "start" : "resume";
+    const body = { ...payload(manager, kind), ...(kind === "start" ? { setup: { aiCount: 1, opponentRuntime: "llm" } } : {}) };
+    manager.command(body);
+    const row = await settle(manager, body.requestId);
+    assert.deepEqual([row.status, row.error, row.diagnostic], ["failed", "SERVER_IDENTITY_CHANGED", diagnostic], commandState(manager, body.requestId));
+    // The journal row itself holds only the checked fields (receipt() re-checks on read, so it alone would not show it).
+    const stored = JSON.parse(fs.readFileSync(path.join(root, ".app", "commands", `${body.requestId}.json`), "utf8"));
+    assert.deepEqual(stored.diagnostic, diagnostic, "the journal row");
+    const message = JSON.parse(commandState(manager, body.requestId));
+    assert.deepEqual(message.diagnostic, diagnostic, "the failure message names the check");
+    assert.equal(message.managerDetail, null, "the manager's public errorDetail is left as it was");
+    const get = await (await fetch(`${app.origin}/api/commands/${body.requestId}`, { headers: auth })).json();
+    assert.deepEqual([get.requestId, get.status, get.error], [body.requestId, "failed", "SERVER_IDENTITY_CHANGED"]);
+    assert.deepEqual(leaked(get), [], "GET /api/commands/:id");
+    const replayed = await (await fetch(`${app.origin}/api/commands`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+    assert.deepEqual([replayed.requestId, replayed.status, replayed.error], [body.requestId, "failed", "SERVER_IDENTITY_CHANGED"], JSON.stringify(replayed));
+    assert.deepEqual(leaked(replayed), [], "a replayed POST /api/commands");
+    const view = await (await fetch(`${app.origin}/api/app`, { headers: auth })).json();
+    assert.equal(view.instanceId, manager.snapshot().instanceId, "the app view was served");
+    assert.deepEqual(leaked(view), [], "/api/app");
+    assert.equal(JSON.stringify([row, get, replayed, view]).includes("/private/store"), false, "no raw message");
+  }
+  // The row's code is read once, for its `error` and for its diagnostic: an error whose code answers differently on
+  // each read stores the diagnostic of the code the row names (a CHANGED-only site has none under UNAVAILABLE).
+  let reads = 0;
+  thrown = Object.defineProperty(Object.assign(new Error("identity"), { site: "startup-after-binding", changed: "exited" }), "code", {
+    enumerable: true, get: () => (reads++ % 2 === 0 ? "SERVER_IDENTITY_CHANGED" : "SERVER_IDENTITY_UNAVAILABLE"), set() {},
+  });
+  const kind = manager.snapshot().allowedCommands.includes("start") ? "start" : "resume";
+  const body = { ...payload(manager, kind), ...(kind === "start" ? { setup: { aiCount: 1, opponentRuntime: "llm" } } : {}) };
+  manager.command(body);
+  const row = await settle(manager, body.requestId);
+  assert.ok(["SERVER_IDENTITY_CHANGED", "SERVER_IDENTITY_UNAVAILABLE"].includes(row.error), commandState(manager, body.requestId));
+  const stored = JSON.parse(fs.readFileSync(path.join(root, ".app", "commands", `${body.requestId}.json`), "utf8"));
+  assert.deepEqual([stored.error, stored.diagnostic], [row.error,
+    row.error === "SERVER_IDENTITY_CHANGED" ? { site: "startup-after-binding", changed: "exited" } : undefined], `reads ${reads}`);
+});
+
+// #395: a launch whose cleanup fails keeps its loop, and a resume retries that cleanup. The adapter's disposal fails
+// with an error whose code answers SERVER_IDENTITY_CHANGED to its first read and fails every later read. The loop's
+// stop reads it once and throws that reading, so the failed start and the failed resume each name one code in the
+// receipt, its diagnostic and the app's cleanup detail; and once the child closes, the kept loop still resumes. The
+// disposal error may also carry what the manager reads for the start's cleanup detail: its own `errorDetail` (with a
+// refusal tuple, or with one whose status cannot be read, which the app then shows as status 0), or a refused lock as
+// `cleanupFailure` (its code an accessor of its class), which names the cleanup column while the headline stays the
+// cleanup failure's code. The retry's re-wrap writes its own detail, as before.
+class LockRefusal extends Error { get code() { return "LOOP_LOCK_LOST"; } }
+const failingStatus = () => Object.defineProperty({ serverCode: "NONE" }, "httpStatus", {
+  enumerable: true, get() { throw Object.assign(new Error("failing read"), { code: "EIO" }); },
+});
+for (const [variant, extra, startDetail] of [
+  ["", () => ({}), { cleanup: "SERVER_IDENTITY_CHANGED", rejection: null }],
+  [" (the failure carries its own errorDetail)",
+    () => ({ errorDetail: { run: "CHILD_SIGNAL_FAILED", cleanup: "SERVER_IDENTITY_CHANGED", rejection: { httpStatus: 409, serverCode: "NONE" } } }),
+    { cleanup: "SERVER_IDENTITY_CHANGED", rejection: { httpStatus: 409, serverCode: "NONE" } }],
+  [" (its errorDetail's refusal status cannot be read)",
+    () => ({ errorDetail: { run: "CHILD_SIGNAL_FAILED", cleanup: "SERVER_IDENTITY_CHANGED", rejection: failingStatus() } }),
+    { cleanup: "SERVER_IDENTITY_CHANGED", rejection: { httpStatus: 0, serverCode: "NONE" } }],
+  [" (it carries a refused lock)", () => ({ cleanupFailure: new LockRefusal("lock") }),
+    { cleanup: "LOOP_LOCK_LOST", rejection: null }],
+]) test(`#395: a retained launch's cleanup failure names one code in the receipt and the app, and the loop still resumes${variant}`, { timeout: process.platform === "win32" ? 300000 : 60000 }, async (t) => {
+  const state = { closes: false, failWarmup: true };
+  const closeError = () => {
+    let reads = 0;
+    return Object.defineProperty(Object.assign(new Error("close"), { site: "startup-after-binding", changed: "exited", ...extra() }), "code", {
+      enumerable: true,
+      set() {},
+      get() {
+        reads += 1;
+        if (reads > 1) throw Object.assign(new Error("code read again"), { code: "EIO" });
+        return "SERVER_IDENTITY_CHANGED";
+      },
+    });
+  };
+  const adapter = {
+    kind: "claude",
+    runtimeHomeId: null,
+    disposeConfirmsChildren: true,
+    async warmup({ playerId }) {
+      if (state.failWarmup) throw Object.assign(new Error("signal"), { code: "CHILD_SIGNAL_FAILED" });
+      return { sessionId: `s-${playerId}`, raw: "ready" };
+    },
+    async decide(input) {
+      const decisionId = /decisionId:\s*([^\s]+)/.exec(input.message)?.[1];
+      return { raw: JSON.stringify({ decisionId, action: "fold" }) };
+    },
+    async dispose() {
+      if (!state.closes) throw closeError();
+    },
+  };
+  const root = createOwnedTempDir("lobby-identity-rewrap");
+  const manager = createSessionManager({ storeDir: root, resolver: async () => ({ player: adapter, upper: adapter, notices: [] }) });
+  t.after(async () => { state.failWarmup = false; state.closes = true; await manager.close().catch(() => {}); });
+  await manager.initialize();
+  const changed = { site: "startup-after-binding", changed: "exited" };
+  const answered = (id) => {
+    const row = manager.receipt(id);
+    const snap = manager.snapshot();
+    return [row.status, row.error, row.diagnostic, snap.state, snap.error, snap.errorDetail];
+  };
+  const failedWith = (detail) => ["failed", "SERVER_IDENTITY_CHANGED", changed, "error", "SERVER_IDENTITY_CHANGED",
+    { run: "CHILD_SIGNAL_FAILED", ...detail }];
+  const start = { ...payload(manager, "start"), setup: { mode: "cash-training", aiCount: 1, opponentRuntime: "llm", hints: "off", dealBias: "off" } };
+  manager.command(start);
+  await settle(manager, start.requestId);
+  assert.deepEqual(answered(start.requestId), failedWith(startDetail), commandState(manager, start.requestId));
+  assert.equal(fs.existsSync(path.join(root, "loop.lock.d")), true, "the launching loop is kept");
+  assert.deepEqual(manager.snapshot().allowedCommands, ["resume"]);
+  const retry = payload(manager, "resume");
+  manager.command(retry);
+  await settle(manager, retry.requestId);
+  assert.deepEqual(answered(retry.requestId), failedWith({ cleanup: "SERVER_IDENTITY_CHANGED", rejection: null }), commandState(manager, retry.requestId));
+  state.closes = true;
+  state.failWarmup = false;
+  const resume = payload(manager, "resume");
+  manager.command(resume);
+  assert.equal((await settle(manager, resume.requestId)).status, "succeeded", commandState(manager, resume.requestId));
+});
+
+// #395: the same cleanup failure on a start recovered from an accepted journal row when the app opens. The recovery's
+// failure handler reads the error the stop threw like a command's does: its code for the row and the app, and its own
+// `errorDetail` (here with a refusal tuple) for the app's cleanup detail. Once the child closes, the kept loop resumes.
+test("#395: a recovered start's cleanup failure shows its own errorDetail, and the loop still resumes", { timeout: process.platform === "win32" ? 300000 : 60000 }, async (t) => {
+  const state = { closes: false, failWarmup: true };
+  const adapter = {
+    kind: "claude",
+    runtimeHomeId: null,
+    disposeConfirmsChildren: true,
+    async warmup({ playerId }) {
+      if (state.failWarmup) throw Object.assign(new Error("signal"), { code: "CHILD_SIGNAL_FAILED" });
+      return { sessionId: `s-${playerId}`, raw: "ready" };
+    },
+    async decide(input) {
+      const decisionId = /decisionId:\s*([^\s]+)/.exec(input.message)?.[1];
+      return { raw: JSON.stringify({ decisionId, action: "fold" }) };
+    },
+    async dispose() {
+      if (!state.closes) {
+        throw Object.assign(new Error("close"), { code: "SERVER_IDENTITY_CHANGED", site: "startup-after-binding", changed: "exited",
+          errorDetail: { run: "CHILD_SIGNAL_FAILED", cleanup: "SERVER_IDENTITY_CHANGED", rejection: { httpStatus: 409, serverCode: "NONE" } } });
+      }
+    },
+  };
+  const resolver = async () => ({ player: adapter, upper: adapter, notices: [] });
+  const root = createOwnedTempDir("lobby-recovered-start-detail");
+  let manager = createSessionManager({ storeDir: root, resolver });
+  await manager.initialize();
+  const body = { ...payload(manager), setup: normalizeSetup({ mode: "cash-training", aiCount: 1, opponentRuntime: "llm", hints: "off", dealBias: "off" }) };
+  await manager.close();
+  fs.writeFileSync(path.join(root, ".app", "commands", `${body.requestId}.json`), JSON.stringify({
+    ...body, payload: JSON.stringify(body), status: "accepted", reservation: { gameId: randomUUID(), selectionVersion: 1 },
+  }));
+  manager = createSessionManager({ storeDir: root, resolver });
+  t.after(async () => { state.failWarmup = false; state.closes = true; await manager.close().catch(() => {}); });
+  await manager.initialize();
+  const row = manager.receipt(body.requestId);
+  const snap = manager.snapshot();
+  assert.deepEqual([row.status, row.error, snap.state, snap.error, snap.errorDetail],
+    ["failed", "SERVER_IDENTITY_CHANGED", "error", "SERVER_IDENTITY_CHANGED",
+      { run: "CHILD_SIGNAL_FAILED", cleanup: "SERVER_IDENTITY_CHANGED", rejection: { httpStatus: 409, serverCode: "NONE" } }],
+    commandState(manager, body.requestId));
+  // The recovery records the failure's diagnostic on its row, as a command's handler does: in the journal and in
+  // receipt().
+  const diagnostic = { site: "startup-after-binding", changed: "exited" };
+  assert.deepEqual(row.diagnostic, diagnostic, JSON.stringify(row));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, ".app", "commands", `${body.requestId}.json`), "utf8")).diagnostic, diagnostic);
+  state.closes = true;
+  state.failWarmup = false;
+  const resume = payload(manager, "resume");
+  manager.command(resume);
+  assert.equal((await settle(manager, resume.requestId)).status, "succeeded", commandState(manager, resume.requestId));
+});
+
+// #395: a running game fails fatally on the player's decision. The decision error's code answers to the loop (which
+// records it as the run's failure) and fails when the manager reads it. The manager still tries the cleanup, shows the
+// failure (its own fallback headline, the loop's recorded run code), and the game resumes once the cleanup is
+// confirmed.
+test("#395: a run failure whose code the manager cannot read still gets its cleanup, and the game resumes", { timeout: process.platform === "win32" ? 300000 : 60000 }, async (t) => {
+  const state = { decisions: 0, disposals: 0 };
+  const fatal = () => Object.defineProperty(new Error("signal"), "code", {
+    enumerable: true,
+    set() {},
+    get() {
+      const reader = String(new Error().stack).split("\n")[2] ?? "";
+      if (/session-manager\.js/.test(reader)) throw Object.assign(new Error("code read by the manager"), { code: "EIO" });
+      return "CHILD_SIGNAL_FAILED";
+    },
+  });
+  const adapter = {
+    kind: "claude",
+    runtimeHomeId: null,
+    disposeConfirmsChildren: true,
+    async warmup({ playerId }) { return { sessionId: `s-${playerId}`, raw: "ready" }; },
+    async decide(input) {
+      state.decisions += 1;
+      if (state.decisions === 1) throw fatal();
+      const decisionId = /decisionId:\s*([^\s]+)/.exec(input.message)?.[1];
+      return { raw: JSON.stringify({ decisionId, action: "fold" }) };
+    },
+    async dispose() { state.disposals += 1; },
+  };
+  const root = createOwnedTempDir("lobby-unreadable-run-code");
+  const manager = createSessionManager({ storeDir: root, resolver: async () => ({ player: adapter, upper: adapter, notices: [] }) });
+  t.after(async () => { await manager.close().catch(() => {}); });
+  await manager.initialize();
+  const start = { ...payload(manager, "start"), setup: { mode: "cash-training", aiCount: 1, opponentRuntime: "llm", hints: "off", dealBias: "off" } };
+  manager.command(start);
+  assert.equal((await settle(manager, start.requestId)).status, "succeeded", commandState(manager, start.requestId));
+  const deadline = Date.now() + (process.platform === "win32" ? 240000 : 20000);
+  let posted = false;
+  while (manager.snapshot().state !== "error") {
+    assert.ok(Date.now() < deadline, `the failed decision ends the run (${JSON.stringify({ state: manager.snapshot().state, ...state })})`);
+    // The user may be first to act; the AI decides only after that.
+    if (!posted && state.decisions === 0) {
+      try {
+        const lock = JSON.parse(fs.readFileSync(path.join(manager.current.sessionDir, "lock.json"), "utf8"));
+        const snap = await (await fetch(`http://127.0.0.1:${lock.port}/api/snapshot?token=${lock.sessionToken}`)).json();
+        if (snap.view?.legal?.toAct === "user") {
+          posted = true;
+          await postUserAction(lock, preferredUserAction(snap.view.legal));
+        }
+      } catch { /* not up yet */ }
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const failed = manager.snapshot();
+  assert.ok(state.disposals > 0, "the cleanup was tried");
+  assert.deepEqual([failed.error, failed.errorDetail], ["SESSION_FAILED", { run: "CHILD_SIGNAL_FAILED", cleanup: null, rejection: null }]);
+  const resume = payload(manager, "resume");
+  manager.command(resume);
+  assert.equal((await settle(manager, resume.requestId)).status, "succeeded", commandState(manager, resume.requestId));
+});
+
+// #395: what receipt() returns of a stored SERVER_IDENTITY_CHANGED diagnostic is re-checked against the row's own
+// code, its site's own fields and their closed values, and the journal bytes stay as they were.
+test("#395: a stored SERVER_IDENTITY_CHANGED diagnostic is re-checked on read", { timeout: process.platform === "win32" ? 300000 : 30000 }, async (t) => {
+  const root = createOwnedTempDir("lobby-stored-identity-changed");
+  const manager = createSessionManager({ storeDir: root, resolver });
+  t.after(() => manager.close());
+  await manager.initialize();
+  const journal = path.join(root, ".app", "commands");
+  const full = { site: "startup-after-binding", changed: "start", recordedStart: "win32-v1", observedStart: "unreadable", pidAfter: "alive" };
+  const changedRow = (diagnostic) => ({ status: "failed", error: "SERVER_IDENTITY_CHANGED", diagnostic });
+  const rows = [
+    ["valid", changedRow(full), full],
+    ["exited", changedRow({ ...full, changed: "exited" }), { site: full.site, changed: "exited" }],
+    ["foreign-token", changedRow({ ...full, observedStart: "/private/x" }), { site: full.site, changed: "start", recordedStart: "win32-v1" }],
+    ["foreign-field", changedRow({ ...full, goneBy: "reused", pid: 4242 }), full],
+    // A site that is not a string is no site, even one that would be coerced to a known name.
+    ["array-site", changedRow({ ...full, site: [full.site] }), undefined],
+    ["object-site", changedRow({ ...full, site: { toString: null } }), undefined],
+    ["unavailable-site", changedRow({ site: "reuse-start-time", pidAfter: "gone" }), undefined],
+    ["changed-site-under-unavailable", { status: "failed", error: "SERVER_IDENTITY_UNAVAILABLE", diagnostic: full }, undefined],
+    ["succeeded", { status: "succeeded", diagnostic: full }, undefined],
+  ];
+  for (const [name, fields, expected] of rows) {
+    const requestId = `stored-changed-${name}`;
+    const file = path.join(journal, `${requestId}.json`);
+    fs.writeFileSync(file, JSON.stringify({ requestId, kind: "pause", payload: "{}", ...fields }));
+    const bytes = fs.readFileSync(file);
+    assert.deepEqual(manager.receipt(requestId).diagnostic, expected, name);
+    assert.deepEqual(fs.readFileSync(file), bytes, `${name}: a read writes nothing`);
+  }
 });

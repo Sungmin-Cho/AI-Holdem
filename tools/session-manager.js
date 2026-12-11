@@ -225,7 +225,14 @@ export function createSessionManager({
   // Closed vocabulary only (tools/diagnostic-codes.js): an identifier-shaped code is still
   // untrusted text, so anything unlisted is 'UNLISTED'.
   const safeCode = projectDiagnosticCode;
-  const failureDetail = (runFailure, cleanup) => {
+  // #395: one read of a field of a failure (a read that throws is no value), so no boundary below reads a failure twice
+  // or lets a read stop its own reporting.
+  const errorFieldOf = (error, name) => {
+    try { return error?.[name]; } catch { return undefined; }
+  };
+  // `cleanupCode`: the cleanup failure's code as its caller already read it (#395; null for none), so the detail names
+  // that same code.
+  const failureDetail = (runFailure, cleanupCode) => {
     const rejection = runFailure?.rejection
       ? sanitizeRejectionFields(runFailure.rejection.httpStatus, runFailure.rejection.serverCode)
       : null;
@@ -236,10 +243,20 @@ export function createSessionManager({
       : null;
     return {
       run: safeCode(runFailure?.code),
-      cleanup: safeCode(cleanup?.code),
+      cleanup: safeCode(cleanupCode),
       rejection,
       ...(recheckRejection ? { recheckRejection } : {}),
     };
+  };
+  // The failed cleanup of a retained session or launching loop, re-wrapped for the command that retried it. #319 F5:
+  // the closed site of a SERVER_IDENTITY_UNAVAILABLE survives the re-wrap. #395: the code is read once, for the
+  // headline, the cleanup detail and the diagnostic alike.
+  const retainedCleanupError = (cleanup, runFailure) => {
+    const code = errorFieldOf(cleanup, "code");
+    return Object.assign(controlError(code ?? "CLEANUP_FAILED"), {
+      errorDetail: failureDetail(runFailure, code ?? null),
+      ...(failureDiagnostic(cleanup, code ?? "CLEANUP_FAILED") ?? {}),
+    });
   };
   // #273/#274: the one projection of a command receipt for a host. Every code-bearing field a
   // journal row can carry — written by this version or by an earlier one that stored a raw
@@ -250,8 +267,9 @@ export function createSessionManager({
   // recorded. Returns a deep copy.
   // #319 F5: a failure's closed diagnostic (SERVER_IDENTITY_SITES) on its journal row and so on
   // receipt(); the HTTP receipt (app-server) never carries it.
+  // #395: of the code the row names (`row.error`, read once from the error), whatever the error answers again.
   const recordFailureDiagnostic = (row, err) => {
-    const diagnostic = failureDiagnostic(err);
+    const diagnostic = failureDiagnostic(err, row.error);
     if (diagnostic) row.diagnostic = diagnostic;
     else delete row.diagnostic;
   };
@@ -484,22 +502,28 @@ export function createSessionManager({
       })
       .catch(async (err) => {
         let cleanupConfirmed = true;
+        // #395: each failure's code is read once, for the headline and the detail alike; a read that throws is no
+        // code, so no read keeps the cleanup below from being tried.
+        let code = errorFieldOf(err, "code");
         // #273: the failure that ended the run, kept beside a cleanup failure that follows.
-        const runFailure = launched.loop.runFailure ?? { code: err?.code };
-        let cleanupFailure = null;
+        const runFailure = launched.loop.runFailure ?? { code };
+        let cleanupCode = null;
         try {
           await launched.loop.requestStop();
         } catch (cleanup) {
+          cleanupCode = errorFieldOf(cleanup, "code") ?? null;
           // #192 L2 x #197: a lost or unverifiable loop lock means this instance could not
           // record the cleanup, not that the lock is the failure worth reporting. Keep the
           // original run error in that case; every other cleanup failure still replaces it.
-          if (cleanup?.code !== 'LOOP_LOCK_LOST') err = cleanup;
-          cleanupFailure = cleanup;
+          if (cleanupCode !== 'LOOP_LOCK_LOST') {
+            err = cleanup;
+            code = cleanupCode;
+          }
           cleanupConfirmed = false;
         }
         if (session === launched) {
           if (cleanupConfirmed) session = null;
-          emit("error", err.code ?? "SESSION_FAILED", failureDetail(runFailure, cleanupFailure));
+          emit("error", code ?? "SESSION_FAILED", failureDetail(runFailure, cleanupCode));
         }
         throw err;
       });
@@ -668,11 +692,7 @@ export function createSessionManager({
     try {
       await retained.loop.requestStop();
     } catch (cleanup) {
-      // #319 F5: the closed site of a SERVER_IDENTITY_UNAVAILABLE survives the re-wrap.
-      throw Object.assign(controlError(cleanup?.code ?? "CLEANUP_FAILED"), {
-        errorDetail: failureDetail(runFailure, cleanup),
-        ...(failureDiagnostic(cleanup) ?? {}),
-      });
+      throw retainedCleanupError(cleanup, runFailure);
     }
     if (session === retained) session = null;
   }
@@ -687,10 +707,7 @@ export function createSessionManager({
     try {
       await retained.requestStop();
     } catch (cleanup) {
-      throw Object.assign(controlError(cleanup?.code ?? "CLEANUP_FAILED"), {
-        errorDetail: failureDetail(runFailure, cleanup),
-        ...(failureDiagnostic(cleanup) ?? {}),
-      });
+      throw retainedCleanupError(cleanup, runFailure);
     }
     if (startingLoop === retained) startingLoop = null;
   }
@@ -698,10 +715,15 @@ export function createSessionManager({
   // The launch's headline is its run failure when the cleanup was refused as LOOP_LOCK_LOST
   // (the loop keeps that refusal beside it as `cleanupFailure`); otherwise the thrown error is
   // the cleanup failure itself. Either way the cleanup column names the actual cleanup outcome.
-  const retainedLaunchDetail = (err) =>
-    !session && startingLoop
-      ? failureDetail(startingLoop.runFailure ?? null, err?.cleanupFailure ?? err)
-      : null;
+  // `code`: the thrown error's code as the command already read it (#395), which is the cleanup column's code when
+  // that error is the cleanup failure itself.
+  const retainedLaunchDetail = (err, code) => {
+    if (session || !startingLoop) return null;
+    const lockRefusal = errorFieldOf(err, "cleanupFailure");
+    return lockRefusal !== undefined && lockRefusal !== null
+      ? failureDetail(startingLoop.runFailure ?? null, errorFieldOf(lockRefusal, "code") ?? null)
+      : failureDetail(startingLoop.runFailure ?? null, code ?? null);
+  };
   async function execute(row) {
     try {
       sameCurrent(row);
@@ -774,9 +796,11 @@ export function createSessionManager({
     } catch (err) {
       settleRoomAfterFailure(row, { bindWhen: row.roomLocked });
       row.status = "failed";
-      row.error = projectPublicCode(err.code ?? "COMMAND_FAILED");
+      // #395: the error's code is read once, for the row, its diagnostic and the cleanup detail.
+      const code = errorFieldOf(err, "code");
+      row.error = projectPublicCode(code ?? "COMMAND_FAILED");
       recordFailureDiagnostic(row, err);
-      reconcileFailure(row.error, err.errorDetail ?? retainedLaunchDetail(err));
+      reconcileFailure(row.error, errorFieldOf(err, "errorDetail") ?? retainedLaunchDetail(err, code));
     } finally {
       row.completedAt = new Date().toISOString();
       save(row);
@@ -948,9 +972,11 @@ export function createSessionManager({
         } catch (err) {
           settleRoomAfterFailure(row, { bindWhen: row.roomLocked || setupHasParticipants(row.setup) });
           row.status = "failed";
-          row.error = projectPublicCode(err.code ?? "RECOVERY_REQUIRED");
+          // #395: the error's code is read once, for the row, its diagnostic and the cleanup detail.
+          const code = errorFieldOf(err, "code");
+          row.error = projectPublicCode(code ?? "RECOVERY_REQUIRED");
           recordFailureDiagnostic(row, err);
-          reconcileFailure(row.error, err.errorDetail ?? retainedLaunchDetail(err));
+          reconcileFailure(row.error, errorFieldOf(err, "errorDetail") ?? retainedLaunchDetail(err, code));
         } finally {
           row.completedAt = new Date().toISOString();
           save(row);
