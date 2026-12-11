@@ -8,13 +8,17 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GATE, PRE_RUN, NAMED, unnamedFiles, repoRootFrom } from './helpers/ci-shards.mjs';
 import {
-  LINUX_FILE_TIMEOUT_MS, LINUX_PARTITION_NAMES, linuxFiles, linuxPartition, linuxRunArgv, main, testInventory,
+  LINUX_FILE_TIMEOUT_MS, LINUX_NAMED_PARTITION, LINUX_PARTITION_NAMES, linuxFiles, linuxPartition, linuxRunArgv, main, testInventory,
 } from './helpers/ci-linux-partitions.mjs';
 
 const ROOT = repoRootFrom();
 const TEST_DIR = path.join(ROOT, 'test');
 const HELPER = fileURLToPath(new URL('./helpers/ci-linux-partitions.mjs', import.meta.url));
 const NAMED_FILES = Object.values(NAMED).flat();
+// The NAMED files of the shards LINUX_NAMED_PARTITION gives a partition, in NAMED order.
+const namedFilesOf = (partition) => Object.entries(NAMED)
+  .filter(([shard]) => LINUX_NAMED_PARTITION[shard] === partition)
+  .flatMap(([, group]) => group);
 
 // Independent of the helper: every .js/.mjs/.cjs under test/, recursively, as
 // node --test auto-discovery sees it (no symlinks, no node_modules).
@@ -77,11 +81,12 @@ function linuxJob() {
 
 test('linux partitions cover the full recursive inventory exactly once with PRE_RUN outside them', () => {
   const files = realInventory();
-  const services = linuxPartition(files, 'services');
-  const rest = linuxPartition(files, 'rest');
-  assert.equal(new Set([...services, ...rest]).size, services.length + rest.length, 'duplicate across partitions');
-  assert.deepEqual([...services, ...rest, ...PRE_RUN].sort(), files);
-  assert.equal(PRE_RUN.some((name) => services.includes(name) || rest.includes(name)), false);
+  const parts = LINUX_PARTITION_NAMES.map((name) => linuxPartition(files, name));
+  const all = parts.flat();
+  assert.equal(new Set(all).size, all.length, 'duplicate across partitions');
+  assert.deepEqual([...all, ...PRE_RUN].sort(), files);
+  assert.equal(PRE_RUN.some((name) => all.includes(name)), false);
+  for (const [index, part] of parts.entries()) assert.ok(part.length > 0, LINUX_PARTITION_NAMES[index]);
   assert.deepEqual(testInventory(TEST_DIR), files);
 });
 
@@ -97,9 +102,11 @@ test('the inventory keeps helper, browser and fixture modules that auto-discover
   for (const name of topNonTests) assert.ok(rest.includes(name), name);
 });
 
-test('services is every NAMED group in order and rest is everything else except PRE_RUN', () => {
+test('services and loops are the NAMED groups LINUX_NAMED_PARTITION gives them, in order, and rest is everything else except PRE_RUN', () => {
   const files = realInventory();
-  assert.deepEqual(linuxPartition(files, 'services'), NAMED_FILES);
+  assert.deepEqual(linuxPartition(files, 'services'), namedFilesOf('services'));
+  assert.deepEqual(linuxPartition(files, 'loops'), namedFilesOf('loops'));
+  assert.deepEqual([...linuxPartition(files, 'services'), ...linuxPartition(files, 'loops')].sort(), [...NAMED_FILES].sort());
   const expectedRest = files.filter((name) => !PRE_RUN.includes(name) && !NAMED_FILES.includes(name));
   assert.deepEqual(linuxPartition(files, 'rest'), expectedRest);
   // The files Windows spreads over its shards are exactly Linux rest's top-level *.test.js.
@@ -113,15 +120,15 @@ test('future, unknown and nested modules are assigned to rest', () => {
     ...realInventory(), 'future-area.test.js', 'zz-unknown-new.test.js', 'newdir/deep/thing.test.js',
     'helpers/new-helper.mjs', 'fixtures/new-fixture.cjs', 'helpers/study-service.test.js',
   ].sort();
-  const services = linuxPartition(files, 'services');
+  const named = [...linuxPartition(files, 'services'), ...linuxPartition(files, 'loops')];
   const rest = linuxPartition(files, 'rest');
   for (const name of ['future-area.test.js', 'zz-unknown-new.test.js', 'newdir/deep/thing.test.js',
     'helpers/new-helper.mjs', 'fixtures/new-fixture.cjs', 'helpers/study-service.test.js']) {
     assert.ok(rest.includes(name), name);
-    assert.equal(services.includes(name), false, name);
+    assert.equal(named.includes(name), false, name);
   }
-  assert.deepEqual(services, NAMED_FILES);
-  assert.deepEqual([...services, ...rest, ...PRE_RUN].sort(), files);
+  assert.deepEqual([...named].sort(), [...NAMED_FILES].sort());
+  assert.deepEqual([...named, ...rest, ...PRE_RUN].sort(), files);
 });
 
 test('testInventory walks recursively, skips symlinks and node_modules, and keeps only js/mjs/cjs', (t) => {
@@ -145,8 +152,62 @@ test('partition rejects unknown names and a named file missing from the inventor
   const files = realInventory();
   assert.throws(() => linuxPartition(files, 'shard'), /unknown linux partition/);
   assert.throws(() => linuxPartition(files, undefined), /unknown linux partition/);
-  const withoutNamed = files.filter((name) => name !== NAMED.loop[0]);
-  assert.throws(() => linuxPartition(withoutNamed, 'services'), /named test file missing/);
+  const withoutLoop = files.filter((name) => name !== NAMED.loop[0]);
+  assert.throws(() => linuxPartition(withoutLoop, 'loops'), /named test file missing: game-loop\.test\.js/);
+  assert.doesNotThrow(() => linuxPartition(withoutLoop, 'services'));
+  const withoutStudy = files.filter((name) => name !== NAMED['study-a'][0]);
+  assert.throws(() => linuxPartition(withoutStudy, 'services'), /named test file missing: study-service\.test\.js/);
+  assert.doesNotThrow(() => linuxPartition(withoutStudy, 'loops'));
+});
+
+test('every NAMED shard has one named partition and each named partition gets a shard', () => {
+  assert.deepEqual(Object.keys(LINUX_NAMED_PARTITION).sort(), Object.keys(NAMED).sort());
+  for (const [shard, partition] of Object.entries(LINUX_NAMED_PARTITION)) {
+    assert.ok(['services', 'loops'].includes(partition), `${shard} -> ${partition}`);
+  }
+  for (const partition of ['services', 'loops']) {
+    assert.ok(Object.values(LINUX_NAMED_PARTITION).includes(partition), partition);
+  }
+});
+
+// Runs fn with NAMED temporarily changed by edit, restoring every group afterwards.
+function withNamed(edit, fn) {
+  const saved = Object.fromEntries(Object.entries(NAMED).map(([shard, group]) => [shard, [...group]]));
+  try {
+    edit(NAMED);
+    return fn();
+  } finally {
+    for (const shard of Object.keys(NAMED)) if (!(shard in saved)) delete NAMED[shard];
+    for (const [shard, group] of Object.entries(saved)) NAMED[shard] = group;
+  }
+}
+
+test('a file pinned in a NAMED shard runs in the partition of that shard and nowhere else', () => {
+  const files = [...realInventory(), 'pinned-study.test.js', 'pinned-recovery.test.js'].sort();
+  withNamed((named) => {
+    named['study-b'].push('pinned-study.test.js');
+    named.recovery.push('pinned-recovery.test.js');
+  }, () => {
+    assert.equal(linuxPartition(files, 'services').includes('pinned-study.test.js'), true);
+    assert.equal(linuxPartition(files, 'loops').includes('pinned-study.test.js'), false);
+    assert.equal(linuxPartition(files, 'rest').includes('pinned-study.test.js'), false);
+    assert.equal(linuxPartition(files, 'loops').includes('pinned-recovery.test.js'), true);
+    assert.equal(linuxPartition(files, 'services').includes('pinned-recovery.test.js'), false);
+    assert.equal(linuxPartition(files, 'rest').includes('pinned-recovery.test.js'), false);
+  });
+  assert.equal(NAMED['study-b'].includes('pinned-study.test.js'), false);
+  assert.equal(NAMED.recovery.includes('pinned-recovery.test.js'), false);
+});
+
+test('a NAMED shard with no named partition fails every partition instead of dropping its files', () => {
+  const files = [...realInventory(), 'orphan.test.js'].sort();
+  withNamed((named) => { named['new-shard'] = ['orphan.test.js']; }, () => {
+    for (const name of LINUX_PARTITION_NAMES) {
+      assert.throws(() => linuxPartition(files, name), /NAMED shard has no linux partition: new-shard/, name);
+    }
+  });
+  assert.equal(Object.hasOwn(NAMED, 'new-shard'), false);
+  for (const name of LINUX_PARTITION_NAMES) assert.doesNotThrow(() => linuxPartition(realInventory(), name));
 });
 
 test('an empty partition throws instead of letting node --test run its default glob', (t) => {
@@ -168,7 +229,7 @@ test('linux run argv gives an explicit file list with concurrency 1 and the 15-m
   const argv = linuxRunArgv('services', { testDir: TEST_DIR, execPath: '/usr/bin/node' });
   assert.equal(argv[0], '/usr/bin/node');
   assert.deepEqual(argv.slice(1, 4), ['--test', '--test-concurrency=1', `--test-timeout=${LINUX_FILE_TIMEOUT_MS}`]);
-  assert.deepEqual(argv.slice(4), NAMED_FILES.map((name) => path.join(TEST_DIR, name)));
+  assert.deepEqual(argv.slice(4), namedFilesOf('services').map((name) => path.join(TEST_DIR, name)));
   assert.equal(argv.some((arg) => arg.endsWith(GATE)), false);
   assert.equal(LINUX_FILE_TIMEOUT_MS, 900_000);
 });
@@ -178,8 +239,8 @@ test('linux per-file timeout matches the existing test:ci budget', () => {
   assert.ok(pkg.scripts['test:ci'].includes(`--test-timeout=${LINUX_FILE_TIMEOUT_MS}`));
 });
 
-test('linux partition names are exactly services and rest', () => {
-  assert.deepEqual(LINUX_PARTITION_NAMES, ['services', 'rest']);
+test('linux partition names are exactly services, loops and rest', () => {
+  assert.deepEqual(LINUX_PARTITION_NAMES, ['services', 'loops', 'rest']);
 });
 
 test('main spawns the partition once with inherited stdio, the repo cwd, and no shell', async () => {
@@ -249,6 +310,26 @@ test('importing the helper runs nothing', () => {
   assert.equal(imported.stderr, '');
 });
 
+// The process exit status is the partition run's, so a failing partition fails the workflow step.
+test('the CLI exits with the status of the partition it ran', (t) => {
+  for (const [label, body, ok] of [
+    ['passing', "import test from 'node:test';\ntest('passes', () => {});\n", true],
+    ['failing', "import test from 'node:test';\ntest('fails', () => { throw new Error('boom'); });\n", false],
+  ]) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-linux-cli-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const helpers = path.join(root, 'test', 'helpers');
+    fs.mkdirSync(helpers, { recursive: true });
+    fs.copyFileSync(HELPER, path.join(helpers, 'ci-linux-partitions.mjs'));
+    fs.copyFileSync(path.join(path.dirname(HELPER), 'ci-shards.mjs'), path.join(helpers, 'ci-shards.mjs'));
+    // An unnamed file runs in rest, alongside the two helper modules (which define no tests).
+    fs.writeFileSync(path.join(root, 'test', 'cli-status.test.js'), body);
+    const run = spawnSync(process.execPath, [path.join(helpers, 'ci-linux-partitions.mjs'), 'run', 'rest'], { cwd: root, encoding: 'utf8', env: cliEnv() });
+    if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
+    else assert.equal(run.status, 1, `${label}: ${run.stdout}${run.stderr}`);
+  }
+});
+
 test('the CLI rejects bad input and a foreign cwd without running any test', () => {
   const badName = spawnSync(process.execPath, [HELPER, 'run', 'shard'], { cwd: ROOT, encoding: 'utf8', env: cliEnv() });
   assert.equal(badName.status, 2);
@@ -257,7 +338,7 @@ test('the CLI rejects bad input and a foreign cwd without running any test', () 
   assert.match(outside.stderr, /must run from repo root/);
 });
 
-test('linux workflow job has two partitions, unchanged Node versions, and the 40 minute cap', () => {
+test('linux workflow job has the three partitions, unchanged Node versions, and the 40 minute cap', () => {
   const job = linuxJob();
   assert.match(job, /^    timeout-minutes: 40$/m);
   const partitions = [...job.match(/^\s+partition:\r?\n((?:[ \t]+- [a-z-]+\r?\n)+)/m)[1].matchAll(/- ([a-z-]+)/g)].map((m) => m[1]);
@@ -269,10 +350,30 @@ test('linux workflow job has two partitions, unchanged Node versions, and the 40
 
 test('linux workflow runs the platform gate before the partition run', () => {
   const job = linuxJob();
-  const gate = job.indexOf(`run: node --test --test-concurrency=1 test/${GATE}`);
-  const run = job.indexOf('run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}');
-  assert.ok(gate > 0 && run > gate, 'gate must precede partition run');
+  // Whole `run:` commands, so a suffix such as `|| true` cannot hide a failing partition.
+  const commands = job.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
+  const gate = commands.indexOf(`node --test --test-concurrency=1 test/${GATE}`);
+  const run = commands.indexOf('node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}');
+  assert.ok(gate >= 0 && run > gate, 'gate must precede partition run');
+  assert.equal(commands.filter((command) => command.includes('ci-linux-partitions.mjs')).length, 1);
   assert.equal(job.match(/ci-linux-partitions\.mjs run/g).length, 1);
+});
+
+test('main gives each Linux partition its own modules, and the partitions together run every module once', async () => {
+  const inventory = realInventory();
+  const ran = [];
+  for (const name of LINUX_PARTITION_NAMES) {
+    const { calls, spawnFn } = fakeSpawn({ code: 0 });
+    assert.equal(await main(['run', name], { cwd: ROOT, root: ROOT, spawnFn, stderr: quietStderr() }), 0, name);
+    assert.equal(calls.length, 1, name);
+    const { args } = calls[0];
+    assert.deepEqual(args.slice(0, 3), ['--test', '--test-concurrency=1', `--test-timeout=${15 * 60_000}`], name);
+    const files = args.slice(3).map((file) => path.relative(TEST_DIR, file).split(path.sep).join('/'));
+    assert.deepEqual(files, linuxPartition(inventory, name), name);
+    ran.push(...files);
+  }
+  assert.equal(new Set(ran).size, ran.length, 'a module ran in two partitions');
+  assert.deepEqual([...ran, ...PRE_RUN].sort(), inventory);
 });
 
 test('Linux aggregate preserves both required check names and fails unless every partition succeeds', () => {
@@ -282,16 +383,25 @@ test('Linux aggregate preserves both required check names and fails unless every
   assert.match(body, /^    name: Node \$\{\{ matrix.node-version \}\} \(ubuntu-latest\)$/m);
   assert.match(body, /^    needs: test$/m);
   assert.match(body, /^    if: always\(\)$/m);
-  assert.match(body, /^          - 20\.x$/m);
-  assert.match(body, /^          - 22\.x$/m);
-  assert.match(body, /PARTITION_RESULT: \$\{\{ needs.test.result \}\}/);
+  // The node-version axis renders exactly the two required check names.
+  const versions = [...body.match(/^\s+node-version:\r?\n((?:[ \t]+- [0-9.x]+\r?\n)+)/m)[1].matchAll(/- ([0-9.x]+)/g)].map((m) => m[1]);
+  assert.deepEqual(versions, ['20.x', '22.x']);
+  const nameTemplate = body.match(/^    name: (.*?)\r?$/m)[1];
+  assert.deepEqual(versions.map((version) => nameTemplate.replaceAll('${{ matrix.node-version }}', version)),
+    ['Node 20.x (ubuntu-latest)', 'Node 22.x (ubuntu-latest)']);
+  // The whole value, so a suffix cannot turn every result into one the command rejects or accepts.
+  const values = [...body.matchAll(/^\s+PARTITION_RESULT: (.*?)\r?$/gm)].map((match) => match[1]);
+  assert.deepEqual(values, ['${{ needs.test.result }}']);
   assert.match(body, /run: test "\$PARTITION_RESULT" = "success"/);
+  // The command the workflow runs, not a copy of it.
+  const commands = body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
+  assert.equal(commands.length, 1);
   // The aggregate itself runs on Ubuntu; Windows still checks its workflow
   // contract above without requiring a POSIX shell in the Windows test shard.
   if (process.platform === 'win32') return;
   for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
-    const check = spawnSync('sh', ['-c', 'test "$PARTITION_RESULT" = "success"'], {
-      env: { ...process.env, PARTITION_RESULT: result },
+    const check = spawnSync('sh', ['-c', commands[0]], {
+      env: { ...process.env, PARTITION_RESULT: values[0].replaceAll('${{ needs.test.result }}', result) },
     });
     assert.equal(check.status === 0, result === 'success', `aggregate accepted ${result}`);
   }
