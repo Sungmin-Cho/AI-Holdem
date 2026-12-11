@@ -25,11 +25,13 @@ concurrency:
 # per run for the placement below, Node 20.x | Node 22.x. On the placement those
 # runs used, the sums match each Run tests step within 0.5 min (in study-a,
 # tap-file-timing names a few app-command-store tests app-recovery-exit; they
-# are counted back). Setup adds under 1 min to a job.
+# are counted back). Outside the Run tests step a job spent at most 1.0 min on
+# setup (job set-up, checkout, setup-node, npm ci) and at most 2.2 min in all;
+# Windows rest, with its pre-steps, 2.5 median and 3.5 max; Linux at most 0.4.
 #   study-a 24.9/29.4 | 24.6/27.6   study-b 22.8/28.5 | 22.8/27.2
 #   learning-a 26.5/29.3 | 27.7/28.7   learning-b 25.5/28.9 | 26.6/28.2
 #   loop 18.1/20.9 | 18.6/34.6   loop-b 27.7/28.9 | 23.9/26.8
-#   recovery 24.3/27.1 | 24.6/27.2   rest 13.4/16.3 | 12.5/16.0 (+2 min pre-steps)
+#   recovery 24.3/27.1 | 24.6/27.2   rest 13.4/16.3 | 12.5/16.0
 #   Linux services 17.6/19.0 | 14.7/15.5   loops 18.2/21.9 | 18.8/20.1
 #   Linux rest 22.0/24.6 | 22.8/23.7
 # Before #394: study-b 32.9/40.5 | 33.2/39.1, learning-a 33.6/36.8 | 34.2/35.4,
