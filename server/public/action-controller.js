@@ -232,6 +232,9 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
     const captured = request;
     const generation = requestGeneration;
     const stillCurrent = () => requestGeneration === generation && request === captured && currentId() === captured.decisionId;
+    // The answer is about the decision the POST was sent on. If the table has since painted another
+    // (a stream view), the notice it shows is that decision's: the answer neither sets nor clears it.
+    const tell = (next) => { if (!unpainted()) notice = next; };
     sendingCount += 1;
     setPhase('sending');
     try {
@@ -240,7 +243,7 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         // Observe a late settlement even after the timeout race has ended, but
         // never resurrect a request terminalized by rejection/advancement.
         if (stillCurrent() && response?.ok === true) {
-          notice=null;
+          tell(null);
           if (!knownReceipt || knownReceipt.requestId === captured.requestId) {
             rememberReceipt({ decisionId: captured.decisionId, requestId: captured.requestId, phase: 'accepted' });
           }
@@ -249,7 +252,7 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         return response;
       });
       if (stillCurrent() && result?.ok !== true) {
-        notice={code:result?.code??'NETWORK_ERROR'};
+        tell({code:result?.code??'NETWORK_ERROR'});
         if (result && ['DECISION_CLOSED', 'STALE_DECISION'].includes(result.code)) {
           closedDecisionId = captured.decisionId;
           release();
@@ -260,7 +263,7 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         if (result?.code === 'GAME_PAUSED' && result.cancelled?.decisionId === captured.decisionId
           && result.cancelled?.requestId === captured.requestId) {
           release();
-          notice = { code: 'ACTION_CANCELLED' };
+          tell({ code: 'ACTION_CANCELLED' });
           // A status read started before this proof may still report the gate as
           // open; drop it so only a later read can unlock input.
           ++revision;
@@ -269,12 +272,12 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         // Both codes are terminal for this exact request id and digest.
         if (result?.code === 'ACTION_CANCELLED' || result?.code === 'ACTION_REJECTED') {
           release();
-          notice = { code: result.code };
+          tell({ code: result.code });
         }
         await reconcile();
       }
     } catch (error) {
-      if (stillCurrent()) { notice={code:error.code??error.message};errorCode = error.message; await reconcile(); }
+      if (stillCurrent()) { tell({code:error.code??error.message});errorCode = error.message; await reconcile(); }
     } finally { sendingCount -= 1; emit(); }
     return state();
   }
