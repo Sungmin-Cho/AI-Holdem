@@ -860,7 +860,7 @@ function optionsForChild(options) {
 const PENDING_READ_WAIT_MS = 2 * DELETE_PENDING_WAIT_MS;
 export function isPendingReadFailure(error, platform = process.platform) {
   if (error?.code !== 'STUDY_DESCRIPTOR_CORRUPT') return false;
-  return error.reclaimPending === true || (platform === 'win32' && (error.fsCode === 'EPERM'));
+  return error.reclaimPending === true || (platform === 'win32' && (error.fsCode === 'EPERM' || error.fsCode === 'EBUSY'));
 }
 export async function readSettled(read, deadline, { platform = process.platform } = {}) {
   let bound = null;
