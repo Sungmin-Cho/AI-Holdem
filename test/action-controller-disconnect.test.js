@@ -717,6 +717,76 @@ test('#396: an acceptance during a viewless reconnect holds against a read that 
   assert.equal(r.posts.length, 1, 'neither the accepted fold nor a new one is sent');
 });
 
+test('#396: after a reload, the retry\'s 200 arriving before a read that took the status earlier keeps the acceptance', async (t) => {
+  const saved = { decisionId: D1, requestId: '00000000-0000-4000-8000-0000000000aa', action: 'fold' };
+  const r = rig(t, { values: new Map([['holdem.action.v1.game-a', JSON.stringify(saved)]]) });
+  const connecting = r.controller.connect(snap(3, D1));
+  await settle();
+  await r.refuse(r.pending()[0]);
+  await connecting;
+  // The stream fails before anything is painted, and the saved request's retry is pressed (review r8).
+  r.controller.disconnect();
+  const retrying = r.controller.retry();
+  await settle();
+  assert.equal(r.posts.length, 1);
+  assert.deepEqual(r.posts[0].body, saved, 'the retry resends the saved request');
+  // The reconnect's read takes its status (no receipt yet) before the relay accepts the retry; the 200 arrives
+  // between the read's snapshot and its status.
+  const again = r.controller.connect(snap(3, D1));
+  await settle();
+  const read = r.pending()[0];
+  read.settled = true;
+  read.snapshot.resolve(snap(3, D1));
+  await settle();
+  await r.reply(r.posts[0], { ok: true });
+  read.status.resolve(status(D1, { phase: 'unreceived' }));
+  await settle();
+  await again;
+  await retrying;
+  assert.deepEqual(visible(r.state), { phase: 'accepted', decisionId: D1, requestId: saved.requestId, input: false, retry: false, notice: null },
+    'the acceptance is D1\'s: the read that took the status earlier keeps the request');
+  void r.controller.retry(); void r.controller.send('fold');
+  await settle();
+  assert.equal(r.posts.length, 1, 'neither the accepted retry nor a new fold is sent');
+});
+
+test('#396: a late 200 for a request the relay already rejected leaves the correction\'s retry alone', async (t) => {
+  const r = rig(t);
+  await boot(r);
+  const sendingA = r.controller.send('fold');
+  await settle();
+  const [postA] = r.posts;
+  t.mock.timers.tick(TIMEOUT_MS);
+  await settle();
+  const rejectedA = status(D0, { requestId: postA.body.requestId, phase: 'rejected', reason: 'ILLEGAL_ACTION' });
+  // The deadline's read finds A rejected by the engine; A's 200 is still on its way (review r8).
+  await r.answer(r.pending()[0], snap(1, D0), rejectedA);
+  await sendingA;
+  assert.deepEqual(visible(r.state), { phase: 'rejected', decisionId: D0, requestId: null, input: true, retry: false, notice: 'ILLEGAL_ACTION' });
+  // The correction B is cut before it reaches the relay, which still reports A's rejection.
+  const sendingB = r.controller.send('call');
+  await settle();
+  const postB = r.posts[1];
+  await r.cut(postB);
+  await r.answer(r.pending()[0], snap(1, D0), rejectedA);
+  await sendingB;
+  const offered = visible(r.state);
+  assert.deepEqual(offered, { phase: 'unknown', decisionId: D0, requestId: postB.body.requestId, input: false, retry: true, notice: 'Failed to fetch' });
+  await r.reply(postA, { ok: true });
+  assert.deepEqual(visible(r.state), offered, 'the late 200 of the released request A changes nothing');
+  void r.controller.reconcile();
+  await settle();
+  await r.answer(r.pending()[0], snap(1, D0), rejectedA);
+  assert.equal(r.state.canRetry, true, 'B\'s retry is still offered');
+  const retrying = r.controller.retry();
+  await settle();
+  assert.equal(r.posts.length, 3);
+  assert.deepEqual(r.posts[2].body, postB.body, 'the retry resends B as it was');
+  await r.reply(r.posts[2], { ok: true });
+  await retrying;
+  assert.equal(r.state.phase, 'accepted');
+});
+
 test('#396: a stream view that brings back the held request\'s decision offers no retry while its read is pending', async (t) => {
   const r = rig(t);
   await boot(r, 2, D1);
