@@ -117,6 +117,20 @@ test('the kernel is cfr.js bit for bit where it takes its other paths', () => {
   sideBySide('flop-minimal-5', flop, [1, 3]);
 });
 
+test('before any iteration every average strategy is uniform, as in cfr.js: exploitability and game values bit for bit', () => {
+  // No regret and no strategy sum yet: cfr.js plays each action with 1 / actions, the kernel must too.
+  const flop = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 5,
+    ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  for (const [name, description] of [['river light', presetSpec('river', 'light')], ['turn standard', presetSpec('turn', 'standard')], ['flop minimal 5', flop]]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const reference = referenceFor(kernelSpot, description);
+    const { solver } = createLocalSolver({ spot: kernelSpot });
+    assert.equal(solver.iteration, 0);
+    assert.ok(Object.is(solver.exploitability(), reference.solver.exploitability()), `${name}: exploitability`);
+    for (const p of [0, 1]) assert.ok(Object.is(solver.gameValue(p), reference.solver.gameValue(p)), `${name}: game value ${p}`);
+  }
+});
+
 // ------------------------------------------------------------ shared storage
 const ONE_EACH = spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '9c'], pot: 10, stack: 30, ranges: [{ KK: 1 }, { 99: 1 }],
   tree: { bet: [0.5], raise: [], maxRaises: 0 } });
@@ -227,6 +241,51 @@ test('a traversal that throws leaves the iteration uncounted and the solver brok
   const riverSolver = createSplitSolver({ spot: river, plan: riverPlan, upper: riverUpper, transport: sameThreadTransport({ spot: river, plan: riverPlan, utility: riverUtility }), utility: riverUtility });
   assert.equal(codeOf(() => riverSolver.iterate()), 'SOLVER_INTERNAL');
   assert.equal(riverSolver.iteration, 0);
+});
+
+test('child values out of any traversal range break the split solve before the upper part sums them', () => {
+  // The coordinator checks what a worker sends; the split solver checks what any transport gives it, too.
+  const kernelSpot = prepareKernelSpot(presetSpec('turn', 'light'));
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot);
+  for (const value of [Number.MAX_VALUE, 1e50, Number.NaN, Number.NEGATIVE_INFINITY]) {
+    const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+    const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+    let calls = 0;
+    const transport = { sync: true, eval(step) { calls += 1; const outs = inner.eval(step); if (calls === 3) outs[0][outs[0].length - 1] = value; return outs; } };
+    const solver = createSplitSolver({ spot: kernelSpot, plan, upper, transport, utility });
+    assert.equal(solver.iterate(), 1);
+    const before = Buffer.from(upper.pages().regrets[0].buffer).toString('base64');
+    assert.equal(codeOf(() => solver.iterate()), 'SOLVER_INTERNAL', String(value));
+    assert.equal(solver.iteration, 1);
+    assert.equal(solver.broken.code, 'SOLVER_INTERNAL');
+    assert.equal(codeOf(() => solver.exploitability()), 'SOLVER_INTERNAL');
+    assert.equal(calls, 3, 'nothing ran after the failure');
+    // The bad vector never reached the upper part's update of this traversal.
+    assert.equal(Buffer.from(upper.pages().regrets[0].buffer).toString('base64'), before, `${value}: upper regrets unchanged`);
+  }
+});
+
+test('breakWith marks the split solver broken from outside: the first error stays, every later call is refused unrun', () => {
+  const kernelSpot = prepareKernelSpot(presetSpec('turn', 'light'));
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot);
+  const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+  const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+  let calls = 0;
+  const transport = { sync: true, eval(step) { calls += 1; return inner.eval(step); } };
+  const solver = createSplitSolver({ spot: kernelSpot, plan, upper, transport, utility });
+  assert.equal(solver.iterate(), 1);
+  const ran = calls;
+  const lost = Object.assign(new Error('a worker exited'), { code: 'SOLVER_WORKER_FAILED' });
+  solver.breakWith(lost);
+  solver.breakWith(Object.assign(new Error('later'), { code: 'SOLVER_CLOSED' }));
+  assert.equal(solver.broken, lost);
+  assert.equal(codeOf(() => solver.iterate()), 'SOLVER_WORKER_FAILED');
+  assert.equal(codeOf(() => solver.exploitability()), 'SOLVER_WORKER_FAILED');
+  assert.equal(codeOf(() => solver.gameValue(1)), 'SOLVER_WORKER_FAILED');
+  assert.equal(solver.iteration, 1);
+  assert.equal(calls, ran, 'nothing ran after breakWith');
 });
 
 test('threads 0: one operation at a time, a storage copy that later iterations do not touch, nothing after close', async () => {

@@ -188,6 +188,23 @@ test('a start that fails ends what it started and rejects; the rejection can ret
   assert.ok(stuck.created[0].exited);
 });
 
+test('a worker that ends by itself breaks an idle solve at once, before any call, and the reason says so', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const threads of [1, 2]) {
+    const fakes = fakeWorkers();
+    // A round trip far longer than the test: only the exit itself can break the solve this fast.
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300, roundTripMs: 600_000 });
+    await solver.iterate();
+    assert.equal(solver.state, 'ready');
+    fakes.created[threads - 1].exit(0);
+    assert.equal(solver.state, 'broken', `threads ${threads}: broken as the exit is seen`);
+    await assert.rejects(solver.iterate(), (error) => error.code === 'SOLVER_WORKER_FAILED' && /exited/.test(error.message));
+    assert.equal(solver.iteration, 1);
+    assert.deepEqual(await solver.close(), { confirmed: true });
+    assert.ok(fakes.created.every((worker) => worker.exited));
+  }
+});
+
 test('every protocol fault breaks the solve: an exit, a wrong answer, a stale answer, a worker error, silence', async () => {
   // The end comes after the answer has been delivered.
   const exitAfter = (type, code) => ({ worker, message }) => { if (message.type === type) setImmediate(() => setImmediate(() => worker.exit(code))); return message; };
