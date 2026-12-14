@@ -1442,6 +1442,53 @@ test('#403: before the first paint, a read whose paint app.js skips applies as a
   assert.equal(r.posts.length, 0, 'the delivered request is never sent again');
 });
 
+// A read whose paint app.js skipped proves nothing to the table: until a read paints its decision the
+// retry stays shut, also once a stream frame paints that decision. That read applies what the status
+// says of the request held (its receipt, or its cancellation or rejection by the relay), as main applies
+// it; with no receipt it offers the retry again, as main does.
+const SAVED_D1 = { decisionId: D1, requestId: '00000000-0000-4000-8000-0000000000aa', action: 'fold' };
+const UNPAINTED_RECEIPTS = [
+  // [label, status fields given the saved request id, the state the painting read leaves]
+  ['delivered', (requestId) => ({ requestId, phase: 'delivered' }), { phase: 'delivered', requestId: SAVED_D1.requestId, input: false, retry: false, notice: null }],
+  ['accepted', (requestId) => ({ requestId, phase: 'accepted' }), { phase: 'accepted', requestId: SAVED_D1.requestId, input: false, retry: false, notice: null }],
+  ['cancelled', (requestId) => ({ cancelled: [requestId] }), { phase: 'idle', requestId: null, input: true, retry: false, notice: 'ACTION_CANCELLED' }],
+  ['rejected', (requestId) => ({ requestId: '00000000-0000-4000-8000-0000000000bb', phase: 'delivered', rejected: [requestId] }), { phase: 'delivered', requestId: null, input: false, retry: false, notice: 'ACTION_REJECTED' }],
+  ['unreceived', () => ({}), { phase: 'unreceived', requestId: SAVED_D1.requestId, input: false, retry: true, notice: null }],
+];
+for (const [label, fieldsOf, end] of UNPAINTED_RECEIPTS) {
+  test(`#403: a skipped paint of a saved request's decision (${label}) keeps its retry shut when a stream frame paints that decision, until a read applies it`, async (t) => {
+    const r = rig(t, { values: new Map([['holdem.action.v1.game-a', JSON.stringify(SAVED_D1)]]) });
+    const connecting = r.controller.connect(snap(2, D1));
+    await settle();
+    await r.refuse(r.pending()[0]);
+    await settledNow(connecting, 'the reload');
+    // A replayed frame paints D0; the poll reads D1, whose paint app.js skips.
+    r.controller.observe(viewOf(D0), { revision: 1 });
+    r.paints.skip = 1;
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(2, D1), status(D1, fieldsOf(SAVED_D1.requestId)));
+    assert.deepEqual({ ...visible(r.state), errorCode: r.state.errorCode },
+      { phase: 'unknown', decisionId: D1, requestId: SAVED_D1.requestId, input: false, retry: false, notice: null, errorCode: 'UNPAINTED' });
+    // The stream republishes D1: the table shows it, but no read has applied it.
+    r.controller.observe(viewOf(D1), { revision: 3 });
+    assert.equal(r.state.canRetry, false, 'no retry before a read applies D1');
+    void r.controller.retry();
+    await settle();
+    assert.equal(r.posts.length, 0, 'the saved request is not sent');
+    // The poll's next read paints D1 and applies its status.
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending()[0], snap(3, D1), status(D1, fieldsOf(SAVED_D1.requestId)));
+    assertLive(r.state, 'after the painting read');
+    assert.deepEqual({ ...visible(r.state), errorCode: r.state.errorCode }, { ...end, decisionId: D1, errorCode: null });
+    void r.controller.retry();
+    await settle();
+    assert.deepEqual(r.posts.map(({ body }) => body.requestId), end.retry ? [SAVED_D1.requestId] : [],
+      end.retry ? 'with no receipt the retry sends the saved request' : 'the saved request is never sent');
+  });
+}
+
 // ---------------------------------------------------------------------------------------------------
 // #403 ③: while a reconnect snapshot has no view for the seat (the relay recovered without its saved
 // projection) the controller's decision is null, and the table still shows the decision the POST was
@@ -1515,6 +1562,7 @@ const VIEWLESS_UNKNOWN = [
   ['RELAY_UNAVAILABLE', (r, post) => r.reply(post, { ok: false, code: 'RELAY_UNAVAILABLE' })],
   ['GAME_PAUSED with no proof', (r, post) => r.reply(post, { ok: false, code: 'GAME_PAUSED' })],
   ['GAME_PAUSED proving another request\'s cancellation', (r, post) => r.reply(post, { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D1, requestId: '00000000-0000-4000-8000-0000000000bb' } })],
+  ['GAME_PAUSED proving this request id\'s cancellation on another decision', (r, post) => r.reply(post, { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D0, requestId: post.body.requestId } })],
 ];
 for (const [label, answer] of VIEWLESS_UNKNOWN) {
   test(`#403: ${label} answering a POST during a viewless reconnect keeps the request: the retry is offered when the decision comes back`, async (t) => {
@@ -1580,4 +1628,56 @@ test('#403: the cancellation proof during a viewless reconnect leaves the poll\'
   await r.answer(r.pending()[0], snap(4, D1), status(D1, { paused: true }));
   assertLive(r.state, 'after the read');
   assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D1, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
+});
+
+// The proof of a request whose decision is not the controller's never drops the read pending then,
+// also when the controller holds another decision (the stream opened D2 during the reconnect): that
+// read is D2's, and it alone settles D2.
+test('#403: the cancellation proof of a request held through a viewless reconnect leaves the read of the decision opened since to apply', async (t) => {
+  const r = rig(t);
+  const { post, sending } = await viewlessPost(r);
+  r.controller.observe(viewOf(D2), { revision: 4 });
+  await settle();
+  assert.equal(r.state.phase, 'reconciling', 'D2 is read');
+  await r.reply(post, { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D1, requestId: post.body.requestId } });
+  await settledNow(sending, 'the answered POST');
+  assert.equal(r.pending().length, 1, 'D2\'s read is still pending');
+  assert.deepEqual(visible(r.state), { phase: 'reconciling', decisionId: D2, requestId: null, input: false, retry: false, notice: null },
+    'the request is released; D1\'s notice is not D2\'s, and the phase is the pending read\'s');
+  await r.answer(r.pending()[0], snap(4, D2), status(D2));
+  assertLive(r.state, 'after the read');
+  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D2, requestId: null, input: true, retry: false, notice: null });
+});
+
+// Before the first paint (a reload whose first read failed, then its retry), an answer that ends the
+// request during a viewless reconnect sets the notice of the decision the request was sent on: the
+// first paint of that decision keeps it.
+test('#403: an answer ending a reload\'s retry during a viewless reconnect before the first paint stays on that decision\'s first paint', async (t) => {
+  const saved = { decisionId: D1, requestId: '00000000-0000-4000-8000-0000000000aa', action: 'fold' };
+  const r = rig(t, { values: new Map([['holdem.action.v1.game-a', JSON.stringify(saved)]]) });
+  const connecting = r.controller.connect(snap(1, D1));
+  await settle();
+  await r.refuse(r.pending()[0]);
+  await settledNow(connecting, 'the reload');
+  assert.equal(r.state.canRetry, true, 'the saved request\'s retry is offered');
+  const retrying = r.controller.retry();
+  await settle();
+  const [post] = r.posts;
+  assert.equal(post.body.requestId, saved.requestId);
+  r.controller.disconnect();
+  const reconnecting = r.controller.connect({ revision: 3, view: null });
+  await settle();
+  await r.answer(r.pending()[0], { revision: 3, view: null }, status(D1));
+  await settledNow(reconnecting, 'the reconnect');
+  await r.reply(post, { ok: false, code: 'ACTION_CANCELLED' });
+  await settledNow(retrying, 'the answered retry');
+  assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: null, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
+  const emitted = r.emitted.length;
+  r.controller.observe(viewOf(D1), { revision: 4 });
+  assert.equal(r.emitted[emitted]?.notice?.code, 'ACTION_CANCELLED', 'D1\'s first paint keeps its notice');
+  await settle();
+  await r.answer(r.pending()[0], snap(4, D1), status(D1));
+  assertLive(r.state, 'after the read');
+  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D1, requestId: null, input: true, retry: false, notice: 'ACTION_CANCELLED' });
+  assert.equal(r.posts.length, 1, 'the cancelled request is never sent again');
 });

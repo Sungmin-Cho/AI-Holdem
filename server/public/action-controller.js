@@ -58,7 +58,9 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   const key = typeof gameEpoch === 'string' && gameEpoch ? `holdem.action.v1.${gameEpoch}` : null;
   const currentId = () => view?.legal?.decisionId ?? null;
   const state = () => Object.freeze({ phase, requestId: request?.requestId ?? null,
-    decisionId: currentId(), canRetry: Boolean(request && request.decisionId === currentId() && !view?.gameOver && !sendingCount && !knownReceipt && ['unreceived', 'unknown'].includes(phase) && !unpainted()), disabled: !currentId() || Boolean(view?.gameOver) || WAITING.has(phase) || unpainted(),
+    // #403: a read whose paint app.js skipped (UNPAINTED) applied nothing of its status; the retry waits
+    // for a read that paints, also once a stream frame paints that decision (!unpainted()).
+    decisionId: currentId(), canRetry: Boolean(request && request.decisionId === currentId() && !view?.gameOver && !sendingCount && !knownReceipt && ['unreceived', 'unknown'].includes(phase) && !unpainted() && errorCode !== 'UNPAINTED'), disabled: !currentId() || Boolean(view?.gameOver) || WAITING.has(phase) || unpainted(),
     notice: notice ? Object.freeze({...notice}) : null,
     message: phase === 'idle' && !currentId() ? (view?.gameOver ? '게임이 끝났습니다. 학습실에서 복습을 이어갈 수 있습니다.' : '다른 플레이어의 차례를 기다리고 있습니다.') : (MESSAGES[errorCode === 'STORAGE' ? 'storage' : phase] ?? MESSAGES.unknown), errorCode });
   const emit = () => { const next = state(); onState(next); return next; };

@@ -2794,8 +2794,9 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       const relay = displayRelay(snapshotOf(FOLD_VIEW, 1));
       // The relay's decision moved on before the fold reached it (a participant's game gives the host a
       // turn deadline, tools/session-manager.js actionTimeoutMsFor): it answers STALE_DECISION
-      // (server/action-receipts.js:356), and the hand that ended the host's seat is committed, its frame
-      // not yet on the table's stream.
+      // (server/action-receipts.js:356) while the host is still seated. Only then is the hand that ended
+      // the host's seat committed (a POST after that meets the spectator guard first, server/server.js
+      // handleAction's SPECTATOR_READ_ONLY), its frame not yet on the table's stream.
       relay.answer = () => reply(409, { ok: false, code: 'STALE_DECISION' });
       const spectator = spectatorSnapshotAt(2);
       let app = null;
@@ -2803,7 +2804,6 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       try {
         app.commit(relay.held);
         await app.loading; await app.opened(); await app.settled();
-        relay.held = spectator;
         relay.holdAnswers = pending;
         const { sent } = await app.pressFold();
         await app.settled();
@@ -2811,6 +2811,8 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
           await sent; await app.settled();
           assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'the refusal\'s notice is on the old decision');
         }
+        assert.equal(app.posts.length, 1, 'the fold reached the relay before the seat was out');
+        relay.held = spectator;
         app.spectate({ revision: 2, snapshot: spectator }); await app.settled();
         assert.deepEqual({ controller: app.controller, bar: app.dock().bar, notice: app.notice() }, { controller: null, bar: false, notice: { hidden: true, text: '' } },
           'the spectator\'s table has no dock and no notice');
