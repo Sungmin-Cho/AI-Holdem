@@ -133,9 +133,10 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         // An unreceived server read cannot replace an unread local intent.
         // Retry initialization against this authoritative decision before unlock.
         if (!storageLoaded) load();
-        // #403: a paint app.js skipped is no paint. On a decision the table does not show, input and
-        // the retry stay shut (unpainted()) in a phase the poll reads again, until a read paints it.
-        if (onSnapshot(snapshot) === false && shown !== decisionId) throw new Error('UNPAINTED');
+        // #403: a paint app.js skipped is no paint. On a decision other than the one the table shows
+        // (unpainted(): the view is already the snapshot's), input and the retry stay shut in a phase the
+        // poll reads again, until a read paints it. Before the first paint the read applies as any read.
+        if (onSnapshot(snapshot) === false && unpainted()) throw new Error('UNPAINTED');
         showing(decisionId);
         if ((request && request.decisionId !== decisionId) || (knownReceipt && knownReceipt.decisionId !== decisionId)) release();
         // #235: the server's durable cancellation of this exact request is the one

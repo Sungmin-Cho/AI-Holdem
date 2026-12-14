@@ -2773,12 +2773,16 @@ test('#403: a read whose paint app.js skips leaves the dock the table shows shut
 // row in spectator mode, not the notice beside it), nor come back when a POST the detached controller still
 // had on its way ends.
 function spectatorSnapshotAt(revision) {
-  const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
-  const { state } = startHand(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], names, mode: 'tournament', hostName: '나', button: 1 }), { rng: mulberry32(403) });
+  const names = generatePersonas(4, { excludeNames: ['나', '민준'] }).map((persona) => persona.name);
+  // A tournament with a second human, so the host's elimination does not end it (engine/hand.js:771-777
+  // ends a game with no live human; the host would then be 'finished', not a spectator).
+  const { state } = startHand(createGame({ aiCount: 4, startStack: 5000, blinds0: [25, 50], names, mode: 'tournament', hostName: '나', button: 1,
+    participants: [{ playerId: 'h1', name: '민준', participantId: 'part-1' }] }), { rng: mulberry32(403) });
   // The host's seat out, as the engine marks a seat with no chips at a hand's end (engine/hand.js:762-766)
   // and as test/spectator-projection.test.js marks one; the relay's projections of that state.
   const host = state.seats.find(({ playerId }) => playerId === HOST_ID);
   host.stack = 0; host.out = true;
+  assert.equal(state.gameOver, false);
   const snapshot = publicSnapshot({ revision, view: viewFor(state, HOST_ID), spectatorView: spectatorView(state), log: [] }, null, HOST_ID);
   assert.equal(snapshot.viewerRole, 'spectator', 'the relay serves the host the spectator\'s snapshot');
   return snapshot;
@@ -2788,13 +2792,18 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
     await t.test(pending ? 'the fold\'s POST on its way when the spectator\'s snapshot arrives' : 'the fold\'s refusal on the table when the spectator\'s snapshot arrives', async () => {
       const clock = fakeClock();
       const relay = displayRelay(snapshotOf(FOLD_VIEW, 1));
-      // The relay's decision moved on before the fold reached it (server/action-receipts.js:356).
+      // The relay's decision moved on before the fold reached it (a participant's game gives the host a
+      // turn deadline, tools/session-manager.js actionTimeoutMsFor): it answers STALE_DECISION
+      // (server/action-receipts.js:356), and the hand that ended the host's seat is committed, its frame
+      // not yet on the table's stream.
       relay.answer = () => reply(409, { ok: false, code: 'STALE_DECISION' });
+      const spectator = spectatorSnapshotAt(2);
       let app = null;
       app = appTable(relay.network(() => app), clock);
       try {
         app.commit(relay.held);
         await app.loading; await app.opened(); await app.settled();
+        relay.held = spectator;
         relay.holdAnswers = pending;
         const { sent } = await app.pressFold();
         await app.settled();
@@ -2802,8 +2811,6 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
           await sent; await app.settled();
           assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'the refusal\'s notice is on the old decision');
         }
-        const spectator = spectatorSnapshotAt(2);
-        relay.held = spectator;
         app.spectate({ revision: 2, snapshot: spectator }); await app.settled();
         assert.deepEqual({ controller: app.controller, bar: app.dock().bar, notice: app.notice() }, { controller: null, bar: false, notice: { hidden: true, text: '' } },
           'the spectator\'s table has no dock and no notice');

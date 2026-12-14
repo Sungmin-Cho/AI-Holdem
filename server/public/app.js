@@ -2391,12 +2391,11 @@ async function initializeController() {
       const result = await response.json();
       return response.ok ? result : { ...result, ok: false };
     },
-    // #403: returns whether it painted. A snapshot older than the last frame applied is skipped, and
-    // the controller must not take it for a paint.
+    // #403: a snapshot older than the last frame applied is not painted, and returns false so the
+    // controller does not take it for a paint (a paint returns nothing, as the controller's default).
     onSnapshot: (snapshot) => {
       if (snapshot.revision < revision) return false;
       renderSnapshot(snapshot); revision = snapshot.revision;
-      return true;
     },
     onState: (state) => {
       // #403: a controller renderSnapshot detached (the seat became a spectator's) paints nothing.

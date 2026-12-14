@@ -457,6 +457,8 @@ export async function exploreFoldResume(path, { depth: wanted = {}, limit = 1500
     // Off D0 the request goes only with a read the table applied (a stale one keeps it), or a close.
     if(state.decisionId!==legal.decisionId&&state.requestId===null&&!w.appliedOther&&!w.closed)
       w.errors.push(`${at}: the request was released with no current read`);
+    // The answer that closed the decision released its request (#403), whatever decision the controller holds.
+    if(w.closed&&state.requestId===w.request.requestId)w.errors.push(`${at}: the closed decision's request is still held`);
     // app.js's dock sends the controller's decision (sendAction passes none): while the table shows another
     // (connect() took a view no read has applied yet), input is shut (#396).
     const onScreen={0:null,1:legal.decisionId,2:null,3:null,4:NEXT_ID}[w.rendered];
