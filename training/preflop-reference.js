@@ -44,7 +44,12 @@ function observation(s) {
     currentBet:s.currentBet,actorBet:s.actorBet,toCall:s.toCall,minRaiseTo:s.minRaiseTo,maxRaiseTo:s.maxRaiseTo,
     effectiveStack:s.effectiveStack,forced:s.forced,publicSeats:seats,priorActions:priors,
     legal:{decisionId:s.legal.decisionId,canCheck:s.legal.canCheck,canRaise:s.legal.canRaise,
-      callAmount:s.legal.callAmount,minRaiseTo:s.legal.minRaiseTo,maxRaiseTo:s.legal.maxRaiseTo}};
+      callAmount:s.legal.callAmount,minRaiseTo:s.legal.minRaiseTo,maxRaiseTo:s.legal.maxRaiseTo},
+    // Issue 406: the scoring-exclusion markers bind a reference to its decision too, so a
+    // reference resolved without them never grades a snapshot that carries one. Absent on
+    // every other snapshot, which keeps their observation as it was.
+    ...(Object.hasOwn(s,'anteChips')?{anteChips:s.anteChips}:{}),
+    ...(Object.hasOwn(s,'paidPlaces')?{paidPlaces:s.paidPlaces}:{})};
 }
 
 export function resolvePreflopReference(snapshot, dataset) {

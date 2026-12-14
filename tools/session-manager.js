@@ -12,7 +12,8 @@ import {
   resolveCurrentSession,
   ensureSessionStore,
 } from "../engine/session-catalog.js";
-import { normalizeSetup, setupToArgs } from "../shared/game-setup.js";
+import { normalizeSetup, setupError, setupToArgs } from "../shared/game-setup.js";
+import { assertNewGameRules } from "./game-loop.js";
 import {
   ALLOWED_COMMANDS,
   ABORTABLE_ERROR_CODES,
@@ -854,6 +855,17 @@ export function createSessionManager({
       } catch (err) {
         if (roomLocked) safeUnlock(body.requestId);
         throw err;
+      }
+    }
+    // Issue 406: a new game's chip total is checked over the roster resolved here (the
+    // room's participants included) before the command is accepted: a replacement or a
+    // restart that the launcher would refuse must not end the current game first.
+    if (setup && ["restart", "replace-current", "start"].includes(body.kind)) {
+      try {
+        assertNewGameRules(setupToArgs(setup));
+      } catch (error) {
+        if (roomLocked) safeUnlock(body.requestId);
+        throw error?.code === "USAGE" ? setupError(error.field ?? "stack") : error;
       }
     }
     let jevConfig;

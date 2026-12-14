@@ -21,9 +21,15 @@ function invalid(message) {
 
 export function icmEquities(stacks, prizes) {
   if (!Array.isArray(stacks) || stacks.length < 1 || stacks.length > MAX_SEATS) throw invalid('stacks must list 1 to 9 seats');
-  if (!stacks.every((stack) => Number.isSafeInteger(stack) && stack >= 0)) throw invalid('stacks must be non-negative integer chips');
+  // Indexed loops: `every` skips the holes of a sparse list, which would then come back
+  // as holes in the result.
+  for (let i = 0; i < stacks.length; i += 1) {
+    if (!Number.isSafeInteger(stacks[i]) || stacks[i] < 0) throw invalid('stacks must be non-negative integer chips');
+  }
   if (!Array.isArray(prizes) || prizes.length < 1) throw invalid('prizes must list at least one place');
-  if (!prizes.every((prize) => Number.isSafeInteger(prize) && prize >= 0)) throw invalid('prizes must be non-negative whole units');
+  for (let k = 0; k < prizes.length; k += 1) {
+    if (!Number.isSafeInteger(prizes[k]) || prizes[k] < 0) throw invalid('prizes must be non-negative whole units');
+  }
   // Bounding the whole prize pool keeps every partial equity finite (each is at most the
   // pool); the app's pools are 10000 parts.
   let pool = 0;
@@ -33,7 +39,7 @@ export function icmEquities(stacks, prizes) {
   for (let i = 0; i < stacks.length; i += 1) if (stacks[i] > 0) live.push(i);
   if (live.length === 0) throw invalid('no seat has chips');
 
-  const out = stacks.map(() => 0);
+  const out = Array.from({ length: stacks.length }, () => 0);
   const n = live.length;
   const chips = live.map((i) => stacks[i]);
   let total = 0;

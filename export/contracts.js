@@ -10,6 +10,43 @@ function isPlainObject(value) {
     && Object.getPrototypeOf(value) === Object.prototype;
 }
 
+// Rules v3 (issue 406): the ante row is the big blind's, paid from what its blind left,
+// and every payment of an ante hand (blinds, ante, calls, raises to) funds its pots and
+// uncalled returns exactly, so no ante amount is printed that the chips did not pay.
+// Hands of other rules are exported as before.
+function anteHandMismatch(hand) {
+  const start = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, seat.stack]));
+  const blind = hand.posts[1];
+  for (const row of hand.antes) {
+    const left = (start[row.playerId] ?? 0) - (blind?.amount ?? 0);
+    if (row.playerId !== blind?.playerId || row.amount > left || row.allIn !== (row.amount === left)) {
+      return 'ante row is not the big blind\'s';
+    }
+  }
+  let paid = 0;
+  for (const row of [...hand.posts, ...hand.antes]) paid += row.amount;
+  let street = 'preflop';
+  let bets = Object.fromEntries(hand.posts.map((post) => [post.playerId, post.amount]));
+  for (const action of hand.actions) {
+    if (action.street !== street) {
+      street = action.street;
+      bets = {};
+    }
+    const before = bets[action.playerId] ?? 0;
+    if (action.action === 'call') {
+      paid += action.amount;
+      bets[action.playerId] = before + action.amount;
+    } else if (action.action === 'raise') {
+      paid += action.amount - before;
+      bets[action.playerId] = action.amount;
+    }
+  }
+  let funded = 0;
+  for (const pot of hand.pots ?? []) funded += pot.amount;
+  for (const amount of Object.values(hand.uncalledReturns)) funded += amount;
+  return paid === funded ? null : 'ante hand payments do not match its pots';
+}
+
 export function validateCanonicalHand(hand) {
   if (!hand || !Number.isInteger(hand.handNo)) {
     return { exportStatus: 'unsupported', reason: 'missing handNo' };
@@ -39,6 +76,10 @@ export function validateCanonicalHand(hand) {
     if (action.action === 'raise' && !Number.isFinite(action.currentBet)) {
       return { exportStatus: 'unsupported', reason: 'legacy archive: raise without currentBet' };
     }
+  }
+  if (Array.isArray(hand.antes)) {
+    const mismatch = anteHandMismatch(hand);
+    if (mismatch) return { exportStatus: 'unsupported', reason: mismatch };
   }
   return { exportStatus: 'ok' };
 }

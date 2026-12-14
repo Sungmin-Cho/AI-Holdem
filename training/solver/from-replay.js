@@ -16,6 +16,7 @@
 // public-action likelihoods. The host's own range is estimated the same way,
 // because the solver needs the whole range a hand is played with; the host's
 // actual hand is not added to it.
+import { rulesOfRecord } from '../../shared/hand-replay.js';
 import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../../shared/preflop-key.js';
 import { V3_BANDS } from '../../shared/reference-coverage-v3.js';
 import { cardInt, classOfCards } from '../../shared/poker-eval.js';
@@ -57,6 +58,9 @@ function refuse(reason) {
  */
 export function replayPrefix(replay, decisionId) {
   if (!isObject(replay) || !Array.isArray(replay.actions) || typeof decisionId !== 'string') return null;
+  // The record contract every reader shares (issue 406): an unknown rules version, an ante
+  // row on a hand of other rules or a malformed one leaves no prefix to read.
+  try { rulesOfRecord(replay); } catch { return null; }
   const matches = [];
   replay.actions.forEach((action, k) => { if (isObject(action) && action.decisionId === decisionId && action.playerId === HOST_ID) matches.push(k); });
   if (matches.length !== 1) return null;

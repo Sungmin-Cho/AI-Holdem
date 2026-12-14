@@ -362,9 +362,11 @@ export function initGameDir(gameDir, flags, deps = {}) {
   if (ante !== undefined || payouts !== undefined) {
     tournamentRulesOf({ mode: mode ?? 'tournament', ante, payouts, seats: seatCount });
   }
-  // So is the chip total that createGame refuses (issue 406).
-  if (startStack !== undefined && !Number.isSafeInteger(startStack * seatCount)) {
-    throwCoded('BAD_CONFIG', '시작 스택 합계는 안전 정수여야 합니다.');
+  // So is the starting stack that createGame refuses, alone or summed over the seats
+  // (issue 406).
+  if (startStack !== undefined && (!Number.isSafeInteger(startStack) || startStack < 1
+    || !Number.isSafeInteger(startStack * seatCount))) {
+    throwCoded('BAD_CONFIG', '시작 스택은 양의 정수이고 합계는 안전 정수여야 합니다.');
   }
   const jev = opponentRuntime === 'jev' ? validateJevConfig(jevConfig ?? JEV_CONFIG) : undefined;
   if (jevConfig !== undefined && opponentRuntime !== 'jev') throwCoded('JEV_CONFIG_UNSUPPORTED', 'JEV config requires JEV runtime');

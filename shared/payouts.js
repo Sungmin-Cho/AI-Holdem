@@ -66,6 +66,9 @@ export function normalizePayouts(input, { seats } = {}) {
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     const keys = Object.keys(input);
     if (keys.length !== 2 || !keys.includes('presetId') || !keys.includes('shares')) throw invalid('a record has exactly presetId and shares');
+    // A preset id is a string: an array holding the id would pass the lookup below
+    // (property keys are strings) and be stored as given.
+    if (typeof input.presetId !== 'string') throw invalid('a preset id is a string');
     checkShares(input.shares, seats);
     if (input.presetId === 'custom') return custom(input.shares, seats);
     const named = preset(input.presetId, seats);

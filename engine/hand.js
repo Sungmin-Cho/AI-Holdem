@@ -924,8 +924,50 @@ function decisionIdOf(state) {
   return `d-${state.handNo}-${hand.street}-${hand.actionIndex}`;
 }
 
+// Issue 406: the live hand's rules, checked before any of its chips are read (every
+// view, legal-move list and action goes through legalSnapshot). The rules version is
+// the game's: 3 exactly in a game with an ante, else 2 or none (legacy). A v3 hand
+// carries the one ante row startHand wrote: the big blind's, the configured share of
+// the blind it posted, capped by what it had left — or none when the blind took its
+// whole stack. A state that disagrees is refused rather than settled.
+function assertLiveHandRules(state) {
+  const hand = state.hand;
+  const refuse = (message) => {
+    const error = new Error(`STATE_INVALID: ${message}`);
+    error.code = 'STATE_INVALID';
+    throw error;
+  };
+  const anteGame = Object.hasOwn(state.config ?? {}, 'ante');
+  if (hand.rulesVersion !== 3) {
+    if ((hand.rulesVersion !== undefined && hand.rulesVersion !== 2) || anteGame || Object.hasOwn(hand, 'antes')) {
+      refuse('the hand rules do not match the game');
+    }
+    return;
+  }
+  const ante = state.config?.ante;
+  if (!anteGame || ante?.format !== 'bb' || !Number.isInteger(ante.bbPercent) || ante.bbPercent < 10 || ante.bbPercent > 100
+    || !Array.isArray(hand.posts) || hand.posts.length !== 2 || !Array.isArray(hand.antes)) {
+    refuse('an ante hand needs the ante game, its two blinds and its ante rows');
+  }
+  const blind = hand.posts[1];
+  const start = hand.startStacks?.[blind?.playerId];
+  if (!blind || !Number.isSafeInteger(blind.amount) || !Number.isSafeInteger(start) || blind.amount > start) {
+    refuse('the big blind is not recorded');
+  }
+  const left = start - blind.amount;
+  const paid = left === 0 ? 0 : Math.min(left, anteForBlind(blind.amount, ante));
+  const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
+  const rows = hand.antes;
+  if (rows.length !== expected.length || rows.some((row, i) => !row || typeof row !== 'object'
+    || Object.keys(row).length !== 3 || row.playerId !== expected[i].playerId
+    || row.amount !== expected[i].amount || row.allIn !== expected[i].allIn)) {
+    refuse('the ante rows are not the big blind\'s ante');
+  }
+}
+
 function legalSnapshot(state) {
   const hand = state.hand;
+  if (hand) assertLiveHandRules(state);
   const idle = !hand || state.phase !== 'in_hand';
   const toActIdx = idle ? null : hand.toActIdx;
   const toAct = toActIdx != null && needsAction(state, toActIdx)

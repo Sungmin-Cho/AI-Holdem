@@ -127,6 +127,9 @@ test('invalid input is refused with ICM_INVALID', () => {
     [null, [100]], [[100, 200], null], [[Number.MAX_SAFE_INTEGER + 1, 1], [100]],
     [[Number.MAX_SAFE_INTEGER, 1], [100]], [[100, 200], [Number.MAX_SAFE_INTEGER, 1]],
     [[1, 1], [Number.MIN_VALUE, Number.MIN_VALUE]], [[100, 200], [0.5]],
+    // Holes in a sparse list are refused, not carried into the result.
+    // eslint-disable-next-line no-sparse-arrays
+    [[100, , 200], [7000, 3000]], [[100, 200], [7000, , 3000]],
   ];
   for (const [stacks, prizes] of bad) {
     assert.throws(() => icmEquities(stacks, prizes), (error) => error.code === 'ICM_INVALID', JSON.stringify([stacks, prizes]));

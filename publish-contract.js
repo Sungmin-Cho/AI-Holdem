@@ -7,6 +7,7 @@ import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
 import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
+import { normalizePayouts } from './shared/payouts.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
 import { HOST_ID, aiRowsOf, humanIdsOf, isHumanSeat } from './shared/seat-roles.js';
 
@@ -637,6 +638,30 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null }
   return record;
 }
 
+// Issue 406: what createGame stores — an ante exactly { format: 'bb', bbPercent 10..100 },
+// payouts only as a normalized structure paying two places or more, both tournament only.
+function storedTournamentRulesValid(config, seats) {
+  const hasAnte = Object.hasOwn(config, 'ante');
+  const hasPayouts = Object.hasOwn(config, 'payouts');
+  if (!hasAnte && !hasPayouts) return true;
+  if (config.mode === 'cash-training') return false;
+  if (hasAnte) {
+    const ante = config.ante;
+    if (!plainObject(ante) || Object.keys(ante).length !== 2 || ante.format !== 'bb'
+      || !Number.isInteger(ante.bbPercent) || ante.bbPercent < 10 || ante.bbPercent > 100) return false;
+  }
+  if (hasPayouts) {
+    let normalized;
+    try {
+      normalized = normalizePayouts(config.payouts, { seats });
+    } catch {
+      return false;
+    }
+    if (normalized.shares.length < 2 || normalized.presetId !== config.payouts.presetId) return false;
+  }
+  return true;
+}
+
 export function validatePrivateEngineState(engineState, { expectedSessionToken = null } = {}) {
   if (!plainObject(engineState)
     || ![1, 2, 3].includes(engineState.schemaVersion)
@@ -656,6 +681,9 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
   if ((engineState.schemaVersion === 3)
     !== (Object.hasOwn(engineState.config, 'ante') || Object.hasOwn(engineState.config, 'payouts'))) {
     throw coded('PRIVATE_LITERAL_INVALID', 'engine state schema does not match its tournament rules');
+  }
+  if (!storedTournamentRulesValid(engineState.config, engineState.seats.length)) {
+    throw coded('PRIVATE_LITERAL_INVALID', 'engine state tournament rules are not a stored ante or multi-place payout');
   }
   const seatIds = new Set();
   for (const seat of engineState.seats) {

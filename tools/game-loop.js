@@ -709,20 +709,27 @@ export function engineInitFlags(args = {}) {
 
 export const applyModeDefaults = cliModeDefaults;
 
-/** Issue 406: the ante and payouts of a new game, checked against its mode and seat
- * count before a forced start stops anything. engine/cli.js init checks them again
- * before it archives the current game, and createGame once more. */
 // Issue 406: checks a new game's tournament rules and its chip total over every seat
 // before anything is locked, stopped or archived. The engine checks both again, but a
 // forced start has stopped the running table by then.
-export function assertNewGameRules({ mode, ai, stack, stackBb, blinds, ante, anteBbPercent, payouts, participants } = {}) {
+export function assertNewGameRules({
+  mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants,
+} = {}) {
+  // `field` names the setup key, for the app's INVALID_SETUP answer.
+  const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
+  // The mode's options as engine/cli.js init checks them (no mode is a tournament), so a
+  // direct caller is refused here too, before a forced start stops anything.
+  const cash = mode === 'cash-training';
+  if (!cash && (stackBb !== undefined || hands !== undefined)) refuse('mode', '--stack-bb와 --hands는 cash-training에서만 쓸 수 있습니다.');
+  if (cash && (levelEvery !== undefined || levelMinutes !== undefined)) refuse('mode', 'cash-training은 --level-every와 --level-minutes를 쓰지 않습니다.');
+  if (anteBbPercent !== undefined && ante !== 'bb') refuse('anteBbPercent', '--ante-bb-percent는 --ante bb와 함께 씁니다.');
   const seats = (Number.isInteger(ai) ? ai : Number.NaN) + 1 + (Array.isArray(participants) ? participants.length : 0);
   // The starting stack as engine/cli.js init resolves it; a value it would refuse
   // anyway (bad blinds, a missing count) is left to it.
   const bb = blinds === undefined ? 50 : /^\d+\/\d+$/.test(String(blinds)) ? Number(String(blinds).split('/')[1]) : Number.NaN;
-  const startStack = stack ?? (mode === 'cash-training' ? (stackBb ?? 100) * bb : 5000);
+  const startStack = stack ?? (cash ? (stackBb ?? 100) * bb : 5000);
   if (Number.isInteger(seats) && Number.isFinite(startStack) && !Number.isSafeInteger(startStack * seats)) {
-    throw codedError('USAGE', '시작 스택 합계는 안전 정수여야 합니다.');
+    refuse('stack', '시작 스택 합계는 안전 정수여야 합니다.');
   }
   if ((ante === undefined || ante === 'off') && anteBbPercent === undefined && payouts === undefined) return;
   try {
@@ -734,7 +741,7 @@ export function assertNewGameRules({ mode, ai, stack, stackBb, blinds, ante, ant
     });
   } catch (error) {
     if (error.code !== 'BAD_CONFIG') throw error;
-    throw codedError('USAGE', error.message);
+    refuse(payouts !== undefined && /PAYOUTS_INVALID/.test(error.message) ? 'payouts' : 'ante', error.message);
   }
 }
 
@@ -9140,7 +9147,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     anteBbPercent,
     payouts,
   } = {}) => {
-    if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, ante, anteBbPercent, payouts });
+    if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);
       if (opts.opponentRuntime !== undefined && opponentRuntime !== opts.opponentRuntime) throw jevError('OPPONENT_RUNTIME_MISMATCH');

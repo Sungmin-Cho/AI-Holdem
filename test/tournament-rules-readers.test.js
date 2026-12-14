@@ -20,7 +20,9 @@ import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_R
 import { projectHint } from '../shared/hint-contract.js';
 import { buildPreActionHint } from '../training/pre-action-hint.js';
 import { evaluatePreflopReferenceV3 } from '../training/preflop-reference-v3.js';
-import { evaluatePreflopReference, resolvePreflopReference } from '../training/preflop-reference.js';
+import { comparePreflopChoice, evaluatePreflopReference, resolvePreflopReference } from '../training/preflop-reference.js';
+import { replaySpot } from '../training/solver/from-replay.js';
+import { toProcessReview } from '../training/process-review.js';
 import { evaluateDecision } from '../training/decision-evaluator.js';
 import { loadReferenceDataset } from '../tools/preflop-dataset.js';
 
@@ -173,6 +175,9 @@ test('R7: snapshots carry anteChips (even 0) in v3 hands and paidPlaces in multi
   const paid = play(start4([5000, 5000, 5000, 5000], { ante: null, payouts: 'sng-50-30-20' }).state, [['user', 'call']]).hand.decisions[0];
   assert.equal(paid.paidPlaces, 3);
   assert.equal(Object.hasOwn(paid, 'anteChips'), false);
+  // Two paid places are the fewest that carry the marker.
+  const two = play(start4([5000, 5000, 5000, 5000], { ante: null, payouts: [7000, 3000] }).state, [['user', 'call']]).hand.decisions[0];
+  assert.equal(two.paidPlaces, 2);
   const plain = play(start4([5000, 5000, 5000, 5000], { ante: null }).state, [['user', 'call']]).hand.decisions[0];
   assert.equal(Object.hasOwn(plain, 'anteChips'), false);
   assert.equal(Object.hasOwn(plain, 'paidPlaces'), false);
@@ -222,11 +227,22 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
   assert.throws(() => validateViewsAgainstEngine({ user: { ...viewFor(state, 'user'), ante: 0 } }, { players, engineState: state }), { code: 'BAD_VIEWS' });
   const events = opened.events.filter((event) => event.visibility === 'public');
   validateEventsAgainstEngine(events, state);
-  for (const damage of [(row) => { row.cards = ['As', 'Ah']; }, (row) => { row.amount = 0; }]) {
+  for (const damage of [(row) => { row.cards = ['As', 'Ah']; }, (row) => { row.amount = 0; }, (row) => { row.amount = 49; },
+    (row) => { row.playerId = 'p2'; }]) {
     const changed = structuredClone(events);
     damage(changed.find((event) => event.type === 'blinds_posted').antes[0]);
     assert.throws(() => validateEventsAgainstEngine(changed, state), { code: 'BAD_EVENTS' });
   }
+  // The rows are the hand's own: an ante hand's event carries them, a v2 hand's none.
+  const dropped = structuredClone(events);
+  delete dropped.find((event) => event.type === 'blinds_posted').antes;
+  assert.throws(() => validateEventsAgainstEngine(dropped, state), { code: 'BAD_EVENTS' });
+  const v2Opened = start4([5000, 5000, 5000, 5000], { ante: null });
+  const v2Events = v2Opened.events.filter((event) => event.visibility === 'public');
+  validateEventsAgainstEngine(v2Events, v2Opened.state);
+  const v2Added = structuredClone(v2Events);
+  v2Added.find((event) => event.type === 'blinds_posted').antes = [{ playerId: 'p3', amount: 50, allIn: false }];
+  assert.throws(() => validateEventsAgainstEngine(v2Added, v2Opened.state), { code: 'BAD_EVENTS' });
   validatePrivateEngineState(state);
   const paid = start4([5000, 5000, 5000, 5000], { ante: null, payouts: 'sng-50-30-20' }).state;
   const plain = start4([5000, 5000, 5000, 5000], { ante: null }).state;
@@ -236,6 +252,81 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
   for (const bad of [{ ...state, schemaVersion: 2 }, { ...paid, schemaVersion: 1 }, { ...plain, schemaVersion: 3 }]) {
     assert.throws(() => validatePrivateEngineState(bad), { code: 'PRIVATE_LITERAL_INVALID' });
   }
+  // Schema 3 holds only what createGame stores: a normalized ante, payouts paying two
+  // places or more under their own id, and neither in a cash game.
+  const withConfig = (base, config) => ({ ...base, config: { ...base.config, ...config } });
+  for (const config of [{ payouts: { presetId: 'winner-take-all', shares: [10000] } },
+    { payouts: { presetId: 'custom', shares: [5000, 3000, 2000] } }, { payouts: { presetId: ['sng-50-30-20'], shares: [5000, 3000, 2000] } },
+    { payouts: { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000], extra: 1 } }, { payouts: 'sng-50-30-20' }]) {
+    assert.throws(() => validatePrivateEngineState(withConfig(paid, config)), { code: 'PRIVATE_LITERAL_INVALID' }, JSON.stringify(config));
+  }
+  for (const config of [{ ante: { format: 'bb', bbPercent: 5 } }, { ante: { format: 'bb' } }, { ante: { format: 'bb', bbPercent: 50, x: 1 } },
+    { ante: { format: 'classic', bbPercent: 50 } }, { mode: 'cash-training' }]) {
+    assert.throws(() => validatePrivateEngineState(withConfig(state, config)), { code: 'PRIVATE_LITERAL_INVALID' }, JSON.stringify(config));
+  }
+  validatePrivateEngineState(withConfig(paid, { payouts: { presetId: 'custom', shares: [7000, 3000] } }));
+});
+
+test('R11: readers outside the shared replay hold the same contract; the exporter reconciles an ante hand', () => {
+  // The browser replay model: the closed row, paid by the big blind.
+  const replay = replayRecord(walk([5000, 5000, 5000, 5000]), { reveal: 'all' });
+  assert.equal(buildReplaySteps(replay).ok, true);
+  const extraKey = structuredClone(replay);
+  extraKey.antes[0].cards = ['As', 'Ah'];
+  assert.deepEqual([buildReplaySteps(extraKey).ok, buildReplaySteps(extraKey).reason], [false, 'ante']);
+  const otherPayer = structuredClone(replay);
+  otherPayer.antes[0].playerId = 'p2';
+  assert.equal(buildReplaySteps(otherPayer).reason, 'ante');
+
+  // The solver lab: a v2 replay with an ante row is evidence it cannot read.
+  const plain = passive(start4([5000, 5000, 5000, 5000], { ante: null }).state).lastHand;
+  const v2Replay = replayRecord(plain, { reveal: 'all' });
+  const decisionId = v2Replay.actions.find((action) => action.playerId === 'user' && action.street !== 'preflop')?.decisionId;
+  assert.ok(decisionId);
+  assert.notEqual(replaySpot(v2Replay, decisionId, () => null).reason, 'evidence');
+  const v2Ante = { ...structuredClone(v2Replay), antes: [{ playerId: 'p3', amount: 50, allIn: false }] };
+  assert.deepEqual(replaySpot(v2Ante, decisionId, () => null), { eligible: false, reason: 'evidence' });
+  const unknown = { ...structuredClone(v2Replay), rulesVersion: 4 };
+  assert.deepEqual(replaySpot(unknown, decisionId, () => null), { eligible: false, reason: 'evidence' });
+
+  // The process review: the record's rules decide the ante marker its decisions carry.
+  const anteHand = passive(start4([5000, 5000, 5000, 5000]).state).lastHand;
+  // Every host decision of the hand gets the one status.
+  const status = (record) => {
+    const rows = toProcessReview(record).decisions.map((row) => row.processStatus === 'available' ? 'ok' : row.unavailableReason);
+    assert.ok(rows.length > 0);
+    return [...new Set(rows)];
+  };
+  assert.deepEqual(status(anteHand), ['ok']);
+  assert.deepEqual(status(plain), ['ok']);
+  const nullRows = { ...structuredClone(anteHand), antes: null };
+  assert.deepEqual(status(nullRows), ['PROCESS_SNAPSHOT_INVALID']);
+  const markerLost = structuredClone(anteHand);
+  for (const snapshot of markerLost.decisions) delete snapshot.anteChips;
+  assert.deepEqual(status(markerLost), ['PROCESS_SNAPSHOT_INVALID']);
+  const markerChanged = structuredClone(anteHand);
+  for (const snapshot of markerChanged.decisions) snapshot.anteChips = 49;
+  assert.deepEqual(status(markerChanged), ['PROCESS_SNAPSHOT_INVALID']);
+  const markerAdded = structuredClone(plain);
+  for (const snapshot of markerAdded.decisions) snapshot.anteChips = 0;
+  assert.deepEqual(status(markerAdded), ['PROCESS_SNAPSHOT_INVALID']);
+
+  // The exporter: the ante row is the big blind's, and the payments fund the pots exactly.
+  const record = walk([5000, 5000, 5000, 5000]);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(record)), { exportStatus: 'ok' });
+  for (const [label, damage] of [
+    ['one chip short', (r) => { r.antes[0].amount = 49; }],
+    ['more than the stack', (r) => { r.antes[0].amount = 5100; }],
+    ['another payer', (r) => { r.antes[0].playerId = 'p2'; }],
+    ['a wrong all-in mark', (r) => { r.antes[0].allIn = true; }],
+    ['a pot one chip off', (r) => { r.pots[0].amount += 1; }],
+  ]) {
+    const damaged = structuredClone(record);
+    damage(damaged);
+    assert.equal(validateCanonicalHand(normalizeHand(damaged)).exportStatus, 'unsupported', label);
+  }
+  // A short big blind's partial ante, all in, reconciles too.
+  assert.deepEqual(validateCanonicalHand(normalizeHand(walk([5000, 5000, 5000, 80]))), { exportStatus: 'ok' });
 });
 
 test('R8: the result card nets a big blind walk at +25 and a short big blind from what it really paid', () => {
@@ -320,6 +411,10 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
     const hint = buildPreActionHint(snapshot, v2, { gameEpoch: 'a'.repeat(64), stateVersion: 7 });
     assert.deepEqual([hint.status, hint.code], ['unsupported', code]);
     assert.deepEqual(projectHint(hint), hint);
+    // A reference resolved for the decision without the marker never grades it with one.
+    const reference = resolvePreflopReference(structuredClone(supported), v2);
+    comparePreflopChoice(structuredClone(supported), reference);
+    assert.throws(() => comparePreflopChoice(snapshot, reference), { code: 'REFERENCE_CONTEXT_MISMATCH' });
   }
 
   // v1: the legacy grader.

@@ -4,6 +4,8 @@ import { newDeck } from '../engine/cards.js';
 import { anteForBlind, applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { spectatorView, viewFor } from '../engine/views.js';
 import { mulberry32 } from './helpers/fixtures.js';
+import { normalizeHand } from '../export/hand-normalizer.js';
+import { validateCanonicalHand } from '../export/contracts.js';
 
 // Issue 406: a big-blind ante (rules v3). Blinds are posted first, then the big blind
 // pays the ante from what is left; the ante is dead money in the first pot.
@@ -176,9 +178,54 @@ test('seeded play with antes conserves chips and keeps the dead ante in a pot ev
       const live = Object.keys(record.holes).filter((pid) => !record.folded.includes(pid));
       for (const pid of live) assert.ok(record.pots[0].eligible.includes(pid), `hand ${record.handNo}: ${pid} not in the first pot`);
       if (record.antes.length) assert.equal(record.antes[0].playerId, record.posts[1].playerId);
+      // Every hand the engine writes passes the exporter's reconciliation of its payments.
+      assert.deepEqual(validateCanonicalHand(normalizeHand(record)), { exportStatus: 'ok' }, `hand ${record.handNo}`);
     }
   }
   assert.ok(hands > 300);
+});
+
+test('a live hand whose rules or ante rows disagree with the game is refused before its chips are read', () => {
+  const fresh = () => start4([5000, 5000, 5000, 5000]).state;
+  const refused = (state, label) => {
+    assert.throws(() => legalFor(state), { code: 'STATE_INVALID' }, label);
+    assert.throws(() => viewFor(state, 'user'), { code: 'STATE_INVALID' }, label);
+    assert.throws(() => applyAction(state, 'user', 'fold'), { code: 'STATE_INVALID' }, label);
+  };
+  const variants = {
+    'no ante row': (state) => { state.hand.antes = []; },
+    'one chip short': (state) => { state.hand.antes[0].amount = 49; },
+    'a string amount': (state) => { state.hand.antes[0].amount = '50'; },
+    'another payer': (state) => { state.hand.antes[0].playerId = 'p2'; },
+    'a wrong all-in mark': (state) => { state.hand.antes[0].allIn = true; },
+    'an extra key': (state) => { state.hand.antes[0].note = 'x'; },
+    'a second row': (state) => { state.hand.antes.push({ playerId: 'p2', amount: 50, allIn: false }); },
+    'rows missing': (state) => { delete state.hand.antes; },
+    'an unknown rules version': (state) => { state.hand.rulesVersion = 4; },
+    'rules v2 in an ante game': (state) => { state.hand.rulesVersion = 2; delete state.hand.antes; },
+    'the ante config gone': (state) => { delete state.config.ante; },
+    'a malformed ante config': (state) => { state.config.ante = { format: 'bb', bbPercent: 5 }; },
+    'the big blind post gone': (state) => { state.hand.posts.pop(); },
+  };
+  for (const [label, damage] of Object.entries(variants)) {
+    const state = fresh();
+    damage(state);
+    refused(state, label);
+  }
+  // A hand without an ante carries no rows, and its game has no ante.
+  const plain = start4([5000, 5000, 5000, 5000], { ante: null }).state;
+  assert.equal(legalFor(plain).potTotal, 75);
+  const rows = structuredClone(plain);
+  rows.hand.antes = [{ playerId: 'p3', amount: 50, allIn: false }];
+  refused(rows, 'ante rows on a v2 hand');
+  const anted = structuredClone(plain);
+  anted.config.ante = ANTE;
+  refused(anted, 'a v2 hand in an ante game');
+  // The rows startHand writes for a short big blind pass as they are.
+  for (const stacks of [[5000, 5000, 5000, 50], [5000, 5000, 5000, 30], [5000, 5000, 5000, 80]]) {
+    const state = start4(stacks).state;
+    if (state.hand) assert.equal(legalFor(state).handNo, state.handNo);
+  }
 });
 
 test('ante and payout settings are validated; cash games take neither', () => {
@@ -226,11 +273,12 @@ test('ante and payout settings are validated; cash games take neither', () => {
 
 // Placements: several busts in one hand are ranked by the stack each started the hand
 // with (larger finishes higher); equal starting stacks share the places they cover.
-function bustHand(stacks, { winner = 'user', others = [], payouts = 'sng-50-30-20' } = {}) {
+function bustHand(stacks, { winner = 'user', others = [], payouts = 'sng-50-30-20', handNo = 1 } = {}) {
   // Every player not told to fold shoves preflop; `winner` holds aces and wins.
   const ids = ['user', 'p1', 'p2', 'p3', 'p4'].slice(0, stacks.length);
   const game = createGame({ aiCount: stacks.length - 1, button: 0, payouts });
   game.seats.forEach((seat, i) => { seat.stack = stacks[i]; });
+  game.handNo = handNo - 1;
   const strong = { [winner]: ['Ac', 'Ad'] };
   const weak = [['2c', '7d'], ['3s', '8d'], ['4h', '9c'], ['5d', 'Tc'], ['6s', 'Jh']];
   let w = 0;
@@ -254,6 +302,9 @@ function bustHand(stacks, { winner = 'user', others = [], payouts = 'sng-50-30-2
 test('one bust takes the last open place', () => {
   const state = bustHand([5000, 300, 5000], { others: ['p2'] });
   assert.deepEqual(state.placements, [{ playerId: 'p1', place: 3, placeTo: 3, handNo: 1, startStack: 300 }]);
+  // The row names the hand that eliminated the player.
+  const later = bustHand([5000, 300, 5000], { others: ['p2'], handNo: 7 });
+  assert.deepEqual(later.placements, [{ playerId: 'p1', place: 3, placeTo: 3, handNo: 7, startStack: 300 }]);
 });
 
 test('two busts in one hand: the larger starting stack finishes higher', () => {

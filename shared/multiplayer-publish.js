@@ -294,13 +294,17 @@ export function validateEventsAgainstEngine(events, engineState) {
         if (!isPlain(post) || !seatId(post.playerId) || !int(post.amount) || typeof post.allIn !== 'boolean'
           || !allowKeys(post, new Set(['playerId', 'amount', 'allIn']))) fail('BAD_EVENTS', 'post');
       }
-      // Rules v3: at most one big-blind ante row, the same closed shape as a post.
+      // Rules v3: at most one big-blind ante row, the same closed shape as a post, and
+      // exactly the hand's own rows: an ante hand's event carries them, any other has none.
       if (event.antes !== undefined) {
         if (!Array.isArray(event.antes) || event.antes.length > 1) fail('BAD_EVENTS', 'antes');
         for (const row of event.antes) {
           if (!isPlain(row) || !seatId(row.playerId) || !int(row.amount) || row.amount <= 0 || typeof row.allIn !== 'boolean'
             || !allowKeys(row, new Set(['playerId', 'amount', 'allIn']))) fail('BAD_EVENTS', 'ante');
         }
+      }
+      if (source?.rulesVersion === 3 ? !deepEqual(event.antes, source.antes) : event.antes !== undefined) {
+        fail('BAD_EVENTS', 'antes do not match the hand');
       }
     } else if (type === 'street') {
       if (!STREET.has(event.street) || !cards(event.board)) fail('BAD_EVENTS', 'street');

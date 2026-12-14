@@ -101,6 +101,9 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   // Blinds first, then the big blind's ante from what is left (engine startHand).
   const antes = rulesV3 ? replay.antes : [];
   for (const row of antes) {
+    // The closed row the engine writes, paid by the big blind (the last post).
+    if (!row || typeof row !== 'object' || Object.keys(row).length !== 3 || typeof row.allIn !== 'boolean'
+      || row.playerId !== posts[posts.length - 1]?.playerId) return fail('ante');
     if (!known.has(row?.playerId) || !isAmount(row.amount) || row.amount <= 0 || row.amount > stacks[row.playerId]) return fail('ante');
     stacks[row.playerId] -= row.amount;
     dead += row.amount;

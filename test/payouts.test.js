@@ -42,6 +42,10 @@ test('invalid payout structures are refused with PAYOUTS_INVALID', () => {
     ['sng-50-30-20', 2], ['mtt-ft-9', 8], [{ presetId: 'sng-50-30-20', shares: [6000, 4000] }, 3],
     [{ presetId: 'custom' }, 3], [{ presetId: 'custom', shares: [10000], extra: 1 }, 3], [{ shares: [10000] }, 3],
     [null, 3], [10000, 3], [[10000], 1], [[10000], 10],
+    // A preset id is a string, not an array that holds one; a sparse list has a hole.
+    [{ presetId: ['sng-50-30-20'], shares: [5000, 3000, 2000] }, 3], [{ presetId: ['custom'], shares: [7000, 3000] }, 3],
+    // eslint-disable-next-line no-sparse-arrays
+    [[6000, , 4000], 3],
   ];
   for (const [input, seats] of cases) {
     assert.throws(() => normalizePayouts(input, { seats }), invalid, JSON.stringify([input, seats]));
