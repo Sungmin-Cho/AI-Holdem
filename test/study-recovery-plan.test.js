@@ -20,6 +20,15 @@ const [UV_MAJOR, UV_MINOR] = process.versions.uv.split('.').map(Number);
 // Before libuv 1.49 (Node 20) a Windows unlink is delete-on-close: a name another process holds stays, delete-pending
 // (test/owned-release-delete-pending.test.js has the premise test).
 const DELETE_PENDING = WIN32 && (UV_MAJOR < 1 || (UV_MAJOR === 1 && UV_MINOR < 49));
+// What the tests mock, as it is before any test runs: the last test checks that each is given back. node:test gives a
+// test's mocks back in the order they were made, so a method mocked twice in one test is left as one of its mocks, and
+// every later test reads through it.
+const PLATFORM = process.platform;
+const UNMOCKED = [
+  ...['appendFileSync', 'closeSync', 'lstatSync', 'openSync', 'readFileSync', 'readdirSync', 'realpathSync', 'rmdirSync',
+    'statSync', 'unlinkSync', 'writeFileSync'].map((name) => [fs, name]),
+  [path, 'basename'], [process, 'chdir'], [process, 'cwd'],
+].map(([owner, name]) => [owner, name, owner[name]]);
 
 // A store as the study service leaves it: the store directory at its real path, a private `.training`.
 function store(prefix = 'holdem-recovery-plan') {
@@ -1938,10 +1947,12 @@ test('#402: nothing below the store may be a mount', async (t) => {
   });
   await t.test('the mount id is the kernel\'s for an open descriptor of the name, read without following it', (t) => {
     const calls = [];
+    // One mock of each method, its answer changed between the cases (see UNMOCKED).
+    let fdinfo = () => 'pos:\t0\nflags:\t0100000\nmnt_id:\t31\nino:\t12\n';
     t.mock.method(fs, 'openSync', (file, flags) => { calls.push(['open', String(file), flags]); return 977; });
     t.mock.method(fs, 'readFileSync', (file, encoding) => {
       calls.push(['read', String(file), encoding]);
-      return 'pos:\t0\nflags:\t0100000\nmnt_id:\t31\nino:\t12\n';
+      return fdinfo();
     });
     t.mock.method(fs, 'closeSync', (fd) => { calls.push(['close', fd]); });
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = fs.constants;
@@ -1952,16 +1963,16 @@ test('#402: nothing below the store may be a mount', async (t) => {
       ['open', '/s/.training/study.lock.d/pid', O_RDONLY | O_NOFOLLOW | O_NONBLOCK], ['read', '/proc/self/fdinfo/977', 'utf8'], ['close', 977],
     ]);
     // The id is the whole `mnt_id:` line's: not a field that ends in it, nor one with more after the number.
-    t.mock.method(fs, 'readFileSync', () => 'pos:\t0\nfanotify mnt_id:99 mflags:0\nmnt_id:\t31\n');
+    fdinfo = () => 'pos:\t0\nfanotify mnt_id:99 mflags:0\nmnt_id:\t31\n';
     assert.equal(linuxMountId('/s', { isDirectory: () => true }), '31', 'the mount id line, not a field ending in it');
-    t.mock.method(fs, 'readFileSync', () => 'pos:\t0\nmnt_id:\t31 7\n');
+    fdinfo = () => 'pos:\t0\nmnt_id:\t31 7\n';
     assert.equal(failureCode(() => linuxMountId('/s', { isDirectory: () => true })), 'unknown', 'more after the number, no id');
-    t.mock.method(fs, 'readFileSync', () => 'pos:\t0\nmnt_id_x:\t31\n');
+    fdinfo = () => 'pos:\t0\nmnt_id_x:\t31\n';
     const before = calls.length;
     assert.equal(failureCode(() => linuxMountId('/s', { isDirectory: () => true })), 'unknown', 'no mount id line, no id');
-    t.mock.method(fs, 'readFileSync', () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); });
+    fdinfo = () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); };
     assert.equal(failureCode(() => linuxMountId('/s', { isDirectory: () => true })), 'EACCES', 'an unreadable fdinfo');
-    assert.deepEqual(calls.slice(before).map(([what]) => what), ['open', 'close', 'open', 'close'], 'closed after a failed read too');
+    assert.deepEqual(calls.slice(before).map(([what]) => what), ['open', 'read', 'close', 'open', 'read', 'close'], 'closed after a failed read too');
   });
   await t.test('the store and the names below it share its mount; procfs does not (Linux, real)', { skip: process.platform !== 'linux' && 'Linux mount ids' }, () => {
     const s = store();
@@ -2350,4 +2361,9 @@ test('#402: a Windows removal another program refuses stops there, and a new pla
   assert.notEqual(later.id, plan.id);
   assert.equal(remove(later).done, true, later.lines.join('\n'));
   assert.deepEqual(fs.readdirSync(s.training), []);
+});
+
+test('#402: every method the tests mock is given back', () => {
+  assert.deepEqual(UNMOCKED.filter(([owner, name, original]) => owner[name] !== original).map(([, name]) => name), []);
+  assert.equal(process.platform, PLATFORM);
 });
