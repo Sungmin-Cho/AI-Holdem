@@ -24,8 +24,14 @@ const GAMMA = 2;
 const NEGATIVE_DISCOUNT = 0.5;
 // Terminal batching: a block's folds (showdowns) are swept LANES at a time when it has at least this many of them.
 // Fewer terminals leave lanes empty, and an empty lane costs as much as a full one.
+// Measured (Node 26, shared lock, a new process per configuration, median of 3 interleaved rounds, ms per iteration):
+//   - Batched folds never paid: flop light 40BB with folds only 8,264 against 7,866 unbatched; turn standard late
+//     iterations 188.0 with folds from 8 against 183.2 without. A fold sweep is one pass already.
+//   - Batched showdowns from 5 paid everywhere they were chosen: flop light 40BB 6,890 against 7,866, 100BB 8,559
+//     against 9,937, turn standard 184 against 227. From 3 they lost on flop minimal 100BB (1,922 against 1,711),
+//     whose river blocks have 3 or 4 showdowns; from 5 that spot batches none.
 export const LANES = 8;
-export const LANE_THRESHOLDS = Object.freeze({ fold: 8, showdown: 8 });
+export const LANE_THRESHOLDS = Object.freeze({ fold: Infinity, showdown: 5 });
 // Bytes of one runout's strength table per hand: the order (Int32), the strengths in that order (Int32) and the two
 // cards in that order (Uint8 each).
 export const TABLE_BYTES_PER_HAND = 10;
