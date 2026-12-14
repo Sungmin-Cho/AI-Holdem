@@ -1556,7 +1556,11 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   assert.equal(typeof checkParents, 'function', 'tools/study-service.js exports checkParents');
   const refused = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EBUSY' });
   // A completed read in the whole shape `readLock` gives: `evidence`, and `exact`, the identity of the directory it read.
-  const full = (fields) => ({ ...PARENT, evidence: null, exact: fields.stat ?? PARENT.stat, ...fields });
+  // Its identities are objects of its own (#393 (7), P5): a read never shares an object with the registration it is
+  // compared with, as a real read never does.
+  const own = (stat) => ({ ...stat });
+  const full = (fields) => ({ ...PARENT, stat: own(PARENT.stat), pidStat: own(PARENT.pidStat), evidence: null,
+    exact: own(fields.stat ?? PARENT.stat), ...fields });
   const cases = [
     // [label, read, counted alive, still registered]
     ['refused', () => { throw refused; }, false, true],
@@ -1565,8 +1569,17 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
     // A read that throws without a file-system code (the lock directory's identity disagreeing) observes nothing too.
     ['refused without an fs code', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }); }, false, true],
     ['alive', () => full({ status: 'alive' }), true, true],
-    ['start time not proved', () => full({ status: 'unknown' }), false, false],
-    ['no pid file', () => ({ status: 'unknown', stat: PARENT.stat, exact: PARENT.stat }), false, false],
+    // #388 (1): a completed read of the registration's own lock (directory, pid file, pid, start time) that cannot prove
+    // its owner (`unknown`) observes nothing either: kept, not counted alive. Without its pid file, or with another
+    // record, the directory no longer holds the registered lock: ended, as before.
+    ['start time not proved', () => full({ status: 'unknown' }), false, true],
+    ['no pid file', () => ({ status: 'unknown', stat: own(PARENT.stat), exact: own(PARENT.stat) }), false, false],
+    ['start time not proved, another pid file', () => full({ pidStat: { dev: 1n, ino: 9n }, status: 'unknown' }), false, false],
+    ['start time not proved, another pid', () => full({ pid: 4243, status: 'unknown' }), false, false],
+    ['start time not proved, another start time', () => full({ startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', status: 'unknown' }), false, false],
+    // The evidence line too (#256): identities that all compare equal beside another line are another stored record.
+    ['start time not proved, another evidence line', () => full({ evidence: 'linux-v1:boot=00000000-0000-4000-8000-000000000002;pidns=4026531836;timens=none;start=20', status: 'unknown' }), false, false],
+    ['another evidence line', () => full({ evidence: 'linux-v1:boot=00000000-0000-4000-8000-000000000002;pidns=4026531836;timens=none;start=20', status: 'alive' }), false, false],
     ['dead', () => full({ status: 'dead' }), false, false],
     ['no lock', () => null, false, false],
     ['another pid', () => full({ pid: 4243, status: 'alive' }), false, false],

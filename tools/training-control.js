@@ -1361,6 +1361,14 @@ function persistAuth(sessionDir, auth) {
 // queue cannot wait on itself. The key is the session's real path, so an alias the store
 // contract accepts (trailing slash, `.` segments, a symlink to the same directory) admits to
 // the same queue as the path the mutex is taken under.
+// A stated boundary (#385 (5), #388 (8)): the mutex itself is taken under the spelling the caller gave
+// (path.join(sessionDir, TRAINING_LOCK)), and so is this process's record of a release left unfinished (#362). A
+// second spelling of the same session in this process (a symbolic link, relative against absolute, another case or
+// a Windows short 8.3 name on a file system that ignores case or keeps short names) whose first
+// spelling's release was refused on Windows does not find that record, and meets its own live pid: LOCKED at the
+// timeout, until the record's own retry finishes the release. No caller does that — each process names a session one
+// way (the game loop's root). Taking the mutex under the real path instead would change where some spellings lock:
+// JavaScript realpath folds `link/..` before following `link`, and path.resolve('D:') adds D:'s current directory.
 const trainingAdmission = new Map();
 
 function admissionKeyOf(sessionDir) {

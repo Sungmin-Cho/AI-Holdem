@@ -14,12 +14,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // A path by its folder's real name (Windows can spell a temporary folder short, 8.3, or long; macOS keeps one behind
-// a symbolic link). The file itself is not touched.
+// a symbolic link). The file itself is not touched. A folder that is gone (#393 (5): the lock directory moved away
+// while a reader still opens the record by its old path) is named through its nearest existing ancestor, so that open
+// is still counted.
 function canonical(file) {
-  try {
-    const resolved = path.resolve(String(file));
-    return path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved));
-  } catch { return null; }
+  const resolved = path.resolve(String(file));
+  const rest = [path.basename(resolved)];
+  let dir = path.dirname(resolved);
+  for (;;) {
+    try { return path.join(fs.realpathSync.native(dir), ...rest); } catch { /* gone: try its parent */ }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    rest.unshift(path.basename(dir));
+    dir = parent;
+  }
 }
 
 export function watchParentRecord(store, { answer = null, failAfterPost = null } = {}) {
