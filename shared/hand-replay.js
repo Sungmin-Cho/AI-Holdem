@@ -100,10 +100,12 @@ export function fullAnteAttainable(bigBlind, amount) {
 // Issue 406: an ante record's two blind rows are the small and big blind seats its
 // positions name, each posting the level's blind, or the whole starting stack when that is
 // less (all in). The ante is checked against that big blind, so its row is bound too.
+// A level's blinds may pass 2^53 (blindsForLevel keeps scaling): they are integers, and
+// a post is never more than a starting stack, which is safe.
 const SMALL_BLIND_POSITIONS = new Set(['SB', 'BTN/SB']);
 function blindRowsOfRecord(record) {
   const blinds = record.blinds;
-  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) return false;
+  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isInteger(blind) && blind >= 1)) return false;
   const [small, big] = record.posts;
   if (!SMALL_BLIND_POSITIONS.has(record.positions?.[small?.playerId]) || record.positions?.[big?.playerId] !== 'BB') return false;
   return [small, big].every((row, index) => {

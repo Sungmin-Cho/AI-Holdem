@@ -286,6 +286,9 @@ export function redactRecord(record, viewerId = 'user') {
   if (rules.rulesVersion === 3) {
     result.rulesVersion = 3;
     result.antes = rules.antes;
+    // The seats' position labels are public, and every reader binds an ante hand's blind
+    // rows to them (shared/hand-replay.js).
+    result.positions = { ...record.positions };
   }
   Object.assign(result,dealSelectionFields(record));
   if (Array.isArray(record.decisions)) {

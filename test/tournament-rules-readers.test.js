@@ -265,12 +265,16 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
   const shortLive = start4([5000, 5000, 5000, 80]).state;
   validatePrivateEngineState(shortLive);
   for (const damage of [(hand) => { hand.posts[1].amount = 40; hand.antes[0] = { playerId: 'p3', amount: 40, allIn: true }; },
-    (hand) => { hand.posts.reverse(); }, (hand) => { hand.posts[0].allIn = true; }]) {
+    (hand) => { hand.posts.reverse(); }, (hand) => { hand.posts[0].allIn = true; },
+    // A hole where the small blind's row was keeps the array's length.
+    (hand) => { delete hand.posts[0]; }]) {
     const changed = structuredClone(shortLive);
     damage(changed.hand);
     assert.throws(() => legalFor(changed), { code: 'STATE_INVALID' });
     assert.throws(() => validatePrivateEngineState(changed), { code: 'PRIVATE_LITERAL_INVALID' });
   }
+  // The smallest share the game takes, 10%, is a game the relay takes.
+  validatePrivateEngineState(start4([5000, 5000, 5000, 5000], { ante: { format: 'bb', bbPercent: 10 } }).state);
   const paid = start4([5000, 5000, 5000, 5000], { ante: null, payouts: 'sng-50-30-20' }).state;
   const plain = start4([5000, 5000, 5000, 5000], { ante: null }).state;
   assert.deepEqual([state.schemaVersion, paid.schemaVersion, plain.schemaVersion], [3, 3, 1]);
@@ -327,12 +331,18 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   assert.deepEqual(rulesOfRecord(tenth).antes, [{ playerId: 'p3', amount: 5, allIn: false }]);
   assert.equal(buildReplaySteps(replayRecord(tenth, { reveal: 'all' })).ok, true);
   assert.deepEqual(validateCanonicalHand(normalizeHand(tenth)), { exportStatus: 'ok' });
+  // The smallest blinds an ante game takes, 1/2 with a full ante of 2, read everywhere.
+  const tiny = walk([5000, 5000, 5000, 5000], { blinds0: [1, 2] });
+  assert.deepEqual(rulesOfRecord(tiny).antes, [{ playerId: 'p3', amount: 2, allIn: false }]);
+  assert.equal(buildReplaySteps(replayRecord(tiny, { reveal: 'all' })).ok, true);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(tiny)), { exportStatus: 'ok' });
   // The blind rows are the positions' seats posting the level's blinds.
   const shortReplay = replayRecord(walk([5000, 5000, 5000, 80]), { reveal: 'all' });
   for (const [label, damage] of [
     ['a big blind post below the level', (r) => { r.posts[1].amount = 40; r.antes[0].amount = 40; }],
     ['the blind rows swapped', (r) => { r.posts.reverse(); r.antes[0].playerId = r.posts[1].playerId; }],
     ['another position', (r) => { r.positions[r.posts[1].playerId] = 'UTG'; }],
+    ['a small blind all-in mark', (r) => { r.posts[0].allIn = true; }],
   ]) {
     const bad = structuredClone(shortReplay);
     damage(bad);
@@ -405,12 +415,25 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
     ['a big blind post below the level', (hand) => { hand.posts[1].amount = 40; hand.antes[0].amount = 40; }],
     ['the blind rows swapped', (hand) => { hand.posts.reverse(); hand.antes[0].playerId = hand.posts[1].playerId; }],
     ['another button', (hand) => { hand.button = 'p3'; }],
+    ['rows that are not a list', (hand) => { hand.antes = 'x'; }],
+    ['a row with another key', (hand) => { hand.antes[0].note = 'x'; }],
+    ['a row with a text amount', (hand) => { hand.antes[0].amount = '30'; }],
+    ['a row that is not an object', (hand) => { hand.antes = [null]; }],
+    ['a small blind all-in mark', (hand) => { hand.posts[0].allIn = true; }],
+    ['a hole for the small blind row', (hand) => { delete hand.posts[0]; }],
+    ['blinds written as text', (hand) => { hand.blinds = hand.blinds.map(String); }],
   ]) {
     const canonical = normalizeHand(label === 'two rows that add up' ? walk([5000, 5000, 5000, 5000]) : walk([5000, 5000, 5000, 80]));
     assert.deepEqual(validateCanonicalHand(structuredClone(canonical)), { exportStatus: 'ok' }, label);
     damage(canonical);
     assert.equal(validateCanonicalHand(canonical).exportStatus, 'unsupported', label);
   }
+  // A big blind whose blind took its whole stack has no ante row, not a row of nothing.
+  const emptied = normalizeHand(walk([5000, 5000, 5000, 50]));
+  assert.deepEqual(emptied.antes, []);
+  assert.deepEqual(validateCanonicalHand(structuredClone(emptied)), { exportStatus: 'ok' });
+  emptied.antes = [{ playerId: 'p3', amount: 0, allIn: true }];
+  assert.equal(validateCanonicalHand(emptied).exportStatus, 'unsupported');
 });
 
 test('R12: every shared reader binds the ante row to the big blind and what its blind left', () => {
@@ -422,6 +445,8 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
   // small blind, the user the big blind and the ante of 5.
   const headsUp = play(startHand(createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 10 } })).state, [['p1', 'fold']]).lastHand;
   assert.deepEqual(rulesOfRecord(headsUp).antes, [{ playerId: 'user', amount: 5, allIn: false }]);
+  // Button index 1 moves to the user: the user posts the small blind and folds.
+  const headsUpFold = play(startHand(createGame({ aiCount: 1, button: 1, ante: { format: 'bb', bbPercent: 10 } })).state, [['user', 'fold']]).lastHand;
   // At 100/200: a full ante of 200, and 51 paid all in from a stack of 251.
   const walk200 = walk([5000, 5000, 5000, 5000], { blinds0: [100, 200] });
   const short200 = walk([5000, 5000, 5000, 251], { blinds0: [100, 200] });
@@ -479,8 +504,19 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
   }
   for (const good of [full, short, blindAllIn, raised, walk200, short200, headsUp]) {
     validatePrivateRecord(good, 'good');
-    assert.deepEqual(redactRecord(good, 'user').antes, rulesOfRecord(good).antes);
+    const redacted = JSON.parse(JSON.stringify(redactRecord(good, 'user')));
+    assert.deepEqual(redacted.antes, rulesOfRecord(good).antes);
+    // The redacted record (the coach's and the final review's input) keeps the position
+    // labels its blind rows are bound to, so its decisions stay readable.
+    assert.deepEqual(redacted.positions, good.positions);
+    assert.deepEqual(rulesOfRecord(redacted).antes, rulesOfRecord(good).antes);
+    for (const decision of toProcessReview(redacted).decisions) assert.equal(decision.processStatus, 'available');
   }
+  // The host folding from the small blind heads-up is a decision of the redacted record.
+  assert.deepEqual(toProcessReview(redactRecord(headsUpFold, 'user')).decisions.map((row) => row.processStatus), ['available']);
+  // A record of the earlier rules is redacted as before, without position labels.
+  const v2Hand = walk([5000, 5000, 5000, 5000], { ante: null });
+  assert.equal(Object.hasOwn(redactRecord(v2Hand, 'user'), 'positions'), false);
 
   // The relay compares a posting's ante rows by their fields, not their key order.
   const opened = start4([5000, 5000, 5000, 5000]);
@@ -741,4 +777,25 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
     const out = evaluateDecision({ ...snap, ...marker }, strategy, { gameEpoch: 'e' });
     assert.deepEqual([out.status, out.code, out.grade], ['unsupported', code, null]);
   }
+});
+
+test('R14: a level whose nominal blinds pass 2^53 is still a hand every reader reads', () => {
+  // Heads-up at 5000/2^52 with a level a hand: the second hand's big blind is 2^53, more
+  // than any stack, so both blinds are whole stacks and no ante is left. A royal flush on
+  // the board splits every pot, so both hands are the same 5000 against 5000.
+  const order = ['2c', '3d', '4h', '5c', 'As', 'Ks', 'Qs', 'Js', 'Ts'];
+  const deck = () => [...order, ...newDeck().filter((card) => !order.includes(card))];
+  let state = createGame({ aiCount: 1, button: 0, blinds0: [5000, 2 ** 52], levelEvery: 1, ante: { format: 'bb', bbPercent: 50 } });
+  state.seats.forEach((seat) => { seat.stack = 5000; });
+  state = passive(startHand(state, { deck: deck() }).state);
+  state = passive(startHand(state, { deck: deck() }).state);
+  const record = state.lastHand;
+  assert.deepEqual(record.blinds, [10000, 2 ** 53]);
+  assert.deepEqual(record.antes, []);
+  assert.deepEqual(rulesOfRecord(record), { rulesVersion: 3, antes: [] });
+  validatePrivateRecord(record, 'big');
+  validatePrivateEngineState(state);
+  assert.equal(viewFor(state, 'user').handNo, 2);
+  verifiedReplay(record);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(record)), { exportStatus: 'ok' });
 });

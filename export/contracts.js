@@ -21,9 +21,16 @@ function anteHandMismatch(hand) {
   // At most one row (the big blind's), and the two blind rows are the seats the button
   // names among the seats dealt in, each posting the level's blind or its whole stack.
   if (hand.antes.length > 1) return 'more than one ante row';
+  if (!hand.blinds.every((blind) => Number.isInteger(blind) && blind >= 1)) return 'blinds are not chip counts';
+  // The closed row the engine writes, of a positive amount: its payer, amount and all-in
+  // mark are then checked against the big blind below.
+  if (hand.antes.some((row) => !isPlainObject(row) || Object.keys(row).length !== 3 || !(row.amount > 0))) return 'ante row is not closed';
   const blindSeats = blindSeatsOfHand(hand);
-  if (!blindSeats || hand.posts.length !== 2 || hand.posts.some((post, index) => post?.playerId !== blindSeats[index]
-    || post.amount !== Math.min(start[post.playerId], hand.blinds[index]) || post.allIn !== (post.amount === start[post.playerId]))) {
+  if (!blindSeats || hand.posts.length !== 2 || [0, 1].some((index) => {
+    const post = hand.posts[index];
+    return post?.playerId !== blindSeats[index] || post.amount !== Math.min(start[post.playerId], hand.blinds[index])
+      || post.allIn !== (post.amount === start[post.playerId]);
+  })) {
     return 'blind rows are not the hand\'s blinds';
   }
   const blind = hand.posts[1];
@@ -100,8 +107,8 @@ export function validateCanonicalHand(hand) {
       return { exportStatus: 'unsupported', reason: 'legacy archive: raise without currentBet' };
     }
   }
-  if (Array.isArray(hand.antes)) {
-    const mismatch = anteHandMismatch(hand);
+  if (hand.antes !== undefined) {
+    const mismatch = Array.isArray(hand.antes) ? anteHandMismatch(hand) : 'ante rows are not a list';
     if (mismatch) return { exportStatus: 'unsupported', reason: mismatch };
   }
   return { exportStatus: 'ok' };

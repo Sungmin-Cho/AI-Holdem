@@ -6,6 +6,8 @@ import { spectatorView, viewFor } from '../engine/views.js';
 import { mulberry32 } from './helpers/fixtures.js';
 import { normalizeHand } from '../export/hand-normalizer.js';
 import { validateCanonicalHand } from '../export/contracts.js';
+import { replayRecord } from '../shared/hand-replay.js';
+import { buildReplaySteps } from '../server/public/replay-model.js';
 
 // Issue 406: a big-blind ante (rules v3). Blinds are posted first, then the big blind
 // pays the ante from what is left; the ante is dead money in the first pot.
@@ -94,6 +96,10 @@ test('an all-in big blind wins only the first pot, which holds the ante; the sid
   ]);
   assert.equal(record.endStacks.p3, 225);
   assert.equal(potsOf(record), 25 + 50 + 200 + 200 + 50);
+  // The browser replay rebuilds the same two pots, the ante in the first.
+  const model = buildReplaySteps(replayRecord(record, { reveal: 'all' }));
+  assert.equal(model.ok, true, `${model.reason} at ${model.at}`);
+  assert.equal(model.steps.at(-1).stacks.p3, 225);
   assert.equal(sum(Object.values(record.startStacks)), sum(Object.values(record.endStacks)));
 });
 

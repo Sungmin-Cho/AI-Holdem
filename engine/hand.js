@@ -983,7 +983,8 @@ export function assertLiveHandRules(state) {
   const small = dealt.length === 2 ? at : (at + 1) % dealt.length;
   const blindIndexes = [dealt[small], dealt[(small + 1) % dealt.length]];
   const levelBlinds = blindsForLevel(state.level, state.config.blinds0);
-  if (at < 0 || dealt.length < 2 || hand.posts.some((post, i) => {
+  if (at < 0 || dealt.length < 2 || [0, 1].some((i) => {
+    const post = hand.posts[i];
     const playerId = state.seats[blindIndexes[i]].playerId;
     const start = hand.startStacks[playerId];
     return post?.playerId !== playerId || post.amount !== Math.min(start, levelBlinds[i]) || post.allIn !== (post.amount === start);

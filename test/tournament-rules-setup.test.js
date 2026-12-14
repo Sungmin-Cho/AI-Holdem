@@ -447,3 +447,21 @@ test('C13: the store launcher starts the settings it checked, whatever its calle
   assert.deepEqual(state.config.ante, { format: 'bb', bbPercent: 50 });
   assert.deepEqual(state.config.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
 });
+
+test('C14: the store launcher seats the roster it checked the payouts on, whatever its caller does with the list meanwhile', { timeout: process.platform === 'win32' ? 120000 : 30000 }, async (t) => {
+  const { prepareGameSession } = await import('../tools/game-loop.js');
+  const { resolveCurrentSession } = await import('../engine/session-catalog.js');
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-roster-'));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  // One AI and one guest: three seats, which a three-place structure needs.
+  const participants = [{ playerId: 'h1', participantId: 'pa', name: 'Ann' }];
+  const args = { storeDir: store, ai: 1, port: 0, opponentRuntime: 'policy', hostName: 'Host', payouts: 'sng-50-30-20', participants };
+  const preparing = prepareGameSession(args, { resolver: async () => ({ player: null, upper: null, notices: [] }) });
+  participants.length = 0;
+  const { loop } = await preparing;
+  t.after(() => loop.requestStop().catch(() => {}));
+  const state = JSON.parse(fs.readFileSync(path.join(resolveCurrentSession(store).sessionDir, 'state.json'), 'utf8'));
+  // A game with a guest seats its players in a random order.
+  assert.deepEqual(state.seats.map((seat) => seat.playerId).sort(), ['h1', 'p1', 'user']);
+  assert.deepEqual(state.config.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+});

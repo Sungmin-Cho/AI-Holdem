@@ -15,9 +15,10 @@ function fullAnteAttainable(bigBlind, amount) {
   return false;
 }
 
+// A level's blinds may pass 2^53; a post is never more than a starting stack.
 function blindRowsMatch(replay, posts) {
   const blinds = replay.blinds;
-  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) return false;
+  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isInteger(blind) && blind >= 1)) return false;
   const position = (row) => replay.positions?.[row?.playerId];
   if (!['SB', 'BTN/SB'].includes(position(posts[0])) || position(posts[1]) !== 'BB') return false;
   return posts.every((row, index) => {
