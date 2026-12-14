@@ -81,7 +81,7 @@ test('spectator projection includes folded holes, never private state or future 
   assert.deepEqual(view.myCards,[]);assert.equal(view.viewer,null);
   for(const key of ['legal','deck','seed','sessionToken','hint','coach'])assert.equal(key in view,false,key);
   assert.deepEqual(view.board,[]);
-  const next=structuredClone(state);delete next.hand.holes.h1;next.seats[1].out=true;
+  const next=structuredClone(state);delete next.hand.holes.h1;delete next.hand.startStacks.h1;next.seats[1].out=true;
   assert.equal('h1' in spectatorView(next).holeCardsByPlayerId,false);
 });
 
