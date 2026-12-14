@@ -1,0 +1,112 @@
+// The solver kernel's tree side (training/solver/kernel-tree.js) and the block builder it shares with buildTree
+// (training/solver/tree.js). The first tests pin buildTree's output as it was before the block builder was extracted
+// (main dbc64e0): the kernel's templates must expand to exactly these trees, so the reference cannot drift with them.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { buildTree, normalizeTreeConfig } from '../training/solver/tree.js';
+import { TREE_PRESETS } from '../training/solver/presets.js';
+
+// Every node in traversal order with all its fields in their order (`children` stands as its length, in its own place),
+// the children below it, and the result's counts and keys.
+function treeDigest(tree) {
+  const hash = createHash('sha256');
+  (function visit(node) {
+    const own = {};
+    for (const key of Object.keys(node)) own[key] = key === 'children' ? `children:${node.children.length}` : node[key];
+    hash.update(JSON.stringify(own));
+    hash.update('\n');
+    if (node.children) {
+      hash.update(`[${node.children.length}\n`);
+      for (const child of node.children) visit(child);
+      hash.update(']\n');
+    }
+  })(tree.root);
+  hash.update(`decisions ${tree.decisions.length} terminals ${tree.terminals} chances ${tree.chances} keys ${Object.keys(tree).join(',')}\n`);
+  return hash.digest('hex');
+}
+
+const deckOf = (board) => Array.from({ length: 52 }, (_, c) => c).filter((c) => !board.includes(c));
+const FLOP = [51, 38, 25];
+const TURN = [51, 38, 25, 2];
+const RIVER = [51, 38, 25, 2, 17];
+
+function fixtures() {
+  const list = [];
+  for (const name of ['light', 'standard', 'big']) {
+    for (const stack of [100, 30, 6, 0]) {
+      list.push([`river-${name}-s${stack}`, { street: 'river', pot: 10, stack, config: TREE_PRESETS[name], deck: deckOf(RIVER) }]);
+      list.push([`turn-${name}-s${stack}`, { street: 'turn', pot: 10, stack, config: TREE_PRESETS[name], deck: deckOf(TURN) }]);
+    }
+  }
+  list.push(['turn-standard-line-observed', { street: 'turn', pot: 10, stack: 100, config: TREE_PRESETS.standard, deck: deckOf(TURN),
+    line: [{ player: 0, kind: 'check' }], observed: { player: 1, kind: 'bet', to: 4.2 } }]);
+  list.push(['turn-light-line-check', { street: 'turn', pot: 10, stack: 30, config: TREE_PRESETS.light, deck: deckOf(TURN), line: [{ player: 0, kind: 'check' }] }]);
+  // Terminal amounts are half the pot plus commitments: an odd pot shows any rounding a refactor adds.
+  list.push(['turn-light-odd-pot', { street: 'turn', pot: 4.6007, stack: 30, config: TREE_PRESETS.light, deck: deckOf(TURN) }]);
+  // The deck is used in the order given: a refactor that sorts it changes card order and ids.
+  list.push(['turn-light-unsorted-deck', { street: 'turn', pot: 10, stack: 6, config: TREE_PRESETS.light, deck: deckOf(TURN).reverse() }]);
+  list.push(['flop-light-s5', { street: 'flop', pot: 5.5, stack: 5, config: TREE_PRESETS.light, deck: deckOf(FLOP) }]);
+  list.push(['flop-light-s0', { street: 'flop', pot: 5.5, stack: 0, config: TREE_PRESETS.light, deck: deckOf(FLOP) }]);
+  return list;
+}
+
+// buildTree's output at main dbc64e0, before the block builder was extracted: [digest, decision count].
+const PINNED = {
+  'river-light-s100': ['3ed859623f349905d4569243e82636e48539c62704e4389adeec51bc7cfad3e9', 6],
+  'turn-light-s100': ['67234ade1dea5a28156c91fd230be187b3a5c6e10d3df0f9607edac971568e9c', 1830],
+  'river-light-s30': ['d989e4ad0422704ae6a114dda708a1dd77d64ee5ea2ef82191e46cce525e8fc2', 8],
+  'turn-light-s30': ['6a596aebb22ca75680692c6149037daa1db19ec85d05ef063aaccb7339e94711', 1544],
+  'river-light-s6': ['5bb3dc4f67e506c651ab3e62d876391884faae8b1e5946c461242bc0ba17ace0', 4],
+  'turn-light-s6': ['5ffe0294b5cf5b7d220301603543df2946a928d9aed4f1b4ca2b845db2d599c1', 196],
+  'river-light-s0': ['1ebfce68e0e2ea82654ed15831fcf49a77c88f83898538ebe5c2a920d2d933fe', 0],
+  'turn-light-s0': ['4f646e43c28f2613dc43a840b5fd2fc5f68dcecb6afbce822aee11c0eba5f158', 0],
+  'river-standard-s100': ['bfa84e46aee4a0c9dc5ffb3db7c3275dbbbd74dcf8ee0467289332a11a652919', 18],
+  'turn-standard-s100': ['eee993f71fa63ce2d7371635dfc68f1f818996cd9e81b0a5eaa2b922b2e04d46', 8178],
+  'river-standard-s30': ['fae98512573314af0f4fc74a5d680fc60f05188fb88f4182918805968cab0e17', 14],
+  'turn-standard-s30': ['fbcf222f553d2a6fdf15d752cabab8d9459b222cef542cf1112bae2b34ae880d', 2990],
+  'river-standard-s6': ['8db4a242e85a4a043d90501b2537b078ee713eedf62a0cc9ad5b4f5e7d719c4b', 8],
+  'turn-standard-s6': ['6819349612019375d2fa629aca21444d0d8cfa4e9164664c352dd710a9275531', 776],
+  'river-standard-s0': ['1ebfce68e0e2ea82654ed15831fcf49a77c88f83898538ebe5c2a920d2d933fe', 0],
+  'turn-standard-s0': ['4f646e43c28f2613dc43a840b5fd2fc5f68dcecb6afbce822aee11c0eba5f158', 0],
+  'river-big-s100': ['fb4c610bdf52e2eb0aa048f7d25f1098fc7a1f621df84b544619bc09e04ff451', 16],
+  'turn-big-s100': ['9e5a2201b15734187915ccdf8f6a30bb1e5d12aff7fd80585a50c4065b912e26', 9616],
+  'river-big-s30': ['a6201ddccc102cdb941015d6b154cf6aaf63df15a4d6f621550e811411dd95d4', 16],
+  'turn-big-s30': ['52be27745c6311ab8fa9dcc4af06eb0e70c723a3eb5ef5f3eb7035d3d39c2ec4', 3856],
+  'river-big-s6': ['8db4a242e85a4a043d90501b2537b078ee713eedf62a0cc9ad5b4f5e7d719c4b', 8],
+  'turn-big-s6': ['6819349612019375d2fa629aca21444d0d8cfa4e9164664c352dd710a9275531', 776],
+  'river-big-s0': ['1ebfce68e0e2ea82654ed15831fcf49a77c88f83898538ebe5c2a920d2d933fe', 0],
+  'turn-big-s0': ['4f646e43c28f2613dc43a840b5fd2fc5f68dcecb6afbce822aee11c0eba5f158', 0],
+  'turn-standard-line-observed': ['fd20d5520e126f52a0fb82768827ea02cbd157ca0adc9779825c76d3cb3fb0b8', 10198],
+  'turn-light-line-check': ['6a596aebb22ca75680692c6149037daa1db19ec85d05ef063aaccb7339e94711', 1544],
+  'turn-light-odd-pot': ['1f636be250de64b492d9054f71ef254b2587cdb77cc7a53e2e7a7371bbfdbfe3', 1830],
+  'turn-light-unsorted-deck': ['4aac9a0788a0cf649195472f5dba8b37bf5f4f761ac1ba4bbf8c87c4cbd8b635', 196],
+  'flop-light-s5': ['c08ddfd821a0e487b49851eed594796dbe1efc7ac96d8af8691a90ad9eca269a', 57240],
+  'flop-light-s0': ['b70767cd58786e5bc4a9d5a37aa074651256a0603f645a225f322d078f1f4a3c', 0],
+};
+
+test('buildTree builds exactly the trees it built before the block builder was extracted', () => {
+  const list = fixtures();
+  assert.deepEqual(list.map(([label]) => label).sort(), Object.keys(PINNED).sort(), 'every fixture has a pinned digest');
+  for (const [label, args] of list) {
+    const tree = buildTree({ ...args, config: normalizeTreeConfig({ ...args.config }) });
+    assert.equal(tree.decisions.length, PINNED[label][1], `${label}: decision count`);
+    assert.equal(treeDigest(tree), PINNED[label][0], `${label}: tree digest`);
+  }
+});
+
+test('decisions[k] is the k-th decision object of the tree itself, in traversal order', () => {
+  for (const [label, args] of fixtures()) {
+    const tree = buildTree({ ...args, config: normalizeTreeConfig({ ...args.config }) });
+    const seen = [];
+    (function visit(node) {
+      if (node.type === 'decision') seen.push(node);
+      for (const child of node.children ?? []) visit(child);
+    })(tree.root);
+    assert.equal(seen.length, tree.decisions.length, `${label}: every decision is in the tree`);
+    seen.forEach((node, k) => {
+      assert.equal(tree.decisions[k], node, `${label}: decisions[${k}] is the node itself`);
+      assert.equal(node.id, k, `${label}: ids follow traversal order`);
+    });
+  }
+});
