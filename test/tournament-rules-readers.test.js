@@ -1383,6 +1383,11 @@ test('R18: an ante hand\'s split pots, out seats and markers are read as the eng
     damage(hand);
     assert.equal(anteLedgerHolds(hand, hand.antes), false, label);
   }
+  // The exporter reads its blind seats from the table too: a canonical hand without one is
+  // not exported (and nothing throws).
+  const tableless = normalizeHand(structuredClone(split));
+  delete tableless.tableSeats;
+  assert.equal(validateCanonicalHand(tableless).exportStatus, 'unsupported');
   // Three seats: the button folds and the blinds split a 125 pot - the odd chip to the
   // small blind, the first seat after the button.
   const threeDeck = (() => {
