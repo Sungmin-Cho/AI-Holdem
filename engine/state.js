@@ -300,6 +300,11 @@ function listReclaimAsides(dir) {
 // 회수자가 죽어 남긴 aside만 지운다(고유 이름 — 경로 재바인딩 불가). 살아 있는 회수자의
 // aside는 진행 중인 회수의 흔적이므로 건드리지 않는다. `stillHere`가 false를 돌려주면 그 자리에서
 // 멈춘다(#347 C: 경계를 검증한 디렉터리가 더 이상 그 경로에 없다).
+// A stated boundary (#388 A, (4)): a name is judged by the reclaimer pid it carries. A sweep paused between that
+// judgement and its unlink can remove a new reclaimer's pin should the pid come back with the same 4-byte suffix; and a
+// dead reclaimer's name whose pid is reused before a waiter sweeps it reads alive (LOCKED while that process lives).
+// Naming the process more exactly would change the name older builds recognise (RECLAIM_ASIDE), leaving them a lock
+// directory they never empty.
 function sweepOrphanAsides(dir, asides = listReclaimAsides(dir), stillHere = () => true) {
   let removed = 0;
   let remaining = 0;
