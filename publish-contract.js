@@ -3,6 +3,7 @@ import { projectAssistance } from './shared/assistance.js';
 import {dealSelectionFields} from './shared/deal-selection.js';
 import { projectCoverageFor } from './shared/reference-coverage.js';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
@@ -811,11 +812,12 @@ export function collectPrivateLiteralsDetailed({ players, engineState, records }
   }
   const allowedPlayerIds = new Set(engineState.seats.map((seat) => seat.playerId));
   const seatById = new Map(engineState.seats.map((seat) => [seat.playerId, seat]));
-  // Callers list the hand in play with the archive; it is read as the hand in play (no
-  // pots yet, its blind and ante rows bound by the engine check above), issue 406.
-  const liveHandNo = engineState.hand ? engineState.handNo : null;
+  // Callers list the hand in play with the archive; that record, exactly the engine's hand
+  // the check above validated (its blind and ante rows included), is read as the hand in
+  // play, which has no pots yet (issue 406).
+  const liveRecord = engineState.hand ? { ...engineState.hand, handNo: engineState.handNo } : null;
   for (const [recordIndex, candidate] of records.entries()) {
-    const live = liveHandNo !== null && candidate?.handNo === liveHandNo && !Object.hasOwn(candidate, 'pots');
+    const live = liveRecord !== null && isDeepStrictEqual(candidate, liveRecord);
     const record = validatePrivateRecord(candidate, `records.${recordIndex}`, { allowedPlayerIds, live });
     if (replayAll && !alwaysDenyHumanSeats) continue;
     const revealedPlayers = new Set((record.showdown?.reveals ?? []).map((reveal) => reveal.playerId));

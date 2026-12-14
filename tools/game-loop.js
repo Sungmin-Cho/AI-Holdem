@@ -754,13 +754,15 @@ export function assertNewGameRules({
     flags[argv[i].slice(2)] = argv[i + 1];
   }
   try {
-    resolveInitOptions(flags, {
-      aiCount: parseAiFlag(flags.ai),
-      // The launcher writes a participants file only for a non-empty roster.
-      participants: Array.isArray(participants) && participants.length >= 1 ? participants : undefined,
-    });
+    const aiCount = parseAiFlag(flags.ai);
+    // The launcher writes a participants file only for a non-empty roster.
+    const roster = Array.isArray(participants) && participants.length >= 1 ? participants : undefined;
+    resolveInitOptions(flags, { aiCount, participants: roster });
+    // The table size createGame takes, whatever the payout structure: init would refuse a
+    // larger table only after the launcher has locked and staged.
+    if (1 + (roster?.length ?? 0) + aiCount > 9) refuse('aiCount', '총 좌석은 2에서 9 사이여야 합니다.');
   } catch (error) {
-    if (error.code !== 'USAGE') throw error;
+    if (error.code !== 'USAGE' || error.field !== undefined) throw error;
     refuse(INIT_FLAG_FIELDS[error.flag] ?? 'stack', error.message);
   }
 }

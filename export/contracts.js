@@ -96,6 +96,11 @@ export function validateCanonicalHand(hand) {
   if (hand.antes === null) {
     return { exportStatus: 'unsupported', reason: 'unknown rules version or ante rows' };
   }
+  // An ante hand names its rules version and carries its ante list; a hand without either
+  // is an older one, which has neither.
+  if ((hand.rulesVersion !== undefined && hand.rulesVersion !== 3) || (hand.rulesVersion === 3) !== (hand.antes !== undefined)) {
+    return { exportStatus: 'unsupported', reason: 'ante rows and rules version do not agree' };
+  }
   if (!isPlainObject(hand.uncalledReturns)) {
     return { exportStatus: 'unsupported', reason: 'legacy archive: missing uncalledReturns' };
   }

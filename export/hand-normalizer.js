@@ -217,13 +217,14 @@ export function projectReferenceEvaluation(evaluation) {
   return projected;
 }
 
-// Rules v3 (issue 406): the big blind's ante rows, rebuilt closed; null when the record
-// names a rules version this exporter does not know or carries a malformed ante row
-// (validateCanonicalHand then refuses the hand instead of printing wrong pots).
+// Rules v3 (issue 406): the big blind's ante rows, rebuilt closed, under the rules version
+// that requires them; null when the record names a rules version this exporter does not
+// know or carries a malformed ante row (validateCanonicalHand then refuses the hand
+// instead of printing wrong pots). Older hands gain no key.
 function exportAntes(record) {
   try {
     const rules = rulesOfRecord(record);
-    return rules.rulesVersion === 3 ? { antes: rules.antes } : {};
+    return rules.rulesVersion === 3 ? { rulesVersion: 3, antes: rules.antes } : {};
   } catch {
     return { antes: null };
   }

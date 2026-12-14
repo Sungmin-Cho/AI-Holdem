@@ -12,6 +12,8 @@ test('presets are non-increasing positive integer shares that add up to the scal
   assert.deepEqual(PAYOUT_PRESETS['winner-take-all'], [10000]);
   assert.deepEqual(PAYOUT_PRESETS['sng-50-30-20'], [5000, 3000, 2000]);
   assert.deepEqual(PAYOUT_PRESETS['mtt-ft-9'], [2800, 1850, 1350, 1050, 850, 700, 580, 450, 370]);
+  // The table of presets itself cannot be changed, only read.
+  assert.ok(Object.isFrozen(PAYOUT_PRESETS));
   for (const shares of Object.values(PAYOUT_PRESETS)) {
     assert.ok(Object.isFrozen(shares));
     assert.equal(shares.reduce((a, b) => a + b, 0), PAYOUT_SCALE);
@@ -52,6 +54,10 @@ test('invalid payout structures are refused with PAYOUTS_INVALID', () => {
     [[6000, 5000], 3], [[6000.5, 3999.5], 3],
     // The order holds between every pair of places, not only the first two.
     [[5000, 2000, 3000], 3],
+    // A negative last share, in order, adding up to the scale.
+    [[10001, -1], 3],
+    // A stored custom record is held to the same share rules.
+    [{ presetId: 'custom', shares: [7000, 2000] }, 3],
     // A preset's id with shares that agree in length and first place only.
     [{ presetId: 'sng-50-30-20', shares: [5000, 3500, 1500] }, 3], [{ presetId: 'sng-50-30-20', shares: [5000, 3000, 1500, 500] }, 4],
     [{ presetId: 'custom' }, 3], [{ presetId: 'custom', shares: [10000], extra: 1 }, 3], [{ shares: [10000] }, 3],
@@ -79,6 +85,8 @@ test('a place takes its share; a shared place takes the average of the places it
   assert.equal(prizeForPlace(payouts, 2, 3), 2500);
   assert.equal(prizeForPlace(payouts, 3, 4), 1000);
   assert.equal(prizeForPlace(payouts, 5, 6), 0);
+  // The average is exact, half units included.
+  assert.equal(prizeForPlace({ presetId: 'custom', shares: [5001, 2999, 2000] }, 2, 3), 2499.5);
   for (const [place, placeTo] of [[0, 0], [2, 1], [1.5, 2], [1, 10], [1, 1.5]]) {
     assert.throws(() => prizeForPlace(payouts, place, placeTo), invalid);
   }

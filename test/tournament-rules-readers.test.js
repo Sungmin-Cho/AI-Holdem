@@ -338,6 +338,12 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   assert.deepEqual(rulesOfRecord(rounded).antes, rounded.antes);
   assert.equal(buildReplaySteps(replayRecord(rounded, { reveal: 'all' })).ok, true);
   assert.deepEqual(validateCanonicalHand(normalizeHand(rounded)), { exportStatus: 'ok' });
+  // Exactly half rounds up: 25% of a 150 big blind is 37.5, an ante of 38.
+  const half = walk([5000, 5000, 5000, 5000], { blinds0: [75, 150], ante: { format: 'bb', bbPercent: 25 } });
+  assert.deepEqual(half.antes, [{ playerId: 'p3', amount: 38, allIn: false }]);
+  assert.deepEqual(rulesOfRecord(half).antes, half.antes);
+  assert.equal(buildReplaySteps(replayRecord(half, { reveal: 'all' })).ok, true);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(half)), { exportStatus: 'ok' });
   // A nominal blind is a whole chip count even where the post is capped by the stack: a big
   // blind of 50 that took a 50-chip stack does not read as a blind of 50.5.
   const capped = walk([5000, 5000, 5000, 50]);
@@ -462,6 +468,20 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   owed.pots[0].amount -= 50;
   owed.pots[0].winners[0].share -= 50;
   assert.equal(validateCanonicalHand(owed).exportStatus, 'unsupported');
+  // An ante hand names its rules version beside its ante list, and loses neither: without
+  // the list its pot would print with the dead chips unaccounted for.
+  const v3Hand = normalizeHand(walk([5000, 5000, 5000, 5000]));
+  assert.equal(v3Hand.rulesVersion, 3);
+  for (const [label, damage] of [['no ante list', (hand) => { delete hand.antes; }], ['no rules version', (hand) => { delete hand.rulesVersion; }],
+    ['another rules version', (hand) => { hand.rulesVersion = 4; }], ['another rules version without antes', (hand) => { hand.rulesVersion = 4; delete hand.antes; }]]) {
+    const damaged = structuredClone(v3Hand);
+    damage(damaged);
+    assert.equal(validateCanonicalHand(damaged).exportStatus, 'unsupported', label);
+  }
+  // An older hand has neither key.
+  const v2Hand = normalizeHand(passive(start4([5000, 5000, 5000, 5000], { ante: null }).state).lastHand);
+  assert.equal(Object.hasOwn(v2Hand, 'rulesVersion') || Object.hasOwn(v2Hand, 'antes'), false);
+  assert.deepEqual(validateCanonicalHand(v2Hand), { exportStatus: 'ok' });
   // A hole where the row was is not a row.
   const sparse = normalizeHand(walk([5000, 5000, 5000, 5000]));
   delete sparse.antes[0];
@@ -857,6 +877,12 @@ test('R15: the deny-literal collector reads the ante hand in play beside the arc
   for (const [playerId, cards] of Object.entries(state.hand.holes)) {
     for (const card of cards) assert.equal(literals.has(card), playerId !== 'user' || archivedOthers.has(card), `${playerId} ${card}`);
   }
+  // Only the engine's own hand in play is read as one: a copy whose ante was changed is
+  // read as a completed record, which it is not.
+  const changed = structuredClone(live);
+  assert.equal(changed.antes[0].amount, 50);
+  changed.antes[0].amount = 49;
+  assert.throws(() => collectPrivateLiterals({ players, engineState: state, records: [changed, state.lastHand] }), { code: 'PRIVATE_LITERAL_INVALID' });
   // A completed record under the live hand's number is still read as a completed one.
   const forged = { ...structuredClone(state.lastHand), handNo: state.handNo };
   forged.pots[0].amount += 1;

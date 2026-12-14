@@ -35,6 +35,7 @@ test('C2/C8: the lobby setup takes the three keys only for tournaments and check
   assert.equal(setupField(() => t({ anteBbPercent: 50 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 9 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 101 })), 'INVALID_SETUP:anteBbPercent');
+  assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 50.5 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'classic' })), 'INVALID_SETUP:ante');
   assert.equal(setupField(() => normalizeSetup({ ante: 'bb' })), 'INVALID_SETUP:ante');
   assert.equal(setupField(() => normalizeSetup({ payouts: 'sng-50-30-20' })), 'INVALID_SETUP:payouts');
@@ -479,12 +480,25 @@ test('C15: a roster engine init would refuse does not count seats for the payout
     assert.equal(field({ ai: 1, participants, payouts: 'sng-50-30-20' }), 'USAGE:participants', JSON.stringify(participants));
   }
   assert.equal(field({ ai: 1, participants: [{ playerId: 'h1', participantId: 'pa', name: 'Ann' }], payouts: 'sng-50-30-20' }), 'ok');
+  // Every row is checked, not only a roster of one: two guests may not share a name.
+  assert.equal(field({ ai: 1, participants: [{ playerId: 'h1', participantId: 'pa', name: 'Ann' }, { playerId: 'h2', participantId: 'pb', name: 'ANN' }],
+    payouts: 'sng-50-30-20' }), 'USAGE:participants');
   // The host's name is the one the launcher writes with the roster: a guest may not take it.
   assert.equal(field({ ai: 1, participants: [{ playerId: 'h1', participantId: 'pa', name: 'Bob' }] }), 'ok');
   assert.equal(field({ ai: 1, hostName: 'Bob', participants: [{ playerId: 'h1', participantId: 'pa', name: 'Bob' }] }), 'USAGE:participants');
+  // Nine seats at most, whatever the payout structure: eight AIs, a guest and the host are
+  // ten, with winner-take-all asked for or left as the default.
+  const guest = [{ playerId: 'h1', participantId: 'pa', name: 'Bob' }];
+  assert.equal(field({ ai: 8, participants: guest }), 'USAGE:aiCount');
+  // (Named, the structure itself is refused first: it has no ten-seat form.)
+  assert.equal(field({ ai: 8, participants: guest, payouts: 'winner-take-all' }), 'USAGE:payouts');
+  assert.equal(field({ ai: 7, participants: guest }), 'ok');
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-badroster-'));
   t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const resolver = async () => ({ player: null, upper: null, notices: [] });
   await assert.rejects(prepareGameSession({ storeDir: store, ai: 1, port: 0, opponentRuntime: 'policy', payouts: 'sng-50-30-20', participants: [null] },
-    { resolver: async () => ({ player: null, upper: null, notices: [] }) }), { code: 'USAGE', field: 'participants' });
+    { resolver }), { code: 'USAGE', field: 'participants' });
+  await assert.rejects(prepareGameSession({ storeDir: store, ai: 8, port: 0, opponentRuntime: 'policy', participants: guest }, { resolver }),
+    { code: 'USAGE', field: 'aiCount' });
   assert.deepEqual(fs.readdirSync(store), []);
 });
