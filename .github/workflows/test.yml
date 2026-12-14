@@ -20,13 +20,24 @@ concurrency:
 # SHA-256 of its basename, weighted 3:2:2:3 (SPREAD), so a new file never moves
 # another and new files no longer all land in rest (#317). GATE and the three
 # relay tests run only in their own steps (rest, every Linux partition).
-# Job minutes, Node 20.x / 22.x, run 39736037467 attempt 1 (PR #318, 04530aa):
-#   study-a 19.4 / 18.7   study-b 18.6 / 16.8   learning-a 29.7 / 27.0
-#   learning-b 16.9 / 16.5   loop 21.9 / 20.0   loop-b 25.1 / 23.7
-#   recovery 17.2 / 16.5   rest 17.6 / 18.5 (74 files; 231 and 47-50 min before)
-# upper-background-resolve (6.4 / 6.0 min) then moved from learning-a to NAMED
-# learning-b, which puts both near 23 / 21-23. Linux services 25.2 / 16.1,
-# rest 20.9 / 16.3 (40 min cap).
+# Test minutes, median/max over 11 runs that include PR 389 (main 790196a and
+# f8a8042, nine PR 386 runs; #394): each file's tap-file-timing minutes summed
+# per run for the placement below, Node 20.x | Node 22.x. On the placement those
+# runs used, the sums match each Run tests step within 0.5 min (in study-a,
+# tap-file-timing names a few app-command-store tests app-recovery-exit; they
+# are counted back). Outside the Run tests step a job spent at most 1.0 min on
+# setup (job set-up, checkout, setup-node, npm ci) and at most 2.2 min in all;
+# Windows rest, with its pre-steps, 2.5 median and 3.5 max; Linux at most 0.4.
+#   study-a 24.9/29.4 | 24.6/27.6   study-b 22.8/28.5 | 22.8/27.2
+#   learning-a 26.5/29.3 | 27.7/28.7   learning-b 25.5/28.9 | 26.6/28.2
+#   loop 18.1/20.9 | 18.6/34.6   loop-b 27.7/28.9 | 23.9/26.8
+#   recovery 24.3/27.1 | 24.6/27.2   rest 13.4/16.3 | 12.5/16.0
+#   Linux services 17.6/19.0 | 14.7/15.5   loops 18.2/21.9 | 18.8/20.1
+#   Linux rest 22.0/24.6 | 22.8/23.7
+# Before #394: study-b 32.9/40.5 | 33.2/39.1, learning-a 33.6/36.8 | 34.2/35.4,
+# Linux services (then all of NAMED) 30.1/35.7 | 28.4/30.3. loop's 34.6 is one
+# slow runner on game-loop.test.js alone, which no placement changes.
+# Pin a heavy new file in the NAMED shard with the lowest max above, check the max of its Linux partition (LINUX_NAMED_PARTITION), and keep rest light for new unnamed files.
 # Targets: jobs <= 40 min, files <= 36 min; caps remain 60 and 45 min.
 # A shard whose tests run over 35 min writes a ::warning:: annotation. Remeasure
 # from attempt 1 of a run (the API returns CRLF logs; tap-file-timing accepts them):
@@ -127,9 +138,9 @@ jobs:
         run: node test/helpers/windows-privacy-probe.mjs
       - name: Verify publisher exit on the reported Node version
         run: node --test --test-name-pattern="publish shutdown:" test/publish.test.js
-  # Linux runs the full suite as two complete partitions (services, rest) per
-  # Node version, each under the 40 minute job cap. A partition with a file
-  # list is run by test/helpers/ci-linux-partitions.mjs; GATE runs first.
+  # Linux runs the full suite as three complete partitions (services, loops,
+  # rest) per Node version, each under the 40 minute job cap. A partition with
+  # a file list is run by test/helpers/ci-linux-partitions.mjs; GATE runs first.
   test:
     name: Node ${{ matrix.node-version }} (${{ matrix.os }}, ${{ matrix.partition }})
     runs-on: ${{ matrix.os }}
@@ -144,6 +155,7 @@ jobs:
           - 22.x
         partition:
           - services
+          - loops
           - rest
     steps:
       - name: Check out repository
