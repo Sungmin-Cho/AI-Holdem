@@ -1,0 +1,362 @@
+// The order of a split solve (pure): one code path for every thread count.
+//
+// A spot whose first street has a decision and a deal exit is split at the next street. The upper part (the first
+// street's block) stays with the caller; below each exit (slot) lie one child block per card, the entries. A shard is
+// every entry of one card; shard s (the s-th card of the deck) goes to worker s mod T. One traversal:
+//   1. the upper part's top-down pass collects the opponent's reach at every slot (nothing updated);
+//   2. the transport evaluates every entry (a worker per shard group, or the same thread);
+//   3. each slot's child vectors are summed from 0 in the slot's card order (sumSlot), whoever computed them;
+//   4. the upper part's bottom-up pass finishes the values and the updates.
+// The sum in 3 is the chance node of cfr.js, card by card, so every number is the one cfr.js computes, and the order
+// does not depend on how the shards were dealt out: the bytes are the same for 0, 1 or N threads.
+//
+// The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
+// (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
+import { createPart, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice } from './kernel.js';
+import { pairMass } from './cfr.js';
+import { chipUtility } from './kernel-utility.js';
+
+function coded(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/**
+ * How a spot is split for `threads`:
+ *   { slots, cards (the deck, in order), split (whether shards go to workers), workers (0: none), entries (per holder:
+ *     [{ slot, card, cardIndex, ord }]), entryAt (Int32Array: for slot s and card k at 2(s x cards + k), the holder
+ *     and the index of the entry in it), pageCells: { upper, slot: [cells of one entry page per slot] } }.
+ * With `split` false there is one holder of every entry (the same thread, or one whole worker); with it there is one
+ * per worker.
+ */
+export function planSplit(spot, { threads = 0 } = {}) {
+  if (!Number.isInteger(threads) || threads < 0) throw coded('SOLVER_SPEC_INVALID', 'threads');
+  const set = spot.templateSet;
+  const R = set.templates[set.root];
+  const L = spot.layout.templates[set.root];
+  const slots = R.exits;
+  const cards = Array.from(set.deck);
+  // Splitting pays only when there is a street to split at below a decision: an all-in root deals its runouts alone.
+  const split = threads >= 2 && slots > 0 && R.decisions > 0;
+  const workers = split ? Math.min(threads, cards.length) : 0;
+  const holders = split ? workers : 1;
+  const entries = Array.from({ length: holders }, () => []);
+  const entryAt = new Int32Array(2 * slots * cards.length);
+  const dsizeOf = (slot) => spot.layout.templates[R.exitTemplate[slot]].dsize;
+  // Shard by shard, slot by slot inside a shard.
+  for (let k = 0; k < cards.length; k += 1) {
+    const holder = split ? k % workers : 0;
+    for (let s = 0; s < slots; s += 1) {
+      const at = 2 * (s * cards.length + k);
+      entryAt[at] = holder;
+      entryAt[at + 1] = entries[holder].length;
+      entries[holder].push({ slot: s, card: cards[k], cardIndex: k, ord: L.exitDBase[s] + k * dsizeOf(s) });
+    }
+  }
+  // A whole holder keeps its entries in the canonical order (slot by slot, card by card), the order of its pages.
+  if (!split) {
+    entries[0].sort((a, b) => a.slot - b.slot || a.cardIndex - b.cardIndex);
+    entries[0].forEach((entry, index) => { entryAt[2 * (entry.slot * cards.length + entry.cardIndex) + 1] = index; });
+  }
+  const pageCells = { upper: L.cells, slot: Array.from({ length: slots }, (_, s) => spot.layout.templates[R.exitTemplate[s]].size) };
+  return { threads, slots, cards, split, workers, entries, entryAt, pageCells };
+}
+
+/**
+ * Slot s's child sum: the entries of slot s, card by card in the deck's order, added from 0 into `dst` at s x n.
+ * `outs[h]` holds holder h's child vectors (its entry e at e x n).
+ */
+export function sumSlot(plan, outs, n, s, dst) {
+  const base = s * n;
+  for (let i = 0; i < n; i += 1) dst[base + i] = 0;
+  for (let k = 0; k < plan.cards.length; k += 1) {
+    const at = 2 * (s * plan.cards.length + k);
+    const src = outs[plan.entryAt[at]];
+    const from = plan.entryAt[at + 1] * n;
+    for (let i = 0; i < n; i += 1) dst[base + i] += src[from + i];
+  }
+}
+
+/** A transport that evaluates every entry in this thread: one shard part holding them all. */
+export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null }) {
+  if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
+  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding });
+  const count = plan.entries[0].length;
+  const outs = [new Float64Array(count * shard.size[0]), new Float64Array(count * shard.size[1])];
+  return {
+    sync: true,
+    shard,
+    eval({ previous, pl, mode, reach }) {
+      if (mode === 0) shard.begin(previous);
+      shard.evaluate(pl, mode, reach, outs[pl]);
+      return [outs[pl]];
+    },
+  };
+}
+
+function runSync(steps, transport) {
+  let step = steps.next();
+  while (!step.done) step = steps.next(transport.eval(step.value));
+  return step.value;
+}
+
+async function runAsync(steps, transport) {
+  let step = steps.next();
+  while (!step.done) step = steps.next(await transport.eval(step.value));
+  return step.value;
+}
+
+/**
+ * The solve: the upper part, a transport for the entries, and the order of the traversals. `iterate()` and
+ * `exploitability()` return their result (a synchronous transport) or a promise of it (an asynchronous one).
+ *   iterate()         one DCFR iteration (both players); the iteration count rises only once both traversals are done
+ *   exploitability()  chip EV: cfr.js's number; a general utility: { gains: [g0, g1] } (best response minus value)
+ * A traversal that fails leaves the solver broken: the iteration is not counted and every later call is refused with
+ * the failure's code (fail-closed: half an iteration is never read as a whole one).
+ */
+export function createSplitSolver({ spot, plan, upper, transport, utility }) {
+  const { hands } = spot;
+  const size = [hands[0].c1.length, hands[1].c1.length];
+  const { slots } = plan;
+  const reach = [new Float64Array(slots * size[1]), new Float64Array(slots * size[0])];
+  const sums = [new Float64Array(slots * size[0]), new Float64Array(slots * size[1])];
+  const pairs = pairMass(hands);
+  if (!(pairs > 0) || !Number.isFinite(pairs)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
+  // A child vector is a sum over the opponent's hands of reach (at most 1 each) times a utility (at most `bound`).
+  const limit = [2 * utility.bound * size[1], 2 * utility.bound * size[0]];
+  const counts = plan.split ? plan.entries.map((list) => list.length) : [plan.entries[0].length];
+  let iteration = 0;
+  let broken = null;
+
+  function checkOuts(outs, pl) {
+    if (!Array.isArray(outs) || outs.length !== counts.length) throw coded('SOLVER_INTERNAL', 'child vectors');
+    const n = size[pl];
+    outs.forEach((out, h) => {
+      if (!(out instanceof Float64Array) || out.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
+      for (let i = 0; i < out.length; i += 1) {
+        const v = out[i];
+        if (!(Math.abs(v) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a child value is out of range');
+      }
+    });
+  }
+
+  function* traversal(pl, mode, previous) {
+    if (slots > 0) {
+      upper.topDown(pl, mode, reach[pl]);
+      const outs = yield { previous, pl, mode, reach: reach[pl] };
+      checkOuts(outs, pl);
+      for (let s = 0; s < slots; s += 1) sumSlot(plan, outs, size[pl], s, sums[pl]);
+    }
+    return upper.bottomUp(pl, mode, sums[pl]);
+  }
+
+  function* iterateSteps() {
+    const previous = iteration;
+    upper.begin(previous);
+    yield* traversal(0, 0, previous);
+    yield* traversal(1, 0, previous);
+    return previous + 1;
+  }
+
+  function* exploitabilitySteps() {
+    if (!utility.general) {
+      const first = (yield* traversal(0, 1, iteration)) / pairs;
+      const second = (yield* traversal(1, 1, iteration)) / pairs;
+      const gap = (first + second) / 2;
+      // A best response cannot do worse than the strategy it responds to (cfr.js exploitability).
+      if (!Number.isFinite(gap) || gap < -1e-9 * (1 + Math.abs(first) + Math.abs(second))) throw coded('SOLVER_INTERNAL', 'exploitability is not a non-negative number');
+      return Math.max(0, gap);
+    }
+    const gains = [];
+    for (let pl = 0; pl < 2; pl += 1) {
+      const best = (yield* traversal(pl, 1, iteration)) / pairs;
+      const value = (yield* traversal(pl, 2, iteration)) / pairs;
+      const gain = best - value;
+      if (!Number.isFinite(gain) || gain < -1e-9 * (1 + Math.abs(best) + Math.abs(value))) throw coded('SOLVER_INTERNAL', 'a best-response gain is not a non-negative number');
+      gains.push(Math.max(0, gain));
+    }
+    return { gains };
+  }
+
+  const fail = (error) => {
+    broken = error && error.code ? error : coded('SOLVER_INTERNAL', String(error?.message ?? error));
+    throw broken;
+  };
+  const guard = () => { if (broken) throw coded(broken.code, broken.message); };
+  function run(steps, done) {
+    guard();
+    if (transport.sync) {
+      let result;
+      try { result = runSync(steps, transport); } catch (error) { fail(error); }
+      return done(result);
+    }
+    return runAsync(steps, transport).then(done, fail);
+  }
+
+  return {
+    get iteration() { return iteration; },
+    get broken() { return broken; },
+    pairs,
+    iterate() { return run(iterateSteps(), (next) => { iteration = next; return iteration; }); },
+    exploitability() { return run(exploitabilitySteps(), (value) => value); },
+    /** Player `pl`'s value with both players on their average strategies (cfr.js gameValue; per pair). */
+    gameValue(pl) {
+      if (pl !== 0 && pl !== 1) throw coded('SOLVER_SPEC_INVALID', 'player');
+      return run((function* value() { return (yield* traversal(pl, 2, iteration)) / pairs; })(), (value) => value);
+    },
+    /** Marks the solver broken from outside (a coordinator that lost a worker). */
+    breakWith(error) { if (!broken) broken = error; },
+  };
+}
+
+/**
+ * The storage of a solve in the canonical order: the upper page, then slot by slot, card by card, each entry's page.
+ * `upperPages` and `holderPages[h]` are { regrets, sums } as the parts hold them.
+ */
+export function canonicalPages(plan, upperPages, holderPages) {
+  const regrets = [upperPages.regrets[0]];
+  const sums = [upperPages.sums[0]];
+  for (let s = 0; s < plan.slots; s += 1) {
+    for (let k = 0; k < plan.cards.length; k += 1) {
+      const at = 2 * (s * plan.cards.length + k);
+      const pages = holderPages[plan.entryAt[at]];
+      regrets.push(pages.regrets[plan.entryAt[at + 1]]);
+      sums.push(pages.sums[plan.entryAt[at + 1]]);
+    }
+  }
+  return { regrets, sums };
+}
+
+/** The page lengths of the canonical order, for checking what a worker sends. */
+export function canonicalPageCells(plan) {
+  const out = [plan.pageCells.upper];
+  for (let s = 0; s < plan.slots; s += 1) for (let k = 0; k < plan.cards.length; k += 1) out.push(plan.pageCells.slot[s]);
+  return out;
+}
+
+/**
+ * A solve in this thread (threads: 0): the upper part, a shard of every entry, the split order. `binding` (shared
+ * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages.
+ */
+export function createLocalSolver({ spot, utility = null, lanes = null, binding = null }) {
+  const internal = utility ?? chipUtility(spot);
+  const plan = planSplit(spot, { threads: 0 });
+  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding });
+  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding });
+  const solver = createSplitSolver({ spot, plan, upper, transport, utility: internal });
+  return {
+    solver,
+    plan,
+    upper,
+    shard: transport.shard,
+    /** Canonical pages (the arrays themselves), or null with shared storage. */
+    pages() { return binding ? null : canonicalPages(plan, upper.pages(), [transport.shard.pages()]); },
+    lanes: transport.shard.lanes,
+  };
+}
+
+// ------------------------------------------------------------ memory
+// Fixed bytes of a process and of each worker thread (code, heap, the V8 isolate), measured (PR body, issue 412).
+export const BASE_BYTES = Object.freeze({ process: 64 * 1024 ** 2, worker: 24 * 1024 ** 2 });
+
+function templateBytes(spot) {
+  let bytes = 0;
+  for (const T of spot.templateSet.templates) {
+    // kind, player (1 byte), amount, terminal commits (8 and 16), five Int32 per node, kids, exits; ~96 bytes of object
+    // per decision's actions.
+    bytes += T.size * (1 + 1 + 8 + 16 + 4 * 5) + 4 * T.kids.length + 4 * T.exits + 6 * 8 * T.size + 96 * T.decisions;
+  }
+  for (const L of spot.layout.templates) bytes += 4 * L.cellOffset.length + 16 * L.exitBase.length;
+  return bytes;
+}
+
+/** Runouts a holder of `entries` reaches, as keys (the upper part's own showdowns included when `upper`). */
+function runoutsOf(spot, entries, upper) {
+  const set = spot.templateSet;
+  const { templates } = set;
+  // depths[t]: how many more cards are dealt below an instance of t before each of its showdowns.
+  const depths = new Array(templates.length);
+  const order = templates.map((T) => T.id).sort((a, b) => templates[b].street - templates[a].street);
+  for (const t of order) {
+    const T = templates[t];
+    const own = new Set();
+    for (let node = 0; node < T.size; node += 1) if (T.kind[node] === NODE.SHOWDOWN) own.add(0);
+    for (let e = 0; e < T.exits; e += 1) for (const d of depths[T.exitTemplate[e]]) own.add(d + 1);
+    depths[t] = own;
+  }
+  const keys = new Set();
+  if (upper) {
+    const R = templates[set.root];
+    for (let node = 0; node < R.size; node += 1) if (R.kind[node] === NODE.SHOWDOWN) keys.add(runoutKey([]));
+  }
+  const deck = Array.from(set.deck);
+  for (const { slot, card } of entries) {
+    for (const d of depths[templates[set.root].exitTemplate[slot]]) {
+      if (d === 0) keys.add(runoutKey([card]));
+      else if (d === 1) for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
+      else throw coded('SOLVER_INTERNAL', 'a runout deeper than the river');
+    }
+  }
+  return keys.size;
+}
+
+/**
+ * What one solve holds at once, from preparation to the export of its storage, for `threads` (0: this thread, 1: one
+ * whole worker, 2+: shard workers). The storage and the strength tables are exact (the bytes the parts allocate);
+ * scratch, messages and templates are estimates; the fixed base of a process and of a worker is measured.
+ * Returns { total, storage, coordinator: {...}, workers: [{...}] }, each holder with its share.
+ */
+export function estimateKernelBytes(spot, { threads = 0, lanes = null, general = false } = {}) {
+  const plan = planSplit(spot, { threads });
+  const n = spot.layout.counts;
+  const maxN = Math.max(n[0], n[1]);
+  const perTable = (n[0] + n[1]) * TABLE_BYTES_PER_HAND;
+  const templates = templateBytes(spot);
+  const { templates: T } = spot.templateSet;
+  let largest = 0;
+  let maxActions = 1;
+  let depth = 0;
+  const choice = laneChoice(T, lanes, general);
+  T.forEach((template, t) => {
+    if (choice[t] && template.size > largest) largest = template.size;
+    for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
+    depth += template.size;
+  });
+  // Scratch of one part: arenas and lanes of the three-pass walk, two vectors per recursion level and the strategy
+  // buffers of each (bounded by the template nodes on a path, at most the street count times the deepest block).
+  const levels = Math.min(depth, 3 * 64) + 2;
+  const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + maxActions * maxN + 2 * LANES * maxN + LANES * 52) : 0)
+    + levels * 8 * maxN * (2 + 2 * maxActions) + 8 * 4 * maxN;
+  const entryBytes = (list) => list.reduce((total, { slot }) => total + plan.pageCells.slot[slot] * 8, 0);
+  const holder = (list, upper) => {
+    const storage = entryBytes(list) + (upper ? plan.pageCells.upper * 8 : 0);
+    const tables = runoutsOf(spot, list, upper) * perTable;
+    // The child vectors of its entries (both players) and the slot reach it reads.
+    const messages = list.length * 8 * (n[0] + n[1]) + plan.slots * 8 * maxN;
+    return { storage, tables, scratch: partScratch * (upper && list.length ? 2 : 1), messages, templates };
+  };
+  const total = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
+  let coordinator;
+  const workers = [];
+  // The split order's own buffers: slot reach and sums for both players.
+  const order = plan.slots * 8 * 2 * (n[0] + n[1]);
+  if (threads === 0) {
+    coordinator = { ...holder(plan.entries[0], true), base: BASE_BYTES.process };
+    coordinator.messages += order;
+  } else if (!plan.split) {
+    coordinator = { storage: 0, tables: 0, scratch: 0, messages: 0, templates, base: BASE_BYTES.process };
+    const share = { ...holder(plan.entries[0], true), base: BASE_BYTES.worker };
+    share.messages += order;
+    workers.push(share);
+  } else {
+    const upper = holder([], true);
+    // Every worker's child vectors arrive at the coordinator; a transfer holds them twice for a moment.
+    const arriving = plan.entries.reduce((sum, list) => sum + list.length * 8 * maxN * 2, 0);
+    coordinator = { ...upper, messages: upper.messages + order + arriving, base: BASE_BYTES.process };
+    for (const list of plan.entries) workers.push({ ...holder(list, false), base: BASE_BYTES.worker });
+  }
+  coordinator.total = total(coordinator);
+  for (const share of workers) share.total = total(share);
+  return { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0), storage: spot.layout.cells * 8, coordinator, workers };
+}
