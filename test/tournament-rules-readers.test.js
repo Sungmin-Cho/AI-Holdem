@@ -16,6 +16,7 @@ import { decisionAid } from '../server/public/decision-aid.js';
 import { chipFacts, winnablePotAfterCall } from '../shared/decision-facts.js';
 import { normalizeHand } from '../export/hand-normalizer.js';
 import { renderPokerStars } from '../export/pokerstars.js';
+import { buildText } from '../export/manifest.js';
 import { validateCanonicalHand } from '../export/contracts.js';
 import { replayChips, replayDecisionRows } from '../training/solver/from-replay.js';
 import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_REFERENCE_SOURCE } from '../shared/reference.js';
@@ -473,7 +474,11 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   const v3Hand = normalizeHand(walk([5000, 5000, 5000, 5000]));
   assert.equal(v3Hand.rulesVersion, 3);
   for (const [label, damage] of [['no ante list', (hand) => { delete hand.antes; }], ['no rules version', (hand) => { delete hand.rulesVersion; }],
-    ['another rules version', (hand) => { hand.rulesVersion = 4; }], ['another rules version without antes', (hand) => { hand.rulesVersion = 4; delete hand.antes; }]]) {
+    ['another rules version', (hand) => { hand.rulesVersion = 4; }], ['another rules version without antes', (hand) => { hand.rulesVersion = 4; delete hand.antes; }],
+    ['an older rules version named', (hand) => { hand.rulesVersion = 1; delete hand.antes; }],
+    // The exporter's own row checks, on the normalized hand itself.
+    ['another payer', (hand) => { hand.antes[0].playerId = 'p2'; }], ['an all-in mark', (hand) => { hand.antes[0].allIn = true; }],
+    ['a short ante with the pot as it was', (hand) => { hand.antes[0].amount = 49; }]]) {
     const damaged = structuredClone(v3Hand);
     damage(damaged);
     assert.equal(validateCanonicalHand(damaged).exportStatus, 'unsupported', label);
@@ -482,6 +487,19 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   const v2Hand = normalizeHand(passive(start4([5000, 5000, 5000, 5000], { ante: null }).state).lastHand);
   assert.equal(Object.hasOwn(v2Hand, 'rulesVersion') || Object.hasOwn(v2Hand, 'antes'), false);
   assert.deepEqual(validateCanonicalHand(v2Hand), { exportStatus: 'ok' });
+  // The text writer prints an ante hand only as the exporter's check reads it, whoever
+  // built the payload: a 49-chip ante is a warning and no hand text.
+  const heads = normalizeHand(play(startHand(createGame({ aiCount: 1, button: 0 , ante: ANTE })).state, [['p1', 'fold']]).lastHand);
+  const good = buildText({ hands: [heads], warnings: [] }, { exportedAt: 'T' });
+  assert.match(good.text, /posts the ante 50/);
+  assert.deepEqual(good.warnings, []);
+  const short49 = structuredClone(heads);
+  short49.antes[0].amount = 49;
+  const refused = buildText({ hands: [short49], warnings: [] }, { exportedAt: 'T' });
+  assert.equal(refused.text.includes(`#AIH1-${heads.handNo}`), false);
+  assert.deepEqual(refused.warnings.map((row) => row.exportStatus), ['unsupported']);
+  // A hand of the earlier rules is printed as before, without the check.
+  assert.equal(buildText({ hands: [v2Hand], warnings: [] }, { exportedAt: 'T' }).text, renderPokerStars({ hands: [v2Hand] }, { exportedAt: 'T' }).text);
   // A hole where the row was is not a row.
   const sparse = normalizeHand(walk([5000, 5000, 5000, 5000]));
   delete sparse.antes[0];
@@ -803,7 +821,7 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
   const supported = corpus.find((snapshot) => evaluatePreflopReference(snapshot, v2).status === 'supported');
   assert.ok(supported);
   // Two and nine paid places are both ends of a multi-place structure.
-  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED'],
+  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED'],
     [{ paidPlaces: 2 }, 'PAYOUTS_UNSUPPORTED'], [{ paidPlaces: 9 }, 'PAYOUTS_UNSUPPORTED']]) {
     const snapshot = { ...structuredClone(supported), ...marker };
     assert.equal(resolvePreflopReference(snapshot, v2).code, code);
@@ -829,6 +847,55 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
   for (const [marker, code] of [[{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 2 }, 'PAYOUTS_UNSUPPORTED']]) {
     const out = evaluateDecision({ ...snap, ...marker }, strategy, { gameEpoch: 'e' });
     assert.deepEqual([out.status, out.code, out.grade], ['unsupported', code, null]);
+  }
+});
+
+test('R16: an ante record whose totals still balance is read only if its uncalled return and each action\'s pot are the engine\'s', () => {
+  // Heads-up from 125 chips with a 50% ante: hand 3 starts at 225/25 and ends without an
+  // action; its ante 25, return 25 and pot 75 are the engine's.
+  let state = createGame({ aiCount: 1, button: 0, startStack: 125, ante: { format: 'bb', bbPercent: 50 } });
+  state = play(startHand(state).state, [['p1', 'fold']]);
+  state = play(startHand(state).state, [['user', 'raise', 100], ['p1', 'fold']]);
+  state = passive(startHand(state).state);
+  const third = state.lastHand;
+  assert.deepEqual([third.antes[0]?.amount, Object.values(third.uncalledReturns).filter(Boolean)], [25, [25]]);
+  validatePrivateRecord(third, 'third');
+  assert.deepEqual(validateCanonicalHand(normalizeHand(third)), { exportStatus: 'ok' });
+  // An ante and a return of 50 each still balance, but 25 chips were matched.
+  const inflated = structuredClone(third);
+  inflated.antes[0].amount = 50;
+  for (const playerId of Object.keys(inflated.uncalledReturns)) if (inflated.uncalledReturns[playerId]) inflated.uncalledReturns[playerId] = 50;
+  assert.throws(() => rulesOfRecord(inflated), { code: 'REPLAY_RECORD_INVALID' });
+  assert.equal(buildReplaySteps(replayRecord(third, { reveal: 'all' })).ok, true);
+  const inflatedHand = normalizeHand(third);
+  inflatedHand.antes[0] = { ...inflated.antes[0] };
+  for (const playerId of Object.keys(inflatedHand.uncalledReturns)) if (inflatedHand.uncalledReturns[playerId]) inflatedHand.uncalledReturns[playerId] = 50;
+  assert.equal(validateCanonicalHand(inflatedHand).exportStatus, 'unsupported');
+  // A four-seat walk whose ante is lowered to 49 with the pot and the winner's share: the
+  // actions still name the pot of 125 before them.
+  const walked = walk([5000, 5000, 5000, 5000]);
+  const lowered = structuredClone(walked);
+  lowered.antes[0].amount = 49;
+  lowered.pots[0].amount -= 1;
+  lowered.pots[0].winners[0].share -= 1;
+  lowered.endStacks[lowered.pots[0].winners[0].playerId] -= 1;
+  lowered.endStacks[lowered.antes[0].playerId] += 1;
+  assert.equal(walked.actions[0].potTotal, 125);
+  assert.throws(() => rulesOfRecord(lowered), { code: 'REPLAY_RECORD_INVALID' });
+
+  // Controls: the engine's own returns after a raise and after a call are read by all
+  // three readers, and a zero row on another seat returns nothing.
+  const raised = play(startHand(createGame({ aiCount: 1, button: 0, startStack: 5000, ante: ANTE })).state, [['p1', 'raise', 100], ['user', 'fold']]).lastHand;
+  const called = play(startHand(createGame({ aiCount: 1, button: 0, startStack: 5000, ante: ANTE })).state,
+    [['p1', 'call'], ['user', 'raise', 150], ['p1', 'fold']]).lastHand;
+  const zeroRow = structuredClone(walked);
+  const quiet = Object.keys(zeroRow.startStacks).find((playerId) => !zeroRow.uncalledReturns[playerId]);
+  zeroRow.uncalledReturns[quiet] = 0;
+  for (const [label, record, returned] of [['raise', raised, 50], ['call', called, 100], ['zero row', zeroRow, 25]]) {
+    assert.deepEqual(Object.values(record.uncalledReturns).filter(Boolean), [returned], label);
+    assert.equal(rulesOfRecord(record).rulesVersion, 3, label);
+    assert.deepEqual(validateCanonicalHand(normalizeHand(record)), { exportStatus: 'ok' }, label);
+    assert.equal(buildReplaySteps(replayRecord(record, { reveal: 'all' })).ok, true, label);
   }
 });
 

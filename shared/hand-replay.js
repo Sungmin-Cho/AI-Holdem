@@ -43,24 +43,47 @@ export function publicAntes(rows, seatIds) {
   });
 }
 
+// The engine's uncalled return (engine/hand.js returnUncalled): the single largest live
+// contributor gets back what nobody matched, the gap to the second largest contribution.
+// The ante is dead money and is no contribution.
+export function uncalledReturnOf(contrib) {
+  const ranked = Object.entries(contrib).sort(([, a], [, b]) => b - a);
+  const first = ranked[0]?.[1] ?? 0;
+  const second = ranked[1]?.[1] ?? 0;
+  // Two seats sharing the largest contribution leave nothing unmatched.
+  return first > second ? { [ranked[0][0]]: first - second } : {};
+}
+
+// The returns a record or canonical hand gives match the engine's; a zero row returns
+// nothing, as the browser replay and the text writer read it.
+export function uncalledReturnsMatch(returns, contrib) {
+  const expected = uncalledReturnOf(contrib);
+  const given = Object.entries(returns ?? {}).filter(([, amount]) => amount !== 0);
+  return given.length === Object.keys(expected).length && given.every(([playerId, amount]) => expected[playerId] === amount);
+}
+
 // The chips an ante hand's record says were paid - the blinds, the ante, then each call
 // (the chips added) and raise (to an amount; bets start again each street) - fund exactly
 // its pots and uncalled returns. The ante is dead money that no action names, so this is
-// the record's own evidence for its amount.
+// the record's own evidence for its amount; each action's pot before it and the uncalled
+// return (the live chips only) are bound to the same running total.
 function paymentsFundPots(record, antes) {
   if (!Array.isArray(record.actions) || !Array.isArray(record.pots)) return false;
   const chips = (value) => Number.isSafeInteger(value) && value >= 0;
   let paid = 0;
   let bets = {};
+  const contrib = Object.fromEntries(Object.keys(record.startStacks ?? {}).map((playerId) => [playerId, 0]));
   for (const post of record.posts) {
     if (!chips(post?.amount)) return false;
     paid += post.amount;
     bets[post.playerId] = post.amount;
+    contrib[post.playerId] = (contrib[post.playerId] ?? 0) + post.amount;
   }
   for (const row of antes) paid += row.amount;
   let street = 'preflop';
   for (const action of record.actions) {
     if (!action || typeof action !== 'object') return false;
+    if (action.potTotal !== undefined && action.potTotal !== paid) return false;
     if (action.street !== street) {
       street = action.street;
       bets = {};
@@ -72,8 +95,10 @@ function paymentsFundPots(record, antes) {
       if (added < 0) return false;
       paid += added;
       bets[action.playerId] = before + added;
+      contrib[action.playerId] = (contrib[action.playerId] ?? 0) + added;
     }
   }
+  if (!uncalledReturnsMatch(record.uncalledReturns, contrib)) return false;
   let funded = 0;
   for (const pot of record.pots) {
     if (!chips(pot?.amount)) return false;

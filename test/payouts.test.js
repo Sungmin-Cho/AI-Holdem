@@ -85,6 +85,8 @@ test('a place takes its share; a shared place takes the average of the places it
   assert.equal(prizeForPlace(payouts, 2, 3), 2500);
   assert.equal(prizeForPlace(payouts, 3, 4), 1000);
   assert.equal(prizeForPlace(payouts, 5, 6), 0);
+  // A game's config read back names the preset its share list matched.
+  assert.deepEqual(payoutsOf({ payouts: normalizePayouts([5000, 3000, 2000], { seats: 3 }) }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
   // The average is exact, half units included.
   assert.equal(prizeForPlace({ presetId: 'custom', shares: [5001, 2999, 2000] }, 2, 3), 2499.5);
   for (const [place, placeTo] of [[0, 0], [2, 1], [1.5, 2], [1, 10], [1, 1.5]]) {

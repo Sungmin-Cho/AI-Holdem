@@ -1,3 +1,5 @@
+import { validateCanonicalHand } from './contracts.js';
+
 function streetHeader(street) {
   if (street === 'flop') return '*** FLOP ***';
   if (street === 'turn') return '*** TURN ***';
@@ -92,6 +94,15 @@ export function renderPokerStars(canonical, { gameId = '1', exportedAt = '2026/0
     if (seats.length < 2) {
       warnings.push({ handNo: hand.handNo, exportStatus: 'unsupported', reason: 'not enough seats' });
       continue;
+    }
+    // An ante hand (issue 406) is printed only as the exporter's own check reads it: its
+    // ante line and pots must agree, whoever built the canonical payload.
+    if (Object.hasOwn(hand, 'rulesVersion') || Object.hasOwn(hand, 'antes')) {
+      const verdict = validateCanonicalHand(hand);
+      if (verdict.exportStatus !== 'ok') {
+        warnings.push({ handNo: hand.handNo, exportStatus: 'unsupported', reason: verdict.reason });
+        continue;
+      }
     }
     lines.push(`PokerStars Hand #AIH${gameId}-${hand.handNo}: Hold'em No Limit (${blinds[0]}/${blinds[1]} PLAY) - ${exportedAt}`);
     // Real table seats when the record carries them; older records number by deal order.

@@ -1,4 +1,4 @@
-import { fullAnteAttainable } from '../shared/hand-replay.js';
+import { fullAnteAttainable, uncalledReturnsMatch } from '../shared/hand-replay.js';
 
 export const EXPORT_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -48,6 +48,9 @@ function anteHandMismatch(hand) {
   for (const row of [...hand.posts, ...hand.antes]) paid += row.amount;
   let street = 'preflop';
   let bets = Object.fromEntries(hand.posts.map((post) => [post.playerId, post.amount]));
+  // Live contributions (the ante is dead): the uncalled return is the engine's.
+  const contrib = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, 0]));
+  for (const post of hand.posts) contrib[post.playerId] += post.amount;
   for (const action of hand.actions) {
     if (action.street !== street) {
       street = action.street;
@@ -57,11 +60,14 @@ function anteHandMismatch(hand) {
     if (action.action === 'call') {
       paid += action.amount;
       bets[action.playerId] = before + action.amount;
+      contrib[action.playerId] = (contrib[action.playerId] ?? 0) + action.amount;
     } else if (action.action === 'raise') {
       paid += action.amount - before;
       bets[action.playerId] = action.amount;
+      contrib[action.playerId] = (contrib[action.playerId] ?? 0) + action.amount - before;
     }
   }
+  if (!uncalledReturnsMatch(hand.uncalledReturns, contrib)) return 'uncalled return is not the engine\'s';
   let funded = 0;
   for (const pot of hand.pots ?? []) funded += pot.amount;
   for (const amount of Object.values(hand.uncalledReturns)) funded += amount;

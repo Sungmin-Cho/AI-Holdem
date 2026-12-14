@@ -36,6 +36,8 @@ test('C2/C8: the lobby setup takes the three keys only for tournaments and check
   assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 9 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 101 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 50.5 })), 'INVALID_SETUP:anteBbPercent');
+  // The lobby takes a preset id or a share list, not a stored structure.
+  assert.equal(setupField(() => t({ payouts: { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] } })), 'INVALID_SETUP:payouts');
   assert.equal(setupField(() => t({ ante: 'classic' })), 'INVALID_SETUP:ante');
   assert.equal(setupField(() => normalizeSetup({ ante: 'bb' })), 'INVALID_SETUP:ante');
   assert.equal(setupField(() => normalizeSetup({ payouts: 'sng-50-30-20' })), 'INVALID_SETUP:payouts');
