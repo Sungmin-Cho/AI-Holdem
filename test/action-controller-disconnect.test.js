@@ -750,18 +750,20 @@ test('#396: after a reload, the retry\'s 200 arriving before a read that took th
   assert.equal(r.posts.length, 1, 'neither the accepted retry nor a new fold is sent');
 });
 
-test('#396: a late 200 for a request the relay already rejected leaves the correction\'s retry alone', async (t) => {
+test('#396: a 200 for a request a read already found rejected leaves the correction\'s retry alone', async (t) => {
   const r = rig(t);
   await boot(r);
   const sendingA = r.controller.send('fold');
   await settle();
   const [postA] = r.posts;
-  t.mock.timers.tick(TIMEOUT_MS);
-  await settle();
   const rejectedA = status(D0, { requestId: postA.body.requestId, phase: 'rejected', reason: 'ILLEGAL_ACTION' });
-  // The deadline's read finds A rejected by the engine; A's 200 is still on its way (review r8).
+  // The stream drops and comes back while A's POST is still on its way (before its deadline); the reconnect's
+  // read finds A already rejected by the engine (review r8).
+  r.controller.disconnect();
+  const reconnecting = r.controller.connect(snap(1, D0));
+  await settle();
   await r.answer(r.pending()[0], snap(1, D0), rejectedA);
-  await sendingA;
+  await reconnecting;
   assert.deepEqual(visible(r.state), { phase: 'rejected', decisionId: D0, requestId: null, input: true, retry: false, notice: 'ILLEGAL_ACTION' });
   // The correction B is cut before it reaches the relay, which still reports A's rejection.
   const sendingB = r.controller.send('call');
@@ -770,10 +772,13 @@ test('#396: a late 200 for a request the relay already rejected leaves the corre
   await r.cut(postB);
   await r.answer(r.pending()[0], snap(1, D0), rejectedA);
   await sendingB;
-  const offered = visible(r.state);
-  assert.deepEqual(offered, { phase: 'unknown', decisionId: D0, requestId: postB.body.requestId, input: false, retry: true, notice: 'Failed to fetch' });
+  assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D0, requestId: postB.body.requestId, input: false, retry: false, notice: 'Failed to fetch' },
+    'no retry while A is still being sent');
+  // A's 200 arrives, still before its deadline.
   await r.reply(postA, { ok: true });
-  assert.deepEqual(visible(r.state), offered, 'the late 200 of the released request A changes nothing');
+  await sendingA;
+  assert.deepEqual(visible(r.state), { phase: 'unknown', decisionId: D0, requestId: postB.body.requestId, input: false, retry: true, notice: 'Failed to fetch' },
+    'A was released, so its 200 records nothing, and B\'s retry is offered');
   void r.controller.reconcile();
   await settle();
   await r.answer(r.pending()[0], snap(1, D0), rejectedA);
