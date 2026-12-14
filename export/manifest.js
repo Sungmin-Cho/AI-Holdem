@@ -31,11 +31,15 @@ export function buildCanonical(gameDir, { exportedAt = '2026-09-01T00:00:00.000Z
       warnings.push({ handNo: record.handNo, exportStatus: 'unsupported', reason: 'hand rules do not match the game' });
       continue;
     }
-    // The header's source passes the record allow-list too.
+    // A record the allow-list refuses (an unknown rules version, or an ante hand whose own
+    // rows and chips do not hold) is neither exported nor described.
     try {
       rulesOfRecord(record);
-      own.push(record);
-    } catch { /* exported or warned below, never described */ }
+    } catch {
+      warnings.push({ handNo: record.handNo, exportStatus: 'unsupported', reason: 'hand record does not hold under its rules' });
+      continue;
+    }
+    own.push(record);
     const hand = normalizeHand(record, {
       evaluations: evaluationsByHand[record.handNo] ?? [],
     });

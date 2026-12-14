@@ -23,7 +23,8 @@ import { normalizeHand } from '../export/hand-normalizer.js';
 import { renderPokerStars } from '../export/pokerstars.js';
 import { buildCanonical, buildText } from '../export/manifest.js';
 import { createSessionSummaryCache } from '../tools/session-summary.js';
-import { readReport } from '../tools/host-insights.js';
+import { gameChecksOf, readReport } from '../tools/host-insights.js';
+import { gameCheckLinesKo } from '../training/play-report.js';
 import { validateCanonicalHand } from '../export/contracts.js';
 import { replayChips, replayDecisionRows } from '../training/solver/from-replay.js';
 import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_REFERENCE_SOURCE } from '../shared/reference.js';
@@ -2158,4 +2159,104 @@ test('R15: the deny-literal collector reads the ante hand in play beside the arc
   const potless = structuredClone(state.lastHand);
   delete potless.pots;
   assert.throws(() => collectPrivateLiterals({ players, engineState: state, records: [potless] }), { code: 'PRIVATE_LITERAL_INVALID' });
+});
+
+// Issue 406 (round i20): what a reader keeps between reads is bound to what it was read
+// from, and every seat a record names is a dealt seat named by a string.
+test('R23: a summary in flight and the play report\'s cached checks hold only for what they were read from; every all-in and action seat is a dealt seat; a refused hand never stops an export', async () => {
+  const half = { format: 'bb', bbPercent: 50 };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r23-'));
+  try {
+    // A summary in flight answers only a request read under the same rules: 26 hands of a
+    // 100% ante game (the build yields before hand 26) and the same game's state restored
+    // to a 50% ante, whose rules no archived hand holds.
+    const summaryDir = path.join(dir, 'summary');
+    let full = createGame({ aiCount: 1, button: 0, startStack: 100_000, ante: ANTE });
+    for (let n = 0; n < 26; n += 1) {
+      const opened = startHand(full).state;
+      full = applyAction(opened, legalFor(opened).toAct, 'fold').state;
+      writeHandArchive(summaryDir, full.lastHand);
+    }
+    saveState(summaryDir, full);
+    const restored = structuredClone(full);
+    restored.config.ante = half;
+    const overlapping = () => {
+      const gates = [];
+      const cache = createSessionSummaryCache({ yieldTurn: () => new Promise((resolve) => gates.push(resolve)) });
+      const read = (state) => cache.get({ gameId: 'g', sessionDir: summaryDir, state });
+      const first = read(full);
+      const second = read(restored);
+      assert.notEqual(second, first);
+      assert.equal(read(restored), second);
+      return { cache, read, first, second, gates };
+    };
+    // The older build ends first: the newer one stays the build in flight.
+    const olderFirst = overlapping();
+    olderFirst.gates[0]();
+    assert.equal((await olderFirst.first).complete, true);
+    assert.equal(olderFirst.read(restored), olderFirst.second);
+    olderFirst.gates[1]();
+    assert.equal((await olderFirst.second).complete, false);
+    assert.equal(olderFirst.cache.peek('g').complete, false);
+    // The newer build ends first: the older one's summary is not the one kept.
+    const newerFirst = overlapping();
+    newerFirst.gates[1]();
+    assert.equal((await newerFirst.second).complete, false);
+    newerFirst.gates[0]();
+    assert.equal((await newerFirst.first).complete, true);
+    assert.equal(newerFirst.cache.peek('g').complete, false);
+
+    // The play report's checks of a hand hold for that record: the same game's hand 1
+    // restored from an open limp (a check line) to a fold (none) is checked again.
+    const reportDir = path.join(dir, 'report');
+    const opened = startHand(createGame({ aiCount: 2, button: 2, startStack: 5000 })).state;
+    const limped = play(opened, [['user', 'call'], ['p1', 'raise', 200], ['p2', 'fold'], ['user', 'fold']]);
+    const folded = passive(applyAction(opened, 'user', 'fold').state);
+    writeHandArchive(reportDir, limped.lastHand);
+    saveState(reportDir, limped);
+    assert.equal(readReport(reportDir).checks.length, 1);
+    writeHandArchive(reportDir, folded.lastHand);
+    saveState(reportDir, folded);
+    assert.deepEqual(readReport(reportDir).checks, []);
+    const key = 'r23-checks';
+    assert.equal(gameCheckLinesKo(gameChecksOf([limped.lastHand], { seats: limped.seats, key })).length, 1);
+    assert.deepEqual(gameChecksOf([folded.lastHand], { seats: folded.seats, key }), gameChecksOf([folded.lastHand], { seats: folded.seats, key: 'r23-fresh' }));
+
+    // A heads-up 50% ante hand checked down has no seat all in: one named ["user"] would
+    // read as the user's stack and is read by no reader.
+    const checked = passive(startHand(createGame({ aiCount: 1, button: 0, startStack: 5000, ante: half })).state);
+    assert.deepEqual(checked.lastHand.allIn, []);
+    rulesOfRecord(checked.lastHand);
+    const boxed = structuredClone(checked);
+    boxed.lastHand.allIn = [['user']];
+    assert.throws(() => rulesOfRecord(boxed.lastHand), { code: 'REPLAY_RECORD_INVALID' });
+    assert.throws(() => validatePrivateEngineState(boxed), { code: 'PRIVATE_LITERAL_INVALID' });
+    assert.equal(materializeHandReplay({ handNo: 1, engineState: checked, record: boxed.lastHand, source: 'archive' }).unavailable, true);
+    const boxedHand = normalizeHand(structuredClone(checked.lastHand));
+    boxedHand.allIn = [['user']];
+    assert.equal(validateCanonicalHand(boxedHand).exportStatus, 'unsupported');
+    // Nor is a check by a seat not dealt in (it pays nothing, so only the seat is wrong).
+    const ghost = structuredClone(checked.lastHand);
+    ghost.actions.push({ ...ghost.actions.at(-1), playerId: 'ghost' });
+    assert.throws(() => rulesOfRecord(ghost), { code: 'REPLAY_RECORD_INVALID' });
+
+    // An ante hand the allow-list refuses is warned and left out, and the export goes on:
+    // hand 1 with its fold replaced by null, hand 2 intact.
+    const exportDir = path.join(dir, 'export');
+    let game = createGame({ aiCount: 1, button: 0, ante: half });
+    for (let n = 0; n < 2; n += 1) {
+      const start = startHand(game).state;
+      game = applyAction(start, legalFor(start).toAct, 'fold').state;
+      writeHandArchive(exportDir, game.lastHand);
+    }
+    saveState(exportDir, game);
+    const nulled = JSON.parse(fs.readFileSync(path.join(exportDir, 'hands', 'hand-0001.json'), 'utf8'));
+    nulled.actions[0] = null;
+    writeHandArchive(exportDir, nulled);
+    const exported = buildCanonical(exportDir);
+    assert.deepEqual(exported.hands.map((hand) => hand.handNo), [2]);
+    assert.deepEqual(exported.warnings.filter((warning) => warning.handNo === 1).map((warning) => warning.exportStatus), ['unsupported']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

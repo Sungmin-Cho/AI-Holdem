@@ -121,7 +121,8 @@ export function anteLedgerHolds(hand, antes) {
     }
   }
   const allIn = new Set(hand.allIn);
-  if (allIn.size !== hand.allIn.length || [...allIn].some((playerId) => !Object.hasOwn(start, playerId))
+  // Each all-in seat is a dealt seat named by a string, as every action is.
+  if (allIn.size !== hand.allIn.length || [...allIn].some((playerId) => typeof playerId !== 'string' || !Object.hasOwn(start, playerId))
     || seats.some((playerId) => spent[playerId] > start[playerId] || allIn.has(playerId) !== (spent[playerId] === start[playerId]))) {
     return false;
   }

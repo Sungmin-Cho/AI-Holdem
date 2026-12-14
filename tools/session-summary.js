@@ -49,15 +49,22 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
   let current=null;
   const get=({gameId,sessionDir,state})=>{
     const key=gameId+':'+path.resolve(sessionDir);
-    if(current?.key!==key)current={key,gameId,records:new Map(),summary:null,flight:null};
+    if(current?.key!==key)current={key,gameId,records:new Map(),summary:null,flight:null,flightRules:null,token:null};
     const entry=current;
-    if(entry.flight)return entry.flight;
-    entry.flight=(async()=>{
-      const engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
+    // A projection holds for the game's rules it was checked under (its ante, or none), so a
+    // build in flight answers only a request read under the same rules.
+    let engine,rules;
+    try {
+      engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
+      rules=Object.hasOwn(engine.config??{},'ante')?JSON.stringify(engine.config.ante):'none';
+    } catch(error) {entry.summary=null;return Promise.reject(error);}
+    if(entry.flight&&entry.flightRules===rules)return entry.flight;
+    // The latest build alone publishes its summary and clears the flight.
+    const token={};
+    entry.token=token;
+    const flight=(async()=>{
       const seats=Array.isArray(engine.seats)?engine.seats:[];
       const playerIds=new Set(seats.map(seat=>seat.playerId));
-      // A projection holds for the game's rules it was checked under (its ante, or none).
-      const rules=Object.hasOwn(engine.config??{},'ante')?JSON.stringify(engine.config.ante):'none';
       const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
       const handCount=integer(completed)&&completed>=0?completed:0;
       let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&seats.length>=2;
@@ -95,10 +102,12 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       if(!complete)for(const player of players)player.net=null;
       const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
         startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
-      entry.summary=summary;
+      if(entry.token===token)entry.summary=summary;
       return summary;
-    })().catch(error=>{entry.summary=null;throw error;}).finally(()=>{entry.flight=null;});
-    return entry.flight;
+    })().catch(error=>{if(entry.token===token)entry.summary=null;throw error;}).finally(()=>{if(entry.token===token){entry.flight=null;entry.flightRules=null;}});
+    entry.flight=flight;
+    entry.flightRules=rules;
+    return flight;
   };
   return {get,peek:gameId=>current?.gameId===gameId?current.summary:null,clear(){current=null;}};
 }

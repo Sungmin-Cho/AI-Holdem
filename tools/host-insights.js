@@ -55,17 +55,22 @@ export function gameChecksOf(records, { seats = [], reveal = 'showdown', key = '
   for (const record of records) {
     const handNo = record?.handNo;
     if (!Number.isSafeInteger(handNo)) continue;
+    // A hand's checks hold for the record they were made from: a restored record (another
+    // ante, another hand) under the same game is checked again.
+    let signature;
+    try { signature = JSON.stringify(record); } catch { continue; }
     let summary = handChecks.byHand.get(handNo);
-    if (!summary) {
+    if (summary?.signature !== signature) {
       try {
-        summary = summarizeGame({}, [{ replay: replayRecord(record, { reveal, humanIds }), decisions: toProcessReview(record).decisions }],
-          { dataset: null, factsOf: decisionFacts, checksOnly: true });
+        summary = { signature, checks: summarizeGame({}, [{ replay: replayRecord(record, { reveal, humanIds }), decisions: toProcessReview(record).decisions }],
+          { dataset: null, factsOf: decisionFacts, checksOnly: true }) };
       } catch {
+        handChecks.byHand.delete(handNo);
         continue;
       }
       handChecks.byHand.set(handNo, summary);
     }
-    summaries.push(summary);
+    summaries.push(summary.checks);
   }
   return mergeGameSummaries(summaries);
 }
