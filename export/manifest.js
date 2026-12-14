@@ -1,6 +1,7 @@
 import { listHands, normalizeHand, assertNoSecrets } from './hand-normalizer.js';
 import { renderPokerStars } from './pokerstars.js';
 import { validateCanonicalHand, warningsFor } from './contracts.js';
+import { recordOfGameHolds } from '../shared/hand-replay.js';
 
 export function mergeWarnings(...lists) {
   const seen = new Set();
@@ -21,6 +22,12 @@ export function buildCanonical(gameDir, { exportedAt = '2026-09-01T00:00:00.000Z
   const warnings = [];
   const hands = [];
   for (const record of records) {
+    // Issue 406: an archived hand is exported as one of this game's only if it was played
+    // under the game's rules (its ante, or none).
+    if (state && !recordOfGameHolds(state.config, record)) {
+      warnings.push({ handNo: record.handNo, exportStatus: 'unsupported', reason: 'hand rules do not match the game' });
+      continue;
+    }
     const hand = normalizeHand(record, {
       evaluations: evaluationsByHand[record.handNo] ?? [],
     });

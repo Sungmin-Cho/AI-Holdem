@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { projectDealSelection } from '../shared/deal-selection.js';
-import { canonicalHandReplayJson, HAND_REPLAY_SCHEMA_VERSION, replayRecord } from '../shared/hand-replay.js';
+import { canonicalHandReplayJson, HAND_REPLAY_SCHEMA_VERSION, recordOfGameHolds, replayRecord } from '../shared/hand-replay.js';
 import { openContained } from './training-store.js';
 import { lstatExact } from '../shared/exact-stat.js';
 import { toProcessReview } from '../training/process-review.js';
@@ -205,8 +205,10 @@ function parseState(raw) {
   const bigBlind = Array.isArray(config.blinds0) && isChips(config.blinds0[1]) && config.blinds0[1] > 0 ? config.blinds0[1] : null;
   const stackBb = Number.isFinite(config.startStackBb) && config.startStackBb > 0 ? config.startStackBb
     : bigBlind && isChips(config.startStack) && config.startStack > 0 ? config.startStack / bigBlind : null;
+  // Issue 406: the game's rules each archived hand must have been played under.
+  const rules = Object.hasOwn(config, 'ante') ? { ante: config.ante } : {};
   return {
-    mode, reveal, status, seats, completed, lastHand, handNo: raw.handNo, opponent, stackBb,
+    mode, reveal, status, seats, completed, lastHand, handNo: raw.handNo, opponent, stackBb, rules,
   };
 }
 
@@ -260,6 +262,8 @@ function projectReplay(record, ctx) {
   for (const [key, known] of [['rulesVersion', [2, 3]], ['hintContractVersion', [1]], ['dealSelectionContractVersion', [1]]]) {
     if (record[key] !== undefined && !known.includes(record[key])) throw unsupported();
   }
+  // Issue 406: a hand of this game was played under its rules (its ante, or none).
+  if (!recordOfGameHolds(ctx.rules, record)) throw unavailable();
   for (const key of ['actions', 'posts', 'pots', 'folded', 'allIn']) if (!Array.isArray(record[key])) throw unavailable();
   if (record.decisions !== undefined && (!Array.isArray(record.decisions) || !record.decisions.every(isObject))) throw unavailable();
   if (record.positions !== undefined && !isObject(record.positions)) throw unavailable();
@@ -609,10 +613,11 @@ export function createReplayLibrary(storeDir, options = {}) {
   }
 
   function contextFor(game, handNo) {
-    const { seats, reveal } = game.info;
+    const { seats, reveal, rules } = game.info;
     return {
       handNo,
       reveal,
+      rules,
       seatSet: new Set(seats.map((seat) => seat.playerId)),
       humanIds: seats.filter((seat) => seat.kind === 'human').map((seat) => seat.playerId),
     };

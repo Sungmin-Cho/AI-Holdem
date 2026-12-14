@@ -8,6 +8,7 @@ import { selectedDeck } from './deal-selection.js';
 import { DEAL_BIAS_MODES, checkDealBiasResume, dealSelectionFields } from '../shared/deal-selection.js';
 import { HOST_ID, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
 import { isWinnerTakeAll, normalizePayouts, placeBusts } from '../shared/payouts.js';
+import { anteConfigured, anteRowsMatch, recordOfGameHolds } from '../shared/hand-replay.js';
 
 const DEFAULT_BLINDS = [25, 50];
 const BASE_BLINDS = [
@@ -950,38 +951,12 @@ function decisionIdOf(state) {
   return `d-${state.handNo}-${hand.street}-${hand.actionIndex}`;
 }
 
-// The one ante row a v3 hand carries: the big blind's, the configured share of the blind it
-// posted, capped by what it had left - or none when the blind took its whole stack.
-// Indexed, so a hole in the list is a missing row rather than a skipped one.
-function anteRowsAre(rows, blind, start, ante) {
-  const left = start - blind.amount;
-  const paid = left === 0 ? 0 : Math.min(left, anteForBlind(blind.amount, ante));
-  const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
-  return Array.isArray(rows) && rows.length === expected.length && expected.every((want, i) => {
-    const row = rows[i];
-    return row && typeof row === 'object' && Object.keys(row).length === 3 && row.playerId === want.playerId
-      && row.amount === want.amount && row.allIn === want.allIn;
-  });
-}
-
-const anteConfigured = (ante) => ante?.format === 'bb' && Number.isInteger(ante.bbPercent) && ante.bbPercent >= 10 && ante.bbPercent <= 100;
-
 // Issue 406: a finished hand shown or replayed as one of a game's is played under its
-// rules: rules 3 exactly in a game with an ante (its row the configured share of the
-// blind its big blind posted), never in a game without. The record's own chips are
-// checked by its readers.
+// rules (shared/hand-replay.js recordOfGameHolds, which the study library and the
+// exporter read too).
 export function assertRecordOfGame(config, record) {
-  const refuse = (message) => {
-    throw Object.assign(new Error(`STATE_INVALID: ${message}`), { code: 'STATE_INVALID' });
-  };
-  const anteGame = Object.hasOwn(config ?? {}, 'ante');
-  if ((record?.rulesVersion === 3) !== anteGame) refuse('a finished hand\'s rules do not match the game');
-  if (!anteGame) return;
-  const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
-  const start = record.startStacks?.[blind?.playerId];
-  if (!anteConfigured(config.ante) || !Number.isSafeInteger(blind?.amount) || !Number.isSafeInteger(start) || blind.amount > start
-    || !anteRowsAre(record.antes, blind, start, config.ante)) {
-    refuse('a finished hand\'s ante is not the game\'s');
+  if (!recordOfGameHolds(config, record)) {
+    throw Object.assign(new Error('STATE_INVALID: a finished hand is not played under the game\'s rules'), { code: 'STATE_INVALID' });
   }
 }
 
@@ -1018,10 +993,11 @@ export function assertLiveHandRules(state) {
   // An ante hand's record is read seat by seat, out seats included: the seats dealt in are
   // the seats still in the tournament (a seat is marked out only when a hand ends with it
   // bust), and a seat out of it holds no chips, so the record ends it with none.
+  // Out is read as the engine reads it (isLive, positionsOf: a truthy flag).
   if (hand.rulesVersion === 3) {
-    const stillIn = state.seats.filter((seat) => seat.out !== true);
+    const stillIn = state.seats.filter((seat) => !seat.out);
     if (stillIn.length !== Object.keys(hand.holes ?? {}).length || stillIn.some((seat) => !Object.hasOwn(hand.holes ?? {}, seat.playerId))
-      || state.seats.some((seat) => seat.out === true && seat.stack !== 0)) {
+      || state.seats.some((seat) => seat.out && seat.stack !== 0)) {
       refuse('the seats dealt in are not the seats still in the tournament');
     }
   }
@@ -1057,7 +1033,7 @@ export function assertLiveHandRules(state) {
     refuse('the big blind is not recorded');
   }
   const rows = hand.antes;
-  if (!anteRowsAre(rows, blind, start, ante)) refuse('the ante rows are not the big blind\'s ante');
+  if (!anteRowsMatch(rows, blind, start, ante)) refuse('the ante rows are not the big blind\'s ante');
   // Every chip a dealt seat brought is in its stack, its live contribution or its ante.
   if (Object.keys(hand.startStacks).some((playerId) => {
     const seat = state.seats.find((row) => row.playerId === playerId);

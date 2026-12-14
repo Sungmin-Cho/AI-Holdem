@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { newDeck } from './cards.js';
 import { initGameDir, isAlive, readLock } from './game-archive.js';
 import { snapshotDecision } from './decision.js';
-import { applyAction, blindsForLevel, forceDefault, legalFor, startHand } from './hand.js';
+import { applyAction, assertRecordOfGame, blindsForLevel, forceDefault, legalFor, startHand } from './hand.js';
 import { resolveInitOptions } from './init-options.js';
 import {
   loadState, readHand, readOwnedLock, withMutation, writeHandArchive, writeJsonAtomic,
@@ -417,6 +417,8 @@ function cmdHand(gameDir, flags, rest) {
   const state = requireState(loadState(gameDir));
   let record = state.lastHand?.handNo === n ? state.lastHand : readHand(gameDir, n);
   if (!record) throwCoded('HAND_NOT_FOUND', `핸드 ${n}을 찾을 수 없습니다.`);
+  // Issue 406: an archived hand is read as this game's only under the game's rules.
+  assertRecordOfGame(state.config, record);
   if (flags.replay) {
     const reveal = state.config?.replayReveal ?? 'showdown';
     succeed({ stateVersion: state.stateVersion, ...replayRecord(record, { reveal, humanIds: humanIdsOf(state.seats) }) });

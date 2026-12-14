@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { saveState, writeHandArchive } from '../engine/state.js';
 import { newDeck } from '../engine/cards.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { redactRecord, turnSummary, viewFor } from '../engine/views.js';
@@ -16,7 +21,7 @@ import { decisionAid } from '../server/public/decision-aid.js';
 import { chipFacts, winnablePotAfterCall } from '../shared/decision-facts.js';
 import { normalizeHand } from '../export/hand-normalizer.js';
 import { renderPokerStars } from '../export/pokerstars.js';
-import { buildText } from '../export/manifest.js';
+import { buildCanonical, buildText } from '../export/manifest.js';
 import { validateCanonicalHand } from '../export/contracts.js';
 import { replayChips, replayDecisionRows } from '../training/solver/from-replay.js';
 import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_REFERENCE_SOURCE } from '../shared/reference.js';
@@ -1687,6 +1692,128 @@ test('R19: an ante hand\'s seats, odd chips and winners are read one way by ever
     const outside = structuredClone(oneWalk);
     outside.config.ante.bbPercent = bbPercent;
     assert.throws(() => viewFor(outside, 'user'), { code: 'STATE_INVALID' }, String(bbPercent));
+  }
+});
+
+test('R20: elimination is read one way, an eliminated seat is never the button, positions are public labels only, and every archive reader holds a hand to its game', () => {
+  // A seat is out by the engine's own reading (a truthy flag): a dealt big blind whose flag
+  // reads 1 is out, and an out seat's chips are exactly 0 (not -1, not missing).
+  const headsUp = startHand(createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } })).state;
+  legalFor(headsUp);
+  validatePrivateEngineState(headsUp);
+  for (const flag of [1, 'yes']) {
+    const flagged = structuredClone(headsUp);
+    flagged.seats.find((seat) => seat.playerId === 'user').out = flag;
+    assert.throws(() => legalFor(flagged), { code: 'STATE_INVALID', message: /seats still in the tournament/ }, String(flag));
+    assert.throws(() => validatePrivateEngineState(flagged), { code: 'PRIVATE_LITERAL_INVALID', message: /state\.hand does not hold the game's ante rules/ }, String(flag));
+  }
+  const three = createGame({ aiCount: 2, button: 1, ante: ANTE });
+  const gone = three.seats.find((seat) => seat.playerId === 'p2');
+  gone.stack = 0;
+  gone.out = true;
+  const short = startHand(three).state;
+  legalFor(short);
+  for (const stack of [-1, null, undefined, 0.5]) {
+    const owed = structuredClone(short);
+    owed.seats.find((seat) => seat.playerId === 'p2').stack = stack;
+    assert.throws(() => legalFor(owed), { code: 'STATE_INVALID', message: /seats still in the tournament/ }, String(stack));
+  }
+  const flaggedOut = structuredClone(short);
+  Object.assign(flaggedOut.seats.find((seat) => seat.playerId === 'p2'), { out: 1, stack: 50 });
+  assert.throws(() => legalFor(flaggedOut), { code: 'STATE_INVALID', message: /seats still in the tournament/ });
+
+  // The button the engine records is a seat dealt in: here the user, after the out seat p2.
+  // The same hand naming p2 (the seat before it at the table) is refused by every reader.
+  const finished = applyAction(short, legalFor(short).toAct, 'fold').state.lastHand;
+  assert.equal(finished.button, 'user');
+  verifiedReplay(finished);
+  assert.equal(validateCanonicalHand(normalizeHand(structuredClone(finished))).exportStatus, 'ok');
+  const misplaced = structuredClone(finished);
+  misplaced.button = 'p2';
+  assert.equal(anteLedgerHolds(misplaced, misplaced.antes), false);
+  assert.throws(() => rulesOfRecord(misplaced), { code: 'REPLAY_RECORD_INVALID' });
+  assert.equal(validateCanonicalHand(normalizeHand(structuredClone(misplaced))).exportStatus, 'unsupported');
+  const projected = replayRecord(finished, { reveal: 'all' });
+  projected.button = 'p2';
+  assert.equal(buildReplaySteps(projected).reason, 'seat-order');
+
+  // The positions of an ante hand name exactly its seats dealt in: an extra key (here the
+  // folded guest's cards in a showdown-only game) or a missing seat is refused, so no copy
+  // of them (the redacted record, the replay) carries anything but the labels.
+  const guestGame = createGame({
+    aiCount: 1, button: 0, ante: ANTE, replayReveal: 'showdown',
+    participants: [{ playerId: 'h1', participantId: 'pt-1', name: 'Guest' }], hostName: 'Host', seatOrder: ['user', 'h1', 'p1'],
+  });
+  const guestWalk = passive(startHand(guestGame).state);
+  const folded = play(startHand(guestWalk).state, [[legalFor(startHand(guestWalk).state).toAct, 'fold']]);
+  const walked = passive(folded);
+  const record = walked.lastHand;
+  assert.deepEqual(Object.keys(record.positions).sort(), Object.keys(record.startStacks).sort());
+  assert.deepEqual(Object.keys(redactRecord(record).positions).sort(), Object.keys(record.startStacks).sort());
+  validatePrivateEngineState(walked);
+  const guestCards = record.holes[record.folded[0]];
+  const carried = structuredClone(walked);
+  carried.lastHand.positions.cards = guestCards;
+  assert.throws(() => rulesOfRecord(carried.lastHand), { code: 'REPLAY_RECORD_INVALID', message: /positions are not the seats dealt in/ });
+  assert.throws(() => redactRecord(carried.lastHand), { code: 'REPLAY_RECORD_INVALID' });
+  assert.throws(() => validatePrivateEngineState(carried), { code: 'PRIVATE_LITERAL_INVALID' });
+  assert.deepEqual(materializeHandReplay({ handNo: carried.lastHand.handNo, engineState: carried, record: structuredClone(carried.lastHand), source: 'archive' }),
+    { handNo: carried.lastHand.handNo, unavailable: true, reason: 'REPLAY_UNAVAILABLE' });
+  const missing = structuredClone(record);
+  delete missing.positions[record.posts[0].playerId];
+  assert.throws(() => rulesOfRecord(missing), { code: 'REPLAY_RECORD_INVALID' });
+
+  // A hole in a canonical hand's seat list is an unsupported hand, not an exception, and
+  // the other hands are still exported.
+  const goodHand = normalizeHand(structuredClone(finished));
+  const sparse = normalizeHand(structuredClone(finished));
+  delete sparse.seats[0];
+  assert.equal(validateCanonicalHand(sparse).exportStatus, 'unsupported');
+  assert.equal(buildText({ hands: [goodHand, sparse], warnings: [] }).warnings.length, 1);
+  assert.equal(renderPokerStars({ hands: [goodHand, sparse] }).text, renderPokerStars({ hands: [goodHand] }).text);
+
+  // The engine CLI and the exporter read an archived hand as this game's only under its
+  // rules: a 100% ante hand or a hand without an ante restored into a 50% ante game.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r20-'));
+  try {
+    let fifty = createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } });
+    for (let n = 0; n < 2; n += 1) {
+      fifty = applyAction(startHand(fifty).state, legalFor(startHand(fifty).state).toAct, 'fold').state;
+      writeHandArchive(dir, fifty.lastHand);
+    }
+    saveState(dir, fifty);
+    const cli = (args) => {
+      try {
+        const stdout = execFileSync(process.execPath, [fileURLToPath(new URL('../engine/cli.js', import.meta.url)), ...args, '--game-dir', dir], {
+          encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        return { status: 0, json: JSON.parse(stdout) };
+      } catch (error) {
+        return { status: error.status, json: JSON.parse(String(error.stdout || error.stderr)) };
+      }
+    };
+    assert.equal(cli(['hand', '1']).json.ok, true);
+    assert.equal(buildCanonical(dir).hands.length, 2);
+    const ownFirst = fs.readFileSync(path.join(dir, 'hands', 'hand-0001.json'), 'utf8');
+    const full = applyAction(startHand(createGame({ aiCount: 1, button: 0, ante: ANTE })).state, 'p1', 'fold').state.lastHand;
+    const plain = applyAction(startHand(createGame({ aiCount: 1, button: 0 })).state, 'p1', 'fold').state.lastHand;
+    for (const stranger of [full, plain]) {
+      writeHandArchive(dir, stranger);
+      for (const args of [['hand', '1'], ['hand', '1', '--replay'], ['hand', '1', '--redacted']]) {
+        const read = cli(args);
+        assert.notEqual(read.status, 0, args.join(' '));
+        assert.equal(read.json.ok, false);
+        assert.equal(read.json.code, 'STATE_INVALID');
+      }
+      assert.equal(cli(['hand', '2']).json.ok, true);
+      const exported = buildCanonical(dir);
+      assert.deepEqual(exported.hands.map((hand) => hand.handNo), [2]);
+      assert.deepEqual(exported.warnings.filter((row) => row.handNo === 1), [{ handNo: 1, exportStatus: 'unsupported', reason: 'hand rules do not match the game' }]);
+    }
+    fs.writeFileSync(path.join(dir, 'hands', 'hand-0001.json'), ownFirst);
+    assert.equal(cli(['hand', '1']).json.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

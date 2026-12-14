@@ -197,10 +197,42 @@ function oddChipOrderOf(hand, seats) {
     if (hand.positions !== undefined && round.some((playerId, i) => hand.positions?.[playerId] !== labels[i])) return null;
   } else {
     round = labels.map((label) => seats.find((playerId) => hand.positions?.[playerId] === label));
-    if (round[0] !== hand.button) return null;
   }
-  if (!seats.every((playerId) => round.includes(playerId))) return null;
+  // The engine's button is a seat dealt in (startHand moves it to a live seat).
+  if (round[0] !== hand.button || !seats.every((playerId) => round.includes(playerId))) return null;
   return [...round.slice(1), round[0]];
+}
+
+// Issue 406: the one ante row a v3 hand carries: the big blind's, the configured share of
+// the blind it posted (engine/hand.js anteForBlind: max(1, bb x percent / 100 rounded half
+// up)), capped by what it had left - or none when the blind took its whole stack.
+// Indexed, so a hole in the list is a missing row rather than a skipped one.
+export const anteConfigured = (ante) => ante?.format === 'bb' && Number.isInteger(ante.bbPercent) && ante.bbPercent >= 10 && ante.bbPercent <= 100;
+export function anteRowsMatch(rows, blind, start, ante) {
+  const left = start - blind.amount;
+  const share = Math.max(1, Number((BigInt(blind.amount) * BigInt(ante.bbPercent) + 50n) / 100n));
+  const paid = left === 0 ? 0 : Math.min(left, share);
+  const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
+  return Array.isArray(rows) && rows.length === expected.length && expected.every((want, i) => {
+    const row = rows[i];
+    return row && typeof row === 'object' && Object.keys(row).length === 3 && row.playerId === want.playerId
+      && row.amount === want.amount && row.allIn === want.allIn;
+  });
+}
+
+// Issue 406: a finished hand read as one of a game's was played under its rules: rules 3
+// exactly in a game with an ante (its row the configured share of the blind its big blind
+// posted), never in a game without. The record's own chips are checked by rulesOfRecord.
+// Every reader that pairs an archived hand with its game asks this (the relay, the study
+// library, the engine CLI, the exporter).
+export function recordOfGameHolds(config, record) {
+  const anteGame = Object.hasOwn(config ?? {}, 'ante');
+  if ((record?.rulesVersion === 3) !== anteGame) return false;
+  if (!anteGame) return true;
+  const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
+  const start = record.startStacks?.[blind?.playerId];
+  return anteConfigured(config.ante) && Number.isSafeInteger(blind?.amount) && Number.isSafeInteger(start) && blind.amount <= start
+    && anteRowsMatch(record.antes, blind, start, config.ante);
 }
 
 // Issue 406: a full ante (one that left the big blind chips) is the engine's share of the
@@ -255,6 +287,13 @@ export function rulesOfRecord(record, { live = false } = {}) {
     if (!(left >= 0)) throw replayError('an ante hand records its two blinds and the big blind\'s starting stack');
     // A hand in play is bound to its level by the engine (assertLiveHandRules).
     if (!live && !blindRowsOfRecord(record)) throw replayError('the blind rows are not the record\'s blinds');
+    // The positions name the seats dealt in and nothing else (the ledger binds each label
+    // to the table), so every copy of them is public labels only.
+    if (!live && (!record.positions || typeof record.positions !== 'object' || Array.isArray(record.positions)
+      || Object.keys(record.positions).length !== Object.keys(record.startStacks ?? {}).length
+      || Object.keys(record.positions).some((playerId) => !Object.hasOwn(record.startStacks, playerId)))) {
+      throw replayError('the positions are not the seats dealt in');
+    }
     const row = antes[0];
     // No ante is more than the big blind (10–100% of it): a row means the blind left
     // chips, so its post was the whole big blind.

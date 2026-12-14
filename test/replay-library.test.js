@@ -519,6 +519,49 @@ test('an ante game (rules v3, state schema 3) replays with its closed ante rows;
   ]);
 });
 
+test('an ante game reads an archived hand only under its own rules, and a big blind the ante puts all in replays as recorded', async () => {
+  // Issue 406: a 100% ante hand, or a hand without an ante, restored over hand 1 of a 50%
+  // ante game with the same seats and blinds is unavailable to the replay and unread by the
+  // report; the game's own hand is read.
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 7, cash: false, aiCount: 1, ante: { format: 'bb', bbPercent: 50 }, replayReveal: 'all' });
+  assert.equal(game.records.length, 2);
+  const { lib } = library(store);
+  const budget = () => ({ budget: { used: 0, limit: lib.reportReadBytes } });
+  assertDetail(await lib.readHand(game.gameId, 1));
+  assert.equal((await lib.readReportGame(game.gameId, budget())).unreadable, 0);
+  const own = fs.readFileSync(handPath(game.dir, 1));
+  const walkOf = (config) => {
+    const opened = startHand(createGame({ aiCount: 1, startStack: 1000, ...config })).state;
+    return applyAction(opened, legalFor(opened).toAct, 'fold').state.lastHand;
+  };
+  for (const stranger of [walkOf({ ante: { format: 'bb', bbPercent: 100 } }), walkOf({})]) {
+    writeJson(handPath(game.dir, 1), stranger);
+    await rejectCode(lib.readHand(game.gameId, 1), 'REPLAY_UNAVAILABLE');
+    assert.deepEqual((await lib.listHands(game.gameId)).hands.map((h) => h.unavailableCode), ['REPLAY_UNAVAILABLE', null]);
+    assert.equal((await library(store).lib.readReportGame(game.gameId, budget())).unreadable, 1);
+  }
+  fs.writeFileSync(handPath(game.dir, 1), own);
+  assertDetail(await library(store).lib.readHand(game.gameId, 1));
+
+  // An 80-chip big blind posts 50 and puts its last 30 in as the ante: the row keeps its
+  // all-in mark through the library, and the browser replays it.
+  const shortStore = makeStore();
+  const session = newSession(shortStore);
+  const shortGame = createGame({ aiCount: 1, button: 0, startStack: 1000, ante: { format: 'bb', bbPercent: 100 } });
+  shortGame.seats.find((seat) => seat.playerId === 'user').stack = 80;
+  saveState(session.dir, shortGame);
+  const opened = startHand(shortGame).state;
+  const walked = applyAction(opened, legalFor(opened).toAct, 'fold').state;
+  assert.deepEqual(walked.lastHand.antes, [{ playerId: 'user', amount: 30, allIn: true }]);
+  writeHandArchive(session.dir, walked.lastHand);
+  saveState(session.dir, walked);
+  const detail = await library(shortStore).lib.readHand(session.gameId, 1);
+  assertDetail(detail);
+  assert.deepEqual(detail.replay.antes, [{ playerId: 'user', amount: 30, allIn: true }]);
+  assert.equal(buildReplaySteps(detail.replay).ok, true);
+});
+
 test('latest hand falls back to state.lastHand only on a true ENOENT; nothing else is hidden by it', async () => {
   const store = makeStore();
   const game = buildGame(store, { hands: 3, seed: 21, replayReveal: 'all' });
