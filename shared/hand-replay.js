@@ -101,6 +101,10 @@ export function anteLedgerHolds(hand, antes) {
   for (const action of hand.actions) {
     if (!action || typeof action !== 'object') return false;
     if (action.potTotal !== undefined && action.potTotal !== paid) return false;
+    // The stacks the engine recorded before the action are what each seat brought less
+    // what it has paid (the canonical hand carries none).
+    if (Object.hasOwn(action, 'stacks') && (!action.stacks || typeof action.stacks !== 'object'
+      || seats.some((playerId) => action.stacks[playerId] !== start[playerId] - spent[playerId]))) return false;
     if (action.street !== street) {
       street = action.street;
       bets = {};
@@ -129,6 +133,9 @@ export function anteLedgerHolds(hand, antes) {
   const foldedInActions = new Set(hand.actions.filter((action) => action.action === 'fold').map((action) => action.playerId));
   if (folded.size !== hand.folded.length || folded.size !== foldedInActions.size || [...foldedInActions].some((playerId) => !folded.has(playerId))) return false;
   const left = Object.fromEntries(seats.map((playerId) => [playerId, contrib[playerId] - (hand.uncalledReturns?.[playerId] ?? 0)]));
+  // A seat still in has live chips in the pot (both blinds post, and every other seat
+  // calls, raises or folds), so the first pot is open to every seat that did not fold.
+  if (seats.some((playerId) => !folded.has(playerId) && !(left[playerId] > 0))) return false;
   const expected = [];
   let previous = 0;
   for (const level of [...new Set(Object.values(left).filter((chipsLeft) => chipsLeft > 0))].sort((a, b) => a - b)) {
@@ -152,9 +159,11 @@ export function anteLedgerHolds(hand, antes) {
     const want = expected[index];
     if (pot?.potIndex !== index || pot.amount !== want.amount || !Array.isArray(pot.eligible) || !Array.isArray(pot.winners)
       || pot.eligible.length !== want.eligible.length || want.eligible.some((playerId) => !pot.eligible.includes(playerId))) return false;
+    // Each winner once, with a positive share (the engine's awards; the browser replay's).
     let shared = 0;
+    if (new Set(pot.winners.map((winner) => winner?.playerId)).size !== pot.winners.length) return false;
     for (const winner of pot.winners) {
-      if (!want.eligible.includes(winner?.playerId) || !chips(winner.share)) return false;
+      if (!want.eligible.includes(winner?.playerId) || !chips(winner.share) || winner.share === 0) return false;
       won[winner.playerId] += winner.share;
       shared += winner.share;
     }

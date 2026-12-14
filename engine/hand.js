@@ -975,6 +975,11 @@ export function assertLiveHandRules(state) {
     || !Array.isArray(hand.posts) || hand.posts.length !== 2 || !Array.isArray(hand.antes)) {
     refuse('an ante hand needs the ante game, its two blinds and its ante rows');
   }
+  // A seat is dealt in only with chips, as the finished record is read.
+  if (!hand.startStacks || typeof hand.startStacks !== 'object'
+    || Object.values(hand.startStacks).some((stack) => !Number.isSafeInteger(stack) || stack <= 0)) {
+    refuse('a seat was dealt in without chips');
+  }
   // The two blind rows are this hand's blind seats (from the button, among the seats dealt
   // in; heads-up the button posts the small blind), each posting the level's blind or its
   // whole starting stack when that is less. The ante below is then the level's.

@@ -100,6 +100,12 @@ test('R1: a v3 record is read with its closed ante rows; extra keys, unknown ver
     assert.throws(() => validatePrivateRecord(bad, 'bad'), { code: 'PRIVATE_LITERAL_INVALID' });
     assert.throws(() => redactRecord(bad, 'user'));
   }
+  // A v3 record with only its version removed is not read as a legacy one.
+  const unversioned = structuredClone(record);
+  delete unversioned.rulesVersion;
+  assert.throws(() => rulesOfRecord(unversioned), { code: 'REPLAY_RECORD_INVALID' });
+  assert.throws(() => replayRecord(unversioned, { reveal: 'all' }), { code: 'REPLAY_RECORD_INVALID' });
+  assert.throws(() => validatePrivateRecord(unversioned, 'unversioned'), { code: 'PRIVATE_LITERAL_INVALID' });
   // A v2 record without antes and a legacy record without a version still read.
   const v2 = walk([5000, 5000, 5000, 5000], { ante: null });
   assert.deepEqual(rulesOfRecord(v2), { rulesVersion: 2 });
@@ -150,6 +156,11 @@ test('R3/R7: heads-up 25/50 with a 50 ante: the small blind needs 16.7%, in the 
   const started = startHand(game).state;
   assert.equal(legalFor(started).toAct, 'user');
   assert.equal(legalFor(started).callAmount, 25);
+  // The big blind is all in through its ante for exactly what the call matches: one pot,
+  // one price, in the LLM summary and the host's aid alike.
+  assert.match(turnSummary(started, 'user'), /필요 승률 17% \(콜 25 \/ 최종 팟 150\)/);
+  const aid = decisionAid(viewFor(started, 'user'), 'user');
+  assert.deepEqual(aid.items.filter((item) => ['need', 'odds'].includes(item.key)).map((item) => item.value), ['16.7%', '5:1']);
   const end = passive(started);
   const record = end.lastHand;
   assert.deepEqual(record.antes, [{ playerId: 'p1', amount: 50, allIn: true }]);
@@ -418,6 +429,15 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   const markerAdded = structuredClone(plain);
   for (const snapshot of markerAdded.decisions) snapshot.anteChips = 0;
   assert.deepEqual(status(markerAdded), ['PROCESS_SNAPSHOT_INVALID']);
+  // A payout marker is a whole number of places from 2 to 9.
+  for (const paidPlaces of [2.5, 1, 10]) {
+    const marked = structuredClone(plain);
+    for (const snapshot of marked.decisions) snapshot.paidPlaces = paidPlaces;
+    assert.deepEqual(status(marked), ['PROCESS_SNAPSHOT_INVALID'], String(paidPlaces));
+  }
+  const paidTwo = structuredClone(plain);
+  for (const snapshot of paidTwo.decisions) snapshot.paidPlaces = 2;
+  assert.deepEqual(status(paidTwo), ['ok']);
 
   // The exporter: the ante row is the big blind's, and the payments fund the pots exactly.
   const record = walk([5000, 5000, 5000, 5000]);
@@ -927,6 +947,38 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     assert.throws(() => legalFor(damaged), { code: 'STATE_INVALID' }, label);
     assert.throws(() => validatePrivateEngineState(damaged), label);
   }
+  // A seat dealt in with no chips: a one-chip small blind turned into a zero-chip one, its
+  // post, bet and contribution with it, still listed all in. Every other check holds.
+  const three = createGame({ aiCount: 2, button: 0, ante: ANTE });
+  three.seats.find((seat) => seat.playerId === 'p2').stack = 1;
+  const shortBlind = startHand(three).state;
+  legalFor(shortBlind);
+  assert.deepEqual(shortBlind.hand.posts[0], { playerId: 'p2', amount: 1, allIn: true });
+  const zeroBlind = structuredClone(shortBlind);
+  zeroBlind.hand.startStacks.p2 = 0;
+  zeroBlind.hand.posts[0].amount = 0;
+  zeroBlind.hand.bets.p2 = 0;
+  zeroBlind.hand.contribs.p2 = 0;
+  assert.throws(() => legalFor(zeroBlind), { code: 'STATE_INVALID', message: /without chips/ });
+  assert.throws(() => validatePrivateEngineState(zeroBlind));
+  // The button (no blind) brought a chip count: half a chip or past 2^53, with its stack
+  // moved to match, is not one.
+  for (const startStack of [5000.5, 2 ** 53]) {
+    const changed = structuredClone(shortBlind);
+    assert.equal(changed.button, changed.seats.findIndex((seat) => seat.playerId === 'p1'));
+    changed.hand.startStacks.p1 = startStack;
+    changed.seats.find((seat) => seat.playerId === 'p1').stack = startStack;
+    assert.throws(() => legalFor(changed), { code: 'STATE_INVALID', message: /without chips/ }, String(startStack));
+    assert.throws(() => validatePrivateEngineState(changed), String(startStack));
+  }
+  // A hand in play of a game without an ante is version 2: 1 and 4 are not read as it.
+  const plainLive = startHand(createGame({ aiCount: 1, button: 0 })).state;
+  legalFor(plainLive);
+  for (const rulesVersion of [1, 4]) {
+    const changed = structuredClone(plainLive);
+    changed.hand.rulesVersion = rulesVersion;
+    assert.throws(() => legalFor(changed), { code: 'STATE_INVALID', message: /rules do not match/ }, String(rulesVersion));
+  }
 
   // Recorded: the big blind (125 chips, ante 25) calls all-in for 50 more and wins 225.
   const order = ['As', '7d', 'Ah', '2c'];
@@ -963,6 +1015,12 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     ['a pot shared out past its amount', (hand) => { hand.pots[0].winners[0].share = 226; hand.endStacks.user = 226; }],
     ['a pot won by an unknown seat', (hand) => { hand.pots[0].winners[0].playerId = 'ghost'; hand.endStacks.user = 0; }],
     ['a pot shared in half chips', (hand) => { hand.pots[0].winners = [{ playerId: 'user', share: 112.5 }, { playerId: 'user', share: 112.5 }]; }],
+    // Each winner once, with a positive share: a reader taking the first row would net 1.
+    ['a pot shared twice to one seat', (hand) => { hand.pots[0].winners = [{ playerId: 'user', share: 1 }, { playerId: 'user', share: 224 }]; }],
+    ['a winner with no share', (hand) => { hand.pots[0].winners.push({ playerId: 'p1', share: 0 }); }],
+    // The stacks recorded before an action are what each seat has left.
+    ['a pre-action stack a chip off', (hand) => { hand.actions.at(-1).stacks.user += 1; }],
+    ['pre-action stacks that are not a record', (hand) => { hand.actions.at(-1).stacks = null; }],
     ['no all-in list', (hand) => { delete hand.allIn; }],
     ['no action list', (hand) => { delete hand.actions; }],
     ['a hole in the actions', (hand) => { hand.actions[0] = null; }],
@@ -1012,8 +1070,9 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     assert.throws(() => rulesOfRecord(record), { code: 'REPLAY_RECORD_INVALID' }, label);
     assert.equal(anteLedgerHolds(record, record.antes), false, label);
     // The exporter's canonical hand is built by normalizeHand, which has no holes in its
-    // action list (a hole there is refused by main's validator as it always was).
-    if (label === 'a hole in the actions') continue;
+    // action list (a hole there is refused by main's validator as it always was) and no
+    // stacks before each action.
+    if (label === 'a hole in the actions' || label.startsWith('pre-action stack') || label === 'a pre-action stack a chip off') continue;
     // normalizeHand shares the record's pots and stacks: damage a copy's.
     const hand = normalizeHand(structuredClone(won));
     damage(hand);
@@ -1060,6 +1119,7 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     ['a pot without its seats', (hand) => { delete hand.pots[1].eligible; }],
     // A pot is named by its index: swapped indices would pay the main pot as a side pot.
     ['swapped pot indices', (hand) => { hand.pots[0].potIndex = 1; hand.pots[1].potIndex = 0; }],
+    ['a pot index written as text', (hand) => { hand.pots[0].potIndex = '0'; }],
     // The fold list is the folds in the actions.
     ['a fold in the actions left off the list', (hand) => { hand.actions.filter((action) => action.action === 'check').at(-1).action = 'fold'; }],
     ['a seat folded twice in the list', (hand) => { hand.folded = ['p1', 'p1']; }],
@@ -1087,6 +1147,10 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
   swapped.pots[1].potIndex = 0;
   const swappedSteps = buildReplaySteps(swapped);
   assert.deepEqual([swappedSteps.ok, swappedSteps.reason], [false, 'pots']);
+  const textIndex = structuredClone(projected);
+  textIndex.pots[0].potIndex = '0';
+  const textSteps = buildReplaySteps(textIndex);
+  assert.deepEqual([textSteps.ok, textSteps.reason], [false, 'pots']);
   // The exporter reads one record of the starting stacks, not two that disagree.
   for (const [label, damage] of [
     ['a seat stack that is not the starting stack', (hand) => { hand.seats.find((seat) => seat.playerId === 'p3').stack -= 25; }],
@@ -1100,6 +1164,7 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     ['a seat row appended twice', (hand) => { hand.seats.push({ ...hand.seats.find((seat) => seat.playerId === 'p3') }); }],
     // The seat dealt in under the gun (no blind, not the button) renamed, with no stack.
     ['a seat row for another seat without a stack', (hand) => { hand.seats[hand.seats.findIndex((seat) => seat.playerId === 'user')] = { playerId: 'ghost' }; }],
+    ['a seat row that is not a record', (hand) => { hand.seats[hand.seats.findIndex((seat) => seat.playerId === 'user')] = null; }],
     // A seat that sat out the hand untouched would balance every chip.
     ['a starting stack for a seat not listed', (hand) => { hand.startStacks.ghost = 5; hand.endStacks.ghost = 5; }],
     ['no starting stacks', (hand) => { hand.startStacks = {}; }],
@@ -1109,6 +1174,34 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     damage(hand);
     assert.equal(validateCanonicalHand(hand).exportStatus, 'unsupported', label);
   }
+
+  // A seat named by a list reads as its string in the stacks: with equal stacks, the
+  // under-the-gun seat renamed ['p3'] matches every count and stack.
+  const equalWalk = normalizeHand(structuredClone(walk([5000, 5000, 5000, 5000])));
+  assert.deepEqual(validateCanonicalHand(equalWalk), { exportStatus: 'ok' });
+  equalWalk.seats.find((seat) => seat.playerId === 'user').playerId = ['p3'];
+  assert.equal(validateCanonicalHand(equalWalk).exportStatus, 'unsupported');
+  // A seat still in has chips in the pot: an under-the-gun fold taken out of both the
+  // actions and the fold list leaves it live with nothing in.
+  const silent = walk([5000, 5000, 5000, 5000]);
+  assert.equal(anteLedgerHolds(silent, silent.antes), true);
+  silent.actions.shift();
+  silent.folded = silent.folded.filter((playerId) => playerId !== 'user');
+  assert.equal(anteLedgerHolds(silent, silent.antes), false);
+  assert.throws(() => rulesOfRecord(silent), { code: 'REPLAY_RECORD_INVALID' });
+  // A walk with a 49 ante: every total, pot and stack is rebuilt from it, but the big
+  // blind's stack recorded before the fold is still what a 50 ante left.
+  const fullAnte = play(startHand(createGame({ aiCount: 1, button: 0, ante: ANTE })).state, [['p1', 'fold']]).lastHand;
+  assert.equal(anteLedgerHolds(fullAnte, fullAnte.antes), true);
+  const lowered = structuredClone(fullAnte);
+  lowered.antes[0].amount = 49;
+  lowered.actions[0].potTotal = 124;
+  lowered.pots[0].amount = 99;
+  lowered.pots[0].winners[0].share = 99;
+  assert.equal(anteLedgerHolds(lowered, lowered.antes), false);
+  assert.throws(() => rulesOfRecord(lowered), { code: 'REPLAY_RECORD_INVALID' });
+  delete lowered.actions[0].stacks;
+  assert.equal(anteLedgerHolds(lowered, lowered.antes), true, 'the stacks are the only witness');
 
   // The return and each action's pot are bound both ways, not only against inflation.
   let state = headsUp();

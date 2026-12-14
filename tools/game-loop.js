@@ -714,6 +714,7 @@ export const applyModeDefaults = cliModeDefaults;
 // every seat among them - before anything is locked, stopped or archived. The values are
 // serialized as the launcher writes them for `engine/cli.js init` and read with init's own
 // reading (engine/init-options.js), so what passes here is what init accepts.
+const MAX_INIT_ARGUMENT = 1024;
 const INIT_FLAG_FIELDS = {
   '--ai': 'aiCount', '--mode': 'mode', '--stack': 'stack', '--stack-bb': 'stack', '--hands': 'hands', '--blinds': 'blinds',
   '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
@@ -751,6 +752,9 @@ export function assertNewGameRules({
   for (let i = 0; i < argv.length; i += 2) {
     // engine/cli.js reads a value that starts with `--` as a missing value.
     if (argv[i + 1].startsWith('--')) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 필요합니다.`);
+    // A value init would read (a padded number) can still be too long to start init with,
+    // which a forced start finds only after it has stopped the running game.
+    if (argv[i + 1].length > MAX_INIT_ARGUMENT) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 너무 깁니다.`);
     flags[argv[i].slice(2)] = argv[i + 1];
   }
   try {

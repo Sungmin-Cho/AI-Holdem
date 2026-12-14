@@ -18,6 +18,9 @@ function isPlainObject(value) {
 // printed that the chips did not pay.
 // Hands of other rules are exported as before.
 function anteHandMismatch(hand) {
+  // A seat row names its seat by a string: any other key would look up the same stack as
+  // the string it reads as.
+  if (hand.seats.some((seat) => !isPlainObject(seat) || typeof seat.playerId !== 'string')) return 'seat rows are not closed';
   const start = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, seat.stack]));
   // The seat list and the starting stacks the ledger reads are one record of the same
   // chips: the same seats, the same stacks.

@@ -117,6 +117,12 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.equal(field({ ai: 2, stack: Math.floor(Number.MAX_SAFE_INTEGER / 3) + 1 }), 'USAGE:stack');
   assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: 5 }), 'USAGE:anteBbPercent');
   assert.equal(field({ ai: 1, payouts: 'sng-50-30-20' }), 'USAGE:payouts');
+  // A value init reads can still be too long to start it with: a padded number is
+  // refused before anything is stopped (1,024 characters at most).
+  assert.equal(field({ ai: 1, payouts: '0'.repeat(1_048_576) + '6000,4000' }), 'USAGE:payouts');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '0'.repeat(1_048_576) + '50' }), 'USAGE:anteBbPercent');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '0'.repeat(1022) + '50' }), 'ok');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '0'.repeat(1023) + '50' }), 'USAGE:anteBbPercent');
   // The values a direct caller passes are checked as the engine CLI reads the flags the
   // launcher writes from them (an unknown mode, an object for the payouts, a fraction).
   assert.equal(field({ ai: 1, mode: 'tour', payouts: [6000, 4000] }), 'USAGE:mode');
