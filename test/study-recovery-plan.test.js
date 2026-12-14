@@ -1422,6 +1422,38 @@ test('#402: removal compares the device, the inode and the kind of each name, an
     assert.deepEqual(remove(later).lines.slice(-2), [`changed ${s.pid}`, 'removal stopped']);
     assert.equal(process.cwd(), home);
   });
+  await t.test('the working directory is the same after a refusal before the removal, and after a throw inside it', (t) => {
+    const home = process.cwd();
+    const here = () => { const stat = fs.statSync('.', { bigint: true }); return [process.cwd(), stat.dev, stat.ino]; };
+    const before = here();
+    const s = store();
+    leftovers(s);
+    const { id } = studyRecoveryPlan(s.root);
+    // Another id: the new plan's differs (`changed plan`); a foreign name: the new plan is withheld.
+    const other = id === '0123456789abcdef' ? 'fedcba9876543210' : '0123456789abcdef';
+    assert.deepEqual(studyRecoveryCommand(['--remove', other, s.root]).lines.slice(-2), ['changed plan', 'removal stopped']);
+    assert.deepEqual(here(), before);
+    fs.writeFileSync(path.join(s.lock, 'z.keep'), 'x');
+    assert.equal(studyRecoveryCommand(['--remove', id, s.root]).lines.at(-1), 'plan withheld');
+    assert.deepEqual(here(), before);
+    fs.unlinkSync(path.join(s.lock, 'z.keep'));
+    // A throw no check expects, from inside `.training` (after the descriptor is removed): it leaves the removal, and the
+    // working directory is given back on its way out.
+    const plan = studyRecoveryPlan(s.root);
+    const original = path.basename;
+    t.mock.method(path, 'basename', (name, ...rest) => {
+      if (name === s.pid) throw new TypeError('unexpected');
+      return original(name, ...rest);
+    });
+    const entered = [];
+    const chdir = process.chdir.bind(process);
+    t.mock.method(process, 'chdir', (dir) => { entered.push(String(dir)); return chdir(dir); });
+    assert.throws(() => remove(plan), /unexpected/);
+    t.mock.restoreAll();
+    assert.deepEqual(entered, [s.training, home], 'entered `.training`, then given back');
+    assert.deepEqual(here(), before);
+    assert.ok(!fs.existsSync(s.descriptor) && fs.existsSync(s.pid));
+  });
   await t.test('a directory that cannot be entered stops the removal there, with nothing removed', (t) => {
     // The store renamed away after the removal's last read by path, its spelling left empty.
     const home = process.cwd();
@@ -2119,6 +2151,46 @@ test('#402: the command line reads each name\'s mount id (Linux)', { skip: (proc
   assert.ok(nothingRemoved(s));
   const unmoved = once([s.root], '');
   assert.deepEqual([unmoved.status, unmoved.stdout.trim().split('\n').at(-1)], [0, 'plan ready'], 'one mount: ready');
+});
+
+test('#402: the command plans with the kernel\'s mount reader (any POSIX host, read as Linux)', { skip: POSIX_ONLY }, (t) => {
+  // The answer the command gives, in this process, with the platform read as Linux and the kernel's reader
+  // (`/proc/self/fdinfo`) giving `.training` or the lock directory a mount id of its own: the command passes the plan
+  // no reader of its own, so it refuses that mount, and nothing is removed. Runs where node has no word on the main
+  // module too.
+  const s = store();
+  leftovers(s);
+  const { id } = studyRecoveryPlan(s.root);
+  let other = '';
+  const opened = new Map();
+  const open = fs.openSync.bind(fs);
+  const read = fs.readFileSync.bind(fs);
+  t.mock.method(fs, 'openSync', (file, ...rest) => { const fd = open(file, ...rest); opened.set(fd, named(file)); return fd; });
+  t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    const fd = Number(/^\/proc\/self\/fdinfo\/(\d+)$/.exec(String(file))?.[1]);
+    if (!opened.has(fd)) return read(file, ...rest);
+    return `mnt_id:\t${opened.get(fd) === other ? '41' : '40'}\n`;
+  });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+  const answers = [];
+  let unmoved;
+  try {
+    for (other of [s.training, s.lock]) {
+      for (const args of [[s.root], ['--remove', id, s.root]]) answers.push(commandAnswer(true, args));
+    }
+    other = '';
+    unmoved = commandAnswer(true, [s.root]);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+  t.mock.restoreAll();
+  assert.equal(process.platform, platform.value);
+  assert.deepEqual(answers.map(({ code, lines }) => [code, lines.slice(-2)]), [s.training, s.training, s.lock, s.lock]
+    .map((name) => [1, [`refused mount ${name}`, 'plan withheld']]));
+  assert.ok(nothingRemoved(s));
+  assert.deepEqual([unmoved.code, unmoved.lines.at(-1)], [0, 'plan ready'], 'one mount: ready');
+  assert.ok(opened.size > 0, 'the kernel reader opened the names');
 });
 
 test('#402: the command line writes no platform diagnostics either', { skip: COMMAND_RUNS }, () => {

@@ -1034,8 +1034,9 @@ function releaseOwnInstall(dir, mine, hooks) {
 
 // #369: a relative gameDir is resolved by the system at each call, against the working directory of that moment, as
 // every other file access is. The process — any of its threads — must not change its working directory from the
-// acquire until the release is done, a release left for later (#362) included; no production code calls
-// process.chdir. A move in the middle of a release can make it remove what the new path names. After a move made
+// acquire until the release is done, a release left for later (#362) included; no production code that takes such a
+// lock calls process.chdir; the study recovery command, its own process and lock-free, does (#402). A move in the
+// middle of a release can make it remove what the new path names. After a move made
 // before the release, the timer or a take-back looks, what they do under the old record reaches only the object the
 // new path names. Where that path can be looked at, another lock, or none, is left alone (identities, which this
 // module takes to be unique) and the record forgotten (where a component of it is now a file and the lookup answers
