@@ -247,7 +247,7 @@ test('preinitialized concrete sessions bind without rerunning init and remain im
   assert.deepEqual(fs.readFileSync(path.join(first.committed.sessionDir, 'state.json')), firstState);
 });
 
-test('production launcher init failure preserves current and staging, then releases store lock', () => {
+test('production launcher refuses an option init would refuse before staging, preserves current, then releases store lock', () => {
   const storeDir = tmpStore();
   ensureSessionStore(storeDir);
   const previous = prepareSession(storeDir);
@@ -260,9 +260,11 @@ test('production launcher init failure preserves current and staging, then relea
   assert.notEqual(failed.status, 0);
   assert.deepEqual(resolveCurrentSession(storeDir), committed);
   assert.equal(fs.existsSync(path.join(storeDir, 'loop.lock.d')), false);
+  // Issue 406: the launcher reads the options as engine init does, so blinds init
+  // cannot read are refused before a staging directory is made.
   const creating = fs.readdirSync(path.join(storeDir, '.session-store', 'sessions'))
     .filter((name) => name.endsWith('.creating'));
-  assert.equal(creating.length, 1);
+  assert.equal(creating.length, 0);
   assert.doesNotThrow(() => {
     const handle = acquireOwnedLock(storeDir, 'loop.lock.d');
     releaseOwnedLock(handle);
