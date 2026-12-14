@@ -99,6 +99,8 @@ const SHARED_ASSETS = [
   "game-setup.js",
   "pace.js",
   "player-budget.js",
+  // game-setup.js imports it (issue 406 payout structures).
+  "payouts.js",
 ];
 const ASSET_TYPES = {
   ".html": "text/html",

@@ -104,12 +104,27 @@ export function renderPokerStars(canonical, { gameId = '1', exportedAt = '2026/0
       lines.push(`Seat ${seatNo(seat.playerId)}: ${seat.playerId} (${seat.stack} in chips)`);
     });
     const posts = hand.posts ?? [];
+    // Rules v3 big-blind ante (issue 406): its line comes first, as hand-history readers
+    // expect antes before the blinds. The engine takes the blind first, so the all-in
+    // mark follows the order printed here: a payment is all-in when it empties what is
+    // left of the starting stack. Without an ante the blinds keep their own flags.
+    const antes = hand.antes ?? [];
+    const left = antes.length ? Object.fromEntries(seats.map((seat) => [seat.playerId, seat.stack])) : null;
+    const allInAfter = (playerId, amount, flag) => {
+      if (!left) return flag;
+      left[playerId] -= amount;
+      return left[playerId] === 0;
+    };
+    for (const row of antes) {
+      const extra = allInAfter(row.playerId, row.amount, row.allIn) ? ' and is all-in' : '';
+      lines.push(`${row.playerId}: posts the ante ${row.amount}${extra}`);
+    }
     if (posts[0]) {
-      const extra = posts[0].allIn ? ' and is all-in' : '';
+      const extra = allInAfter(posts[0].playerId, posts[0].amount, posts[0].allIn) ? ' and is all-in' : '';
       lines.push(`${posts[0].playerId}: posts small blind ${posts[0].amount}${extra}`);
     }
     if (posts[1]) {
-      const extra = posts[1].allIn ? ' and is all-in' : '';
+      const extra = allInAfter(posts[1].playerId, posts[1].amount, posts[1].allIn) ? ' and is all-in' : '';
       lines.push(`${posts[1].playerId}: posts big blind ${posts[1].amount}${extra}`);
     }
     let street = 'preflop';

@@ -238,5 +238,9 @@ export function captureHandPrior(previous, {view, log, viewer}) {
   if (view.mode === 'cash-training') return {handNo:view.handNo, start, viewer, sessionNet:{...view.sessionNet}};
   const tail = handTail(rows,view.handNo);
   if (view.street !== 'preflop' || !tail.some(row=>row.type==='blinds_posted') || tail.some(row=>row.type==='action')) return null;
-  return {handNo:view.handNo, start, viewer, handStartStack:seat.stack+seat.bet};
+  // A big-blind ante (rules v3, issue 406) left the stack without becoming a bet: add
+  // back what this viewer actually paid (a short big blind may pay less than the ante).
+  const anteRow = tail.find(row=>row.type==='blinds_posted')?.antes;
+  const antePaid = Array.isArray(anteRow) ? anteRow.reduce((sum,row)=>sum+(row?.playerId===viewer && Number.isSafeInteger(row.amount) ? row.amount : 0),0) : 0;
+  return {handNo:view.handNo, start, viewer, handStartStack:seat.stack+seat.bet+antePaid};
 }

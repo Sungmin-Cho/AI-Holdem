@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
-import { replayRecord } from './shared/hand-replay.js';
+import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
 import { HOST_ID, aiRowsOf, humanIdsOf, isHumanSeat } from './shared/seat-roles.js';
 
@@ -594,6 +594,13 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null }
   if (!Array.isArray(record.board) || record.board.length > 5) {
     throw coded('PRIVATE_LITERAL_INVALID', `${label}.board is invalid`);
   }
+  // Rules version allow-list and closed ante rows (issue 406): an unknown version or an
+  // ante row with any extra key never reaches a replay.
+  try {
+    rulesOfRecord(record);
+  } catch {
+    throw coded('PRIVATE_LITERAL_INVALID', `${label} has an unknown rules version or an invalid ante row`);
+  }
   const cardZones = [['board', record.board]];
   if (Object.hasOwn(record, 'deck')) cardZones.push(['deck', record.deck]);
   for (const [zone, cards] of cardZones) {
@@ -632,7 +639,7 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null }
 
 export function validatePrivateEngineState(engineState, { expectedSessionToken = null } = {}) {
   if (!plainObject(engineState)
-    || (engineState.schemaVersion !== 1 && engineState.schemaVersion !== 2)
+    || ![1, 2, 3].includes(engineState.schemaVersion)
     || !Number.isInteger(engineState.stateVersion) || engineState.stateVersion < 0
     || !plainObject(engineState.config)
     || typeof engineState.sessionToken !== 'string' || engineState.sessionToken.length === 0
@@ -643,6 +650,12 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
     || !Object.hasOwn(engineState, 'hand')
     || !Object.hasOwn(engineState, 'lastHand')) {
     throw coded('PRIVATE_LITERAL_INVALID', 'engine state security schema is incomplete');
+  }
+  // Schema 3 is exactly a game with an ante or a multi-place payout (issue 406): an
+  // older relay refuses it closed.
+  if ((engineState.schemaVersion === 3)
+    !== (Object.hasOwn(engineState.config, 'ante') || Object.hasOwn(engineState.config, 'payouts'))) {
+    throw coded('PRIVATE_LITERAL_INVALID', 'engine state schema does not match its tournament rules');
   }
   const seatIds = new Set();
   for (const seat of engineState.seats) {

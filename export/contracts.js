@@ -23,6 +23,9 @@ export function validateCanonicalHand(hand) {
   if (!Array.isArray(hand.posts)) {
     return { exportStatus: 'unsupported', reason: 'legacy archive: missing posts' };
   }
+  if (hand.antes === null) {
+    return { exportStatus: 'unsupported', reason: 'unknown rules version or ante rows' };
+  }
   if (!isPlainObject(hand.uncalledReturns)) {
     return { exportStatus: 'unsupported', reason: 'legacy archive: missing uncalledReturns' };
   }

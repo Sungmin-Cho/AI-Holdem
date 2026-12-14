@@ -1,0 +1,76 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PAYOUT_PRESETS, PAYOUT_SCALE, normalizePayouts, payoutsOf, prizeForPlace, remainingPrizes,
+} from '../shared/payouts.js';
+
+const invalid = (error) => error.code === 'PAYOUTS_INVALID';
+
+test('presets are non-increasing positive integer shares that add up to the scale', () => {
+  assert.equal(PAYOUT_SCALE, 10000);
+  assert.deepEqual(Object.keys(PAYOUT_PRESETS), ['winner-take-all', 'sng-50-30-20', 'mtt-ft-9']);
+  assert.deepEqual(PAYOUT_PRESETS['winner-take-all'], [10000]);
+  assert.deepEqual(PAYOUT_PRESETS['sng-50-30-20'], [5000, 3000, 2000]);
+  assert.deepEqual(PAYOUT_PRESETS['mtt-ft-9'], [2800, 1850, 1350, 1050, 850, 700, 580, 450, 370]);
+  for (const shares of Object.values(PAYOUT_PRESETS)) {
+    assert.ok(Object.isFrozen(shares));
+    assert.equal(shares.reduce((a, b) => a + b, 0), PAYOUT_SCALE);
+    shares.forEach((share, i) => assert.ok(Number.isInteger(share) && share > 0 && (i === 0 || share <= shares[i - 1])));
+  }
+});
+
+test('a preset id, a custom share list or a stored record normalizes to one shape', () => {
+  assert.deepEqual(normalizePayouts('winner-take-all', { seats: 2 }), { presetId: 'winner-take-all', shares: [10000] });
+  assert.deepEqual(normalizePayouts('sng-50-30-20', { seats: 6 }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+  assert.deepEqual(normalizePayouts('mtt-ft-9', { seats: 9 }).shares, [2800, 1850, 1350, 1050, 850, 700, 580, 450, 370]);
+  assert.deepEqual(normalizePayouts([6000, 4000], { seats: 3 }), { presetId: 'custom', shares: [6000, 4000] });
+  assert.deepEqual(normalizePayouts({ presetId: 'custom', shares: [7000, 3000] }, { seats: 2 }), { presetId: 'custom', shares: [7000, 3000] });
+  assert.deepEqual(normalizePayouts({ presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] }, { seats: 3 }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+  // The result never aliases the frozen preset or the caller's array.
+  const input = [6000, 4000];
+  const out = normalizePayouts(input, { seats: 2 });
+  input[0] = 1;
+  assert.deepEqual(out.shares, [6000, 4000]);
+  normalizePayouts('winner-take-all', { seats: 2 }).shares.push(1);
+  assert.deepEqual(PAYOUT_PRESETS['winner-take-all'], [10000]);
+});
+
+test('invalid payout structures are refused with PAYOUTS_INVALID', () => {
+  const cases = [
+    ['unknown-preset', 9], ['custom', 9], ['', 9], [[], 3], [[5000, 4000], 3], [[5000, 5001], 3], [[4000, 6000], 3],
+    [[10000, 0], 3], [[5000, 5000.5], 3], [[-1, 10001], 3], [['5000', '5000'], 3], [[2500, 2500, 2500, 2500], 3],
+    ['sng-50-30-20', 2], ['mtt-ft-9', 8], [{ presetId: 'sng-50-30-20', shares: [6000, 4000] }, 3],
+    [{ presetId: 'custom' }, 3], [{ presetId: 'custom', shares: [10000], extra: 1 }, 3], [{ shares: [10000] }, 3],
+    [null, 3], [10000, 3], [[10000], 1], [[10000], 10],
+  ];
+  for (const [input, seats] of cases) {
+    assert.throws(() => normalizePayouts(input, { seats }), invalid, JSON.stringify([input, seats]));
+  }
+});
+
+test('a game without a payout record reads as winner-take-all', () => {
+  assert.deepEqual(payoutsOf({}), { presetId: 'winner-take-all', shares: [10000] });
+  assert.deepEqual(payoutsOf({ payouts: { presetId: 'custom', shares: [7000, 3000] } }), { presetId: 'custom', shares: [7000, 3000] });
+});
+
+test('a place takes its share; a shared place takes the average of the places it covers', () => {
+  const payouts = { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] };
+  assert.equal(prizeForPlace(payouts, 1), 5000);
+  assert.equal(prizeForPlace(payouts, 3), 2000);
+  assert.equal(prizeForPlace(payouts, 4), 0);
+  assert.equal(prizeForPlace(payouts, 2, 3), 2500);
+  assert.equal(prizeForPlace(payouts, 3, 4), 1000);
+  assert.equal(prizeForPlace(payouts, 5, 6), 0);
+  for (const [place, placeTo] of [[0, 0], [2, 1], [1.5, 2], [1, 10]]) {
+    assert.throws(() => prizeForPlace(payouts, place, placeTo), invalid);
+  }
+});
+
+test('the players still in play compete for the first places', () => {
+  const payouts = { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] };
+  assert.deepEqual(remainingPrizes(payouts, 5), [5000, 3000, 2000, 0, 0]);
+  assert.deepEqual(remainingPrizes(payouts, 2), [5000, 3000]);
+  assert.deepEqual(remainingPrizes(payouts, 1), [5000]);
+  assert.throws(() => remainingPrizes(payouts, 0), invalid);
+  assert.throws(() => remainingPrizes(payouts, 10), invalid);
+});

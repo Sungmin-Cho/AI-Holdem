@@ -141,7 +141,7 @@ import {
 import { createProfileStore } from './training-stores.js';
 import { ensureStudyService } from './study-service.js';
 import { assertNotSessionCatalogTarget, relayMayBeAlive } from '../engine/game-archive.js';
-import { blindsForLevel } from '../engine/hand.js';
+import { blindsForLevel, tournamentRulesOf } from '../engine/hand.js';
 import {
   commitSession,
   ensureSessionStore,
@@ -700,10 +700,43 @@ export function engineInitFlags(args = {}) {
   if (args.hints !== undefined) extra.push('--hints',String(args.hints));
   if (args.dealBias !== undefined) extra.push('--deal-bias',String(args.dealBias));
   if (args.replayReveal !== undefined) extra.push('--replay-reveal', String(args.replayReveal));
+  // Issue 406. 'off' (or nothing) leaves the engine default: no ante, winner-take-all.
+  if (args.ante === 'bb') extra.push('--ante', 'bb');
+  if (args.anteBbPercent !== undefined) extra.push('--ante-bb-percent', String(args.anteBbPercent));
+  if (args.payouts !== undefined) extra.push('--payouts', Array.isArray(args.payouts) ? args.payouts.join(',') : String(args.payouts));
   return extra;
 }
 
 export const applyModeDefaults = cliModeDefaults;
+
+/** Issue 406: the ante and payouts of a new game, checked against its mode and seat
+ * count before a forced start stops anything. engine/cli.js init checks them again
+ * before it archives the current game, and createGame once more. */
+// Issue 406: checks a new game's tournament rules and its chip total over every seat
+// before anything is locked, stopped or archived. The engine checks both again, but a
+// forced start has stopped the running table by then.
+export function assertNewGameRules({ mode, ai, stack, stackBb, blinds, ante, anteBbPercent, payouts, participants } = {}) {
+  const seats = (Number.isInteger(ai) ? ai : Number.NaN) + 1 + (Array.isArray(participants) ? participants.length : 0);
+  // The starting stack as engine/cli.js init resolves it; a value it would refuse
+  // anyway (bad blinds, a missing count) is left to it.
+  const bb = blinds === undefined ? 50 : /^\d+\/\d+$/.test(String(blinds)) ? Number(String(blinds).split('/')[1]) : Number.NaN;
+  const startStack = stack ?? (mode === 'cash-training' ? (stackBb ?? 100) * bb : 5000);
+  if (Number.isInteger(seats) && Number.isFinite(startStack) && !Number.isSafeInteger(startStack * seats)) {
+    throw codedError('USAGE', '시작 스택 합계는 안전 정수여야 합니다.');
+  }
+  if ((ante === undefined || ante === 'off') && anteBbPercent === undefined && payouts === undefined) return;
+  try {
+    tournamentRulesOf({
+      mode: mode ?? 'tournament',
+      ante: ante === 'bb' ? { format: 'bb', ...(anteBbPercent !== undefined ? { bbPercent: anteBbPercent } : {}) } : undefined,
+      payouts,
+      seats,
+    });
+  } catch (error) {
+    if (error.code !== 'BAD_CONFIG') throw error;
+    throw codedError('USAGE', error.message);
+  }
+}
 
 // New games use reference v3: 2–9 seats, deep stacks compared exactly at
 // 80–150BB (projected at 25–250BB), and push/fold at 15.5BB or less.
@@ -770,6 +803,9 @@ export function parseGameLoopArgs(argv) {
     ['--replay-reveal', 'replayReveal'],
     ['--hints','hints'],
     ['--deal-bias','dealBias'],
+    ['--ante', 'ante'],
+    ['--ante-bb-percent', 'anteBbPercent'],
+    ['--payouts', 'payouts'],
     ['--player-soft-ms', 'playerSoftMs'],
     ['--player-hard-ms', 'playerHardMs'],
     ['--retry-decision', 'retryDecisionId'],
@@ -792,10 +828,14 @@ export function parseGameLoopArgs(argv) {
     if (valueName === 'gameDir') sawGameDir = true;
     if (valueName === 'ai' || valueName === 'stack' || valueName === 'levelEvery' || valueName === 'levelMinutes'
       || valueName === 'stackBb' || valueName === 'hands' || valueName === 'port'
-      || valueName === 'playerSoftMs' || valueName === 'playerHardMs' || valueName === 'resultHoldSec') {
+      || valueName === 'playerSoftMs' || valueName === 'playerHardMs' || valueName === 'resultHoldSec'
+      || valueName === 'anteBbPercent') {
       parsed[valueName] = integerValue(value, arg, valueName === 'port' || valueName === 'resultHoldSec' ? 0 : 1);
     } else if (valueName === 'gameDir' || valueName === 'storeDir' || valueName === 'practiceFocusFile') {
       parsed[valueName] = path.resolve(value);
+    } else if (valueName === 'payouts') {
+      // A preset id, or the share list in parts of 10000 (`5000,3000,2000`).
+      parsed.payouts = /^\d+(,\d+)*$/.test(value) ? value.split(',').map(Number) : value;
     } else {
       parsed[valueName] = value;
     }
@@ -829,6 +869,17 @@ export function parseGameLoopArgs(argv) {
     throw codedError('USAGE', '--replay-reveal는 all 또는 showdown입니다.');
   }
   if (parsed.hints !== undefined && !['on','off'].includes(parsed.hints)) throw codedError('USAGE','--hints는 on 또는 off입니다.');
+  // Issue 406: tournament rules of a new game. Resume keeps the stored config, and the
+  // engine (engine/cli.js init) checks the values against the mode and the seat count.
+  if (parsed.ante !== undefined && !['off', 'bb'].includes(parsed.ante)) throw codedError('USAGE', '--ante는 off 또는 bb입니다.');
+  if (parsed.anteBbPercent !== undefined && parsed.ante !== 'bb') throw codedError('USAGE', '--ante-bb-percent는 --ante bb와 함께 씁니다.');
+  if (parsed.anteBbPercent !== undefined && parsed.anteBbPercent > 100) throw codedError('USAGE', '--ante-bb-percent는 10..100 정수입니다.');
+  if (parsed.resume && (parsed.ante !== undefined || parsed.anteBbPercent !== undefined || parsed.payouts !== undefined)) {
+    throw codedError('USAGE', '--ante·--ante-bb-percent·--payouts는 새 게임에서만 씁니다(재개는 저장된 설정을 씁니다).');
+  }
+  if (parsed.mode === 'cash-training' && ((parsed.ante !== undefined && parsed.ante !== 'off') || parsed.payouts !== undefined)) {
+    throw codedError('USAGE', 'cash-training은 --ante와 --payouts를 쓰지 않습니다.');
+  }
   if (parsed.dealBias !== undefined && !['off','light','strong'].includes(parsed.dealBias)) throw codedError('USAGE','--deal-bias는 off/light/strong입니다.');
   if (parsed.storeDir === undefined && parsed.hints === 'on') throw codedError('USAGE','--hints on은 --store-dir가 필요합니다.');
   if (parsed.retryDecisionId !== undefined && !parsed.resume) throw codedError('USAGE', '--retry-decision은 --resume과 함께 사용하세요.');
@@ -9085,7 +9136,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     replayReveal,
     hints,
     dealBias,
+    ante,
+    anteBbPercent,
+    payouts,
   } = {}) => {
+    if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, ante, anteBbPercent, payouts });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);
       if (opts.opponentRuntime !== undefined && opponentRuntime !== opts.opponentRuntime) throw jevError('OPPONENT_RUNTIME_MISMATCH');
@@ -9135,6 +9190,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         replayReveal,
         hints,
         dealBias,
+        ante,
+        anteBbPercent,
+        payouts,
       })];
       // Engine의 legacy --force는 PID-only server 정지를 포함한다. sidecar가
       // 안전하게 server lock을 없앤 후이므로 init에 force를 위임하지 않는다.
@@ -10212,6 +10270,7 @@ async function attachStudyBeforeCommit(storeDir, lockHandle) {
 }
 
 export async function prepareGameSession(args, { resolver, loopOptions = {}, onReserve } = {}) {
+  if (!args.resume) assertNewGameRules(args);
   if (!args.resume && args.opponentRuntime === 'jev' && args.ai !== 0) await (loopOptions.jevPreflight ?? preflightJev)();
   loopOptions = { ...loopOptions, pace:args.pace ?? loopOptions.pace,
     ...((args.resultHoldSec ?? loopOptions.resultHoldSec) !== undefined ? { resultHoldSec: args.resultHoldSec ?? loopOptions.resultHoldSec } : {}),
@@ -10376,6 +10435,9 @@ async function main() {
       replayReveal: args.replayReveal,
       hints: args.hints,
       dealBias: args.dealBias,
+      ante: args.ante,
+      anteBbPercent: args.anteBbPercent,
+      payouts: args.payouts,
     });
     if (resumed?.code!=='GAME_ENDED') await loop.run();
   } catch (error) {

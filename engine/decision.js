@@ -2,6 +2,7 @@ import { decisionAssistance } from '../shared/assistance.js';
 import {dealSelectionFields} from '../shared/deal-selection.js';
 import { positionsOf } from './positions.js';
 import { SAFE_ACTION_KEYS } from '../shared/hand-replay.js';
+import { paidPlacesOf } from '../shared/payouts.js';
 
 export const PRIOR_ACTION_KEYS = SAFE_ACTION_KEYS;
 
@@ -19,8 +20,13 @@ function safePrior(action) {
   return result;
 }
 
+function anteChips(hand) {
+  return (hand.antes ?? []).reduce((sum, row) => sum + row.amount, 0);
+}
+
+// The pot includes the dead ante (rules v3); contributions stay live chips only.
 function potBefore(hand) {
-  return Object.values(hand.contribs ?? {}).reduce((sum, chips) => sum + chips, 0);
+  return Object.values(hand.contribs ?? {}).reduce((sum, chips) => sum + chips, 0) + anteChips(hand);
 }
 
 function totalOf(state, pid) {
@@ -101,6 +107,10 @@ export function snapshotDecision(
     board: [...hand.board],
     blinds: [...blinds],
     potBefore: potBefore(hand),
+    // Mark decisions the reference charts do not grade (issue 406): a rules v3 (ante)
+    // hand, and a tournament that pays more than one place (chip EV is not the goal).
+    ...(hand.rulesVersion === 3 ? { anteChips: anteChips(hand) } : {}),
+    ...(paidPlacesOf(state.config) >= 2 ? { paidPlaces: paidPlacesOf(state.config) } : {}),
     currentBet: hand.currentBet,
     actorBet: myBet,
     toCall: legalEvidence.callAmount,

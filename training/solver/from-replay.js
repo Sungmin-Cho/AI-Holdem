@@ -36,7 +36,8 @@ export const HOST_ID = 'user';
 //   limit             the street's line is longer than the model takes (more raises than it follows)
 //   legacy            the hand was recorded under the engine's earlier rules (before rules v2), which this replay does not mirror
 //   evidence          the record is incomplete or does not add up
-export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence']);
+//   ante              the hand was played with a big-blind ante (rules v3, issue 406); its dead money is not modeled yet
+export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence', 'ante']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
 const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
 // What a rules-v2 action row always carries (engine/hand.js applyAction). A v2 row without one of them is damaged.
@@ -70,7 +71,7 @@ export function replayPrefix(replay, decisionId) {
   const shown = { preflop: 0, flop: 3, turn: 4, river: 5 }[street];
   return {
     handNo: Number.isInteger(replay.handNo) ? replay.handNo : null,
-    rulesVersion: replay.rulesVersion === 2 ? 2 : null,
+    rulesVersion: replay.rulesVersion === 2 || replay.rulesVersion === 3 ? replay.rulesVersion : null,
     button: typeof replay.button === 'string' ? replay.button : null,
     blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null,
     startStacks: isObject(replay.startStacks) ? { ...replay.startStacks } : null,
@@ -304,6 +305,8 @@ function preflopLine(prefix, seated, bb) {
 
 // `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
 function analyze(prefix, chartOf, tree, memo = null, trace = null) {
+  // An ante hand is refused whatever the street: the whole hand is outside the model.
+  if (prefix.rulesVersion === 3) return refuse('ante');
   if (!SOLVED_STREETS.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');

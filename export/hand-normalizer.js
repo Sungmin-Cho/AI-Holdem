@@ -7,6 +7,7 @@ import { materializeLearningEvaluation } from '../tools/training-control.js';
 import { openContained } from '../tools/training-store.js';
 import { EXPORT_MAX_BYTES } from './contracts.js';
 import { isCoverageReferenceSource, referenceQuality } from '../shared/reference.js';
+import { rulesOfRecord } from '../shared/hand-replay.js';
 
 const FORBIDDEN = [
   'archetype', 'personality', 'bluffFreq', 'policySeed', 'sessionToken',
@@ -216,6 +217,18 @@ export function projectReferenceEvaluation(evaluation) {
   return projected;
 }
 
+// Rules v3 (issue 406): the big blind's ante rows, rebuilt closed; null when the record
+// names a rules version this exporter does not know or carries a malformed ante row
+// (validateCanonicalHand then refuses the hand instead of printing wrong pots).
+function exportAntes(record) {
+  try {
+    const rules = rulesOfRecord(record);
+    return rules.rulesVersion === 3 ? { antes: rules.antes } : {};
+  } catch {
+    return { antes: null };
+  }
+}
+
 export function normalizeHand(record, { evaluations = [] } = {}) {
   return {
     handNo: record.handNo,
@@ -248,6 +261,7 @@ export function normalizeHand(record, { evaluations = [] } = {}) {
     startStacks: record.startStacks ?? {},
     endStacks: record.endStacks ?? {},
     posts: Array.isArray(record.posts) ? structuredClone(record.posts) : record.posts,
+    ...exportAntes(record),
     uncalledReturns: isPlainObject(record.uncalledReturns)
       ? { ...record.uncalledReturns }
       : record.uncalledReturns,

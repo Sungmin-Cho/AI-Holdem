@@ -73,6 +73,8 @@ function publicStep(step, own) {
     out.amount = step.amount ?? null;
   } else if (step.kind === 'deal') {
     out.posts = (step.posts ?? []).map((post) => ({ playerId: post.playerId, amount: post.amount }));
+    // Rules v3 (issue 406): the big blind's ante, a public posting like the blinds.
+    if (Array.isArray(step.antes)) out.antes = step.antes.map((row) => ({ playerId: row.playerId, amount: row.amount }));
   } else if (step.kind === 'street') {
     out.collected = step.collected;
   } else if (step.kind === 'return') {
@@ -174,6 +176,7 @@ export function createProjector({
     const money = fmt.amount;
     if (step.kind === 'deal') {
       for (const post of step.posts ?? []) line('replayer-line', `${nameOf(post.playerId)} ${positions[post.playerId] ?? ''} 블라인드 ${money(post.amount)}`.replace(/\s+/g, ' '));
+      for (const row of step.antes ?? []) line('replayer-line', `${nameOf(row.playerId)} ${positions[row.playerId] ?? ''} 앤티 ${money(row.amount)}`.replace(/\s+/g, ' '));
     } else if (step.kind === 'showdown') {
       for (const row of step.reveals ?? []) line('replayer-line', `${nameOf(row.playerId)}${row.handName ? ` · ${row.handName}` : ' · 공개'}`);
     } else if (step.kind === 'return') {

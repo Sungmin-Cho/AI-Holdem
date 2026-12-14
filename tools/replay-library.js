@@ -171,7 +171,8 @@ function parseSeats(rows) {
 function parseState(raw) {
   if (!isObject(raw)) throw unavailable();
   if (raw.schemaVersion === undefined || raw.schemaVersion === null) throw unavailable();
-  if (raw.schemaVersion !== 1 && raw.schemaVersion !== 2) throw unsupported();
+  // Schema 3 is an ante game (issue 406); readers from before it refuse it.
+  if (![1, 2, 3].includes(raw.schemaVersion)) throw unsupported();
   const config = raw.config;
   if (!isObject(config)) throw unavailable();
   const mode = config.mode === undefined ? 'tournament' : config.mode;
@@ -256,8 +257,8 @@ function unavailableRow(gameId, savedAtMs, code) {
 // re-validated and rebuilt key by key, so an extra key at any depth is dropped.
 function projectReplay(record, ctx) {
   if (!isObject(record) || record.handNo !== ctx.handNo) throw unavailable();
-  for (const [key, known] of [['rulesVersion', 2], ['hintContractVersion', 1], ['dealSelectionContractVersion', 1]]) {
-    if (record[key] !== undefined && record[key] !== known) throw unsupported();
+  for (const [key, known] of [['rulesVersion', [2, 3]], ['hintContractVersion', [1]], ['dealSelectionContractVersion', [1]]]) {
+    if (record[key] !== undefined && !known.includes(record[key])) throw unsupported();
   }
   for (const key of ['actions', 'posts', 'pots', 'folded', 'allIn']) if (!Array.isArray(record[key])) throw unavailable();
   if (record.decisions !== undefined && (!Array.isArray(record.decisions) || !record.decisions.every(isObject))) throw unavailable();
@@ -333,6 +334,12 @@ function projectReplay(record, ctx) {
     replay.positions = positions;
   }
   if (record.rulesVersion === 2) replay.rulesVersion = 2;
+  if (record.rulesVersion === 3) {
+    // replayRecord already rebuilt the ante rows (publicAntes); bind them to this game's seats.
+    if (!Array.isArray(source.antes) || !source.antes.every((row) => dealtSet.has(row.playerId))) throw unavailable();
+    replay.rulesVersion = 3;
+    replay.antes = source.antes.map((row) => ({ playerId: row.playerId, amount: row.amount, allIn: row.allIn }));
+  }
 
   if (source.showdown === null) replay.showdown = null;
   else {

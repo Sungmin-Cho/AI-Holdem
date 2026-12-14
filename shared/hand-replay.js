@@ -17,6 +17,48 @@ const DECISION_KEYS = [
   'dealSelection','dealSelectionContractVersion',
 ];
 
+function replayError(message) {
+  const error = new Error(`REPLAY_RECORD_INVALID: ${message}`);
+  error.code = 'REPLAY_RECORD_INVALID';
+  return error;
+}
+
+// Rules v3 (issue 406): the big-blind ante rows of a record, rebuilt key by key. A
+// hand has at most one ante row (the big blind pays it); a row carries exactly
+// playerId (a seat of the hand), amount (positive chips) and allIn. Anything else -
+// an extra key, a stranger, a second row - is refused, so no path can carry a
+// private value out inside an ante row.
+export function publicAntes(rows, seatIds) {
+  const seats = new Set(seatIds);
+  if (!Array.isArray(rows) || rows.length > 1) throw replayError('antes must be a list of at most one row');
+  return rows.map((row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) throw replayError('an ante row must be an object');
+    const keys = Object.keys(row);
+    if (keys.length !== 3 || !keys.includes('playerId') || !keys.includes('amount') || !keys.includes('allIn')
+      || typeof row.playerId !== 'string' || !seats.has(row.playerId)
+      || !Number.isSafeInteger(row.amount) || row.amount <= 0 || typeof row.allIn !== 'boolean') {
+      throw replayError('an ante row has exactly a seat playerId, positive chips and allIn');
+    }
+    return { playerId: row.playerId, amount: row.amount, allIn: row.allIn };
+  });
+}
+
+// The rules version a record was played under: absent (legacy), 2, or 3 with its
+// ante rows. Any other value is refused rather than read as an older version.
+export function rulesOfRecord(record) {
+  const version = record?.rulesVersion;
+  if (version === undefined) {
+    if (record && Object.hasOwn(record, 'antes')) throw replayError('antes need rules version 3');
+    return { rulesVersion: undefined };
+  }
+  if (version === 2) {
+    if (Object.hasOwn(record, 'antes')) throw replayError('antes need rules version 3');
+    return { rulesVersion: 2 };
+  }
+  if (version === 3) return { rulesVersion: 3, antes: publicAntes(record.antes, Object.keys(record.startStacks ?? {})) };
+  throw replayError(`unknown rules version ${JSON.stringify(version)}`);
+}
+
 function reasonKindOf(action) {
   if (action.forced === true) return 'forced';
   if (action.policyId != null) return 'policy';
@@ -46,6 +88,7 @@ function copyShowdown(record) {
 }
 
 export function replayRecord(record, { reveal, humanIds } = {}) {
+  const rules = rulesOfRecord(record);
   const mode = reveal === 'all' ? 'all' : 'showdown';
   const humans = humanIds != null ? new Set(humanIds) : null;
   const shown = new Set(['user']);
@@ -115,7 +158,8 @@ export function replayRecord(record, { reveal, humanIds } = {}) {
       }),
   };
   if (record.hintContractVersion === 1) replay.hintContractVersion = 1;
-  if (record.rulesVersion === 2) replay.rulesVersion = 2;
+  if (rules.rulesVersion !== undefined) replay.rulesVersion = rules.rulesVersion;
+  if (rules.antes) replay.antes = rules.antes;
   Object.assign(replay,dealSelectionFields(record));
   if (record.positions) replay.positions = structuredClone(record.positions);
   return replay;

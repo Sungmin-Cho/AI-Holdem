@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { newDeck } from './cards.js';
 import { initGameDir, isAlive, readLock } from './game-archive.js';
 import { snapshotDecision } from './decision.js';
-import { applyAction, blindsForLevel, forceDefault, legalFor, MAX_LEVEL_MINUTES, startHand } from './hand.js';
+import { applyAction, blindsForLevel, forceDefault, legalFor, MAX_LEVEL_MINUTES, startHand, tournamentRulesOf } from './hand.js';
 import {
   loadState, readHand, readOwnedLock, withMutation, writeHandArchive, writeJsonAtomic,
 } from './state.js';
@@ -25,7 +25,7 @@ const VALUE_FLAGS = new Set([
   'expect-version', 'for', 'result', 'deck', 'mode', 'stack-bb', 'hands',
   'opponent-runtime', 'policy-meta', 'jev-config-file',
   'showdown-policy', 'replay-reveal', 'meta-file', 'hints', 'hint-meta-file', 'decision-id', 'deal-bias',
-  'participants-file', 'level-minutes', 'play-ms',
+  'participants-file', 'level-minutes', 'play-ms', 'ante', 'ante-bb-percent', 'payouts',
 ]);
 
 const FAIL_MESSAGES = {
@@ -245,6 +245,28 @@ function cmdInit(gameDir, flags) {
   if (cash && flags.stack != null && flags['stack-bb'] != null) {
     usage('--stack과 --stack-bb는 함께 쓸 수 없습니다.');
   }
+  // Issue 406: `--ante bb [--ante-bb-percent N]` and `--payouts <preset id | n,n,...>`,
+  // tournament only, checked here before initGameDir can move the current game away.
+  if (flags.ante != null && flags.ante !== 'bb') usage('--ante는 bb입니다.');
+  if (flags['ante-bb-percent'] != null && flags.ante !== 'bb') usage('--ante-bb-percent는 --ante bb와 함께 씁니다.');
+  if (cash && (flags.ante != null || flags.payouts != null)) usage('cash-training은 --ante와 --payouts를 쓰지 않습니다.');
+  const ante = flags.ante === 'bb'
+    ? { format: 'bb', ...(flags['ante-bb-percent'] != null ? { bbPercent: parseIntArg(flags['ante-bb-percent'], '--ante-bb-percent') } : {}) }
+    : undefined;
+  let payouts;
+  if (flags.payouts != null) {
+    payouts = /^\d+(,\d+)*$/.test(flags.payouts)
+      ? flags.payouts.split(',').map((share) => parseIntArg(share, '--payouts'))
+      : flags.payouts;
+  }
+  if (ante !== undefined || payouts !== undefined) {
+    try {
+      tournamentRulesOf({ mode: mode ?? 'tournament', ante, payouts, seats: 1 + (participants?.length ?? 0) + aiCount });
+    } catch (error) {
+      if (error.code !== 'BAD_CONFIG') throw error;
+      usage(error.message);
+    }
+  }
   const blinds0 = flags.blinds != null ? parseBlinds(flags.blinds) : [25, 50];
   let startStack;
   let startStackBb;
@@ -275,6 +297,11 @@ function cmdInit(gameDir, flags) {
     if (startStack < 1) usage('--stack은 1 이상이어야 합니다.');
     if (levelEvery < 1) usage('--level-every는 1 이상이어야 합니다.');
   }
+  // Every chip on the table must stay a safe integer (issue 406); checked here, before
+  // --force archives the current game.
+  if (!Number.isSafeInteger(startStack * (1 + (participants?.length ?? 0) + aiCount))) {
+    usage('시작 스택 합계는 안전 정수여야 합니다.');
+  }
   const result = initGameDir(gameDir, {
     aiCount, startStack, blinds0, levelEvery, levelMinutes, force: flags.force,
     mode: cash ? 'cash-training' : undefined,
@@ -288,6 +315,8 @@ function cmdInit(gameDir, flags) {
     replayReveal: parseReplayReveal(flags['replay-reveal']),
     participants,
     hostName,
+    ...(ante !== undefined ? { ante } : {}),
+    ...(payouts !== undefined ? { payouts } : {}),
   });
   succeed({
     stateVersion: result.stateVersion,

@@ -105,11 +105,18 @@ function projectDecision(snapshot) {
         street: action.street, board: actionBoard, stacks,
       };
     });
+    // Issue 406 markers survive the projection, so the reference charts and the price
+    // facts downstream see an ante hand or a multi-place payout as the engine wrote it.
+    requireValue(snapshot.anteChips === undefined || chips(snapshot.anteChips));
+    requireValue(snapshot.paidPlaces === undefined
+      || (Number.isInteger(snapshot.paidPlaces) && snapshot.paidPlaces >= 2 && snapshot.paidPlaces <= 9));
     return {
       schemaVersion: 2, decisionId: snapshot.decisionId, gameMode: snapshot.gameMode,
       handNo: snapshot.handNo, actorId: snapshot.actorId, street: snapshot.street,
       position: snapshot.position, holeCards, board, blinds: [...snapshot.blinds],
       ...Object.fromEntries(CHIP_KEYS.map((key) => [key, snapshot[key]])),
+      ...(snapshot.anteChips !== undefined ? { anteChips: snapshot.anteChips } : {}),
+      ...(snapshot.paidPlaces !== undefined ? { paidPlaces: snapshot.paidPlaces } : {}),
       forced: snapshot.forced,
       chosenAction: { action: snapshot.chosenAction.action, amount: snapshot.chosenAction.amount },
       publicSeats, priorActions, legal: legal.value, processStatus: 'available',

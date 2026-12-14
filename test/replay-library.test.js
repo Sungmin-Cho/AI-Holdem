@@ -120,6 +120,7 @@ const REPLAY_SCHEMA = {
   schemaVersion: leaf, reveal: leaf, handNo: leaf, level: leaf, button: leaf, blinds: leaf, board: leaf, folded: leaf, allIn: leaf,
   startStacks: leaf, endStacks: leaf, uncalledReturns: leaf, holes: leaf, positions: leaf, rulesVersion: leaf,
   posts: [{ playerId: leaf, amount: leaf, allIn: leaf }],
+  antes: [{ playerId: leaf, amount: leaf, allIn: leaf }],
   showdown: { reveals: [{ playerId: leaf, cards: leaf, handName: leaf }], mucks: leaf },
   pots: [{ potIndex: leaf, amount: leaf, eligible: leaf, winners: [{ playerId: leaf, share: leaf }] }],
   actions: [{
@@ -454,7 +455,8 @@ test('known schema versions pass, unknown ones are unsupported rows; missing mod
   const { lib } = library(store);
   writeJson(statePath(game.dir), { ...base, schemaVersion: 2 });
   assert.equal((await lib.listGames()).games[0].status, 'unfinished');
-  const unsupported = [{ schemaVersion: 3 }, { schemaVersion: '1' }, { config: { ...base.config, mode: 'league' } },
+  // Schema 3 is an ante game (issue 406); 4 stands for a version from the future.
+  const unsupported = [{ schemaVersion: 4 }, { schemaVersion: '1' }, { config: { ...base.config, mode: 'league' } },
     { config: { ...base.config, replayReveal: 'everyone' } }];
   for (const patch of unsupported) {
     writeJson(statePath(game.dir), { ...base, ...patch });
@@ -477,7 +479,8 @@ test('unknown record versions are unsupported, an old record without rules/posit
   const store = makeStore();
   const game = buildGame(store, { hands: 4, seed: 14, replayReveal: 'all' });
   const { lib } = library(store);
-  editHand(game.dir, 1, (r) => { r.rulesVersion = 3; });
+  // Rules 3 is the ante version (issue 406); 4 stands for a version from the future.
+  editHand(game.dir, 1, (r) => { r.rulesVersion = 4; });
   editHand(game.dir, 2, (r) => { r.hintContractVersion = 2; });
   editHand(game.dir, 3, (r) => { r.dealSelectionContractVersion = 2; r.dealSelection = { schemaVersion: 1, algorithmVersion: 'weighted-holes-v1', mode: 'light' }; });
   editHand(game.dir, 4, (r) => { delete r.rulesVersion; delete r.positions; delete r.tableSeats; });
@@ -492,6 +495,28 @@ test('unknown record versions are unsupported, an old record without rules/posit
   assert.equal('positions' in legacy.replay, false);
   assert.equal(page.hands[3].heroPosition, null);
   assert.equal(page.hands[3].heroDealt, true);
+});
+
+test('an ante game (rules v3, state schema 3) replays with its closed ante rows; a damaged row is unsupported', async () => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 4, seed: 5, cash: false, ante: { format: 'bb', bbPercent: 100 }, replayReveal: 'all' });
+  assert.equal(game.state.schemaVersion, 3);
+  const { lib } = library(store);
+  assert.equal((await lib.listGames()).games[0].unavailableCode ?? null, null);
+  const detail = await lib.readHand(game.gameId, 1);
+  assertDetail(detail);
+  assert.equal(detail.replay.rulesVersion, 3);
+  assert.deepEqual(detail.replay.antes, game.records[0].antes);
+  assert.equal(buildReplaySteps(detail.replay).ok, true);
+  // A damaged ante row (an extra key, or antes on a v2 record) is a damaged record; a
+  // rules version from the future is unsupported.
+  editHand(game.dir, 2, (r) => { r.antes[0].cards = ['As', 'Ah']; });
+  editHand(game.dir, 3, (r) => { r.rulesVersion = 2; });
+  editHand(game.dir, 4, (r) => { r.rulesVersion = 4; });
+  const page = await lib.listHands(game.gameId);
+  assert.deepEqual(page.hands.map((h) => [h.available, h.unavailableCode]), [
+    [true, null], [false, 'REPLAY_UNAVAILABLE'], [false, 'REPLAY_UNAVAILABLE'], [false, 'REPLAY_UNSUPPORTED'],
+  ]);
 });
 
 test('latest hand falls back to state.lastHand only on a true ENOENT; nothing else is hidden by it', async () => {

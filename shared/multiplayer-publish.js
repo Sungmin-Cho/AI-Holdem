@@ -89,7 +89,7 @@ function allowKeys(object, allowed) {
 const VIEW_KEYS = new Set([
   'handNo', 'handInProgress', 'level', 'levelEvery', 'blinds', 'street', 'board',
   'pots', 'seats', 'toAct', 'myCards', 'gameOver', 'legal', 'result', 'dealBias',
-  'mode', 'handLimit', 'sessionNet', 'viewer', 'winnerId',
+  'mode', 'handLimit', 'sessionNet', 'viewer', 'winnerId', 'ante',
 ]);
 const SEAT_KEYS = new Set(['playerId', 'name', 'stack', 'out', 'bet', 'folded', 'allIn', 'isButton', 'kind']);
 const POT_KEYS = new Set(['potIndex', 'amount', 'eligible', 'winners']);
@@ -115,6 +115,8 @@ function validateViewShape(view, id) {
     fail('BAD_VIEWS', `view ${id} failed type schema`);
   }
   if (typeof view.result === 'string' && !RESULT.has(view.result)) fail('BAD_VIEWS', 'result');
+  // Rules v3 (issue 406): the table's ante, a positive chip count.
+  if (view.ante !== undefined && !(int(view.ante) && view.ante > 0)) fail('BAD_VIEWS', 'ante');
   if (view.street !== undefined && typeof view.street === 'string' && CARD_RE.test(view.street)) {
     fail('BAD_VIEWS', 'street looks like a card');
   }
@@ -253,7 +255,7 @@ const EVENT_BASE = new Set(['seq', 'visibility', 'type']);
 export const EVENT_SCHEMAS = Object.freeze({
   hand_start: { keys: new Set([...EVENT_BASE, 'handNo', 'level', 'blinds', 'button']), payload: ['handNo', 'level', 'blinds', 'button'] },
   level_up: { keys: new Set([...EVENT_BASE, 'level', 'sb', 'bb']) },
-  blinds_posted: { keys: new Set([...EVENT_BASE, 'sb', 'bb', 'posts']) },
+  blinds_posted: { keys: new Set([...EVENT_BASE, 'sb', 'bb', 'posts', 'antes']) },
   street: { keys: new Set([...EVENT_BASE, 'street', 'board']) },
   showdown: { keys: new Set([...EVENT_BASE, 'reveals', 'mucks']) },
   pot_award: { keys: new Set([...EVENT_BASE, 'potIndex', 'amount', 'winners']) },
@@ -291,6 +293,14 @@ export function validateEventsAgainstEngine(events, engineState) {
       for (const post of event.posts) {
         if (!isPlain(post) || !seatId(post.playerId) || !int(post.amount) || typeof post.allIn !== 'boolean'
           || !allowKeys(post, new Set(['playerId', 'amount', 'allIn']))) fail('BAD_EVENTS', 'post');
+      }
+      // Rules v3: at most one big-blind ante row, the same closed shape as a post.
+      if (event.antes !== undefined) {
+        if (!Array.isArray(event.antes) || event.antes.length > 1) fail('BAD_EVENTS', 'antes');
+        for (const row of event.antes) {
+          if (!isPlain(row) || !seatId(row.playerId) || !int(row.amount) || row.amount <= 0 || typeof row.allIn !== 'boolean'
+            || !allowKeys(row, new Set(['playerId', 'amount', 'allIn']))) fail('BAD_EVENTS', 'ante');
+        }
       }
     } else if (type === 'street') {
       if (!STREET.has(event.street) || !cards(event.board)) fail('BAD_EVENTS', 'street');

@@ -25,6 +25,11 @@ export function replayDecisionSnapshot(model, replay, viewer, index) {
   const currentBet = Number.isSafeInteger(action.currentBet) ? action.currentBet
     : Math.max(0, ...players.map((playerId) => prev.bets[playerId] ?? 0));
   const wager = step.verb === 'raise' || step.verb === 'bet';
+  // A rules v3 ante (issue 406) left the payer's stack but is no live contribution:
+  // it is dead money that every player still in can win, counted once as anteChips.
+  const deal = model.steps.find((row) => row.kind === 'deal');
+  const anteRows = replay.rulesVersion === 3 && Array.isArray(deal?.antes) ? deal.antes : null;
+  const anteOf = (playerId) => (anteRows ?? []).reduce((sum, row) => sum + (row.playerId === playerId ? row.amount : 0), 0);
   return {
     decisionId: recorded?.decisionId ?? `replay-${replay.handNo ?? 0}-${index}`,
     actorId: viewer,
@@ -35,6 +40,7 @@ export function replayDecisionSnapshot(model, replay, viewer, index) {
     holeCards: holes,
     board: prev.board,
     potBefore: Number.isSafeInteger(recorded?.potBefore) ? recorded.potBefore : prev.total,
+    ...(anteRows ? { anteChips: anteRows.reduce((sum, row) => sum + row.amount, 0) } : {}),
     currentBet,
     actorBet,
     toCall: Number.isSafeInteger(recorded?.toCall) ? recorded.toCall : Math.min(Math.max(0, currentBet - actorBet), prev.stacks[viewer]),
@@ -43,7 +49,7 @@ export function replayDecisionSnapshot(model, replay, viewer, index) {
       playerId,
       stack: prev.stacks[playerId],
       bet: prev.bets[playerId] ?? 0,
-      contribution: (start[playerId] ?? 0) - prev.stacks[playerId],
+      contribution: (start[playerId] ?? 0) - prev.stacks[playerId] - anteOf(playerId),
       folded: prev.folded.includes(playerId),
       allIn: prev.allIn.includes(playerId),
       out: false,

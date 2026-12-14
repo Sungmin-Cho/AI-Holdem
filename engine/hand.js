@@ -3,10 +3,11 @@ import { newDeck, shuffle } from './cards.js';
 import { snapshotDecision } from './decision.js';
 import { compareScore, evaluate7 } from './evaluator.js';
 import { positionsOf } from './positions.js';
-import { awardPots, buildPots } from './sidepots.js';
+import { addDeadMoney, awardPots, buildPots } from './sidepots.js';
 import { selectedDeck } from './deal-selection.js';
 import { DEAL_BIAS_MODES, checkDealBiasResume, dealSelectionFields } from '../shared/deal-selection.js';
 import { HOST_ID, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
+import { isWinnerTakeAll, normalizePayouts, placeBusts } from '../shared/payouts.js';
 
 const DEFAULT_BLINDS = [25, 50];
 const BASE_BLINDS = [
@@ -32,6 +33,53 @@ export function blindsForLevel(level, blinds0 = DEFAULT_BLINDS) {
   }
   const [sb0, bb0] = blinds0;
   return [Math.round(sb * (sb0 / 25)), Math.round(bb * (bb0 / 50))];
+}
+
+// Rules v3 (issue 406): a big-blind ante. The ante is a share of the level's big blind,
+// rounded half up, never below one chip, and never reduced as the field shrinks (TDA
+// RP-11). The share is taken in integers: `bb * percent` can pass 2^53 well before the
+// ante does, and a float product would round a .5 the wrong way.
+export function anteForBlind(bb, ante) {
+  if (ante?.format !== 'bb') return 0;
+  return Math.max(1, Number((BigInt(bb) * BigInt(ante.bbPercent) + 50n) / 100n));
+}
+
+function normalizeAnte(ante) {
+  if (ante === undefined || ante === null) return null;
+  if (!ante || typeof ante !== 'object' || Array.isArray(ante)
+    || Object.keys(ante).some((key) => key !== 'format' && key !== 'bbPercent') || ante.format !== 'bb') {
+    throwBadConfig('ante는 { format: "bb", bbPercent } 형식이어야 합니다.');
+  }
+  const bbPercent = ante.bbPercent ?? 100;
+  if (!Number.isInteger(bbPercent) || bbPercent < 10 || bbPercent > 100) {
+    throwBadConfig('ante.bbPercent는 10~100 정수여야 합니다.');
+  }
+  return { format: 'bb', bbPercent };
+}
+
+/** The issue-406 rules of a new game, validated: `{ ante, payouts }`, each null when
+ * the game has none (no ante; winner-take-all, which is not stored). Throws BAD_CONFIG.
+ * engine/game-archive.js initGameDir calls it before it moves the current game away,
+ * and createGame again as the last line. */
+export function tournamentRulesOf({ mode = 'tournament', ante, payouts, seats } = {}) {
+  const anteConfig = normalizeAnte(ante);
+  if (mode === 'cash-training' && (anteConfig || payouts !== undefined)) {
+    throwBadConfig('앤티와 상금 구조는 tournament 전용입니다.');
+  }
+  // A new tournament validates its payout structure but stores it only when it pays more
+  // than one place: no config.payouts reads as winner-take-all, as for older games.
+  let payoutsRecord = null;
+  if (mode === 'tournament') {
+    let normalized;
+    try {
+      normalized = normalizePayouts(payouts ?? 'winner-take-all', { seats });
+    } catch (error) {
+      if (error.code !== 'PAYOUTS_INVALID') throw error;
+      throwBadConfig(error.message);
+    }
+    if (!isWinnerTakeAll(normalized)) payoutsRecord = normalized;
+  }
+  return { ante: anteConfig, payouts: payoutsRecord };
 }
 
 function emptyStats() {
@@ -76,6 +124,8 @@ export function createGame({
   hostName,
   button,
   seatOrder,
+  ante,
+  payouts,
 } = {}) {
   const resolvedMode = mode ?? 'tournament';
   const timed = levelMinutes != null;
@@ -129,6 +179,12 @@ export function createGame({
   if (K >= 1 && ((dealBias ?? 'off') !== 'off' || hints === 'on')) {
     throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.');
   }
+  // Every chip on the table must stay a safe integer: pots, the ICM and the summaries
+  // add stacks up (a new game only; resume never calls createGame).
+  if (!Number.isSafeInteger(startStack) || startStack < 1 || !Number.isSafeInteger(startStack * totalSeats)) {
+    throwBadConfig('시작 스택 합계는 안전 정수여야 합니다.');
+  }
+  const { ante: anteConfig, payouts: payoutsRecord } = tournamentRulesOf({ mode: resolvedMode, ante, payouts, seats: totalSeats });
 
   const resolvedHostName = hostName ?? (K >= 1 ? '호스트' : '나');
   const seats = [{
@@ -208,9 +264,13 @@ export function createGame({
     if (startStackBb != null) config.startStackBb = startStackBb;
     if (handLimit != null) config.handLimit = handLimit;
   }
+  if (anteConfig) config.ante = anteConfig;
+  if (payoutsRecord) config.payouts = payoutsRecord;
 
   return {
-    schemaVersion: K >= 1 ? 2 : 1,
+    // An ante game is schema 3 so that readers from before rules v3, which accept only
+    // 1 and 2, refuse it instead of misreading its pots (issue 406 roll-forward boundary).
+    schemaVersion: anteConfig || payoutsRecord ? 3 : (K >= 1 ? 2 : 1),
     stateVersion: 0,
     config,
     sessionToken: randomBytes(16).toString('hex'),
@@ -225,6 +285,8 @@ export function createGame({
     gameOver: false,
     result: null,
     bustedPlayerIds: [],
+    // Every new tournament records placements; older games and cash games have no key.
+    ...(resolvedMode === 'tournament' ? { placements: [] } : {}),
     ...(resolvedMode === 'cash-training'
       ? { sessionNet: Object.fromEntries(seats.map((seat) => [seat.playerId, 0])) }
       : {}),
@@ -352,6 +414,21 @@ export function startHand(state, options = {}) {
 
   post(sbIdx, sb);
   post(bbIdx, bb);
+  // Blinds first, then the big blind pays the ante from what is left (TDA 2024 RP-11).
+  // The ante is dead money: it stays out of contribs and bets, so calls, raises and
+  // the uncalled return see only live chips.
+  const anteRules = next.config.ante?.format === 'bb';
+  const antes = [];
+  if (anteRules) {
+    const seat = next.seats[bbIdx];
+    const paid = Math.min(seat.stack, anteForBlind(bb, next.config.ante));
+    if (paid > 0) {
+      seat.stack -= paid;
+      const wentAllIn = seat.stack === 0;
+      if (wentAllIn) allIn.push(seat.playerId);
+      antes.push({ playerId: seat.playerId, amount: paid, allIn: wentAllIn });
+    }
+  }
 
   const dealBias = checkDealBiasResume(state.config);
   if(options.deck && dealBias !== 'off') throwBadConfig('편향 딜은 명시적 테스트 덱과 함께 사용할 수 없습니다.');
@@ -384,7 +461,7 @@ export function startHand(state, options = {}) {
     acted: [],
     // Rules v2: TDA cumulative short all-in reopening, the lone player left to act
     // only matches what others can still win, and all-in showdowns are tabled.
-    rulesVersion: 2,
+    rulesVersion: anteRules ? 3 : 2,
     actedAt: {},
     preflopActed: [],
     actions: [],
@@ -393,6 +470,7 @@ export function startHand(state, options = {}) {
       dealSelection:{schemaVersion:1,algorithmVersion:'weighted-holes-v1',mode:dealBias}} : {}),
     ...(state.config.hintContractVersion === 1 ? { hintContractVersion: 1, hintExposures: {} } : {}),
     posts,
+    ...(anteRules ? { antes } : {}),
     startStacks,
     vpipped: [],
     pfrd: [],
@@ -412,7 +490,7 @@ export function startHand(state, options = {}) {
   if (next.level !== previousLevel) {
     emit(events, 'public', 'level_up', { level: next.level, sb, bb });
   }
-  emit(events, 'public', 'blinds_posted', { sb, bb, posts });
+  emit(events, 'public', 'blinds_posted', { sb, bb, posts, ...(anteRules ? { antes: antes.map((row) => ({ ...row })) } : {}) });
   for (const seatIdx of dealOrder) {
     const pid = next.seats[seatIdx].playerId;
     emit(events, `actor:${pid}`, 'deal_hole', { playerId: pid, cards: [...holes[pid]] });
@@ -429,9 +507,13 @@ function throwIllegal(message) {
   throw error;
 }
 
+function deadChips(hand) {
+  return (hand.antes ?? []).reduce((sum, row) => sum + row.amount, 0);
+}
+
 function potTotal(hand) {
   if (!hand) return 0;
-  return Object.values(hand.contribs).reduce((sum, chips) => sum + chips, 0);
+  return Object.values(hand.contribs).reduce((sum, chips) => sum + chips, 0) + deadChips(hand);
 }
 
 function inPotPids(hand) {
@@ -657,7 +739,7 @@ function finishHand(state, events) {
   const uncalledReturns = returnUncalled(state);
   if (contested) runout(state, events);
 
-  const pots = buildPots(new Map(Object.entries(hand.contribs)), new Set(hand.folded));
+  const pots = addDeadMoney(buildPots(new Map(Object.entries(hand.contribs)), new Set(hand.folded)), deadChips(hand), inPot);
   const evals = {};
   const scores = new Map();
   if (contested) {
@@ -738,7 +820,8 @@ function finishHand(state, events) {
     posts: structuredClone(hand.posts ?? []),
     uncalledReturns,
     positions: positionsOf(state),
-    ...(hand.rulesVersion >= 2 ? { rulesVersion: 2, allInRevealed, tableSeats: state.seats.map((seat) => seat.playerId) } : {}),
+    ...(hand.rulesVersion >= 2 ? { rulesVersion: hand.rulesVersion, allInRevealed, tableSeats: state.seats.map((seat) => seat.playerId) } : {}),
+    ...(hand.rulesVersion === 3 ? { antes: structuredClone(hand.antes) } : {}),
   };
 
   if (isCashTraining(state)) {
@@ -769,6 +852,7 @@ function finishHand(state, events) {
     }
 
     const live = state.seats.filter((seat) => !seat.out && seat.stack > 0);
+    if (Array.isArray(state.placements)) recordPlacements(state, hand, bustedPlayerIds, live);
     const liveHumans = live.filter((seat) => isHumanSeat(seat));
     if (liveHumans.length === 0) {
       state.gameOver = true;
@@ -794,6 +878,19 @@ function finishHand(state, events) {
 
   state.phase = 'idle';
   state.hand = null;
+}
+
+// Placements (issue 406): the rule lives in shared/payouts.js (placeBusts) so the replay
+// and the push/fold module rank busts the same way.
+function recordPlacements(state, hand, bustedPlayerIds, live) {
+  const startOf = (pid) => hand.startStacks[pid] ?? 0;
+  const rows = placeBusts({
+    busted: bustedPlayerIds.map((playerId) => ({ playerId, startStack: startOf(playerId) })),
+    survivors: live.map((seat) => ({ playerId: seat.playerId, startStack: startOf(seat.playerId) })),
+  });
+  for (const row of rows) {
+    state.placements.push({ playerId: row.playerId, place: row.place, placeTo: row.placeTo, handNo: state.handNo, startStack: row.startStack });
+  }
 }
 
 function afterAction(state, events) {

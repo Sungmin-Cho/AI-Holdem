@@ -1,0 +1,335 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { newDeck } from '../engine/cards.js';
+import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
+import { redactRecord, turnSummary, viewFor } from '../engine/views.js';
+import { replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
+import { validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
+import { validateEventsAgainstEngine, validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
+import { buildReplaySteps } from '../server/public/replay-model.js';
+import { replayDecisionSnapshot } from '../server/public/replay-facts.js';
+import { buildHandResult, captureHandPrior } from '../server/public/hand-result.js';
+import { decisionAid } from '../server/public/decision-aid.js';
+import { chipFacts, winnablePotAfterCall } from '../shared/decision-facts.js';
+import { normalizeHand } from '../export/hand-normalizer.js';
+import { renderPokerStars } from '../export/pokerstars.js';
+import { validateCanonicalHand } from '../export/contracts.js';
+import { replayDecisionRows } from '../training/solver/from-replay.js';
+import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_REFERENCE_SOURCE } from '../shared/reference.js';
+import { projectHint } from '../shared/hint-contract.js';
+import { buildPreActionHint } from '../training/pre-action-hint.js';
+import { evaluatePreflopReferenceV3 } from '../training/preflop-reference-v3.js';
+import { evaluatePreflopReference, resolvePreflopReference } from '../training/preflop-reference.js';
+import { evaluateDecision } from '../training/decision-evaluator.js';
+import { loadReferenceDataset } from '../tools/preflop-dataset.js';
+
+// Issue 406: every reader of a hand record, and every chart grader, against rules v3
+// (big-blind ante) hands and multi-place payout games.
+const ANTE = { format: 'bb', bbPercent: 100 };
+const sum = (values) => values.reduce((a, b) => a + b, 0);
+
+// Four seats [user, p1, p2, p3]; button index 0 moves to p1 at startHand, so p2 posts
+// the small blind, p3 the big blind and the ante, and the user acts first preflop.
+function start4(stacks, { ante = ANTE, deck, ...rest } = {}) {
+  const game = createGame({ aiCount: 3, button: 0, ...(ante ? { ante } : {}), ...rest });
+  game.seats.forEach((seat, i) => { seat.stack = stacks[i]; });
+  return startHand(game, deck ? { deck } : {});
+}
+
+// Applies [playerId, action, amount] rows, each by the player whose turn it is.
+function play(state, script, events = []) {
+  let current = state;
+  for (const [playerId, action, amount] of script) {
+    assert.equal(legalFor(current).toAct, playerId, `turn of ${playerId}`);
+    const next = applyAction(current, playerId, action, amount);
+    events.push(...next.events);
+    current = next.state;
+  }
+  return current;
+}
+
+// Everyone calls or checks until the hand is over.
+function passive(state) {
+  let current = state;
+  while (!legalFor(current).handOver) {
+    const legal = legalFor(current);
+    current = applyAction(current, legal.toAct, legal.canCheck ? 'check' : 'call').state;
+  }
+  return current;
+}
+
+const walk = (stacks, options) => play(start4(stacks, options).state, [['user', 'fold'], ['p1', 'fold'], ['p2', 'fold']]).lastHand;
+
+function verifiedReplay(record) {
+  const replay = replayRecord(record, { reveal: 'all' });
+  const model = buildReplaySteps(replay);
+  assert.equal(model.ok, true, `${model.reason} at ${model.at}`);
+  for (const playerId of Object.keys(record.startStacks)) assert.equal(model.steps.at(-1).stacks[playerId], record.endStacks[playerId]);
+  const chips = sum(Object.values(record.startStacks));
+  for (const step of model.steps) {
+    assert.equal(sum(Object.values(step.stacks)) + (step.kind === 'result' ? 0 : step.total), chips, `step ${step.index} ${step.kind}`);
+  }
+  return { replay, model };
+}
+
+test('R1: a v3 record is read with its closed ante rows; extra keys, unknown versions and v2 antes are refused', () => {
+  const record = walk([5000, 5000, 5000, 5000]);
+  assert.deepEqual(rulesOfRecord(record), { rulesVersion: 3, antes: [{ playerId: 'p3', amount: 50, allIn: false }] });
+  const replay = replayRecord(record, { reveal: 'all' });
+  assert.equal(replay.rulesVersion, 3);
+  assert.deepEqual(replay.antes, [{ playerId: 'p3', amount: 50, allIn: false }]);
+  validatePrivateRecord(record, 'v3');
+  const redacted = redactRecord(record, 'user');
+  assert.equal(redacted.rulesVersion, 3);
+  assert.deepEqual(redacted.antes, [{ playerId: 'p3', amount: 50, allIn: false }]);
+
+  const withCards = structuredClone(record);
+  withCards.antes[0].cards = ['As', 'Ah'];
+  const future = { ...structuredClone(record), rulesVersion: 4 };
+  const v2WithAntes = { ...structuredClone(record), rulesVersion: 2 };
+  const twoRows = structuredClone(record);
+  twoRows.antes.push({ playerId: 'user', amount: 50, allIn: false });
+  for (const bad of [withCards, future, v2WithAntes, twoRows]) {
+    assert.throws(() => replayRecord(bad, { reveal: 'all' }), { code: 'REPLAY_RECORD_INVALID' });
+    assert.throws(() => validatePrivateRecord(bad, 'bad'), { code: 'PRIVATE_LITERAL_INVALID' });
+    assert.throws(() => redactRecord(bad, 'user'));
+  }
+  // A v2 record without antes and a legacy record without a version still read.
+  const v2 = walk([5000, 5000, 5000, 5000], { ante: null });
+  assert.deepEqual(rulesOfRecord(v2), { rulesVersion: 2 });
+  const { rulesVersion, ...legacy } = v2;
+  assert.equal(rulesOfRecord(legacy).rulesVersion, undefined);
+});
+
+test('R2: the replay model rebuilds walks, ante all-ins and short big blinds; a changed ante fails the check', () => {
+  const cases = [
+    walk([5000, 5000, 5000, 5000]),
+    // BB 80: blind 50, then a 30-chip ante that puts it all in.
+    passive(start4([5000, 5000, 5000, 80]).state).lastHand,
+    // BB 30: the blind takes everything, no ante row.
+    passive(start4([5000, 5000, 5000, 30]).state).lastHand,
+    passive(start4([5000, 5000, 5000, 5000]).state).lastHand,
+  ];
+  assert.deepEqual(cases[1].antes, [{ playerId: 'p3', amount: 30, allIn: true }]);
+  assert.deepEqual(cases[2].antes, []);
+  for (const record of cases) {
+    const { replay, model } = verifiedReplay(record);
+    const deal = model.steps.find((step) => step.kind === 'deal');
+    assert.deepEqual(deal.antes, record.antes.map(({ playerId, amount }) => ({ playerId, amount })));
+    assert.equal(deal.total, sum(record.posts.map((post) => post.amount)) + sum(record.antes.map((row) => row.amount)));
+    if (record.antes.length) {
+      const changed = structuredClone(replay);
+      changed.antes[0].amount -= 1;
+      changed.antes[0].allIn = false;
+      assert.equal(buildReplaySteps(changed).ok, false);
+      const dropped = structuredClone(replay);
+      dropped.antes = [];
+      assert.equal(buildReplaySteps(dropped).ok, false);
+    }
+    const future = { ...structuredClone(replay), rulesVersion: 4 };
+    assert.equal(buildReplaySteps(future).reason, 'rules');
+    const noAntes = structuredClone(replay);
+    delete noAntes.antes;
+    assert.equal(buildReplaySteps(noAntes).reason, 'ante');
+  }
+  // A v2 replay may not carry antes.
+  const v2 = replayRecord(walk([5000, 5000, 5000, 5000], { ante: null }), { reveal: 'all' });
+  assert.equal(buildReplaySteps(v2).ok, true);
+  assert.equal(buildReplaySteps({ ...v2, antes: [] }).reason, 'ante');
+});
+
+test('R3/R7: heads-up 25/50 with a 50 ante: the small blind needs 16.7%, in the engine snapshot and the replay facts alike', () => {
+  const game = createGame({ aiCount: 1, button: 1, ante: ANTE });
+  game.seats.forEach((seat, i) => { seat.stack = [5000, 100][i]; });
+  const started = startHand(game).state;
+  assert.equal(legalFor(started).toAct, 'user');
+  assert.equal(legalFor(started).callAmount, 25);
+  const end = passive(started);
+  const record = end.lastHand;
+  assert.deepEqual(record.antes, [{ playerId: 'p1', amount: 50, allIn: true }]);
+  const snap = record.decisions.find((decision) => decision.actorId === 'user');
+  assert.equal(snap.anteChips, 50);
+  assert.equal(snap.potBefore, 125);
+  assert.equal(winnablePotAfterCall(snap), 150);
+  assert.equal(chipFacts(snap).requiredEquity, 16.7);
+  const { replay, model } = verifiedReplay(record);
+  const index = model.steps.findIndex((step) => step.kind === 'action' && step.actor === 'user');
+  const rebuilt = replayDecisionSnapshot(model, replay, 'user', index);
+  assert.equal(rebuilt.anteChips, 50);
+  assert.equal(rebuilt.publicSeats.find((seat) => seat.playerId === 'p1').contribution, 50);
+  assert.equal(chipFacts(rebuilt).requiredEquity, 16.7);
+});
+
+test('R7: snapshots carry anteChips (even 0) in v3 hands and paidPlaces in multi-place payout games only', () => {
+  const ante = start4([5000, 5000, 5000, 5000]).state;
+  const utg = play(ante, [['user', 'call']]).hand.decisions[0];
+  assert.equal(utg.anteChips, 50);
+  assert.equal(utg.potBefore, 125);
+  assert.equal(Object.hasOwn(utg, 'paidPlaces'), false);
+  assert.equal(winnablePotAfterCall(utg), 175);
+  const short = play(start4([5000, 5000, 5000, 30]).state, [['user', 'call']]).hand.decisions[0];
+  assert.equal(short.anteChips, 0);
+  const paid = play(start4([5000, 5000, 5000, 5000], { ante: null, payouts: 'sng-50-30-20' }).state, [['user', 'call']]).hand.decisions[0];
+  assert.equal(paid.paidPlaces, 3);
+  assert.equal(Object.hasOwn(paid, 'anteChips'), false);
+  const plain = play(start4([5000, 5000, 5000, 5000], { ante: null }).state, [['user', 'call']]).hand.decisions[0];
+  assert.equal(Object.hasOwn(plain, 'anteChips'), false);
+  assert.equal(Object.hasOwn(plain, 'paidPlaces'), false);
+});
+
+test('R4: the solver lab refuses every decision of an ante hand with its own reason', () => {
+  const record = passive(start4([5000, 5000, 5000, 5000]).state).lastHand;
+  const rows = [...replayDecisionRows(replayRecord(record, { reveal: 'all' }), () => null)];
+  assert.ok(rows.length > 0);
+  for (const row of rows) assert.deepEqual([row.eligible, row.reason], [false, 'ante']);
+  const plain = passive(start4([5000, 5000, 5000, 5000], { ante: null }).state).lastHand;
+  const plainRows = [...replayDecisionRows(replayRecord(plain, { reveal: 'all' }), () => null)];
+  assert.ok(plainRows.length > 0);
+  for (const row of plainRows) assert.notEqual(row.reason, 'ante');
+});
+
+test('R5: the hand history prints the ante first and marks all-in on the payment that empties the stack', () => {
+  const expectations = [
+    // [big blind stack, posting lines in order]
+    [100, ['p3: posts the ante 50', 'p2: posts small blind 25', 'p3: posts big blind 50 and is all-in']],
+    [80, ['p3: posts the ante 30', 'p2: posts small blind 25', 'p3: posts big blind 50 and is all-in']],
+    [30, ['p2: posts small blind 25', 'p3: posts big blind 30 and is all-in']],
+    [5000, ['p3: posts the ante 50', 'p2: posts small blind 25', 'p3: posts big blind 50']],
+  ];
+  for (const [stack, lines] of expectations) {
+    const record = walk([5000, 5000, 5000, stack]);
+    const canonical = normalizeHand(record);
+    assert.deepEqual(validateCanonicalHand(canonical), { exportStatus: 'ok' });
+    const { text } = renderPokerStars({ hands: [canonical] });
+    assert.deepEqual(text.split('\n').filter((line) => line.includes(' posts ')), lines, `stack ${stack}`);
+    assert.ok(text.includes(`Total pot ${sum(record.pots.map((pot) => pot.amount))} |`));
+  }
+  const plain = renderPokerStars({ hands: [normalizeHand(walk([5000, 5000, 5000, 5000], { ante: null }))] }).text;
+  assert.equal(plain.includes('ante'), false);
+  for (const damage of [(r) => { r.rulesVersion = 4; }, (r) => { r.antes[0].cards = ['As', 'Ah']; }]) {
+    const record = structuredClone(walk([5000, 5000, 5000, 5000]));
+    damage(record);
+    assert.equal(validateCanonicalHand(normalizeHand(record)).exportStatus, 'unsupported');
+  }
+});
+
+test('R6: the relay accepts ante views and postings and binds state schema 3 to the tournament rules', () => {
+  const opened = start4([5000, 5000, 5000, 5000]);
+  const state = opened.state;
+  const players = [{ playerId: 'user', kind: 'human' }];
+  validateViewsAgainstEngine({ user: viewFor(state, 'user') }, { players, engineState: state });
+  assert.throws(() => validateViewsAgainstEngine({ user: { ...viewFor(state, 'user'), ante: 0 } }, { players, engineState: state }), { code: 'BAD_VIEWS' });
+  const events = opened.events.filter((event) => event.visibility === 'public');
+  validateEventsAgainstEngine(events, state);
+  for (const damage of [(row) => { row.cards = ['As', 'Ah']; }, (row) => { row.amount = 0; }]) {
+    const changed = structuredClone(events);
+    damage(changed.find((event) => event.type === 'blinds_posted').antes[0]);
+    assert.throws(() => validateEventsAgainstEngine(changed, state), { code: 'BAD_EVENTS' });
+  }
+  validatePrivateEngineState(state);
+  const paid = start4([5000, 5000, 5000, 5000], { ante: null, payouts: 'sng-50-30-20' }).state;
+  const plain = start4([5000, 5000, 5000, 5000], { ante: null }).state;
+  assert.deepEqual([state.schemaVersion, paid.schemaVersion, plain.schemaVersion], [3, 3, 1]);
+  validatePrivateEngineState(paid);
+  validatePrivateEngineState(plain);
+  for (const bad of [{ ...state, schemaVersion: 2 }, { ...paid, schemaVersion: 1 }, { ...plain, schemaVersion: 3 }]) {
+    assert.throws(() => validatePrivateEngineState(bad), { code: 'PRIVATE_LITERAL_INVALID' });
+  }
+});
+
+test('R8: the result card nets a big blind walk at +25 and a short big blind from what it really paid', () => {
+  // button index 1 moves to p2: p3 posts the small blind and the user the big blind.
+  for (const [stack, net] of [[5000, 25], [80, 25]]) {
+    const game = createGame({ aiCount: 3, button: 1, ante: ANTE });
+    game.seats.forEach((seat, i) => { seat.stack = [stack, 5000, 5000, 5000][i]; });
+    const opened = startHand(game);
+    const log = [...opened.events];
+    const prior = captureHandPrior(null, { view: viewFor(opened.state, 'user'), log, viewer: 'user' });
+    assert.equal(prior.handStartStack, stack);
+    const end = play(opened.state, [['p1', 'fold'], ['p2', 'fold'], ['p3', 'fold']], log);
+    const result = buildHandResult({ log, view: viewFor(end, 'user'), viewer: 'user', prior });
+    assert.equal(result.myNet, net);
+    assert.equal(end.seats[0].stack - stack, net);
+  }
+});
+
+test('R10: the live decision aid and the facts give no single price when an earlier all-in leaves two pots', () => {
+  // Three seats, the user on the button. The big blind is all in preflop - through its
+  // ante, or (the old case) through its blind alone - and the small blind bets the flop.
+  for (const [ante, bbStack] of [[ANTE, 100], [null, 50]]) {
+    const game = createGame({ aiCount: 2, button: 2, ...(ante ? { ante } : {}) });
+    game.seats.forEach((seat, i) => { seat.stack = [5000, 5000, bbStack][i]; });
+    let state = startHand(game).state;
+    state = play(state, [['user', 'call'], ['p1', 'call']]);
+    assert.equal(state.hand.street, 'flop');
+    state = play(state, [['p1', 'raise', 50]]);
+    assert.equal(legalFor(state).toAct, 'user');
+    // The LLM player's text aid: v3 names the split, v2 keeps its old single price.
+    const summary = turnSummary(state, 'user');
+    assert.equal(summary.includes('팟이 나뉨(필요 승률 생략)'), Boolean(ante), summary);
+    assert.equal(/필요 승률 \d+%/.test(summary), !ante, summary);
+    const aid = decisionAid(viewFor(state, 'user'), 'user');
+    const need = aid.items.find((item) => item.key === 'need');
+    assert.equal(need.value, '팟이 나뉨(팟별 판단)', JSON.stringify(ante));
+    assert.equal(aid.items.some((item) => item.key === 'odds'), false);
+    const snap = play(state, [['user', 'call']]).hand?.decisions?.at(-1) ?? null;
+    const facts = chipFacts(snap ?? play(state, [['user', 'call']]).lastHand.decisions.at(-1));
+    assert.equal(facts.multiPot, true);
+    assert.equal(facts.requiredEquity, null);
+  }
+});
+
+test('S1: every chart grader refuses ante and multi-place payout decisions and keeps the rest', () => {
+  assert.equal(tournamentScopeReason({ anteChips: 0 }), 'ANTE_UNSUPPORTED');
+  assert.equal(tournamentScopeReason({ paidPlaces: 3 }), 'PAYOUTS_UNSUPPORTED');
+  assert.equal(tournamentScopeReason({ paidPlaces: 1 }), null);
+  assert.equal(tournamentScopeReason({}), null);
+  for (const code of ['ANTE_UNSUPPORTED', 'PAYOUTS_UNSUPPORTED']) assert.notEqual(formatReferenceReason(code, code), code);
+
+  // v3, from a real cash decision (supported) with each marker added.
+  const v3 = loadReferenceDataset(V3_REFERENCE_SOURCE);
+  const cash = createGame({ aiCount: 5, mode: 'cash-training', startStackBb: 100, handLimit: 10, levelEvery: null });
+  cash.button = 5;
+  let opened = startHand(cash).state;
+  // The user is on the button: the seats before fold to it.
+  while (legalFor(opened).toAct !== 'user') opened = applyAction(opened, legalFor(opened).toAct, 'fold').state;
+  const open = applyAction(opened, 'user', 'raise', 125).state.hand.decisions.at(-1);
+  const graded = evaluatePreflopReferenceV3(open, v3, { gameEpoch: 'a'.repeat(64) });
+  assert.equal(graded.status, 'supported');
+  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED']]) {
+    const out = evaluatePreflopReferenceV3({ ...open, ...marker }, v3, { gameEpoch: 'a'.repeat(64) });
+    assert.deepEqual([out.status, out.code, out.grade, out.coverage], ['unsupported', code, null, null], code);
+    const hint = buildPreActionHint({ ...open, ...marker }, v3, { gameEpoch: 'a'.repeat(64), stateVersion: 3 });
+    assert.deepEqual([hint.status, hint.code], ['unsupported', code]);
+  }
+  assert.equal(buildPreActionHint(open, v3, { gameEpoch: 'a'.repeat(64), stateVersion: 3 }).status, 'supported');
+
+  // v2: the resolver itself refuses (a hint calls it directly).
+  const v2 = loadReferenceDataset(V2_REFERENCE_SOURCE);
+  const corpus = JSON.parse(fs.readFileSync(new URL('./fixtures/reference-coverage/decisions.json', import.meta.url), 'utf8'));
+  const supported = corpus.find((snapshot) => evaluatePreflopReference(snapshot, v2).status === 'supported');
+  assert.ok(supported);
+  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED']]) {
+    const snapshot = { ...structuredClone(supported), ...marker };
+    assert.equal(resolvePreflopReference(snapshot, v2).code, code);
+    const out = evaluatePreflopReference(snapshot, v2);
+    assert.deepEqual([out.status, out.code, out.grade], ['unsupported', code, null]);
+    // S3: the v2 pre-action hint goes through the same resolver, and the hint contract
+    // knows the code.
+    const hint = buildPreActionHint(snapshot, v2, { gameEpoch: 'a'.repeat(64), stateVersion: 7 });
+    assert.deepEqual([hint.status, hint.code], ['unsupported', code]);
+    assert.deepEqual(projectHint(hint), hint);
+  }
+
+  // v1: the legacy grader.
+  const seats = ['user', 'p1', 'p2', 'p3', 'p4', 'p5'].map((playerId) => ({ playerId, out: false, folded: false, allIn: false, stack: 10000, bet: 0, contribution: 0 }));
+  const snap = { schemaVersion: 1, decisionId: 'd-1-preflop-0', street: 'preflop', position: 'BTN', holeCards: ['Ah', 'Ad'], blinds: [50, 100],
+    effectiveStack: 10000, publicSeats: seats, priorActions: [], chosenAction: { action: 'raise', amount: 250 }, forced: false };
+  const strategy = { status: 'supported', actions: [{ action: 'raise', sizeBb: 2.5, frequency: 1, evBb: null }], source: { id: 'local-preflop-baseline', version: '1.0.0' } };
+  assert.equal(evaluateDecision(snap, strategy, { gameEpoch: 'e' }).grade, 'preferred');
+  for (const [marker, code] of [[{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 2 }, 'PAYOUTS_UNSUPPORTED']]) {
+    const out = evaluateDecision({ ...snap, ...marker }, strategy, { gameEpoch: 'e' });
+    assert.deepEqual([out.status, out.code, out.grade], ['unsupported', code, null]);
+  }
+});
