@@ -49,7 +49,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `shared/free-text.js` | 사유·메모 정규화(`normalizeFreeText`). 코드포인트·바이트 상한. import 없음. |
 | `shared/seat-roles.js` | 호스트 id `'user'`, 참가자 `h1..hK`, `isHumanSeat`/`humanIdsOf`/`seatLabel`. 서버는 `publish-contract.js` 재수출만 쓴다. |
 | `shared/reserved-names.js` | 좌석 예약어(`나` 등). 엔진 페르소나와 참가 이름이 공유한다. |
-| `shared/hand-replay.js` | 완료 핸드 복기 투영(`replayRecord`). 엔진 CLI와 서버가 같은 함수를 부른다. 기록의 규칙 버전 판독(`rulesOfRecord`: 허용 목록 v2·v3, v3의 닫힌 `antes` 행)도 여기 하나다. |
+| `shared/hand-replay.js` | 완료 핸드 복기 투영(`replayRecord`). 엔진 CLI와 서버가 같은 함수를 부른다. 기록의 규칙 버전 판독(`rulesOfRecord`: 버전 없는 옛 기록과 v2·v3만 받고, v3는 닫힌 `antes` 행을 요구)도 여기 하나다. |
 | `shared/payouts.js` | 토너먼트 상금 구조(만분율 프리셋·사용자 목록 정규화 `normalizePayouts`, 승자 독식 기본)와 탈락 순위 배정(`placeBusts`). |
 | `shared/icm.js` | Malmuth-Harville ICM 기대 상금(부분집합 DP). 스택 합·상금 합은 안전 정수 안이어야 한다. |
 | `tools/room-manager.js` | 로비 룸 상태(`open/locked/closed/error`), 참가 코드·토큰 세대, `lockForStart`/`bind`/`unlock`/`release`. |
@@ -233,7 +233,7 @@ Schema 1~5 derived profile을 `show` 등으로 읽어 schema 6으로 재구축�
 `rulesVersion`은 그 핸드가 따른 **규칙 집합의 id**다(형식 번호가 아니다). v2는 블라인드만, v3는 v2에 BB 앤티를 더한 규칙이다. `config.ante {format:'bb', bbPercent}`가 있는 게임의 핸드만 v3이고, 그 밖의 핸드(옛 게임, 앤티 없는 토너먼트, cash)는 v2 그대로다.
 
 - **앤티는 죽은 돈이다.** 순서는 SB → BB → BB가 남은 스택에서 앤티(`max(1, round(BB×bbPercent/100))`, 정수 반올림). 기록은 `hand.antes = [{playerId, amount, allIn}]`(행 최대 하나, 블라인드가 스택을 다 쓰면 빈 배열)이고, `contribs`·`bets`·`currentBet`은 살아 있는 칩만 센다. `potTotal`·`potBefore`·`pots[0]`에는 앤티가 들어 있다 — 앤티를 낸 좌석이 올인이어도 앤티는 모든 좌석이 다툴 수 있는 첫 팟에만 들어간다.
-- **읽는 자리는 허용 목록이다.** 기록·복기·내보내기·relay 검사·솔버 접두사는 `rulesOfRecord`로 v2·v3만 받고, v3는 `antes` 배열을, v2는 `antes`가 없음을 요구한다. 모르는 버전은 고치지 않고 "지원하지 않음"이다.
+- **읽는 자리는 허용 목록이다.** 기록·복기·내보내기·relay 검사는 `rulesOfRecord`로 버전 없는 옛 기록과 v2·v3만 받고, v3는 `antes` 배열을, 그 밖은 `antes`가 없음을 요구한다. 모르는 버전은 고치지 않고 "지원하지 않음"이다. 솔버 연구실은 그렇게 걸러진 복기 DTO를 받아 v3를 사유 `ante`로, 버전 없는 기록을 `legacy`로 거절한다.
 - **state schema 3**은 앤티 또는 승자 독식이 아닌 상금이 있는 게임이다(`validatePrivateEngineState`가 둘을 묶는다). 상금만 있는 게임의 핸드는 v2이지만 state는 3이다 — 옛 학습 서비스가 그 게임을 칩 기준으로 채점하지 못하게 하려는 것이다.
 - **순위**: 새 토너먼트는 `state.placements`에 탈락 순서대로 순위를 남긴다(같은 핸드에서 둘 이상 탈락하면 시작 스택이 큰 쪽이 위, 같으면 공동 순위). 옛 게임 재개에는 이 키가 생기지 않는다.
 - **채점 제외**: 결정 스냅샷의 `anteChips`(v3 핸드면 0이어도 있음)·`paidPlaces`(2 이상)를 보고 기준표 v1·v2·v3 채점기·사전 힌트·플레이 리포트 대조가 `ANTE_UNSUPPORTED`·`PAYOUTS_UNSUPPORTED`로 뺀다(`tournamentScopeReason` 하나). 솔버 연구실은 v3 핸드를 사유 `ante`로 거절한다. 기준표·정책·솔버는 앤티와 상금 구조를 모델링하지 않는다.
