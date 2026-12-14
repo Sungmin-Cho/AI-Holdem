@@ -10320,7 +10320,12 @@ async function attachStudyBeforeCommit(storeDir, lockHandle) {
 }
 
 export async function prepareGameSession(args, { resolver, loopOptions = {}, onReserve } = {}) {
-  if (!args.resume) assertNewGameRules(args);
+  // Issue 406: the settings are read from a copy taken before the first await, so a caller
+  // that reuses its object or its payout list cannot change what was checked. A store game
+  // is initialized here and is checked here; a game directory is initialized by bootstrap,
+  // which checks the settings it is given (they may arrive only there).
+  args = { ...args, ...(Array.isArray(args.payouts) ? { payouts: [...args.payouts] } : {}) };
+  if (!args.resume && args.storeDir !== undefined) assertNewGameRules(args);
   if (!args.resume && args.opponentRuntime === 'jev' && args.ai !== 0) await (loopOptions.jevPreflight ?? preflightJev)();
   loopOptions = { ...loopOptions, pace:args.pace ?? loopOptions.pace,
     ...((args.resultHoldSec ?? loopOptions.resultHoldSec) !== undefined ? { resultHoldSec: args.resultHoldSec ?? loopOptions.resultHoldSec } : {}),

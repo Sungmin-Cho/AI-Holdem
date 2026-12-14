@@ -46,6 +46,12 @@ test('C2/C8: the lobby setup takes the three keys only for tournaments and check
   assert.equal(t({ totalSeats: 9, participants, hostName: 'Host', payouts: 'mtt-ft-9' }).aiCount, 6);
   const args = setupToArgs({ mode: 'tournament', ante: 'bb', anteBbPercent: 25, payouts: [6000, 4000] }, '/store');
   assert.deepEqual([args.ante, args.anteBbPercent, args.payouts], ['bb', 25, [6000, 4000]]);
+  // An ante game's small blind is at most half its big blind; other games keep any
+  // ordered pair.
+  assert.equal(setupField(() => t({ ante: 'bb', blinds: '30/50' })), 'INVALID_SETUP:blinds');
+  assert.equal(setupField(() => t({ ante: 'bb', blinds: '50/50' })), 'INVALID_SETUP:blinds');
+  assert.equal(t({ ante: 'bb', blinds: '25/50' }).blinds, '25/50');
+  assert.equal(t({ blinds: '30/50' }).blinds, '30/50');
   // Both ends of the share are choices the lobby offers.
   for (const percent of [10, 100]) assert.equal(t({ ante: 'bb', anteBbPercent: percent }).anteBbPercent, percent);
   // A setup keeps its own payout list: the caller's array changing later changes nothing.
@@ -137,10 +143,15 @@ test('C4: the game loop parses, forwards and checks the options before it starts
     [{ ai: 1, payouts: [6000, [4000]] }, 'payouts'], [{ ai: 1, payouts: [6000, '4000'] }, 'payouts'],
     // A digit string longer than a safe integer reads as Infinity or an unsafe number.
     [{ ai: 2, ante: 'bb', blinds: `25/${'9'.repeat(309)}` }, 'blinds'], [{ ai: 2, ante: 'bb', levelEvery: '9'.repeat(309) }, 'levelEvery'],
-    [{ ai: 2, levelEvery: '9'.repeat(30) }, 'levelEvery'], [{ ai: 2, blinds: `${'9'.repeat(17)}/${'9'.repeat(18)}` }, 'blinds']]) {
+    [{ ai: 2, levelEvery: '9'.repeat(30) }, 'levelEvery'], [{ ai: 2, blinds: `${'9'.repeat(17)}/${'9'.repeat(18)}` }, 'blinds'],
+    // A zero blind, and an ante game whose small blind is more than half its big blind.
+    [{ ai: 2, blinds: '25/0' }, 'blinds'], [{ ai: 2, ante: 'bb', blinds: '200/50' }, 'blinds'], [{ ai: 2, ante: 'bb', blinds: '50/50' }, 'blinds'],
+    [{ ai: 2, ante: 'bb', blinds: '26/50' }, 'blinds']]) {
     assert.equal(field(setup), `USAGE:${want}`, JSON.stringify(setup));
   }
   assert.equal(field({ ai: 2, payouts: [6000, 4000] }), 'ok');
+  assert.equal(field({ ai: 2, ante: 'bb', blinds: '25/50' }), 'ok');
+  assert.equal(field({ ai: 2, blinds: '30/50' }), 'ok');
   assert.equal(field({ ai: 2, payouts: '6000,4000' }), 'ok');
   assert.equal(field({ ai: 1, mode: 'cash-training', stackBb: 1.5 }), 'USAGE:stack');
   assert.equal(field({ ai: 1, mode: 'tournament', payouts: [6000, 4000], stack: 1 }), 'ok');
@@ -217,7 +228,11 @@ test('C6: initGameDir itself refuses an unsafe chip total before it archives any
       { aiCount: 2, ante: { format: 'bb' }, startStackBb: 40 }, { aiCount: 2, startStackBb: 40 },
       { aiCount: 2, ante: { format: 'bb' }, blinds0: [25, 0] }, { aiCount: 2, blinds0: [25, Infinity] },
       { aiCount: 2, blinds0: [25] }, { aiCount: 2, blinds0: [25, 50, 100] }, { aiCount: 2, blinds0: 50 },
-      { aiCount: 2, levelEvery: 1e30 }]) {
+      { aiCount: 2, levelEvery: 1e30 }, { aiCount: 2, blinds0: [25, 50.5] },
+      // An ante game's small blind is at most half its big blind.
+      { aiCount: 2, ante: { format: 'bb' }, blinds0: [200, 50] }, { aiCount: 2, ante: { format: 'bb' }, blinds0: [50, 50] },
+      // The AI count is checked before the persona draw that needs it.
+      { aiCount: -1 }, { aiCount: 2.5 }]) {
       assert.throws(() => initGameDir(dir, { ...flags, force: true }), { code: 'BAD_CONFIG' }, JSON.stringify(flags));
       assert.deepEqual(tree(dir), files);
       assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), before);
@@ -317,7 +332,8 @@ test('C11: a direct bootstrap with options it cannot forward is refused before i
     { ai: 2, force: true, ante: 'bb', anteBbPercent: null }, { ai: '8', force: true, stack: 1100000000000000 },
     { ai: 1, force: true, payouts: [[6000, 4000]] }, { ai: 1, force: true, payouts: [6000, [4000]] },
     // A number init would read as Infinity.
-    { ai: 2, force: true, ante: 'bb', levelEvery: '9'.repeat(309) }, { ai: 2, force: true, ante: 'bb', blinds: `25/${'9'.repeat(309)}` }]) {
+    { ai: 2, force: true, ante: 'bb', levelEvery: '9'.repeat(309) }, { ai: 2, force: true, ante: 'bb', blinds: `25/${'9'.repeat(309)}` },
+    { ai: 2, force: true, blinds: '25/0' }, { ai: 2, force: true, ante: 'bb', blinds: '200/50' }]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-direct-'));
     const engineCalls = [];
     const loop = createGameLoop({ gameDir: root, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {
@@ -412,4 +428,22 @@ test('C12: a replacement accepted before the roster check existed leaves the rec
   assert.deepEqual([second.receipt(abortBody.requestId).status, second.receipt(abortBody.requestId).error], ['failed', 'INVALID_SETUP']);
   assert.equal(second.snapshot().gameId, reservation.gameId);
   assert.deepEqual(fs.readFileSync(path.join(prepared.sessionDir, 'state.json')), stateBefore);
+});
+
+test('C13: the store launcher starts the settings it checked, whatever its caller does with the object meanwhile', { timeout: process.platform === 'win32' ? 120000 : 30000 }, async (t) => {
+  const { prepareGameSession } = await import('../tools/game-loop.js');
+  const { resolveCurrentSession } = await import('../engine/session-catalog.js');
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-store-'));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const args = { storeDir: store, ai: 2, port: 0, opponentRuntime: 'policy', ante: 'bb', anteBbPercent: 50, payouts: [5000, 3000, 2000] };
+  const preparing = prepareGameSession(args, { resolver: async () => ({ player: null, upper: null, notices: [] }) });
+  // The caller reuses its object and its list while the launcher waits.
+  args.ante = 'off';
+  delete args.anteBbPercent;
+  args.payouts.splice(0, 3, 10000);
+  const { loop } = await preparing;
+  t.after(() => loop.requestStop().catch(() => {}));
+  const state = JSON.parse(fs.readFileSync(path.join(resolveCurrentSession(store).sessionDir, 'state.json'), 'utf8'));
+  assert.deepEqual(state.config.ante, { format: 'bb', bbPercent: 50 });
+  assert.deepEqual(state.config.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
 });

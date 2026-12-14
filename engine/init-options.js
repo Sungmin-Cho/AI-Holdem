@@ -80,6 +80,8 @@ export function resolveInitOptions(flags, { aiCount, participants } = {}) {
     }
   }
   const blinds0 = flags.blinds != null ? parseBlindsFlag(flags.blinds) : [25, 50];
+  // An ante game's blinds stay ordered at every level (createGame says why).
+  if (ante !== undefined && blinds0[0] * 2 > blinds0[1]) usage('앤티 게임의 --blinds는 SB가 BB의 절반 이하여야 합니다.', '--blinds');
   let startStack;
   let startStackBb;
   let levelEvery;

@@ -235,6 +235,11 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
     damage(changed.find((event) => event.type === 'blinds_posted').antes[0]);
     assert.throws(() => validateEventsAgainstEngine(changed, state), { code: 'BAD_EVENTS' });
   }
+  // A big blind whose blind took its whole stack posts no ante row: the event's empty
+  // list matches the hand's.
+  const blindOnly = start4([5000, 5000, 5000, 50]);
+  assert.deepEqual(blindOnly.state.hand.antes, []);
+  validateEventsAgainstEngine(blindOnly.events.filter((event) => event.visibility === 'public'), blindOnly.state);
   // The rows are the hand's own: an ante hand's event carries them, a v2 hand's none.
   const dropped = structuredClone(events);
   delete dropped.find((event) => event.type === 'blinds_posted').antes;
@@ -252,6 +257,18 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
     (hand) => { hand.rulesVersion = 2; delete hand.antes; }]) {
     const changed = structuredClone(state);
     damage(changed.hand);
+    assert.throws(() => validatePrivateEngineState(changed), { code: 'PRIVATE_LITERAL_INVALID' });
+  }
+  // The blind rows are bound to the hand's seats and level: an 80-chip big blind's 50 + 30
+  // moved to 40 + 40 keeps the total but is not the level's blind, and swapped rows are
+  // not the button's seats. The engine refuses both before the first action.
+  const shortLive = start4([5000, 5000, 5000, 80]).state;
+  validatePrivateEngineState(shortLive);
+  for (const damage of [(hand) => { hand.posts[1].amount = 40; hand.antes[0] = { playerId: 'p3', amount: 40, allIn: true }; },
+    (hand) => { hand.posts.reverse(); }, (hand) => { hand.posts[0].allIn = true; }]) {
+    const changed = structuredClone(shortLive);
+    damage(changed.hand);
+    assert.throws(() => legalFor(changed), { code: 'STATE_INVALID' });
     assert.throws(() => validatePrivateEngineState(changed), { code: 'PRIVATE_LITERAL_INVALID' });
   }
   const paid = start4([5000, 5000, 5000, 5000], { ante: null, payouts: 'sng-50-30-20' }).state;
@@ -305,6 +322,22 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   odd.antes[0].amount = 51;
   assert.equal(buildReplaySteps(odd).reason, 'ante');
   assert.equal(buildReplaySteps(replayRecord(walk([5000, 5000, 5000, 251], { blinds0: [100, 200] }), { reveal: 'all' })).ok, true);
+  // The smallest share: 10% of a 50 big blind is a full ante of 5.
+  const tenth = walk([5000, 5000, 5000, 5000], { ante: { format: 'bb', bbPercent: 10 } });
+  assert.deepEqual(rulesOfRecord(tenth).antes, [{ playerId: 'p3', amount: 5, allIn: false }]);
+  assert.equal(buildReplaySteps(replayRecord(tenth, { reveal: 'all' })).ok, true);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(tenth)), { exportStatus: 'ok' });
+  // The blind rows are the positions' seats posting the level's blinds.
+  const shortReplay = replayRecord(walk([5000, 5000, 5000, 80]), { reveal: 'all' });
+  for (const [label, damage] of [
+    ['a big blind post below the level', (r) => { r.posts[1].amount = 40; r.antes[0].amount = 40; }],
+    ['the blind rows swapped', (r) => { r.posts.reverse(); r.antes[0].playerId = r.posts[1].playerId; }],
+    ['another position', (r) => { r.positions[r.posts[1].playerId] = 'UTG'; }],
+  ]) {
+    const bad = structuredClone(shortReplay);
+    damage(bad);
+    assert.equal(buildReplaySteps(bad).reason, 'ante', label);
+  }
   assert.equal(buildReplaySteps(replayRecord(walk([5000, 5000, 5000, 50]), { reveal: 'all' })).ok, true);
   assert.equal(buildReplaySteps(replayRecord(walk([5000, 5000, 5000, 80]), { reveal: 'all' })).ok, true);
 
@@ -365,6 +398,19 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   canonical200.antes[0].amount = 51;
   canonical200.pots[0].amount -= 149;
   assert.equal(validateCanonicalHand(canonical200).exportStatus, 'unsupported');
+  // The exporter's own check on balanced hands: one ante row at most, and the blind rows
+  // are the button's seats posting the level's blinds.
+  for (const [label, damage] of [
+    ['two rows that add up', (hand) => { hand.antes = [{ playerId: 'p3', amount: 25, allIn: false }, { playerId: 'p3', amount: 25, allIn: false }]; }],
+    ['a big blind post below the level', (hand) => { hand.posts[1].amount = 40; hand.antes[0].amount = 40; }],
+    ['the blind rows swapped', (hand) => { hand.posts.reverse(); hand.antes[0].playerId = hand.posts[1].playerId; }],
+    ['another button', (hand) => { hand.button = 'p3'; }],
+  ]) {
+    const canonical = normalizeHand(label === 'two rows that add up' ? walk([5000, 5000, 5000, 5000]) : walk([5000, 5000, 5000, 80]));
+    assert.deepEqual(validateCanonicalHand(structuredClone(canonical)), { exportStatus: 'ok' }, label);
+    damage(canonical);
+    assert.equal(validateCanonicalHand(canonical).exportStatus, 'unsupported', label);
+  }
 });
 
 test('R12: every shared reader binds the ante row to the big blind and what its blind left', () => {
@@ -372,6 +418,10 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
   const full = walk([5000, 5000, 5000, 5000]);
   const short = walk([5000, 5000, 5000, 80]);
   const blindAllIn = walk([5000, 5000, 5000, 50]);
+  // Heads-up at 25/50 with a 10% ante: the button (button index 0 moves to p1) posts the
+  // small blind, the user the big blind and the ante of 5.
+  const headsUp = play(startHand(createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 10 } })).state, [['p1', 'fold']]).lastHand;
+  assert.deepEqual(rulesOfRecord(headsUp).antes, [{ playerId: 'user', amount: 5, allIn: false }]);
   // At 100/200: a full ante of 200, and 51 paid all in from a stack of 251.
   const walk200 = walk([5000, 5000, 5000, 5000], { blinds0: [100, 200] });
   const short200 = walk([5000, 5000, 5000, 251], { blinds0: [100, 200] });
@@ -411,6 +461,13 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
     // smallest is 5, and at 200 every one is even. The pots move with it.
     ['a full ante below the smallest share', full, (r) => { r.antes[0].amount = 1; potOf(r).amount -= 49; }],
     ['an odd full ante at a big blind of 200', walk200, (r) => { r.antes[0].amount = 51; potOf(r).amount -= 149; }],
+    // The blind rows are the record's blinds: the short big blind's 50 + 30 moved to 40 + 40
+    // balances but is not the level's blind; swapped rows with the ante moved to the new
+    // second row balance too but are not the positions' blinds.
+    ['a big blind post below the level', short, (r) => { r.posts[1].amount = 40; r.antes[0].amount = 40; }],
+    ['the blind rows swapped, the ante moved', headsUp, (r) => { r.posts.reverse(); r.antes[0].playerId = r.posts[1].playerId; }],
+    ['a small blind all-in mark', full, (r) => { r.posts[0].allIn = true; }],
+    ['no positions', full, (r) => { delete r.positions; }],
   ];
   for (const [label, base, damage] of cases) {
     const bad = structuredClone(base);
@@ -420,7 +477,7 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
     assert.throws(() => validatePrivateRecord(bad, label), { code: 'PRIVATE_LITERAL_INVALID' }, label);
     assert.throws(() => redactRecord(bad, 'user'), undefined, label);
   }
-  for (const good of [full, short, blindAllIn, raised, walk200, short200]) {
+  for (const good of [full, short, blindAllIn, raised, walk200, short200, headsUp]) {
     validatePrivateRecord(good, 'good');
     assert.deepEqual(redactRecord(good, 'user').antes, rulesOfRecord(good).antes);
   }
@@ -656,7 +713,9 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
   const corpus = JSON.parse(fs.readFileSync(new URL('./fixtures/reference-coverage/decisions.json', import.meta.url), 'utf8'));
   const supported = corpus.find((snapshot) => evaluatePreflopReference(snapshot, v2).status === 'supported');
   assert.ok(supported);
-  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED']]) {
+  // Two and nine paid places are both ends of a multi-place structure.
+  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED'],
+    [{ paidPlaces: 2 }, 'PAYOUTS_UNSUPPORTED'], [{ paidPlaces: 9 }, 'PAYOUTS_UNSUPPORTED']]) {
     const snapshot = { ...structuredClone(supported), ...marker };
     assert.equal(resolvePreflopReference(snapshot, v2).code, code);
     const out = evaluatePreflopReference(snapshot, v2);

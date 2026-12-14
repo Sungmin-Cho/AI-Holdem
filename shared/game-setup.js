@@ -199,6 +199,11 @@ export function normalizeSetup(input = {}) {
 // The engine checks them again when it creates the game.
 function tournamentRules(value) {
   if (value.ante !== undefined && value.ante !== "off" && value.ante !== "bb") throw setupError("ante");
+  // An ante game's small blind is at most half its big blind (the engine says why).
+  if (value.ante === "bb") {
+    const [sb, bb] = value.blinds.split("/").map(Number);
+    if (sb * 2 > bb) throw setupError("blinds");
+  }
   if (value.anteBbPercent !== undefined) {
     if (value.ante !== "bb" || !Number.isInteger(value.anteBbPercent)
       || value.anteBbPercent < 10 || value.anteBbPercent > 100) throw setupError("anteBbPercent");

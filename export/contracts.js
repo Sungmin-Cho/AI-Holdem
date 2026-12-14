@@ -18,6 +18,14 @@ function isPlainObject(value) {
 // Hands of other rules are exported as before.
 function anteHandMismatch(hand) {
   const start = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, seat.stack]));
+  // At most one row (the big blind's), and the two blind rows are the seats the button
+  // names among the seats dealt in, each posting the level's blind or its whole stack.
+  if (hand.antes.length > 1) return 'more than one ante row';
+  const blindSeats = blindSeatsOfHand(hand);
+  if (!blindSeats || hand.posts.length !== 2 || hand.posts.some((post, index) => post?.playerId !== blindSeats[index]
+    || post.amount !== Math.min(start[post.playerId], hand.blinds[index]) || post.allIn !== (post.amount === start[post.playerId]))) {
+    return 'blind rows are not the hand\'s blinds';
+  }
   const blind = hand.posts[1];
   for (const row of hand.antes) {
     const left = (start[row.playerId] ?? 0) - (blind?.amount ?? 0);
@@ -48,6 +56,18 @@ function anteHandMismatch(hand) {
   for (const pot of hand.pots ?? []) funded += pot.amount;
   for (const amount of Object.values(hand.uncalledReturns)) funded += amount;
   return paid === funded ? null : 'ante hand payments do not match its pots';
+}
+
+// The small and big blind seats: in table order among the seats dealt in, the seat after
+// the button and the next (heads-up the button posts the small blind).
+function blindSeatsOfHand(hand) {
+  if (!Array.isArray(hand.tableSeats)) return null;
+  const dealt = new Set(hand.seats.map((seat) => seat.playerId));
+  const order = hand.tableSeats.filter((playerId) => dealt.has(playerId));
+  const button = order.indexOf(hand.button);
+  if (button < 0 || order.length < 2) return null;
+  const small = order.length === 2 ? button : (button + 1) % order.length;
+  return [order[small], order[(small + 1) % order.length]];
 }
 
 export function validateCanonicalHand(hand) {

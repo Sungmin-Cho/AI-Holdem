@@ -207,6 +207,10 @@ export function createGame({
     throwBadConfig('시작 스택 합계는 안전 정수여야 합니다.');
   }
   const { ante: anteConfig, payouts: payoutsRecord } = tournamentRulesOf({ mode: resolvedMode, ante, payouts, seats: totalSeats });
+  // An ante game's small blind is at most half its big blind, so the two stay ordered at
+  // every level: a small blind over the big blind lets a raise go below the poster's own
+  // bet, which no ante record can pay (issue 406).
+  if (anteConfig && blindPair[0] * 2 > blindPair[1]) throwBadConfig('앤티 게임의 small blind는 big blind의 절반 이하여야 합니다.', 'blinds');
 
   const resolvedHostName = hostName ?? (K >= 1 ? '호스트' : '나');
   const seats = [{
@@ -970,6 +974,21 @@ export function assertLiveHandRules(state) {
   if (!anteGame || ante?.format !== 'bb' || !Number.isInteger(ante.bbPercent) || ante.bbPercent < 10 || ante.bbPercent > 100
     || !Array.isArray(hand.posts) || hand.posts.length !== 2 || !Array.isArray(hand.antes)) {
     refuse('an ante hand needs the ante game, its two blinds and its ante rows');
+  }
+  // The two blind rows are this hand's blind seats (from the button, among the seats dealt
+  // in; heads-up the button posts the small blind), each posting the level's blind or its
+  // whole starting stack when that is less. The ante below is then the level's.
+  const dealt = state.seats.flatMap((seat, index) => (Object.hasOwn(hand.startStacks ?? {}, seat.playerId) ? [index] : []));
+  const at = dealt.indexOf(state.button);
+  const small = dealt.length === 2 ? at : (at + 1) % dealt.length;
+  const blindIndexes = [dealt[small], dealt[(small + 1) % dealt.length]];
+  const levelBlinds = blindsForLevel(state.level, state.config.blinds0);
+  if (at < 0 || dealt.length < 2 || hand.posts.some((post, i) => {
+    const playerId = state.seats[blindIndexes[i]].playerId;
+    const start = hand.startStacks[playerId];
+    return post?.playerId !== playerId || post.amount !== Math.min(start, levelBlinds[i]) || post.allIn !== (post.amount === start);
+  })) {
+    refuse('the blinds are not this hand\'s');
   }
   const blind = hand.posts[1];
   const start = hand.startStacks?.[blind?.playerId];

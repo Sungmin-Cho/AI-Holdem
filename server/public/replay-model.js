@@ -15,6 +15,17 @@ function fullAnteAttainable(bigBlind, amount) {
   return false;
 }
 
+function blindRowsMatch(replay, posts) {
+  const blinds = replay.blinds;
+  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) return false;
+  const position = (row) => replay.positions?.[row?.playerId];
+  if (!['SB', 'BTN/SB'].includes(position(posts[0])) || position(posts[1]) !== 'BB') return false;
+  return posts.every((row, index) => {
+    const start = replay.startStacks?.[row.playerId];
+    return Number.isSafeInteger(start) && row.amount === Math.min(start, blinds[index]) && row.allIn === (row.amount === start);
+  });
+}
+
 const STREET_BOARD = Object.freeze({ preflop: 0, flop: 3, turn: 4, river: 5 });
 const STREET_OF_LENGTH = Object.freeze({ 3: 'flop', 4: 'turn', 5: 'river' });
 const NEXT_STREET = Object.freeze({ preflop: 'flop', flop: 'turn', turn: 'river' });
@@ -112,6 +123,9 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   // the whole big blind).
   const antes = rulesV3 ? replay.antes : [];
   if (rulesV3 && (posts.length !== 2 || (antes.length === 0 && stacks[posts[1].playerId] !== 0))) return fail('ante');
+  // The blind rows are the small and big blind seats the positions name, each posting the
+  // level's blind or the whole starting stack when that is less (shared/hand-replay.js).
+  if (rulesV3 && !blindRowsMatch(replay, posts)) return fail('ante');
   for (const row of antes) {
     // The closed row the engine writes, paid by the big blind (the last post).
     if (!row || typeof row !== 'object' || Object.keys(row).length !== 3 || typeof row.allIn !== 'boolean'

@@ -46,7 +46,7 @@ test('invalid payout structures are refused with PAYOUTS_INVALID', () => {
   const cases = [
     ['unknown-preset', 9], ['custom', 9], ['', 9], [[], 3], [[5000, 4000], 3], [[5000, 5001], 3], [[4000, 6000], 3],
     [[10000, 0], 3], [[5000, 5000.5], 3], [[-1, 10001], 3], [['5000', '5000'], 3], [[2500, 2500, 2500, 2500], 3],
-    ['sng-50-30-20', 2], ['mtt-ft-9', 8], [{ presetId: 'sng-50-30-20', shares: [6000, 4000] }, 3],
+    ['sng-50-30-20', 2], ['mtt-ft-9', 8], ['sng-50-30-20', 3.5], [[6000, 4000], 2.5], [{ presetId: 'sng-50-30-20', shares: [6000, 4000] }, 3],
     // Each rule alone: ordered whole shares that add up to more than the scale, and
     // ordered shares that add up to it but are not whole.
     [[6000, 5000], 3], [[6000.5, 3999.5], 3],
@@ -77,7 +77,7 @@ test('a place takes its share; a shared place takes the average of the places it
   assert.equal(prizeForPlace(payouts, 2, 3), 2500);
   assert.equal(prizeForPlace(payouts, 3, 4), 1000);
   assert.equal(prizeForPlace(payouts, 5, 6), 0);
-  for (const [place, placeTo] of [[0, 0], [2, 1], [1.5, 2], [1, 10]]) {
+  for (const [place, placeTo] of [[0, 0], [2, 1], [1.5, 2], [1, 10], [1, 1.5]]) {
     assert.throws(() => prizeForPlace(payouts, place, placeTo), invalid);
   }
   // The ninth place is a place: a final table pays it, alone or shared with the eighth.
@@ -93,6 +93,7 @@ test('the players still in play compete for the first places', () => {
   assert.deepEqual(remainingPrizes(payouts, 1), [5000]);
   assert.throws(() => remainingPrizes(payouts, 0), invalid);
   assert.throws(() => remainingPrizes(payouts, 10), invalid);
+  assert.throws(() => remainingPrizes(payouts, 2.5), invalid);
   // Nine players at a final table still compete for all nine prizes.
   assert.deepEqual(remainingPrizes(normalizePayouts('mtt-ft-9', { seats: 9 }), 9), [2800, 1850, 1350, 1050, 850, 700, 580, 450, 370]);
 });

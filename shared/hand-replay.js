@@ -97,6 +97,21 @@ export function fullAnteAttainable(bigBlind, amount) {
   return false;
 }
 
+// Issue 406: an ante record's two blind rows are the small and big blind seats its
+// positions name, each posting the level's blind, or the whole starting stack when that is
+// less (all in). The ante is checked against that big blind, so its row is bound too.
+const SMALL_BLIND_POSITIONS = new Set(['SB', 'BTN/SB']);
+function blindRowsOfRecord(record) {
+  const blinds = record.blinds;
+  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) return false;
+  const [small, big] = record.posts;
+  if (!SMALL_BLIND_POSITIONS.has(record.positions?.[small?.playerId]) || record.positions?.[big?.playerId] !== 'BB') return false;
+  return [small, big].every((row, index) => {
+    const start = record.startStacks?.[row.playerId];
+    return Number.isSafeInteger(start) && row.amount === Math.min(start, blinds[index]) && row.allIn === (row.amount === start);
+  });
+}
+
 // The rules version a record was played under: absent (legacy), 2, or 3 with its
 // ante rows. Any other value is refused rather than read as an older version. `live`
 // is the caller's word that this is the engine's hand in play (no pots yet): its rows
@@ -119,6 +134,8 @@ export function rulesOfRecord(record, { live = false } = {}) {
     const start = record.startStacks?.[blind?.playerId];
     const left = Number.isSafeInteger(start) && Number.isSafeInteger(blind?.amount) ? start - blind.amount : Number.NaN;
     if (!(left >= 0)) throw replayError('an ante hand records its two blinds and the big blind\'s starting stack');
+    // A hand in play is bound to its level by the engine (assertLiveHandRules).
+    if (!live && !blindRowsOfRecord(record)) throw replayError('the blind rows are not the record\'s blinds');
     const row = antes[0];
     // No ante is more than the big blind (10–100% of it): a row means the blind left
     // chips, so its post was the whole big blind.
