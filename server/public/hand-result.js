@@ -231,18 +231,38 @@ export function handResultFrame({result, hold, log, view, now=Date.now(), reduce
 // What `viewer` paid as the ante in this posting, or null when the posting cannot say. An
 // ante game's view names its ante: the posting then lists the big blind's one ante row -
 // the full ante, or less and all in - or no row when its blind took the whole stack. A
-// game without an ante posts no ante rows.
+// game without an ante posts no ante rows. Before any action the ante is the one chip
+// count in the view's pots that no seat's bet holds, so the row must say exactly that.
 function antePaidBy(posting, view, viewer) {
   if (!Object.hasOwn(view,'ante')) return Object.hasOwn(posting,'antes') ? null : 0;
   const rows = posting.antes;
   const blind = Array.isArray(posting.posts) && posting.posts.length === 2 ? posting.posts[1] : null;
-  if (!Array.isArray(rows) || rows.length > 1 || !blind || typeof blind.playerId !== 'string') return null;
-  if (rows.length === 0) return blind.allIn === true ? 0 : null;
+  if (!Array.isArray(rows) || rows.length > 1 || !blind || typeof blind.playerId !== 'string'
+    || typeof blind.allIn !== 'boolean') return null;
+  const dead = deadChips(view);
+  if (dead === null) return null;
+  if (rows.length === 0) return blind.allIn && dead === 0 ? 0 : null;
   const row = rows[0];
-  if (!row || typeof row !== 'object' || Object.keys(row).length !== 3 || row.playerId !== blind.playerId
-    || typeof row.allIn !== 'boolean' || !Number.isSafeInteger(row.amount) || row.amount <= 0
+  if (blind.allIn || !row || typeof row !== 'object' || Object.keys(row).length !== 3 || row.playerId !== blind.playerId
+    || typeof row.allIn !== 'boolean' || !Number.isSafeInteger(row.amount) || row.amount <= 0 || row.amount !== dead
     || (row.allIn ? row.amount > view.ante : row.amount !== view.ante)) return null;
   return row.playerId === viewer ? row.amount : 0;
+}
+
+// The chips in the view's pots beyond its seats' bets, or null when the view cannot say.
+function deadChips(view) {
+  if (!Array.isArray(view.pots) || !Array.isArray(view.seats)) return null;
+  let pots = 0;
+  let bets = 0;
+  for (const pot of view.pots) {
+    if (!Number.isSafeInteger(pot?.amount) || pot.amount < 0) return null;
+    pots += pot.amount;
+  }
+  for (const seat of view.seats) {
+    if (!Number.isSafeInteger(seat?.bet) || seat.bet < 0) return null;
+    bets += seat.bet;
+  }
+  return pots >= bets ? pots - bets : null;
 }
 
 export function captureHandPrior(previous, {view, log, viewer}) {

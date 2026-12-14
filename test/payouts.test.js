@@ -28,6 +28,11 @@ test('a preset id, a custom share list or a stored record normalizes to one shap
   assert.deepEqual(normalizePayouts([5000, 5000], { seats: 2 }), { presetId: 'custom', shares: [5000, 5000] });
   assert.deepEqual(normalizePayouts({ presetId: 'custom', shares: [7000, 3000] }, { seats: 2 }), { presetId: 'custom', shares: [7000, 3000] });
   assert.deepEqual(normalizePayouts({ presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] }, { seats: 3 }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+  // A list that matches a preset in its length and first share only stays custom; a list
+  // equal to a preset becomes that preset.
+  assert.deepEqual(normalizePayouts([5000, 3500, 1500], { seats: 3 }), { presetId: 'custom', shares: [5000, 3500, 1500] });
+  assert.deepEqual(normalizePayouts({ presetId: 'custom', shares: [5000, 3500, 1500] }, { seats: 3 }), { presetId: 'custom', shares: [5000, 3500, 1500] });
+  assert.deepEqual(normalizePayouts([5000, 3000, 2000], { seats: 3 }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
   // The result never aliases the frozen preset or the caller's array.
   const input = [6000, 4000];
   const out = normalizePayouts(input, { seats: 2 });
@@ -42,6 +47,8 @@ test('invalid payout structures are refused with PAYOUTS_INVALID', () => {
     ['unknown-preset', 9], ['custom', 9], ['', 9], [[], 3], [[5000, 4000], 3], [[5000, 5001], 3], [[4000, 6000], 3],
     [[10000, 0], 3], [[5000, 5000.5], 3], [[-1, 10001], 3], [['5000', '5000'], 3], [[2500, 2500, 2500, 2500], 3],
     ['sng-50-30-20', 2], ['mtt-ft-9', 8], [{ presetId: 'sng-50-30-20', shares: [6000, 4000] }, 3],
+    // A preset's id with shares that agree in length and first place only.
+    [{ presetId: 'sng-50-30-20', shares: [5000, 3500, 1500] }, 3], [{ presetId: 'sng-50-30-20', shares: [5000, 3000, 1500, 500] }, 4],
     [{ presetId: 'custom' }, 3], [{ presetId: 'custom', shares: [10000], extra: 1 }, 3], [{ shares: [10000] }, 3],
     [null, 3], [10000, 3], [[10000], 1], [[10000], 10],
     // A preset id is a string, not an array that holds one; a sparse list has a hole.

@@ -447,8 +447,9 @@ test('R13: the LLM turn summary and both replay perspectives name the ante actua
 
 test('R8: the result card nets a big blind walk at +25 and a short big blind from what it really paid', () => {
   // button index 1 moves to p2: p3 posts the small blind and the user the big blind.
-  // 50: the blind takes the whole stack and no ante row is posted.
-  for (const [stack, net] of [[5000, 25], [80, 25], [50, 25]]) {
+  // 50: the blind takes the whole stack and no ante row is posted; 100: the full ante
+  // takes the rest, all in.
+  for (const [stack, net] of [[5000, 25], [80, 25], [50, 25], [100, 25]]) {
     const game = createGame({ aiCount: 3, button: 1, ante: ANTE });
     game.seats.forEach((seat, i) => { seat.stack = [stack, 5000, 5000, 5000][i]; });
     const opened = startHand(game);
@@ -485,6 +486,34 @@ test('R8: the result card nets a big blind walk at +25 and a short big blind fro
     damage(log);
     assert.equal(captureHandPrior(null, { view, log, viewer: 'user' }), null, label);
   }
+  // A short big blind's all-in ante is bound to the chips its view holds outside the
+  // bets: 29 for the 30 it paid would net the walk at +26. A blind that took the whole
+  // stack posts no row.
+  const shortOf = (stack) => {
+    const game = createGame({ aiCount: 3, button: 1, ante: ANTE });
+    game.seats.forEach((seat, i) => { seat.stack = [stack, 5000, 5000, 5000][i]; });
+    return startHand(game);
+  };
+  const short = shortOf(80);
+  const shortView = viewFor(short.state, 'user');
+  for (const [label, damage] of [
+    ['one chip short', (log) => { posting(log).antes[0].amount = 29; }],
+    ['one chip over', (log) => { posting(log).antes[0].amount = 31; }],
+    ['not all in', (log) => { posting(log).antes[0].allIn = false; }],
+  ]) {
+    const log = structuredClone(short.events);
+    damage(log);
+    assert.equal(captureHandPrior(null, { view: shortView, log, viewer: 'user' }), null, label);
+  }
+  const movedPot = structuredClone(shortView);
+  movedPot.pots[0].amount -= 1;
+  assert.equal(captureHandPrior(null, { view: movedPot, log: [...short.events], viewer: 'user' }), null);
+  const emptied = shortOf(50);
+  const emptiedLog = structuredClone(emptied.events);
+  posting(emptiedLog).antes = [{ playerId: 'user', amount: 1, allIn: true }];
+  const emptiedView = structuredClone(viewFor(emptied.state, 'user'));
+  emptiedView.pots[0].amount += 1;
+  assert.equal(captureHandPrior(null, { view: emptiedView, log: emptiedLog, viewer: 'user' }), null);
   // Another seat's ante is not this viewer's.
   const other = startHand(createGame({ aiCount: 3, button: 0, ante: ANTE }));
   assert.equal(captureHandPrior(null, { view: viewFor(other.state, 'user'), log: [...other.events], viewer: 'user' }).handStartStack, 5000);

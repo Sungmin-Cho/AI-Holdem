@@ -248,6 +248,9 @@ test('ante and payout settings are validated; cash games take neither', () => {
     { aiCount: 2, payouts: [5000, 3000, 1000, 1000] },
     { aiCount: 7, payouts: 'mtt-ft-9' },
     { aiCount: 2, payouts: 'unknown' },
+    // The defaults (a 100% share, winner-take-all) are for omitted values only.
+    { aiCount: 2, ante: { format: 'bb', bbPercent: null } },
+    { aiCount: 2, payouts: null },
   ];
   for (const config of bad) assert.throws(() => createGame(config), (error) => error.code === 'BAD_CONFIG', JSON.stringify(config));
   const ok = createGame({ aiCount: 2, ante: { format: 'bb' }, payouts: [6000, 4000] });

@@ -72,7 +72,9 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.deepEqual(flags.slice(flags.indexOf('--ante')), ['--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '5000,3000,2000']);
   assert.deepEqual(engineInitFlags({ ante: 'off', payouts: 'sng-50-30-20' }), ['--payouts', 'sng-50-30-20']);
   for (const argv of [['--ante-bb-percent', '50'], ['--ante', 'ante'], ['--resume', '--ante', 'bb'], ['--resume', '--payouts', 'sng-50-30-20'],
-    ['--mode', 'cash-training', '--payouts', 'sng-50-30-20'], ['--ante', 'bb', '--ante-bb-percent', '101']]) {
+    ['--mode', 'cash-training', '--payouts', 'sng-50-30-20'], ['--ante', 'bb', '--ante-bb-percent', '101'],
+    // The command line names an ante only as `--ante bb`.
+    ['--ante', 'off'], ['--mode', 'cash-training', '--ante', 'off'], ['--store-dir', '/s', '--ai', '1', '--ante', 'off']]) {
     assert.throws(() => parseGameLoopArgs(argv), { code: 'USAGE' }, argv.join(' '));
   }
   // Without a mode, a tournament-only option keeps the tournament (as --stack does).
@@ -93,7 +95,7 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.equal(field({ ai: 2, mode: 'cash-training', levelMinutes: 2 }), 'USAGE:mode');
   assert.equal(field({ ai: 2, mode: 'cash-training', levelEvery: 4 }), 'USAGE:mode');
   assert.equal(field({ ai: 2, stack: Math.floor(Number.MAX_SAFE_INTEGER / 3) + 1 }), 'USAGE:stack');
-  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: 5 }), 'USAGE:ante');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: 5 }), 'USAGE:anteBbPercent');
   assert.equal(field({ ai: 1, payouts: 'sng-50-30-20' }), 'USAGE:payouts');
   // The values a direct caller passes are checked as the engine CLI reads the flags the
   // launcher writes from them (an unknown mode, an object for the payouts, a fraction).
@@ -115,6 +117,16 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.equal(field({ ai: 0 }), 'USAGE:aiCount');
   assert.equal(field({ ai: 0, participants: [{ playerId: 'h1', name: 'Ann', participantId: 'pa' }] }), 'ok');
   assert.equal(field({ ai: 2, blinds: '50' }), 'USAGE:blinds');
+  // A value whose text would mean another value is refused before it is serialized: a
+  // nested share list, a list naming a preset, a bare number, a list for a single value.
+  for (const [setup, want] of [[{ ai: 1, payouts: [[6000, 4000]] }, 'payouts'], [{ ai: 2, payouts: ['sng-50-30-20'] }, 'payouts'],
+    [{ ai: 1, payouts: 10000 }, 'payouts'], [{ ai: 1, payouts: null }, 'payouts'], [{ ai: 1, stack: [5000] }, 'stack'],
+    [{ ai: [2] }, 'aiCount'], [{ ai: null }, 'aiCount'], [{ ai: 2, mode: ['tournament'] }, 'mode'], [{ ai: 2, blinds: [25, 50] }, 'blinds'],
+    [{ ai: 2, ante: 'bb', anteBbPercent: [50] }, 'anteBbPercent'], [{ ai: 2, levelMinutes: { m: 2 } }, 'levelMinutes']]) {
+    assert.equal(field(setup), `USAGE:${want}`, JSON.stringify(setup));
+  }
+  assert.equal(field({ ai: 2, payouts: [6000, 4000] }), 'ok');
+  assert.equal(field({ ai: 2, payouts: '6000,4000' }), 'ok');
   assert.equal(field({ ai: 1, mode: 'cash-training', stackBb: 1.5 }), 'USAGE:stack');
   assert.equal(field({ ai: 1, mode: 'tournament', payouts: [6000, 4000], stack: 1 }), 'ok');
   assert.equal(field({ ai: 1, payouts: 'winner-take-all', ante: 'off' }), 'ok');
@@ -180,7 +192,12 @@ test('C6: initGameDir itself refuses an unsafe chip total before it archives any
       { aiCount: 1, startStack: 0 }, { aiCount: 1, startStack: -5 },
       { aiCount: 2, mode: 'tour', payouts: 'sng-50-30-20' }, { aiCount: 2, mode: 'tour', ante: { format: 'bb' }, payouts: [6000, 4000] },
       { aiCount: 2, mode: 'tournament', payouts: [6000, 3000, 1000, 0] }, { aiCount: 1, payouts: 'sng-50-30-20' },
-      { aiCount: 2, mode: 'cash-training', payouts: 'sng-50-30-20' }]) {
+      { aiCount: 2, mode: 'cash-training', payouts: 'sng-50-30-20' },
+      // Every setting createGame refuses: a cash-only hand limit or both level clocks in a
+      // tournament, an explicit null share or payout structure.
+      { aiCount: 2, ante: { format: 'bb' }, handLimit: 20 }, { aiCount: 2, handLimit: 20, levelEvery: 8 },
+      { aiCount: 2, levelEvery: 8, levelMinutes: 2 }, { aiCount: 2, levelEvery: 8, ante: { format: 'bb', bbPercent: null } },
+      { aiCount: 2, levelEvery: 8, payouts: null }, { aiCount: 2, mode: 'cash-training', levelEvery: 8 }]) {
       assert.throws(() => initGameDir(dir, { ...flags, force: true }), { code: 'BAD_CONFIG' }, JSON.stringify(flags));
       assert.deepEqual(tree(dir), files);
       assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), before);
@@ -267,7 +284,8 @@ test('C11: a direct bootstrap with options it cannot forward is refused before i
   for (const args of [{ ai: 2, anteBbPercent: 50 }, { ai: 1, force: true, payouts: { presetId: 'custom', shares: [6000, 4000] } },
     { ai: 1, mode: 'tour', payouts: [6000, 4000] }, { ai: 1, stack: 1.5, ante: 'bb' },
     // A null share the engine reads as no number; a count init reads as eight seats.
-    { ai: 2, force: true, ante: 'bb', anteBbPercent: null }, { ai: '8', force: true, stack: 1100000000000000 }]) {
+    { ai: 2, force: true, ante: 'bb', anteBbPercent: null }, { ai: '8', force: true, stack: 1100000000000000 },
+    { ai: 1, force: true, payouts: [[6000, 4000]] }]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-direct-'));
     const engineCalls = [];
     const loop = createGameLoop({ gameDir: root, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {

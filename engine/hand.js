@@ -48,26 +48,26 @@ function normalizeAnte(ante) {
   if (ante === undefined || ante === null) return null;
   if (!ante || typeof ante !== 'object' || Array.isArray(ante)
     || Object.keys(ante).some((key) => key !== 'format' && key !== 'bbPercent') || ante.format !== 'bb') {
-    throwBadConfig('ante는 { format: "bb", bbPercent } 형식이어야 합니다.');
+    throwBadConfig('ante는 { format: "bb", bbPercent } 형식이어야 합니다.', 'ante');
   }
-  const bbPercent = ante.bbPercent ?? 100;
+  // The default share applies to an omitted value only: an explicit null is refused.
+  const bbPercent = ante.bbPercent === undefined ? 100 : ante.bbPercent;
   if (!Number.isInteger(bbPercent) || bbPercent < 10 || bbPercent > 100) {
-    throwBadConfig('ante.bbPercent는 10~100 정수여야 합니다.');
+    throwBadConfig('ante.bbPercent는 10~100 정수여야 합니다.', 'anteBbPercent');
   }
   return { format: 'bb', bbPercent };
 }
 
 /** The issue-406 rules of a new game, validated: `{ ante, payouts }`, each null when
- * the game has none (no ante; winner-take-all, which is not stored). Throws BAD_CONFIG.
- * engine/game-archive.js initGameDir calls it before it moves the current game away,
- * and createGame again as the last line. */
+ * the game has none (no ante; winner-take-all, which is not stored). Throws BAD_CONFIG
+ * with the setting's `field`. createGame calls it; engine/init-options.js calls it while
+ * it reads init's flags. */
 export function tournamentRulesOf({ mode = 'tournament', ante, payouts, seats } = {}) {
-  // An unknown mode is refused here too, so a direct initGameDir call does not skip the
-  // payout check and archive the current game before createGame refuses the mode.
-  if (mode !== 'tournament' && mode !== 'cash-training') throwBadConfig('mode는 tournament 또는 cash-training이어야 합니다.');
+  // An unknown mode is refused rather than read as one without payout rules.
+  if (mode !== 'tournament' && mode !== 'cash-training') throwBadConfig('mode는 tournament 또는 cash-training이어야 합니다.', 'mode');
   const anteConfig = normalizeAnte(ante);
   if (mode === 'cash-training' && (anteConfig || payouts !== undefined)) {
-    throwBadConfig('앤티와 상금 구조는 tournament 전용입니다.');
+    throwBadConfig('앤티와 상금 구조는 tournament 전용입니다.', 'mode');
   }
   // A new tournament validates its payout structure but stores it only when it pays more
   // than one place: no config.payouts reads as winner-take-all, as for older games.
@@ -75,10 +75,11 @@ export function tournamentRulesOf({ mode = 'tournament', ante, payouts, seats } 
   if (mode === 'tournament') {
     let normalized;
     try {
-      normalized = normalizePayouts(payouts ?? 'winner-take-all', { seats });
+      // Winner-take-all is the default of an omitted value only: an explicit null is refused.
+      normalized = normalizePayouts(payouts === undefined ? 'winner-take-all' : payouts, { seats });
     } catch (error) {
       if (error.code !== 'PAYOUTS_INVALID') throw error;
-      throwBadConfig(error.message);
+      throwBadConfig(error.message, 'payouts');
     }
     if (!isWinnerTakeAll(normalized)) payoutsRecord = normalized;
   }
@@ -103,9 +104,12 @@ function emptyStats() {
   };
 }
 
-function throwBadConfig(message) {
+// `field` (issue 406) names the setting a tournament-rules refusal is about, for callers
+// that report it (engine/init-options.js).
+function throwBadConfig(message, field) {
   const error = new Error(message);
   error.code = 'BAD_CONFIG';
+  if (field !== undefined) error.field = field;
   throw error;
 }
 

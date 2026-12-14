@@ -35,18 +35,22 @@ const checkOrCall = (legal) => (legal.canCheck ? ['check'] : ['call']);
 
 test('ante and multi-place payout tournaments stay out of the chart comparison; winner-take-all is compared (issue 406)', () => {
   const open = (legal) => (legal.canCheck ? ['check'] : legal.callAmount === 50 ? ['raise', 125] : ['fold']);
-  const start = (config) => {
+  const start = (config, bigBlindStack = 5000) => {
     const st = createGame({ aiCount: 2, ...config });
     st.button = 2;
     st.seats[1].stack = 600;
+    st.seats[2].stack = bigBlindStack;
     return startHand(st, { deck: fixedDeck() }).state;
   };
-  for (const [config, code, marker] of [[{ ante: { format: 'bb', bbPercent: 100 } }, 'ANTE_UNSUPPORTED', 'anteChips'],
-    [{ payouts: 'sng-50-30-20' }, 'PAYOUTS_UNSUPPORTED', 'paidPlaces']]) {
-    const record = play(start(config), open);
+  // The boundaries too: an ante hand whose big blind took its whole stack with the blind
+  // (no ante paid, marker 0) and a structure that pays two places.
+  for (const [config, code, marker, value, bigBlindStack] of [[{ ante: { format: 'bb', bbPercent: 100 } }, 'ANTE_UNSUPPORTED', 'anteChips', 50],
+    [{ ante: { format: 'bb', bbPercent: 100 } }, 'ANTE_UNSUPPORTED', 'anteChips', 0, 30],
+    [{ payouts: 'sng-50-30-20' }, 'PAYOUTS_UNSUPPORTED', 'paidPlaces', 3], [{ payouts: [7000, 3000] }, 'PAYOUTS_UNSUPPORTED', 'paidPlaces', 2]]) {
+    const record = play(start(config, bigBlindStack), open);
     const hand = handOf(record);
     // The report's own projection keeps the marker the grader reads.
-    assert.equal(Object.hasOwn(hand.decisions.find((d) => d.actorId === 'user'), marker), true);
+    assert.equal(hand.decisions.find((d) => d.actorId === 'user')[marker], value);
     const summary = summarizeGame(meta(), [hand], options);
     assert.deepEqual(summary.preflop.unopened, { n: 1, raise: 1, limp: 0, fold: 0 });
     for (const group of Object.values(summary.reference.groups)) assert.deepEqual([group.n, group.exact, group.missed], [0, 0, 0]);

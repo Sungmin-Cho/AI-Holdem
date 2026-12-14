@@ -726,6 +726,17 @@ export function assertNewGameRules({
   // The launcher writes `--ante bb` for 'bb' and nothing for 'off': any other value would
   // silently start a game without the ante asked for.
   if (ante !== undefined && ante !== 'off' && ante !== 'bb') refuse('ante', '--ante는 off 또는 bb입니다.');
+  // The serialization below turns each value into text. Only a value whose text means the
+  // same thing is read through it: a single value is a string or a number (a list or an
+  // object would be flattened into another value), and a payout list holds whole shares
+  // (a nested list or a list naming a preset would read as another structure).
+  for (const [field, value] of Object.entries({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, anteBbPercent })) {
+    if (value !== undefined && typeof value !== 'string' && typeof value !== 'number') refuse(field === 'ai' ? 'aiCount' : field, `${field} 값의 형식이 올바르지 않습니다.`);
+  }
+  if (payouts !== undefined && typeof payouts !== 'string'
+    && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every((share) => Number.isSafeInteger(share)))) {
+    refuse('payouts', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.');
+  }
   const argv = ['--ai', String(ai), ...engineInitFlags({ stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands, ante, anteBbPercent, payouts })];
   const flags = {};
   for (let i = 0; i < argv.length; i += 2) {
@@ -878,13 +889,15 @@ export function parseGameLoopArgs(argv) {
   if (parsed.hints !== undefined && !['on','off'].includes(parsed.hints)) throw codedError('USAGE','--hints는 on 또는 off입니다.');
   // Issue 406: tournament rules of a new game. Resume keeps the stored config, and the
   // engine (engine/cli.js init) checks the values against the mode and the seat count.
-  if (parsed.ante !== undefined && !['off', 'bb'].includes(parsed.ante)) throw codedError('USAGE', '--ante는 off 또는 bb입니다.');
+  // The command line names an ante only as `--ante bb` (no ante is no flag); 'off' is a
+  // lobby setup value, and on the command line it would read as a cash game's option.
+  if (parsed.ante !== undefined && parsed.ante !== 'bb') throw codedError('USAGE', '--ante는 bb입니다.');
   if (parsed.anteBbPercent !== undefined && parsed.ante !== 'bb') throw codedError('USAGE', '--ante-bb-percent는 --ante bb와 함께 씁니다.');
   if (parsed.anteBbPercent !== undefined && parsed.anteBbPercent > 100) throw codedError('USAGE', '--ante-bb-percent는 10..100 정수입니다.');
   if (parsed.resume && (parsed.ante !== undefined || parsed.anteBbPercent !== undefined || parsed.payouts !== undefined)) {
     throw codedError('USAGE', '--ante·--ante-bb-percent·--payouts는 새 게임에서만 씁니다(재개는 저장된 설정을 씁니다).');
   }
-  if (parsed.mode === 'cash-training' && ((parsed.ante !== undefined && parsed.ante !== 'off') || parsed.payouts !== undefined)) {
+  if (parsed.mode === 'cash-training' && (parsed.ante !== undefined || parsed.payouts !== undefined)) {
     throw codedError('USAGE', 'cash-training은 --ante와 --payouts를 쓰지 않습니다.');
   }
   if (parsed.dealBias !== undefined && !['off','light','strong'].includes(parsed.dealBias)) throw codedError('USAGE','--deal-bias는 off/light/strong입니다.');

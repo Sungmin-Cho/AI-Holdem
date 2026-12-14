@@ -2,7 +2,7 @@ import { validateOpponentRuntime, validateJevConfig, JEV_CONFIG } from '../share
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createGame, tournamentRulesOf } from './hand.js';
+import { createGame } from './hand.js';
 import { generatePersonas } from './personas.js';
 import {
   processStartTime, readOwnedLock, runExclusive, saveState, serverProcessStartTime, validOwnedIdentity, writeJsonAtomic,
@@ -355,19 +355,31 @@ export function initGameDir(gameDir, flags, deps = {}) {
     participants, hostName, ante, payouts,
   } = flags;
   validateOpponentRuntime(opponentRuntime);
-  // The ante and payouts are checked before anything is moved: a bad value must not
-  // archive the current game first (issue 406). createGame checks them again; a call
-  // without either keeps its old order of checks.
-  const seatCount = 1 + (Array.isArray(participants) ? participants.length : 0) + aiCount;
-  if (ante !== undefined || payouts !== undefined) {
-    tournamentRulesOf({ mode: mode ?? 'tournament', ante, payouts, seats: seatCount });
-  }
-  // So is the starting stack that createGame refuses, alone or summed over the seats
-  // (issue 406).
-  if (startStack !== undefined && (!Number.isSafeInteger(startStack) || startStack < 1
-    || !Number.isSafeInteger(startStack * seatCount))) {
-    throwCoded('BAD_CONFIG', '시작 스택은 양의 정수이고 합계는 안전 정수여야 합니다.');
-  }
+  const participantList = Array.isArray(participants) ? participants : [];
+  const resolvedHostName = hostName ?? (participantList.length ? '호스트' : '나');
+  const gameConfig = {
+    aiCount,
+    startStack,
+    blinds0,
+    levelEvery,
+    ...(levelMinutes != null ? { levelMinutes } : {}),
+    mode,
+    startStackBb,
+    handLimit,
+    showdownPolicy,
+    replayReveal,
+    hints,
+    dealBias,
+    participants: participantList.length ? participantList : undefined,
+    hostName: resolvedHostName,
+    ...(ante !== undefined ? { ante } : {}),
+    ...(payouts !== undefined ? { payouts } : {}),
+  };
+  // Issue 406: every setting createGame refuses - the ante and payouts, the mode's own
+  // options, the starting stack and its total - is refused before a running relay is
+  // stopped or the current game is archived. createGame is pure, so this is a dry run
+  // of the call below.
+  createGame(gameConfig);
   const jev = opponentRuntime === 'jev' ? validateJevConfig(jevConfig ?? JEV_CONFIG) : undefined;
   if (jevConfig !== undefined && opponentRuntime !== 'jev') throwCoded('JEV_CONFIG_UNSUPPORTED', 'JEV config requires JEV runtime');
   if(dealBias!==undefined && !['off','light','strong'].includes(dealBias)) throwCoded('BAD_CONFIG','invalid deal bias');
@@ -410,30 +422,10 @@ export function initGameDir(gameDir, flags, deps = {}) {
     const vacated = vacateLive(gameDir, io);
     const archivedTo = closed ?? vacated ?? null;
 
-    const participantList = Array.isArray(participants) ? participants : [];
-    const resolvedHostName = hostName ?? (participantList.length ? '호스트' : '나');
     const personas = generatePersonas(aiCount, {
       excludeNames: [resolvedHostName, ...participantList.map((row) => row.name)],
     });
-    const state = createGame({
-      aiCount,
-      startStack,
-      blinds0,
-      levelEvery,
-      ...(levelMinutes != null ? { levelMinutes } : {}),
-      names: personas.map((persona) => persona.name),
-      mode,
-      startStackBb,
-      handLimit,
-      showdownPolicy,
-      replayReveal,
-      hints,
-      dealBias,
-      participants: participantList.length ? participantList : undefined,
-      hostName: resolvedHostName,
-      ...(ante !== undefined ? { ante } : {}),
-      ...(payouts !== undefined ? { payouts } : {}),
-    });
+    const state = createGame({ ...gameConfig, names: personas.map((persona) => persona.name) });
     state.config.opponentRuntime = opponentRuntime;
     if (jev) state.config.jev = jev;
     if (opponentRuntime === 'policy') {

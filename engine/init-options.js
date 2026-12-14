@@ -4,6 +4,9 @@
 // error that names the flag (`flag`); no file is read or written here.
 import { MAX_LEVEL_MINUTES, tournamentRulesOf } from './hand.js';
 
+// The flag of each setting tournamentRulesOf names in a refusal.
+const RULE_FLAGS = { mode: '--mode', ante: '--ante', anteBbPercent: '--ante-bb-percent', payouts: '--payouts' };
+
 function usage(message, flag) {
   throw Object.assign(new Error(message), { code: 'USAGE', flag });
 }
@@ -71,7 +74,7 @@ export function resolveInitOptions(flags, { aiCount, participants } = {}) {
       tournamentRulesOf({ mode: mode ?? 'tournament', ante, payouts, seats });
     } catch (error) {
       if (error.code !== 'BAD_CONFIG') throw error;
-      usage(error.message, payouts !== undefined && /PAYOUTS_INVALID/.test(error.message) ? '--payouts' : '--ante');
+      usage(error.message, RULE_FLAGS[error.field] ?? '--ante');
     }
   }
   const blinds0 = flags.blinds != null ? parseBlindsFlag(flags.blinds) : [25, 50];
