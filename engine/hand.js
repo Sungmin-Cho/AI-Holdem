@@ -966,24 +966,28 @@ function anteRowsAre(rows, blind, start, ante) {
 
 const anteConfigured = (ante) => ante?.format === 'bb' && Number.isInteger(ante.bbPercent) && ante.bbPercent >= 10 && ante.bbPercent <= 100;
 
-// Issue 406: the last finished hand a state shows is one of this game's: rules 3 exactly in
-// a game with an ante (its row the configured share of the blind its big blind posted),
-// never in a game without. The record's own chips are checked by its readers.
-export function assertLastHandRules(state) {
-  const record = state.lastHand;
-  if (!record) return;
+// Issue 406: a finished hand shown or replayed as one of a game's is played under its
+// rules: rules 3 exactly in a game with an ante (its row the configured share of the
+// blind its big blind posted), never in a game without. The record's own chips are
+// checked by its readers.
+export function assertRecordOfGame(config, record) {
   const refuse = (message) => {
     throw Object.assign(new Error(`STATE_INVALID: ${message}`), { code: 'STATE_INVALID' });
   };
-  const anteGame = Object.hasOwn(state.config ?? {}, 'ante');
-  if ((record.rulesVersion === 3) !== anteGame) refuse('the last hand\'s rules do not match the game');
+  const anteGame = Object.hasOwn(config ?? {}, 'ante');
+  if ((record?.rulesVersion === 3) !== anteGame) refuse('a finished hand\'s rules do not match the game');
   if (!anteGame) return;
   const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
   const start = record.startStacks?.[blind?.playerId];
-  if (!anteConfigured(state.config.ante) || !Number.isSafeInteger(blind?.amount) || !Number.isSafeInteger(start) || blind.amount > start
-    || !anteRowsAre(record.antes, blind, start, state.config.ante)) {
-    refuse('the last hand\'s ante is not the game\'s');
+  if (!anteConfigured(config.ante) || !Number.isSafeInteger(blind?.amount) || !Number.isSafeInteger(start) || blind.amount > start
+    || !anteRowsAre(record.antes, blind, start, config.ante)) {
+    refuse('a finished hand\'s ante is not the game\'s');
   }
+}
+
+// The last finished hand a state shows.
+export function assertLastHandRules(state) {
+  if (state.lastHand) assertRecordOfGame(state.config, state.lastHand);
 }
 
 // Issue 406: the live hand's rules, checked before any of its chips are read (every
@@ -1009,6 +1013,16 @@ export function assertLiveHandRules(state) {
     if (Object.keys(starts).length !== dealtIn.length
       || dealtIn.some((playerId) => !Number.isSafeInteger(starts[playerId]) || starts[playerId] <= 0)) {
       refuse('the starting stacks are not the chips of the seats dealt in');
+    }
+  }
+  // An ante hand's record is read seat by seat, out seats included: the seats dealt in are
+  // the seats still in the tournament (a seat is marked out only when a hand ends with it
+  // bust), and a seat out of it holds no chips, so the record ends it with none.
+  if (hand.rulesVersion === 3) {
+    const stillIn = state.seats.filter((seat) => seat.out !== true);
+    if (stillIn.length !== Object.keys(hand.holes ?? {}).length || stillIn.some((seat) => !Object.hasOwn(hand.holes ?? {}, seat.playerId))
+      || state.seats.some((seat) => seat.out === true && seat.stack !== 0)) {
+      refuse('the seats dealt in are not the seats still in the tournament');
     }
   }
   if (hand.rulesVersion !== 3) {

@@ -60,6 +60,17 @@ export function replaySeatOrder(replay, fallbackOrder = []) {
 }
 
 const isAmount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+// Rules v3 (issue 406): the positions are exactly engine/positions.js's labels for the seats
+// dealt in, the button's first, so the turn order and the odd chips are always checked
+// (shared/hand-replay.js reads a projection the same way).
+function enginePositions(replay, players) {
+  const n = players.length;
+  const labels = n === 2 ? ['BTN/SB', 'BB']
+    : players.map((_, i) => (i < 3 ? ['BTN', 'SB', 'BB'][i] : n >= 5 && i === n - 1 ? 'CO' : `UTG${i === 3 ? '' : `+${i - 3}`}`));
+  const round = labels.map((label) => players.find((playerId) => replay.positions?.[playerId] === label));
+  return players.every((playerId) => round.includes(playerId)) && round[0] === replay.button;
+}
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 const fail = (reason, at = null) => ({ ok: false, reason, at });
 
@@ -143,6 +154,7 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
     if (!row.allIn && !fullAnteAttainable(posts[1].amount, row.amount)) return fail('ante');
     if (stacks[row.playerId] === 0) allIn.add(row.playerId);
   }
+  if (rulesV3 && !enginePositions(replay, players)) return fail('seat-order');
   const bigBlind = Array.isArray(replay.blinds) && isAmount(replay.blinds[1]) ? replay.blinds[1] : Math.max(0, ...posts.map((post) => post.amount));
   let currentBet = bigBlind;
   // The engine's minimum raise: the last full raise's size, a big blind at each street's start.

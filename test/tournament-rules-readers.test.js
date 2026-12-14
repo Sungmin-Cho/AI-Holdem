@@ -5,7 +5,7 @@ import { newDeck } from '../engine/cards.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { redactRecord, turnSummary, viewFor } from '../engine/views.js';
 import { anteLedgerHolds, fullAnteAttainable, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
-import { collectPrivateLiterals, validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
+import { collectPrivateLiterals, materializeHandReplay, validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
 import { validateEventsAgainstEngine, validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
 import { createProjector } from '../server/public/replay-perspective.js';
@@ -1534,6 +1534,159 @@ test('R18: an ante hand\'s split pots, out seats and markers are read as the eng
   projectDecisionObservation({ ...decision, anteChips: 0, paidPlaces: 2 });
   for (const marker of [{ anteChips: 0.5 }, { anteChips: -1 }, { paidPlaces: 2.5 }, { paidPlaces: 1 }, { paidPlaces: 10 }]) {
     assert.throws(() => projectDecisionObservation({ ...decision, ...marker }), { code: 'HINT_SNAPSHOT_INVALID' }, JSON.stringify(marker));
+  }
+});
+
+test('R19: an ante hand\'s seats, odd chips and winners are read one way by every reader, and an archived hand is the game\'s', () => {
+  // A heads-up royal board after the button folds three-handed: the blinds split 125, the
+  // small blind (first after the button) takes the odd chip.
+  const royal = ['As', 'Ks', 'Qs', 'Js', 'Ts'];
+  const game = () => createGame({ aiCount: 2, button: 0, startStack: 1000, ante: { format: 'bb', bbPercent: 50 } });
+  const learnedDeck = newDeck();
+  const opened = startHand(game(), { deck: learnedDeck }).state;
+  const seen = passive(applyAction(opened, legalFor(opened).toAct, 'fold').state).lastHand.board;
+  const deck = [...learnedDeck];
+  royal.forEach((card, i) => {
+    const from = deck.indexOf(card);
+    const to = learnedDeck.indexOf(seen[i]);
+    [deck[from], deck[to]] = [deck[to], deck[from]];
+  });
+  const dealt = startHand(game(), { deck }).state;
+  const split = passive(applyAction(dealt, legalFor(dealt).toAct, 'fold').state).lastHand;
+  const [sbSeat, bbSeat] = split.posts.map((post) => post.playerId);
+  const buttonSeat = split.button;
+  const reshare = (hand, shares) => {
+    for (const row of hand.pots[0].winners) {
+      hand.endStacks[row.playerId] += shares[row.playerId] - row.share;
+      row.share = shares[row.playerId];
+    }
+  };
+  const reversed = { [sbSeat]: 62, [bbSeat]: 63 };
+
+  // The browser replay needs every dealt seat's engine position, the button's first: with
+  // the folded button's label gone it no longer skips the odd chips.
+  const view = replayRecord(split, { reveal: 'all' });
+  assert.equal(buildReplaySteps(view).ok, true);
+  for (const [label, damage] of [
+    ['the button\'s position removed', (hand) => { delete hand.positions[buttonSeat]; }],
+    ['the button moved to another seat', (hand) => { hand.button = sbSeat; }],
+    ['two seats with one label', (hand) => { hand.positions[buttonSeat] = 'SB'; }],
+  ]) {
+    const unordered = structuredClone(view);
+    damage(unordered);
+    assert.deepEqual([buildReplaySteps(unordered).ok, buildReplaySteps(unordered).reason], [false, 'seat-order'], label);
+    assert.equal(anteLedgerHolds(unordered, unordered.antes), false, label);
+    reshare(unordered, reversed);
+    assert.equal(buildReplaySteps(unordered).ok, false, label);
+    assert.equal(anteLedgerHolds(unordered, unordered.antes), false, label);
+  }
+
+  // Four seats: a seat past the blinds without its label is no engine position map either.
+  const fourView = replayRecord(passive(startHand(createGame({ aiCount: 3, button: 0, ante: ANTE })).state).lastHand, { reveal: 'all' });
+  assert.equal(buildReplaySteps(fourView).ok, true);
+  const unlabelled = structuredClone(fourView);
+  delete unlabelled.positions[Object.keys(unlabelled.positions).find((playerId) => unlabelled.positions[playerId] === 'UTG')];
+  assert.deepEqual([buildReplaySteps(unlabelled).ok, buildReplaySteps(unlabelled).reason], [false, 'seat-order']);
+
+  // A record and the canonical hand read the order from the table and the button; a record's
+  // positions are bound to that order, and positions added to a canonical hand do too.
+  for (const [label, damage] of [
+    ['the blind labels swapped with their shares', (hand) => {
+      hand.positions = { ...hand.positions, [sbSeat]: 'BB', [bbSeat]: 'SB' };
+      reshare(hand, reversed);
+    }],
+    ['a table seat listed twice', (hand) => { hand.tableSeats = [...hand.tableSeats, hand.tableSeats[0]]; }],
+  ]) {
+    const record = structuredClone(split);
+    damage(record);
+    assert.equal(anteLedgerHolds(record, record.antes), false, label);
+  }
+  const canonical = normalizeHand(structuredClone(split));
+  assert.equal(Object.hasOwn(canonical, 'positions'), false);
+  const labelled = structuredClone(canonical);
+  labelled.positions = structuredClone(split.positions);
+  assert.equal(anteLedgerHolds(labelled, labelled.antes), true);
+  const misled = structuredClone(canonical);
+  misled.positions = { ...split.positions, [buttonSeat]: 'SB', [sbSeat]: 'BTN' };
+  // The odd chip to the seat the added labels put after the false button.
+  const misledOrder = { [sbSeat]: 62, [bbSeat]: 63 };
+  reshare(misled, misledOrder);
+  assert.equal(anteLedgerHolds(misled, misled.antes), false);
+  assert.equal(validateCanonicalHand(misled).exportStatus, 'unsupported');
+  // A canonical table naming a seat twice is no table: the big blind listed again before the
+  // small blind would put it first after the button.
+  const twice = structuredClone(canonical);
+  twice.tableSeats = [buttonSeat, bbSeat, sbSeat, bbSeat];
+  reshare(twice, reversed);
+  assert.equal(anteLedgerHolds(twice, twice.antes), false);
+
+  // A winner list with a hole is no winner list: refused, never a crash, and the text export
+  // still prints the other hands.
+  const walked = applyAction(startHand(createGame({ aiCount: 1, button: 0, ante: ANTE })).state, 'p1', 'fold').state.lastHand;
+  const holed = structuredClone(walked);
+  delete holed.pots[0].winners[0];
+  assert.equal(holed.pots[0].winners.length, 1);
+  assert.equal(anteLedgerHolds(holed, holed.antes), false);
+  assert.throws(() => rulesOfRecord(holed), { code: 'REPLAY_RECORD_INVALID' });
+  const holedHand = normalizeHand(structuredClone(walked));
+  delete holedHand.pots[0].winners[0];
+  assert.equal(validateCanonicalHand(holedHand).exportStatus, 'unsupported');
+  const goodHand = normalizeHand(structuredClone(split));
+  assert.equal(renderPokerStars({ hands: [goodHand, holedHand] }).text, renderPokerStars({ hands: [goodHand] }).text);
+  assert.equal(buildText({ hands: [goodHand, holedHand], warnings: [] }).warnings.length, 1);
+
+  // An archived hand replays only as one of this game's: a 100% ante hand restored into a
+  // 50% ante game, or a hand of the other rules, is unavailable.
+  const fiftyState = applyAction(startHand(createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } })).state, 'p1', 'fold').state;
+  const fullRecord = applyAction(startHand(createGame({ aiCount: 1, button: 0, ante: ANTE })).state, 'p1', 'fold').state.lastHand;
+  const plainRecord = applyAction(startHand(createGame({ aiCount: 1, button: 0 })).state, 'p1', 'fold').state.lastHand;
+  assert.equal(materializeHandReplay({ handNo: 1, engineState: fiftyState, record: structuredClone(fiftyState.lastHand), source: 'archive' }).unavailable, undefined);
+  for (const record of [fullRecord, plainRecord]) {
+    assert.deepEqual(materializeHandReplay({ handNo: 1, engineState: fiftyState, record: structuredClone(record), source: 'archive' }),
+      { handNo: 1, unavailable: true, reason: 'REPLAY_UNAVAILABLE' });
+  }
+
+  // A hand in play of an ante game deals in exactly the seats still in the tournament, and a
+  // seat out of it holds no chips: one given 50 chips, or a dealt seat marked out, is refused.
+  const three = createGame({ aiCount: 2, button: 0, ante: ANTE });
+  const outSeat = three.seats.find((seat) => seat.playerId === 'p2');
+  outSeat.stack = 0;
+  outSeat.out = true;
+  const headsUp = startHand(three).state;
+  legalFor(headsUp);
+  const minted = structuredClone(headsUp);
+  minted.seats.find((seat) => seat.playerId === 'p2').stack = 50;
+  assert.throws(() => legalFor(minted), { code: 'STATE_INVALID', message: /seats still in the tournament/ });
+  const benched = structuredClone(headsUp);
+  benched.seats.find((seat) => seat.playerId === 'user').out = true;
+  assert.throws(() => legalFor(benched), { code: 'STATE_INVALID', message: /seats still in the tournament/ });
+  const back = structuredClone(headsUp);
+  back.seats.find((seat) => seat.playerId === 'p2').out = false;
+  assert.throws(() => legalFor(back), { code: 'STATE_INVALID', message: /seats still in the tournament/ });
+  // The same count of seats still in, but not the seats dealt in: a dealt seat marked out
+  // with no chips, alone and with the out seat brought back in its place.
+  const allInOut = structuredClone(headsUp);
+  const allInSeat = allInOut.seats.find((seat) => seat.playerId === 'user');
+  allInOut.hand.contribs.user += allInSeat.stack;
+  allInOut.hand.bets.user += allInSeat.stack;
+  allInSeat.stack = 0;
+  allInSeat.out = true;
+  assert.throws(() => legalFor(allInOut), { code: 'STATE_INVALID', message: /seats still in the tournament/ });
+  const swapped = structuredClone(allInOut);
+  swapped.seats.find((seat) => seat.playerId === 'p2').out = false;
+  assert.throws(() => legalFor(swapped), { code: 'STATE_INVALID', message: /seats still in the tournament/ });
+
+  // A game whose ante share is outside 10..100 shows no last hand, even when the big blind's
+  // one chip left makes its all-in ante the same for every share.
+  const oneLeft = createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } });
+  oneLeft.seats.find((seat) => seat.playerId === 'user').stack = 51;
+  const oneWalk = applyAction(startHand(oneLeft).state, 'p1', 'fold').state;
+  assert.deepEqual(oneWalk.lastHand.antes, [{ playerId: 'user', amount: 1, allIn: true }]);
+  viewFor(oneWalk, 'user');
+  for (const bbPercent of [9, 101]) {
+    const outside = structuredClone(oneWalk);
+    outside.config.ante.bbPercent = bbPercent;
+    assert.throws(() => viewFor(outside, 'user'), { code: 'STATE_INVALID' }, String(bbPercent));
   }
 });
 

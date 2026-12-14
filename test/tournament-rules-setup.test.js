@@ -462,7 +462,8 @@ test('C13: the store launcher starts the settings it checked, whatever its calle
   const { resolveCurrentSession } = await import('../engine/session-catalog.js');
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-store-'));
   t.after(() => fs.rmSync(store, { recursive: true, force: true }));
-  const args = { storeDir: store, ai: 2, port: 0, opponentRuntime: 'policy', ante: 'bb', anteBbPercent: 50, payouts: [5000, 3000, 2000] };
+  // The AI count zero-padded past a process argument's limit: it reaches init as 2.
+  const args = { storeDir: store, ai: '0'.repeat(1_048_576) + '2', port: 0, opponentRuntime: 'policy', ante: 'bb', anteBbPercent: 50, payouts: [5000, 3000, 2000] };
   const preparing = prepareGameSession(args, { resolver: async () => ({ player: null, upper: null, notices: [] }) });
   // The caller reuses its object and its list while the launcher waits.
   args.ante = 'off';
@@ -473,6 +474,7 @@ test('C13: the store launcher starts the settings it checked, whatever its calle
   const state = JSON.parse(fs.readFileSync(path.join(resolveCurrentSession(store).sessionDir, 'state.json'), 'utf8'));
   assert.deepEqual(state.config.ante, { format: 'bb', bbPercent: 50 });
   assert.deepEqual(state.config.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+  assert.equal(state.seats.length, 3);
 });
 
 test('C14: the store launcher seats the roster it checked the payouts on, whatever its caller does with the list meanwhile', { timeout: process.platform === 'win32' ? 120000 : 30000 }, async (t) => {

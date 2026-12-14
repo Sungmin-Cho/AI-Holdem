@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
-import { assertLastHandRules, assertLiveHandRules } from './engine/hand.js';
+import { assertLastHandRules, assertLiveHandRules, assertRecordOfGame } from './engine/hand.js';
 import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
 import { normalizePayouts } from './shared/payouts.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
@@ -465,6 +465,8 @@ export function materializeHandReplay({ handNo, engineState, record, source }) {
     }
   }
   try {
+    // A hand read from the archive is this game's only if it was played under its rules.
+    assertRecordOfGame(engineState.config, record);
     return replayRecord(record, {
       reveal: engineState.config?.replayReveal ?? 'showdown',
       humanIds: Array.isArray(engineState.seats) ? humanIdsOf(engineState.seats) : undefined,

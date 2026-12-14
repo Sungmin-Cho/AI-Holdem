@@ -163,10 +163,11 @@ export function anteLedgerHolds(hand, antes) {
     const want = expected[index];
     if (pot?.potIndex !== index || pot.amount !== want.amount || !Array.isArray(pot.eligible) || !Array.isArray(pot.winners)
       || pot.eligible.length !== want.eligible.length || want.eligible.some((playerId) => !pot.eligible.includes(playerId))) return false;
-    // Each winner once, among the seats the pot was open to.
-    if (pot.winners.length === 0 || new Set(pot.winners.map((winner) => winner?.playerId)).size !== pot.winners.length
-      || pot.winners.some((winner) => !want.eligible.includes(winner?.playerId))) return false;
-    const ordered = [...pot.winners].sort((a, b) => oddOrder.indexOf(a.playerId) - oddOrder.indexOf(b.playerId));
+    // Each winner once, among the seats the pot was open to (a hole in the list is no winner).
+    const winners = Array.from(pot.winners);
+    if (winners.length === 0 || new Set(winners.map((winner) => winner?.playerId)).size !== winners.length
+      || winners.some((winner) => !want.eligible.includes(winner?.playerId))) return false;
+    const ordered = winners.sort((a, b) => oddOrder.indexOf(a.playerId) - oddOrder.indexOf(b.playerId));
     const floor = Math.floor(pot.amount / ordered.length);
     if (ordered.some((winner, at) => winner.share !== floor + (at < pot.amount % ordered.length ? 1 : 0))) return false;
     for (const winner of ordered) won[winner.playerId] += winner.share;
@@ -179,21 +180,24 @@ export function anteLedgerHolds(hand, antes) {
 }
 
 // The engine's odd-chip order (engine/hand.js oddChipOrder): clockwise from the seat after
-// the button. A record and a replay projection name it by their positions, which are
-// engine/positions.js's labels from the button round the table (so they must be exactly
-// those); the exporter's canonical hand by its table seats and button. Null when a dealt
-// seat has no place in it.
+// the button. A record and the exporter's canonical hand carry the table (every seat, in
+// order) and the button: the order is read from them, and a record's positions must be
+// engine/positions.js's labels for that order. A replay projection carries only the
+// positions and the button: the labels must be exactly the engine's, the button's first.
+// Null when the hand does not give one order for every seat dealt in.
 function oddChipOrderOf(hand, seats) {
   const n = seats.length;
+  const labels = n === 2 ? ['BTN/SB', 'BB']
+    : seats.map((_, i) => (i < 3 ? ['BTN', 'SB', 'BB'][i] : n >= 5 && i === n - 1 ? 'CO' : `UTG${i === 3 ? '' : `+${i - 3}`}`));
   let round;
-  if (hand.positions !== undefined) {
-    const labels = n === 2 ? ['BTN/SB', 'BB']
-      : seats.map((_, i) => (i < 3 ? ['BTN', 'SB', 'BB'][i] : n >= 5 && i === n - 1 ? 'CO' : `UTG${i === 3 ? '' : `+${i - 3}`}`));
-    round = labels.map((label) => seats.find((playerId) => hand.positions?.[playerId] === label));
-  } else {
-    const table = Array.isArray(hand.tableSeats) ? hand.tableSeats : [];
+  if (hand.tableSeats !== undefined) {
+    const table = Array.isArray(hand.tableSeats) && new Set(hand.tableSeats).size === hand.tableSeats.length ? hand.tableSeats : [];
     const at = table.indexOf(hand.button);
-    round = at < 0 ? [] : [...table.slice(at), ...table.slice(0, at)];
+    round = at < 0 ? [] : [...table.slice(at), ...table.slice(0, at)].filter((playerId) => seats.includes(playerId));
+    if (hand.positions !== undefined && round.some((playerId, i) => hand.positions?.[playerId] !== labels[i])) return null;
+  } else {
+    round = labels.map((label) => seats.find((playerId) => hand.positions?.[playerId] === label));
+    if (round[0] !== hand.button) return null;
   }
   if (!seats.every((playerId) => round.includes(playerId))) return null;
   return [...round.slice(1), round[0]];
