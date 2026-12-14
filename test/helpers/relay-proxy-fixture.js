@@ -24,6 +24,9 @@ const relayAccessModule = await import('../../tools/relay-access.js').catch(() =
 export async function fakeRelay({ snapshotExtra = {} } = {}) {
   const seen = { connections: 0, requests: [], redirectTo: null };
   const streams = new Set();
+  // #397: an answer the relay writes in two chunks (`splitNext`): the next request on that path gets the
+  // first chunk at once and the second once the case lets it go.
+  const splits = new Map();
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
@@ -43,6 +46,16 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
         res.on('close', () => streams.delete(res));
         return;
       }
+      const split = splits.get(url.pathname);
+      if (split) {
+        splits.delete(url.pathname);
+        res.on('error', () => {});
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write(split.first);
+        split.released.then(() => { if (!res.destroyed) res.end(split.second); });
+        res.on('close', () => split.closed.resolve(res.writableFinished));
+        return;
+      }
       if (seen.redirectTo) {
         res.writeHead(302, { location: seen.redirectTo });
         res.end();
@@ -59,6 +72,13 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
     seen,
     port: server.address().port,
     openStreams: () => streams.size,
+    // The next answer on `pathname`, written as two chunks: `release()` writes the second and ends it.
+    // `closed` resolves once its connection closed: true when the relay had ended the answer itself.
+    splitNext: (pathname, first, second) => {
+      const gate = deferred(), closed = deferred();
+      splits.set(pathname, { first, second, released: gate.promise, closed });
+      return { release: () => gate.resolve(), closed: closed.promise };
+    },
     push: (text) => { for (const res of streams) res.write(text); },
     // Abruptly closes every open event stream's socket (a relay crash seen from the proxy).
     drop: () => { for (const res of streams) res.destroy(); },

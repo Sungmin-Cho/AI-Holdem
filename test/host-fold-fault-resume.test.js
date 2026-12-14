@@ -9,7 +9,9 @@
 // handle it; one showing up on CI is a known signature, not a defect of the product or of these paths:
 //   - a body the app ends partway, not empty, when the relay's binding changes between two of its
 //     chunks (tools/app-server.js, the forwarding loop). The answers here fit in one chunk; an empty
-//     one is handled (see api).
+//     one is handled (see api). What the app does then (the chunks it passed on, as the relay wrote them,
+//     and a clean end) is pinned by test/relay-proxy.test.js (#397); here such a body still fails the
+//     test, with nothing of the app's own to tell it from a relay that wrote a broken answer.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
@@ -254,7 +256,9 @@ async function damagedHostTurn(t, room) {
 // and the loop's rows since the damage (`rows`).
 //   - A poll took the fold: the one the damage went in under or, when slow proofs took the fold past
 //     that poll's deadline, a later one, which the loop starts on the same decision after the timeout
-//     (tools/game-loop.js handleUserTurn) without reading the engine. The relay delivered it.
+//     (tools/game-loop.js handleUserTurn) without reading the engine. The relay delivered it, once: #397,
+//     every answer that carries an action is counted before any is matched, so exactly one poll's answer
+//     carries it, and that one is the fold (its decision, its request and its action).
 //   - No poll's answer carries it. The loop logged a wait timeout for each poll it read out, then one
 //     wait error (handleUserTurn), after which it recovered and read the damage. Either every poll ran
 //     out and the proof for the next one failed: the app admitted the fold between two polls, and the
@@ -268,10 +272,13 @@ async function damagedHostTurn(t, room) {
 //     loop lost the answer, which the copy then did not read either.
 const LOOP_DEADLINE_CODE = new DOMException('', 'TimeoutError').code;
 function assertLoopMetFold({ admitted, polled, rows, requestId, decisionId }) {
-  const taker = polled.findIndex((answer) => answer?.requestId !== undefined);
-  if (taker >= 0) {
+  const carrying = polled.filter((answer) => answer?.requestId !== undefined);
+  if (carrying.length > 0) {
+    assert.equal(carrying.length, 1, `exactly one poll's answer carries an action: ${JSON.stringify(polled)}`);
+    const taker = polled.indexOf(carrying[0]);
     assert.equal(admitted.phase, 'delivered', 'the relay delivered the fold it handed to a poll');
-    assert.deepEqual({ requestId: polled[taker].requestId, decisionId: polled[taker].decisionId }, { requestId, decisionId });
+    assert.deepEqual({ requestId: carrying[0].requestId, decisionId: carrying[0].decisionId, action: carrying[0].action }, { requestId, decisionId, action: 'fold' },
+      'the answer that carries an action carries the host\'s fold');
     assert.ok(polled.slice(0, taker).every((answer) => answer?.timeout === true), `the polls before it ran out: ${JSON.stringify(polled)}`);
     return 'taken';
   }
@@ -299,7 +306,7 @@ function assertLoopMetFold({ admitted, polled, rows, requestId, decisionId }) {
 test('#383 path 3 classification: how the loop met the admitted fold, from the polls\' answers and the loop\'s rows', () => {
   const decisionId = 'd-1-preflop-1', requestId = 'r-1', other = 'd-0-preflop-9';
   const row = (event, message) => ({ event, decisionId, ...(message === undefined ? {} : { message }) });
-  const out = { timeout: true }, took = { requestId, decisionId };
+  const out = { timeout: true }, took = { requestId, decisionId, action: 'fold' };
   const meets = (phase, polled, rows) => assertLoopMetFold({ admitted: { phase, requestId, decisionId }, polled, rows, requestId, decisionId });
   assert.equal(meets('delivered', [took], []), 'taken');
   assert.equal(meets('delivered', [out, took], [row('user-wait-timeout')]), 'taken');
@@ -308,6 +315,12 @@ test('#383 path 3 classification: how the loop met the admitted fold, from the p
   assert.equal(meets('accepted', [out, out], [row('user-wait-timeout'), row('user-wait-error', LOOP_DEADLINE_CODE)]), 'past the loop\'s deadline');
   assert.equal(meets('delivered', [out, null], [row('user-wait-timeout'), row('user-wait-error', LOOP_DEADLINE_CODE)]), 'past the loop\'s deadline');
   // And what none of the ways allows.
+  // #397: a second answer that carries an action, whether the same fold again or another request's, and
+  // an answer that carries another action of the same request.
+  assert.throws(() => meets('delivered', [took, took], []), /exactly one poll's answer carries an action/);
+  assert.throws(() => meets('delivered', [out, took, { ...took, requestId: 'r-2' }], [row('user-wait-timeout')]), /exactly one poll's answer carries an action/);
+  assert.throws(() => meets('delivered', [{ ...took, action: 'call' }], []), /carries the host's fold/);
+  assert.throws(() => meets('delivered', [{ ...took, requestId: 'r-2' }], []), /carries the host's fold/);
   assert.throws(() => meets('delivered', [out], [row('user-wait-timeout'), row('user-wait-error', 'WAIT_FAILED')]), /never delivered/);
   assert.throws(() => meets('accepted', [null], [row('user-wait-error', 'WAIT_FAILED')]), /own deadline/);
   assert.throws(() => meets('accepted', [null], [row('user-wait-timeout'), row('user-wait-error', LOOP_DEADLINE_CODE)]), /ran out/);

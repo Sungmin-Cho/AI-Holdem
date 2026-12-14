@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { SPECTATOR_ID } from '../shared/viewer-access.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import {
@@ -413,6 +414,52 @@ test('#270 SSE opens a verified fresh connection and ends when the binding is re
   assert.equal(refused.status, 503);
   assert.equal(seen.connections, connectionsBefore, 'no reconnect reaches the relay while there is no verified binding');
   assert.equal(h.relay.seen.requests.filter((request) => request.path === '/api/events').length, 2);
+});
+
+// #397: the app passes a game answer on chunk by chunk (tools/app-server.js, the forwarding loop), and ends
+// it, cleanly, before the first chunk it meets once the relay's binding has changed or the app holds
+// another game: the table gets the chunks forwarded before that, as the relay wrote them, and the end of
+// the body, with no error (test/host-fold-fault-resume.test.js leaves that order to this contract).
+test('#397 an answer the app forwards in chunks ends cleanly after the chunks it passed on when the binding or the game changes', { timeout: TIMEOUT }, async (t) => {
+  const first = '{"ok":true,"decisionId":"d-1-preflop-0",', second = '"requestId":null,"phase":"unreceived"}';
+  for (const [label, change] of [
+    ['the relay\'s binding is replaced between the chunks', (h) => { h.loop.state.binding = { ...h.loop.state.binding }; }],
+    ['the app holds another game between the chunks, its binding kept', (h) => { h.manager.current = { ...h.manager.current, gameId: randomUUID() }; }],
+    ['nothing changes between the chunks', null],
+  ]) {
+    await t.test(label, async (t) => {
+      const h = await boot(t);
+      const split = h.relay.splitNext('/api/action-status', first, second);
+      const response = await fetch(h.hostUrl('action-status'), { headers: h.hostHeaders() });
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader(), decoder = new TextDecoder();
+      // The first chunk reaches the table before anything changes.
+      let passed = '';
+      while (passed.length < first.length) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false, 'the first chunk reaches the table');
+        passed += decoder.decode(value, { stream: true });
+      }
+      assert.equal(passed, first, 'the first chunk, as the relay wrote it');
+      change?.(h);
+      split.release();
+      // The rest of the body, read to its end: a clean end (a cut connection would reject the read).
+      let rest = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        rest += decoder.decode(value, { stream: true });
+      }
+      rest += decoder.decode();
+      if (change) {
+        assert.equal(passed + rest, first, 'the table gets the chunk passed on before the change, and nothing after it');
+        assert.throws(() => JSON.parse(passed + rest), SyntaxError, 'a non-empty body that is not whole JSON');
+      } else assert.deepEqual(JSON.parse(passed + rest), { ok: true, decisionId: 'd-1-preflop-0', requestId: null, phase: 'unreceived' }, 'the whole answer');
+      // Either way the relay's answer ends: the app aborts its upstream request when it ends the body.
+      await split.closed;
+      assert.deepEqual([h.relay.seen.requests.length, h.relay.seen.connections], [1, 1], 'one relay request, on one connection');
+    });
+  }
 });
 
 test('#270 a redirect from the relay is not followed with the session token', { timeout: TIMEOUT }, async (t) => {

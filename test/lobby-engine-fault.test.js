@@ -5,16 +5,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { STATUS_CODES } from 'node:http';
+import http, { STATUS_CODES } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import util from 'node:util';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
+import { createRelayOracle } from './helpers/relay-oracle.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
-import { publicSnapshot } from '../server/server.js';
+import { publicSnapshot, startServer } from '../server/server.js';
+import { createSessionControl } from '../tools/session-control.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
 import { snapshotDecision } from '../engine/decision.js';
@@ -361,69 +365,56 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // button's arming changes its label and class only. The rest is stubbed: the other painters
 // paintFrame calls (seats, pots, log, coach, hint, motion), the shell embed, and paintActionBar's
 // summary and amount helpers, none of which writes what the poll reads. What a case controls:
-//   - the network: `network(endpoint, options, serve)` answers every request as the app server does;
-//     for the event stream it returns `serve(...)` while the relay is up, and otherwise the app server's
-//     refusal (a 503 while the loop is down or the relay it would pin is replaced);
-//   - the relay, through the outputs listed below: `commit` records a publication, a newly attached
-//     stream gets every committed one after its `after` at once, `broadcast(n)` sends the next n to the
-//     attached stream, `hintClear` writes 'hint-clear', and `drop` ends the stream as a dying relay does;
+//   - the network: `network(endpoint, options, serve)` answers every request as the app server does,
+//     with the recorded relay's answer or the app server's own refusal; for the event stream it returns
+//     `serve(...)` while the relay is up, and otherwise the app server's refusal;
+//   - when the relay's outputs reach the table: `commit` keeps the frame of a publication the recorded relay
+//     committed, a newly attached stream gets what the relay writes on that attach at once, `broadcast(n)`
+//     sends the next n frames to the attached stream, `hintClear` the 'hint-clear' the relay wrote, `drop`
+//     breaks the stream as a dying relay's connection does, and `end` ends it cleanly;
 //   - when the transport reconnects: `reconnect()` fires its pending back-off timer. Its timers
 //     otherwise run on the case's clock: its 35 s watchdog always, its back-off only once `automatic()`
 //     has been called (the case's script is over);
 //   - the clock of the 2.5 s poll, and the fold's press (the controller's send, as app.js's
 //     sendAction calls it; the fold button is the journey's ordinary path, pressed in every run).
-// The relay outputs this harness reproduces, field by field, each after the production code it copies
-// (server/server.js unless named), with hints off and one human seat, as in the lobby journey:
-//   - stream records: 'retry: 3000' on attach (:1715); ':heartbeat' every 15 s from that stream's attach,
-//     ending with it (:1718-1722, :1729; HEARTBEAT_MS :65), on the case's clock; each committed frame as `id: <revision>` and `data:` its payload plus
-//     `hint: null` (:1295-1303, liveHint :1224), the payload holding `view` (:1499) and, on a new view,
-//     `events`, the public events of the engine step that produced it (:1515-1517; tools/publish.js:267),
-//     none on a republished view (tools/publish.js:263-268); the 'hint-clear' event,
-//     `{ gameEpoch, decisionId }`, to the host stream when the relay accepts an action, before it
-//     answers (:1236-1242, called at :1694);
-//   - the views: the engine's own projection of the host's seat (engine/views.js viewFor;
-//     FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below) in a game with the journey's setup (its 20 hands and
-//     strong deal among them), with `legal.stateVersion` the saved version, one up per engine command
-//     that changes the state (engine/state.js:63-64, engine/cli.js:178-189); the button, the cards and
-//     the AI seats' names are one of production's random draws. In both paths the relay commits
-//     APPLIED_VIEW, with the fold's events, when the loop applies the fold (tools/game-loop.js:8427;
-//     path 3 in the pause barrier, path 1 once its wait has taken the retry), and NEXT_VIEW after it;
-//   - snapshot bodies: built by the relay's own publicSnapshot (:984, hostSnapshot :1008), with
-//     `revision`, `view`, `hint` (null) and `viewerRole` as it derives them;
-//   - action-status bodies (:1793-1796; server/action-receipts.js:448-460): `ok`, `decisionId` (null
-//     while the host's view has no decision: shared/multiplayer-publish.js:557), `requestId`, `phase`
-//     and `paused`: true or false, and null (readActionGatePaused, tools/session-control.js:40-46, when
-//     the read crosses a replacement of the control file, :19-20) in one place only, path 3's named
-//     order 'reconnect before the fold applied, the gate opening across its read';
-//   - the gate (`paused`, readActionGatePaused): closed from resume until the loop resumes play, its
-//     control write 'playing' (tools/game-loop.js:8193), open from then. That comes after the pause
-//     barrier has applied a fold the loop had taken (path 3; tools/game-loop.js:8292-8299), before the
-//     manager reports playing (tools/session-manager.js:738-743), and before the loop publishes any new
-//     view (it unparks at tools/game-loop.js:8210). The journey starts its poll once playing is reported
-//     (test/browser/lobby-session-journey.mjs:297), so the poll's presses meet an open gate;
-//   - the receipt: 'unreceived'; 'accepted' until the loop's wait takes it; 'delivered' from then
-//     (:1253, at once when the loop already waits :1695; server/action-receipts.js:385); 'consumed' is
-//     acknowledged in the commit that publishes the next view (:1640), so no read sees it while the
-//     relay holds the fold's decision;
-//   - action answers: the relay's 200 `{ ok: true }` (:1704) and 409 `{ ok: false, code: 'STALE_DECISION' }`
-//     (:1697-1701); the app server's refusals, whose body is `{ code }` alone: 409 GAME_PAUSED while the
-//     loop is down (tools/app-server.js:684-689), 503 SESSION_UNAVAILABLE while no session runs (:712
-//     there) and 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:723, :756 and :788
-//     there), the last two also to snapshot reads and stream requests.
-// Not reproduced: in frames, `turnDeadline` (:1510), `resultHold` (:1511), `levelClock` (:1514),
-// `messages` (:1519-1521), `coach` (:1531), `review` (:1535), `training` (:1544), `trainingAnnotations`
-// (:1559) and `handReplays` (:1613), a non-null `hint`, the 'hint-clear' of a hint proof's mismatch
-// (:1329), the `snapshot` frames of participants and spectators (:1275, :1283), the loop's view-only
-// publications of resume (tools/game-loop.js:8198 and :8329), and its views between APPLIED_VIEW and
-// NEXT_VIEW (the rest of hand 1 and its result); in snapshots, the
-// values of `log` (the published events the relay keeps, :1516 and :1523), `coach`, `training`,
-// `trainingAnnotations`, `handReplays`, `turnDeadline`, `resultHold` and `review` (empty, null or absent
-// here); in action-status bodies, `reason`, `rejected` and `cancelled` (server/action-receipts.js:457-460),
-// the other seat's answer (:1790-1792), the 503s of :1264 and :1797, and a null `paused` anywhere else (a
-// read across the pause barrier's control write, tools/game-loop.js:8314, or across the gate's opening
-// in the other orders); the gate's refusal of an action
-// (409 GAME_PAUSED with a durable cancellation, :1684-1692); the receipt's 'rejected' phase; the relay's
-// other refusals (:1697-1700). Relay outputs not on this list are not reproduced.
+// #397: the relay is the real one, recorded (test/helpers/relay-oracle.mjs; relayRecording below): every
+// relay output a case hands the table (a frame, a 'hint-clear', a heartbeat, what a stream's attach writes,
+// a snapshot, an action status, an action's answer) is what server/server.js wrote for the inputs the case
+// gave it so far, in a solo lobby game's store with hints off and control protocol 1, as in the lobby
+// journey. The case gives the relay:
+//   - the loop's publications, as tools/publish.js buildBody makes them: the engine's own projection of the
+//     host's seat (engine/views.js viewFor; FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below) in a game with the
+//     journey's setup (its 20 hands and strong deal among them), with `legal.stateVersion` the saved
+//     version, one up per engine command that changes the state (engine/state.js:63-64,
+//     engine/cli.js:178-189), the button, the cards and the AI seats' names one of production's random
+//     draws; each new view with the public events of the engine step that produced it, a view published
+//     again view-only (tools/publish.js:263-268); APPLIED_VIEW with the fold's acknowledgement, consumed,
+//     when the loop applies the fold (tools/game-loop.js:8427; path 3 in the pause barrier, path 1 once its
+//     wait has taken the retry), and NEXT_VIEW after it;
+//   - the loop's waits on the host's decision: parked at the relay (the action then delivered to it at
+//     once) or taken from the relay's receipt between two of its polls;
+//   - the gate (the loop's control writes): closed from resume until the loop resumes play, its control
+//     write 'playing' (tools/game-loop.js:8193), open from then. That comes after the pause barrier has
+//     applied a fold the loop had taken (path 3; tools/game-loop.js:8292-8299), before the manager reports
+//     playing (tools/session-manager.js:738-743), and before the loop publishes any new view (it unparks at
+//     tools/game-loop.js:8210). The journey starts its poll once playing is reported
+//     (test/browser/lobby-session-journey.mjs:297), so the poll's presses meet an open gate. The control
+//     file is unreadable across its replacement once (readActionGatePaused then answers null,
+//     tools/session-control.js:19-20, 40-46), in path 3's named order 'reconnect before the fold applied,
+//     the gate opening across its read';
+//   - the resumed session's relay, started on the same store;
+//   - the table's actions and reads that reach it (an action without `seat`, as the app server forwards it).
+// What stays a model is when these happen and when each output reaches the table (the loop's and the app
+// server's timing), and the app server's own refusals (APP_REFUSALS below), whose body is `{ code }` alone:
+// 409 GAME_PAUSED while the loop is down (tools/app-server.js:684-689), 503 SESSION_UNAVAILABLE while no
+// session runs (:712 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:723, :756 and
+// :788 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
+// upstream connection is lost before the relay's headers.
+// Not recorded: a non-null `hint` and what a hint proof's mismatch writes (hints are off), `coach`,
+// `review`, `training`, `trainingAnnotations` and `handReplays`, the frames and snapshots of participants
+// and spectators (a solo store: #403's spectator cases build their own, and only those), the loop's views
+// between APPLIED_VIEW and NEXT_VIEW (the rest of hand 1 and its result), and the relay's 503s of a
+// recovery (:1264, :1797).
 // Nor is the browser's behaviour in general (CSS, hiding through the DOM, fetch), beyond what the fake
 // table and the page's fetch model: the dock's nesting and what hides its nodes (fakeTable), and a request
 // built as fetch builds it (a Request on the page's origin). A change that hides the retry or the notice,
@@ -432,9 +423,32 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // The named cases (`pathOne`, `pathThree`) run each path in orders their headers list, with every
 // answer of the poll checked; `#383 app orders` runs every order of the events after resume at that
 // grain (its header states the alphabet and bounds), checked as the journey needs.
-// An answer as fetch gives it: over HTTP/1.1 `statusText` is the reason phrase, Node's default for the
-// status (the app server and the relay set none of their own).
-const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, statusText: STATUS_CODES[status], headers: { get: () => null }, json: async () => body });
+// #397: what the case's network answers a request with, as the table's fetch receives it: an envelope
+// naming where the answer comes from, turned into the page's response by the fetch below (a body read
+// once, in the table's realm; over HTTP/1.1 `statusText` is the reason phrase, Node's default for the
+// status, as the app server and the relay set none of their own).
+//   - the relay's answer: what the recorded relay answered that very request (relayRecording, below:
+//     `answer`, `read`), bound to it;
+//   - the app server's own refusal (appRefusal): a code of APP_REFUSALS, whose body is `{ code }` alone as
+//     each producer writes it, for a request the relay never saw;
+//   - the event stream the recorded relay attaches (appTable's serve).
+// Anything else a case's network returns, a relay answer bound to another request, or an app server
+// refusal of a request the relay answered, is a provenance violation: the table's fetch fails, and the
+// case's next settle reports it.
+const ENVELOPE = Symbol('network answer');
+// The app server's refusals (tools/app-server.js), each code with its status: proxyGame's method check
+// (405), its token and epoch checks (401, 409 STALE_GAME), its query check (400 BAD_QUERY), bodyOf's
+// size and JSON checks (413, 400 BAD_JSON) and the `token` field's refusal (400 BAD_COMMAND), the action
+// refused while the loop is down (409 GAME_PAUSED, :684-689), no session (503 SESSION_UNAVAILABLE,
+// :712), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :723, :756 and :788), and the
+// upstream connection lost before the relay's headers (409 APP_UNAVAILABLE, openUpstream :66 and
+// hostError :981-993).
+const APP_REFUSALS = { METHOD_NOT_ALLOWED: 405, UNAUTHORIZED: 401, STALE_GAME: 409, BAD_QUERY: 400, PAYLOAD_TOO_LARGE: 413, BAD_JSON: 400,
+  BAD_COMMAND: 400, GAME_PAUSED: 409, SESSION_UNAVAILABLE: 503, RELAY_UNAVAILABLE: 503, APP_UNAVAILABLE: 409 };
+const appRefusal = (code, exchange = null) => {
+  assert.ok(Object.hasOwn(APP_REFUSALS, code), `an app server refusal: ${code}`);
+  return { [ENVELOPE]: 'app', exchange, status: APP_REFUSALS[code], text: JSON.stringify({ code }) };
+};
 const settled = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 let appScripts = null;
 function appSources() {
@@ -528,23 +542,26 @@ function tableModules(context) {
 // body (bodyOf: at most 16 KiB of JSON; the app server refuses a `token` in it, and the relay a body that
 // is not an object, server/server.js readJsonBody). Null when the request passes.
 const GAME_ROUTE = '/api/game/g-383/', PAGE_ORIGIN = 'http://127.0.0.1:8899/';
-function appServerGate(endpoint, search, init) {
+function appServerGate(endpoint, search, init, exchange) {
   const headers = new Headers(init.headers);
-  if ((init.method ?? 'GET').toUpperCase() !== (endpoint === 'action' ? 'POST' : 'GET')) return reply(405, { code: 'METHOD_NOT_ALLOWED' });
-  if (headers.get('authorization') !== 'Bearer token-383') return reply(401, { code: 'UNAUTHORIZED' });
-  if (headers.get('x-game-epoch') !== GAME_EPOCH) return reply(409, { code: 'STALE_GAME' });
-  if ([...new URLSearchParams(search).keys()].some((key) => !['after', 'ref'].includes(key))) return reply(400, { code: 'BAD_QUERY' });
-  if (endpoint !== 'action') return init.body == null ? null : reply(400, { code: 'BAD_QUERY' });
-  if (typeof init.body !== 'string' || Buffer.byteLength(init.body) > 16384) return reply(413, { code: 'PAYLOAD_TOO_LARGE' });
+  if ((init.method ?? 'GET').toUpperCase() !== (endpoint === 'action' ? 'POST' : 'GET')) return appRefusal('METHOD_NOT_ALLOWED', exchange);
+  if (headers.get('authorization') !== 'Bearer token-383') return appRefusal('UNAUTHORIZED', exchange);
+  if (headers.get('x-game-epoch') !== GAME_EPOCH) return appRefusal('STALE_GAME', exchange);
+  if ([...new URLSearchParams(search).keys()].some((key) => !['after', 'ref'].includes(key))) return appRefusal('BAD_QUERY', exchange);
+  if (endpoint !== 'action') return init.body == null ? null : appRefusal('BAD_QUERY', exchange);
+  if (typeof init.body !== 'string' || Buffer.byteLength(init.body) > 16384) return appRefusal('PAYLOAD_TOO_LARGE', exchange);
   let body;
-  try { body = JSON.parse(init.body); } catch { return reply(400, { code: 'BAD_JSON' }); }
-  if (body === null || typeof body !== 'object' || Array.isArray(body)) return reply(400, { ok: false, code: 'BAD_JSON' });
-  if ('token' in body) return reply(400, { code: 'BAD_COMMAND' });
+  try { body = JSON.parse(init.body); } catch { return appRefusal('BAD_JSON', exchange); }
+  // proxyGame's `'token' in parsed` throws on JSON that is not an object or an array (hostError answers
+  // the thrown error's missing code as APP_UNAVAILABLE); an array passes, and the relay refuses it.
+  if (body === null || typeof body !== 'object') return appRefusal('APP_UNAVAILABLE', exchange);
+  if ('token' in body) return appRefusal('BAD_COMMAND', exchange);
   return null;
 }
 const noticeOf = (app) => { const { notice } = app.controller.state; return notice === null ? null : { ...notice }; };
-function appTable(network, clock) {
+function appTable(network, clock, relay) {
   const { now } = clock;
+  assert.ok(relay && typeof relay.attach === 'function', 'the case\'s relay is the recorded relay');
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
   const tableNode = (id) => table.document.querySelector('#table').contentDocument.querySelector(`#${id}`);
@@ -563,9 +580,16 @@ function appTable(network, clock) {
   const noop = () => {};
   // The host's app token, where the lobby leaves it for the table (app-transport.js authToken).
   const values = new Map([['holdem-app-token', 'token-383']]), posts = [], intervals = [];
-  let ticks = 0, es = null, connWords = false, attemptShown = 0;
-  // The relay's event stream.
+  let ticks = 0, es = null, connWords = false, attemptShown = 0, entropy = 1;
+  // The relay's event stream: the frames of the publications the recorded relay committed, in order
+  // (`commit`), each as the relay wrote it.
   const encoder = new TextEncoder(), history = [];
+  // Every answer the table's fetch got, as its network gave it: its endpoint, status and body text.
+  const answers = [];
+  // #397: where the case's answers break provenance (ENVELOPE above, and stream records the relay did not
+  // write), noted when it happens and reported at the case's next settle: the table's own code may catch
+  // the failure it causes.
+  const provenance = [];
   let attached = null, attaches = 0, hintClears = 0;
   // The attached stream the table last showed itself connected on (settled()).
   let connectedOn = null;
@@ -628,30 +652,65 @@ function appTable(network, clock) {
       return now;
     };
   }
-  const send = (text) => { try { attached.controller.enqueue(encoder.encode(text)); } catch { /* the transport has let it go */ } };
+  // A record of the relay's on the attached stream (the blank line that ends it added): one the recorded
+  // relay wrote, or a spectator's frame the case builds itself (`exempt`: #403's spectator cases, below).
+  const send = (record, { exempt = false } = {}) => {
+    if (!exempt && !relay.wrote(record)) provenance.push(`a stream record the relay did not write: ${record.slice(0, 120)}`);
+    try { attached.controller.enqueue(encoder.encode(`${record}\n\n`)); } catch { /* the transport has let it go */ }
+  };
   const broadcast = (count = Infinity) => {
     for (const entry of history) {
       if (!attached || count <= 0) break;
       if (entry.revision <= attached.lastRevision) continue;
-      // A host frame as sendCommitted writes it: the publication's payload (a view with no turn deadline,
-      // result hold or level clock) and `hint`, null with hints off, as in the lobby journey.
-      send(`id: ${entry.revision}\ndata: ${JSON.stringify({ ...entry.payload, hint: null })}\n\n`);
+      send(entry.record);
       attached.lastRevision = entry.revision; count -= 1;
     }
   };
+  // The table realm's own TypeError and the page's DOMException: what the page's fetch and streams fail
+  // with (a network failure, a dropped stream; an abort).
+  let TableTypeError = null;
+  const aborted = () => new DOMException('This operation was aborted', 'AbortError');
   const serve = (endpoint, signal) => {
     const after = Number(new URLSearchParams(endpoint.split('?')[1] ?? '').get('after')) || 0;
+    // What the recorded relay writes on attach with that cursor (attachSse): 'retry: 3000', then each
+    // frame of its history after the cursor (all it holds: it keeps the newest frames).
+    const opened = relay.attach(after);
+    assert.deepEqual({ status: opened.status, contentType: opened.contentType, retry: opened.records[0] }, { status: 200, contentType: 'text/event-stream', retry: 'retry: 3000' });
+    const backlog = opened.records.slice(1), held = history.filter(({ revision }) => revision > Math.min(Math.max(after, 0), relay.revision)).map(({ record }) => record);
+    assert.deepEqual(backlog, held.slice(held.length - backlog.length), 'the attach replays the newest committed frames after its cursor');
     let controller;
     attaches += 1;
     const body = new ReadableStream({ start(c) { controller = c; } });
     // Each attached stream has its own heartbeat, every 15 s from its attach (server/server.js:1718-1722),
     // which ends with the stream.
-    const mine = { controller, lastRevision: Math.min(Math.max(after, 0), history.at(-1)?.revision ?? 0), nextBeat: now() + 15000 };
+    const mine = { controller, lastRevision: Math.min(Math.max(after, 0), relay.revision), nextBeat: now() + 15000 };
     attached = mine;
-    signal?.addEventListener('abort', () => { if (attached === mine) attached = null; }, { once: true });
-    send('retry: 3000\n\n');
-    broadcast();
-    return { ok: true, status: 200, headers: { get: () => null }, body, json: async () => ({}) };
+    // The page's abort of the request errors the body it is reading (an AbortError), as a browser's does.
+    signal?.addEventListener('abort', () => { if (attached === mine) attached = null; try { controller.error(aborted()); } catch { /* already ended */ } }, { once: true });
+    for (const record of opened.records) {
+      send(record);
+      const id = /^id: (\d+)\n/.exec(record)?.[1];
+      if (id !== undefined) mine.lastRevision = Number(id);
+    }
+    return { [ENVELOPE]: 'stream', status: 200, body };
+  };
+  // The answer of a request whose signal aborts while it is on its way: the page's fetch rejects then.
+  const whileNotAborted = (answer, signal) => (!signal ? answer : new Promise((resolve, reject) => {
+    const abort = () => reject(aborted());
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve(answer).then((value) => { signal.removeEventListener('abort', abort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', abort); reject(error); });
+  }));
+  // The page's response to an envelope: its body (the text, or the stream's) read once.
+  const pageResponse = ({ status, text = null, body = null }) => {
+    let used = false;
+    const consume = async () => {
+      if (used || body?.locked) throw new TableTypeError('Body is unusable: Body has already been read');
+      used = true;
+      return body ? new Response(body).text() : text;
+    };
+    return { ok: status >= 200 && status < 300, status, statusText: STATUS_CODES[status], headers: { get: () => null }, body,
+      get bodyUsed() { return used || Boolean(body?.locked); }, text: consume, json: async () => tableJSON.parse(await consume()) };
   };
   // The transport's timers (app-transport.js schedules its 35 s watchdog and its back-off).
   const WATCHDOG = 35000, timers = new Map();
@@ -669,7 +728,13 @@ function appTable(network, clock) {
     // applies the app server's gate before the relay sees it (tools/app-server.js proxyGame and bodyOf),
     // as it would refuse what the table sends; then the case's network answers as the relay or the app
     // server does.
+    // #397: and as a browser's fetch answers: an abort rejects it with an AbortError, at once when its signal
+    // is already aborted (nothing is sent) and when it aborts while the answer is on its way; the response's
+    // body is read once (text() and json() share it: a second read throws the table realm's TypeError), and
+    // json() builds the body's objects in the table's own realm. The case's network answers with an
+    // envelope (ENVELOPE): an answer of no known source fails the fetch and is reported at the next settle.
     fetch: async (url, init = {}) => {
+      if (init.signal?.aborted) throw aborted();
       const request = new Request(new URL(String(url), PAGE_ORIGIN), init);
       const [route, search = ''] = String(url).split('?');
       assert.ok(route.startsWith(GAME_ROUTE), `a request on the game's route: ${url}`);
@@ -677,9 +742,9 @@ function appTable(network, clock) {
       const body = request.body === null ? null : await request.text();
       const isRead = endpoint === 'snapshot' || endpoint === 'action-status';
       if (endpoint === 'action') { try { posts.push(JSON.parse(body)); } catch { posts.push(body); } }
-      const refused = appServerGate(route.slice(GAME_ROUTE.length), search, { method: request.method, headers: request.headers, body });
-      // A browser's response.json() builds the body's objects in the table's own realm: parse the
-      // relay's answer there, rather than hand app.js the harness's objects.
+      // The request as the case's network sees it: what it answers it with is bound to it.
+      const exchange = { endpoint, forwarded: false };
+      const refused = appServerGate(route.slice(GAME_ROUTE.length), search, { method: request.method, headers: request.headers, body }, exchange);
       let sent = null;
       if (endpoint === 'action') { try { sent = JSON.parse(body).decisionId ?? null; } catch { /* not the table's body */ } }
       if (sent !== null) onTheWay.push(sent);
@@ -697,21 +762,47 @@ function appTable(network, clock) {
         // An opening's reads are those the table starts before it shows itself connected: one started
         // once the mark is on (a status read a hint-clear starts, say) is not held as the opening's.
         if (isRead && opening && !tableNode('conn').classList.contains('on')) { const hold = deferred(); opening.push(hold); await hold.promise; }
-        response = refused ?? await network(endpoint, init, serve);
+        response = refused ?? await whileNotAborted(network(endpoint, { ...init, body, exchange }, serve), init.signal);
+        const source = response?.[ENVELOPE];
+        const broken = source === undefined ? 'an answer of no known source'
+          : source === 'relay' && relay.issued(response) !== exchange ? 'a relay answer recorded for another request'
+            : source === 'app' && response.exchange !== exchange ? 'an app server refusal made for another request'
+              : source === 'app' && exchange.forwarded ? 'an app server refusal of a request the relay saw'
+                : source === 'case' && (!relay.spectating || response.exchange !== exchange || endpoint !== 'snapshot') ? 'a snapshot of the case\'s own outside the spectator\'s cases'
+                : source === 'stream' && !endpoint.startsWith('events?') ? 'a stream for a request that is not the stream\'s' : null;
+        if (broken) { provenance.push(`${broken} (${endpoint})`); throw new TableTypeError('Failed to fetch'); }
+        if (source !== 'stream') answers.push({ endpoint, status: response.status, text: response.text });
       } catch (error) { if (sent !== null) { refusal = { decisionId: sent, lost: String(error?.message), joined: reconciling > 0 }; refusedDecisions.add(sent); } throw error; }
       finally { if (sent !== null) onTheWay.splice(onTheWay.indexOf(sent), 1); if (isRead) reading -= 1; if (isRead && !preliminary) reconciling -= 1; }
-      if (endpoint === 'snapshot' && response.ok && readOn !== null && readOn === attached) answeredOn = readOn;
-      if (endpoint === 'action-status' && response.ok && (await response.json())?.paused === true) intervalWindow = true;
-      if (sent !== null && response.ok) { acceptedFor = sent; intervalWindow = true; }
-      if (sent !== null) refusal = response.ok ? null : { decisionId: sent, code: (await response.json())?.code ?? null, joined: reconciling > 0 };
-      if (sent !== null) { if (response.ok) refusedDecisions.delete(sent); else refusedDecisions.add(sent); }
-      return { ...response, json: async () => { const body = await response.json(); return body === undefined ? body : tableJSON.parse(JSON.stringify(body)); } };
+      const ok = response.status >= 200 && response.status < 300;
+      const answered = () => { try { return JSON.parse(response.text); } catch { return undefined; } };
+      if (endpoint === 'snapshot' && ok && readOn !== null && readOn === attached) answeredOn = readOn;
+      if (endpoint === 'action-status' && ok && answered()?.paused === true) intervalWindow = true;
+      // #397: the relay's receipt of a request the table sent, which the engine rejected (the loop's
+      // acknowledgement, server/action-receipts.js status): the answer to that action, as a refusal is,
+      // learned from the status. The decision is open again.
+      const rejected = endpoint === 'action-status' && ok && answered()?.phase === 'rejected' ? answered() : null;
+      if (rejected && posts.some((post) => post?.requestId === rejected.requestId)) {
+        if (acceptedFor === rejected.decisionId) acceptedFor = null;
+        refusedDecisions.add(rejected.decisionId);
+        const code = rejected.reason ?? 'ACTION_REJECTED';
+        if (refusal?.decisionId !== rejected.decisionId || refusal.code !== code) refusal = { decisionId: rejected.decisionId, code, cancelled: false, joined: false };
+      }
+      if (sent !== null && ok) { acceptedFor = sent; intervalWindow = true; }
+      // #397: a GAME_PAUSED the relay answered with the proof of the request's cancellation (server/server.js
+      // :1689-1701) is not the app server's (which the relay never saw): the request is cancelled.
+      const cancelled = response[ENVELOPE] === 'relay' && answered()?.code === 'GAME_PAUSED' && answered()?.cancelled !== undefined;
+      if (sent !== null) refusal = ok ? null : { decisionId: sent, code: answered()?.code ?? null, cancelled, joined: reconciling > 0 };
+      if (sent !== null) { if (ok) refusedDecisions.delete(sent); else refusedDecisions.add(sent); }
+      return pageResponse(response);
     },
     eventStream: (endpoint, options) => (es = tableEventStream(endpoint, { ...options, schedule, cancel, random: () => 0.5 })),
     recoverFinalSnapshot: async () => null, goToLogin: noop, HOST_TOKEN_KEY: 'holdem-host-token',
-    // initializeController's dynamic import: uuid.js itself, from the table's modules (with the page's crypto).
+    // initializeController's dynamic import: uuid.js itself, from the table's modules, with the page's crypto
+    // whose random bytes (#397) are a counter of the case's own: each case's requests carry the same ids
+    // run after run, so the relay's recorded histories of two cases that act alike are one.
     importModule: async (specifier) => { assert.equal(specifier, './uuid.js'); return { uuid: tableUuid }; },
-    crypto: globalThis.crypto,
+    crypto: { getRandomValues: (bytes) => { for (let i = 0; i < bytes.length; i += 1) bytes[i] = (entropy * 31 + i * 7) & 0xff; entropy += 1; return bytes; } },
     location: { search: `?appGame=g-383&epoch=${GAME_EPOCH}` }, window: { addEventListener: noop },
     sessionStorage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) },
     document: { body: { classList: { toggle: noop, add: noop } }, querySelectorAll: () => [], createElement: () => other() },
@@ -735,8 +826,9 @@ function appTable(network, clock) {
     amountEditor: { adopt: () => ({ value: 0 }), state: { text: '' } }, defaultRaiseTo: () => 0, markAmountValid: noop, bigDecision: () => false, raiseTo: 0,
     bbRaiseTo: () => null, POSTFLOP_PRESETS: new Set(), syncRaisePanel: noop, syncStepper: noop,
   });
-  // The table realm's own JSON, which builds the objects a browser's response.json() would.
+  // The table realm's own JSON, which builds the objects a browser's response.json() would, and its TypeError.
   const tableJSON = vm.runInContext('JSON', context);
+  TableTypeError = vm.runInContext('TypeError', context);
   // What app.js imports: the real modules where the table's state depends on them, in the table's realm.
   const { createActionController: realController, formatActionNotice, createHintState, formatHint, hintPotPercent, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink, uuid: tableUuid } = tableModules(context);
   // The state the attached controller last gave app.js to paint (its onState), which is what the table
@@ -774,6 +866,8 @@ function appTable(network, clock) {
     // press: a press of fold or of the retry sends one at most. Every case checks it wherever it waits.
     async settled() {
       await settled();
+      assert.deepEqual(provenance, [], 'every answer and stream record the table got came from the recorded relay or the app server\'s own refusals');
+      assert.deepEqual(relayOracle().violations, [], 'every recorded relay output replays byte for byte');
       if (lateDue()) await settled();
       // An attempt the transport's back-off started on the case's clock opens as reconnect()'s does.
       if (openingDue) { openingDue = false; await this.opened({ reopening: true }); }
@@ -839,9 +933,15 @@ function appTable(network, clock) {
       // read of the table's on its way (a pending reconciliation withholds the retry), the player sees
       // that refusal's notice and is offered the retry. A 503 RELAY_UNAVAILABLE is not such a refusal for
       // the table, which cannot tell whether the relay saw the action.
-      if (refusal?.code === 'GAME_PAUSED' && shownDecision === refusal.decisionId && !sending && reading === 0) {
+      if (refusal?.code === 'GAME_PAUSED' && !refusal.cancelled && shownDecision === refusal.decisionId && !sending && reading === 0) {
         assert.deepEqual({ notice: this.notice(), retry: this.offered('action-retry') },
           { notice: { hidden: false, text: NOTICE_WORDS[refusal.code] }, retry: true }, `the refusal (${refusal.code}) of the shown decision's action stays on the table`);
+      }
+      // #397: one the relay refused with the proof of its cancellation is settled: the player sees that it
+      // was cancelled, and no retry is offered (a new choice of the decision is a new request).
+      if (refusal?.cancelled && shownDecision === refusal.decisionId && !sending && reading === 0) {
+        assert.deepEqual({ notice: this.notice(), retry: this.offered('action-retry') },
+          { notice: { hidden: false, text: CANCELLED }, retry: false }, 'the proven cancellation of the shown decision\'s action stays on the table');
       }
       // While the table shows a decision whose last action was refused (any code: the retry is left to the
       // controller's reconciliation, but for GAME_PAUSED above) or whose answer the network lost, with
@@ -861,12 +961,13 @@ function appTable(network, clock) {
       // An answer that came while a reconciliation's read was on its way is reported with that
       // reconciliation: it is on the table once no such read is on its way, or once shown.
       if (refusal && shownDecision === refusal.decisionId && !sending && (!refusal.joined || reconciling === 0 || refusal.shown)) {
-        const said = refusal.lost ?? refusal.code;
+        const said = refusal.lost ?? (refusal.cancelled ? 'ACTION_CANCELLED' : refusal.code);
         assert.ok(Object.hasOwn(NOTICE_WORDS, said), `an answer these cases know the words of: ${said}`);
         assert.deepEqual(this.notice(), { hidden: false, text: NOTICE_WORDS[said] },
           `the answer (${said}) to the shown decision's action stays on the table`);
         refusal.shown = true;
       }
+      assert.deepEqual(provenance, [], 'every answer and stream record the table got came from the recorded relay or the app server\'s own refusals');
     },
     // The journey's drive (test/browser/lobby-session-journey.mjs FOLD_DRIVE): with the bar up and fold
     // enabled, it clicks fold, and once more if the button armed itself (a check was free). app.js's
@@ -906,47 +1007,52 @@ function appTable(network, clock) {
     noteField: () => tableNode('intent-note'),
     // The journey's two clicks on fold without its checks: once, and again if it armed itself.
     driveFold: () => { const fold = tableNode('btn-fold'); fold.click(); if (fold.classList.contains('is-armed')) fold.click(); },
-    // The relay commits a publication (a snapshot: its revision and view). The frame's payload is the
-    // view and the publication's events (server/server.js:1496-1517): the loop publishes a new view with
-    // the public events of the step that produced it, and republishes a view it already published with
-    // none (its view-only publication, tools/publish.js:263-268).
-    commit: ({ revision, view }) => {
-      assert.ok(revision > (history.at(-1)?.revision ?? 0));
-      const events = history.at(-1)?.payload.view === view ? [] : EVENTS_OF.get(view) ?? [];
-      history.push({ revision, payload: { view, ...(events.length ? { events } : {}) } });
+    // The recorded relay committed a publication: its frame (relayRecording's publish), sent to the attached
+    // stream by `broadcast`, and to a stream that attaches later by the relay's own attach.
+    commit: (frame) => {
+      assert.ok(frame.revision > (history.at(-1)?.revision ?? 0) && relay.wrote(frame.record), 'a frame the recorded relay committed');
+      history.push(frame);
     },
-    // #403: the relay commits a publication with no view (the loop's narration, say: tools/publish.js:270-274
-    // sends `messages` alone, and server/server.js:1496-1521 puts in the frame only what the publication
-    // carries). The table applies its revision and calls no observe().
-    commitPayload: ({ revision, payload }) => {
-      assert.ok(revision > (history.at(-1)?.revision ?? 0) && payload.view === undefined);
-      history.push({ revision, payload });
-    },
-    // #403: the relay's replay history is bounded (server/server.js trimHistoryBudget, HISTORY_BUDGET_BYTES):
-    // its oldest frames go first, so a stream that attaches after them never gets them. The frames up to
-    // `revision` go here, one at least staying (the relay keeps the newest).
-    trimHistory: (revision) => {
-      while (history.length > 1 && history[0].revision <= revision) history.shift();
-    },
-    // #403: once the host's seat is out of a tournament the relay sends the host's stream, instead of its
+    // #403 ②: once the host's seat is out of a tournament the relay sends the host's stream, instead of its
     // frames, a snapshot of the spectator's view at each new revision (server/server.js sendCommitted
-    // :1273-1278, publicSnapshot :984-990): `{ snapshot }`, with no hint.
+    // :1273-1278, publicSnapshot :984-990): `{ snapshot }`, with no hint. The recorded relay is a solo
+    // lobby game's, with no tournament to leave: these frames are the case's own (#397's exception for
+    // the spectator's cases, recorded with the spectator's axis later), and only these.
     spectate: ({ revision, snapshot }) => {
       if (!attached) return;
-      send(`id: ${revision}\ndata: ${JSON.stringify({ snapshot })}\n\n`);
+      assert.ok(relay.spectating, 'the case sends its own spectator\'s frame only once the host\'s seat is out');
+      assert.equal(snapshot.viewerRole, 'spectator', 'a spectator\'s frame');
+      send(`id: ${revision}\ndata: ${JSON.stringify({ snapshot })}`, { exempt: true });
       attached.lastRevision = revision;
     },
     broadcast,
-    // The relay accepts an action: it writes `hint-clear` for the decision it holds to every host stream
-    // (server/server.js clearHintClients, called at :1694), before it answers the POST.
-    hintClear: (decisionId) => {
+    // The relay accepted an action: the 'hint-clear' it wrote to every host stream (server/server.js
+    // clearHintClients, called at :1694), from the recording, reaches the attached stream.
+    hintClear: (records) => {
       if (!attached) return;
+      const clears = records.filter((record) => record.startsWith('event: hint-clear\n'));
+      assert.equal(clears.length, 1, 'the relay wrote one hint-clear when it accepted the action');
       hintClears += 1;
-      send(`event: hint-clear\ndata: ${JSON.stringify({ gameEpoch: GAME_EPOCH, decisionId })}\n\n`);
+      send(clears[0]);
     },
     get hintClears() { return hintClears; },
-    // The dying relay ends the attached stream.
-    drop: () => { if (!attached) return; const { controller } = attached; attached = null; try { controller.error(new TypeError('terminated')); } catch { /* already gone */ } },
+    // The dying relay's stream fails as the page's fetch body does when its connection breaks: with the
+    // table realm's TypeError.
+    drop: () => { if (!attached) return; const { controller } = attached; attached = null; try { controller.error(new TableTypeError('network error')); } catch { /* already gone */ } },
+    // #397: a relay that stops (server/server.js close) ends each stream cleanly: the body's end, with no
+    // error, after the frames it sent.
+    end: () => { if (!attached) return; const { controller } = attached; attached = null; try { controller.close(); } catch { /* already gone */ } },
+    // A network failure as the page's fetch rejects with it.
+    networkError: () => new TableTypeError('Failed to fetch'),
+    // The provenance violations noted so far (each settle reports them).
+    get provenance() { return provenance.slice(); },
+    // The answers the table's fetch got (other than a stream's), in order.
+    get answers() { return answers.slice(); },
+    // The table's own fetch (the page's, through the app server's gate), for a request no control of
+    // app.js sends.
+    pageFetch: (...args) => context.fetch(...args),
+    // A record put on the attached stream as the relay's (a negative control: see the provenance tests).
+    forge: (record) => { if (attached) send(record); },
     // Whether a stream is attached to the relay (the transport is reading or about to read it), and
     // how many times the relay has attached one.
     get attached() { return attached !== null; },
@@ -1021,7 +1127,7 @@ function appTable(network, clock) {
     // The relay's heartbeat on an attached stream, the transport's timers that are due, and app.js's
     // 2.5 s poll, on the case's clock.
     tick: () => {
-      while (attached && attached.nextBeat <= now()) { attached.nextBeat += 15000; send(':heartbeat\n\n'); }
+      while (attached && attached.nextBeat <= now()) { attached.nextBeat += 15000; send(relay.heartbeat()); }
       for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
         if (timer.at > now() || (timer.ms < WATCHDOG && !automatic)) continue;
         timers.delete(id);
@@ -1330,23 +1436,155 @@ async function withViews(views, run) {
   use(views);
   try { return await run(); } finally { use(JOURNEY_VIEWS); }
 }
-// The host's snapshot as the relay builds it (server/server.js publicSnapshot): hint null with hints off,
-// as in the lobby journey, and an empty log, coach and training.
-const snapshotOf = (view, revision) => publicSnapshot({ revision, view, log: [], coach: [], training: [],
-  trainingAnnotations: {}, handReplays: {} });
-// The relay's action status (server/server.js:1793-1796 with server/action-receipts.js:448-460): the
-// decision it holds (null while the host's view has none: shared/multiplayer-publish.js:557), the
-// fold's receipt while that decision is the fold's, and the action gate. The receipt is 'accepted'
-// until the loop's wait takes it, 'delivered' from then (server/server.js:1253 and :1695, deliverSlot,
-// at once when the loop is already waiting; server/action-receipts.js:385); the loop acknowledges it
-// consumed only in the commit that publishes its next view (server/server.js:1640). `paused` is the
-// gate (readActionGatePaused): closed from resume until the loop resumes play (tools/game-loop.js:8193).
-const statusOf = (relay) => {
-  const decisionId = relay.held.view.legal?.decisionId ?? null;
-  const receipt = decisionId === FOLD.decisionId && relay.receipt ? { requestId: relay.receipt, phase: relay.receiptPhase }
-    : { requestId: null, phase: 'unreceived' };
-  return { ok: true, decisionId, ...receipt, paused: relay.paused };
-};
+// #397: each case's relay is the real relay, recorded (test/helpers/relay-oracle.mjs): every relay output a
+// case hands the table (a frame, a 'hint-clear', a heartbeat, the records of an attach, the answer to a
+// snapshot or status read and to an action) is what server/server.js wrote for the history of inputs the
+// case has given it so far, in the solo lobby game's store (the journey's session token, hints off,
+// control protocol 1). The inputs are the loop's (its publications, its waits, the gate it opens) and the
+// actions and reads that reach the relay; what stays a model is when they happen and when the outputs
+// reach the table, and the app server's own refusals (appRefusal). One recording oracle serves the file:
+// a history two cases share is recorded once.
+let RELAY_ORACLE = null;
+const relayOracle = () => (RELAY_ORACLE ??= createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault relay' }));
+function relayRecording() {
+  const oracle = relayOracle();
+  let node = oracle.root, publishId = 0, revision = 0, view, gate = 'playing';
+  // The actions the loop took (its wait's answers), by decision, and the decisions it waits on with no
+  // action yet (a wait parked at the relay).
+  const taken = new Map(), parked = new Set();
+  // Every record the case has met the recorded relay write, and the relay answers issued, each bound to
+  // the request it answers.
+  const records = new Set(), issued = new WeakMap();
+  const step = (op) => {
+    node = oracle.child(node, op);
+    const output = oracle.output(node);
+    for (const record of output.records) records.add(record);
+    return output;
+  };
+  const respond = (exchange, answer) => {
+    assert.ok(exchange && typeof exchange === 'object', 'a relay answer is bound to the request it answers');
+    exchange.forwarded = true;
+    const envelope = { [ENVELOPE]: 'relay', status: answer.status, text: answer.text };
+    issued.set(envelope, exchange);
+    return envelope;
+  };
+  // #403's spectator cases: once the host's seat is out (`leaveSeat`), the spectator's frames and the
+  // snapshots of the spectator's and the finished table are the case's own (`caseSnapshot`), and only then:
+  // the solo store the recording runs has no engine state for the relay to project a spectator's view from.
+  let spectating = false;
+  const rec = {
+    get node() { return node; },
+    get spectating() { return spectating; },
+    leaveSeat() { spectating = true; },
+    // A snapshot read answered with the case's own snapshot of the spectator's or the finished table.
+    caseSnapshot(exchange, snapshot) {
+      assert.ok(spectating, 'the case answers its own snapshot only once the host\'s seat is out');
+      assert.ok(snapshot.viewerRole === 'spectator' || snapshot.view?.gameOver === true, 'a spectator\'s or a finished table\'s snapshot');
+      exchange.forwarded = true;
+      return { [ENVELOPE]: 'case', exchange, status: 200, text: JSON.stringify(snapshot) };
+    },
+    // The relay with no decision (no publication yet): its status reads as the status of a decision the
+    // table no longer has.
+    get root() { return oracle.root; },
+    get revision() { return revision; },
+    // The view the relay holds (the last the loop published), and its decision.
+    get view() { return view; },
+    get decisionId() { return view?.legal?.decisionId ?? null; },
+    wrote: (record) => records.has(record),
+    issued: (envelope) => issued.get(envelope),
+    // The relay's action status now, as the case reads it (no request of the table's).
+    receipt: () => JSON.parse(oracle.read(node, { type: 'status' }).text),
+    // Whether the loop took an action of `decisionId`.
+    took: (decisionId) => taken.has(decisionId),
+    // The loop publishes `next` (the engine's view, with the public events of the step that produced it;
+    // or, when it is the view the loop published last, again with none: a view-only republication), or
+    // with no view, `messages` alone (its narration): tools/publish.js buildBody. With `applied`, it has
+    // applied the action of that decision it took: the publication carries its acknowledgement, consumed
+    // (tools/game-loop.js:8526, userActionAck). With `rejected` ({ decisionId, reason }), the engine
+    // refused the action of that decision it took, and the loop publishes the decision again, not view-only,
+    // with the acknowledgement rejected (republishAfterRejectedUserAction, :8443-8450). `turnDeadline`,
+    // `resultHold` and `levelClock` are the loop's own (buildBody). The frame the relay committed for it.
+    publish(next, { messages, applied, rejected, turnDeadline, resultHold, levelClock } = {}) {
+      const body = { publishId: ++publishId };
+      if (next !== undefined) {
+        body.view = next;
+        if (next === view && rejected === undefined) body.viewOnly = true;
+        else if (next !== view && EVENTS_OF.get(next)?.length) body.events = EVENTS_OF.get(next);
+      }
+      if (turnDeadline !== undefined) body.turnDeadline = turnDeadline;
+      if (resultHold !== undefined) body.resultHold = resultHold;
+      if (levelClock !== undefined) body.levelClock = levelClock;
+      for (const [decided, phase, reason] of [[applied, 'consumed', 'ACTION_APPLIED'], [rejected?.decisionId, 'rejected', rejected?.reason]]) {
+        if (decided === undefined) continue;
+        assert.ok(taken.has(decided), `the loop took the action of ${decided} it acknowledges`);
+        const { gameEpoch, decisionId, requestId, digest } = taken.get(decided);
+        body.actionAck = { gameEpoch, decisionId, requestId, digest, phase, reason };
+        // A rejected action leaves the decision open: the loop waits on it again.
+        if (phase === 'rejected') taken.delete(decided);
+      }
+      if (messages !== undefined) body.messages = messages;
+      const { answer, records: written } = step({ type: 'publish', body: JSON.stringify(body) });
+      assert.equal(answer.status, 200, `the relay commits the loop's publication: ${answer.text}`);
+      const committed = JSON.parse(answer.text);
+      assert.deepEqual({ applied: committed.applied, revision: committed.revision }, { applied: true, revision: revision + 1 });
+      revision = committed.revision;
+      if (next !== undefined) view = next;
+      assert.ok(written.length === 1 && written[0].startsWith(`id: ${revision}\n`), `the relay wrote the publication's frame: ${written}`);
+      return { revision, record: written[0] };
+    },
+    // The loop's control write: 'paused' while it is down and resuming, 'playing' once it resumes play
+    // (tools/game-loop.js:8193).
+    gate(state) { if (state !== gate) { gate = state; step({ type: 'gate', state }); } },
+    // The control file as readActionGatePaused finds it while the loop replaces it (no link left,
+    // tools/session-control.js:19-20; unreadable, :40-46), and readable again.
+    unreadable() { step({ type: 'unreadable' }); },
+    readable() { step({ type: 'readable' }); },
+    // The loop waits on `decisionId`: the relay hands it an action it holds accepted at once (the take);
+    // otherwise the wait is parked until an action arrives (server/server.js attachWait, deliverSlot).
+    wait(decisionId) {
+      if (parked.has(decisionId) || taken.has(decisionId)) return;
+      const status = rec.receipt();
+      if (status.decisionId === decisionId && status.phase === 'accepted') {
+        const { answer } = step({ type: 'take', decisionId });
+        taken.set(decisionId, JSON.parse(answer.text));
+      } else { step({ type: 'park', decisionId }); parked.add(decisionId); }
+    },
+    // The failed loop's relay replaced by the resumed session's, on the same store: what it restores (the
+    // receipt, the revision, the frames) is what the old relay held.
+    restart() {
+      assert.equal(parked.size, 0, 'no wait of the failed loop is parked');
+      const { before, after } = step({ type: 'restart' });
+      assert.deepEqual(after, before, 'the relay restarted on the same store restores its receipt, revision and history');
+    },
+    // An action reaching the relay, as the app server forwards it (the table's object without `seat`,
+    // tools/app-server.js:736-742): the relay's answer, bound to the request, and what it wrote.
+    action(body, exchange) {
+      const request = JSON.parse(body);
+      const forwarded = JSON.stringify(Object.fromEntries(Object.entries(request).filter(([key]) => key !== 'seat')));
+      const output = step({ type: 'action', decisionId: request.decisionId ?? null, body: forwarded });
+      if (output.waitAnswer) { parked.delete(request.decisionId); taken.set(request.decisionId, JSON.parse(output.waitAnswer.text)); }
+      return { answer: respond(exchange, output.answer), records: output.records, ok: output.answer.status === 200 };
+    },
+    // A read reaching the relay: its answer as the relay stood when it arrived (`at`, a node the case took
+    // then, for a read held on its way back).
+    snapshot: (exchange, at = node) => respond(exchange, oracle.read(at, { type: 'snapshot' })),
+    status: (exchange, at = node) => respond(exchange, oracle.read(at, { type: 'status' })),
+    // A stream attaching with cursor `after`: what the relay writes on it.
+    attach(after) {
+      const opened = oracle.read(node, { type: 'attach', after });
+      for (const record of opened.records) records.add(record);
+      return opened;
+    },
+    // A stream's heartbeat, as the relay writes it.
+    heartbeat() {
+      const { records: beat } = oracle.read(oracle.root, { type: 'heartbeat' });
+      assert.equal(beat.length, 1);
+      records.add(beat[0]);
+      return beat[0];
+    },
+  };
+  return rec;
+}
 // The journey's predicate on app.js's table, read as the player sees it: the table is first checked
 // against what the controller painted and the dock against what the predicate reads (assertShown).
 const readTable = (app, expression, clock) => { assertShown(app); return run(expression, app.table.document, clock.now); };
@@ -1384,11 +1622,11 @@ const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote =
   };
   // The stream stays live from here to the end: at every step the table shows itself connected.
   const live = (step) => assert.equal(app.connected(), true, `the table on the live stream shows itself connected ${step}`);
-  relay.held = { ...relay.held, revision: relay.held.revision + 1 };
-  app.commit(relay.held); app.broadcast();
+  const { rec } = relay;
+  app.commit(rec.publish(rec.view)); app.broadcast();
   await app.settled();
   live('after a later view');
-  assert.equal(app.revision(), relay.held.revision, 'the table applies the later view');
+  assert.equal(app.revision(), rec.revision, 'the table applies the later view');
   assert.equal(readTable(app, resumePollScript(clock.now() + 60000), clock), 'open', 'a later view of the same decision keeps it open');
   assertCleared(app);
   // app.js's 2.5 s poll runs on the open decision before the player acts: it sends nothing, and the
@@ -1424,10 +1662,10 @@ const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote =
     `the next decision takes the press: one fold, for it, with the note in its field (${nextNote === null ? 'left as the table holds it' : JSON.stringify(nextNote)})`);
   assert.ok(before.every(({ requestId }) => requestId !== next[0].requestId), 'a new request, not the fold\'s');
   await late('accepted', 'after the relay accepted the fold');
-  // The loop applies that fold: the relay commits the engine's view after it, on the same stream. The table
-  // applies it, and the next decision's bar closes with nothing left pending.
-  relay.held = snapshotOf(NEXT_APPLIED_VIEW, relay.held.revision + 1);
-  app.commit(relay.held); app.broadcast();
+  // The loop takes and applies that fold: the relay commits the engine's view after it, on the same stream.
+  // The table applies it, and the next decision's bar closes with nothing left pending.
+  rec.wait(NEXT.decisionId);
+  app.commit(rec.publish(NEXT_APPLIED_VIEW, { applied: NEXT.decisionId })); app.broadcast();
   await app.settled();
   live('after the view that follows the fold');
   await late('applied', 'after the view that follows the fold');
@@ -1435,7 +1673,7 @@ const stillOpen = async (app, relay, clock, { lateAnswer = 'sending', nextNote =
   clock.advance(2500); app.tick(); await app.settled();
   live('after the poll that follows the fold');
   assert.deepEqual({ revision: app.revision(), painted: app.paintedView(), bar: app.dock().bar, decisionId: app.controller.state.decisionId },
-    { revision: relay.held.revision, painted: JSON.stringify(relay.held.view), bar: false, decisionId: null }, 'the table applies the view after the next decision\'s fold, and its bar closes');
+    { revision: rec.revision, painted: JSON.stringify(rec.view), bar: false, decisionId: null }, 'the table applies the view after the next decision\'s fold, and its bar closes');
 };
 const deferred = () => { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve; }); return d; };
 
@@ -1508,7 +1746,8 @@ function assertFoldPosted(app, note) {
 // replaces state.json, and the lost answer's network error, whose message the controller keeps as its
 // code and which has the generic words.
 const NOTICE_WORDS = { GAME_PAUSED: PAUSED, STALE_DECISION: STALE, DECISION_CLOSED: CLOSED, ACTION_CANCELLED: CANCELLED,
-  RELAY_UNAVAILABLE: '게임 연결을 복구하고 있습니다. 잠시 기다려 주세요.', 'fetch failed': '요청 결과를 확인하지 못했습니다. 연결 상태를 확인해 주세요.' };
+  RELAY_UNAVAILABLE: '게임 연결을 복구하고 있습니다. 잠시 기다려 주세요.', 'Failed to fetch': '요청 결과를 확인하지 못했습니다. 연결 상태를 확인해 주세요.',
+  ILLEGAL_ACTION: '현재 가능한 액션과 금액을 확인하세요.' };
 // An open dock's other buttons offer the decision's legal actions, and only those: check when a check is
 // free, call otherwise; when a raise is legal, the raise over its range, or the all-in alone when the stack
 // is too short for the minimum raise.
@@ -1543,7 +1782,7 @@ function assertShown(app) {
     assert.equal(label, armed ? ARMED_FOLD_LABEL : FOLD_LABEL, 'the open dock\'s fold button is labelled as the action it takes');
     const view = [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === app.controller.state.decisionId);
     assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
-    assert.equal(app.paintedView(), JSON.stringify(snapshotOf(view, 0).view), 'the open dock is painted from the view of the controller\'s decision');
+    assert.equal(app.paintedView(), JSON.stringify(view), 'the open dock is painted from the view of the controller\'s decision');
     assertOffers(app, view.legal);
   } else {
     // A dock that is down, or up with its input blocked (fold disabled while a request is pending or
@@ -1594,7 +1833,7 @@ const OUTAGES = [['', {}], [', the outage refusing two attempts', { outage: 2 }]
 // it (app.js's onopen rejects; its disconnect() shuts input). Either way the transport calls onerror and
 // onretry and waits out its back-off. Reads made while no stream is attached are counted from here.
 async function refusedAttempt(app, relay, where) {
-  if (where === 'stream') relay.streamRefusal = { status: 503, code: 'RELAY_UNAVAILABLE' };
+  if (where === 'stream') relay.streamRefusal = 'RELAY_UNAVAILABLE';
   else relay.failNextRead = true;
   const attaches = app.attaches, before = reconnectingAttempt(app);
   assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
@@ -1613,12 +1852,13 @@ async function refusedAttempt(app, relay, where) {
 // waits.
 async function refusedFold({ note = '', dropAt = null, outage = 1 } = {}) {
   const clock = fakeClock();
-  const relay = { up: true, held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, waiting: true, gate: null,
+  const rec = relayRecording();
+  const relay = { rec, up: true, gate: null,
     failNextRead: false, streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, statusReads: [],
     holdDetachedReads: false, heldReads: [], holdRead: null };
   let app = null;
-  app = appTable(async (endpoint, { body, signal } = {}, serve) => {
-    if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
+  app = appTable(async (endpoint, { body, signal, exchange } = {}, serve) => {
+    if (endpoint.startsWith('events?') && relay.streamRefusal) { const code = relay.streamRefusal; relay.streamRefusal = null; return appRefusal(code, exchange); }
     if ((endpoint === 'snapshot' || endpoint === 'action-status') && !app?.attached) {
       relay.detachedReads += 1;
       // As in lostFold: a read started while no stream is attached, held on its way to the relay and
@@ -1627,27 +1867,28 @@ async function refusedFold({ note = '', dropAt = null, outage = 1 } = {}) {
     }
     if (endpoint === 'action') {
       if (relay.gate) await relay.gate;
-      // app-server.js:684-689 refuses an action while the loop is down; the resumed relay accepts it.
+      // app-server.js:684-689 refuses an action while the loop is down; the resumed relay answers it.
       // The app server's refusal while the loop is down: its body is the code alone (tools/app-server.js:689).
-      if (!relay.up) return reply(409, { code: 'GAME_PAUSED' });
+      if (!relay.up) return appRefusal('GAME_PAUSED', exchange);
       // The app server's pinned read meets the engine replacing state.json: 503, and the relay never sees it.
-      if (relay.refuseAction) { relay.refuseAction = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
-      relay.receipt = JSON.parse(body).requestId; relay.receiptPhase = relay.waiting ? 'delivered' : 'accepted';
-      app.hintClear(relay.held.view.legal?.decisionId ?? null);
-      return answered(relay, reply(200, { ok: true }));
+      if (relay.refuseAction) { relay.refuseAction = false; return appRefusal('RELAY_UNAVAILABLE', exchange); }
+      // The relay's answer; when it accepts the action, the 'hint-clear' it wrote reaches the stream first.
+      const { answer, records, ok } = rec.action(body, exchange);
+      if (ok) app.hintClear(records);
+      return answered(relay, answer);
     }
     // Where a case asks, the read the refusal's reconciliation starts held on its way until it lets it go.
     if ((endpoint === 'snapshot' || endpoint === 'action-status') && relay.holdRead && !relay.holdRead.taken) {
       relay.holdRead.taken = true; await relay.holdRead.promise;
     }
-    if (!relay.up) return reply(503, { code: 'SESSION_UNAVAILABLE' });
+    if (!relay.up) return appRefusal('SESSION_UNAVAILABLE', exchange);
     if (endpoint.startsWith('events?')) return serve(endpoint, signal);
-    if (endpoint === 'snapshot' && relay.failNextRead) { relay.failNextRead = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
-    if (endpoint === 'snapshot') return reply(200, relay.held);
-    if (endpoint === 'action-status') { const status = statusOf(relay); relay.statusReads.push(status.phase); return reply(200, status); }
+    if (endpoint === 'snapshot' && relay.failNextRead) { relay.failNextRead = false; return appRefusal('RELAY_UNAVAILABLE', exchange); }
+    if (endpoint === 'snapshot') return rec.snapshot(exchange);
+    if (endpoint === 'action-status') { const answer = rec.status(exchange); relay.statusReads.push(JSON.parse(answer.text).phase); return answer; }
     throw new Error(`unexpected request ${endpoint}`);
-  }, clock);
-  app.commit(relay.held);
+  }, clock, rec);
+  app.commit(rec.publish(FOLD_VIEW));
   await app.loading; await app.opened(); await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
   // The loop fails while the fold's POST is pending: the dying relay ends the stream first, then the
@@ -1682,7 +1923,10 @@ async function refusedFold({ note = '', dropAt = null, outage = 1 } = {}) {
     { canRetry: true, notice: { code: 'GAME_PAUSED' }, connected: false }, 'the refused fold is kept and offered for a retry');
   assert.deepEqual({ retry: app.retry(), notice: app.notice() }, { retry: { hidden: false, disabled: false, routine: false, label: RETRY_LABEL }, notice: { hidden: false, text: PAUSED } },
     'the player sees the retry and the refusal\'s notice, on a phone too');
-  Object.assign(relay, { up: true, paused: true, waiting: false, statusReads: [] });
+  // Resume: the loop, down, has closed the gate (paused), and the resumed session's relay starts on the same
+  // store; the loop is not yet waiting on the host's decision.
+  rec.gate('paused'); rec.restart();
+  Object.assign(relay, { up: true, statusReads: [] });
   return { clock, relay, app };
 }
 
@@ -1711,12 +1955,13 @@ const LOSS_SCHEDULES = {
 
 async function lostFold({ admitted = 'delivered', note = '', dropReconciling = null, outage = 1 } = {}) {
   const clock = fakeClock();
-  const relay = { mode: 'up', held: snapshotOf(FOLD_VIEW, 1), receipt: null, receiptPhase: null, paused: false, applyAfterStatus: false, hold: null, failNextRead: false,
+  const rec = relayRecording();
+  const relay = { rec, mode: 'up', foldReached: false, applyAfterStatus: false, hold: null, failNextRead: false,
     streamRefusal: null, detachedReads: 0, holdAnswers: false, answers: [], refuseAction: false, holdDetachedReads: false, heldReads: [],
     gateOpening: 0, nullReads: 0, gate: null, holdLoss: null, readQueue: null, readsUp: false, lost: false };
   let app = null;
-  app = appTable(async (endpoint, { body, signal } = {}, serve) => {
-    if (endpoint.startsWith('events?') && relay.streamRefusal) { const { status, code } = relay.streamRefusal; relay.streamRefusal = null; return reply(status, { code }); }
+  app = appTable(async (endpoint, { body, signal, exchange } = {}, serve) => {
+    if (endpoint.startsWith('events?') && relay.streamRefusal) { const code = relay.streamRefusal; relay.streamRefusal = null; return appRefusal(code, exchange); }
     if ((endpoint === 'snapshot' || endpoint === 'action-status') && !app?.attached) {
       relay.detachedReads += 1;
       // A read started while no stream is attached, held on its way to the relay (the app server's pinned
@@ -1726,7 +1971,6 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
     if (endpoint === 'action') {
       // As in refusedFold: an action held on its way to the relay until the case lets it go.
       if (relay.gate) await relay.gate;
-      const request = JSON.parse(body);
       // The relay accepts the fold and writes its 'hint-clear'; the loop fails on the damage, and the
       // answer never reaches the table. (The read 'hint-clear' starts meets the failed relay. One that
       // reached the relay first would find the fold admitted, but the stream's end and the lost answer
@@ -1734,47 +1978,57 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
       // end in 'unknown', with the retry offered.)
       // The loop was waiting on the host's decision, so it took the fold at once (delivered); or the fold
       // came between two of its polls, and the relay keeps it accepted (`admitted`) until a loop drains it.
-      if (relay.receipt === null) {
-        relay.receipt = request.requestId; relay.receiptPhase = admitted; app.hintClear(relay.held.view.legal?.decisionId ?? null);
+      if (!relay.foldReached) {
+        relay.foldReached = true;
+        const { records, ok } = rec.action(body, exchange);
+        assert.ok(ok, 'the relay accepted the fold');
+        assert.equal(rec.receipt().phase, admitted, `the relay holds the fold ${admitted}`);
+        app.hintClear(records);
         relay.mode = 'down';
         // Where a case asks, the loss itself held until it lets it go (see dropReconciling, below).
         if (relay.holdLoss) await relay.holdLoss.promise;
-        throw new TypeError('fetch failed');
+        throw app.networkError();
       }
       // The app server's pinned read meets the engine replacing state.json (tools/relay-access.js:122,
       // tools/app-server.js:756 and :788): 503 RELAY_UNAVAILABLE, and the relay never sees the request.
-      if (relay.refuseAction) { relay.refuseAction = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
-      // server/action-receipts.js: the same request's idempotent 200 while the relay holds its decision
-      // (with its 'hint-clear'); STALE_DECISION when it holds another decision or none.
-      if (relay.held.view.legal?.decisionId !== request.decisionId) return answered(relay, reply(409, { ok: false, code: 'STALE_DECISION' }));
-      app.hintClear(request.decisionId);
-      return answered(relay, reply(200, { ok: true }));
+      if (relay.refuseAction) { relay.refuseAction = false; return appRefusal('RELAY_UNAVAILABLE', exchange); }
+      // The relay's answer (server/action-receipts.js: the same request's idempotent answer while the relay
+      // holds its decision; STALE_DECISION when it holds another decision or none), with the 'hint-clear'
+      // of an acceptance.
+      const { answer, records, ok } = rec.action(body, exchange);
+      if (ok) app.hintClear(records);
+      return answered(relay, answer);
     }
     // Where a case schedules the fold's own events (`dropReconciling`), every read held on its way until the
     // schedule answers it: by the relay as it stood before the fault, the fold admitted, if the read left
     // before the fold's answer was lost and the case has it reach the relay first (`readsUp`); else by the
     // failed relay.
-    let up = false;
+    let up = false, at = rec.node;
     if ((endpoint === 'snapshot' || endpoint === 'action-status') && relay.readQueue) {
-      const held = deferred(); held.up = relay.readsUp && !relay.lost; held.endpoint = endpoint; relay.readQueue.push(held);
-      await held.promise; up = held.up;
+      // The relay as it stood when the read reached it (before the fault): the node then.
+      const held = deferred(); held.up = relay.readsUp && !relay.lost; held.endpoint = endpoint; held.at = rec.node; relay.readQueue.push(held);
+      await held.promise; up = held.up; at = held.at;
     }
     const mode = up ? 'up' : relay.mode;
-    if (mode === 'down') return reply(503, { code: 'SESSION_UNAVAILABLE' });
-    if (mode === '503') return reply(503, { code: 'RELAY_UNAVAILABLE' });
+    if (mode === 'down') return appRefusal('SESSION_UNAVAILABLE', exchange);
+    if (mode === '503') return appRefusal('RELAY_UNAVAILABLE', exchange);
     if (endpoint.startsWith('events?')) return serve(endpoint, signal);
-    if (endpoint === 'snapshot' && relay.failNextRead) { relay.failNextRead = false; return reply(503, { code: 'RELAY_UNAVAILABLE' }); }
+    if (endpoint === 'snapshot' && relay.failNextRead) { relay.failNextRead = false; return appRefusal('RELAY_UNAVAILABLE', exchange); }
     if (endpoint === 'snapshot') {
       // The snapshot the relay holds when the read arrives, answered once a held read is let go.
-      const answer = relay.held;
+      const answer = rec.snapshot(exchange, at);
       if (relay.hold) { const hold = relay.hold; relay.hold = null; await hold.promise; }
-      return reply(200, answer);
+      return answer;
     }
     if (endpoint === 'action-status') {
-      const status = statusOf(relay);
       // After onopen's read (its snapshot, then this status), the loop applies the fold: the relay
       // commits the view with no host decision, and reads meet the 503 while state.json is replaced.
-      if (relay.applyAfterStatus) { relay.applyAfterStatus = false; relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); relay.mode = '503'; }
+      if (relay.applyAfterStatus) {
+        const answer = rec.status(exchange, at);
+        relay.applyAfterStatus = false;
+        rec.wait(FOLD.decisionId); app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId })); relay.mode = '503';
+        return answer;
+      }
       // A read that crosses the gate's opening: the relay opened the control file just before the loop
       // replaced it, so the file it reads has no link left (tools/session-control.js:19-20) and
       // readActionGatePaused answers null (:40-46). The gate is open from then. `gateOpening` counts
@@ -1782,12 +2036,21 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
       // status twice, first inside app.js's getSnapshot for the hint (app.js:2356), then the controller's
       // own (action-controller.js:105), and the null goes to the controller's, the first answering
       // before the rename with the gate still closed.
-      if (relay.gateOpening && --relay.gateOpening === 0) { relay.paused = false; relay.nullReads += 1; return reply(200, { ...status, paused: null }); }
-      return reply(200, status);
+      if (relay.gateOpening && --relay.gateOpening === 0) {
+        rec.unreadable();
+        const answer = rec.status(exchange);
+        assert.equal(JSON.parse(answer.text).paused, null, 'the relay answers the read across the gate\'s opening paused: null');
+        rec.readable(); rec.gate('playing'); relay.nullReads += 1;
+        return answer;
+      }
+      return rec.status(exchange, at);
     }
     throw new Error(`unexpected request ${endpoint}`);
-  }, clock);
-  app.commit(relay.held);
+  }, clock, rec);
+  app.commit(rec.publish(FOLD_VIEW));
+  // The loop waits on the host's decision (the fold reaches the relay then, and the loop takes it at once),
+  // or (`admitted` 'accepted') polls for it and has not yet.
+  if (admitted === 'delivered') rec.wait(FOLD.decisionId);
   await app.loading; await app.opened(); await app.settled();
   assert.deepEqual({ decisionId: app.controller.state.decisionId, connected: app.connected() }, { decisionId: FOLD.decisionId, connected: true });
   // The fault ends the stream after the fold's answer is lost and its reconciliation has failed; or
@@ -1843,8 +2106,9 @@ async function lostFold({ admitted = 'delivered', note = '', dropReconciling = n
   assert.deepEqual({ canRetry: app.controller.state.canRetry, connected: app.connected() }, { canRetry: !learned, connected: false });
   if (learned) assert.equal(app.offered('action-retry'), false, 'no retry of the fold the table read delivered');
   else assert.deepEqual(app.retry(), { hidden: false, disabled: false, routine: false, label: RETRY_LABEL }, 'the player sees the retry, on a phone too');
-  // The resumed relay, its gate closed until the loop resumes play.
-  Object.assign(relay, { mode: 'up', paused: true });
+  // The resumed relay (the session's new relay on the same store), its gate closed until the loop resumes play.
+  rec.gate('paused'); rec.restart();
+  relay.mode = 'up';
   return { clock, relay, app };
 }
 
@@ -1884,12 +2148,13 @@ async function pathOne(order, { note = '', editNote = null, nextNote = null, dro
   // The loop waits (taking the retry the relay accepted), then applies it: the relay commits the view
   // with no host decision the fold leaves, and broadcasts it (apply). Later the relay commits the host's
   // next decision and broadcasts it (deal).
-  const wait = () => { relay.waiting = true; if (relay.receiptPhase === 'accepted') relay.receiptPhase = 'delivered'; };
+  const { rec } = relay;
+  const wait = () => rec.wait(FOLD.decisionId);
   const apply = () => {
-    assert.ok(relay.receipt, 'the retry was accepted');
-    wait(); relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); app.broadcast();
+    assert.ok(rec.receipt().requestId, 'the retry was accepted');
+    wait(); app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId })); app.broadcast();
   };
-  const deal = () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); app.broadcast(); };
+  const deal = () => { app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // `expected`: the poll's answers after its first, a press of the retry; 'retry' marks another press.
   const { steps, expected, refuse = false, holdReads = false, through = null } = {
@@ -1906,13 +2171,13 @@ async function pathOne(order, { note = '', editNote = null, nextNote = null, dro
     'retry, then the next decision': { steps: [null, apply, deal, reconnect], expected: ['waiting', 'waiting', 'open'] },
     'retry refused by the 503, then the reconnect': { refuse: true,
       steps: [null, async () => {
-        assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, receipt: relay.receipt },
+        assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, receipt: rec.receipt().requestId },
           { phase: 'unreceived', canRetry: true, receipt: null }, 'the refused retry is offered again');
         await reconnect();
       }, null, apply, deal], expected: ['retry', 'waiting', 'waiting', 'open'] },
     'retry refused by the 503, its read held across the reconnect': { refuse: true, holdReads: true,
       steps: [null, async () => {
-        assert.deepEqual({ held: relay.heldReads.length > 0, phase: app.controller.state.phase, receipt: relay.receipt },
+        assert.deepEqual({ held: relay.heldReads.length > 0, phase: app.controller.state.phase, receipt: rec.receipt().requestId },
           { held: true, phase: 'reconciling', receipt: null }, 'the controller\'s read after the 503 is held');
         relay.holdDetachedReads = false;
         await reconnect();
@@ -1935,13 +2200,13 @@ async function pathOne(order, { note = '', editNote = null, nextNote = null, dro
       `the table, its reopening's read ${through + 1} on its way, still shows the refusal and offers the refused fold's retry`);
   } else if (order.startsWith('reconnect')) {
     await reconnect();
-    assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: noticeOf(app), paused: relay.paused },
+    assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, notice: noticeOf(app), paused: rec.receipt().paused },
       { phase: 'unreceived', canRetry: true, notice: { code: 'GAME_PAUSED' }, paused: true }, 'the reconnected table still offers the retry while the gate is closed');
     await app.intervalOnAnswer();
   }
   // The loop resumes play: the gate opens. The manager then reports playing, and the journey starts its
   // poll.
-  relay.paused = false;
+  rec.gate('playing');
   if (order === 'reconnect, the loop already waiting') wait();
   const reads = relay.statusReads.length;
   const { answers, seen, result } = await pollAfterResume(app, clock, steps);
@@ -2083,8 +2348,9 @@ async function pathThree(order, { note = '', editNote = null, nextNote = null, d
   if (editNote) app.editNoteOnReopening(editNote);
   // The loop applies the fold: the relay commits the view with no host decision, then the next
   // decision, and broadcasts each.
-  const applied = () => { relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held); app.broadcast(); };
-  const nextDecision = () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); app.broadcast(); };
+  const { rec } = relay;
+  const applied = () => { rec.wait(FOLD.decisionId); app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId })); app.broadcast(); };
+  const nextDecision = () => { app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // The old view after the retry's STALE_DECISION: the bar up, fold enabled, and the notice shown. The
   // bare predicate the poll used before #383 takes this table as open. A player who presses fold there,
@@ -2116,7 +2382,7 @@ async function pathThree(order, { note = '', editNote = null, nextNote = null, d
     overtakenRead.resolve(); await app.settled();
     assert.deepEqual({ decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, disabled: app.controller.state.disabled },
       { decisionId: NEXT.decisionId, phase: 'unknown', disabled: true }, 'the overtaken read fails as stale and leaves input shut');
-    relay.held = { ...relay.held, revision: 4 }; app.commit(relay.held); app.broadcast();
+    app.commit(rec.publish(rec.view)); app.broadcast();
   };
   // The last step: the attempt fails, the loop commits the next decision, and the transport waits out
   // its back-off on the case's clock.
@@ -2218,7 +2484,7 @@ async function pathThree(order, { note = '', editNote = null, nextNote = null, d
       { decisionId: null, phase: 'paused', canRetry: false, requestId: null, connected: true }, 'the view with no host decision drops the fold\'s request while the gate is closed');
   } else if (order === 'reconnect before the fold drained') {
     // No poll of the loop took the fold before the fault: the resumed relay still holds it accepted.
-    assert.equal(relay.receiptPhase, 'accepted');
+    assert.equal(rec.receipt().phase, 'accepted');
     await reconnect();
     assert.deepEqual({ decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, canRetry: app.controller.state.canRetry,
       requestId: app.controller.state.requestId, disabled: app.controller.state.disabled, connected: app.connected() },
@@ -2226,8 +2492,8 @@ async function pathThree(order, { note = '', editNote = null, nextNote = null, d
       'the accepted fold, read with the gate closed, keeps the request and shuts input with no retry');
     // The pause barrier drains the receipt and the loop applies the fold: the relay commits the view with
     // no host decision, its frame not yet sent. The gate then opens.
-    relay.receiptPhase = 'delivered';
-    relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held);
+    rec.wait(FOLD.decisionId);
+    app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId }));
   } else {
     await reconnect();
     assert.deepEqual({ phase: app.controller.state.phase, canRetry: app.controller.state.canRetry, disabled: app.controller.state.disabled },
@@ -2242,7 +2508,7 @@ async function pathThree(order, { note = '', editNote = null, nextNote = null, d
   }
   // The loop resumes play: the gate opens. The manager then reports playing, and the journey starts its
   // poll.
-  relay.paused = false;
+  rec.gate('playing');
   const attaches = app.attaches;
   const { answers, seen, result } = await pollAfterResume(app, clock, steps);
   if (retried) assert.match(answers[0], /^retry: /);
@@ -2492,16 +2758,17 @@ async function runAppOrder(path, stretches) {
   const { clock, relay, app } = path === 1 ? await refusedFold({ note: TYPED_NOTE, dropAt, outage }) : await lostFold({ note: TYPED_NOTE, dropReconciling, outage });
   const events = {
     R: () => app.reconnect(),
-    S: async () => { relay.streamRefusal = { status: 503, code: 'RELAY_UNAVAILABLE' }; await app.reconnect(); relay.streamRefusal = null; },
+    S: async () => { relay.streamRefusal = 'RELAY_UNAVAILABLE'; await app.reconnect(); relay.streamRefusal = null; },
     F: async () => { relay.failNextRead = true; await app.reconnect(); relay.failNextRead = false; },
     W: async () => { relay.applyAfterStatus = true; await app.reconnect(); relay.applyAfterStatus = false; relay.mode = 'up'; },
     A: () => {
-      if (path === 1) assert.ok(relay.receipt && relay.waiting, 'the loop took the retry before it applied it');
-      relay.held = snapshotOf(APPLIED_VIEW, 2); app.commit(relay.held);
+      if (path === 1) assert.ok(relay.rec.took(FOLD.decisionId), 'the loop took the retry before it applied it');
+      relay.rec.wait(FOLD.decisionId);
+      app.commit(relay.rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId }));
     },
-    G: () => { relay.paused = false; },
-    T: () => { relay.waiting = true; if (relay.receiptPhase === 'accepted') relay.receiptPhase = 'delivered'; },
-    N: () => { relay.held = snapshotOf(NEXT_VIEW, 3); app.commit(relay.held); },
+    G: () => relay.rec.gate('playing'),
+    T: () => relay.rec.wait(FOLD.decisionId),
+    N: () => app.commit(relay.rec.publish(NEXT_VIEW)),
     D: () => app.broadcast(1),
     // A P before any retry was sent, or after the held answer was let through late, lets nothing through:
     // the run goes on as the same run without P from here, and meets every final check (#396).
@@ -2528,7 +2795,7 @@ async function runAppOrder(path, stretches) {
       // The poll can open the next decision before the steps are spent (a read finds it first).
       assert.equal(seen.slice(0, steps.length).at(-1).ticks, 0, 'app.js\'s 2.5 s poll did not run before the last event');
     }
-    assert.equal(relay.held.view.legal?.decisionId, NEXT.decisionId, 'the relay holds the next decision');
+    assert.equal(relay.rec.decisionId, NEXT.decisionId, 'the relay holds the next decision');
     assert.deepEqual({ decisionId: app.controller.state.decisionId, notice: noticeOf(app), disabled: app.controller.state.disabled, connected: app.connected() },
       { decisionId: NEXT.decisionId, notice: null, disabled: false, connected: true }, 'the poll opened only the next decision');
     assertCleared(app);
@@ -2681,40 +2948,42 @@ test('#383: an evaluation that fails after resume is recorded, and a later poll 
 });
 
 // #403: where the table and its action controller part ways, through app.js's own code (appTable). The
-// relay here holds one host decision at a time and answers as the cases name: its snapshot, its action
-// status (server/action-receipts.js status: the decision, the receipt of the last request taken for it,
-// the gate), and each action.
-function displayRelay(held) {
-  const relay = { held, taken: null, paused: false, snapshots: [], holdStatus: null, holdAnswers: false, answers: [], answer: () => reply(200, { ok: true }) };
-  relay.status = () => {
-    const decisionId = relay.held.view?.legal?.decisionId ?? null;
-    const receipt = relay.taken?.decisionId === decisionId ? { requestId: relay.taken.requestId, phase: 'delivered' } : { requestId: null, phase: 'unreceived' };
-    return { ok: true, decisionId, ...receipt, paused: relay.paused };
-  };
-  relay.network = (app) => async (endpoint, { body, signal } = {}, serve) => {
-    if (endpoint.startsWith('events?')) return serve(endpoint, signal);
+// relay is the recorded relay (relayRecording): its snapshot, its action status and its answer to each
+// action. A case holds a status read on its way (`holdStatus`), plans the app server's refusal of a
+// snapshot read (`snapshots`), and holds the answers to actions (`holdAnswers`).
+function displayRelay() {
+  const rec = relayRecording();
+  const relay = { rec, snapshots: [], holdStatus: null, holdAnswers: false, answers: [], spectator: null, streamRefusals: [], attaches: [] };
+  relay.network = (app) => async (endpoint, { body, signal, exchange } = {}, serve) => {
+    // A planned refusal of the next stream: the app server's own, before the relay's headers (#397:
+    // 409 APP_UNAVAILABLE, openUpstream's lost upstream socket, tools/app-server.js:66).
+    if (endpoint.startsWith('events?') && relay.streamRefusals.length) return appRefusal(relay.streamRefusals.shift(), exchange);
+    if (endpoint.startsWith('events?')) { relay.attaches.push(Number(new URLSearchParams(endpoint.split('?')[1]).get('after'))); return serve(endpoint, signal); }
     // A planned refusal of the next snapshot read: the app server's 503 while the relay it would pin is
     // replaced (tools/app-server.js:788).
-    if (endpoint === 'snapshot') return relay.snapshots.shift() === 'refused' ? reply(503, { code: 'RELAY_UNAVAILABLE' }) : reply(200, relay.held);
+    if (endpoint === 'snapshot') {
+      if (relay.snapshots.shift() === 'refused') return appRefusal('RELAY_UNAVAILABLE', exchange);
+      return relay.spectator ? rec.caseSnapshot(exchange, relay.spectator) : rec.snapshot(exchange);
+    }
     if (endpoint === 'action-status') {
       const hold = relay.holdStatus;
       if (hold && !hold.taken) { hold.taken = true; await hold.promise; }
-      return reply(200, relay.status());
+      // The spectator's and the finished table hold no decision of the host's: the relay's status then.
+      return rec.status(exchange, relay.spectator ? rec.root : rec.node);
     }
     if (endpoint === 'action') {
-      const answer = relay.answer(JSON.parse(body));
-      if (answer.ok) {
-        relay.taken = JSON.parse(body);
-        app().hintClear(relay.held.view?.legal?.decisionId ?? null);
-      }
+      const { answer, records, ok } = rec.action(body, exchange);
+      if (ok) app().hintClear(records);
       return answered(relay, answer);
     }
     throw new Error(`unexpected request ${endpoint}`);
   };
   return relay;
 }
-// A narration the loop publishes with no view (tools/publish.js:270-274).
-const NARRATION = { messages: [{ type: 'narration', text: '다음 핸드를 준비하는 중' }] };
+// A narration the loop publishes with no view (tools/publish.js:270-274). #397: each nearly as large as a
+// publication may be (publish-contract.js MAX_PUBLISH_BODY_BYTES), so the relay's replay history (1 MiB,
+// server/server.js trimHistoryBudget) holds few of them.
+const narration = (n) => [{ type: 'narration', text: `다음 핸드를 준비하는 중 ${n} ${'.'.repeat(60000)}` }];
 const shownDecision = (app) => JSON.parse(app.heldView())?.legal?.decisionId ?? null;
 
 // #403 ①: app.js paints a read's snapshot only when it is not older than the last frame it applied
@@ -2726,38 +2995,44 @@ const shownDecision = (app) => JSON.parse(app.heldView())?.legal?.decisionId ?? 
 // screen), and the next poll, at the caught-up revision, paints the decision and opens it.
 test('#403: a read whose paint app.js skips leaves the dock the table shows shut, and the next poll paints its decision', POLL, async () => {
   const clock = fakeClock();
-  const relay = displayRelay(snapshotOf(FOLD_VIEW, 1));
+  const relay = displayRelay(), { rec } = relay;
   let app = null;
-  app = appTable(relay.network(() => app), clock);
+  app = appTable(relay.network(() => app), clock, rec);
   try {
-    app.commit(relay.held);
+    app.commit(rec.publish(FOLD_VIEW));
     await app.loading; await app.opened(); await app.settled();
     assert.deepEqual({ shown: shownDecision(app), decisionId: app.controller.state.decisionId, connected: app.connected(), dock: app.dock() },
       { shown: FOLD.decisionId, decisionId: FOLD.decisionId, connected: true, dock: { bar: true, shown: true, fold: true } });
-    // The stream drops. While the table is away the relay commits the next decision, then a narration with no
-    // view, and its replay history drops the next decision's frame before the table attaches again.
+    // The stream drops. While the table is away the relay commits the next decision, then narrations with no
+    // view, until its replay history (server/server.js trimHistoryBudget) has dropped the next decision's
+    // frame before the table attaches again.
     app.drop(); await app.settled();
-    relay.held = snapshotOf(NEXT_VIEW, 2); app.commit(relay.held);
-    app.commitPayload({ revision: 3, payload: NARRATION }); relay.held = snapshotOf(NEXT_VIEW, 3);
-    app.trimHistory(2);
-    // The reconnect: onopen's snapshot is the next decision at revision 3; the controller's own read of it is
-    // refused. Nothing is painted, and the replayed narration moves app.js to revision 3.
+    const next = rec.publish(NEXT_VIEW); app.commit(next);
+    const held = () => rec.attach(0).records.includes(next.record);
+    for (let n = 1; held(); n += 1) {
+      assert.ok(n <= 40, 'the relay\'s replay history drops the next decision\'s frame');
+      app.commit(rec.publish(undefined, { messages: narration(n) }));
+    }
+    const caughtUp = rec.revision;
+    // The reconnect: onopen's snapshot is the next decision at the relay's revision; the controller's own
+    // read of it is refused. Nothing is painted, and the replayed narrations move app.js to that revision.
     relay.snapshots = ['opening', 'refused'];
     assert.equal(await app.reconnect(), true, 'the transport reconnects');
     await app.settled();
     assert.deepEqual({ connected: app.connected(), revision: app.revision(), shown: shownDecision(app), decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, fold: app.dock().fold },
-      { connected: true, revision: 3, shown: FOLD.decisionId, decisionId: NEXT.decisionId, phase: 'unknown', fold: false },
+      { connected: true, revision: caughtUp, shown: FOLD.decisionId, decisionId: NEXT.decisionId, phase: 'unknown', fold: false },
       'the table shows the old decision, shut; the controller holds the next');
-    // The 2.5 s poll reads (unknown is polled): its snapshot is the next decision at revision 3. Before its
-    // status arrives the relay sends another narration with no view (revision 4).
+    // The 2.5 s poll reads (unknown is polled): its snapshot is the next decision at that revision. Before
+    // its status arrives the relay sends another narration with no view.
     relay.holdStatus = deferred();
     clock.advance(2500); app.tick(); await app.settled();
     assert.equal(relay.holdStatus.taken, true, 'the poll\'s read waits for its status');
-    app.commitPayload({ revision: 4, payload: NARRATION }); relay.held = snapshotOf(NEXT_VIEW, 4);
+    app.commit(rec.publish(undefined, { messages: narration(0) }));
     app.broadcast(); await app.settled();
-    assert.equal(app.revision(), 4, 'the narration moved app.js to revision 4');
+    assert.equal(app.revision(), caughtUp + 1, 'the narration moved app.js on');
     relay.holdStatus.resolve(); await app.settled();
-    // app.js skipped the read's paint (3 < 4): the table still shows the old decision, and its dock is shut.
+    // app.js skipped the read's paint (older than the narration): the table still shows the old decision,
+    // and its dock is shut.
     assert.deepEqual({ shown: shownDecision(app), fold: app.dock().fold, phase: app.controller.state.phase },
       { shown: FOLD.decisionId, fold: false, phase: 'unknown' }, 'the dock the table shows stays shut, in a phase the poll reads again');
     app.driveFold(); await app.settled();
@@ -2821,22 +3096,21 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
   ]) {
     await t.test(label, async () => {
       const clock = fakeClock();
-      const relay = displayRelay(snapshotOf(FOLD_VIEW, 1));
-      // The relay's decision moved on before the fold reached it (a participant's game gives the host a
-      // turn deadline, tools/session-manager.js actionTimeoutMsFor): holding another decision it answers
-      // STALE_DECISION (server/action-receipts.js:356) while the host is still seated. Only then is the
-      // hand that ended the host's seat committed (a POST after that meets the spectator guard first,
-      // server/server.js handleAction's SPECTATOR_READ_ONLY), its frame not yet on the table's stream.
-      relay.answer = () => reply(409, { ok: false, code: 'STALE_DECISION' });
+      const relay = displayRelay(), { rec } = relay;
       // Each publication moves the relay's revision: the next decision 2, the spectator's snapshot 3, the
       // finished table 4.
       const spectator = spectatorSnapshotAt(3);
       let app = null;
-      app = appTable(relay.network(() => app), clock);
+      app = appTable(relay.network(() => app), clock, rec);
       try {
-        app.commit(relay.held);
+        app.commit(rec.publish(FOLD_VIEW));
         await app.loading; await app.opened(); await app.settled();
-        relay.held = snapshotOf(NEXT_VIEW, 2);
+        // The relay's decision moved on before the fold reached it (a participant's game gives the host a
+        // turn deadline, tools/session-manager.js actionTimeoutMsFor): holding another decision it answers
+        // STALE_DECISION (server/action-receipts.js:356) while the host is still seated. Only then is the
+        // hand that ended the host's seat committed (a POST after that meets the spectator guard first,
+        // server/server.js handleAction's SPECTATOR_READ_ONLY), its frame not yet on the table's stream.
+        app.commit(rec.publish(NEXT_VIEW));
         relay.holdAnswers = pending;
         const { sent } = await app.pressFold();
         await app.settled();
@@ -2845,7 +3119,7 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
           assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'the refusal\'s notice is on the old decision');
         }
         assert.equal(app.posts.length, 1, 'the fold reached the relay before the seat was out');
-        relay.held = spectator;
+        rec.leaveSeat(); relay.spectator = spectator;
         const detached = app.controller;
         app.spectate({ revision: 3, snapshot: spectator }); await app.settled();
         assert.deepEqual({ controller: app.controller, bar: app.dock().bar, notice: app.notice() }, { controller: null, bar: false, notice: { hidden: true, text: '' } },
@@ -2853,7 +3127,7 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
         if (replaced) {
           // The game ends while the host watches; the stream drops, and the reconnect attaches another
           // controller to the finished host's table (app.js onopen).
-          relay.held = finishedSnapshotAt(4);
+          relay.spectator = finishedSnapshotAt(4);
           app.drop(); await app.settled();
           assert.equal(await app.reconnect(), true, 'the transport reconnects');
           await app.settled();
@@ -2868,5 +3142,314 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
         assert.equal(app.posts.length, 1);
       } finally { app.close(); }
     });
+  }
+});
+
+// #397: what the relay writes that the earlier hand-made relay did not, and the browser's and the
+// transport's meanings the harness did not have, each through app.js's own code on the recorded relay.
+const frameData = (record) => JSON.parse(record.split('\n').find((line) => line.startsWith('data: ')).slice('data: '.length));
+const pick = (value, keys) => Object.fromEntries(keys.filter((key) => Object.hasOwn(value, key)).map((key) => [key, value[key]]));
+async function recordedTable() {
+  const clock = fakeClock();
+  const relay = displayRelay(), { rec } = relay;
+  let app = null;
+  app = appTable(relay.network(() => app), clock, rec);
+  return { clock, relay, rec, app };
+}
+
+test('#397: the loop\'s turn deadline, level clock and narration reach the table in the relay\'s frame and snapshot, and a view without the clock clears it', POLL, async () => {
+  const { relay, rec, app } = await recordedTable();
+  try {
+    const at = '2026-12-15T00:00:30.000Z';
+    const turnDeadline = { decisionId: FOLD.decisionId, at };
+    const levelClock = { levelMs: 120000, remainingMs: 90000, at, running: true, nextBlinds: [FOLD_VIEW.blinds[0] * 2, FOLD_VIEW.blinds[1] * 2] };
+    const messages = [{ type: 'narration', text: '레벨이 곧 오릅니다' }];
+    const opened = rec.publish(FOLD_VIEW, { turnDeadline, levelClock, messages });
+    // The frame the relay wrote carries them as the loop sent them (server/server.js :1510-1521).
+    assert.ok(opened.record.startsWith('id: 1\n'), 'the frame of revision 1');
+    assert.deepEqual(pick(frameData(opened.record), ['turnDeadline', 'levelClock', 'messages', 'events']),
+      { turnDeadline, levelClock, messages, events: EVENTS_OF.get(FOLD_VIEW) });
+    app.commit(opened);
+    await app.loading; await app.opened(); await app.settled();
+    assert.deepEqual({ shown: shownDecision(app), dock: app.dock() }, { shown: FOLD.decisionId, dock: { bar: true, shown: true, fold: true } },
+      'the table opens the decision of the frame that carries the clock and the deadline');
+    // The opening's snapshot carries them too, and the log: the step's public events, then the narration.
+    const snapshot = JSON.parse(app.answers.find(({ endpoint }) => endpoint === 'snapshot').text);
+    assert.deepEqual(pick(snapshot, ['revision', 'turnDeadline', 'levelClock', 'resultHold', 'log']),
+      { revision: 1, turnDeadline, levelClock, resultHold: null, log: [...EVENTS_OF.get(FOLD_VIEW), ...messages] });
+    // The fold is taken and applied; the loop's next view carries no clock: the relay's frame clears the
+    // one shown (levelClock null), and no deadline (the decision closed).
+    relay.rec.wait(FOLD.decisionId);
+    const { sent } = await app.pressFold(); await sent; await app.settled();
+    const applied = rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
+    assert.deepEqual(pick(frameData(applied.record), ['levelClock', 'turnDeadline', 'actionAck']), { levelClock: null },
+      'a view without the clock clears the one shown, and the frame carries no deadline and no acknowledgement');
+    app.commit(applied); app.broadcast(); await app.settled();
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
+  } finally { app.close(); }
+});
+
+test('#397: a fold the relay refuses while the loop closes the gate carries its cancellation, the status lists it, and the decision opens again with the gate', POLL, async () => {
+  const { clock, rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    // The loop's pause barrier closes the gate (tools/game-loop.js); the app server still passes the action
+    // on (the manager plays until the barrier holds), and the relay refuses it with the proof of the
+    // request's cancellation (server/server.js :1689-1701).
+    rec.gate('pausing');
+    const { sent } = await app.pressFold(); await sent; await app.settled();
+    const refused = app.answers.findLast(({ endpoint }) => endpoint === 'action');
+    const body = JSON.parse(refused.text);
+    assert.equal(refused.status, 409);
+    assert.deepEqual({ ok: body.ok, code: body.code, cancelled: typeof body.cancelled === 'object' && !Array.isArray(body.cancelled) }, { ok: false, code: 'GAME_PAUSED', cancelled: true },
+      'the refusal carries the proof of cancellation, an object');
+    const [post] = app.posts;
+    // The status read after it lists the cancelled request (an array of request ids), with the gate paused.
+    const status = rec.receipt();
+    assert.deepEqual(pick(status, ['decisionId', 'requestId', 'phase', 'cancelled', 'paused']),
+      { decisionId: FOLD.decisionId, requestId: null, phase: 'unreceived', cancelled: [post.requestId], paused: true });
+    assert.deepEqual({ notice: app.notice(), phase: app.controller.state.phase, fold: app.dock().fold }, { notice: { hidden: false, text: CANCELLED }, phase: 'paused', fold: false },
+      'the table says the action was cancelled, and holds the decision while the game is paused');
+    // The loop resumes play: the gate opens. The next poll reads it, and the decision opens; the player's
+    // fold is a new request, which the relay accepts.
+    rec.gate('playing');
+    clock.advance(2500); app.tick(); await app.settled();
+    assert.deepEqual({ phase: app.controller.state.phase, dock: app.dock() }, { phase: 'idle', dock: { bar: true, shown: true, fold: true } }, 'the decision opens again');
+    const again = await app.pressFold(); await again.sent; await app.settled();
+    assert.equal(app.posts.length, 2);
+    assert.notEqual(app.posts[1].requestId, post.requestId, 'the new choice is a new request');
+    assert.deepEqual(pick(rec.receipt(), ['requestId', 'phase', 'cancelled']), { requestId: app.posts[1].requestId, phase: 'accepted', cancelled: [post.requestId] });
+  } finally { app.close(); }
+});
+
+test('#397: a fold the engine rejects: the relay\'s status carries the reason, and a new request of the decision lists the rejected one', POLL, async () => {
+  const { clock, rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    rec.wait(FOLD.decisionId);
+    const first = await app.pressFold(); await first.sent; await app.settled();
+    // The engine refuses the fold it took (ILLEGAL_ACTION): the loop publishes the decision again with the
+    // acknowledgement rejected and its narration code (tools/game-loop.js:8443-8450).
+    const again = rec.publish(FOLD_VIEW, { rejected: { decisionId: FOLD.decisionId, reason: 'ILLEGAL_ACTION' }, messages: [{ type: 'narration', code: 'ILLEGAL_RETRY' }] });
+    app.commit(again); app.broadcast(); await app.settled();
+    assert.equal(frameData(again.record).actionAck, undefined, 'the frame carries no acknowledgement: the table learns of it from the status');
+    clock.advance(2500); app.tick(); await app.settled();
+    assert.deepEqual({ notice: app.notice(), fold: app.dock().fold }, { notice: { hidden: false, text: NOTICE_WORDS.ILLEGAL_ACTION }, fold: true },
+      'the table says why, and the decision is open to choose again');
+    const [rejected] = app.posts;
+    assert.deepEqual(pick(rec.receipt(), ['decisionId', 'requestId', 'phase', 'reason', 'rejected']),
+      { decisionId: FOLD.decisionId, requestId: rejected.requestId, phase: 'rejected', reason: 'ILLEGAL_ACTION' });
+    // The table's next fold of the decision is another request; the relay then lists the rejected one.
+    rec.wait(FOLD.decisionId);
+    const second = await app.pressFold(); await second.sent; await app.settled();
+    const status = rec.receipt();
+    assert.notEqual(status.requestId, rejected.requestId);
+    assert.deepEqual(pick(status, ['phase', 'rejected']), { phase: 'delivered', rejected: [rejected.requestId] });
+  } finally { app.close(); }
+});
+
+test('#397: a stream the relay ends cleanly after a frame: the transport attaches again after that frame, and the relay sends nothing the table has', POLL, async () => {
+  const { relay, rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); await app.settled();
+    assert.deepEqual({ revision: app.revision(), shown: shownDecision(app) }, { revision: 2, shown: NEXT.decisionId });
+    // The relay ends the stream: the end of its body, after the frame of revision 2, with no error.
+    app.end(); await app.settled();
+    assert.equal(app.connected(), false, 'the table shows the stream ended');
+    assert.equal(await app.reconnect(), true, 'the transport attaches again');
+    await app.settled();
+    assert.deepEqual(relay.attaches, [0, 2], 'the next attach asks for the frames after the last one the table had');
+    assert.deepEqual(rec.attach(2).records, ['retry: 3000'], 'and the relay writes none: the table has them all');
+    assert.deepEqual({ connected: app.connected(), revision: app.revision(), shown: shownDecision(app), dock: app.dock() },
+      { connected: true, revision: 2, shown: NEXT.decisionId, dock: { bar: true, shown: true, fold: true } });
+  } finally { app.close(); }
+});
+
+test('#397: a stream the app server refuses before the relay\'s headers (409 APP_UNAVAILABLE) is an attempt the transport retries', POLL, async () => {
+  const { relay, rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    app.broadcast(); await app.settled();
+    app.drop(); await app.settled();
+    // The app server lost its upstream socket before the relay's headers (tools/app-server.js openUpstream
+    // :66): its own refusal, a JSON body with the code, which the transport reads as a failed attempt and
+    // not a fatal one.
+    relay.streamRefusals = ['APP_UNAVAILABLE'];
+    const attaches = app.attaches, before = reconnectingAttempt(app);
+    assert.equal(await app.beginReopening(), true);
+    await app.settled();
+    assert.deepEqual({ refusals: relay.streamRefusals, attaches: app.attaches - attaches, connected: app.connected() }, { refusals: [], attaches: 0, connected: false });
+    assert.equal(reconnectingAttempt(app), before + 1, 'the mark counts the refused attempt');
+    assert.ok(app.answers.some(({ endpoint, status, text }) => endpoint.startsWith('events?') && status === 409 && text === JSON.stringify({ code: 'APP_UNAVAILABLE' })));
+    // The next attempt attaches, after the frame the table had.
+    assert.equal(await app.reconnect(), true); await app.settled();
+    assert.deepEqual({ attaches: relay.attaches, connected: app.connected(), dock: app.dock() }, { attaches: [0, 1], connected: true, dock: { bar: true, shown: true, fold: true } });
+  } finally { app.close(); }
+});
+
+test('#397: a fold the relay accepted whose frames come late: the table sends nothing more for that decision, and the late frame closes it', POLL, async () => {
+  const { clock, rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    rec.wait(FOLD.decisionId);
+    const { sent } = await app.pressFold(); await sent; await app.settled();
+    // The loop applies the fold and the relay commits the view after it; its frame is late on the stream.
+    // Meanwhile the controller's polls read the relay, which no longer holds the decision.
+    app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId }));
+    for (let poll = 0; poll < 4; poll += 1) { clock.advance(2500); app.tick(); await app.settled(); }
+    assert.deepEqual({ posts: app.posts.length, retry: app.offered('action-retry'), fold: app.dock().fold }, { posts: 1, retry: false, fold: false },
+      'no retry of the accepted fold, and no other action of its decision');
+    app.broadcast(); await app.settled();
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 }, 'the late frame closes the decision');
+  } finally { app.close(); }
+});
+
+test('#397: a request id the relay refuses (braces in it) is answered 400 BAD_ACTION, and the relay holds no receipt', POLL, async () => {
+  const { rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    // The page's own fetch, as appFetch sends it (the token and the game's epoch), with the open decision and
+    // an open gate: only the request id is wrong.
+    const response = await app.pageFetch(`${GAME_ROUTE}action`, { method: 'POST',
+      headers: { authorization: 'Bearer token-383', 'x-game-epoch': GAME_EPOCH, 'content-type': 'application/json' },
+      body: JSON.stringify({ decisionId: FOLD.decisionId, requestId: '{1f262d34-3b42-4950-975e-656c737a8188}', action: 'fold' }) });
+    assert.deepEqual({ status: response.status, body: JSON.parse(await response.text()) }, { status: 400, body: { ok: false, code: 'BAD_ACTION' } });
+    assert.deepEqual(pick(rec.receipt(), ['decisionId', 'requestId', 'phase']), { decisionId: FOLD.decisionId, requestId: null, phase: 'unreceived' });
+  } finally { app.close(); }
+});
+
+test('#397: the page\'s fetch as a browser\'s: an abort rejects it with an AbortError and sends nothing, and a body is read once', POLL, async () => {
+  const { rec, app } = await recordedTable();
+  try {
+    app.commit(rec.publish(FOLD_VIEW));
+    await app.loading; await app.opened(); await app.settled();
+    const headers = { authorization: 'Bearer token-383', 'x-game-epoch': GAME_EPOCH };
+    const answered = app.answers.length;
+    // Aborted before it is sent: rejected at once, and nothing reaches the network.
+    await assert.rejects(app.pageFetch(`${GAME_ROUTE}snapshot`, { headers, signal: AbortSignal.abort() }), (error) => error.name === 'AbortError');
+    assert.equal(app.answers.length, answered, 'an aborted request is not sent');
+    // A body read once: a second text() or json() rejects with the table realm's TypeError.
+    const response = await app.pageFetch(`${GAME_ROUTE}snapshot`, { headers });
+    assert.equal((await response.json()).revision, 1);
+    assert.equal(response.bodyUsed, true);
+    for (const read of [() => response.json(), () => response.text()]) {
+      await assert.rejects(read(), (error) => error.name === 'TypeError' && !(error instanceof TypeError), 'the table realm\'s TypeError');
+    }
+  } finally { app.close(); }
+});
+
+// #397: the provenance checks, each shown to catch what it is for: a stream record the relay did not write
+// (made by hand, or written in another history), an answer with no recording behind it (which app.js would
+// swallow as a failed read), a relay answer recorded for another request, and an app server refusal of a
+// request the relay saw.
+test('#397: what did not come from the recorded relay or the app server is reported at the next settle', POLL, async (t) => {
+  const other = relayRecording();
+  const elsewhere = other.publish(NEXT_VIEW);
+  for (const [label, act, reported] of [
+    ['a frame made by hand', ({ app }) => app.forge(`id: 2\ndata: ${JSON.stringify({ view: NEXT_VIEW })}`), /a stream record the relay did not write/],
+    ['a frame of another history', ({ app }) => app.forge(elsewhere.record), /a stream record the relay did not write/],
+    // The status read app.js starts when the relay's 'hint-clear' for the accepted fold arrives.
+    ['a status read answered with no recording (a cancellation made up)', ({ relay, app }) => { relay.forge = { endpoint: 'action-status', answer: () => ({ status: 200, text: JSON.stringify({ ok: true, decisionId: FOLD.decisionId, requestId: null, phase: 'unreceived', cancelled: ['x'], paused: false }) }) }; app.clickFold(); }, /an answer of no known source/],
+    ['a status read answered with the relay\'s answer to another request', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action-status', answer: () => rec.status({ endpoint: 'action-status', forwarded: false }) }; app.clickFold(); }, /a relay answer recorded for another request/],
+    ['an action the relay saw, answered with an app server refusal', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action', answer: (exchange, body) => { rec.action(body, exchange); return appRefusal('RELAY_UNAVAILABLE', exchange); } }; app.clickFold(); }, /an app server refusal of a request the relay saw/],
+  ]) {
+    await t.test(label, async () => {
+      const clock = fakeClock();
+      const relay = displayRelay(), { rec } = relay;
+      const network = relay.network(() => app);
+      let app = null;
+      app = appTable(async (endpoint, init, serve) => {
+        const forged = relay.forge?.endpoint === endpoint ? relay.forge : null;
+        if (forged) { relay.forge = null; return forged.answer(init.exchange, init.body); }
+        return network(endpoint, init, serve);
+      }, clock, rec);
+      try {
+        app.commit(rec.publish(FOLD_VIEW));
+        await app.loading; await app.opened(); await app.settled();
+        act({ relay, rec, app });
+        await assert.rejects(app.settled(), reported);
+      } finally { app.close(); }
+    });
+  }
+});
+
+// #397: the recording is a function of the input history: the same history recorded from two fresh stores
+// gives the same bytes, a stream's cursor, the history's eviction, a second request of a decision, a held
+// wait and a restart included, and nothing of the store's path or the relay's port is in them.
+test('#397: the same input history recorded on two fresh stores gives the same bytes', POLL, async () => {
+  const body = (value) => JSON.stringify(value);
+  const at = '2026-12-15T00:00:30.000Z';
+  const script = [
+    { type: 'publish', body: body({ publishId: 1, view: FOLD_VIEW, events: EVENTS_OF.get(FOLD_VIEW), turnDeadline: { decisionId: FOLD.decisionId, at } }) },
+    { type: 'park', decisionId: FOLD.decisionId },
+    { type: 'action', decisionId: FOLD.decisionId, body: body({ decisionId: FOLD.decisionId, requestId: '00000000-0000-4000-8000-000000000001', action: 'fold', note: '' }) },
+    { type: 'restart' },
+    { type: 'gate', state: 'pausing' },
+    { type: 'action', decisionId: FOLD.decisionId, body: body({ decisionId: FOLD.decisionId, requestId: '00000000-0000-4000-8000-000000000002', action: 'fold', note: '' }) },
+    { type: 'gate', state: 'playing' },
+    ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].map((n) => ({ type: 'publish', body: body({ publishId: 1 + n, messages: narration(n) }) })),
+  ];
+  const reads = [{ type: 'snapshot' }, { type: 'status' }, { type: 'attach', after: 0 }, { type: 'attach', after: 1 }, { type: 'heartbeat' }];
+  const recordOn = (oracle) => {
+    let node = oracle.root;
+    const outputs = [];
+    for (const op of script) {
+      node = oracle.child(node, op);
+      outputs.push({ op: op.type, output: oracle.output(node) });
+      for (const request of reads) outputs.push({ read: request, answer: oracle.read(node, request) });
+    }
+    return outputs;
+  };
+  const [one, two] = ['one', 'two'].map((label) => recordOn(createRelayOracle({ token: 'session-token-383', label: `lobby-engine-fault determinism ${label}` })));
+  assert.equal(JSON.stringify(one), JSON.stringify(two), 'the same bytes');
+  const text = JSON.stringify(one);
+  assert.ok(!text.includes('127.0.0.1') && !text.includes('relay-oracle') && !text.includes(fs.realpathSync(os.tmpdir())), 'no store path or port in the recording');
+  // The script reaches what it is for: the restart restores the receipt and the history, a fold the gate
+  // refuses is cancelled, and the narrations push the first frames out of the history.
+  const output = (index) => one.filter((entry) => entry.op)[index].output;
+  assert.deepEqual(output(3).after, output(3).before);
+  assert.equal(JSON.parse(output(5).answer.text).code, 'GAME_PAUSED');
+  const last = one.filter((entry) => entry.read?.type === 'attach' && entry.read.after === 0).at(-1).answer.records;
+  assert.ok(!last.some((record) => record.startsWith('id: 1\n')), 'the first frame was evicted from the history');
+});
+
+// #397: the relay writes the 'hint-clear' of an action it accepts to the host's stream before it answers
+// the action (server/server.js handleAction, clearHintClients at :1694). The answer and the stream are two
+// connections, so a client cannot see that order; it is observed here on the relay's own writes, in this
+// thread.
+test('#397: the relay writes an accepted action\'s hint-clear to the host stream before it answers the action', POLL, async () => {
+  const dir = path.join(createOwnedTempDir('relay-write-order'), 'store');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  createSessionControl(dir, GAME_EPOCH);
+  const token = 'session-token-383';
+  const relay = await startServer({ gameDir: dir, port: 0, token, controlProtocolVersion: 1 });
+  const url = (endpoint) => `http://127.0.0.1:${relay.port}/api/${endpoint}${endpoint.includes('?') ? '&' : '?'}token=${token}`;
+  const writes = [];
+  const { write, end } = http.ServerResponse.prototype;
+  const stream = new AbortController();
+  try {
+    assert.equal((await fetch(url('publish'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ publishId: 1, view: FOLD_VIEW }) })).status, 200);
+    const events = await fetch(url('events?after=1'), { signal: stream.signal });
+    const reader = events.body.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /^retry: 3000/);
+    http.ServerResponse.prototype.write = function (chunk, ...rest) { writes.push({ path: new URL(this.req.url, 'http://relay').pathname, written: String(chunk) }); return write.call(this, chunk, ...rest); };
+    http.ServerResponse.prototype.end = function (chunk, ...rest) { writes.push({ path: new URL(this.req.url, 'http://relay').pathname, ended: chunk === undefined ? '' : String(chunk) }); return end.call(this, chunk, ...rest); };
+    const answer = await fetch(url('action'), { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decisionId: FOLD.decisionId, requestId: randomUUID(), action: 'fold' }) });
+    assert.deepEqual({ status: answer.status, body: await answer.json() }, { status: 200, body: { ok: true } });
+    const clear = writes.findIndex(({ path: at, written }) => at === '/api/events' && written?.startsWith('event: hint-clear\n'));
+    const answered = writes.findIndex(({ path: at, ended }) => at === '/api/action' && ended !== undefined);
+    assert.ok(clear >= 0 && answered >= 0 && clear < answered, `the hint-clear before the answer: ${JSON.stringify(writes)}`);
+  } finally {
+    Object.assign(http.ServerResponse.prototype, { write, end });
+    stream.abort();
+    await relay.close();
   }
 });

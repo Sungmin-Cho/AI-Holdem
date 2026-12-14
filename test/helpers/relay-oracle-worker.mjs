@@ -1,0 +1,254 @@
+// #397: the recording side of test/helpers/relay-oracle.mjs, run in a worker thread so that the test's
+// own thread can wait for a recording synchronously. It holds one real relay (server/server.js
+// startServer, on a loopback port, in this thread) and the input history it has applied; it answers each
+// request of the test's thread by reaching the asked history (going on from the relay it holds when that
+// relay's history is a prefix of the asked one, else replaying it from the root on a fresh store) and
+// recording what each op it applies produces, then the asked read.
+import fs from 'node:fs';
+import path from 'node:path';
+import { workerData } from 'node:worker_threads';
+import { startServer } from '../../server/server.js';
+import { gameEpochOf } from '../../publish-contract.js';
+import { createSessionControl } from '../../tools/session-control.js';
+
+const { port, flag, root, token, parkedWaitMs, recordWaitMs } = workerData;
+const epoch = gameEpochOf(token);
+const CONTROL_FILE = '.session-control.json';
+
+// The relay's timers that the recording controls: each stream's 15 s heartbeat never fires on its own (its
+// callback is kept, and a 'heartbeat' read runs it), and the wait the loop parks is seen registered by its
+// timer, whose length no other timer of the relay has.
+const realSetInterval = globalThis.setInterval, realSetTimeout = globalThis.setTimeout;
+let lastHeartbeat = null, parkedRegistered = null;
+globalThis.setInterval = function (fn, ms, ...rest) {
+  if (ms === 15000) { lastHeartbeat = fn; const id = realSetInterval.call(this, fn, 2 ** 31 - 1, ...rest); id.unref?.(); return id; }
+  return realSetInterval.call(this, fn, ms, ...rest);
+};
+globalThis.setTimeout = function (fn, ms, ...rest) {
+  const id = realSetTimeout.call(this, fn, ms, ...rest);
+  if (ms === parkedWaitMs && parkedRegistered) { const done = parkedRegistered; parkedRegistered = null; done(); }
+  return id;
+};
+const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
+// The relay's flushes to disk (fs.fsyncSync, server/action-receipts.js and tools/app-files.js) are skipped in
+// this thread: every byte the relay writes to its files, and every answer and record it gives, is the same
+// with or without them, and the recordings are of those bytes, not of what a crash leaves on disk (the
+// relay's own tests keep the flush). A flush costs milliseconds per write, and the relay writes on every
+// publication, action, wait and gate change.
+fs.fsyncSync = () => {};
+// Wakes a recording waiting for a stream's records (waitFor) when one arrives.
+const wakers = new Set();
+const wake = () => { for (const waker of [...wakers]) waker(); };
+
+const keyOf = (op) => JSON.stringify(op);
+let stores = 0, live = null;
+
+async function http(relay, endpoint, { method = 'GET', body } = {}) {
+  const url = `http://127.0.0.1:${relay.port}/api/${endpoint}${endpoint.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+  const response = await fetch(url, method === 'GET' ? {} : { method, body, headers: { 'content-type': 'application/json' } });
+  return { status: response.status, contentType: response.headers.get('content-type'), text: await response.text() };
+}
+// A condition on the records the relay wrote to a stream: checked again as each record arrives.
+async function waitFor(what, predicate) {
+  const deadline = Date.now() + recordWaitMs;
+  while (!predicate()) {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error(`relay recording: timed out waiting for ${what}`);
+    let waker;
+    const arrived = new Promise((resolve) => { waker = resolve; wakers.add(waker); });
+    await Promise.race([arrived, pause(Math.min(left, 50))]);
+    wakers.delete(waker);
+  }
+}
+// A stream attached to the relay: the records it has received (the blank line that ends each one
+// removed), in order, and the heartbeat callback the relay gave it.
+async function attachStream(relay, after) {
+  const controller = new AbortController();
+  lastHeartbeat = null;
+  const response = await fetch(`http://127.0.0.1:${relay.port}/api/events?after=${after}&token=${encodeURIComponent(token)}`, { signal: controller.signal });
+  const stream = { status: response.status, contentType: response.headers.get('content-type'), records: [], ended: false, heartbeat: null,
+    close: () => controller.abort() };
+  if (!response.body) { stream.ended = true; return stream; }
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let rest = '';
+  stream.pump = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const parts = (rest + decoder.decode(value, { stream: true })).split('\n\n');
+        rest = parts.pop();
+        stream.records.push(...parts);
+        if (parts.length) wake();
+      }
+    } catch { /* aborted */ }
+    stream.ended = true;
+    wake();
+  })();
+  await waitFor('the stream\'s first record', () => stream.records.length > 0 || stream.ended);
+  stream.heartbeat = lastHeartbeat;
+  return stream;
+}
+async function closeStream(stream) { stream.close(); await stream.pump; }
+// The end of what an attach writes. The relay writes 'retry: 3000' as it attaches the stream, then its
+// backlog once a hint check that does no I/O here has settled (server/server.js attachSse, sendCommitted:
+// hints are off, so currentHint settles in microtasks): both in the request's own turn of this thread,
+// before the stream's answer reaches its reader in a later one. So when the reader has the first record,
+// the stream's own heartbeat, run then, writes after the whole attach on the same connection, in order:
+// the attach's records are those before it. The mark itself is not one of them.
+async function endOfAttach(stream) {
+  if (stream.ended) return;
+  const from = stream.records.length;
+  if (typeof stream.heartbeat !== 'function') throw new Error('relay recording: the stream got no heartbeat');
+  stream.heartbeat();
+  await waitFor('the attach\'s end mark', () => stream.ended || stream.records.length > from && stream.records.at(-1) === ':heartbeat');
+  if (stream.records.at(-1) !== ':heartbeat') throw new Error(`relay recording: the stream ended before its end mark: ${JSON.stringify(stream.records)}`);
+  stream.records.pop();
+}
+
+async function startRelay(dir, after) {
+  const relay = await startServer({ gameDir: dir, port: 0, token, controlProtocolVersion: 1 });
+  // Ready once it answers a read.
+  await http(relay, 'snapshot');
+  const stream = await attachStream(relay, after);
+  if (stream.records[0] !== 'retry: 3000') throw new Error(`relay recording: the host stream opened with ${JSON.stringify(stream.records[0])}`);
+  await endOfAttach(stream);
+  if (stream.records.length !== 1) throw new Error(`relay recording: the host stream attached at its revision sent ${JSON.stringify(stream.records.slice(1))}`);
+  stream.records.length = 0;
+  return { relay, stream };
+}
+async function closeLive() {
+  if (!live) return;
+  const current = live; live = null;
+  for (const wait of current.parked.values()) wait.abort.abort();
+  await closeStream(current.stream);
+  await current.relay.close();
+}
+async function freshLive() {
+  await closeLive();
+  const dir = path.join(root, `store-${++stores}`);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  createSessionControl(dir, epoch);
+  live = { dir, keys: [], revision: 0, parked: new Map(), controlBackup: null };
+  Object.assign(live, await startRelay(dir, 0));
+}
+
+async function apply(op) {
+  const { relay, stream } = live;
+  const from = stream.records.length;
+  let answer = null;
+  const output = {};
+  if (op.type === 'publish') {
+    answer = await http(relay, 'publish', { method: 'POST', body: op.body });
+    const revision = answer.status === 200 ? JSON.parse(answer.text).revision : null;
+    if (revision !== null && revision !== live.revision) {
+      live.revision = revision;
+      await waitFor(`the frame of revision ${revision}`, () => stream.records.slice(from).some((record) => record.startsWith(`id: ${revision}\n`)));
+    }
+  } else if (op.type === 'action') {
+    const parked = live.parked.get(op.decisionId);
+    answer = await http(relay, 'action', { method: 'POST', body: op.body });
+    // The relay writes 'hint-clear' to every host stream when it accepts an action (before it answers; the
+    // stream's own connection may deliver it after the answer's).
+    if (answer.status === 200) await waitFor('the action\'s hint-clear', () => stream.records.slice(from).some((record) => record.startsWith('event: hint-clear\n')));
+    if (parked) {
+      // A wait the loop parked on this decision: the acceptance answers it, and nothing else does.
+      const result = await Promise.race([parked.answer, pause(answer.status === 200 ? recordWaitMs : 50).then(() => 'open')]);
+      if (answer.status === 200) {
+        if (result === 'open' || result === null) throw new Error('relay recording: an accepted action did not answer the parked wait');
+        live.parked.delete(op.decisionId);
+        output.waitAnswer = result;
+      } else if (result !== 'open') throw new Error(`relay recording: a refused action ended the parked wait: ${JSON.stringify(result)}`);
+    }
+  } else if (op.type === 'park') {
+    if (live.parked.has(op.decisionId)) throw new Error('relay recording: a second wait parked on one decision');
+    const abort = new AbortController();
+    const registered = new Promise((resolve) => { parkedRegistered = resolve; });
+    const waited = fetch(`http://127.0.0.1:${relay.port}/api/wait-action?expectDecisionId=${encodeURIComponent(op.decisionId)}&timeoutMs=${parkedWaitMs}&token=${encodeURIComponent(token)}`,
+      { signal: abort.signal }).then(async (response) => ({ status: response.status, text: await response.text() }), () => null);
+    // A wait the relay can answer at once (a receipt it holds for the decision) registers no timer.
+    const first = await Promise.race([registered.then(() => 'parked'), waited.then((result) => ({ result }))]);
+    parkedRegistered = null;
+    if (first !== 'parked') throw new Error(`relay recording: the wait was answered at once: ${JSON.stringify(first.result)}`);
+    live.parked.set(op.decisionId, { abort, answer: waited });
+  } else if (op.type === 'take') {
+    answer = await http(relay, `wait-action?expectDecisionId=${encodeURIComponent(op.decisionId)}&timeoutMs=0`);
+  } else if (op.type === 'gate') {
+    createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
+  } else if (op.type === 'unreadable') {
+    const file = path.join(live.dir, CONTROL_FILE);
+    live.controlBackup = fs.readFileSync(file);
+    fs.writeFileSync(file, '{');
+  } else if (op.type === 'readable') {
+    fs.writeFileSync(path.join(live.dir, CONTROL_FILE), live.controlBackup);
+    live.controlBackup = null;
+  } else if (op.type === 'restart') {
+    // The same store under a new relay: what it restores (receipt, revision, history) is recorded with the
+    // restart, beside what the old relay answered just before it stopped.
+    const before = { status: await http(relay, 'action-status'), backlog: await attachRead(0) };
+    if (live.parked.size) throw new Error('relay recording: a restart with a parked wait');
+    await closeStream(stream);
+    await relay.close();
+    Object.assign(live, await startRelay(live.dir, live.revision));
+    output.before = before;
+    output.after = { status: await http(live.relay, 'action-status'), backlog: await attachRead(0) };
+  } else {
+    throw new Error(`relay recording: unknown op ${op.type}`);
+  }
+  output.answer = answer;
+  output.records = live.stream.records.slice(op.type === 'restart' ? 0 : from);
+  if (op.type === 'restart') live.stream.records.length = 0;
+  live.keys.push(keyOf(op));
+  return output;
+}
+
+async function attachRead(after) {
+  const { relay } = live;
+  const stream = await attachStream(relay, after);
+  await endOfAttach(stream);
+  await closeStream(stream);
+  return { status: stream.status, contentType: stream.contentType, records: stream.records };
+}
+
+async function read(request) {
+  const { relay } = live;
+  if (request.type === 'snapshot') return http(relay, 'snapshot');
+  if (request.type === 'status') return http(relay, 'action-status');
+  if (request.type === 'attach') return attachRead(request.after);
+  if (request.type === 'heartbeat') {
+    // The bytes the relay writes on a stream's heartbeat, by the relay's own callback for that stream,
+    // once its attach has written all it writes.
+    const stream = await attachStream(relay, live.revision);
+    await endOfAttach(stream);
+    const from = stream.records.length;
+    stream.heartbeat();
+    await waitFor('the heartbeat', () => stream.ended || stream.records.length > from);
+    await closeStream(stream);
+    return { records: stream.records.slice(from) };
+  }
+  throw new Error(`relay recording: unknown read ${request.type}`);
+}
+
+const timing = {};
+const timed = async (kind, fn) => { const start = performance.now(); try { return await fn(); } finally { const t = (timing[kind] ??= { n: 0, ms: 0 }); t.n += 1; t.ms += performance.now() - start; } };
+async function handle({ ops, read: request }) {
+  if (request?.type === 'timing') return { outputs: [], answer: timing, replayed: false };
+  const keys = ops.map(keyOf);
+  const shared = live && live.keys.length <= keys.length && live.keys.every((key, i) => key === keys[i]);
+  if (!shared) await timed('fresh', freshLive);
+  const outputs = [];
+  for (let depth = live.keys.length; depth < ops.length; depth += 1) outputs.push({ depth, output: await timed(`op:${ops[depth].type}${shared ? '' : ':replay'}`, () => apply(ops[depth])) });
+  return { outputs, answer: request ? await timed(`read:${request.type}`, () => read(request)) : null, replayed: !shared };
+}
+
+port.on('message', async (message) => {
+  let reply;
+  try {
+    reply = message.type === 'close' ? { result: await closeLive() ?? null } : { result: await handle(message) };
+  } catch (error) { reply = { error: String(error?.stack ?? error) }; }
+  port.postMessage(reply);
+  Atomics.store(flag, 0, 1);
+  Atomics.notify(flag, 0);
+});
+Atomics.store(flag, 0, 2);
+Atomics.notify(flag, 0);
