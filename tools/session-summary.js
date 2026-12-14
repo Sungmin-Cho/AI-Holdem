@@ -3,11 +3,16 @@ import path from 'node:path';
 import {openContained} from './training-store.js';
 import {isHumanSeat} from '../shared/seat-roles.js';
 import {lstatExact} from '../shared/exact-stat.js';
+import {recordOfGameHolds,rulesOfRecord} from '../shared/hand-replay.js';
 
 const MAX_BYTES=256*1024,MAX_HANDS=1000,BATCH=25;
 const integer=value=>Number.isSafeInteger(value);
-function projectHand(record,handNo,playerIds) {
+// Issue 406: a hand is summed as one of this game's only through the record allow-list
+// and under the game's rules (its ante, or none).
+function projectHand(record,handNo,playerIds,config) {
   if(record?.handNo!==handNo || !record.startStacks || !record.endStacks || !Array.isArray(record.pots))throw Error('BAD_HAND_SUMMARY');
+  try {rulesOfRecord(record);} catch {throw Error('BAD_HAND_SUMMARY');}
+  if(!recordOfGameHolds(config,record))throw Error('BAD_HAND_SUMMARY');
   const net={};
   for(const playerId of playerIds) {
     if(!Object.hasOwn(record.startStacks,playerId))continue;
@@ -64,13 +69,13 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
           try {identity=archiveIdentity(sessionDir,name);}
           catch(error) {
             if(error.code!=='ENOENT' || engine.lastHand?.handNo!==handNo)throw error;
-            projected=projectHand(engine.lastHand,handNo,playerIds);
+            projected=projectHand(engine.lastHand,handNo,playerIds,engine.config);
           }
           if(identity) {
             const cached=entry.records.get(handNo);
             if(cached?.identity===identity)projected=cached.projected;
             else {
-              projected=projectHand(JSON.parse(openFile(sessionDir,['hands',name],{maxBytes:MAX_BYTES})),handNo,playerIds);
+              projected=projectHand(JSON.parse(openFile(sessionDir,['hands',name],{maxBytes:MAX_BYTES})),handNo,playerIds,engine.config);
               entry.records.set(handNo,{identity,projected});
             }
           }

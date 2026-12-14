@@ -1,5 +1,5 @@
 import { evaluate7 } from './evaluator.js';
-import { anteForBlind, assertLastHandRules, blindsForLevel, legalFor } from './hand.js';
+import { anteForBlind, assertLastHandRules, assertRecordOfGame, blindsForLevel, legalFor } from './hand.js';
 import { seatedFromButton, positionsOf } from './positions.js';
 import { addDeadMoney, buildPots } from './sidepots.js';
 import { SAFE_ACTION_KEYS, rulesOfRecord } from '../shared/hand-replay.js';
@@ -128,9 +128,15 @@ const ACTION_KO = { fold: '폴드', check: '체크', call: '콜', raise: '레이
 function completedHandObservation(state) {
   const record = state.lastHand;
   if (!record || !Number.isInteger(record.handNo)) return null;
-  // The previous hand is read through the record allow-list (issue 406); a record it
-  // refuses gives the summary no observation rather than a reading of unknown rules.
-  try { rulesOfRecord(record); } catch { return null; }
+  // The previous hand is read through the record allow-list and as one of this game's
+  // (issue 406); a record either refuses gives the summary no observation rather than a
+  // reading of other rules.
+  try {
+    rulesOfRecord(record);
+    assertRecordOfGame(state.config, record);
+  } catch {
+    return null;
+  }
   const nameOf = (pid) => displayName(state, pid);
   const actions = (record.actions ?? []).slice(-12).map((entry) => {
     const amount = entry.action === 'raise' || entry.action === 'call' ? ` ${entry.amount}` : '';

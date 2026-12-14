@@ -1,4 +1,5 @@
 import { HOST_ID, humanIdsOf, isHumanSeat } from './seat-roles.js';
+import { anteConfigured, anteShareOf } from './hand-replay.js';
 
 export const NARRATION_CODES = Object.freeze({
   LEVEL_UP: ['sb', 'bb'],
@@ -178,6 +179,11 @@ export function validateViewsAgainstEngine(views, { players, engineState, view }
     if (!deepEqual(row.board, source?.board ?? [])) fail('BAD_VIEWS', 'board');
     if (row.handNo !== engineState.handNo) fail('BAD_VIEWS', 'handNo');
     if (row.toAct !== views[viewKeys[0]].toAct) fail('BAD_VIEWS', 'toAct mismatch');
+    // Rules v3 (issue 406): an ante game's view shows the game's nominal ante beside the
+    // blinds it shows, and any other game's view shows none.
+    const ante = engineState.config?.ante;
+    const nominal = !ante ? undefined : anteConfigured(ante) ? anteShareOf(row.blinds[1], ante) : null;
+    if (row.ante !== nominal) fail('BAD_VIEWS', 'ante does not bind engine');
     for (const seat of row.seats) {
       const engineSeat = engineState.seats.find((entry) => entry.playerId === seat.playerId);
       if (!engineSeat || engineSeat.name !== seat.name || Boolean(engineSeat.out) !== seat.out

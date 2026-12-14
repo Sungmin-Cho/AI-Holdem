@@ -208,9 +208,11 @@ function oddChipOrderOf(hand, seats) {
 // up)), capped by what it had left - or none when the blind took its whole stack.
 // Indexed, so a hole in the list is a missing row rather than a skipped one.
 export const anteConfigured = (ante) => ante?.format === 'bb' && Number.isInteger(ante.bbPercent) && ante.bbPercent >= 10 && ante.bbPercent <= 100;
+// The configured share of a big blind (the nominal ante beside those blinds).
+export const anteShareOf = (bb, ante) => Math.max(1, Number((BigInt(bb) * BigInt(ante.bbPercent) + 50n) / 100n));
 export function anteRowsMatch(rows, blind, start, ante) {
   const left = start - blind.amount;
-  const share = Math.max(1, Number((BigInt(blind.amount) * BigInt(ante.bbPercent) + 50n) / 100n));
+  const share = anteShareOf(blind.amount, ante);
   const paid = left === 0 ? 0 : Math.min(left, share);
   const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
   return Array.isArray(rows) && rows.length === expected.length && expected.every((want, i) => {
@@ -230,7 +232,7 @@ export function recordOfGameHolds(config, record) {
   if ((record?.rulesVersion === 3) !== anteGame) return false;
   if (!anteGame) return true;
   const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
-  const start = record.startStacks?.[blind?.playerId];
+  const start = typeof blind?.playerId === 'string' ? record.startStacks?.[blind.playerId] : undefined;
   return anteConfigured(config.ante) && Number.isSafeInteger(blind?.amount) && Number.isSafeInteger(start) && blind.amount <= start
     && anteRowsMatch(record.antes, blind, start, config.ante);
 }
@@ -281,7 +283,10 @@ export function rulesOfRecord(record, { live = false } = {}) {
     const antes = publicAntes(record.antes, Object.keys(record.startStacks ?? {}));
     // The big blind (the second post) pays the ante from what its blind left: all of
     // it is an all-in, and a blind that took the whole stack leaves no row.
-    const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
+    // Both blind rows name their seats by a string: any other key would look up the same
+    // stack as the string it reads as.
+    const blind = Array.isArray(record.posts) && record.posts.length === 2
+      && record.posts.every((post) => typeof post?.playerId === 'string') ? record.posts[1] : null;
     const start = record.startStacks?.[blind?.playerId];
     const left = Number.isSafeInteger(start) && Number.isSafeInteger(blind?.amount) ? start - blind.amount : Number.NaN;
     if (!(left >= 0)) throw replayError('an ante hand records its two blinds and the big blind\'s starting stack');

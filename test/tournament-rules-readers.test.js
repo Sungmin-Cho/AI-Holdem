@@ -22,6 +22,8 @@ import { chipFacts, winnablePotAfterCall } from '../shared/decision-facts.js';
 import { normalizeHand } from '../export/hand-normalizer.js';
 import { renderPokerStars } from '../export/pokerstars.js';
 import { buildCanonical, buildText } from '../export/manifest.js';
+import { createSessionSummaryCache } from '../tools/session-summary.js';
+import { readReport } from '../tools/host-insights.js';
 import { validateCanonicalHand } from '../export/contracts.js';
 import { replayChips, replayDecisionRows } from '../training/solver/from-replay.js';
 import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_REFERENCE_SOURCE } from '../shared/reference.js';
@@ -1815,6 +1817,185 @@ test('R20: elimination is read one way, an eliminated seat is never the button, 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('R21: the raw hand command, the relay\'s views, the turn summary and the export header read only the game\'s own hands', () => {
+  // The relay binds a view's nominal ante to the game: the configured share of the big
+  // blind shown in an ante game (even beside a big blind too short to pay it), none in any
+  // other game.
+  const players = [{ playerId: 'user', kind: 'human' }];
+  const half = { format: 'bb', bbPercent: 50 };
+  const live = start4([5000, 5000, 5000, 5000], { ante: half }).state;
+  const shown = viewFor(live, 'user');
+  assert.equal(shown.ante, 25);
+  validateViewsAgainstEngine({ user: shown }, { players, engineState: live });
+  for (const damage of [(view) => { view.ante = 51; }, (view) => { view.ante = 50; }, (view) => { delete view.ante; }]) {
+    const changed = structuredClone(shown);
+    damage(changed);
+    assert.throws(() => validateViewsAgainstEngine({ user: changed }, { players, engineState: live }), { code: 'BAD_VIEWS', message: /ante does not bind engine/ });
+  }
+  const shortBig = start4([5000, 5000, 5000, 80]).state;
+  assert.equal(viewFor(shortBig, 'user').ante, 50);
+  validateViewsAgainstEngine({ user: viewFor(shortBig, 'user') }, { players, engineState: shortBig });
+  const plain = start4([5000, 5000, 5000, 5000], { ante: null }).state;
+  validateViewsAgainstEngine({ user: viewFor(plain, 'user') }, { players, engineState: plain });
+  assert.throws(() => validateViewsAgainstEngine({ user: { ...viewFor(plain, 'user'), ante: 25 } }, { players, engineState: plain }),
+    { code: 'BAD_VIEWS', message: /ante does not bind engine/ });
+
+  // While hand 2 of a 50% ante game is live, a 100% ante hand 1 of the same table in its
+  // place gives the turn summary no observation of it.
+  const stacks = [5000, 5000, 5000, 5000];
+  const first = play(start4(stacks, { ante: half }).state, [['user', 'fold'], ['p1', 'fold'], ['p2', 'fold']]);
+  const second = startHand(first).state;
+  const actor = legalFor(second).toAct;
+  assert.ok(turnSummary(second, actor).includes('최근 완료 핸드 공개 관측: 핸드 1;'));
+  const raised = play(start4(stacks).state, [['user', 'raise', 100], ['p1', 'fold'], ['p2', 'fold'], ['p3', 'fold']]).lastHand;
+  const restored = structuredClone(second);
+  restored.lastHand = structuredClone(raised);
+  legalFor(restored);
+  assert.equal(turnSummary(restored, actor).includes('최근 완료 핸드 공개 관측'), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r21-'));
+  const cli = (gameDir, args) => {
+    try {
+      const stdout = execFileSync(process.execPath, [fileURLToPath(new URL('../engine/cli.js', import.meta.url)), ...args, '--game-dir', gameDir], {
+        encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { status: 0, json: JSON.parse(stdout) };
+    } catch (error) {
+      return { status: error.status, json: JSON.parse(String(error.stdout || error.stderr)) };
+    }
+  };
+  const handFile = (gameDir, n) => path.join(gameDir, 'hands', `hand-${String(n).padStart(4, '0')}.json`);
+  const edit = (gameDir, n, change) => {
+    const record = JSON.parse(fs.readFileSync(handFile(gameDir, n), 'utf8'));
+    change(record);
+    fs.writeFileSync(handFile(gameDir, n), JSON.stringify(record));
+  };
+  const twoHands = (gameDir, config) => {
+    let state = createGame(config);
+    for (let n = 0; n < 2; n += 1) {
+      const opened = startHand(state).state;
+      state = passive(applyAction(opened, legalFor(opened).toAct, 'fold').state);
+      writeHandArchive(gameDir, state.lastHand);
+    }
+    saveState(gameDir, state);
+    return fs.readFileSync(handFile(gameDir, 1), 'utf8');
+  };
+  try {
+    // The raw hand command reads a record through the same allow-list as its other forms:
+    // a v2 record carrying an ante row, a record of unknown rules, or an ante hand whose pot
+    // does not reconcile is refused, the record itself is printed.
+    const plainDir = path.join(dir, 'plain');
+    const plainOwn = twoHands(plainDir, { aiCount: 1, button: 0 });
+    assert.equal(cli(plainDir, ['hand', '1']).json.ok, true);
+    for (const damage of [
+      (record) => { record.antes = [{ playerId: record.posts[1].playerId, amount: 50, allIn: false }]; },
+      (record) => { record.rulesVersion = 4; },
+    ]) {
+      edit(plainDir, 1, damage);
+      const read = cli(plainDir, ['hand', '1']);
+      assert.notEqual(read.status, 0);
+      assert.equal(read.json.ok, false);
+      fs.writeFileSync(handFile(plainDir, 1), plainOwn);
+    }
+    const anteDir = path.join(dir, 'ante');
+    twoHands(anteDir, { aiCount: 1, button: 0, ante: half });
+    assert.equal(cli(anteDir, ['hand', '1']).json.ok, true);
+    edit(anteDir, 1, (record) => { record.pots[0].amount += 1; });
+    assert.equal(cli(anteDir, ['hand', '1']).json.ok, false);
+
+    // The export header describes the game's own hands: a two-seat 10/20 hand restored over
+    // hand 1 of a three-seat 25/50 game is neither exported nor read for the header.
+    const threeDir = path.join(dir, 'three');
+    twoHands(threeDir, { aiCount: 2, button: 0, ante: half });
+    const before = buildCanonical(threeDir).session;
+    assert.deepEqual([before.blinds, before.tableSize], [[25, 50], 3]);
+    const small = applyAction(startHand(createGame({ aiCount: 1, button: 0, blinds0: [10, 20], ante: ANTE })).state, 'p1', 'fold').state.lastHand;
+    writeHandArchive(threeDir, small);
+    const after = buildCanonical(threeDir);
+    assert.deepEqual(after.hands.map((hand) => hand.handNo), [2]);
+    assert.deepEqual([after.session.blinds, after.session.tableSize], [[25, 50], 3]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R22: the session summary and the host report count only the game\'s own hands; blind rows name seats by strings; a large ante is exact in every reader', async () => {
+  // A heads-up 25/50 game with a 50% ante: the button raises to 100 and the big blind folds
+  // (pot 125, the big blind loses 75). The same hand of a 100% ante game, or one of unknown
+  // rules, restored in its place is not summed or counted.
+  const half = { format: 'bb', bbPercent: 50 };
+  const raiseFold = (config) => {
+    const opened = startHand(createGame({ aiCount: 1, button: 0, ...config })).state;
+    const raised = applyAction(opened, legalFor(opened).toAct, 'raise', 100).state;
+    return applyAction(raised, legalFor(raised).toAct, 'fold').state;
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r22-'));
+  try {
+    const own = raiseFold({ ante: half });
+    assert.equal(sum(own.lastHand.pots.map((pot) => pot.amount)), 125);
+    writeHandArchive(dir, own.lastHand);
+    saveState(dir, own);
+    const summarize = () => createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir, state: JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')) });
+    const genuine = await summarize();
+    assert.equal(genuine.complete, true);
+    assert.equal(genuine.hands[0].potTotal, 125);
+    assert.equal(readReport(dir).unreadable, 0);
+    const handFile = path.join(dir, 'hands', 'hand-0001.json');
+    const full = raiseFold({ ante: ANTE }).lastHand;
+    const unknown = { ...structuredClone(own.lastHand), rulesVersion: 4 };
+    for (const stranger of [full, unknown]) {
+      fs.writeFileSync(handFile, JSON.stringify(stranger));
+      assert.equal((await summarize()).complete, false);
+      assert.equal(readReport(dir).unreadable, 1);
+    }
+    // The latest hand's fallback (its archive missing) is held to the same rules.
+    fs.rmSync(handFile);
+    assert.equal((await summarize()).complete, true);
+    assert.equal(readReport(dir).unreadable, 0);
+    const swapped = structuredClone(own);
+    swapped.lastHand = full;
+    saveState(dir, swapped);
+    assert.equal((await summarize()).complete, false);
+    assert.equal(readReport(dir).unreadable, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // A blind row naming its seat by anything but a string is refused, the big blind's (with
+  // the whole stack posted, no ante row) and the small blind's alike.
+  const exhausted = createGame({ aiCount: 1, button: 0, startStack: 1000, ante: half });
+  exhausted.seats.find((seat) => seat.playerId === 'user').stack = 50;
+  const exhaustedWalk = applyAction(startHand(exhausted).state, 'p1', 'fold').state;
+  assert.deepEqual(exhaustedWalk.lastHand.antes, []);
+  rulesOfRecord(exhaustedWalk.lastHand);
+  validatePrivateEngineState(exhaustedWalk);
+  const normalWalk = applyAction(startHand(createGame({ aiCount: 1, button: 0, ante: half })).state, 'p1', 'fold').state;
+  for (const [walked, index] of [[exhaustedWalk, 1], [normalWalk, 0], [normalWalk, 1]]) {
+    const boxed = structuredClone(walked);
+    boxed.lastHand.posts[index].playerId = [boxed.lastHand.posts[index].playerId];
+    assert.throws(() => rulesOfRecord(boxed.lastHand), { code: 'REPLAY_RECORD_INVALID' }, String(index));
+    assert.throws(() => validatePrivateEngineState(boxed), { code: 'PRIVATE_LITERAL_INVALID' }, String(index));
+    assert.equal(materializeHandReplay({ handNo: 1, engineState: walked, record: boxed.lastHand, source: 'archive' }).unavailable, true);
+  }
+
+  // A 90% ante at a big blind of 300000000000005: the product passes 2^53, and the ante is
+  // 270000000000005 exactly in play, in the record, the shared and browser replay, the
+  // exporter and the game-rule check.
+  const huge = { format: 'bb', bbPercent: 90 };
+  const big = createGame({ aiCount: 1, button: 0, startStack: 1_000_000_000_000_000, blinds0: [150_000_000_000_002, 300_000_000_000_005], ante: huge });
+  const bigOpened = startHand(big).state;
+  assert.deepEqual(bigOpened.hand.antes, [{ playerId: 'user', amount: 270_000_000_000_005, allIn: false }]);
+  legalFor(bigOpened);
+  const bigWalk = applyAction(bigOpened, 'p1', 'fold').state;
+  const bigRecord = bigWalk.lastHand;
+  assert.deepEqual(rulesOfRecord(bigRecord).antes, [{ playerId: 'user', amount: 270_000_000_000_005, allIn: false }]);
+  validatePrivateEngineState(bigWalk);
+  verifiedReplay(bigRecord);
+  assert.equal(validateCanonicalHand(normalizeHand(structuredClone(bigRecord))).exportStatus, 'ok');
+  assert.equal(fullAnteAttainable(300_000_000_000_005, 270_000_000_000_005), true);
+  assert.equal(materializeHandReplay({ handNo: 1, engineState: bigWalk, record: structuredClone(bigRecord), source: 'archive' }).unavailable, undefined);
 });
 
 test('R14: a level whose nominal blinds pass 2^53 does not stop the game: the relay, the view, the shared reader and the exporter read it', () => {

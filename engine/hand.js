@@ -8,7 +8,7 @@ import { selectedDeck } from './deal-selection.js';
 import { DEAL_BIAS_MODES, checkDealBiasResume, dealSelectionFields } from '../shared/deal-selection.js';
 import { HOST_ID, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
 import { isWinnerTakeAll, normalizePayouts, placeBusts } from '../shared/payouts.js';
-import { anteConfigured, anteRowsMatch, recordOfGameHolds } from '../shared/hand-replay.js';
+import { anteConfigured, anteRowsMatch, anteShareOf, recordOfGameHolds } from '../shared/hand-replay.js';
 
 const DEFAULT_BLINDS = [25, 50];
 const BASE_BLINDS = [
@@ -42,7 +42,7 @@ export function blindsForLevel(level, blinds0 = DEFAULT_BLINDS) {
 // ante does, and a float product would round a .5 the wrong way.
 export function anteForBlind(bb, ante) {
   if (ante?.format !== 'bb') return 0;
-  return Math.max(1, Number((BigInt(bb) * BigInt(ante.bbPercent) + 50n) / 100n));
+  return anteShareOf(bb, ante);
 }
 
 function normalizeAnte(ante) {

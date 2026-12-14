@@ -13,7 +13,7 @@ import {
   loadState, readHand, readOwnedLock, withMutation, writeHandArchive, writeJsonAtomic,
 } from './state.js';
 import { redactRecord, statsReport, turnSummary, viewFor } from './views.js';
-import { replayRecord } from '../shared/hand-replay.js';
+import { replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
 import {
   META_FILE_MAX_BYTES, NOTE_MAX_BYTES, NOTE_MAX_CHARS,
   normalizeFreeText, REASON_MAX_BYTES, REASON_MAX_CHARS,
@@ -417,7 +417,9 @@ function cmdHand(gameDir, flags, rest) {
   const state = requireState(loadState(gameDir));
   let record = state.lastHand?.handNo === n ? state.lastHand : readHand(gameDir, n);
   if (!record) throwCoded('HAND_NOT_FOUND', `핸드 ${n}을 찾을 수 없습니다.`);
-  // Issue 406: an archived hand is read as this game's only under the game's rules.
+  // Issue 406: an archived hand is read through the record allow-list, and as this game's
+  // only under the game's rules, in every form the command prints.
+  rulesOfRecord(record);
   assertRecordOfGame(state.config, record);
   if (flags.replay) {
     const reveal = state.config?.replayReveal ?? 'showdown';

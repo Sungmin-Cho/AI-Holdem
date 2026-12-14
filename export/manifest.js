@@ -21,6 +21,9 @@ export function buildCanonical(gameDir, { exportedAt = '2026-09-01T00:00:00.000Z
   const { state, records } = listHands(gameDir);
   const warnings = [];
   const hands = [];
+  // The session header is read from the game's own hands: a restored hand of other rules
+  // is neither exported nor described.
+  const own = [];
   for (const record of records) {
     // Issue 406: an archived hand is exported as one of this game's only if it was played
     // under the game's rules (its ante, or none).
@@ -28,6 +31,7 @@ export function buildCanonical(gameDir, { exportedAt = '2026-09-01T00:00:00.000Z
       warnings.push({ handNo: record.handNo, exportStatus: 'unsupported', reason: 'hand rules do not match the game' });
       continue;
     }
+    own.push(record);
     const hand = normalizeHand(record, {
       evaluations: evaluationsByHand[record.handNo] ?? [],
     });
@@ -54,9 +58,9 @@ export function buildCanonical(gameDir, { exportedAt = '2026-09-01T00:00:00.000Z
       mode: state?.config?.mode ?? 'tournament',
     },
     session: {
-      blinds: records[0]?.blinds ?? state?.config?.blinds0 ?? [25, 50],
+      blinds: own[0]?.blinds ?? state?.config?.blinds0 ?? [25, 50],
       currency: 'PLAY',
-      tableSize: Object.keys(records[0]?.startStacks ?? {}).length || (state?.seats?.length ?? 0),
+      tableSize: Object.keys(own[0]?.startStacks ?? {}).length || (state?.seats?.length ?? 0),
     },
     hands,
     warnings,
