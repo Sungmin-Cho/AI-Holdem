@@ -46,6 +46,13 @@ test('C2/C8: the lobby setup takes the three keys only for tournaments and check
   assert.equal(t({ totalSeats: 9, participants, hostName: 'Host', payouts: 'mtt-ft-9' }).aiCount, 6);
   const args = setupToArgs({ mode: 'tournament', ante: 'bb', anteBbPercent: 25, payouts: [6000, 4000] }, '/store');
   assert.deepEqual([args.ante, args.anteBbPercent, args.payouts], ['bb', 25, [6000, 4000]]);
+  // Both ends of the share are choices the lobby offers.
+  for (const percent of [10, 100]) assert.equal(t({ ante: 'bb', anteBbPercent: percent }).anteBbPercent, percent);
+  // A setup keeps its own payout list: the caller's array changing later changes nothing.
+  const shares = [6000, 4000];
+  const accepted = t({ payouts: shares });
+  shares[0] = 5000;
+  assert.deepEqual(accepted.payouts, [6000, 4000]);
 });
 
 test('C6: a new game refuses a chip total past a safe integer over every resolved seat; a saved setup still reads', () => {
@@ -76,6 +83,9 @@ test('C4: the game loop parses, forwards and checks the options before it starts
     // The command line names an ante only as `--ante bb`.
     ['--ante', 'off'], ['--mode', 'cash-training', '--ante', 'off'], ['--store-dir', '/s', '--ai', '1', '--ante', 'off']]) {
     assert.throws(() => parseGameLoopArgs(argv), { code: 'USAGE' }, argv.join(' '));
+  }
+  for (const percent of ['10', '100']) {
+    assert.equal(parseGameLoopArgs(['--ai', '2', '--ante', 'bb', '--ante-bb-percent', percent]).anteBbPercent, Number(percent));
   }
   // Without a mode, a tournament-only option keeps the tournament (as --stack does).
   assert.equal(cliModeDefaults({ storeDir: '/s', ante: 'bb' }).mode, undefined);
@@ -122,7 +132,12 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   for (const [setup, want] of [[{ ai: 1, payouts: [[6000, 4000]] }, 'payouts'], [{ ai: 2, payouts: ['sng-50-30-20'] }, 'payouts'],
     [{ ai: 1, payouts: 10000 }, 'payouts'], [{ ai: 1, payouts: null }, 'payouts'], [{ ai: 1, stack: [5000] }, 'stack'],
     [{ ai: [2] }, 'aiCount'], [{ ai: null }, 'aiCount'], [{ ai: 2, mode: ['tournament'] }, 'mode'], [{ ai: 2, blinds: [25, 50] }, 'blinds'],
-    [{ ai: 2, ante: 'bb', anteBbPercent: [50] }, 'anteBbPercent'], [{ ai: 2, levelMinutes: { m: 2 } }, 'levelMinutes']]) {
+    [{ ai: 2, ante: 'bb', anteBbPercent: [50] }, 'anteBbPercent'], [{ ai: 2, levelMinutes: { m: 2 } }, 'levelMinutes'],
+    // One element of the wrong kind is enough.
+    [{ ai: 1, payouts: [6000, [4000]] }, 'payouts'], [{ ai: 1, payouts: [6000, '4000'] }, 'payouts'],
+    // A digit string longer than a safe integer reads as Infinity or an unsafe number.
+    [{ ai: 2, ante: 'bb', blinds: `25/${'9'.repeat(309)}` }, 'blinds'], [{ ai: 2, ante: 'bb', levelEvery: '9'.repeat(309) }, 'levelEvery'],
+    [{ ai: 2, levelEvery: '9'.repeat(30) }, 'levelEvery'], [{ ai: 2, blinds: `${'9'.repeat(17)}/${'9'.repeat(18)}` }, 'blinds']]) {
     assert.equal(field(setup), `USAGE:${want}`, JSON.stringify(setup));
   }
   assert.equal(field({ ai: 2, payouts: [6000, 4000] }), 'ok');
@@ -197,11 +212,20 @@ test('C6: initGameDir itself refuses an unsafe chip total before it archives any
       // tournament, an explicit null share or payout structure.
       { aiCount: 2, ante: { format: 'bb' }, handLimit: 20 }, { aiCount: 2, handLimit: 20, levelEvery: 8 },
       { aiCount: 2, levelEvery: 8, levelMinutes: 2 }, { aiCount: 2, levelEvery: 8, ante: { format: 'bb', bbPercent: null } },
-      { aiCount: 2, levelEvery: 8, payouts: null }, { aiCount: 2, mode: 'cash-training', levelEvery: 8 }]) {
+      { aiCount: 2, levelEvery: 8, payouts: null }, { aiCount: 2, mode: 'cash-training', levelEvery: 8 },
+      // A BB depth is a cash option; the starting blinds are two positive safe integers.
+      { aiCount: 2, ante: { format: 'bb' }, startStackBb: 40 }, { aiCount: 2, startStackBb: 40 },
+      { aiCount: 2, ante: { format: 'bb' }, blinds0: [25, 0] }, { aiCount: 2, blinds0: [25, Infinity] },
+      { aiCount: 2, blinds0: [25] }, { aiCount: 2, blinds0: [25, 50, 100] }, { aiCount: 2, blinds0: 50 },
+      { aiCount: 2, levelEvery: 1e30 }]) {
       assert.throws(() => initGameDir(dir, { ...flags, force: true }), { code: 'BAD_CONFIG' }, JSON.stringify(flags));
       assert.deepEqual(tree(dir), files);
       assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), before);
     }
+    // The new game is built once: blinds given as a one-shot iterable are read once and
+    // saved as they were given.
+    initGameDir(dir, { aiCount: 2, force: true, blinds0: [25, 50].values() });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).config.blinds0, [25, 50]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -273,7 +297,13 @@ test('C10: a loop bootstrap forwards the ante share and the payouts to engine in
     },
   } });
   t.after(async () => { await loop.requestStop().catch(() => {}); fs.rmSync(root, { recursive: true, force: true }); });
-  await assert.rejects(loop.bootstrap({ ai: 2, ante: 'bb', anteBbPercent: 50, payouts: [5000, 3000, 2000], opponentRuntime: 'policy' }), { code: 'TEST_STOP' });
+  // init receives the list that was checked: the caller changing its array while
+  // bootstrap waits for the lock changes nothing.
+  const shares = [5000, 3000, 2000];
+  const started = loop.bootstrap({ ai: 2, ante: 'bb', anteBbPercent: 50, payouts: shares, opponentRuntime: 'policy' });
+  shares[0] = 4000;
+  shares.push(1000);
+  await assert.rejects(started, { code: 'TEST_STOP' });
   const at = initArgs.indexOf('--ante');
   assert.deepEqual(initArgs.slice(at, at + 6), ['--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '5000,3000,2000']);
   assert.equal(fs.existsSync(path.join(root, 'state.json')), false);
@@ -285,7 +315,9 @@ test('C11: a direct bootstrap with options it cannot forward is refused before i
     { ai: 1, mode: 'tour', payouts: [6000, 4000] }, { ai: 1, stack: 1.5, ante: 'bb' },
     // A null share the engine reads as no number; a count init reads as eight seats.
     { ai: 2, force: true, ante: 'bb', anteBbPercent: null }, { ai: '8', force: true, stack: 1100000000000000 },
-    { ai: 1, force: true, payouts: [[6000, 4000]] }]) {
+    { ai: 1, force: true, payouts: [[6000, 4000]] }, { ai: 1, force: true, payouts: [6000, [4000]] },
+    // A number init would read as Infinity.
+    { ai: 2, force: true, ante: 'bb', levelEvery: '9'.repeat(309) }, { ai: 2, force: true, ante: 'bb', blinds: `25/${'9'.repeat(309)}` }]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-direct-'));
     const engineCalls = [];
     const loop = createGameLoop({ gameDir: root, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {

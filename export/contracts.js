@@ -1,3 +1,5 @@
+import { fullAnteAttainable } from '../shared/hand-replay.js';
+
 export const EXPORT_MAX_BYTES = 4 * 1024 * 1024;
 
 // unsupported: record the reason and exclude the hand from rendered text.
@@ -20,7 +22,7 @@ function anteHandMismatch(hand) {
   for (const row of hand.antes) {
     const left = (start[row.playerId] ?? 0) - (blind?.amount ?? 0);
     if (row.playerId !== blind?.playerId || row.amount > left || row.amount > (blind?.amount ?? 0)
-      || row.allIn !== (row.amount === left)) {
+      || row.allIn !== (row.amount === left) || (!row.allIn && !fullAnteAttainable(blind.amount, row.amount))) {
       return 'ante row is not the big blind\'s';
     }
   }

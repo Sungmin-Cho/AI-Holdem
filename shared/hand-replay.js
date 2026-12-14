@@ -86,6 +86,17 @@ function paymentsFundPots(record, antes) {
   return Number.isSafeInteger(paid) && paid === funded;
 }
 
+// Issue 406: a full ante (one that left the big blind chips) is the engine's share of the
+// big blind for some allowed percentage, 10..100: max(1, bb x percent / 100 rounded half
+// up). An all-in ante is whatever the blind left, so only a full one is checked.
+export function fullAnteAttainable(bigBlind, amount) {
+  if (!Number.isSafeInteger(bigBlind) || bigBlind < 1) return false;
+  for (let percent = 10; percent <= 100; percent += 1) {
+    if (Math.max(1, Number((BigInt(bigBlind) * BigInt(percent) + 50n) / 100n)) === amount) return true;
+  }
+  return false;
+}
+
 // The rules version a record was played under: absent (legacy), 2, or 3 with its
 // ante rows. Any other value is refused rather than read as an older version. `live`
 // is the caller's word that this is the engine's hand in play (no pots yet): its rows
@@ -112,7 +123,7 @@ export function rulesOfRecord(record, { live = false } = {}) {
     // No ante is more than the big blind (10–100% of it): a row means the blind left
     // chips, so its post was the whole big blind.
     if (row ? row.playerId !== blind.playerId || row.amount > left || row.amount > blind.amount
-      || row.allIn !== (row.amount === left) : left !== 0) {
+      || row.allIn !== (row.amount === left) || (!row.allIn && !fullAnteAttainable(blind.amount, row.amount)) : left !== 0) {
       throw replayError('the ante row is not the big blind\'s ante from what its blind left');
     }
     if (!live && !paymentsFundPots(record, antes)) throw replayError('the ante hand\'s payments do not fund its pots and returns');

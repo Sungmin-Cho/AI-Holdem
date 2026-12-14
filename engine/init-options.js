@@ -11,8 +11,10 @@ function usage(message, flag) {
   throw Object.assign(new Error(message), { code: 'USAGE', flag });
 }
 
+// A whole number the engine can count with: a longer digit string would read as an
+// unsafe integer or Infinity (issue 406).
 export function parseIntFlag(value, label) {
-  if (!/^-?\d+$/.test(String(value))) usage(`${label}는 정수여야 합니다.`, label);
+  if (!/^-?\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value))) usage(`${label}는 안전 정수여야 합니다.`, label);
   return Number(value);
 }
 
@@ -27,7 +29,7 @@ function parseBlindsFlag(value) {
   const match = /^(\d+)\/(\d+)$/.exec(value);
   if (!match) usage('--blinds는 SB/BB 형식이어야 합니다.', '--blinds');
   const blinds = [Number(match[1]), Number(match[2])];
-  if (blinds[0] < 1 || blinds[1] < 1) usage('--blinds 값이 올바르지 않습니다.', '--blinds');
+  if (!blinds.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) usage('--blinds 값이 올바르지 않습니다.', '--blinds');
   return blinds;
 }
 

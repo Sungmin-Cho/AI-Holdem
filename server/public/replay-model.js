@@ -7,6 +7,14 @@
  * falls back to the text list (design §10.1). */
 import { actionVerbs } from './replay-format.js';
 
+function fullAnteAttainable(bigBlind, amount) {
+  if (!Number.isSafeInteger(bigBlind) || bigBlind < 1) return false;
+  for (let percent = 10; percent <= 100; percent += 1) {
+    if (Math.max(1, Number((BigInt(bigBlind) * BigInt(percent) + 50n) / 100n)) === amount) return true;
+  }
+  return false;
+}
+
 const STREET_BOARD = Object.freeze({ preflop: 0, flop: 3, turn: 4, river: 5 });
 const STREET_OF_LENGTH = Object.freeze({ 3: 'flop', 4: 'turn', 5: 'river' });
 const NEXT_STREET = Object.freeze({ preflop: 'flop', flop: 'turn', turn: 'river' });
@@ -113,6 +121,9 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
     stacks[row.playerId] -= row.amount;
     dead += row.amount;
     if (row.allIn !== (stacks[row.playerId] === 0)) return fail('ante');
+    // A full ante is the engine's share of the big blind for some percentage 10..100
+    // (shared/hand-replay.js fullAnteAttainable; this module is served alone).
+    if (!row.allIn && !fullAnteAttainable(posts[1].amount, row.amount)) return fail('ante');
     if (stacks[row.playerId] === 0) allIn.add(row.playerId);
   }
   const bigBlind = Array.isArray(replay.blinds) && isAmount(replay.blinds[1]) ? replay.blinds[1] : Math.max(0, ...posts.map((post) => post.amount));

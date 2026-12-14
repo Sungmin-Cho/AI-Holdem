@@ -149,8 +149,8 @@ export function createGame({
     }
     if (levelEvery != null) throwBadConfig('levelEvery와 levelMinutes는 함께 쓸 수 없습니다.');
   } else if (resolvedMode === 'tournament') {
-    if (!Number.isInteger(levelEvery) || levelEvery < 1) {
-      throwBadConfig('tournament의 levelEvery는 1 이상 정수여야 합니다.');
+    if (!Number.isSafeInteger(levelEvery) || levelEvery < 1) {
+      throwBadConfig('tournament의 levelEvery는 1 이상 안전 정수여야 합니다.');
     }
   } else if (levelEvery != null) {
     throwBadConfig('cash-training의 levelEvery는 null이어야 합니다.');
@@ -162,6 +162,21 @@ export function createGame({
   }
   if (resolvedMode === 'tournament' && handLimit != null) {
     throwBadConfig('handLimit은 cash-training 전용입니다.');
+  }
+  // Issue 406: a tournament's stack is given in chips (a BB depth is a cash option), and
+  // the starting blinds are two positive safe integers - read once, so a one-shot list
+  // is not consumed twice. An ante is a share of the big blind.
+  if (resolvedMode === 'tournament' && startStackBb != null) {
+    throwBadConfig('startStackBb는 cash-training 전용입니다.');
+  }
+  let blindPair;
+  try {
+    blindPair = [...blinds0];
+  } catch {
+    throwBadConfig('blinds0는 [SB, BB] 목록이어야 합니다.');
+  }
+  if (blindPair.length !== 2 || !blindPair.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) {
+    throwBadConfig('blinds0는 양의 안전 정수 두 개여야 합니다.');
   }
 
   const participantList = Array.isArray(participants) ? participants : [];
@@ -254,7 +269,7 @@ export function createGame({
   const config = {
     aiCount,
     startStack,
-    blinds0: [...blinds0],
+    blinds0: blindPair,
     levelEvery: resolvedMode === 'cash-training' || timed ? null : levelEvery,
     showdownPolicy: resolvedShowdown,
     replayReveal: resolvedReplay,

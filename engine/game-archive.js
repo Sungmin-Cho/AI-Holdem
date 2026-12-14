@@ -375,11 +375,14 @@ export function initGameDir(gameDir, flags, deps = {}) {
     ...(ante !== undefined ? { ante } : {}),
     ...(payouts !== undefined ? { payouts } : {}),
   };
-  // Issue 406: every setting createGame refuses - the ante and payouts, the mode's own
-  // options, the starting stack and its total - is refused before a running relay is
-  // stopped or the current game is archived. createGame is pure, so this is a dry run
-  // of the call below.
-  createGame(gameConfig);
+  // Issue 406: the new game is built - and every setting createGame refuses (the ante
+  // and payouts, the mode's own options, the starting blinds, stack and total) refused -
+  // before a running relay is stopped or the current game is archived. createGame is
+  // pure and is called once, so a one-shot input is read once.
+  const personas = generatePersonas(aiCount, {
+    excludeNames: [resolvedHostName, ...participantList.map((row) => row.name)],
+  });
+  const state = createGame({ ...gameConfig, names: personas.map((persona) => persona.name) });
   const jev = opponentRuntime === 'jev' ? validateJevConfig(jevConfig ?? JEV_CONFIG) : undefined;
   if (jevConfig !== undefined && opponentRuntime !== 'jev') throwCoded('JEV_CONFIG_UNSUPPORTED', 'JEV config requires JEV runtime');
   if(dealBias!==undefined && !['off','light','strong'].includes(dealBias)) throwCoded('BAD_CONFIG','invalid deal bias');
@@ -422,10 +425,6 @@ export function initGameDir(gameDir, flags, deps = {}) {
     const vacated = vacateLive(gameDir, io);
     const archivedTo = closed ?? vacated ?? null;
 
-    const personas = generatePersonas(aiCount, {
-      excludeNames: [resolvedHostName, ...participantList.map((row) => row.name)],
-    });
-    const state = createGame({ ...gameConfig, names: personas.map((persona) => persona.name) });
     state.config.opponentRuntime = opponentRuntime;
     if (jev) state.config.jev = jev;
     if (opponentRuntime === 'policy') {

@@ -59,6 +59,14 @@ test('ante and multi-place payout tournaments stay out of the chart comparison; 
   const plain = summarizeGame(meta(), [handOf(play(start({}), open))], options);
   assert.equal(plain.reference.groups.rfi.n, 1);
 
+  // A full final table pays nine places: the user's fold on the button is still a review
+  // decision, carries that marker and stays out of the comparison.
+  const nine = createGame({ aiCount: 8, payouts: 'mtt-ft-9' });
+  nine.button = 8;
+  const nineHand = handOf(play(startHand(nine, { deck: fixedDeck() }).state, () => ['fold']));
+  assert.equal(nineHand.decisions.find((d) => d.actorId === 'user')?.paidPlaces, 9);
+  assert.deepEqual(summarizeGame(meta(), [nineHand], options).reference.unsupported, { PAYOUTS_UNSUPPORTED: 1 });
+
   // A closed decision in an ante game is still priced, with the dead ante in the pot:
   // the user calls p1's 600 shove for 475 more into 825 (ante 50 included) -> 475/1300.
   const shove = play(start({ ante: { format: 'bb', bbPercent: 100 } }),

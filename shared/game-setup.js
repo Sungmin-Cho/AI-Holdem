@@ -88,6 +88,9 @@ export function normalizeSetup(input = {}) {
     exploitSelf: false,
     ...input,
   };
+  // Issue 406: the setup holds its own copy of a payout list, so a caller that keeps the
+  // array it passed cannot change a setup after it was checked.
+  if (Array.isArray(value.payouts)) value.payouts = [...value.payouts];
   let budget;
   try { budget = playerBudget({
     ...(value.playerSoftMs !== undefined ? { softMs: value.playerSoftMs } : {}),

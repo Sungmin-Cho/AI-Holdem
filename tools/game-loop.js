@@ -9160,6 +9160,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     anteBbPercent,
     payouts,
   } = {}) => {
+    // Issue 406: the payout list init receives is the one checked here - a copy taken
+    // before the first await, so a caller that keeps the array cannot change it.
+    if (Array.isArray(payouts)) payouts = [...payouts];
     if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);

@@ -230,7 +230,7 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
   const events = opened.events.filter((event) => event.visibility === 'public');
   validateEventsAgainstEngine(events, state);
   for (const damage of [(row) => { row.cards = ['As', 'Ah']; }, (row) => { row.amount = 0; }, (row) => { row.amount = 49; },
-    (row) => { row.playerId = 'p2'; }]) {
+    (row) => { row.playerId = 'p2'; }, (row) => { row.allIn = true; }]) {
     const changed = structuredClone(events);
     damage(changed.find((event) => event.type === 'blinds_posted').antes[0]);
     assert.throws(() => validateEventsAgainstEngine(changed, state), { code: 'BAD_EVENTS' });
@@ -293,11 +293,18 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
     ['no row while chips were left', (r) => { r.antes = []; }],
     ['one post', (r) => { r.posts.pop(); }],
     ['more than the big blind', (r) => { r.antes[0].amount = 51; }],
+    ['a full ante below the smallest share', (r) => { r.antes[0].amount = 4; }],
   ]) {
     const bad = structuredClone(replay);
     damage(bad);
     assert.equal(buildReplaySteps(bad).reason, 'ante', label);
   }
+  // At 100/200 every full ante is even; 51 is only an all-in from what the blind left.
+  const replay200 = replayRecord(walk([5000, 5000, 5000, 5000], { blinds0: [100, 200] }), { reveal: 'all' });
+  const odd = structuredClone(replay200);
+  odd.antes[0].amount = 51;
+  assert.equal(buildReplaySteps(odd).reason, 'ante');
+  assert.equal(buildReplaySteps(replayRecord(walk([5000, 5000, 5000, 251], { blinds0: [100, 200] }), { reveal: 'all' })).ok, true);
   assert.equal(buildReplaySteps(replayRecord(walk([5000, 5000, 5000, 50]), { reveal: 'all' })).ok, true);
   assert.equal(buildReplaySteps(replayRecord(walk([5000, 5000, 5000, 80]), { reveal: 'all' })).ok, true);
 
@@ -350,6 +357,14 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   }
   // A short big blind's partial ante, all in, reconciles too.
   assert.deepEqual(validateCanonicalHand(normalizeHand(walk([5000, 5000, 5000, 80]))), { exportStatus: 'ok' });
+  assert.deepEqual(validateCanonicalHand(normalizeHand(walk([5000, 5000, 5000, 251], { blinds0: [100, 200] }))), { exportStatus: 'ok' });
+  // The exporter's own check, on a hand whose payments still balance: an odd full ante
+  // at a big blind of 200 is a share no percentage makes.
+  const canonical200 = normalizeHand(walk([5000, 5000, 5000, 5000], { blinds0: [100, 200] }));
+  assert.deepEqual(validateCanonicalHand(canonical200), { exportStatus: 'ok' });
+  canonical200.antes[0].amount = 51;
+  canonical200.pots[0].amount -= 149;
+  assert.equal(validateCanonicalHand(canonical200).exportStatus, 'unsupported');
 });
 
 test('R12: every shared reader binds the ante row to the big blind and what its blind left', () => {
@@ -357,6 +372,10 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
   const full = walk([5000, 5000, 5000, 5000]);
   const short = walk([5000, 5000, 5000, 80]);
   const blindAllIn = walk([5000, 5000, 5000, 50]);
+  // At 100/200: a full ante of 200, and 51 paid all in from a stack of 251.
+  const walk200 = walk([5000, 5000, 5000, 5000], { blinds0: [100, 200] });
+  const short200 = walk([5000, 5000, 5000, 251], { blinds0: [100, 200] });
+  assert.deepEqual(rulesOfRecord(short200).antes, [{ playerId: 'p3', amount: 51, allIn: true }]);
   assert.deepEqual(rulesOfRecord(short).antes, [{ playerId: 'p3', amount: 30, allIn: true }]);
   assert.deepEqual(rulesOfRecord(blindAllIn).antes, []);
   // A hand with a raise over the big blind's own post, a re-raise and calls on later
@@ -388,6 +407,10 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
     ['a raise one chip off', raised, (r) => { r.actions.find((row) => row.action === 'raise').amount += 1; }],
     ['no pots', full, (r) => { delete r.pots; }],
     ['more than the big blind, the pots moved with it', full, (r) => { r.antes[0].amount = 51; potOf(r).amount += 1; }],
+    // A full ante is a share of the big blind some percentage 10..100 makes: at 50 the
+    // smallest is 5, and at 200 every one is even. The pots move with it.
+    ['a full ante below the smallest share', full, (r) => { r.antes[0].amount = 1; potOf(r).amount -= 49; }],
+    ['an odd full ante at a big blind of 200', walk200, (r) => { r.antes[0].amount = 51; potOf(r).amount -= 149; }],
   ];
   for (const [label, base, damage] of cases) {
     const bad = structuredClone(base);
@@ -397,7 +420,7 @@ test('R12: every shared reader binds the ante row to the big blind and what its 
     assert.throws(() => validatePrivateRecord(bad, label), { code: 'PRIVATE_LITERAL_INVALID' }, label);
     assert.throws(() => redactRecord(bad, 'user'), undefined, label);
   }
-  for (const good of [full, short, blindAllIn, raised]) {
+  for (const good of [full, short, blindAllIn, raised, walk200, short200]) {
     validatePrivateRecord(good, 'good');
     assert.deepEqual(redactRecord(good, 'user').antes, rulesOfRecord(good).antes);
   }
@@ -481,6 +504,20 @@ test('R8: the result card nets a big blind walk at +25 and a short big blind fro
     ['an extra key', (log) => { posting(log).antes[0].note = 'x'; }],
     ['a hole for the row', (log) => { delete posting(log).antes[0]; }],
     ['rows not a list', (log) => { posting(log).antes = { amount: 50 }; }],
+    ['all in while chips are left', (log) => { posting(log).antes[0].allIn = true; }],
+    // The posting's blinds are the seats the button names, with the bets the view holds:
+    // swapped blinds that agree with a moved ante row would net the walk at +75.
+    ['the blinds swapped, the ante moved with them', (log) => {
+      const event = posting(log);
+      event.posts.reverse();
+      event.antes[0].playerId = event.posts[1].playerId;
+    }],
+    ['a blind that is not its seat\'s bet', (log) => { posting(log).posts[0].amount = 30; }],
+    ['the blind seats swapped, the amounts kept, the ante moved with them', (log) => {
+      const event = posting(log);
+      [event.posts[0].playerId, event.posts[1].playerId] = [event.posts[1].playerId, event.posts[0].playerId];
+      event.antes[0].playerId = event.posts[1].playerId;
+    }],
   ]) {
     const log = structuredClone(opened.events);
     damage(log);
@@ -505,6 +542,41 @@ test('R8: the result card nets a big blind walk at +25 and a short big blind fro
     damage(log);
     assert.equal(captureHandPrior(null, { view: shortView, log, viewer: 'user' }), null, label);
   }
+  // No row means the blind took the whole stack: the view's stack must be empty too, even
+  // when the posting marks the blind all in and the view holds no dead chips.
+  const noAnte = structuredClone(opened.events);
+  posting(noAnte).antes = [];
+  posting(noAnte).posts[1].allIn = true;
+  const noDead = structuredClone(view);
+  noDead.pots[0].amount -= 50;
+  assert.equal(captureHandPrior(null, { view: noDead, log: noAnte, viewer: 'user' }), null);
+  // A seat that is out posts nothing: with p3 out, the button p2 is followed by the user
+  // (small blind) and p1 (big blind and ante).
+  for (const viewer of ['user', 'p1']) {
+    const game = createGame({ aiCount: 3, button: 1, ante: ANTE });
+    Object.assign(game.seats[3], { stack: 0, out: true });
+    const withOut = startHand(game);
+    assert.equal(captureHandPrior(null, { view: viewFor(withOut.state, viewer), log: [...withOut.events], viewer })?.handStartStack, 5000, viewer);
+  }
+  // Heads-up the button posts the small blind: each seat's card starts from its own stack,
+  // at a table of two and at a table of three with one seat out.
+  for (const viewer of ['user', 'p1']) {
+    const headsUp = startHand(createGame({ aiCount: 1, ante: ANTE }));
+    assert.equal(captureHandPrior(null, { view: viewFor(headsUp.state, viewer), log: [...headsUp.events], viewer })?.handStartStack, 5000, viewer);
+    const game = createGame({ aiCount: 2, ante: ANTE });
+    Object.assign(game.seats[2], { stack: 0, out: true });
+    const lastTwo = startHand(game);
+    assert.equal(captureHandPrior(null, { view: viewFor(lastTwo.state, viewer), log: [...lastTwo.events], viewer })?.handStartStack, 5000, viewer);
+    // A view that names no button cannot say who posted.
+    const noButton = structuredClone(viewFor(headsUp.state, viewer));
+    for (const seat of noButton.seats) seat.isButton = false;
+    assert.equal(captureHandPrior(null, { view: noButton, log: [...headsUp.events], viewer }), null, viewer);
+  }
+  // The ante that took the rest of the stack is all in: the view's empty stack says so.
+  const emptiedByAnte = shortOf(100);
+  const flagLog = structuredClone(emptiedByAnte.events);
+  posting(flagLog).antes[0].allIn = false;
+  assert.equal(captureHandPrior(null, { view: viewFor(emptiedByAnte.state, 'user'), log: flagLog, viewer: 'user' }), null);
   const movedPot = structuredClone(shortView);
   movedPot.pots[0].amount -= 1;
   assert.equal(captureHandPrior(null, { view: movedPot, log: [...short.events], viewer: 'user' }), null);
