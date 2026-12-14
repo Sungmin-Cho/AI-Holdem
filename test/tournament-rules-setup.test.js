@@ -105,7 +105,16 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.equal(field({ ai: 1, payouts: [6000.5, 3999.5] }), 'USAGE:payouts');
   assert.equal(field({ ai: 1, stack: 1.5, ante: 'bb' }), 'USAGE:stack');
   assert.equal(field({ ai: 1, stack: 0 }), 'USAGE:stack');
-  assert.equal(field({ ai: 1, stack: '5000' }), 'USAGE:stack');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: null }), 'USAGE:anteBbPercent');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '--50' }), 'USAGE:anteBbPercent');
+  // A count init reads as eight AI seats counts eight seats here too.
+  assert.equal(field({ ai: '8', stack: 1100000000000000 }), 'USAGE:stack');
+  assert.equal(field({ ai: 8, stack: 1000000000000000 }), 'ok');
+  assert.equal(field({ ai: undefined }), 'USAGE:aiCount');
+  assert.equal(field({ ai: 9 }), 'USAGE:aiCount');
+  assert.equal(field({ ai: 0 }), 'USAGE:aiCount');
+  assert.equal(field({ ai: 0, participants: [{ playerId: 'h1', name: 'Ann', participantId: 'pa' }] }), 'ok');
+  assert.equal(field({ ai: 2, blinds: '50' }), 'USAGE:blinds');
   assert.equal(field({ ai: 1, mode: 'cash-training', stackBb: 1.5 }), 'USAGE:stack');
   assert.equal(field({ ai: 1, mode: 'tournament', payouts: [6000, 4000], stack: 1 }), 'ok');
   assert.equal(field({ ai: 1, payouts: 'winner-take-all', ante: 'off' }), 'ok');
@@ -165,8 +174,13 @@ test('C6: initGameDir itself refuses an unsafe chip total before it archives any
     const startStack = Math.floor(Number.MAX_SAFE_INTEGER / 3) + 1;
     // An unsafe total, and a stack createGame refuses on its own (1.5 × 2 seats is the
     // safe integer 3), with an ante given or not.
+    // An unknown mode with valid tournament rules, and invalid rules with a valid mode,
+    // are refused before anything is archived too.
     for (const flags of [{ aiCount: 2, startStack }, { aiCount: 1, startStack: 1.5, ante: { format: 'bb' } },
-      { aiCount: 1, startStack: 0 }, { aiCount: 1, startStack: -5 }]) {
+      { aiCount: 1, startStack: 0 }, { aiCount: 1, startStack: -5 },
+      { aiCount: 2, mode: 'tour', payouts: 'sng-50-30-20' }, { aiCount: 2, mode: 'tour', ante: { format: 'bb' }, payouts: [6000, 4000] },
+      { aiCount: 2, mode: 'tournament', payouts: [6000, 3000, 1000, 0] }, { aiCount: 1, payouts: 'sng-50-30-20' },
+      { aiCount: 2, mode: 'cash-training', payouts: 'sng-50-30-20' }]) {
       assert.throws(() => initGameDir(dir, { ...flags, force: true }), { code: 'BAD_CONFIG' }, JSON.stringify(flags));
       assert.deepEqual(tree(dir), files);
       assert.deepEqual(fs.readFileSync(path.join(dir, 'state.json')), before);
@@ -251,7 +265,9 @@ test('C10: a loop bootstrap forwards the ante share and the payouts to engine in
 test('C11: a direct bootstrap with options it cannot forward is refused before it locks or starts anything', async (t) => {
   const { createGameLoop } = await import('../tools/game-loop.js');
   for (const args of [{ ai: 2, anteBbPercent: 50 }, { ai: 1, force: true, payouts: { presetId: 'custom', shares: [6000, 4000] } },
-    { ai: 1, mode: 'tour', payouts: [6000, 4000] }, { ai: 1, stack: 1.5, ante: 'bb' }]) {
+    { ai: 1, mode: 'tour', payouts: [6000, 4000] }, { ai: 1, stack: 1.5, ante: 'bb' },
+    // A null share the engine reads as no number; a count init reads as eight seats.
+    { ai: 2, force: true, ante: 'bb', anteBbPercent: null }, { ai: '8', force: true, stack: 1100000000000000 }]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-direct-'));
     const engineCalls = [];
     const loop = createGameLoop({ gameDir: root, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {
@@ -330,4 +346,20 @@ test('C12: a replacement accepted before the roster check existed leaves the rec
     assert.equal(fs.existsSync(path.join(root, '.app', 'commands', `${ask.requestId}.json`)), false, kind);
     assert.equal(manager.snapshot().appRevision, now.appRevision, kind);
   }
+  // A restart the earlier app accepted to abort a game it could not recover is checked
+  // before that game is ended for it.
+  const parked = manager.snapshot();
+  await manager.close();
+  const stateBefore = fs.readFileSync(path.join(prepared.sessionDir, 'state.json'));
+  const abortBody = { requestId: randomUUID(), expectedInstanceId: 'earlier', expectedAppRevision: 0,
+    expectedGameId: parked.gameId, expectedSelectionVersion: parked.selectionVersion, kind: 'restart' };
+  const abortRow = { ...abortBody, payload: JSON.stringify(abortBody), setup, roomLocked: false, status: 'accepted', acceptedAt: new Date().toISOString(),
+    recovery: { kind: 'abort-unrecoverable', mode: 'abort', gameId: parked.gameId, selectionVersion: parked.selectionVersion, gameEpoch: parked.gameEpoch, reason: 'BAD_PLAYER_RECOVERY' } };
+  fs.writeFileSync(path.join(root, '.app', 'commands', `${abortBody.requestId}.json`), JSON.stringify(abortRow));
+  const second = createSessionManager({ storeDir: root, room, resolver });
+  t.after(() => second.close());
+  await second.initialize();
+  assert.deepEqual([second.receipt(abortBody.requestId).status, second.receipt(abortBody.requestId).error], ['failed', 'INVALID_SETUP']);
+  assert.equal(second.snapshot().gameId, reservation.gameId);
+  assert.deepEqual(fs.readFileSync(path.join(prepared.sessionDir, 'state.json')), stateBefore);
 });

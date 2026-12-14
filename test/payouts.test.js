@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  PAYOUT_PRESETS, PAYOUT_SCALE, normalizePayouts, payoutsOf, prizeForPlace, remainingPrizes,
+  PAYOUT_PRESETS, PAYOUT_SCALE, normalizePayouts, payoutsOf, placeBusts, prizeForPlace, remainingPrizes,
 } from '../shared/payouts.js';
 
 const invalid = (error) => error.code === 'PAYOUTS_INVALID';
@@ -79,4 +79,19 @@ test('the players still in play compete for the first places', () => {
   assert.deepEqual(remainingPrizes(payouts, 1), [5000]);
   assert.throws(() => remainingPrizes(payouts, 0), invalid);
   assert.throws(() => remainingPrizes(payouts, 10), invalid);
+});
+
+test('busts are placed from their starting stacks; a player without a stack in chips is refused', () => {
+  const p = (playerId, startStack) => ({ playerId, startStack });
+  assert.deepEqual(placeBusts({ busted: [p('a', 600), p('b', 300), p('c', 300)], survivors: [p('d', 900)] }), [
+    { playerId: 'b', place: 3, placeTo: 4, startStack: 300 },
+    { playerId: 'c', place: 3, placeTo: 4, startStack: 300 },
+    { playerId: 'a', place: 2, placeTo: 2, startStack: 600 },
+    { playerId: 'd', place: 1, placeTo: 1, startStack: 900 },
+  ]);
+  assert.deepEqual(placeBusts({ busted: [p('a', 0)], survivors: [p('b', 5), p('c', 5)] }), [{ playerId: 'a', place: 3, placeTo: 3, startStack: 0 }]);
+  for (const [busted, survivors] of [[[p('a', Number.NaN)], []], [[p('a', 1.5)], []], [[p('a', '300')], []], [[p('a', -1)], []],
+    [[{ startStack: 5 }], []], [[null], []], [[], [p('b', Number.NaN)]], [[], [p(7, 5)]]]) {
+    assert.throws(() => placeBusts({ busted, survivors }), invalid, JSON.stringify([busted, survivors]));
+  }
 });

@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
+import { assertLiveHandRules } from './engine/hand.js';
 import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
 import { normalizePayouts } from './shared/payouts.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
@@ -559,7 +560,7 @@ function privateCards(value, label) {
   return value;
 }
 
-export function validatePrivateRecord(record, label, { allowedPlayerIds = null } = {}) {
+export function validatePrivateRecord(record, label, { allowedPlayerIds = null, live = false } = {}) {
   if (!plainObject(record) || !Number.isInteger(record.handNo) || record.handNo < 1
     || !plainObject(record.holes) || Object.keys(record.holes).length === 0
     || !plainObject(record.startStacks)) {
@@ -598,7 +599,7 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null }
   // Rules version allow-list and closed ante rows (issue 406): an unknown version or an
   // ante row with any extra key never reaches a replay.
   try {
-    rulesOfRecord(record);
+    rulesOfRecord(record, { live });
   } catch {
     throw coded('PRIVATE_LITERAL_INVALID', `${label} has an unknown rules version or an invalid ante row`);
   }
@@ -700,11 +701,18 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
     throw coded('PRIVATE_LITERAL_INVALID', 'engine phase does not bind hand presence');
   }
   if (engineState.hand !== null) {
+    // The hand in play has no pots yet; its ante rows are bound to the game's ante by
+    // the engine's own check (issue 406).
     validatePrivateRecord(
       { ...engineState.hand, handNo: engineState.handNo },
       'state.hand',
-      { allowedPlayerIds: seatIds },
+      { allowedPlayerIds: seatIds, live: true },
     );
+    try {
+      assertLiveHandRules(engineState);
+    } catch {
+      throw coded('PRIVATE_LITERAL_INVALID', 'state.hand does not hold the game\'s ante rules');
+    }
   }
   if (engineState.lastHand !== null) {
     validatePrivateRecord(engineState.lastHand, 'state.lastHand', { allowedPlayerIds: seatIds });

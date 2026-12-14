@@ -43,9 +43,54 @@ export function publicAntes(rows, seatIds) {
   });
 }
 
+// The chips an ante hand's record says were paid - the blinds, the ante, then each call
+// (the chips added) and raise (to an amount; bets start again each street) - fund exactly
+// its pots and uncalled returns. The ante is dead money that no action names, so this is
+// the record's own evidence for its amount.
+function paymentsFundPots(record, antes) {
+  if (!Array.isArray(record.actions) || !Array.isArray(record.pots)) return false;
+  const chips = (value) => Number.isSafeInteger(value) && value >= 0;
+  let paid = 0;
+  let bets = {};
+  for (const post of record.posts) {
+    if (!chips(post?.amount)) return false;
+    paid += post.amount;
+    bets[post.playerId] = post.amount;
+  }
+  for (const row of antes) paid += row.amount;
+  let street = 'preflop';
+  for (const action of record.actions) {
+    if (!action || typeof action !== 'object') return false;
+    if (action.street !== street) {
+      street = action.street;
+      bets = {};
+    }
+    const before = bets[action.playerId] ?? 0;
+    if (action.action === 'call' || action.action === 'raise') {
+      if (!chips(action.amount)) return false;
+      const added = action.action === 'call' ? action.amount : action.amount - before;
+      if (added < 0) return false;
+      paid += added;
+      bets[action.playerId] = before + added;
+    }
+  }
+  let funded = 0;
+  for (const pot of record.pots) {
+    if (!chips(pot?.amount)) return false;
+    funded += pot.amount;
+  }
+  for (const amount of Object.values(record.uncalledReturns ?? {})) {
+    if (!chips(amount)) return false;
+    funded += amount;
+  }
+  return Number.isSafeInteger(paid) && paid === funded;
+}
+
 // The rules version a record was played under: absent (legacy), 2, or 3 with its
-// ante rows. Any other value is refused rather than read as an older version.
-export function rulesOfRecord(record) {
+// ante rows. Any other value is refused rather than read as an older version. `live`
+// is the caller's word that this is the engine's hand in play (no pots yet): its rows
+// are still bound to its big blind, and its payments are not reconciled.
+export function rulesOfRecord(record, { live = false } = {}) {
   const version = record?.rulesVersion;
   if (version === undefined) {
     if (record && Object.hasOwn(record, 'antes')) throw replayError('antes need rules version 3');
@@ -64,9 +109,13 @@ export function rulesOfRecord(record) {
     const left = Number.isSafeInteger(start) && Number.isSafeInteger(blind?.amount) ? start - blind.amount : Number.NaN;
     if (!(left >= 0)) throw replayError('an ante hand records its two blinds and the big blind\'s starting stack');
     const row = antes[0];
-    if (row ? row.playerId !== blind.playerId || row.amount > left || row.allIn !== (row.amount === left) : left !== 0) {
+    // No ante is more than the big blind (10–100% of it): a row means the blind left
+    // chips, so its post was the whole big blind.
+    if (row ? row.playerId !== blind.playerId || row.amount > left || row.amount > blind.amount
+      || row.allIn !== (row.amount === left) : left !== 0) {
       throw replayError('the ante row is not the big blind\'s ante from what its blind left');
     }
+    if (!live && !paymentsFundPots(record, antes)) throw replayError('the ante hand\'s payments do not fund its pots and returns');
     return { rulesVersion: 3, antes };
   }
   throw replayError(`unknown rules version ${JSON.stringify(version)}`);

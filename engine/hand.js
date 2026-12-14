@@ -62,6 +62,9 @@ function normalizeAnte(ante) {
  * engine/game-archive.js initGameDir calls it before it moves the current game away,
  * and createGame again as the last line. */
 export function tournamentRulesOf({ mode = 'tournament', ante, payouts, seats } = {}) {
+  // An unknown mode is refused here too, so a direct initGameDir call does not skip the
+  // payout check and archive the current game before createGame refuses the mode.
+  if (mode !== 'tournament' && mode !== 'cash-training') throwBadConfig('mode는 tournament 또는 cash-training이어야 합니다.');
   const anteConfig = normalizeAnte(ante);
   if (mode === 'cash-training' && (anteConfig || payouts !== undefined)) {
     throwBadConfig('앤티와 상금 구조는 tournament 전용입니다.');
@@ -930,7 +933,7 @@ function decisionIdOf(state) {
 // carries the one ante row startHand wrote: the big blind's, the configured share of
 // the blind it posted, capped by what it had left — or none when the blind took its
 // whole stack. A state that disagrees is refused rather than settled.
-function assertLiveHandRules(state) {
+export function assertLiveHandRules(state) {
   const hand = state.hand;
   const refuse = (message) => {
     const error = new Error(`STATE_INVALID: ${message}`);

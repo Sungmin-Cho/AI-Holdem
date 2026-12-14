@@ -141,7 +141,8 @@ import {
 import { createProfileStore } from './training-stores.js';
 import { ensureStudyService } from './study-service.js';
 import { assertNotSessionCatalogTarget, relayMayBeAlive } from '../engine/game-archive.js';
-import { blindsForLevel, tournamentRulesOf } from '../engine/hand.js';
+import { blindsForLevel } from '../engine/hand.js';
+import { parseAiFlag, resolveInitOptions } from '../engine/init-options.js';
 import {
   commitSession,
   ensureSessionStore,
@@ -709,48 +710,38 @@ export function engineInitFlags(args = {}) {
 
 export const applyModeDefaults = cliModeDefaults;
 
-// Issue 406: checks a new game's tournament rules and its chip total over every seat
-// before anything is locked, stopped or archived. The engine checks both again, but a
-// forced start has stopped the running table by then.
+// Issue 406: checks a new game's options - the tournament rules and the chip total over
+// every seat among them - before anything is locked, stopped or archived. The values are
+// serialized as the launcher writes them for `engine/cli.js init` and read with init's own
+// reading (engine/init-options.js), so what passes here is what init accepts.
+const INIT_FLAG_FIELDS = {
+  '--ai': 'aiCount', '--mode': 'mode', '--stack': 'stack', '--stack-bb': 'stack', '--hands': 'hands', '--blinds': 'blinds',
+  '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
+};
 export function assertNewGameRules({
   mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants,
 } = {}) {
   // `field` names the setup key, for the app's INVALID_SETUP answer.
   const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
-  // The mode's options as engine/cli.js init checks them (no mode is a tournament), so a
-  // direct caller is refused here too, before a forced start stops anything.
-  // The values a direct caller passes are the ones the launcher serializes, so their
-  // types are checked here as engine/cli.js init would read the flags.
-  if (mode !== undefined && mode !== 'tournament' && mode !== 'cash-training') refuse('mode', '--mode는 tournament 또는 cash-training이어야 합니다.');
+  // The launcher writes `--ante bb` for 'bb' and nothing for 'off': any other value would
+  // silently start a game without the ante asked for.
   if (ante !== undefined && ante !== 'off' && ante !== 'bb') refuse('ante', '--ante는 off 또는 bb입니다.');
-  if (payouts !== undefined && typeof payouts !== 'string' && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every(Number.isSafeInteger))) {
-    refuse('payouts', '--payouts는 프리셋 id 또는 만분율 정수 목록입니다.');
+  const argv = ['--ai', String(ai), ...engineInitFlags({ stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands, ante, anteBbPercent, payouts })];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 2) {
+    // engine/cli.js reads a value that starts with `--` as a missing value.
+    if (argv[i + 1].startsWith('--')) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 필요합니다.`);
+    flags[argv[i].slice(2)] = argv[i + 1];
   }
-  if (stack !== undefined && !(Number.isSafeInteger(stack) && stack >= 1)) refuse('stack', '--stack은 1 이상 정수입니다.');
-  if (stackBb !== undefined && !(Number.isSafeInteger(stackBb) && stackBb >= 1)) refuse('stack', '--stack-bb는 1 이상 정수입니다.');
-  const cash = mode === 'cash-training';
-  if (!cash && (stackBb !== undefined || hands !== undefined)) refuse('mode', '--stack-bb와 --hands는 cash-training에서만 쓸 수 있습니다.');
-  if (cash && (levelEvery !== undefined || levelMinutes !== undefined)) refuse('mode', 'cash-training은 --level-every와 --level-minutes를 쓰지 않습니다.');
-  if (anteBbPercent !== undefined && ante !== 'bb') refuse('anteBbPercent', '--ante-bb-percent는 --ante bb와 함께 씁니다.');
-  const seats = (Number.isInteger(ai) ? ai : Number.NaN) + 1 + (Array.isArray(participants) ? participants.length : 0);
-  // The starting stack as engine/cli.js init resolves it; a value it would refuse
-  // anyway (bad blinds, a missing count) is left to it.
-  const bb = blinds === undefined ? 50 : /^\d+\/\d+$/.test(String(blinds)) ? Number(String(blinds).split('/')[1]) : Number.NaN;
-  const startStack = stack ?? (cash ? (stackBb ?? 100) * bb : 5000);
-  if (Number.isInteger(seats) && Number.isFinite(startStack) && !Number.isSafeInteger(startStack * seats)) {
-    refuse('stack', '시작 스택 합계는 안전 정수여야 합니다.');
-  }
-  if ((ante === undefined || ante === 'off') && anteBbPercent === undefined && payouts === undefined) return;
   try {
-    tournamentRulesOf({
-      mode: mode ?? 'tournament',
-      ante: ante === 'bb' ? { format: 'bb', ...(anteBbPercent !== undefined ? { bbPercent: anteBbPercent } : {}) } : undefined,
-      payouts,
-      seats,
+    resolveInitOptions(flags, {
+      aiCount: parseAiFlag(flags.ai),
+      // The launcher writes a participants file only for a non-empty roster.
+      participants: Array.isArray(participants) && participants.length >= 1 ? participants : undefined,
     });
   } catch (error) {
-    if (error.code !== 'BAD_CONFIG') throw error;
-    refuse(payouts !== undefined && /PAYOUTS_INVALID/.test(error.message) ? 'payouts' : 'ante', error.message);
+    if (error.code !== 'USAGE') throw error;
+    refuse(INIT_FLAG_FIELDS[error.flag] ?? 'stack', error.message);
   }
 }
 

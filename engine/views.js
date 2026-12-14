@@ -126,6 +126,9 @@ const ACTION_KO = { fold: '폴드', check: '체크', call: '콜', raise: '레이
 function completedHandObservation(state) {
   const record = state.lastHand;
   if (!record || !Number.isInteger(record.handNo)) return null;
+  // The previous hand is read through the record allow-list (issue 406); a record it
+  // refuses gives the summary no observation rather than a reading of unknown rules.
+  try { rulesOfRecord(record); } catch { return null; }
   const nameOf = (pid) => displayName(state, pid);
   const actions = (record.actions ?? []).slice(-12).map((entry) => {
     const amount = entry.action === 'raise' || entry.action === 'call' ? ` ${entry.amount}` : '';

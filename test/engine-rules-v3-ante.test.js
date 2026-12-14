@@ -332,6 +332,8 @@ test('the last player standing takes first place in the same hand', () => {
   const state = bustHand([5000, 300, 600]);
   assert.equal(state.result, 'win');
   assert.deepEqual(state.placements.map((row) => [row.playerId, row.place, row.placeTo]), [['p1', 3, 3], ['p2', 2, 2], ['user', 1, 1]]);
+  // The winner's row is whole: its hand, and the stack it started that hand with.
+  assert.deepEqual(state.placements.at(-1), { playerId: 'user', place: 1, placeTo: 1, handNo: 1, startStack: 5000 });
 });
 
 test('a host bust ends the game with the places decided so far, the host included', () => {

@@ -228,6 +228,23 @@ export function handResultFrame({result, hold, log, view, now=Date.now(), reduce
   };
 }
 
+// What `viewer` paid as the ante in this posting, or null when the posting cannot say. An
+// ante game's view names its ante: the posting then lists the big blind's one ante row -
+// the full ante, or less and all in - or no row when its blind took the whole stack. A
+// game without an ante posts no ante rows.
+function antePaidBy(posting, view, viewer) {
+  if (!Object.hasOwn(view,'ante')) return Object.hasOwn(posting,'antes') ? null : 0;
+  const rows = posting.antes;
+  const blind = Array.isArray(posting.posts) && posting.posts.length === 2 ? posting.posts[1] : null;
+  if (!Array.isArray(rows) || rows.length > 1 || !blind || typeof blind.playerId !== 'string') return null;
+  if (rows.length === 0) return blind.allIn === true ? 0 : null;
+  const row = rows[0];
+  if (!row || typeof row !== 'object' || Object.keys(row).length !== 3 || row.playerId !== blind.playerId
+    || typeof row.allIn !== 'boolean' || !Number.isSafeInteger(row.amount) || row.amount <= 0
+    || (row.allIn ? row.amount > view.ante : row.amount !== view.ante)) return null;
+  return row.playerId === viewer ? row.amount : 0;
+}
+
 export function captureHandPrior(previous, {view, log, viewer}) {
   if (!view || view.handInProgress !== true || viewer == null) return previous?.handNo === view?.handNo ? previous : null;
   const rows = Array.isArray(log) ? log : [];
@@ -240,14 +257,7 @@ export function captureHandPrior(previous, {view, log, viewer}) {
   if (view.street !== 'preflop' || !tail.some(row=>row.type==='blinds_posted') || tail.some(row=>row.type==='action')) return null;
   // A big-blind ante (rules v3, issue 406) left the stack without becoming a bet: add
   // back what this viewer actually paid (a short big blind may pay less than the ante).
-  // An ante game's view names its ante, and its posting must list the ante rows (empty
-  // when the blind took the whole stack); without them there is no baseline to show.
-  const anteRows = tail.find(row=>row.type==='blinds_posted')?.antes;
-  if (Object.hasOwn(view,'ante') !== Array.isArray(anteRows)) return null;
-  let antePaid = 0;
-  for (const row of anteRows ?? []) {
-    if (!row || typeof row.playerId !== 'string' || !Number.isSafeInteger(row.amount) || row.amount <= 0) return null;
-    if (row.playerId === viewer) antePaid += row.amount;
-  }
+  const antePaid = antePaidBy(tail.find(row=>row.type==='blinds_posted'), view, viewer);
+  if (antePaid === null) return null;
   return {handNo:view.handNo, start, viewer, handStartStack:seat.stack+seat.bet+antePaid};
 }

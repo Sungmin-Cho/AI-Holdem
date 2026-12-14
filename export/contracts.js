@@ -19,7 +19,8 @@ function anteHandMismatch(hand) {
   const blind = hand.posts[1];
   for (const row of hand.antes) {
     const left = (start[row.playerId] ?? 0) - (blind?.amount ?? 0);
-    if (row.playerId !== blind?.playerId || row.amount > left || row.allIn !== (row.amount === left)) {
+    if (row.playerId !== blind?.playerId || row.amount > left || row.amount > (blind?.amount ?? 0)
+      || row.allIn !== (row.amount === left)) {
       return 'ante row is not the big blind\'s';
     }
   }

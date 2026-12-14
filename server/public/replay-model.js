@@ -98,13 +98,18 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
     if (!known.has(post?.playerId) || !isAmount(post.amount) || post.amount > stacks[post.playerId]) return fail('post');
     put(post.playerId, post.amount);
   }
-  // Blinds first, then the big blind's ante from what is left (engine startHand).
+  // Blinds first, then the big blind's ante from what is left (engine startHand): an
+  // ante hand posts both blinds, and lists no ante row only when the big blind's post
+  // took its whole stack. No ante is more than the big blind (a row means its post was
+  // the whole big blind).
   const antes = rulesV3 ? replay.antes : [];
+  if (rulesV3 && (posts.length !== 2 || (antes.length === 0 && stacks[posts[1].playerId] !== 0))) return fail('ante');
   for (const row of antes) {
     // The closed row the engine writes, paid by the big blind (the last post).
     if (!row || typeof row !== 'object' || Object.keys(row).length !== 3 || typeof row.allIn !== 'boolean'
       || row.playerId !== posts[posts.length - 1]?.playerId) return fail('ante');
-    if (!known.has(row?.playerId) || !isAmount(row.amount) || row.amount <= 0 || row.amount > stacks[row.playerId]) return fail('ante');
+    if (!known.has(row?.playerId) || !isAmount(row.amount) || row.amount <= 0 || row.amount > stacks[row.playerId]
+      || row.amount > posts[1].amount) return fail('ante');
     stacks[row.playerId] -= row.amount;
     dead += row.amount;
     if (row.allIn !== (stacks[row.playerId] === 0)) return fail('ante');

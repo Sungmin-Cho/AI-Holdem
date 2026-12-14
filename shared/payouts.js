@@ -123,11 +123,16 @@ export function paidPlacesOf(config) {
 // worst place first; several survivors stay unplaced.
 export function placeBusts({ busted, survivors }) {
   if (!Array.isArray(busted) || !Array.isArray(survivors)) throw invalid('busted and survivors must be lists');
+  for (const row of [...busted, ...survivors]) {
+    if (!row || typeof row.playerId !== 'string' || !Number.isSafeInteger(row.startStack) || row.startStack < 0) {
+      throw invalid('each player needs a playerId and a starting stack in chips');
+    }
+  }
   const rows = [];
   const order = [...busted].sort((a, b) => a.startStack - b.startStack);
   let worst = survivors.length + order.length;
   for (let i = 0; i < order.length;) {
-    let j = i;
+    let j = i + 1;
     while (j < order.length && order[j].startStack === order[i].startStack) j += 1;
     const best = worst - (j - i) + 1;
     for (let k = i; k < j; k += 1) {

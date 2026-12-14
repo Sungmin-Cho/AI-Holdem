@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { newDeck } from './cards.js';
 import { initGameDir, isAlive, readLock } from './game-archive.js';
 import { snapshotDecision } from './decision.js';
-import { applyAction, blindsForLevel, forceDefault, legalFor, MAX_LEVEL_MINUTES, startHand, tournamentRulesOf } from './hand.js';
+import { applyAction, blindsForLevel, forceDefault, legalFor, startHand } from './hand.js';
+import { resolveInitOptions } from './init-options.js';
 import {
   loadState, readHand, readOwnedLock, withMutation, writeHandArchive, writeJsonAtomic,
 } from './state.js';
@@ -132,14 +133,6 @@ function readParticipantsFile(filePath) {
   return parsed;
 }
 
-function parseBlinds(value) {
-  const match = /^(\d+)\/(\d+)$/.exec(value);
-  if (!match) usage('--blinds는 SB/BB 형식이어야 합니다.');
-  const blinds = [Number(match[1]), Number(match[2])];
-  if (blinds[0] < 1 || blinds[1] < 1) usage('--blinds 값이 올바르지 않습니다.');
-  return blinds;
-}
-
 function parseDeck(value) {
   const cards = String(value).split(',').map((card) => card.trim()).filter(Boolean);
   const valid = new Set(newDeck());
@@ -207,12 +200,6 @@ function rebuildArchive(gameDir, state) {
   return true;
 }
 
-function parseSafePositive(value, label) {
-  const n = parseIntArg(value, label);
-  if (!Number.isSafeInteger(n) || n < 1) usage(`${label}는 양의 안전 정수여야 합니다.`);
-  return n;
-}
-
 function cmdInit(gameDir, flags) {
   if (flags.ai == null) usage('--ai가 필요합니다.');
   const aiCount = parseAi(flags.ai);
@@ -222,90 +209,17 @@ function cmdInit(gameDir, flags) {
     const file = readParticipantsFile(path.resolve(flags['participants-file']));
     participants = file.participants;
     hostName = file.hostName;
-  } else if (aiCount === 0) {
-    usage('--ai 0은 --participants-file이 필요합니다.');
   }
-  const mode = flags.mode;
-  if (mode != null && mode !== 'tournament' && mode !== 'cash-training') {
-    usage('--mode는 tournament 또는 cash-training이어야 합니다.');
-  }
-  const cash = mode === 'cash-training';
-  if (!cash && (flags['stack-bb'] != null || flags.hands != null)) {
-    usage('--stack-bb와 --hands는 cash-training에서만 쓸 수 있습니다.');
-  }
-  if (cash && flags['level-every'] != null) {
-    usage('cash-training은 --level-every를 쓰지 않습니다.');
-  }
-  if (cash && flags['level-minutes'] != null) {
-    usage('cash-training은 --level-minutes를 쓰지 않습니다.');
-  }
-  if (flags['level-every'] != null && flags['level-minutes'] != null) {
-    usage('--level-every와 --level-minutes는 함께 쓸 수 없습니다.');
-  }
-  if (cash && flags.stack != null && flags['stack-bb'] != null) {
-    usage('--stack과 --stack-bb는 함께 쓸 수 없습니다.');
-  }
-  // Issue 406: `--ante bb [--ante-bb-percent N]` and `--payouts <preset id | n,n,...>`,
-  // tournament only, checked here before initGameDir can move the current game away.
-  if (flags.ante != null && flags.ante !== 'bb') usage('--ante는 bb입니다.');
-  if (flags['ante-bb-percent'] != null && flags.ante !== 'bb') usage('--ante-bb-percent는 --ante bb와 함께 씁니다.');
-  if (cash && (flags.ante != null || flags.payouts != null)) usage('cash-training은 --ante와 --payouts를 쓰지 않습니다.');
-  const ante = flags.ante === 'bb'
-    ? { format: 'bb', ...(flags['ante-bb-percent'] != null ? { bbPercent: parseIntArg(flags['ante-bb-percent'], '--ante-bb-percent') } : {}) }
-    : undefined;
-  let payouts;
-  if (flags.payouts != null) {
-    payouts = /^\d+(,\d+)*$/.test(flags.payouts)
-      ? flags.payouts.split(',').map((share) => parseIntArg(share, '--payouts'))
-      : flags.payouts;
-  }
-  if (ante !== undefined || payouts !== undefined) {
-    try {
-      tournamentRulesOf({ mode: mode ?? 'tournament', ante, payouts, seats: 1 + (participants?.length ?? 0) + aiCount });
-    } catch (error) {
-      if (error.code !== 'BAD_CONFIG') throw error;
-      usage(error.message);
-    }
-  }
-  const blinds0 = flags.blinds != null ? parseBlinds(flags.blinds) : [25, 50];
-  let startStack;
-  let startStackBb;
-  let levelEvery;
-  let levelMinutes;
-  let handLimit;
-  if (cash) {
-    if (flags['stack-bb'] != null) {
-      startStackBb = parseSafePositive(flags['stack-bb'], '--stack-bb');
-      startStack = startStackBb * blinds0[1];
-    } else {
-      startStack = flags.stack != null ? parseSafePositive(flags.stack, '--stack') : 100 * blinds0[1];
-      startStackBb = startStack / blinds0[1];
-    }
-    levelEvery = null;
-    if (flags.hands != null) handLimit = parseSafePositive(flags.hands, '--hands');
-  } else if (flags['level-minutes'] != null) {
-    startStack = flags.stack != null ? parseIntArg(flags.stack, '--stack') : 5000;
-    levelEvery = null;
-    levelMinutes = parseIntArg(flags['level-minutes'], '--level-minutes');
-    if (startStack < 1) usage('--stack은 1 이상이어야 합니다.');
-    if (levelMinutes < 1 || levelMinutes > MAX_LEVEL_MINUTES) usage(`--level-minutes는 1~${MAX_LEVEL_MINUTES} 정수여야 합니다.`);
-  } else {
-    startStack = flags.stack != null ? parseIntArg(flags.stack, '--stack') : 5000;
-    levelEvery = flags['level-every'] != null
-      ? parseIntArg(flags['level-every'], '--level-every')
-      : 8;
-    if (startStack < 1) usage('--stack은 1 이상이어야 합니다.');
-    if (levelEvery < 1) usage('--level-every는 1 이상이어야 합니다.');
-  }
-  // Every chip on the table must stay a safe integer (issue 406); checked here, before
-  // --force archives the current game.
-  if (!Number.isSafeInteger(startStack * (1 + (participants?.length ?? 0) + aiCount))) {
-    usage('시작 스택 합계는 안전 정수여야 합니다.');
-  }
+  // Issue 406: the new-game options, read as the game loop reads them before it stops or
+  // archives anything (engine/init-options.js); a refusal is a USAGE error, before
+  // initGameDir can move the current game away.
+  const {
+    mode, ante, payouts, blinds0, startStack, startStackBb, levelEvery, levelMinutes, handLimit,
+  } = resolveInitOptions(flags, { aiCount, participants });
   const result = initGameDir(gameDir, {
     aiCount, startStack, blinds0, levelEvery, levelMinutes, force: flags.force,
-    mode: cash ? 'cash-training' : undefined,
-    startStackBb: cash ? startStackBb : undefined,
+    mode,
+    startStackBb: mode === 'cash-training' ? startStackBb : undefined,
     handLimit,
     hints: flags.hints,
     dealBias: flags['deal-bias'],
