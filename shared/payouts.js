@@ -56,24 +56,32 @@ function custom(shares, seats) {
 
 // Accepts a preset id, a custom share list, or a stored { presetId, shares } record
 // (whose shares must equal the preset's when the id names one).
+// Each value is read once and the copy is what is checked and stored, so a value that reads
+// differently a second time (a getter, an accessor element) cannot pass as one thing and be
+// stored as another.
+const snapshotShares = (shares) => (Array.isArray(shares) ? Array.from(shares) : shares);
+
 export function normalizePayouts(input, { seats } = {}) {
   checkSeats(seats);
   if (typeof input === 'string') return preset(input, seats);
   if (Array.isArray(input)) {
-    checkShares(input, seats);
-    return custom(input, seats);
+    const shares = snapshotShares(input);
+    checkShares(shares, seats);
+    return custom(shares, seats);
   }
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     const keys = Object.keys(input);
     if (keys.length !== 2 || !keys.includes('presetId') || !keys.includes('shares')) throw invalid('a record has exactly presetId and shares');
+    const presetId = input.presetId;
+    const shares = snapshotShares(input.shares);
     // A preset id is a string: an array holding the id would pass the lookup below
     // (property keys are strings) and be stored as given.
-    if (typeof input.presetId !== 'string') throw invalid('a preset id is a string');
-    checkShares(input.shares, seats);
-    if (input.presetId === 'custom') return custom(input.shares, seats);
-    const named = preset(input.presetId, seats);
-    if (named.shares.length !== input.shares.length || named.shares.some((share, i) => share !== input.shares[i])) {
-      throw invalid(`shares do not match ${input.presetId}`);
+    if (typeof presetId !== 'string') throw invalid('a preset id is a string');
+    checkShares(shares, seats);
+    if (presetId === 'custom') return custom(shares, seats);
+    const named = preset(presetId, seats);
+    if (named.shares.length !== shares.length || named.shares.some((share, i) => share !== shares[i])) {
+      throw invalid(`shares do not match ${presetId}`);
     }
     return named;
   }

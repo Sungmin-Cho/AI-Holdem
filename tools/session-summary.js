@@ -49,7 +49,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
   let current=null;
   const get=({gameId,sessionDir,state})=>{
     const key=gameId+':'+path.resolve(sessionDir);
-    if(current?.key!==key)current={key,gameId,records:new Map(),summary:null,flight:null,flightRules:null,token:null};
+    if(current?.key!==key)current={key,gameId,records:new Map(),summary:null,summaryRules:null,flight:null,flightRules:null,token:null};
     const entry=current;
     // A projection holds for the game's rules it was checked under (its ante, or none), so a
     // build in flight answers only a request read under the same rules.
@@ -102,12 +102,23 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       if(!complete)for(const player of players)player.net=null;
       const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
         startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
-      if(entry.token===token)entry.summary=summary;
+      if(entry.token===token){entry.summary=summary;entry.summaryRules=rules;}
       return summary;
     })().catch(error=>{if(entry.token===token)entry.summary=null;throw error;}).finally(()=>{if(entry.token===token){entry.flight=null;entry.flightRules=null;}});
     entry.flight=flight;
     entry.flightRules=rules;
     return flight;
   };
-  return {get,peek:gameId=>current?.gameId===gameId?current.summary:null,clear(){current=null;}};
+  // With the state it is read against, a finished summary is given only under the rules it
+  // was built under.
+  const peek=(gameId,state)=>{
+    if(current?.gameId!==gameId)return null;
+    if(state!==undefined){
+      let rules;
+      try {rules=Object.hasOwn(state?.config??{},'ante')?JSON.stringify(state.config.ante):'none';} catch {return null;}
+      if(rules!==current.summaryRules)return null;
+    }
+    return current.summary;
+  };
+  return {get,peek,clear(){current=null;}};
 }

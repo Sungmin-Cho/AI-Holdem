@@ -98,10 +98,15 @@ export function anteLedgerHolds(hand, antes) {
   }
   for (const row of antes) pay(row.playerId, row.amount, false);
   let street = 'preflop';
+  const foldedSoFar = new Set();
   for (const action of hand.actions) {
     // Every action is a dealt seat's, named by a string: any other key would charge the
     // same stack as the string it reads as.
     if (!action || typeof action !== 'object' || typeof action.playerId !== 'string' || !Object.hasOwn(spent, action.playerId)) return false;
+    // Only a seat that can still act does: one that has folded, or has nothing left (all
+    // in, the ante included), has no turn.
+    if (foldedSoFar.has(action.playerId) || spent[action.playerId] === start[action.playerId]) return false;
+    if (action.action === 'fold') foldedSoFar.add(action.playerId);
     if (action.potTotal !== undefined && action.potTotal !== paid) return false;
     // The stacks the engine recorded before the action are what each seat brought less
     // what it has paid (the canonical hand carries none).

@@ -2205,6 +2205,23 @@ test('R23: a summary in flight and the play report\'s cached checks hold only fo
     newerFirst.gates[0]();
     assert.equal((await newerFirst.first).complete, true);
     assert.equal(newerFirst.cache.peek('g').complete, false);
+    // A finished summary is given, with the state it is read against, only under the rules
+    // it was built under (the participant's final standings read it so).
+    assert.equal(newerFirst.cache.peek('g', restored).complete, false);
+    assert.equal(newerFirst.cache.peek('g', full), null);
+    // The request order reversed: the 50% build first, then a request under 100%.
+    const reversedGates = [];
+    const reversed = createSessionSummaryCache({ yieldTurn: () => new Promise((resolve) => reversedGates.push(resolve)) });
+    const under50 = reversed.get({ gameId: 'g', sessionDir: summaryDir, state: restored });
+    const under100 = reversed.get({ gameId: 'g', sessionDir: summaryDir, state: full });
+    assert.notEqual(under100, under50);
+    reversedGates.forEach((release) => release());
+    await Promise.resolve();
+    reversedGates.forEach((release) => release());
+    assert.equal((await under50).complete, false);
+    assert.equal((await under100).complete, true);
+    assert.equal(reversed.peek('g', full).complete, true);
+    assert.equal(reversed.peek('g', restored), null);
 
     // The play report's checks of a hand hold for that record: the same game's hand 1
     // restored from an open limp (a check line) to a fold (none) is checked again.
@@ -2221,6 +2238,18 @@ test('R23: a summary in flight and the play report\'s cached checks hold only fo
     const key = 'r23-checks';
     assert.equal(gameCheckLinesKo(gameChecksOf([limped.lastHand], { seats: limped.seats, key })).length, 1);
     assert.deepEqual(gameChecksOf([folded.lastHand], { seats: folded.seats, key }), gameChecksOf([folded.lastHand], { seats: folded.seats, key: 'r23-fresh' }));
+    // Nor is the record's length its identity: the same line of play at 500 chips and a 50%
+    // ante (a short-stack entry) and at 600 chips and a 60% ante (an open limp) are records
+    // of one length.
+    const sameLine = (startStack, bbPercent) => play(startHand(createGame({ aiCount: 2, button: 2, startStack, ante: { format: 'bb', bbPercent } })).state,
+      [['user', 'call'], ['p1', 'raise', 200], ['p2', 'fold'], ['user', 'fold']]);
+    const shortLine = sameLine(500, 50);
+    const limpLine = sameLine(600, 60);
+    assert.equal(JSON.stringify(shortLine.lastHand).length, JSON.stringify(limpLine.lastHand).length);
+    assert.deepEqual(gameChecksOf([shortLine.lastHand], { seats: shortLine.seats, key: 'r23-length' }).checks.shortNonAllIn, [1]);
+    const limpChecks = gameChecksOf([limpLine.lastHand], { seats: limpLine.seats, key: 'r23-length' });
+    assert.deepEqual(limpChecks, gameChecksOf([limpLine.lastHand], { seats: limpLine.seats, key: 'r23-length-fresh' }));
+    assert.deepEqual([limpChecks.checks.shortNonAllIn, limpChecks.checks.openLimp], [[], [1]]);
 
     // A heads-up 50% ante hand checked down has no seat all in: one named ["user"] would
     // read as the user's stack and is read by no reader.
@@ -2256,6 +2285,75 @@ test('R23: a summary in flight and the play report\'s cached checks hold only fo
     const exported = buildCanonical(exportDir);
     assert.deepEqual(exported.hands.map((hand) => hand.handNo), [2]);
     assert.deepEqual(exported.warnings.filter((warning) => warning.handNo === 1).map((warning) => warning.exportStatus), ['unsupported']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Issue 406 (round i21): a seat with no turn has no action, a payout record is read once,
+// and a canonical row that is not an action never stops a text export.
+test('R24: no seat acts once all in or folded; a payout record is read once; a malformed canonical hand is warned and the export goes on', async () => {
+  // Two 80-chip stacks at 25/50 with a 100% ante: the big blind posts 50 and the 30 it has
+  // left as its ante, all in. The small blind's fold given to the big blind (folds, pot,
+  // winner and stacks made to agree) is a record no engine writes.
+  const opened = startHand(createGame({ aiCount: 1, button: 0, startStack: 80, ante: ANTE })).state;
+  assert.deepEqual(opened.hand.antes, [{ playerId: 'user', amount: 30, allIn: true }]);
+  const walked = applyAction(opened, 'p1', 'fold').state;
+  rulesOfRecord(walked.lastHand);
+  const forged = structuredClone(walked);
+  Object.assign(forged.lastHand, {
+    folded: ['user'],
+    pots: [{ ...forged.lastHand.pots[0], amount: 80, eligible: ['p1'], winners: [{ playerId: 'p1', share: 80 }] }],
+    endStacks: { user: 25, p1: 135 },
+  });
+  forged.lastHand.actions[0].playerId = 'user';
+  assert.throws(() => rulesOfRecord(forged.lastHand), { code: 'REPLAY_RECORD_INVALID' });
+  assert.throws(() => validatePrivateEngineState(forged), { code: 'PRIVATE_LITERAL_INVALID' });
+  assert.equal(materializeHandReplay({ handNo: 1, engineState: walked, record: forged.lastHand, source: 'archive' }).unavailable, true);
+  assert.equal(validateCanonicalHand(normalizeHand(structuredClone(forged.lastHand))).exportStatus, 'unsupported');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r24-'));
+  try {
+    writeHandArchive(dir, forged.lastHand);
+    saveState(dir, walked);
+    assert.equal((await createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir, state: walked })).complete, false);
+    writeHandArchive(dir, walked.lastHand);
+    assert.equal((await createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir, state: walked })).complete, true);
+
+    // A seat that folded does not act again: a check by the folded seat on the river.
+    const threeOpen = startHand(createGame({ aiCount: 2, button: 0, startStack: 5000, ante: { format: 'bb', bbPercent: 50 } })).state;
+    const checkedDown = passive(applyAction(threeOpen, legalFor(threeOpen).toAct, 'fold').state);
+    rulesOfRecord(checkedDown.lastHand);
+    const after = structuredClone(checkedDown.lastHand);
+    after.actions.push({ ...after.actions.at(-1), playerId: after.folded[0] });
+    assert.throws(() => rulesOfRecord(after), { code: 'REPLAY_RECORD_INVALID' });
+
+    // A payout record is read once: a share list that reads empty a second time, or a share
+    // that reads differently the second time, is stored as it was checked.
+    const once = [6000, 4000].values();
+    assert.deepEqual(createGame({ aiCount: 2, payouts: { presetId: 'custom', get shares() { return [...once]; } } }).config.payouts,
+      { presetId: 'custom', shares: [6000, 4000] });
+    let reads = 0;
+    const shifting = [6000, 4000];
+    Object.defineProperty(shifting, 0, { get: () => (reads++ === 0 ? 6000 : 4000), enumerable: true });
+    assert.deepEqual(createGame({ aiCount: 2, payouts: shifting }).config.payouts, { presetId: 'custom', shares: [6000, 4000] });
+
+    // A canonical hand whose first action is null is warned and left out of the text export;
+    // the next hand is printed.
+    const exportDir = path.join(dir, 'export');
+    let game = createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } });
+    for (let n = 0; n < 2; n += 1) {
+      const start = startHand(game).state;
+      game = applyAction(start, legalFor(start).toAct, 'fold').state;
+      writeHandArchive(exportDir, game.lastHand);
+    }
+    saveState(exportDir, game);
+    const canonical = buildCanonical(exportDir);
+    assert.deepEqual(canonical.hands.map((hand) => hand.handNo), [1, 2]);
+    canonical.hands[0].actions[0] = null;
+    const text = buildText(canonical, { gameId: 'r24' });
+    assert.equal((text.text.match(/PokerStars Hand #/g) ?? []).length, 1);
+    assert.match(text.text, /PokerStars Hand #AIHr24-2:/);
+    assert.deepEqual(text.warnings.filter((warning) => warning.handNo === 1).map((warning) => warning.exportStatus), ['unsupported']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

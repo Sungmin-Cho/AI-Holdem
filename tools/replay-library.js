@@ -747,7 +747,14 @@ export function createReplayLibrary(storeDir, options = {}) {
       const info = parseState(parseJson(read.bytes));
       if (info.completed > MAX_HAND_NO) throw overLimit();
       const stat = read.stat;
-      const identity = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, info.completed, info.status].join(':');
+      // A summary built from this game holds for the state file and every hand archive it
+      // read (a restored archive under the same state is read again).
+      const archives = createHash('sha256');
+      for (let handNo = 1; handNo <= info.completed; handNo += 1) {
+        const leaf = lstatOrNull(path.join(root, CATALOG, SESSIONS, gameId, 'hands', handFileName(handNo)));
+        archives.update(leaf ? `${handNo}:${leaf.dev}:${leaf.ino}:${leaf.size}:${leaf.mtimeMs}:${leaf.ctimeMs}\n` : `${handNo}:-\n`);
+      }
+      const identity = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, info.completed, info.status, archives.digest('hex')].join(':');
       const meta = {
         gameId, savedAt: savedAtOf(stat.mtimeMs), mode: info.mode, opponent: info.opponent, status: info.status,
         solo: info.seats.every((seat) => seat.kind === 'ai' || seat.playerId === 'user'),

@@ -429,7 +429,16 @@ export async function startAppServer({
         // One build per committed state file; the report reads every archived hand. The identity is
         // exact (#308): a Number-valued ino past 2^53 (Windows) can match a replacement.
         const stat=statExact(path.join(current.sessionDir,'state.json'));
-        const key=JSON.stringify([kind,gameId,String(stat.dev),String(stat.ino),stat.size,stat.mtimeMs,stat.ctimeMs]);
+        // ...and every hand archive it reads: a restored archive under the same state is read again.
+        const archives=[];
+        let names=[];
+        try {names=fs.readdirSync(path.join(current.sessionDir,'hands')).filter(name=>/^hand-\d+\.json$/.test(name)).sort();}
+        catch(error) {if(error.code!=='ENOENT')throw error;}
+        for(const name of names) {
+          const leaf=statExact(path.join(current.sessionDir,'hands',name));
+          archives.push([name,String(leaf.dev),String(leaf.ino),leaf.size,leaf.mtimeMs,leaf.ctimeMs]);
+        }
+        const key=JSON.stringify([kind,gameId,String(stat.dev),String(stat.ino),stat.size,stat.mtimeMs,stat.ctimeMs,archives]);
         body=insightCache.get(kind)?.key===key?insightCache.get(kind).body:null;
         if(!body){body=kind==='hud'?readHud(current.sessionDir):readReport(current.sessionDir);insightCache.set(kind,{key,body});}
       }
@@ -1101,7 +1110,7 @@ export async function startAppServer({
               const engine = JSON.parse(
                 fs.readFileSync(path.join(manager.current.sessionDir, "state.json")),
               );
-              const ranking=rankPlayers({summary:summaries.peek(snap.gameId),view:{seats:engine.seats,mode:engine.config?.mode,sessionNet:engine.sessionNet}});
+              const ranking=rankPlayers({summary:summaries.peek(snap.gameId,engine),view:{seats:engine.seats,mode:engine.config?.mode,sessionNet:engine.sessionNet}});
               const byId=new Map(ranking.map(row=>[row.playerId,row]));
               final = {
                 stacks: (engine.seats ?? []).map((seat) => ({

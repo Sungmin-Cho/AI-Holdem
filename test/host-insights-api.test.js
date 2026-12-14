@@ -94,3 +94,17 @@ test('identities are revealed only after the final review is published, and only
   }
   assert.deepEqual(revealFromPlayers([{playerId:'h1',kind:'human',archetype:'TAG'}]).players,[]);
 });
+
+// Issue 406: the host report is built again when a hand archive changes under the same
+// state (here hand 1 restored as a record of unknown rules, which the report cannot read).
+test('the host report is read again when a hand archive is restored under an unchanged state',async t=>{
+  const f=await fixture(t);
+  const url=f.app.origin+`/api/game/${gameId}/report`;
+  const before=await (await fetch(url,{headers:f.headers})).json();
+  assert.deepEqual([before.hands,before.unreadable],[1,0]);
+  const swap=path.join(f.root,'hands','hand-0001.json.swap');
+  fs.writeFileSync(swap,JSON.stringify({...f.state.lastHand,rulesVersion:4}));
+  fs.renameSync(swap,path.join(f.root,'hands','hand-0001.json'));
+  const after=await (await fetch(url,{headers:f.headers})).json();
+  assert.deepEqual([after.hands,after.unreadable],[0,1]);
+});

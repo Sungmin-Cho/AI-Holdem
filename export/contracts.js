@@ -101,7 +101,8 @@ export function validateCanonicalHand(hand) {
     return { exportStatus: 'unsupported', reason: 'legacy archive: missing actions' };
   }
   for (const action of hand.actions) {
-    if (!LEGAL_ACTIONS.has(action.action)) {
+    // A row that is not an action is no standard action (nothing is read from it).
+    if (!isPlainObject(action) || !LEGAL_ACTIONS.has(action.action)) {
       return { exportStatus: 'unsupported', reason: 'nonstandard action' };
     }
     if (action.action === 'raise' && !Number.isFinite(action.currentBet)) {

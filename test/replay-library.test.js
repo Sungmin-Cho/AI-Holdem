@@ -543,6 +543,18 @@ test('an ante game reads an archived hand only under its own rules, and a big bl
   }
   fs.writeFileSync(handPath(game.dir, 1), own);
   assertDetail(await library(store).lib.readHand(game.gameId, 1));
+  // A report game read before is reused only while its state and every hand archive it read
+  // are unchanged: hand 1 replaced by a 100% ante hand under the same state is read again.
+  const first = await lib.readReportGame(game.gameId, budget());
+  assert.equal(first.unreadable, 0);
+  assert.equal((await lib.readReportGame(game.gameId, { ...budget(), known: first.identity })).reused, true);
+  const swap = `${handPath(game.dir, 1)}.swap`;
+  writeJson(swap, walkOf({ ante: { format: 'bb', bbPercent: 100 } }));
+  fs.renameSync(swap, handPath(game.dir, 1));
+  const again = await lib.readReportGame(game.gameId, { ...budget(), known: first.identity });
+  assert.equal(again.reused, undefined);
+  assert.equal(again.unreadable, 1);
+  fs.writeFileSync(handPath(game.dir, 1), own);
 
   // An 80-chip big blind posts 50 and puts its last 30 in as the ante: the row keeps its
   // all-in mark through the library, and the browser replays it.
