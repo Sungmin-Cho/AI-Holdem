@@ -908,6 +908,10 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     if (descriptor.state === 'valid') {
       if (descriptor.value.storeIdentity !== ctx.storeIdentity
         || descriptorIdentityStatus(descriptor.value, owner) !== 'dead') fail();
+      // A stated boundary (#388 (2)): a dead owner beside the dead descriptor of another process (the lock a reclaiming
+      // child left, and the descriptor of the owner it reclaimed from) is refused here, and an `unknown` owner is polled
+      // to the deadline: the pair stays until it is removed by hand. Recovering on its own would let a child overwrite a
+      // descriptor it does not own — a change to the lifetime lock's start condition, not made here.
       if (owner && (owner.pid !== descriptor.value.pid || owner.startTime !== descriptor.value.startTime)) fail();
     }
     // A read like the first: on Windows it lists the lock and descriptor names again (#306 r1).
