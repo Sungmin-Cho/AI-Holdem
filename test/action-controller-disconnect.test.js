@@ -1370,10 +1370,11 @@ test('#403: the read pending at a cancellation proof stays stale through the pol
   for (let poll = 0; poll < 2; poll += 1) {
     void r.controller.reconcile();
     await settle();
-    await r.answer(r.pending().find((read) => read !== before), snap(1, D0), status(D0, { paused: true }));
+    // As the relay answers once it recorded the proof (server/action-receipts.js status()).
+    await r.answer(r.pending().find((read) => read !== before), snap(1, D0), status(D0, { paused: true, phase: 'unreceived', cancelled: [fold.requestId] }));
     assert.equal(r.state.phase, 'paused');
   }
-  await r.answer(before, snap(1, D0), status(D0, { paused: false }));
+  await r.answer(before, snap(1, D0), status(D0, { paused: false, phase: 'unreceived' }));
   assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D0, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' },
     'the earlier read\'s open gate is not applied');
   void r.controller.send('fold');

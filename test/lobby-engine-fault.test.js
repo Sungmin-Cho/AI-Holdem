@@ -2798,11 +2798,19 @@ function spectatorSnapshotAt(revision) {
 }
 // The game over while the host watches: a finished view wins over the spectator's (shared/viewer-access.js
 // viewerRole), so the relay serves the host its own snapshot again, and app.js attaches a controller to it.
+// The tournament ends as the engine ends it (engine/hand.js:771-796): the other human holds every chip, the
+// game is over with that seat the winner, and no hand is in progress.
 function finishedSnapshotAt(revision) {
   const state = hostOutState();
-  state.gameOver = true;
+  const total = state.seats.reduce((sum, seat) => sum + seat.stack, 0);
+  for (const seat of state.seats) {
+    if (seat.playerId === 'h1') { seat.stack = total; continue; }
+    seat.stack = 0; seat.out = true;
+  }
+  Object.assign(state, { gameOver: true, result: 'completed', winnerId: 'h1', phase: 'idle', hand: null });
   const snapshot = publicSnapshot({ revision, view: viewFor(state, HOST_ID), spectatorView: spectatorView(state), log: [] }, null, HOST_ID);
-  assert.deepEqual({ gameOver: snapshot.view?.gameOver, legal: snapshot.view?.legal ?? null }, { gameOver: true, legal: null }, 'the host\'s finished view');
+  assert.deepEqual({ gameOver: snapshot.view?.gameOver, handInProgress: snapshot.view?.handInProgress, toAct: snapshot.view?.toAct, legal: snapshot.view?.legal ?? null },
+    { gameOver: true, handInProgress: false, toAct: null, legal: null }, 'the host\'s finished view: no hand in progress');
   return snapshot;
 }
 test('#403: entering spectator mode clears the last decision\'s notice, also when a POST of the detached controller ends after', POLL, async (t) => {
@@ -2820,7 +2828,9 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       // hand that ended the host's seat committed (a POST after that meets the spectator guard first,
       // server/server.js handleAction's SPECTATOR_READ_ONLY), its frame not yet on the table's stream.
       relay.answer = () => reply(409, { ok: false, code: 'STALE_DECISION' });
-      const spectator = spectatorSnapshotAt(2);
+      // Each publication moves the relay's revision: the next decision 2, the spectator's snapshot 3, the
+      // finished table 4.
+      const spectator = spectatorSnapshotAt(3);
       let app = null;
       app = appTable(relay.network(() => app), clock);
       try {
@@ -2837,13 +2847,13 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
         assert.equal(app.posts.length, 1, 'the fold reached the relay before the seat was out');
         relay.held = spectator;
         const detached = app.controller;
-        app.spectate({ revision: 2, snapshot: spectator }); await app.settled();
+        app.spectate({ revision: 3, snapshot: spectator }); await app.settled();
         assert.deepEqual({ controller: app.controller, bar: app.dock().bar, notice: app.notice() }, { controller: null, bar: false, notice: { hidden: true, text: '' } },
           'the spectator\'s table has no dock and no notice');
         if (replaced) {
           // The game ends while the host watches; the stream drops, and the reconnect attaches another
           // controller to the finished host's table (app.js onopen).
-          relay.held = finishedSnapshotAt(3);
+          relay.held = finishedSnapshotAt(4);
           app.drop(); await app.settled();
           assert.equal(await app.reconnect(), true, 'the transport reconnects');
           await app.settled();
