@@ -912,8 +912,9 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
       // descriptor's (the lock a reclaiming child left, beside the descriptor of the owner it reclaimed from) is refused
       // here, and an `unknown` owner is polled to the deadline: the pair stays until it is removed by hand. Recovering
       // on its own would let a child overwrite a descriptor it does not own — a change to the lifetime lock's start
-      // condition, not made here. The records are what is compared: two dead processes that share a pid and a start
-      // time to the second are taken for one owner, and the start goes on.
+      // condition, not made here. The records are what is compared: two dead processes whose recorded pid and start
+      // time match exactly are taken for one owner, and the start goes on — on POSIX (`utc-v1`) a start time is kept
+      // to the second, so two such processes started in the same second match.
       if (owner && (owner.pid !== descriptor.value.pid || owner.startTime !== descriptor.value.startTime)) fail();
     }
     // A read like the first: on Windows it lists the lock and descriptor names again (#306 r1).
@@ -1410,8 +1411,10 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       parentRegistry: { controlToken,
         // A stated boundary (#388 (1)): an attach whose body arrives after a stop began (past `beforeRequest`, while
         // the stop waits on the lab's cleanup) is still registered and answered 200; the service stops moments later.
-        // That game's table keeps linking to the stopped service's URL; the lobby's study button (POST /api/study, a
-        // fresh ensure) starts a new one. Refusing it here would fail that game's boot instead.
+        // When that attach is the one whose URL the game's relay keeps (its ensure after the commit), the table keeps
+        // linking to the stopped service; the lobby's study button (POST /api/study, a fresh ensure) starts a new one.
+        // An attach before the commit only registers: its handle is discarded, and the relay's own ensure decides the
+        // URL. Refusing it here would fail that game's boot instead.
         attach(identity) {
           const parent = validateParent(ctx, identity);
           parents.set(`${parent.pid}:${parent.startTime}`, parent); lastActivity = Date.now(); hadLiveParent = true;
