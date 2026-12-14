@@ -1,7 +1,7 @@
 import { listHands, normalizeHand, assertNoSecrets } from './hand-normalizer.js';
 import { renderPokerStars } from './pokerstars.js';
 import { validateCanonicalHand, warningsFor } from './contracts.js';
-import { recordOfGameHolds } from '../shared/hand-replay.js';
+import { recordOfGameHolds, rulesOfRecord } from '../shared/hand-replay.js';
 
 export function mergeWarnings(...lists) {
   const seen = new Set();
@@ -31,7 +31,11 @@ export function buildCanonical(gameDir, { exportedAt = '2026-09-01T00:00:00.000Z
       warnings.push({ handNo: record.handNo, exportStatus: 'unsupported', reason: 'hand rules do not match the game' });
       continue;
     }
-    own.push(record);
+    // The header's source passes the record allow-list too.
+    try {
+      rulesOfRecord(record);
+      own.push(record);
+    } catch { /* exported or warned below, never described */ }
     const hand = normalizeHand(record, {
       evaluations: evaluationsByHand[record.handNo] ?? [],
     });

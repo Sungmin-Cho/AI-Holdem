@@ -17,6 +17,7 @@ import { createHintControl, checkHintResume } from './hint-control.js';
 import fs from 'node:fs';
 import {sealPreparation, readPreparation} from './session-preparation.js';
 import { cliModeDefaults } from '../shared/game-setup.js';
+import { recordOfGameHolds, rulesOfRecord } from '../shared/hand-replay.js';
 import { paceFor, resultHoldMsFor, RESULT_HOLD_MAX_SEC } from '../shared/pace.js';
 import {checkDealBiasResume} from '../shared/deal-selection.js';
 import { playerBudget, playerFailureCategory } from '../shared/player-budget.js';
@@ -5063,6 +5064,16 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     const archivePath = path.join(root, 'hands', `hand-${String(handNo).padStart(4, '0')}.json`);
     return readJsonOptional(archivePath, 'HAND_RECORD');
   };
+  // Issue 406: a hand the final review reads as evidence (the machine review and the play
+  // report's checks) is this game's: through the record allow-list and under the game's
+  // rules (its ante, or none). Any other throws, and is left out as a missing archive is.
+  const gameHandRecord = (handNo, engine) => {
+    const record = fullHandRecord(handNo);
+    if (!record) return record;
+    rulesOfRecord(record);
+    if (!recordOfGameHolds(engine?.config, record)) throw codedError('HAND_RECORD_INVALID', `핸드 ${handNo} 기록이 이 게임의 규칙과 맞지 않습니다.`);
+    return record;
+  };
 
   // #288: the hands the host was dealt, counted the way engine stats count them (a
   // player is in a hand's sample when the hand dealt them holes). A host who busted
@@ -7550,7 +7561,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       const engine = readJsonOptional(engineStatePath, 'ENGINE_STATE');
       const records = [];
       for (let handNo = 1; handNo <= completed; handNo += 1) {
-        try { const record = fullHandRecord(handNo); if (record) records.push(record); } catch { /* shorter report */ }
+        try { const record = gameHandRecord(handNo, engine); if (record) records.push(record); } catch { /* shorter report */ }
       }
       out.gameLines = gameCheckLinesKo(gameChecksOf(records, {
         seats: Array.isArray(engine?.seats) ? engine.seats : [],
@@ -7620,9 +7631,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       const records = [];
       for (let handNo = 1; handNo <= completed; handNo += 1) {
         try {
-          const record = fullHandRecord(handNo);
+          const record = gameHandRecord(handNo, engine);
           if (record) records.push(record);
-        } catch { /* a missing archive only shortens the report */ }
+        } catch { /* a missing or foreign archive only shortens the report */ }
       }
       const review = validateReviewOutput(appendTrainingPendingToReview(machineReview({
         statsRaw, players, result: engine.result, evaluator: evaluatorText, records,

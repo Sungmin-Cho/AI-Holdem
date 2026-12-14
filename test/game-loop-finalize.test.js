@@ -81,6 +81,7 @@ import {
   holdNamedLock,
   HU_BUST_DECK,
   cliJson,
+  stackedDeck,
   putUserOnTheButton,
   seedFinishedGame,
   seedHostBustMultiGame,
@@ -2553,6 +2554,105 @@ test('#288 호스트가 먼저 탈락한 멀티 토너먼트는 상위 모델 �
   assert.equal(typeof review, 'string');
   assert.match(review, /플레이한 핸드: 1핸드/);
   assert.ok(readLoopLog(gameDir).some((row) => row.event === 'review-machine-fallback'));
+});
+
+// Issue 406: the machine review's evidence (its losses and the play report's checks) is the
+// game's own hands. In a heads-up 25/50 game with a 50% ante the host folds its big blind to
+// a raise to 100 (losing 75), then busts. Restored over the archive, the same hand of a 100%
+// ante game, a three-handed hand without an ante where the host open-limps from the button and
+// folds to a raise (losing 50, a limp the play report's checks name), or
+// the game's own hand with its pot and winner one chip over is left out of the review; the
+// genuine archive is reported.
+test('406 기계 리뷰는 게임 규칙과 맞지 않는 아카이브 핸드를 증거로 쓰지 않는다', { timeout: 60_000 * WIN32_SCALE }, async (t) => {
+  const play = async (percent) => {
+    const gameDir = tmpGame();
+    const init = await cliJson(gameDir, ['init', '--ai', '1', '--stack', '5000', '--ante', 'bb', '--ante-bb-percent', String(percent)]);
+    const statePath = path.join(gameDir, 'state.json');
+    const seeded = readJson(statePath);
+    // startHand advances the button first: from the user it lands on p1 (the small blind).
+    seeded.button = seeded.seats.findIndex((seat) => seat.playerId === 'user');
+    fs.writeFileSync(statePath, JSON.stringify(seeded));
+    await cliJson(gameDir, ['step', '--new-hand']);
+    await cliJson(gameDir, ['step', 'p1', 'raise', '100']);
+    await cliJson(gameDir, ['step', 'user', 'fold']);
+    // The user (now the button) moves all in and p1's aces hold.
+    await cliJson(gameDir, ['step', '--new-hand', '--deck', stackedDeck(['7h', 'As', '2c', 'Ah', 'Ks', 'Qd', '9c', '5h', '4d'])]);
+    const stack = readJson(statePath).seats.find((seat) => seat.playerId === 'user');
+    await cliJson(gameDir, ['step', 'user', 'raise', String(stack.stack + readJson(statePath).hand.bets.user)]);
+    await cliJson(gameDir, ['step', 'p1', 'call']);
+    const over = readJson(statePath);
+    assert.equal(over.gameOver, true);
+    assert.equal(over.lastHand.handNo, 2);
+    // Both hands' coach notes were published and sealed while the game was played, as they
+    // are before any archive could be restored, so no coach work reads the hands again.
+    const epoch = gameEpochOf(init.sessionToken);
+    const owner = '40640640-6406-4406-8406-406406406406';
+    const sealed = (note) => {
+      const queueId = `${epoch}:sealed:${note.handNo}`;
+      const proof = { id: publicProofId(queueId), payloadSha256: payloadSha256(note) };
+      return {
+        note: { ...note, coachProof: proof },
+        seal: { queueId, handNo: note.handNo, noteKind: 'coach', payloadSha256: proof.payloadSha256, publicProofId: proof.id, overfold: false, publishedAtRevision: 1 },
+      };
+    };
+    const notes = [1, 2].map((handNo) => sealed({ handNo, text: `핸드 ${handNo} 코치 노트` }));
+    fs.writeFileSync(path.join(gameDir, 'ui-snapshot.json'), JSON.stringify({
+      revision: 1, publishId: 1, view: { gameOver: true, handNo: 2 }, log: [], coach: notes.map((row) => row.note), history: [],
+    }));
+    writeJsonAtomic(path.join(gameDir, '.coach-authority.json'), {
+      schemaVersion: 2, gameEpoch: epoch, activeOwnerSessionId: owner, adapterState: 'enabled', legacyMigrationCompleted: true,
+      overfoldLease: null, hands: {}, retiredAttempts: [], publishQueue: {},
+      publishedSeals: { 1: notes[0].seal, 2: notes[1].seal },
+      deferred: {}, noNewPlayTimePublishers: false, finalization: null,
+    });
+    return { gameDir, init, owner };
+  };
+  const finalReview = async ({ gameDir, init, owner }) => {
+    const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
+      upper: null, loopOpts: { controlProtocolVersion: 1 }, stateOverrides: { handNo: 2, upperRuntime: null, ownerSessionId: owner },
+    });
+    await loop.resume();
+    await loop.run();
+    const state = readJson(path.join(gameDir, 'loop-state.json'));
+    assert.equal(state.phase, 'done', JSON.stringify(state.halt ?? null));
+    return readJson(path.join(gameDir, 'ui-snapshot.json')).review;
+  };
+  const hand1Path = (gameDir) => path.join(gameDir, 'hands', 'hand-0001.json');
+  const genuine = await play(50);
+  const hand1 = readJson(hand1Path(genuine.gameDir));
+  assert.equal(hand1.startStacks.user - hand1.endStacks.user, 75);
+  assert.match(await finalReview(genuine), /핸드 1: 75칩 손실/);
+
+  const full = await play(100);
+  const limpDir = tmpGame();
+  await cliJson(limpDir, ['init', '--ai', '2', '--stack', '5000']);
+  const limpState = readJson(path.join(limpDir, 'state.json'));
+  // From p2 the button lands on the user, who acts first three-handed and limps.
+  limpState.button = limpState.seats.findIndex((seat) => seat.playerId === 'p2');
+  fs.writeFileSync(path.join(limpDir, 'state.json'), JSON.stringify(limpState));
+  await cliJson(limpDir, ['step', '--new-hand']);
+  await cliJson(limpDir, ['step', 'user', 'call']);
+  await cliJson(limpDir, ['step', 'p1', 'raise', '200']);
+  await cliJson(limpDir, ['step', 'p2', 'fold']);
+  await cliJson(limpDir, ['step', 'user', 'fold']);
+  const limped = readJson(hand1Path(limpDir));
+  assert.equal(limped.startStacks.user - limped.endStacks.user, 50);
+  const overpaid = structuredClone(hand1);
+  overpaid.pots[0].amount += 1;
+  overpaid.pots[0].winners[0].share += 1;
+  overpaid.endStacks[overpaid.pots[0].winners[0].playerId] += 1;
+  for (const [label, restore] of [
+    ['100% ante', (gameDir) => fs.copyFileSync(hand1Path(full.gameDir), hand1Path(gameDir))],
+    ['no ante, limp', (gameDir) => fs.copyFileSync(hand1Path(limpDir), hand1Path(gameDir))],
+    ['one chip over', (gameDir) => fs.writeFileSync(hand1Path(gameDir), JSON.stringify(overpaid))],
+  ]) {
+    const restored = await play(50);
+    restore(restored.gameDir);
+    const review = await finalReview(restored);
+    assert.equal(/핸드 1: \d+칩 손실/.test(review), false, `${label}\n${review}`);
+    assert.equal(/림프/.test(review), false, `${label}\n${review}`);
+    assert.match(review, /핸드 2: 4925칩 손실/, label);
+  }
 });
 
 test('#288 멀티 토너먼트도 호스트가 받은 핸드 수와 stats user.sample이 다르면 fail closed한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {

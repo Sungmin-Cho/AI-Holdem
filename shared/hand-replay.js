@@ -99,7 +99,9 @@ export function anteLedgerHolds(hand, antes) {
   for (const row of antes) pay(row.playerId, row.amount, false);
   let street = 'preflop';
   for (const action of hand.actions) {
-    if (!action || typeof action !== 'object') return false;
+    // Every action is a dealt seat's, named by a string: any other key would charge the
+    // same stack as the string it reads as.
+    if (!action || typeof action !== 'object' || typeof action.playerId !== 'string' || !Object.hasOwn(spent, action.playerId)) return false;
     if (action.potTotal !== undefined && action.potTotal !== paid) return false;
     // The stacks the engine recorded before the action are what each seat brought less
     // what it has paid (the canonical hand carries none).

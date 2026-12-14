@@ -1757,6 +1757,11 @@ test('R20: elimination is read one way, an eliminated seat is never the button, 
   const carried = structuredClone(walked);
   carried.lastHand.positions.cards = guestCards;
   assert.throws(() => rulesOfRecord(carried.lastHand), { code: 'REPLAY_RECORD_INVALID', message: /positions are not the seats dealt in/ });
+  // As is a label moved to a key that is no seat dealt in, the count unchanged.
+  const renamed = structuredClone(walked);
+  renamed.lastHand.positions = Object.fromEntries(Object.entries(record.positions)
+    .map(([playerId, label]) => [playerId === record.folded[0] ? `${playerId}-x` : playerId, label]));
+  assert.throws(() => rulesOfRecord(renamed.lastHand), { code: 'REPLAY_RECORD_INVALID', message: /positions are not the seats dealt in/ });
   assert.throws(() => redactRecord(carried.lastHand), { code: 'REPLAY_RECORD_INVALID' });
   assert.throws(() => validatePrivateEngineState(carried), { code: 'PRIVATE_LITERAL_INVALID' });
   assert.deepEqual(materializeHandReplay({ handNo: carried.lastHand.handNo, engineState: carried, record: structuredClone(carried.lastHand), source: 'archive' }),
@@ -1854,6 +1859,18 @@ test('R21: the raw hand command, the relay\'s views, the turn summary and the ex
   restored.lastHand = structuredClone(raised);
   legalFor(restored);
   assert.equal(turnSummary(restored, actor).includes('최근 완료 핸드 공개 관측'), false);
+  // The record allow-list is read too: a pot and its winner's share one chip over (the
+  // game's ante row intact), or a record of unknown rules in a game without an ante.
+  const overpaid = structuredClone(second);
+  overpaid.lastHand.pots[0].amount += 1;
+  overpaid.lastHand.pots[0].winners[0].share += 1;
+  assert.equal(turnSummary(overpaid, actor).includes('최근 완료 핸드 공개 관측'), false);
+  const plainSecond = startHand(play(start4(stacks, { ante: null }).state, [['user', 'fold'], ['p1', 'fold'], ['p2', 'fold']])).state;
+  const plainActor = legalFor(plainSecond).toAct;
+  assert.ok(turnSummary(plainSecond, plainActor).includes('최근 완료 핸드 공개 관측: 핸드 1;'));
+  const plainUnknown = structuredClone(plainSecond);
+  plainUnknown.lastHand.rulesVersion = 4;
+  assert.equal(turnSummary(plainUnknown, plainActor).includes('최근 완료 핸드 공개 관측'), false);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r21-'));
   const cli = (gameDir, args) => {
@@ -1872,9 +1889,9 @@ test('R21: the raw hand command, the relay\'s views, the turn summary and the ex
     change(record);
     fs.writeFileSync(handFile(gameDir, n), JSON.stringify(record));
   };
-  const twoHands = (gameDir, config) => {
+  const twoHands = (gameDir, config, count = 2) => {
     let state = createGame(config);
-    for (let n = 0; n < 2; n += 1) {
+    for (let n = 0; n < count; n += 1) {
       const opened = startHand(state).state;
       state = passive(applyAction(opened, legalFor(opened).toAct, 'fold').state);
       writeHandArchive(gameDir, state.lastHand);
@@ -1916,6 +1933,31 @@ test('R21: the raw hand command, the relay\'s views, the turn summary and the ex
     const after = buildCanonical(threeDir);
     assert.deepEqual(after.hands.map((hand) => hand.handNo), [2]);
     assert.deepEqual([after.session.blinds, after.session.tableSize], [[25, 50], 3]);
+    // Nor is a hand of the game's ante whose own chips do not reconcile: with a foreign
+    // hand 1 and a heads-up 10/20 hand 2 one chip off, the header is hand 3's, a level up
+    // with three of the four seats dealt in (the fourth is out), not the game's first
+    // blinds and seats.
+    const sourceDir = path.join(dir, 'source');
+    let sourceState = createGame({ aiCount: 3, button: 0, ante: half, levelEvery: 1 });
+    Object.assign(sourceState.seats[3], { stack: 0, out: true });
+    for (let n = 0; n < 3; n += 1) {
+      const opened = startHand(sourceState).state;
+      sourceState = passive(applyAction(opened, legalFor(opened).toAct, 'fold').state);
+      writeHandArchive(sourceDir, sourceState.lastHand);
+    }
+    saveState(sourceDir, sourceState);
+    const third = sourceState.lastHand;
+    assert.equal(third.handNo, 3);
+    assert.notDeepEqual(third.blinds, [25, 50]);
+    assert.equal(Object.keys(third.startStacks).length, 3);
+    writeHandArchive(sourceDir, small);
+    const offByOne = applyAction(startHand(createGame({ aiCount: 1, button: 0, blinds0: [10, 20], ante: half })).state, 'p1', 'fold').state.lastHand;
+    offByOne.handNo = 2;
+    offByOne.pots[0].amount += 1;
+    writeHandArchive(sourceDir, offByOne);
+    const sourced = buildCanonical(sourceDir);
+    assert.deepEqual(sourced.hands.map((hand) => hand.handNo), [3]);
+    assert.deepEqual([sourced.session.blinds, sourced.session.tableSize], [third.blinds, 3]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1959,9 +2001,61 @@ test('R22: the session summary and the host report count only the game\'s own ha
     saveState(dir, swapped);
     assert.equal((await summarize()).complete, false);
     assert.equal(readReport(dir).unreadable, 1);
+    // The record allow-list is read too: the game's own hand with its pot and its winner's
+    // share one chip over.
+    saveState(dir, own);
+    const overpaid = structuredClone(own.lastHand);
+    overpaid.pots[0].amount += 1;
+    overpaid.pots[0].winners[0].share += 1;
+    fs.writeFileSync(handFile, JSON.stringify(overpaid));
+    assert.equal((await summarize()).complete, false);
+    assert.equal(readReport(dir).unreadable, 1);
+    // A cached projection holds only for the rules it was checked under: one cache warmed
+    // on a 100% ante game whose state is then restored to the 50% game's reads the archive
+    // again and finds it foreign.
+    const fullGame = raiseFold({ ante: ANTE });
+    fs.writeFileSync(handFile, JSON.stringify(fullGame.lastHand));
+    saveState(dir, fullGame);
+    const cache = createSessionSummaryCache();
+    const warm = () => cache.get({ gameId: 'g', sessionDir: dir, state: JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')) });
+    assert.equal((await warm()).complete, true);
+    saveState(dir, own);
+    assert.equal((await warm()).complete, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+
+  // A game without an ante counts no hand of unknown rules.
+  const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r22-plain-'));
+  try {
+    const plainGame = raiseFold({});
+    writeHandArchive(plainDir, plainGame.lastHand);
+    saveState(plainDir, plainGame);
+    const plainSummary = () => createSessionSummaryCache().get({ gameId: 'p', sessionDir: plainDir, state: JSON.parse(fs.readFileSync(path.join(plainDir, 'state.json'), 'utf8')) });
+    assert.equal((await plainSummary()).complete, true);
+    assert.equal(readReport(plainDir).unreadable, 0);
+    writeHandArchive(plainDir, { ...plainGame.lastHand, rulesVersion: 4 });
+    assert.equal((await plainSummary()).complete, false);
+    assert.equal(readReport(plainDir).unreadable, 1);
+  } finally {
+    fs.rmSync(plainDir, { recursive: true, force: true });
+  }
+
+  // An action naming its seat by anything but a string is refused: the host's all-in call
+  // named ["user"] would charge the user's stack and is read by no reader.
+  const shove = startHand(createGame({ aiCount: 1, button: 0, startStack: 5000, ante: half })).state;
+  const shoved = applyAction(shove, 'p1', 'raise', legalFor(shove).maxRaiseTo).state;
+  const allIn = passive(applyAction(shoved, 'user', 'call').state);
+  rulesOfRecord(allIn.lastHand);
+  const callAt = allIn.lastHand.actions.findIndex((action) => action.playerId === 'user' && action.action === 'call');
+  const boxedCall = structuredClone(allIn);
+  boxedCall.lastHand.actions[callAt].playerId = ['user'];
+  assert.throws(() => rulesOfRecord(boxedCall.lastHand), { code: 'REPLAY_RECORD_INVALID' });
+  assert.throws(() => validatePrivateEngineState(boxedCall), { code: 'PRIVATE_LITERAL_INVALID' });
+  assert.equal(materializeHandReplay({ handNo: 1, engineState: allIn, record: boxedCall.lastHand, source: 'archive' }).unavailable, true);
+  const boxedHand = normalizeHand(structuredClone(allIn.lastHand));
+  boxedHand.actions.find((action) => action.playerId === 'user' && action.action === 'call').playerId = ['user'];
+  assert.equal(validateCanonicalHand(boxedHand).exportStatus, 'unsupported');
 
   // A blind row naming its seat by anything but a string is refused, the big blind's (with
   // the whole stack posted, no ante row) and the small blind's alike.
@@ -1996,6 +2090,13 @@ test('R22: the session summary and the host report count only the game\'s own ha
   assert.equal(validateCanonicalHand(normalizeHand(structuredClone(bigRecord))).exportStatus, 'ok');
   assert.equal(fullAnteAttainable(300_000_000_000_005, 270_000_000_000_005), true);
   assert.equal(materializeHandReplay({ handNo: 1, engineState: bigWalk, record: structuredClone(bigRecord), source: 'archive' }).unavailable, undefined);
+
+  // The smallest ante is one chip: 10% of a big blind of 4 rounds to none and is posted as 1,
+  // in play and in the record every reader checks.
+  const tiny = startHand(createGame({ aiCount: 1, button: 0, blinds0: [2, 4], ante: { format: 'bb', bbPercent: 10 } })).state;
+  assert.deepEqual(tiny.hand.antes, [{ playerId: 'user', amount: 1, allIn: false }]);
+  const tinyRecord = applyAction(tiny, 'p1', 'fold').state.lastHand;
+  assert.equal(rulesOfRecord(tinyRecord).antes[0].amount, 1);
 });
 
 test('R14: a level whose nominal blinds pass 2^53 does not stop the game: the relay, the view, the shared reader and the exporter read it', () => {

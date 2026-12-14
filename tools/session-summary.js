@@ -56,6 +56,8 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       const engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
       const seats=Array.isArray(engine.seats)?engine.seats:[];
       const playerIds=new Set(seats.map(seat=>seat.playerId));
+      // A projection holds for the game's rules it was checked under (its ante, or none).
+      const rules=Object.hasOwn(engine.config??{},'ante')?JSON.stringify(engine.config.ante):'none';
       const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
       const handCount=integer(completed)&&completed>=0?completed:0;
       let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&seats.length>=2;
@@ -66,7 +68,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
         let projected;
         try {
           let identity;
-          try {identity=archiveIdentity(sessionDir,name);}
+          try {identity=archiveIdentity(sessionDir,name)+'|'+rules;}
           catch(error) {
             if(error.code!=='ENOENT' || engine.lastHand?.handNo!==handNo)throw error;
             projected=projectHand(engine.lastHand,handNo,playerIds,engine.config);
