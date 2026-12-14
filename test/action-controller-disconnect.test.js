@@ -1353,6 +1353,34 @@ test('#396: a cancellation proof stales the read pending at it: the poll then re
   assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D0, requestId: null, input: true, retry: false, notice: 'ACTION_CANCELLED' });
 });
 
+// The proof moves the read ticket on, so that a read pending at it stays stale however many polls follow:
+// answered after two of them (as many as the reads started since the boot, so a ticket counted afresh
+// from the proof would meet it again), its open gate is not applied.
+test('#403: the read pending at a cancellation proof stays stale through the polls that follow it', async (t) => {
+  const r = rig(t);
+  await boot(r);
+  const sending = r.controller.send('fold');
+  await settle();
+  const fold = r.posts[0].body;
+  void r.controller.reconcile();
+  await settle();
+  const before = r.pending()[0];
+  await r.reply(r.posts[0], { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D0, requestId: fold.requestId } });
+  await settledNow(sending, 'the answered POST');
+  for (let poll = 0; poll < 2; poll += 1) {
+    void r.controller.reconcile();
+    await settle();
+    await r.answer(r.pending().find((read) => read !== before), snap(1, D0), status(D0, { paused: true }));
+    assert.equal(r.state.phase, 'paused');
+  }
+  await r.answer(before, snap(1, D0), status(D0, { paused: false }));
+  assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D0, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' },
+    'the earlier read\'s open gate is not applied');
+  void r.controller.send('fold');
+  await settle();
+  assert.equal(r.posts.length, 1, 'a press sends nothing');
+});
+
 // ---------------------------------------------------------------------------------------------------
 // #403 ①: app.js skips the paint of a read's snapshot older than the last frame it applied (a frame with
 // no view moves its revision with no observe()), and says so: its onSnapshot returns false. A read whose
@@ -1470,8 +1498,9 @@ for (const [label, fieldsOf, end] of UNPAINTED_RECEIPTS) {
     await r.answer(r.pending()[0], snap(2, D1), status(D1, fieldsOf(SAVED_D1.requestId)));
     assert.deepEqual({ ...visible(r.state), errorCode: r.state.errorCode },
       { phase: 'unknown', decisionId: D1, requestId: SAVED_D1.requestId, input: false, retry: false, notice: null, errorCode: 'UNPAINTED' });
-    // The stream republishes D1: the table shows it, but no read has applied it.
-    r.controller.observe(viewOf(D1), { revision: 3 });
+    // The stream republishes D1 (at 4: a frame app.js applied at 3 overtook the read): the table shows
+    // it, but no read has applied it.
+    r.controller.observe(viewOf(D1), { revision: 4 });
     assert.equal(r.state.canRetry, false, 'no retry before a read applies D1');
     void r.controller.retry();
     await settle();
@@ -1479,7 +1508,7 @@ for (const [label, fieldsOf, end] of UNPAINTED_RECEIPTS) {
     // The poll's next read paints D1 and applies its status.
     void r.controller.reconcile();
     await settle();
-    await r.answer(r.pending()[0], snap(3, D1), status(D1, fieldsOf(SAVED_D1.requestId)));
+    await r.answer(r.pending()[0], snap(4, D1), status(D1, fieldsOf(SAVED_D1.requestId)));
     assertLive(r.state, 'after the painting read');
     assert.deepEqual({ ...visible(r.state), errorCode: r.state.errorCode }, { ...end, decisionId: D1, errorCode: null });
     void r.controller.retry();
@@ -1630,24 +1659,32 @@ test('#403: the cancellation proof during a viewless reconnect leaves the poll\'
   assert.deepEqual(visible(r.state), { phase: 'paused', decisionId: D1, requestId: null, input: false, retry: false, notice: 'ACTION_CANCELLED' });
 });
 
-// The proof of a request whose decision is not the controller's never drops the read pending then,
-// also when the controller holds another decision (the stream opened D2 during the reconnect): that
-// read is D2's, and it alone settles D2.
-test('#403: the cancellation proof of a request held through a viewless reconnect leaves the read of the decision opened since to apply', async (t) => {
-  const r = rig(t);
-  const { post, sending } = await viewlessPost(r);
-  r.controller.observe(viewOf(D2), { revision: 4 });
-  await settle();
-  assert.equal(r.state.phase, 'reconciling', 'D2 is read');
-  await r.reply(post, { ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D1, requestId: post.body.requestId } });
-  await settledNow(sending, 'the answered POST');
-  assert.equal(r.pending().length, 1, 'D2\'s read is still pending');
-  assert.deepEqual(visible(r.state), { phase: 'reconciling', decisionId: D2, requestId: null, input: false, retry: false, notice: null },
-    'the request is released; D1\'s notice is not D2\'s, and the phase is the pending read\'s');
-  await r.answer(r.pending()[0], snap(4, D2), status(D2));
-  assertLive(r.state, 'after the read');
-  assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D2, requestId: null, input: true, retry: false, notice: null });
-});
+// An answer ending a request whose decision is not the controller's acts on the request alone, also when
+// the controller holds another decision (the stream opened D2 during the reconnect): the POST settles at
+// once, joining no read, and the proof drops no read; the read pending then is D2's, and it alone settles
+// D2.
+for (const [label, answerOf] of [
+  ['the cancellation proof', (requestId) => ({ ok: false, code: 'GAME_PAUSED', cancelled: { decisionId: D1, requestId } })],
+  ['ACTION_CANCELLED', () => ({ ok: false, code: 'ACTION_CANCELLED' })],
+  ['ACTION_REJECTED', () => ({ ok: false, code: 'ACTION_REJECTED' })],
+]) {
+  test(`#403: ${label} of a request held through a viewless reconnect leaves the read of the decision opened since to apply`, async (t) => {
+    const r = rig(t);
+    const { post, sending } = await viewlessPost(r);
+    r.controller.observe(viewOf(D2), { revision: 4 });
+    await settle();
+    assert.equal(r.state.phase, 'reconciling', 'D2 is read');
+    await r.reply(post, answerOf(post.body.requestId));
+    await settledNow(sending, 'the answered POST');
+    assert.equal(r.emitted.at(-1).requestId, null, 'the release is painted at once');
+    assert.equal(r.pending().length, 1, 'D2\'s read is still pending');
+    assert.deepEqual(visible(r.state), { phase: 'reconciling', decisionId: D2, requestId: null, input: false, retry: false, notice: null },
+      'the request is released; D1\'s notice is not D2\'s, and the phase is the pending read\'s');
+    await r.answer(r.pending()[0], snap(4, D2), status(D2));
+    assertLive(r.state, 'after the read');
+    assert.deepEqual(visible(r.state), { phase: 'idle', decisionId: D2, requestId: null, input: true, retry: false, notice: null });
+  });
+}
 
 // Before the first paint (a reload whose first read failed, then its retry), an answer that ends the
 // request during a viewless reconnect sets the notice of the decision the request was sent on: the
