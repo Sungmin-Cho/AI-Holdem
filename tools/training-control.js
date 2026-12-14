@@ -1366,9 +1366,12 @@ function persistAuth(sessionDir, auth) {
 // second spelling of the same session in this process (a symbolic link, relative against absolute, another case or
 // a Windows short 8.3 name on a file system that ignores case or keeps short names) whose first
 // spelling's release was refused on Windows does not find that record, and meets its own live pid: LOCKED at the
-// timeout, until the record's own retry finishes the release. No caller does that — each process names a session one
-// way (the game loop's root). Taking the mutex under the real path instead would change where some spellings lock:
-// JavaScript realpath folds `link/..` before following `link`, and path.resolve('D:') adds D:'s current directory.
+// timeout while the pid file can be read (the last EBUSY instead, where another program holds it without read sharing
+// to the deadline), until the record's own retry finishes the release; once repeated failures park that retry
+// (#385 (5)), until the first spelling acquires again or the process ends. No caller does that — each process names a
+// session one way (the game loop's root). Taking the mutex under the real path instead would change where some
+// spellings lock: JavaScript realpath folds `link/..` before following `link`, and path.resolve('D:') adds D:'s
+// current directory.
 const trainingAdmission = new Map();
 
 function admissionKeyOf(sessionDir) {

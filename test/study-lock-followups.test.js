@@ -265,6 +265,8 @@ test('#388 (3a): a lock record read on stops at end of file, and a later transfe
     });
     assert.deepEqual(await api.inspectStudyService(storeDir), { status: 'stopped' });
     assert.ok(seen.opens >= 1, 'the lock record was read');
+    // Whole at the first transfer: the read stops at the size it was opened at, not the larger size found before.
+    assert.ok(seen.perOpen.every((n) => n === 1), `one transfer per read: ${seen.perOpen}`);
   });
   fs.writeFileSync(record, original);
   // The reader's limit for a lock record is 256 bytes: a 256-byte record is read (it holds no record here, so its owner
@@ -438,7 +440,9 @@ test('#388 (3a′): the publisher reads an existing descriptor in one transfer',
       return value.pid === child.pid && value.instanceId !== oldInstance;
     } catch { return false; }
   };
-  await until(() => fs.existsSync(log) && published());
+  // A cold start of the child: given the service's own cold-start allowance, not the warm convergence wait.
+  const { COLD_START_MS } = await service();
+  await until(() => fs.existsSync(log) && published(), COLD_START_MS);
   assert.notEqual(fs.readFileSync(descriptorPath(storeDir), 'utf8'), before);
   const lines = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
   assert.ok(lines.length >= 1, err);
@@ -525,6 +529,13 @@ test('#388 (1): an unproven read beside a live registration keeps both, in eithe
   const later = new Map([['a', { ...first }]]);
   assert.deepEqual([checkParents(later, () => unproved(first)), later.has('a')], [false, true], 'the registered record, unproven');
   assert.deepEqual([checkParents(later, () => ({ ...other, status: 'alive' })), later.has('a')], [false, false], 'then the other, alive');
+  // The same in the other lexical order: a later tick that gains a digit (999, then 1000) sorts before the registered line.
+  const before = { ...PARENT, evidence: 'linux-v1:boot=00000000-0000-4000-8000-000000000001;pidns=4026531836;timens=none;start=999' };
+  const after = { ...unproved(before), evidence: 'linux-v1:boot=00000000-0000-4000-8000-000000000001;pidns=4026531836;timens=none;start=1000' };
+  const sortsFirst = new Map([['a', { ...before }]]);
+  assert.deepEqual([checkParents(sortsFirst, () => after), sortsFirst.has('a')], [false, false], 'a line that sorts first, unproven');
+  const sortsFirstAlive = new Map([['a', { ...before }]]);
+  assert.deepEqual([checkParents(sortsFirstAlive, () => ({ ...after, status: 'alive' })), sortsFirstAlive.has('a')], [false, false], 'a line that sorts first, alive');
   // The other direction: the registration has the line, the read has none (a three-line record) — another record.
   const bare = { ...first, evidence: null };
   const lost = new Map([['a', { ...first }]]);
@@ -536,6 +547,22 @@ test('#388 (1): an unproven read beside a live registration keeps both, in eithe
   const same = new Map([['a', { ...first }]]);
   assert.deepEqual([checkParents(same, () => unproved(first)), same.has('a')], [false, true], 'the same record, unproven');
   assert.deepEqual([checkParents(same, () => ({ ...unproved(first), status: 'alive' })), same.has('a')], [true, true], 'then alive');
+});
+
+test('#388 (1): a note that throws on an unproven read leaves the registration unread and the checkpoint going', async () => {
+  const { checkParents } = await service();
+  const B = { ...PARENT, pid: 4243, startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', stat: { dev: 1n, ino: 12n }, pidStat: { dev: 1n, ino: 13n } };
+  const read = (parent) => (parent.pid === PARENT.pid ? unproved(PARENT)
+    : { ...B, stat: { ...B.stat }, pidStat: { ...B.pidStat }, status: 'alive' });
+  const unread = new WeakSet();
+  const registered = { ...PARENT };
+  const noted = [];
+  // The note is told after the registration is marked unread, and what it throws is only a note's: the live parent
+  // after it is still examined.
+  const note = (kind, key, parent) => { noted.push([kind, key, unread.has(parent)]); throw new Error('a note that throws'); };
+  const parents = new Map([['a', registered], ['b', { ...B }]]);
+  assert.deepEqual([checkParents(parents, read, { unread, note }), [...parents.keys()]], [true, ['a', 'b']]);
+  assert.deepEqual([noted, unread.has(registered)], [[['unread', 'a', true]], true]);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

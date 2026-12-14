@@ -2919,6 +2919,38 @@ for (const stage of ['opened', 'after']) {
   });
 }
 
+test('#388 (3a): a reclaim that pins the file during a read cut short by end of file is read again', { timeout: STOP_BUDGET }, async (t) => {
+  // The second name is judged before the short read: the read that ends early is the reclaim's to settle, and the read
+  // again finds the record whole. Judged the other way round, the short read would be final.
+  const { first, api, pidFile } = await stoppedWithDeadLock(t);
+  const aside = path.join(lockPath(first.storeDir), `pid.reclaim.${process.pid}.abcd1234`);
+  t.after(() => fs.rmSync(aside, { force: true }));
+  const original = { open: fs.openSync.bind(fs), read: fs.readSync.bind(fs) };
+  let pidFd = null;
+  let transfers = 0;
+  let cut = true;
+  t.mock.method(fs, 'openSync', (file, ...rest) => {
+    const fd = original.open(file, ...rest);
+    if (path.basename(String(file)) === 'pid' && path.basename(path.dirname(String(file))) === 'study.lock.d') { pidFd = fd; transfers = 0; }
+    return fd;
+  });
+  t.mock.method(fs, 'readSync', (fd, buffer, offset, length, position) => {
+    if (!cut || fd !== pidFd) return original.read(fd, buffer, offset, length, position);
+    transfers += 1;
+    if (transfers === 1) {
+      fs.linkSync(pidFile, aside);
+      return original.read(fd, buffer, offset, length - 1, position);
+    }
+    cut = false;
+    return 0;
+  });
+  const { seen, hooks } = lockListings(t);
+  hooks.onListing = () => { hooks.onListing = null; fs.unlinkSync(aside); };
+  assert.deepEqual(await api.inspectStudyService(first.storeDir), { status: 'stopped' });
+  assert.equal(cut, false, 'the read was cut short by end of file');
+  assert.equal(seen.length, 1, 'the refusal looked for the reclaim once');
+});
+
 test('#319 F4: a reclaim that ends just before the listing is not taken for a foreign name', { timeout: STOP_BUDGET }, async (t) => {
   for (const [label, finish] of [
     ['the aside dropped, the file kept', (dir, aside) => { fs.unlinkSync(aside); }],
