@@ -40,7 +40,8 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   let storageLoaded = false;
   let closedDecisionId = null;
   // The decision the table shows (undefined before the first paint). app.js paints the view a read
-  // applies (onSnapshot) and every stream view it renders, then calls observe() with it whatever its
+  // applies (onSnapshot, which returns false when app.js skips the paint of a snapshot older than the
+  // last frame it applied) and every stream view it renders, then calls observe() with it whatever its
   // revision; it never paints onopen's snapshot (connect()). Its dock sends the controller's decision,
   // so input and the retry stay shut while the two differ, and a notice, set on the decision shown,
   // goes when the table shows another. A notice set before the first paint (an answer to a reload's
@@ -57,7 +58,9 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
   const key = typeof gameEpoch === 'string' && gameEpoch ? `holdem.action.v1.${gameEpoch}` : null;
   const currentId = () => view?.legal?.decisionId ?? null;
   const state = () => Object.freeze({ phase, requestId: request?.requestId ?? null,
-    decisionId: currentId(), canRetry: Boolean(request && request.decisionId === currentId() && !view?.gameOver && !sendingCount && !knownReceipt && ['unreceived', 'unknown'].includes(phase) && !unpainted()), disabled: !currentId() || Boolean(view?.gameOver) || WAITING.has(phase) || unpainted(),
+    // #403: a read whose paint app.js skipped (UNPAINTED) applied nothing of its status; the retry waits
+    // for a read that paints, also once a stream frame paints that decision (!unpainted()).
+    decisionId: currentId(), canRetry: Boolean(request && request.decisionId === currentId() && !view?.gameOver && !sendingCount && !knownReceipt && ['unreceived', 'unknown'].includes(phase) && !unpainted() && errorCode !== 'UNPAINTED'), disabled: !currentId() || Boolean(view?.gameOver) || WAITING.has(phase) || unpainted(),
     notice: notice ? Object.freeze({...notice}) : null,
     message: phase === 'idle' && !currentId() ? (view?.gameOver ? '게임이 끝났습니다. 학습실에서 복습을 이어갈 수 있습니다.' : '다른 플레이어의 차례를 기다리고 있습니다.') : (MESSAGES[errorCode === 'STORAGE' ? 'storage' : phase] ?? MESSAGES.unknown), errorCode });
   const emit = () => { const next = state(); onState(next); return next; };
@@ -132,7 +135,10 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         // An unreceived server read cannot replace an unread local intent.
         // Retry initialization against this authoritative decision before unlock.
         if (!storageLoaded) load();
-        onSnapshot(snapshot);
+        // #403: a paint app.js skipped is no paint. On a decision other than the one the table shows
+        // (unpainted(): the view is already the snapshot's), input and the retry stay shut in a phase the
+        // poll reads again, until a read paints it. Before the first paint the read applies as any read.
+        if (onSnapshot(snapshot) === false && unpainted()) throw new Error('UNPAINTED');
         showing(decisionId);
         if ((request && request.decisionId !== decisionId) || (knownReceipt && knownReceipt.decisionId !== decisionId)) release();
         // #235: the server's durable cancellation of this exact request is the one
@@ -239,7 +245,11 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
     const stillCurrent = () => held() && currentId() === captured.decisionId;
     // The answer is about the decision the POST was sent on. If the table has since painted another
     // (a stream view), the notice it shows is that decision's: the answer neither sets nor clears it.
-    const tell = (next) => { if (!unpainted()) { notice = next; noticeOn = captured.decisionId; } };
+    // (While the controller's decision is that one this is !unpainted(); #403: while it is none, a
+    // viewless reconnect, the table still shows the decision the POST was sent on.)
+    const tell = (next) => {
+      if (shown === undefined || shown === captured.decisionId) { notice = next; noticeOn = captured.decisionId; }
+    };
     sendingCount += 1;
     setPhase('sending');
     try {
@@ -258,11 +268,16 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
         }
         return response;
       });
-      if (stillCurrent() && result?.ok !== true) {
-        tell({code:result?.code??'NETWORK_ERROR'});
+      // #403: an answer that ends the request still held acts on it whatever decision the controller
+      // now holds (a reconnect snapshot with no view for this seat leaves it none): the request is
+      // released, a closed decision stays closed. The phase and the read wait for the decision in view.
+      if (held() && result?.ok !== true) {
+        const current = stillCurrent();
+        if (current) tell({code:result?.code??'NETWORK_ERROR'});
         if (result && ['DECISION_CLOSED', 'STALE_DECISION'].includes(result.code)) {
           closedDecisionId = captured.decisionId;
           release();
+          if (!current) { tell({ code: result.code }); return state(); }
           return setPhase('idle', result.code);
         }
         // #235: proof that this request can never be accepted releases it; the
@@ -271,6 +286,8 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
           && result.cancelled?.requestId === captured.requestId) {
           release();
           tell({ code: 'ACTION_CANCELLED' });
+          // #403: with no decision in view the read pending now is the one that brings it back.
+          if (!current) return state();
           // A status read started before this proof may still report the gate as
           // open; drop it so only a later read can unlock input.
           ++revision;
@@ -281,7 +298,7 @@ export function createActionController({ gameEpoch, postAction, getSnapshot, get
           release();
           tell({ code: result.code });
         }
-        await reconcile();
+        if (current) await reconcile();
       }
     } catch (error) {
       if (stillCurrent()) { tell({code:error.code??error.message});errorCode = error.message; await reconcile(); }

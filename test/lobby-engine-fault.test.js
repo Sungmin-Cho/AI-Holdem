@@ -21,7 +21,7 @@ import { snapshotDecision } from '../engine/decision.js';
 import { seedFrom, xorshift32 } from '../shared/poker-eval.js';
 import { distributionV3 } from '../training/policies/strategy-v3.js';
 import { PERSONA_ARCHETYPES_V3, personaConfigV3 } from '../training/policies/personas-v3.js';
-import { viewFor } from '../engine/views.js';
+import { spectatorView, viewFor } from '../engine/views.js';
 import { gameEpochOf } from '../publish-contract.js';
 import { HOST_ID } from '../shared/seat-roles.js';
 
@@ -739,12 +739,17 @@ function appTable(network, clock) {
   const tableJSON = vm.runInContext('JSON', context);
   // What app.js imports: the real modules where the table's state depends on them, in the table's realm.
   const { createActionController: realController, formatActionNotice, createHintState, formatHint, hintPotPercent, isSpectating, viewerId, retainTurnDeadline, serverClockOffset, studyLink, uuid: tableUuid } = tableModules(context);
-  // The state the controller last gave app.js to paint (its onState), which is what the table should show.
+  // The state the attached controller last gave app.js to paint (its onState), which is what the table
+  // should show. (#403: a controller app.js detached, the seat having become a spectator's, paints nothing
+  // more, also once a reconnect attached another.)
   let painted = null;
   // And the controller's last send, as app.js's own press started it, so that a case can wait for it.
   let lastSend = null;
   const createActionController = (options) => {
-    const controller = realController({ ...options, onState: (state) => { painted = state; return options.onState?.(state); } });
+    const controller = realController({ ...options, onState: (state) => {
+      if (context.actionController === controller) painted = state;
+      return options.onState?.(state);
+    } });
     const send = controller.send;
     controller.send = (...args) => (lastSend = send(...args));
     return controller;
@@ -909,6 +914,27 @@ function appTable(network, clock) {
       assert.ok(revision > (history.at(-1)?.revision ?? 0));
       const events = history.at(-1)?.payload.view === view ? [] : EVENTS_OF.get(view) ?? [];
       history.push({ revision, payload: { view, ...(events.length ? { events } : {}) } });
+    },
+    // #403: the relay commits a publication with no view (the loop's narration, say: tools/publish.js:270-274
+    // sends `messages` alone, and server/server.js:1496-1521 puts in the frame only what the publication
+    // carries). The table applies its revision and calls no observe().
+    commitPayload: ({ revision, payload }) => {
+      assert.ok(revision > (history.at(-1)?.revision ?? 0) && payload.view === undefined);
+      history.push({ revision, payload });
+    },
+    // #403: the relay's replay history is bounded (server/server.js trimHistoryBudget, HISTORY_BUDGET_BYTES):
+    // its oldest frames go first, so a stream that attaches after them never gets them. The frames up to
+    // `revision` go here, one at least staying (the relay keeps the newest).
+    trimHistory: (revision) => {
+      while (history.length > 1 && history[0].revision <= revision) history.shift();
+    },
+    // #403: once the host's seat is out of a tournament the relay sends the host's stream, instead of its
+    // frames, a snapshot of the spectator's view at each new revision (server/server.js sendCommitted
+    // :1273-1278, publicSnapshot :984-990): `{ snapshot }`, with no hint.
+    spectate: ({ revision, snapshot }) => {
+      if (!attached) return;
+      send(`id: ${revision}\ndata: ${JSON.stringify({ snapshot })}\n\n`);
+      attached.lastRevision = revision;
     },
     broadcast,
     // The relay accepts an action: it writes `hint-clear` for the decision it holds to every host stream
@@ -1524,6 +1550,13 @@ function assertShown(app) {
     // unresolved), offers no action at all.
     assert.deepEqual({ check: app.offered('btn-check'), call: app.offered('btn-call'), raise: app.offered('btn-raise'), allIn: app.offered('btn-allin-only') },
       { check: false, call: false, raise: false, allIn: false }, 'a dock that is down or blocked offers no action');
+  }
+  // #403: with no controller attached (renderSnapshot detached it: the seat became a spectator) the table
+  // shows no notice, since the last one was about a decision the spectator no longer has. (The retry sits in
+  // the feedback row that table.css hides in spectator mode, which this table does not model.)
+  if (!app.controller) {
+    assert.deepEqual(app.notice(), { hidden: true, text: '' }, 'a table with no controller attached shows no notice');
+    return;
   }
   const { canRetry, notice } = app.painted;
   if (notice) assert.ok(Object.hasOwn(NOTICE_WORDS, notice.code), `a notice these cases know the words of: ${notice.code}`);
@@ -2645,4 +2678,195 @@ test('#383: an evaluation that fails after resume is recorded, and a later poll 
   });
   assert.equal(calls, 2);
   assert.equal(result.last, 'evaluation failed: eval (timeout=true, signal=null, spawn=null)');
+});
+
+// #403: where the table and its action controller part ways, through app.js's own code (appTable). The
+// relay here holds one host decision at a time and answers as the cases name: its snapshot, its action
+// status (server/action-receipts.js status: the decision, the receipt of the last request taken for it,
+// the gate), and each action.
+function displayRelay(held) {
+  const relay = { held, taken: null, paused: false, snapshots: [], holdStatus: null, holdAnswers: false, answers: [], answer: () => reply(200, { ok: true }) };
+  relay.status = () => {
+    const decisionId = relay.held.view?.legal?.decisionId ?? null;
+    const receipt = relay.taken?.decisionId === decisionId ? { requestId: relay.taken.requestId, phase: 'delivered' } : { requestId: null, phase: 'unreceived' };
+    return { ok: true, decisionId, ...receipt, paused: relay.paused };
+  };
+  relay.network = (app) => async (endpoint, { body, signal } = {}, serve) => {
+    if (endpoint.startsWith('events?')) return serve(endpoint, signal);
+    // A planned refusal of the next snapshot read: the app server's 503 while the relay it would pin is
+    // replaced (tools/app-server.js:788).
+    if (endpoint === 'snapshot') return relay.snapshots.shift() === 'refused' ? reply(503, { code: 'RELAY_UNAVAILABLE' }) : reply(200, relay.held);
+    if (endpoint === 'action-status') {
+      const hold = relay.holdStatus;
+      if (hold && !hold.taken) { hold.taken = true; await hold.promise; }
+      return reply(200, relay.status());
+    }
+    if (endpoint === 'action') {
+      const answer = relay.answer(JSON.parse(body));
+      if (answer.ok) {
+        relay.taken = JSON.parse(body);
+        app().hintClear(relay.held.view?.legal?.decisionId ?? null);
+      }
+      return answered(relay, answer);
+    }
+    throw new Error(`unexpected request ${endpoint}`);
+  };
+  return relay;
+}
+// A narration the loop publishes with no view (tools/publish.js:270-274).
+const NARRATION = { messages: [{ type: 'narration', text: '다음 핸드를 준비하는 중' }] };
+const shownDecision = (app) => JSON.parse(app.heldView())?.legal?.decisionId ?? null;
+
+// #403 ①: app.js paints a read's snapshot only when it is not older than the last frame it applied
+// (initializeController's onSnapshot), and a frame with no view moves that revision with no observe(). The
+// relay's bounded replay history can drop the frame that opened the next decision: after a reconnect whose
+// own read fails the table still shows the old decision; a poll then reads the next one, and a frame with no
+// view overtakes that read's status. The controller must not take the skipped paint for a paint: the dock
+// the table shows stays shut (a press of its fold sends nothing, never a fold of the decision not on
+// screen), and the next poll, at the caught-up revision, paints the decision and opens it.
+test('#403: a read whose paint app.js skips leaves the dock the table shows shut, and the next poll paints its decision', POLL, async () => {
+  const clock = fakeClock();
+  const relay = displayRelay(snapshotOf(FOLD_VIEW, 1));
+  let app = null;
+  app = appTable(relay.network(() => app), clock);
+  try {
+    app.commit(relay.held);
+    await app.loading; await app.opened(); await app.settled();
+    assert.deepEqual({ shown: shownDecision(app), decisionId: app.controller.state.decisionId, connected: app.connected(), dock: app.dock() },
+      { shown: FOLD.decisionId, decisionId: FOLD.decisionId, connected: true, dock: { bar: true, shown: true, fold: true } });
+    // The stream drops. While the table is away the relay commits the next decision, then a narration with no
+    // view, and its replay history drops the next decision's frame before the table attaches again.
+    app.drop(); await app.settled();
+    relay.held = snapshotOf(NEXT_VIEW, 2); app.commit(relay.held);
+    app.commitPayload({ revision: 3, payload: NARRATION }); relay.held = snapshotOf(NEXT_VIEW, 3);
+    app.trimHistory(2);
+    // The reconnect: onopen's snapshot is the next decision at revision 3; the controller's own read of it is
+    // refused. Nothing is painted, and the replayed narration moves app.js to revision 3.
+    relay.snapshots = ['opening', 'refused'];
+    assert.equal(await app.reconnect(), true, 'the transport reconnects');
+    await app.settled();
+    assert.deepEqual({ connected: app.connected(), revision: app.revision(), shown: shownDecision(app), decisionId: app.controller.state.decisionId, phase: app.controller.state.phase, fold: app.dock().fold },
+      { connected: true, revision: 3, shown: FOLD.decisionId, decisionId: NEXT.decisionId, phase: 'unknown', fold: false },
+      'the table shows the old decision, shut; the controller holds the next');
+    // The 2.5 s poll reads (unknown is polled): its snapshot is the next decision at revision 3. Before its
+    // status arrives the relay sends another narration with no view (revision 4).
+    relay.holdStatus = deferred();
+    clock.advance(2500); app.tick(); await app.settled();
+    assert.equal(relay.holdStatus.taken, true, 'the poll\'s read waits for its status');
+    app.commitPayload({ revision: 4, payload: NARRATION }); relay.held = snapshotOf(NEXT_VIEW, 4);
+    app.broadcast(); await app.settled();
+    assert.equal(app.revision(), 4, 'the narration moved app.js to revision 4');
+    relay.holdStatus.resolve(); await app.settled();
+    // app.js skipped the read's paint (3 < 4): the table still shows the old decision, and its dock is shut.
+    assert.deepEqual({ shown: shownDecision(app), fold: app.dock().fold, phase: app.controller.state.phase },
+      { shown: FOLD.decisionId, fold: false, phase: 'unknown' }, 'the dock the table shows stays shut, in a phase the poll reads again');
+    app.driveFold(); await app.settled();
+    assert.equal(app.posts.length, 0, 'a press on the dock the table shows sends nothing');
+    // The next poll reads the next decision at revision 4 and paints it.
+    clock.advance(2500); app.tick(); await app.settled();
+    assert.deepEqual({ shown: shownDecision(app), phase: app.controller.state.phase, dock: app.dock() },
+      { shown: NEXT.decisionId, phase: 'idle', dock: { bar: true, shown: true, fold: true } }, 'the next poll paints the next decision and opens it');
+    const { sent } = await app.pressFold(); await sent; await app.settled();
+    assert.deepEqual(app.posts.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: NEXT.decisionId }],
+      'one fold, of the decision the table shows');
+  } finally { app.close(); }
+});
+
+// #403 ②: when a tournament host's seat is out, the relay sends the host's stream a snapshot of the
+// spectator's view (server/server.js sendCommitted :1273-1278), and renderSnapshot detaches the action
+// controller. The last decision's notice must not stay on the spectator's table (table.css hides the status
+// row in spectator mode, not the notice beside it), nor come back when a POST the detached controller still
+// had on its way ends.
+function hostOutState() {
+  const names = generatePersonas(4, { excludeNames: ['나', '민준'] }).map((persona) => persona.name);
+  // A tournament with a second human, so the host's elimination does not end it (engine/hand.js:771-777
+  // ends a game with no live human; the host would then be 'finished', not a spectator).
+  const { state } = startHand(createGame({ aiCount: 4, startStack: 5000, blinds0: [25, 50], names, mode: 'tournament', hostName: '나', button: 1,
+    participants: [{ playerId: 'h1', name: '민준', participantId: 'part-1' }] }), { rng: mulberry32(403) });
+  // The host's seat out, as the engine marks a seat with no chips at a hand's end (engine/hand.js:762-766)
+  // and as test/spectator-projection.test.js marks one; the relay's projections of that state.
+  const host = state.seats.find(({ playerId }) => playerId === HOST_ID);
+  host.stack = 0; host.out = true;
+  assert.equal(state.gameOver, false);
+  return state;
+}
+function spectatorSnapshotAt(revision) {
+  const state = hostOutState();
+  const snapshot = publicSnapshot({ revision, view: viewFor(state, HOST_ID), spectatorView: spectatorView(state), log: [] }, null, HOST_ID);
+  assert.equal(snapshot.viewerRole, 'spectator', 'the relay serves the host the spectator\'s snapshot');
+  return snapshot;
+}
+// The game over while the host watches: a finished view wins over the spectator's (shared/viewer-access.js
+// viewerRole), so the relay serves the host its own snapshot again, and app.js attaches a controller to it.
+// The tournament ends as the engine ends it (engine/hand.js:771-796): the other human holds every chip, the
+// game is over with that seat the winner, and no hand is in progress.
+function finishedSnapshotAt(revision) {
+  const state = hostOutState();
+  const total = state.seats.reduce((sum, seat) => sum + seat.stack, 0);
+  for (const seat of state.seats) {
+    if (seat.playerId === 'h1') { seat.stack = total; continue; }
+    seat.stack = 0; seat.out = true;
+  }
+  Object.assign(state, { gameOver: true, result: 'completed', winnerId: 'h1', phase: 'idle', hand: null });
+  const snapshot = publicSnapshot({ revision, view: viewFor(state, HOST_ID), spectatorView: spectatorView(state), log: [] }, null, HOST_ID);
+  assert.deepEqual({ gameOver: snapshot.view?.gameOver, handInProgress: snapshot.view?.handInProgress, toAct: snapshot.view?.toAct, legal: snapshot.view?.legal ?? null },
+    { gameOver: true, handInProgress: false, toAct: null, legal: null }, 'the host\'s finished view: no hand in progress');
+  return snapshot;
+}
+test('#403: entering spectator mode clears the last decision\'s notice, also when a POST of the detached controller ends after', POLL, async (t) => {
+  for (const [label, pending, replaced] of [
+    ['the fold\'s refusal on the table when the spectator\'s snapshot arrives', false, false],
+    ['the fold\'s POST on its way when the spectator\'s snapshot arrives', true, false],
+    ['the fold\'s POST on its way when the spectator\'s snapshot arrives, answered once a reconnect attached another controller', true, true],
+  ]) {
+    await t.test(label, async () => {
+      const clock = fakeClock();
+      const relay = displayRelay(snapshotOf(FOLD_VIEW, 1));
+      // The relay's decision moved on before the fold reached it (a participant's game gives the host a
+      // turn deadline, tools/session-manager.js actionTimeoutMsFor): holding another decision it answers
+      // STALE_DECISION (server/action-receipts.js:356) while the host is still seated. Only then is the
+      // hand that ended the host's seat committed (a POST after that meets the spectator guard first,
+      // server/server.js handleAction's SPECTATOR_READ_ONLY), its frame not yet on the table's stream.
+      relay.answer = () => reply(409, { ok: false, code: 'STALE_DECISION' });
+      // Each publication moves the relay's revision: the next decision 2, the spectator's snapshot 3, the
+      // finished table 4.
+      const spectator = spectatorSnapshotAt(3);
+      let app = null;
+      app = appTable(relay.network(() => app), clock);
+      try {
+        app.commit(relay.held);
+        await app.loading; await app.opened(); await app.settled();
+        relay.held = snapshotOf(NEXT_VIEW, 2);
+        relay.holdAnswers = pending;
+        const { sent } = await app.pressFold();
+        await app.settled();
+        if (!pending) {
+          await sent; await app.settled();
+          assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'the refusal\'s notice is on the old decision');
+        }
+        assert.equal(app.posts.length, 1, 'the fold reached the relay before the seat was out');
+        relay.held = spectator;
+        const detached = app.controller;
+        app.spectate({ revision: 3, snapshot: spectator }); await app.settled();
+        assert.deepEqual({ controller: app.controller, bar: app.dock().bar, notice: app.notice() }, { controller: null, bar: false, notice: { hidden: true, text: '' } },
+          'the spectator\'s table has no dock and no notice');
+        if (replaced) {
+          // The game ends while the host watches; the stream drops, and the reconnect attaches another
+          // controller to the finished host's table (app.js onopen).
+          relay.held = finishedSnapshotAt(4);
+          app.drop(); await app.settled();
+          assert.equal(await app.reconnect(), true, 'the transport reconnects');
+          await app.settled();
+          assert.ok(app.controller && app.controller !== detached, 'another controller is attached');
+          assert.deepEqual(app.notice(), { hidden: true, text: '' }, 'the finished table has no notice');
+        }
+        if (pending) {
+          assert.equal(await releaseAnswers(app, relay), true, 'the fold\'s answer was held');
+          await sent; await app.settled();
+          assert.deepEqual(app.notice(), { hidden: true, text: '' }, 'the detached controller\'s answer paints nothing, also on another controller\'s table');
+        }
+        assert.equal(app.posts.length, 1);
+      } finally { app.close(); }
+    });
+  }
 });
