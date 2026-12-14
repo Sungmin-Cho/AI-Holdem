@@ -62,53 +62,80 @@ export function uncalledReturnsMatch(returns, contrib) {
   return given.length === Object.keys(expected).length && given.every(([playerId, amount]) => expected[playerId] === amount);
 }
 
-// The chips an ante hand's record says were paid - the blinds, the ante, then each call
-// (the chips added) and raise (to an amount; bets start again each street) - fund exactly
-// its pots and uncalled returns. The ante is dead money that no action names, so this is
-// the record's own evidence for its amount; each action's pot before it and the uncalled
-// return (the live chips only) are bound to the same running total.
-function paymentsFundPots(record, antes) {
-  if (!Array.isArray(record.actions) || !Array.isArray(record.pots)) return false;
+// The chips an ante hand says were paid - the blinds, the ante, then each call (the chips
+// added) and raise (to an amount; bets start again each street) - are its own evidence for
+// the ante, which no action names. Seat by seat they come out of what the seat brought (all
+// of it exactly for the seats the engine lists all-in); together they fund the pots and
+// uncalled returns; each action's recorded pot before it is the running total; the return
+// is the engine's (live chips only: the ante is dead); every pot is shared out whole; and
+// each seat ends with what it brought, less what it paid, plus its return and its shares.
+// The exporter checks its canonical hand, which carries the same fields, with this too;
+// both callers check the blind and ante rows first.
+export function anteLedgerHolds(hand, antes) {
   const chips = (value) => Number.isSafeInteger(value) && value >= 0;
+  const start = hand.startStacks ?? {};
+  const seats = Object.keys(start);
+  if (!Array.isArray(hand.actions) || !Array.isArray(hand.pots) || !Array.isArray(hand.allIn)
+    || !seats.every((playerId) => chips(start[playerId]))) return false;
+  const spent = Object.fromEntries(seats.map((playerId) => [playerId, 0]));
+  const contrib = { ...spent };
+  const won = { ...spent };
   let paid = 0;
+  const pay = (playerId, amount, live) => {
+    if (!Object.hasOwn(spent, playerId) || !chips(amount)) return false;
+    spent[playerId] += amount;
+    if (live) contrib[playerId] += amount;
+    paid += amount;
+    return true;
+  };
+  // The blind and ante rows were checked against the hand's seats before this.
   let bets = {};
-  const contrib = Object.fromEntries(Object.keys(record.startStacks ?? {}).map((playerId) => [playerId, 0]));
-  for (const post of record.posts) {
-    if (!chips(post?.amount)) return false;
-    paid += post.amount;
+  for (const post of hand.posts) {
+    pay(post.playerId, post.amount, true);
     bets[post.playerId] = post.amount;
-    contrib[post.playerId] = (contrib[post.playerId] ?? 0) + post.amount;
   }
-  for (const row of antes) paid += row.amount;
+  for (const row of antes) pay(row.playerId, row.amount, false);
   let street = 'preflop';
-  for (const action of record.actions) {
+  for (const action of hand.actions) {
     if (!action || typeof action !== 'object') return false;
     if (action.potTotal !== undefined && action.potTotal !== paid) return false;
     if (action.street !== street) {
       street = action.street;
       bets = {};
     }
-    const before = bets[action.playerId] ?? 0;
     if (action.action === 'call' || action.action === 'raise') {
-      if (!chips(action.amount)) return false;
+      const before = bets[action.playerId] ?? 0;
       const added = action.action === 'call' ? action.amount : action.amount - before;
-      if (added < 0) return false;
-      paid += added;
+      if (!pay(action.playerId, added, true)) return false;
       bets[action.playerId] = before + added;
-      contrib[action.playerId] = (contrib[action.playerId] ?? 0) + added;
     }
   }
-  if (!uncalledReturnsMatch(record.uncalledReturns, contrib)) return false;
-  let funded = 0;
-  for (const pot of record.pots) {
-    if (!chips(pot?.amount)) return false;
-    funded += pot.amount;
+  const allIn = new Set(hand.allIn);
+  if (allIn.size !== hand.allIn.length || [...allIn].some((playerId) => !Object.hasOwn(start, playerId))
+    || seats.some((playerId) => spent[playerId] > start[playerId] || allIn.has(playerId) !== (spent[playerId] === start[playerId]))) {
+    return false;
   }
-  for (const amount of Object.values(record.uncalledReturns ?? {})) {
+  if (!uncalledReturnsMatch(hand.uncalledReturns, contrib)) return false;
+  let funded = 0;
+  // A pot's amount is its winners' chip shares added up, so it is a chip count too.
+  for (const pot of hand.pots) {
+    if (!Array.isArray(pot?.winners)) return false;
+    funded += pot.amount;
+    let shared = 0;
+    for (const winner of pot.winners) {
+      if (!Object.hasOwn(won, winner?.playerId) || !chips(winner.share)) return false;
+      won[winner.playerId] += winner.share;
+      shared += winner.share;
+    }
+    if (shared !== pot.amount) return false;
+  }
+  for (const amount of Object.values(hand.uncalledReturns ?? {})) {
     if (!chips(amount)) return false;
     funded += amount;
   }
-  return Number.isSafeInteger(paid) && paid === funded;
+  const end = hand.endStacks ?? {};
+  return Number.isSafeInteger(paid) && paid === funded
+    && seats.every((playerId) => end[playerId] === start[playerId] - spent[playerId] + (hand.uncalledReturns?.[playerId] ?? 0) + won[playerId]);
 }
 
 // Issue 406: a full ante (one that left the big blind chips) is the engine's share of the
@@ -170,7 +197,7 @@ export function rulesOfRecord(record, { live = false } = {}) {
       || row.allIn !== (row.amount === left) || (!row.allIn && !fullAnteAttainable(blind.amount, row.amount)) : left !== 0) {
       throw replayError('the ante row is not the big blind\'s ante from what its blind left');
     }
-    if (!live && !paymentsFundPots(record, antes)) throw replayError('the ante hand\'s payments do not fund its pots and returns');
+    if (!live && !anteLedgerHolds(record, antes)) throw replayError('the ante hand\'s payments do not fund its pots, returns and stacks');
     return { rulesVersion: 3, antes };
   }
   throw replayError(`unknown rules version ${JSON.stringify(version)}`);

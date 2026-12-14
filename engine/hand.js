@@ -1008,6 +1008,14 @@ export function assertLiveHandRules(state) {
   })) {
     refuse('the ante rows are not the big blind\'s ante');
   }
+  // Every chip a dealt seat brought is in its stack, its live contribution or its ante.
+  if (Object.keys(hand.startStacks).some((playerId) => {
+    const seat = state.seats.find((row) => row.playerId === playerId);
+    const ante = rows.find((row) => row.playerId === playerId)?.amount ?? 0;
+    return seat?.stack + (hand.contribs?.[playerId] ?? 0) + ante !== hand.startStacks[playerId];
+  })) {
+    refuse('the stacks do not hold the chips the hand started with');
+  }
 }
 
 function legalSnapshot(state) {

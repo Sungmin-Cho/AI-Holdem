@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { newDeck } from '../engine/cards.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { redactRecord, turnSummary, viewFor } from '../engine/views.js';
-import { replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
+import { anteLedgerHolds, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
 import { collectPrivateLiterals, validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
 import { validateEventsAgainstEngine, validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
@@ -896,6 +896,183 @@ test('R16: an ante record whose totals still balance is read only if its uncalle
     assert.equal(rulesOfRecord(record).rulesVersion, 3, label);
     assert.deepEqual(validateCanonicalHand(normalizeHand(record)), { exportStatus: 'ok' }, label);
     assert.equal(buildReplaySteps(replayRecord(record, { reveal: 'all' })).ok, true, label);
+  }
+});
+
+test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded', () => {
+  const headsUp = (extra = {}) => createGame({ aiCount: 1, button: 0, startStack: 125, ante: { format: 'bb', bbPercent: 50 }, ...extra });
+  // Live: a configured ante and row that agree with each other, but not with the chips
+  // the big blind actually lost, are refused.
+  const live = startHand(headsUp()).state;
+  legalFor(live);
+  validatePrivateEngineState(live);
+  for (const [label, damage] of [
+    ['an ante raised with its percentage', (state) => { state.config.ante.bbPercent = 52; state.hand.antes[0].amount = 26; }],
+    ['a chip moved between stacks', (state) => { state.seats[0].stack += 1; state.seats[1].stack -= 1; }],
+  ]) {
+    const damaged = structuredClone(live);
+    damage(damaged);
+    assert.throws(() => legalFor(damaged), { code: 'STATE_INVALID' }, label);
+    assert.throws(() => validatePrivateEngineState(damaged), label);
+  }
+
+  // Recorded: the big blind (125 chips, ante 25) calls all-in for 50 more and wins 225.
+  const order = ['As', '7d', 'Ah', '2c'];
+  const deck = [...order, ...newDeck().filter((card) => !order.includes(card))];
+  const won = play(startHand(headsUp(), { deck }).state, [['p1', 'raise', 100], ['user', 'call']]).lastHand;
+  assert.deepEqual([won.allIn, won.pots[0].winners, won.endStacks], [['user'], [{ playerId: 'user', share: 225 }], { user: 225, p1: 25 }]);
+  const readers = (record) => [
+    () => rulesOfRecord(record),
+    () => validatePrivateRecord(record, 'won'),
+  ];
+  for (const read of readers(won)) read();
+  assert.equal(anteLedgerHolds(won, won.antes), true);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(won)), { exportStatus: 'ok' });
+  const damages = [
+    // An ante of 26 with both recorded pots and the pot raised by one: every total still
+    // balances, but the big blind paid 126 from 125.
+    ['an overdrawn big blind', (hand) => {
+      hand.antes[0].amount = 26;
+      for (const action of hand.actions) if (action.potTotal !== undefined) action.potTotal += 1;
+      hand.pots[0].amount = 226;
+      hand.pots[0].winners[0].share = 226;
+    }],
+    ['an overdrawn big blind left off the all-in list', (hand) => {
+      hand.antes[0].amount = 26;
+      for (const action of hand.actions) if (action.potTotal !== undefined) action.potTotal += 1;
+      hand.pots[0].amount = 226;
+      hand.pots[0].winners[0].share = 226;
+      hand.allIn = [];
+    }],
+    ['an all-in seat left off the list', (hand) => { hand.allIn = []; }],
+    ['a seat with chips listed all-in', (hand) => { hand.allIn = ['user', 'p1']; }],
+    ['a seat listed twice', (hand) => { hand.allIn = ['user', 'user']; }],
+    ['an unknown seat listed', (hand) => { hand.allIn = ['user', 'ghost']; }],
+    ['a pot shared out past its amount', (hand) => { hand.pots[0].winners[0].share = 226; hand.endStacks.user = 226; }],
+    ['a pot won by an unknown seat', (hand) => { hand.pots[0].winners[0].playerId = 'ghost'; hand.endStacks.user = 0; }],
+    ['a pot shared in half chips', (hand) => { hand.pots[0].winners = [{ playerId: 'user', share: 112.5 }, { playerId: 'user', share: 112.5 }]; }],
+    ['no all-in list', (hand) => { delete hand.allIn; }],
+    ['no action list', (hand) => { delete hand.actions; }],
+    ['a hole in the actions', (hand) => { hand.actions[0] = null; }],
+    // Balanced but for one payment: a call by a seat that was not dealt in, and a raise
+    // to less than the seat had already bet (a payment of -5).
+    ['a call by an unknown seat', (hand) => {
+      hand.actions.find((action) => action.action === 'call').playerId = 'ghost';
+      hand.allIn = [];
+      hand.uncalledReturns = { p1: 50 };
+      hand.pots[0].amount = 175;
+      hand.pots[0].winners[0].share = 175;
+      hand.endStacks = { user: 225, p1: 75 };
+    }],
+    ['a raise below the seat\'s own bet', (hand) => {
+      const raise = hand.actions.find((action) => action.action === 'raise');
+      raise.amount = 20;
+      const call = hand.actions.find((action) => action.action === 'call');
+      if (call.potTotal !== undefined) call.potTotal = 95;
+      hand.uncalledReturns = { user: 80 };
+      hand.pots[0].amount = 65;
+      hand.pots[0].winners[0].share = 65;
+      hand.endStacks = { user: 145, p1: 105 };
+    }],
+    // The same raise, balanced as if it were never made.
+    ['a raise below the seat\'s own bet, left out of the totals', (hand) => {
+      const raise = hand.actions.find((action) => action.action === 'raise');
+      raise.amount = 20;
+      const call = hand.actions.find((action) => action.action === 'call');
+      if (call.potTotal !== undefined) call.potTotal = 100;
+      hand.uncalledReturns = { user: 75 };
+      hand.pots[0].amount = 75;
+      hand.pots[0].winners[0].share = 75;
+      hand.endStacks = { user: 150, p1: 100 };
+    }],
+    ['a pot without its winners', (hand) => { delete hand.pots[0].winners; }],
+    ['a chip moved between end stacks', (hand) => { hand.endStacks.user -= 1; hand.endStacks.p1 += 1; }],
+  ];
+  for (const [label, damage] of damages) {
+    const record = structuredClone(won);
+    damage(record);
+    for (const read of readers(record)) assert.throws(read, label);
+    assert.throws(() => rulesOfRecord(record), { code: 'REPLAY_RECORD_INVALID' }, label);
+    assert.equal(anteLedgerHolds(record, record.antes), false, label);
+    // The exporter's canonical hand is built by normalizeHand, which has no holes in its
+    // action list (a hole there is refused by main's validator as it always was).
+    if (label === 'a hole in the actions') continue;
+    // normalizeHand shares the record's pots and stacks: damage a copy's.
+    const hand = normalizeHand(structuredClone(won));
+    damage(hand);
+    assert.equal(validateCanonicalHand(hand).exportStatus, 'unsupported', label);
+    const text = buildText({ hands: [hand], warnings: [] }, { exportedAt: 'T' });
+    assert.equal(text.text.includes(`#AIH1-${won.handNo}`), false, label);
+  }
+
+  // The return and each action's pot are bound both ways, not only against inflation.
+  let state = headsUp();
+  state = play(startHand(state).state, [['p1', 'fold']]);
+  state = play(startHand(state).state, [['user', 'raise', 100], ['p1', 'fold']]);
+  state = passive(startHand(state).state);
+  const third = state.lastHand;
+  const walked = play(startHand(createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } })).state, [['p1', 'fold']]).lastHand;
+  assert.equal(walked.actions[0].potTotal, 100);
+  // Every seat's starting stack is a chip count, the folded ones' too.
+  const fractional = walk([5000, 5000, 5000, 5000]);
+  const folder = fractional.actions[0].playerId;
+  fractional.startStacks[folder] = 4999.5;
+  fractional.endStacks[folder] = 4999.5;
+  assert.throws(() => rulesOfRecord(fractional), { code: 'REPLAY_RECORD_INVALID' });
+  for (const [label, base, damage] of [
+    ['an understated return', third, (hand) => {
+      hand.antes[0].amount = 24;
+      for (const playerId of Object.keys(hand.uncalledReturns)) if (hand.uncalledReturns[playerId]) hand.uncalledReturns[playerId] = 24;
+    }],
+    ['an omitted return paid into the pot', third, (hand) => {
+      const [playerId, amount] = Object.entries(hand.uncalledReturns).find(([, chips]) => chips);
+      delete hand.uncalledReturns[playerId];
+      hand.pots[0].amount += amount;
+      hand.pots[0].winners[0].share += amount;
+    }],
+    ['an understated action pot', walked, (hand) => { if (hand.actions) hand.actions[0].potTotal = 99; }],
+    // The big blind both gets the walk's return and wins its pot: moving the return into
+    // the pot leaves every stack as it was.
+    ['a walk\'s return paid into the pot', walked, (hand) => {
+      delete hand.uncalledReturns.user;
+      hand.pots[0].amount += 25;
+      hand.pots[0].winners[0].share += 25;
+    }],
+  ]) {
+    const record = structuredClone(base);
+    damage(record);
+    assert.throws(() => rulesOfRecord(record), { code: 'REPLAY_RECORD_INVALID' }, label);
+    if (label !== 'an understated action pot') {
+      const hand = normalizeHand(structuredClone(base));
+      damage(hand);
+      assert.equal(validateCanonicalHand(hand).exportStatus, 'unsupported', label);
+    }
+  }
+
+  // A seat's bet carries over within a street: a limp, a raise behind it and a re-raise
+  // are each paid from what the seat already had in.
+  const reraised = play(startHand(createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } })).state,
+    [['p1', 'call'], ['user', 'raise', 150], ['p1', 'raise', 400], ['user', 'fold']]).lastHand;
+  assert.deepEqual(reraised.uncalledReturns, { p1: 250 });
+  assert.equal(rulesOfRecord(reraised).rulesVersion, 3);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(reraised)), { exportStatus: 'ok' });
+  // The totals are whole chip counts: two seats of 2^53 - 1 cannot add up to a pot.
+  const max = Number.MAX_SAFE_INTEGER;
+  const huge = (stack) => ({
+    startStacks: { a: stack, b: stack }, posts: [{ playerId: 'a', amount: stack }, { playerId: 'b', amount: stack }], actions: [],
+    allIn: ['a', 'b'], uncalledReturns: {}, endStacks: { a: stack, b: stack },
+    pots: [{ amount: 2 * stack, winners: [{ playerId: 'a', share: stack }, { playerId: 'b', share: stack }] }],
+  });
+  assert.equal(anteLedgerHolds(huge(100), []), true);
+  assert.equal(anteLedgerHolds(huge(max), []), false);
+
+  // The text writer checks a hand with either rules-v3 key, not only one with both.
+  for (const key of ['antes', 'rulesVersion']) {
+    const hand = normalizeHand(structuredClone(walked));
+    delete hand[key];
+    const text = buildText({ hands: [hand], warnings: [] }, { exportedAt: 'T' });
+    assert.equal(text.text.includes(`#AIH1-${walked.handNo}`), false, key);
+    assert.deepEqual(text.warnings.map((row) => row.exportStatus), ['unsupported'], key);
   }
 });
 

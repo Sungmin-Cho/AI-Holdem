@@ -1,4 +1,4 @@
-import { fullAnteAttainable, uncalledReturnsMatch } from '../shared/hand-replay.js';
+import { anteLedgerHolds, fullAnteAttainable } from '../shared/hand-replay.js';
 
 export const EXPORT_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -13,8 +13,9 @@ function isPlainObject(value) {
 }
 
 // Rules v3 (issue 406): the ante row is the big blind's, paid from what its blind left,
-// and every payment of an ante hand (blinds, ante, calls, raises to) funds its pots and
-// uncalled returns exactly, so no ante amount is printed that the chips did not pay.
+// and every payment of an ante hand (blinds, ante, calls, raises to) comes out of the
+// seats' stacks and funds its pots, returns and end stacks exactly, so no ante amount is
+// printed that the chips did not pay.
 // Hands of other rules are exported as before.
 function anteHandMismatch(hand) {
   const start = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, seat.stack]));
@@ -44,34 +45,9 @@ function anteHandMismatch(hand) {
       return 'ante row is not the big blind\'s';
     }
   }
-  let paid = 0;
-  for (const row of [...hand.posts, ...hand.antes]) paid += row.amount;
-  let street = 'preflop';
-  let bets = Object.fromEntries(hand.posts.map((post) => [post.playerId, post.amount]));
-  // Live contributions (the ante is dead): the uncalled return is the engine's.
-  const contrib = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, 0]));
-  for (const post of hand.posts) contrib[post.playerId] += post.amount;
-  for (const action of hand.actions) {
-    if (action.street !== street) {
-      street = action.street;
-      bets = {};
-    }
-    const before = bets[action.playerId] ?? 0;
-    if (action.action === 'call') {
-      paid += action.amount;
-      bets[action.playerId] = before + action.amount;
-      contrib[action.playerId] = (contrib[action.playerId] ?? 0) + action.amount;
-    } else if (action.action === 'raise') {
-      paid += action.amount - before;
-      bets[action.playerId] = action.amount;
-      contrib[action.playerId] = (contrib[action.playerId] ?? 0) + action.amount - before;
-    }
-  }
-  if (!uncalledReturnsMatch(hand.uncalledReturns, contrib)) return 'uncalled return is not the engine\'s';
-  let funded = 0;
-  for (const pot of hand.pots ?? []) funded += pot.amount;
-  for (const amount of Object.values(hand.uncalledReturns)) funded += amount;
-  return paid === funded ? null : 'ante hand payments do not match its pots';
+  // Every payment, seat by seat, against its pots, returns and stacks (the shared reader's
+  // own check).
+  return anteLedgerHolds(hand, hand.antes) ? null : 'ante hand payments do not match its pots and stacks';
 }
 
 // The small and big blind seats: in table order among the seats dealt in, the seat after
