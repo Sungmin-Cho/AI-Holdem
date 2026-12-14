@@ -412,8 +412,13 @@ test('#395 a new relay whose start time reads null once after its binding: the c
 
 // A new relay passes its health and its binding, and is then ended by a signal before the check after its binding
 // (here SIGKILL, once the authenticated snapshot has answered and the child has been reaped). The check names itself and
-// that the child exited, without reading the start time of a pid that is gone; the loop lock is released.
-test('#395 a new relay ended by a signal after its binding: the check names that the child exited', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
+// that the child exited, without reading the start time of a pid that is gone; the loop lock is released. POSIX only:
+// there a signal-0 probe fails only once this process has reaped the child, which also records its exit on the loop's
+// handle. On Windows the probe fails as soon as the process ends, before the handle hears of it, so the check finds
+// the start time unreadable and the pid gone instead (a diagnostic of its own, also correct).
+test('#395 a new relay ended by a signal after its binding: the check names that the child exited', {
+  timeout: 20_000 * WIN32_SCALE, skip: process.platform === 'win32' && 'no POSIX signal; the probe sees the exit before the child handle does',
+}, async (t) => {
   const gameDir = tmpGame();
   const realFetch = globalThis.fetch;
   let killed = null;
