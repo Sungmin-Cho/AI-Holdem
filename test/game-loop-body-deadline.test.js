@@ -8,6 +8,7 @@
 //              highWaterMark 0, so its pull runs only once the body is read)
 //   request    a fetch that never settles
 //   delivered  the real request (the relay answers it), then a body that never ends
+//   held       a request that is pending until the test sends its headers, then a body that never ends (#392)
 // and answers the request's abort in one of four ways:
 //   ignores  not at all — the stall seen in CI. Before #382 the site never ended.
 //   honours  fails with the signal's reason, as undici does — what the site saw before #382
@@ -22,16 +23,20 @@
 // ends, so a run against the old code unwinds too.
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
 import { getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { processStartTime } from '../engine/state.js';
 import { createGameLoop } from '../tools/game-loop.js';
 import { resolveSessionReference } from '../tools/reference-source.js';
 import {
-  SERVER, WIN32_SCALE, TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
-  initGame, makeAdapter, readJson, resolverFor, terminateIfAlive, tmpGame, waitFor, writeLoopStateFixture,
+  ROOT, SERVER, WIN32_SCALE, TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+  finalizingLoop, initGame, makeAdapter, makeCoachAdapter, readJson, resolverFor, seedFinishedGame, terminateIfAlive, tmpGame,
+  waitFor, writeLoopStateFixture,
 } from './helpers/game-loop-fixtures.mjs';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 // Room for the loop's own work around a deadline (a child spawn, a publish, an identity probe).
 // A bound, not a latency claim: what it rules out is the minutes a stalled body used to take.
@@ -173,7 +178,7 @@ function stallRequests(t, match, { stage = 'body', answer, status = 200 } = {}) 
     if (!match(request, asked++)) return realFetch(url, init);
     // A request that would stall after the test began to unwind fails at once instead.
     if (closing) return Promise.reject(new TypeError('the test is unwinding'));
-    const stall = { url: request.url, calledAt: performance.now(), armed, answer, enteredAt: null,
+    const stall = { url: request.url, calledAt: performance.now(), armed, answer, enteredAt: null, bodyReadAt: null,
       abortedAt: null, abortedBy: null, reason: undefined, reply: null, fallback: null };
     let fail;
     const released = new Promise((_, reject) => { fail = reject; });
@@ -198,8 +203,38 @@ function stallRequests(t, match, { stage = 'body', answer, status = 200 } = {}) 
       return released;
     }
     const stalledBody = (code) => new Response(new ReadableStream({
-      pull() { stall.enteredAt ??= performance.now(); return released; },
+      pull() {
+        stall.bodyReadAt ??= performance.now();
+        stall.enteredAt ??= stall.bodyReadAt;
+        return released;
+      },
     }, { highWaterMark: 0 }), { status: code, headers: { 'content-type': 'application/json' } });
+    if (stage === 'held') {
+      // #392: the request is pending until the test sends the headers (`sendHeaders`), then its body never ends.
+      stall.enteredAt = stall.calledAt;
+      return new Promise((resolve, reject) => {
+        stall.sendHeaders = () => resolve(stalledBody(status));
+        released.catch(reject);
+      });
+    }
+    if (stage === 'body-held') {
+      // #392: the headers arrive at once; the body read waits until the test sends the body (`sendBody(text)`), which
+      // then completes.
+      let send;
+      const sent = new Promise((resolve) => { send = resolve; });
+      stall.sendBody = (text) => send(text);
+      let done = false;
+      return Promise.resolve(new Response(new ReadableStream({
+        async pull(controller) {
+          stall.bodyReadAt ??= performance.now();
+          stall.enteredAt ??= stall.bodyReadAt;
+          if (done) { controller.close(); return; }
+          const text = await Promise.race([sent, released]);
+          controller.enqueue(new TextEncoder().encode(text));
+          done = true;
+        },
+      }, { highWaterMark: 0 }), { status, headers: { 'content-type': 'application/json' } }));
+    }
     if (stage === 'delivered') {
       // The relay's real reply is read whole (it is small and complete), kept for the test, and replaced by a
       // body that never ends.
@@ -666,6 +701,31 @@ for (const answer of ['ignores', 'honours']) {
   });
 }
 
+// #392: what a stop cancels is a long poll; a drain is never cancelled. A stop while a pause's drain is stalled leaves
+// that drain to its own 10 s deadline (TimeoutError), not the stop's cancel (an AbortError at once).
+test('#392 wait-action: a stop while a pause\'s drain is stalled leaves the drain to its own deadline', { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+  relayCalls.reset();
+  const drains = [];
+  const { loop, running, stalls, polls } = await stalledWait(t, { answer: 'honours', waitMs: 60_000, pick: (url) => {
+    if (url.searchParams.get('timeoutMs') !== '0') return false;
+    drains.push(performance.now());
+    return drains.length === 1;
+  } });
+  try {
+    await waitFor(() => polls.length >= 1, 'the first long poll never started', REACH_MS);
+    const pausing = loop.pause();
+    pausing.catch(() => {});
+    await reached(stalls, 'the drain\'s body', SLACK_MS);
+    loop.requestStop().catch(() => {});
+    await waitFor(() => stalls[0].abortedAt != null, 'the drain never ended', 10_000 + 2 * SLACK_MS);
+  } finally {
+    await unwind(loop, running, stalls);
+  }
+  // Ended by its own deadline timer, with its exact delay and a TimeoutError: the stop's cancel is an AbortError at once.
+  assertDeadlineAbort(stalls[0], { budgetMs: 10_000, reasonName: 'TimeoutError', helper: false });
+  assertNothingLeft({ helper: false });
+});
+
 test('#382 ⑤e wait-action: a refused long poll is a wait failure at once, its body is never read and its request is dropped', { timeout: 120_000 * WIN32_SCALE }, async (t) => {
   relayCalls.reset();
   const { events, loop, running, stalls } = await stalledWait(t, { answer: 'ignores', waitMs: 60_000, status: 503, pick: (url, index) => index === 0 });
@@ -788,3 +848,540 @@ async function startManagedRelay(t, gameDir, token) {
   }, 'the managed relay did not become healthy', 5_000 * WIN32_SCALE);
   return { child, lock };
 }
+
+// #392 — the stop path's follow-ups to #382.
+
+// The call ended without reading the body: the request was dropped by the call's own end (its AbortError), not by
+// its deadline, and the call cleared the deadline timer it armed with the site's budget.
+function assertDroppedAtEnd(stall, budgetMs) {
+  assert.equal(stall.bodyReadAt, null, 'the body was never read');
+  assert.ok(stall.abortedAt != null, 'the request was dropped when the call ended');
+  assert.equal(stall.abortedBy, null, 'by the call\'s end, not by its deadline');
+  assert.equal(stall.reason?.name, 'AbortError', `with the call's own AbortError (${stall.reason?.name})`);
+  assert.ok(stall.armed, 'the request\'s own call armed its named deadline timer');
+  assert.equal(stall.armed.delay, budgetMs, 'with the site\'s budget');
+  assert.equal(stall.armed.state, 'cleared', 'and cleared it when it ended');
+}
+
+// The startup's retry interval in ①'s test: a value no other timer of the loop has.
+const STARTUP_POLL_MS = 37;
+
+// #392 item 2: ① and ③ look for a stop once the headers are in, before they read the body (#382). A stop that comes
+// while the request is pending ends the operation with STOPPING as soon as the headers arrive. The probe budget is
+// a minute, so nothing but the stop can end the call within the bound.
+for (const site of ['① serverHealthy', '③ matchesStoreRelay']) {
+  test(`#392 ${site}: a stop while the request is pending ends the operation with STOPPING once the headers arrive, without reading the body`, { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+    relayCalls.reset();
+    const gameDir = tmpGame();
+    const probeMs = 60_000;
+    const health = site.startsWith('①');
+    let operation;
+    let loop;
+    let stalls;
+    if (health) {
+      loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+        port: 0, waitMs: 0, localHttpProbeMs: probeMs, serverStartMs: 120_000 * WIN32_SCALE, pollMs: STARTUP_POLL_MS,
+        scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+      } });
+      t.after(() => stopWithin(loop));
+      // The startup loop's first health probe (the only health request without the token).
+      stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/health' && !headers.has('x-session-token'),
+        { answer: 'ignores', stage: 'held' });
+      operation = loop.bootstrap({ ai: 1, stack: 100 });
+    } else {
+      // A managed loop resumes over the managed relay a previous loop left running; the capability read is its only
+      // health request with the session token.
+      const init = await initGame(gameDir);
+      writeLoopStateFixture(gameDir, init.sessionToken, { phase: 'bootstrap' });
+      await startManagedRelay(t, gameDir, init.sessionToken);
+      loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+        port: 0, waitMs: 40, localHttpProbeMs: probeMs, controlProtocolVersion: 1,
+        scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+      } });
+      t.after(() => stopWithin(loop));
+      stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/health' && headers.has('x-session-token'),
+        { answer: 'ignores', stage: 'held' });
+      operation = loop.resume();
+    }
+    operation.catch(() => {});
+    let outcome = null;
+    let stoppedAt = null;
+    let timers = null;
+    try {
+      await reached(stalls, `${site}'s request`);
+      stoppedAt = performance.now();
+      const stopping = loop.requestStop();
+      stopping.catch(() => {});
+      timers = loopTimers(t);
+      stalls[0].sendHeaders();
+      outcome = await settledWithin(operation, SLACK_MS);
+    } finally {
+      timers?.restore();
+      await unwind(loop, operation, stalls);
+    }
+    // ①'s STOPPING is thrown on, not taken for an unhealthy relay: the startup does not sleep to probe again.
+    if (health) assert.deepEqual(timers.armed.filter((timer) => timer.delay === STARTUP_POLL_MS), [], 'no startup retry after the headers');
+    assert.ok(!outcome.late, `the operation ended (${describe(outcome, stoppedAt)})`);
+    assert.equal(outcome.error?.code, 'STOPPING', describe(outcome, stoppedAt));
+    assert.equal(stalls.length, 1, 'no request of this kind after the stop');
+    assertDroppedAtEnd(stalls[0], probeMs);
+    assertNothingLeft();
+  });
+}
+
+// #392 item 2: a stop that comes while ① or ③ reads the body is seen once the body is in, before the answer is used.
+// Each body is an answer the call would otherwise act on: ① would take an unhealthy relay for one to probe again (the
+// startup's retry), ③ would take an incompatible relay for one to retire (it is adopted, then stopped). Neither
+// happens: no startup retry, and the relay a previous loop left running is neither stopped nor its lock retired.
+for (const site of ['① serverHealthy', '③ matchesStoreRelay']) {
+  test(`#392 ${site}: a stop while the body is read ends the operation with STOPPING once the body is in, before its answer is used`, { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+    relayCalls.reset();
+    const gameDir = tmpGame();
+    const probeMs = 60_000;
+    const health = site.startsWith('①');
+    let operation;
+    let loop;
+    let stalls;
+    let relay = null;
+    if (health) {
+      loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+        port: 0, waitMs: 0, localHttpProbeMs: probeMs, serverStartMs: 120_000 * WIN32_SCALE, pollMs: STARTUP_POLL_MS,
+        scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+      } });
+      t.after(() => stopWithin(loop));
+      stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/health' && !headers.has('x-session-token'),
+        { stage: 'body-held' });
+      operation = loop.bootstrap({ ai: 1, stack: 100 });
+    } else {
+      const init = await initGame(gameDir);
+      writeLoopStateFixture(gameDir, init.sessionToken, { phase: 'bootstrap' });
+      relay = await startManagedRelay(t, gameDir, init.sessionToken);
+      loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+        port: 0, waitMs: 40, localHttpProbeMs: probeMs, controlProtocolVersion: 1,
+        scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+      } });
+      t.after(() => stopWithin(loop));
+      stalls = stallRequests(t, ({ url, headers }) => url.pathname === '/api/health' && headers.has('x-session-token'),
+        { stage: 'body-held' });
+      operation = loop.resume();
+    }
+    operation.catch(() => {});
+    const lockPath = path.join(gameDir, 'lock.json');
+    const lockBefore = relay ? fs.readFileSync(lockPath) : null;
+    let outcome = null;
+    let stoppedAt = null;
+    let timers = null;
+    try {
+      await reached(stalls, `${site}'s body read`);
+      stoppedAt = performance.now();
+      const stopping = loop.requestStop();
+      stopping.catch(() => {});
+      timers = loopTimers(t);
+      stalls[0].sendBody('{"ok":false}');
+      outcome = await settledWithin(operation, SLACK_MS);
+    } finally {
+      timers?.restore();
+      await unwind(loop, operation, stalls);
+    }
+    assert.ok(!outcome.late, `the operation ended (${describe(outcome, stoppedAt)})`);
+    assert.equal(outcome.error?.code, 'STOPPING', describe(outcome, stoppedAt));
+    assert.equal(stalls.length, 1, 'no request of this kind after the stop');
+    if (health) {
+      assert.deepEqual(timers.armed.filter((timer) => timer.delay === STARTUP_POLL_MS), [], 'no startup retry after the body');
+    } else {
+      assert.doesNotThrow(() => process.kill(relay.child.pid, 0), 'the relay was not stopped');
+      assert.deepEqual(fs.readFileSync(lockPath), lockBefore, 'its lock was not retired');
+    }
+    assertNothingLeft();
+  });
+}
+
+// ② asks the relay with a fresh wrong token first and then with the real one; a stop-aware check looks for a stop once
+// each answer is in. A stop while either answer is read ends the check with STOPPING (not SERVER_AUTH_FAILED, though
+// the held answer is a refusal), and the real token is not sent after a stop during the first. The managed loop's
+// adoption of the relay a previous loop left running is such a check.
+for (const answer of ['wrong-token', 'real-token']) {
+  test(`#392 ② assertAuthenticatedServer: a stop while the ${answer} refusal is read ends the check with STOPPING`, { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+    relayCalls.reset();
+    const gameDir = tmpGame();
+    const init = await initGame(gameDir);
+    writeLoopStateFixture(gameDir, init.sessionToken, { phase: 'bootstrap' });
+    await startManagedRelay(t, gameDir, init.sessionToken);
+    const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+      port: 0, waitMs: 40, localHttpProbeMs: 60_000, controlProtocolVersion: 1,
+      scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+    } });
+    t.after(() => stopWithin(loop));
+    let stoppedAt = null;
+    let challenged = false;
+    let realTokenAfterStop = 0;
+    const isChallenge = ({ url }) => url.pathname === '/api/snapshot'
+      && (url.searchParams.get('token') ?? '').startsWith('SIDECAR_AUTH_CHALLENGE_');
+    const isRealTokenProbe = ({ url, headers }) => url.pathname === '/api/snapshot' && headers.get('x-loop-probe') === '1'
+      && url.searchParams.get('token') === init.sessionToken;
+    const stalls = stallRequests(t, (request) => {
+      if (isRealTokenProbe(request) && stoppedAt !== null) realTokenAfterStop += 1;
+      if (answer === 'wrong-token') return isChallenge(request);
+      if (isChallenge(request)) challenged = true;
+      // The real-token request that follows a challenge (②'s second request).
+      return challenged && isRealTokenProbe(request);
+    }, { stage: 'body-held', status: 401 });
+    const operation = loop.resume();
+    operation.catch(() => {});
+    let outcome = null;
+    try {
+      await reached(stalls, `②'s ${answer} refusal`);
+      stoppedAt = performance.now();
+      loop.requestStop().catch(() => {});
+      stalls[0].sendBody('{"ok":false,"code":"UNAUTHORIZED"}');
+      outcome = await settledWithin(operation, SLACK_MS);
+    } finally {
+      await unwind(loop, operation, stalls);
+    }
+    assert.ok(!outcome.late, `the operation ended (${describe(outcome, stoppedAt)})`);
+    assert.equal(outcome.error?.code, 'STOPPING', describe(outcome, stoppedAt));
+    assert.equal(stalls.length, 1, `no second ${answer} request`);
+    if (answer === 'wrong-token') assert.equal(realTokenAfterStop, 0, 'the real token was not sent after the stop');
+    assertNothingLeft();
+  });
+}
+
+// The wait's relay check, held at its last request: its real-token probe goes to the relay at once, and the
+// answer (read whole) reaches the loop only at `held.deliver()`. Nothing after that probe in the wait touches the
+// network before the long poll, so what the loop does once the answer is delivered is decided in this process.
+// Long polls are counted and passed through.
+function holdWaitCheck(t) {
+  const realFetch = globalThis.fetch;
+  const check = { held: null, polls: [] };
+  let closing = false;
+  globalThis.fetch = (url, init = {}) => {
+    relayCalls.claim();
+    const target = new URL(String(url));
+    if (target.pathname === '/api/wait-action') {
+      check.polls.push({ at: performance.now(), timeoutMs: target.searchParams.get('timeoutMs') });
+      return realFetch(url, init);
+    }
+    const tokenProbe = target.pathname === '/api/snapshot' && new Headers(init.headers).get('x-loop-probe') === '1'
+      && !(target.searchParams.get('token') ?? '').startsWith('SIDECAR_AUTH_CHALLENGE_');
+    if (!tokenProbe || check.held || closing) return realFetch(url, init);
+    let deliver;
+    let fail;
+    const pending = new Promise((resolve, reject) => { deliver = resolve; fail = reject; });
+    const answered = realFetch(url, { ...init, signal: undefined })
+      .then(async (real) => ({ status: real.status, text: await real.text() }));
+    answered.catch(() => {});
+    check.held = {
+      at: performance.now(),
+      answered,
+      deliver: () => answered.then(({ status, text }) => deliver(new Response(text, { status, headers: { 'content-type': 'application/json' } })), fail),
+      release: () => fail(new TypeError('released by the test')),
+    };
+    return pending;
+  };
+  check.close = () => { closing = true; check.held?.release(); };
+  t.after(() => { check.close(); globalThis.fetch = realFetch; });
+  return check;
+}
+
+// #392 item 1: before its long poll, the wait checks the relay (identity, listener, the two token probes). A stop
+// that came during that check is seen before the poll is sent, and the wait ends as a stopped long poll does (⑤c):
+// no long poll, no wait error, and the run ends without an error. A pause that came then is seen there too (as
+// before): no long poll, only the pause's own drain (a zero timeout), and the pause completes. The control: with
+// neither, the long poll follows the check.
+for (const control of ['stop', 'pause', null]) {
+  const name = control === 'stop'
+    ? 'a stop during the wait\'s relay check sends no long poll, and the run stops as before'
+    : control === 'pause'
+      ? 'a pause during the wait\'s relay check sends no long poll, only its drain, and the pause completes as before'
+      : 'the control: with no stop or pause, the long poll follows the wait\'s relay check';
+  const stop = control === 'stop';
+  test(`#392 wait-action: ${name}`, { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+    relayCalls.reset();
+    const gameDir = tmpGame();
+    const { events, log } = eventLog();
+    const loop = createGameLoop({ gameDir, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {
+      port: 0, waitMs: 60_000, opponentRuntime: 'policy', controlProtocolVersion: 1, localHttpProbeMs: 60_000, log,
+    } });
+    t.after(() => stopWithin(loop));
+    await loop.bootstrap({ ai: 1, stack: 5_000, opponentRuntime: 'policy' });
+    const check = holdWaitCheck(t);
+    relayCalls.reset();
+    const running = loop.run();
+    running.catch(() => {});
+    let ran = null;
+    let paused = null;
+    let deliveredAt = null;
+    let pollsAtHold = null;
+    try {
+      await waitFor(() => check.held, 'the wait never checked the relay', REACH_MS);
+      pollsAtHold = check.polls.length;
+      await check.held.answered;
+      if (stop) loop.requestStop().catch(() => {});
+      const pausing = control === 'pause' ? loop.pause() : null;
+      pausing?.catch(() => {});
+      deliveredAt = performance.now();
+      await check.held.deliver();
+      if (stop) ran = await settledWithin(running, SLACK_MS);
+      else if (pausing) paused = await settledWithin(pausing, SLACK_MS);
+      else await waitFor(() => check.polls.length > 0, 'the long poll did not follow the check', SLACK_MS);
+    } finally {
+      await unwind(loop, running, check);
+    }
+    assert.equal(pollsAtHold, 0, 'the held check came before the first long poll');
+    if (stop) {
+      assert.ok(!ran.late, `the run ended (${describe(ran, deliveredAt)})`);
+      assert.equal(ran.error, undefined, describe(ran, deliveredAt));
+      assert.equal(check.polls.length, 0, 'no long poll was sent after the stop');
+      assert.equal(waitErrors(events).length, 0, 'a stop is not a wait error');
+    } else if (control === 'pause') {
+      assert.ok(!paused.late, `the pause completed (${describe(paused, deliveredAt)})`);
+      assert.deepEqual(paused.value, { state: 'paused' }, describe(paused, deliveredAt));
+      // The pause drains the decision it found pending (a zero timeout) before it completes; no long poll was sent.
+      const timeouts = check.polls.map((poll) => poll.timeoutMs);
+      assert.ok(timeouts.length >= 1 && timeouts.every((timeout) => timeout === '0'), `only the pause's drain (${JSON.stringify(timeouts)})`);
+      assert.equal(waitErrors(events).length, 0, 'a pause is not a wait error');
+    } else {
+      assert.ok(check.polls[0].at >= deliveredAt, 'the long poll followed the delivered check');
+    }
+    assertNothingLeft();
+  });
+}
+
+// Timers the loop's own code arms (seen by the stack that armed them) while the test watches: a timer that is
+// neither cleared nor fired when the operation ends holds the process for the rest of its delay.
+function loopTimers(t) {
+  const outerSetTimeout = globalThis.setTimeout;
+  const outerClearTimeout = globalThis.clearTimeout;
+  const armed = [];
+  const byHandle = new Map();
+  globalThis.setTimeout = function setTimeout(callback, delay, ...rest) {
+    // A stack frame names the module by path or, for ESM, by file URL (forward slashes on Windows too).
+    if (!/[\\/]tools[\\/]game-loop\.js/.test(String(new Error().stack))) return outerSetTimeout(callback, delay, ...rest);
+    const timer = { delay, state: 'started' };
+    const handle = outerSetTimeout((...args) => { timer.state = 'fired'; return callback(...args); }, delay, ...rest);
+    armed.push(timer);
+    byHandle.set(handle, timer);
+    return handle;
+  };
+  globalThis.clearTimeout = function clearTimeout(handle) {
+    const timer = byHandle.get(handle);
+    if (timer?.state === 'started') timer.state = 'cleared';
+    return outerClearTimeout(handle);
+  };
+  const restore = () => { globalThis.setTimeout = outerSetTimeout; globalThis.clearTimeout = outerClearTimeout; };
+  t.after(restore);
+  return { armed, pending: () => armed.filter((timer) => timer.state === 'started'), restore };
+}
+
+// #392 item 3: the stop waits up to 1 s for its relay child to exit after SIGTERM. Once the child has exited, the
+// stop holds no timer for the rest of that second.
+test('#392 stop: once the relay child has exited, the stop holds none of its exit-wait timers', { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+    port: 0, waitMs: 0, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+  } });
+  t.after(() => stopWithin(loop));
+  await loop.bootstrap({ ai: 1, stack: 100 });
+  const timers = loopTimers(t);
+  const stopped = await settledWithin(loop.requestStop(), UNWIND_MS);
+  const left = timers.pending();
+  timers.restore();
+  assert.ok(!stopped.late && !stopped.error, `the stop completed (${describe(stopped, 0)})`);
+  // One wait, ended by the child's exit on SIGTERM: no second ran out, so nothing was KILLed.
+  assert.deepEqual(timers.armed.filter((timer) => timer.delay === 1_000).map((timer) => timer.state), ['cleared'],
+    'the stop waited for the relay child to exit after SIGTERM, and it did');
+  assert.deepEqual(left, [], 'every timer the stop armed was cleared or fired by the time it ended');
+});
+
+// #392 item 3: a relay child that does not end on SIGTERM is KILLed once that second is over, and the stop waits up to
+// 1 s more for its exit. Once it has exited, that wait holds no timer either. The child ignores SIGTERM through a
+// module it imports first (NODE_OPTIONS, set only while the loop spawns it). On Windows SIGTERM already terminates.
+test('#392 stop: the KILL of a relay child that ignores SIGTERM holds no timer once the child has exited', {
+  timeout: 120_000 * WIN32_SCALE, skip: process.platform === 'win32' && 'a Windows child ends on SIGTERM',
+}, async (t) => {
+  const gameDir = tmpGame();
+  const preload = path.join(createOwnedTempDir('holdem-392-sigterm'), 'ignore-sigterm.mjs');
+  fs.writeFileSync(preload, "process.on('SIGTERM', () => {});\n");
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+    port: 0, waitMs: 0, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+  } });
+  t.after(() => stopWithin(loop));
+  const before = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `${before ? `${before} ` : ''}--import=${pathToFileURL(preload).href}`;
+  try {
+    await loop.bootstrap({ ai: 1, stack: 100 });
+  } finally {
+    if (before === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = before;
+  }
+  const timers = loopTimers(t);
+  const stopped = await settledWithin(loop.requestStop(), UNWIND_MS);
+  const left = timers.pending();
+  timers.restore();
+  assert.ok(!stopped.late && !stopped.error, `the stop completed (${describe(stopped, 0)})`);
+  const waits = timers.armed.filter((timer) => timer.delay === 1_000);
+  assert.deepEqual(waits.map((timer) => timer.state), ['fired', 'cleared'],
+    'the SIGTERM wait ran out (the child ignored it), and the wait after SIGKILL ended with the child\'s exit');
+  assert.deepEqual(left, [], 'every timer the stop armed was cleared or fired by the time it ended');
+});
+
+// #392 item 3: a stop bound to the finalization deadline (the publish recovery's) waits after each signal only for
+// what is left of that deadline, and once it is spent it sends no SIGKILL: the recovery fails on the deadline. The
+// relay child is the loop's own and ignores SIGTERM; the finalization's first publication fails as an unreachable
+// relay would, and the relay then answers its health check unhealthy, so the recovery stops it. When that stop sends
+// SIGTERM, the deadline is moved to leave `leftMs`. With `expireWithWait`, the deadline is spent once the wait after
+// SIGTERM has fired (a timer may fire a fraction of a millisecond before the clock it was armed by says it is due).
+async function boundStop(t, { leftMs, expireWithWait }) {
+  const gameDir = tmpGame();
+  const init = await seedFinishedGame(gameDir);
+  const dir = createOwnedTempDir('holdem-392-bound-stop');
+  const preload = path.join(dir, 'ignore-sigterm.mjs');
+  fs.writeFileSync(preload, "process.on('SIGTERM', () => {});\n");
+  const failedOnce = path.join(dir, 'failed-once');
+  const shim = path.join(dir, 'publish-shim.cjs');
+  fs.writeFileSync(shim, [
+    "const fs = require('node:fs');",
+    "const { spawnSync } = require('node:child_process');",
+    `if (!fs.existsSync(${JSON.stringify(failedOnce)})) {`,
+    `  fs.writeFileSync(${JSON.stringify(failedOnce)}, '');`,
+    "  process.stdout.write(JSON.stringify({ ok: false, code: 'PUBLISH_FAILED', message: 'relay unreachable' }) + '\\n');",
+    '  process.exitCode = 1;',
+    '} else {',
+    `  const run = spawnSync(process.execPath, [${JSON.stringify(path.join(ROOT, 'tools/publish.js'))}, ...process.argv.slice(2)], { stdio: 'inherit' });`,
+    '  process.exitCode = run.status ?? 1;',
+    '}',
+    '',
+  ].join('\n'));
+  let offsetNs = 0n;
+  let deadlineNs = null;
+  let relayPid = null;
+  let relayChild = null;
+  let publishes = 0;
+  let healthChecked = false;
+  let timers = null;
+  let termAt = null;
+  let killAt = null;
+  let killedAtNs = null;
+  const clockNs = () => process.hrtime.bigint() + offsetNs;
+  const monotonicNs = () => {
+    // From the KILL until the wait after it is armed, the clock stands still: what is left then is known exactly.
+    if (killAt !== null && timers.armed.length === killAt) return killedAtNs;
+    const at = clockNs();
+    if (expireWithWait && termAt !== null && timers.armed[termAt]?.state === 'fired' && at < deadlineNs) return deadlineNs;
+    return at;
+  };
+  const signals = [];
+  const realKill = ChildProcess.prototype.kill;
+  ChildProcess.prototype.kill = function kill(signal) {
+    if (relayPid !== null && this.pid === relayPid) {
+      relayChild = this;
+      if (signal === 'SIGTERM' && termAt === null && timers) {
+        offsetNs += deadlineNs - BigInt(leftMs) * 1_000_000n - clockNs();
+        termAt = timers.armed.length;
+      }
+      if (signal === 'SIGKILL' && killAt === null && timers) {
+        killedAtNs = clockNs();
+        killAt = timers.armed.length;
+      }
+      signals.push({ signal, pastDeadline: monotonicNs() >= deadlineNs });
+    }
+    return realKill.call(this, signal);
+  };
+  t.after(() => { ChildProcess.prototype.kill = realKill; });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (url, options = {}) => {
+    relayCalls.claim();
+    if (publishes > 0 && new URL(String(url)).pathname === '/api/health') {
+      return Promise.resolve(new Response('{"ok":false}', { status: 503, headers: { 'content-type': 'application/json' } }));
+    }
+    return realFetch(url, options);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+  const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
+    upper: makeCoachAdapter(),
+    loopOpts: {
+      publishCliPath: shim,
+      monotonicNs,
+      onFinalizationDeadline: ({ deadlineNs: at }) => { deadlineNs = at; },
+      onPublishInvoke: () => { publishes += 1; },
+      d9Checkpoint(name) {
+        if (name !== 'after-health' || healthChecked || publishes === 0) return;
+        healthChecked = true;
+        timers = loopTimers(t);
+      },
+    },
+  });
+  const before = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `${before ? `${before} ` : ''}--import=${pathToFileURL(preload).href}`;
+  try {
+    await loop.resume();
+  } finally {
+    if (before === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = before;
+  }
+  relayPid = loop.serverPid;
+  // The fixture's own stop ends the relay; this is for a run that left it, through the handle (never a bare pid).
+  t.after(async () => { if (relayChild) await terminateIfAlive(relayChild).catch(() => {}); });
+  assert.ok(Number.isInteger(relayPid), 'the loop started its own relay');
+  const ran = await settledWithin(loop.run(), UNWIND_MS);
+  timers?.restore();
+  assert.ok(!ran.late, 'the run ended');
+  assert.ok(healthChecked, 'the recovery checked the relay\'s health after the failed publication');
+  t.diagnostic(JSON.stringify({ error: ran.error?.code, signals, termAt, killAt, timers: timers?.armed }));
+  const leftAtKillMs = killedAtNs === null ? null : Math.ceil(Number(deadlineNs - killedAtNs) / 1e6);
+  return { gameDir, ran, signals, timers, termAt, killAt, leftAtKillMs, relayChild };
+}
+
+test('#392 stop: a stop bound to the finalization deadline waits only what is left of it, and sends no SIGKILL past it', {
+  timeout: 120_000 * WIN32_SCALE, skip: process.platform === 'win32' && 'a Windows child ends on SIGTERM',
+}, async (t) => {
+  const LEFT_MS = 400;
+  const { gameDir, ran, signals, timers, termAt, relayChild } = await boundStop(t, { leftMs: LEFT_MS, expireWithWait: true });
+  // The bound stop: SIGTERM while time was left, then a wait for at most what was left, which ran out.
+  assert.deepEqual(signals[0], { signal: 'SIGTERM', pastDeadline: false }, 'the bound stop sent SIGTERM before the deadline');
+  const wait = timers.armed[termAt];
+  assert.ok(wait && wait.delay > 0 && wait.delay <= LEFT_MS && wait.state === 'fired',
+    `the wait after SIGTERM was bounded by what was left (${JSON.stringify(timers.armed)})`);
+  // Nothing past the deadline: the run fails on it and the child that ignored SIGTERM is left alive.
+  assert.equal(signals.length, 1, 'no signal reached the child past the deadline');
+  assert.equal(ran.error?.code, 'FINALIZATION_ABORTED', 'the run ended on the finalization');
+  assert.equal(readJson(path.join(gameDir, 'loop-state.json')).finalization.cutoff.reason, 'deadline_exceeded',
+    'the finalization ended on its deadline');
+  assert.ok(relayChild.exitCode === null && relayChild.signalCode === null, 'the child that ignored SIGTERM was not KILLed');
+});
+
+// With more than a second left at SIGTERM and less than two, the wait after SIGTERM is its whole second, the KILL goes
+// out before the deadline, and the wait after it is bounded by what is then left (under a second).
+test('#392 stop: a stop bound to the finalization deadline KILLs with time left, and waits after the KILL only what is left', {
+  timeout: 120_000 * WIN32_SCALE, skip: process.platform === 'win32' && 'a Windows child ends on SIGTERM',
+}, async (t) => {
+  const LEFT_MS = 1_800;
+  const { signals, timers, termAt, killAt, leftAtKillMs } = await boundStop(t, { leftMs: LEFT_MS, expireWithWait: false });
+  assert.deepEqual(signals.slice(0, 2), [{ signal: 'SIGTERM', pastDeadline: false }, { signal: 'SIGKILL', pastDeadline: false }],
+    'SIGTERM, then SIGKILL, both before the deadline');
+  assert.deepEqual(timers.armed[termAt], { delay: 1_000, state: 'fired' }, 'the wait after SIGTERM was its whole second');
+  assert.ok(leftAtKillMs > 0 && leftAtKillMs < 1_000, `less than a second was left at the KILL (${leftAtKillMs} ms)`);
+  assert.deepEqual(timers.armed[killAt], { delay: leftAtKillMs, state: 'cleared' },
+    `the wait after SIGKILL was what was left, and the exit ended it (${JSON.stringify(timers.armed)})`);
+});
+
+// #392 item 3: a relay child whose start time cannot be read just after its spawn is KILLed at once, and the loop waits
+// up to 500 ms for its exit. Once it has exited, that wait holds no timer either.
+test('#392 stop: the KILL of a relay child with no readable start time holds no timer once the child has exited', { timeout: 120_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+    // Only the loop's own start time (its lifetime lock) is readable: the relay child's is not.
+    port: 0, waitMs: 0, processStartTime: (pid) => (pid === process.pid ? processStartTime(pid) : null),
+    scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+  } });
+  t.after(() => stopWithin(loop));
+  const timers = loopTimers(t);
+  const booting = await settledWithin(loop.bootstrap({ ai: 1, stack: 100 }), UNWIND_MS);
+  const left = timers.pending();
+  timers.restore();
+  assert.ok(!booting.late, 'the bootstrap ended');
+  assert.equal(booting.error?.code, 'SERVER_IDENTITY_UNAVAILABLE', describe(booting, 0));
+  assert.equal(booting.error.site, 'spawn-start-time');
+  assert.ok(timers.armed.some((timer) => timer.delay === 500), 'the KILL waited for the child to exit');
+  assert.deepEqual(left, [], 'every timer the bootstrap and its cleanup armed was cleared or fired by the time it ended');
+});
