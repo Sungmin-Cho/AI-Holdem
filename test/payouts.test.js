@@ -120,7 +120,9 @@ test('busts are placed from their starting stacks; a player without a stack in c
   ]);
   assert.deepEqual(placeBusts({ busted: [p('a', 0)], survivors: [p('b', 5), p('c', 5)] }), [{ playerId: 'a', place: 3, placeTo: 3, startStack: 0 }]);
   for (const [busted, survivors] of [[[p('a', Number.NaN)], []], [[p('a', 1.5)], []], [[p('a', '300')], []], [[p('a', -1)], []],
-    [[{ startStack: 5 }], []], [[null], []], [[], [p('b', Number.NaN)]], [[], [p(7, 5)]]]) {
+    [[{ startStack: 5 }], []], [[null], []], [[], [p('b', Number.NaN)]], [[], [p(7, 5)]],
+    // Each argument is a list on its own, and a starting stack is a safe chip count.
+    ['', [p('b', 5)]], [[p('a', 5)], ''], [[p('a', 2 ** 53)], [p('b', 5)]]]) {
     assert.throws(() => placeBusts({ busted, survivors }), invalid, JSON.stringify([busted, survivors]));
   }
 });

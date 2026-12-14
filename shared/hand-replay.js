@@ -75,7 +75,7 @@ export function anteLedgerHolds(hand, antes) {
   const chips = (value) => Number.isSafeInteger(value) && value >= 0;
   const start = hand.startStacks ?? {};
   const seats = Object.keys(start);
-  if (!Array.isArray(hand.actions) || !Array.isArray(hand.pots) || !Array.isArray(hand.allIn)
+  if (!Array.isArray(hand.actions) || !Array.isArray(hand.pots) || !Array.isArray(hand.allIn) || !Array.isArray(hand.folded)
     || !seats.every((playerId) => chips(start[playerId]))) return false;
   const spent = Object.fromEntries(seats.map((playerId) => [playerId, 0]));
   const contrib = { ...spent };
@@ -104,6 +104,8 @@ export function anteLedgerHolds(hand, antes) {
       bets = {};
     }
     if (action.action === 'call' || action.action === 'raise') {
+      // A raise is to a chip count; nothing is read from a value that only coerces to one.
+      if (!chips(action.amount)) return false;
       const before = bets[action.playerId] ?? 0;
       const added = action.action === 'call' ? action.amount : action.amount - before;
       if (!pay(action.playerId, added, true)) return false;
@@ -116,25 +118,45 @@ export function anteLedgerHolds(hand, antes) {
     return false;
   }
   if (!uncalledReturnsMatch(hand.uncalledReturns, contrib)) return false;
-  let funded = 0;
-  // A pot's amount is its winners' chip shares added up, so it is a chip count too.
-  for (const pot of hand.pots) {
-    if (!Array.isArray(pot?.winners)) return false;
-    funded += pot.amount;
+  // The pots are the engine's (engine/sidepots.js buildPots, then addDeadMoney): each level
+  // of the live chips left after the return, open to the seats still in that put in that
+  // much (a level with the same seats joins the pot before it), the ante added to the
+  // first. Together they are every chip paid less the return.
+  const folded = new Set(hand.folded);
+  const left = Object.fromEntries(seats.map((playerId) => [playerId, contrib[playerId] - (hand.uncalledReturns?.[playerId] ?? 0)]));
+  const expected = [];
+  let previous = 0;
+  for (const level of [...new Set(Object.values(left).filter((chipsLeft) => chipsLeft > 0))].sort((a, b) => a - b)) {
+    let amount = 0;
+    const eligible = [];
+    for (const playerId of seats) {
+      amount += Math.max(0, Math.min(left[playerId], level) - previous);
+      if (left[playerId] >= level && !folded.has(playerId)) eligible.push(playerId);
+    }
+    // A higher level is open to a subset of the seats of the one below, so the two are
+    // the same seats when every seat of the lower one is in the higher one.
+    const last = expected.at(-1);
+    if (last && last.eligible.every((playerId) => eligible.includes(playerId))) last.amount += amount;
+    else expected.push({ amount, eligible });
+    previous = level;
+  }
+  if (expected.length > 0) expected[0].amount += antes.reduce((total, row) => total + row.amount, 0);
+  // Each recorded pot is that pot, shared out whole to seats it was open to.
+  if (hand.pots.length !== expected.length) return false;
+  for (const [index, pot] of hand.pots.entries()) {
+    const want = expected[index];
+    if (pot?.amount !== want.amount || !Array.isArray(pot.eligible) || !Array.isArray(pot.winners)
+      || pot.eligible.length !== want.eligible.length || want.eligible.some((playerId) => !pot.eligible.includes(playerId))) return false;
     let shared = 0;
     for (const winner of pot.winners) {
-      if (!Object.hasOwn(won, winner?.playerId) || !chips(winner.share)) return false;
+      if (!want.eligible.includes(winner?.playerId) || !chips(winner.share)) return false;
       won[winner.playerId] += winner.share;
       shared += winner.share;
     }
     if (shared !== pot.amount) return false;
   }
-  for (const amount of Object.values(hand.uncalledReturns ?? {})) {
-    if (!chips(amount)) return false;
-    funded += amount;
-  }
   const end = hand.endStacks ?? {};
-  return Number.isSafeInteger(paid) && paid === funded
+  return Number.isSafeInteger(paid)
     && seats.every((playerId) => end[playerId] === start[playerId] - spent[playerId] + (hand.uncalledReturns?.[playerId] ?? 0) + won[playerId]);
 }
 

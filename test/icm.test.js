@@ -46,6 +46,14 @@ test('three players match the hand calculation for 50/30/20 stacks and prizes', 
   close(icmEquities([50, 30, 20], [50, 30, 20]), [25 + 375 / 28, 32.75, 10 + 132 / 7]);
 });
 
+test('the ICM oracle table of the solver epic (P0) holds as written', () => {
+  // Stacks, prizes and equities as the P0 report fixed them for this module.
+  close(icmEquities([70, 30], [65, 35]), [56, 44]);
+  close(icmEquities([50, 30, 20], [50, 30, 20]), [1075 / 28, 131 / 4, 202 / 7]);
+  close(icmEquities([25, 25, 25, 25], [50, 30, 20, 0]), [25, 25, 25, 25]);
+  close(icmEquities([60, 25, 15], [100, 0, 0]), [60, 25, 15]);
+});
+
 test('equal stacks split the prize pool equally', () => {
   for (let n = 2; n <= 9; n += 1) {
     const prizes = [5000, 3000, 2000];
@@ -129,6 +137,8 @@ test('invalid input is refused with ICM_INVALID', () => {
     [null, [100]], [[100, 200], null], [[Number.MAX_SAFE_INTEGER + 1, 1], [100]],
     [[Number.MAX_SAFE_INTEGER, 1], [100]], [[100, 200], [Number.MAX_SAFE_INTEGER, 1]],
     [[1, 1], [Number.MIN_VALUE, Number.MIN_VALUE]], [[100, 200], [0.5]],
+    // The first seat's stack is checked as the others are.
+    [[-1, 100], [100]], [['100', 100], [100]],
     // A later prize is checked as the first one is.
     [[1, 1], [1, -1]], [[1, 1], [1, 0.5]],
     // Holes in a sparse list are refused, not carried into the result.

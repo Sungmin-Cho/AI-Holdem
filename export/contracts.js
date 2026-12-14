@@ -19,6 +19,12 @@ function isPlainObject(value) {
 // Hands of other rules are exported as before.
 function anteHandMismatch(hand) {
   const start = Object.fromEntries(hand.seats.map((seat) => [seat.playerId, seat.stack]));
+  // The seat list and the starting stacks the ledger reads are one record of the same
+  // chips: the same seats, the same stacks.
+  const stacks = isPlainObject(hand.startStacks) ? hand.startStacks : {};
+  if (Object.keys(stacks).length !== hand.seats.length || hand.seats.some((seat) => stacks[seat.playerId] !== seat.stack)) {
+    return 'seats and starting stacks do not agree';
+  }
   // At most one row (the big blind's), and the two blind rows are the seats the button
   // names among the seats dealt in, each posting the level's blind or its whole stack.
   if (hand.antes.length > 1) return 'more than one ante row';
