@@ -719,6 +719,15 @@ export function assertNewGameRules({
   const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
   // The mode's options as engine/cli.js init checks them (no mode is a tournament), so a
   // direct caller is refused here too, before a forced start stops anything.
+  // The values a direct caller passes are the ones the launcher serializes, so their
+  // types are checked here as engine/cli.js init would read the flags.
+  if (mode !== undefined && mode !== 'tournament' && mode !== 'cash-training') refuse('mode', '--mode는 tournament 또는 cash-training이어야 합니다.');
+  if (ante !== undefined && ante !== 'off' && ante !== 'bb') refuse('ante', '--ante는 off 또는 bb입니다.');
+  if (payouts !== undefined && typeof payouts !== 'string' && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every(Number.isSafeInteger))) {
+    refuse('payouts', '--payouts는 프리셋 id 또는 만분율 정수 목록입니다.');
+  }
+  if (stack !== undefined && !(Number.isSafeInteger(stack) && stack >= 1)) refuse('stack', '--stack은 1 이상 정수입니다.');
+  if (stackBb !== undefined && !(Number.isSafeInteger(stackBb) && stackBb >= 1)) refuse('stack', '--stack-bb는 1 이상 정수입니다.');
   const cash = mode === 'cash-training';
   if (!cash && (stackBb !== undefined || hands !== undefined)) refuse('mode', '--stack-bb와 --hands는 cash-training에서만 쓸 수 있습니다.');
   if (cash && (levelEvery !== undefined || levelMinutes !== undefined)) refuse('mode', 'cash-training은 --level-every와 --level-minutes를 쓰지 않습니다.');
@@ -10194,6 +10203,33 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   };
 }
 
+// What the command line's new game hands to bootstrap (issue 406: exported so the
+// forwarding of every option is checked without starting a table).
+export function standaloneBootstrapArgs(args, preparedInitialization = null) {
+  return {
+    ai: args.ai,
+    stack: args.stack,
+    levelEvery: args.levelEvery,
+    levelMinutes: args.levelMinutes,
+    blinds: args.blinds,
+    mode: args.mode,
+    stackBb: args.stackBb,
+    hands: args.hands,
+    force: args.force,
+    practiceFocusFile: args.practiceFocusFile,
+    preinitialized: preparedInitialization,
+    skipLock: args.storeDir !== undefined,
+    opponentRuntime: args.opponentRuntime,
+    showdownPolicy: args.showdownPolicy,
+    replayReveal: args.replayReveal,
+    hints: args.hints,
+    dealBias: args.dealBias,
+    ante: args.ante,
+    anteBbPercent: args.anteBbPercent,
+    payouts: args.payouts,
+  };
+}
+
 export async function initializePreparedSession(gameDir, args) {
   if (args.hints !== undefined) {
     await new Promise((resolve,reject)=>execFile(process.execPath,[ENGINE_CLI,'capabilities'],childSpawnOptions({encoding:'utf8',timeout:5000,maxBuffer:4096}),(error,stdout)=>{
@@ -10424,28 +10460,7 @@ async function main() {
     });
     let resumed;
     if (args.resume) {resumed = await loop.resume({ skipLock: args.storeDir !== undefined });if(resumed?.code==='GAME_ENDED')fs.writeSync(1,JSON.stringify(resumed)+'\n');}
-    else await loop.bootstrap({
-      ai: args.ai,
-      stack: args.stack,
-      levelEvery: args.levelEvery,
-      levelMinutes: args.levelMinutes,
-      blinds: args.blinds,
-      mode: args.mode,
-      stackBb: args.stackBb,
-      hands: args.hands,
-      force: args.force,
-      practiceFocusFile: args.practiceFocusFile,
-      preinitialized: preparedInitialization,
-      skipLock: args.storeDir !== undefined,
-      opponentRuntime: args.opponentRuntime,
-      showdownPolicy: args.showdownPolicy,
-      replayReveal: args.replayReveal,
-      hints: args.hints,
-      dealBias: args.dealBias,
-      ante: args.ante,
-      anteBbPercent: args.anteBbPercent,
-      payouts: args.payouts,
-    });
+    else await loop.bootstrap(standaloneBootstrapArgs(args, preparedInitialization));
     if (resumed?.code!=='GAME_ENDED') await loop.run();
   } catch (error) {
     // 정상 SIGTERM 처리 중의 STOPPING은 실패가 아니다. 다른 runtime/cleanup

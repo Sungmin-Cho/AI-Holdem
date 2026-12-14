@@ -8,6 +8,8 @@ import { replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
 import { validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
 import { validateEventsAgainstEngine, validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
+import { createProjector } from '../server/public/replay-perspective.js';
+import { prepare } from './helpers/replay-p3-fixtures.js';
 import { replayDecisionSnapshot } from '../server/public/replay-facts.js';
 import { buildHandResult, captureHandPrior } from '../server/public/hand-result.js';
 import { decisionAid } from '../server/public/decision-aid.js';
@@ -15,7 +17,7 @@ import { chipFacts, winnablePotAfterCall } from '../shared/decision-facts.js';
 import { normalizeHand } from '../export/hand-normalizer.js';
 import { renderPokerStars } from '../export/pokerstars.js';
 import { validateCanonicalHand } from '../export/contracts.js';
-import { replayDecisionRows } from '../training/solver/from-replay.js';
+import { replayChips, replayDecisionRows } from '../training/solver/from-replay.js';
 import { formatReferenceReason, tournamentScopeReason, V2_REFERENCE_SOURCE, V3_REFERENCE_SOURCE } from '../shared/reference.js';
 import { projectHint } from '../shared/hint-contract.js';
 import { buildPreActionHint } from '../training/pre-action-hint.js';
@@ -329,6 +331,71 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   assert.deepEqual(validateCanonicalHand(normalizeHand(walk([5000, 5000, 5000, 80]))), { exportStatus: 'ok' });
 });
 
+test('R12: every shared reader binds the ante row to the big blind and what its blind left', () => {
+  // p3 posts the big blind: 50 from 5000 leaves 4950, from 80 leaves 30, from 50 leaves 0.
+  const full = walk([5000, 5000, 5000, 5000]);
+  const short = walk([5000, 5000, 5000, 80]);
+  const blindAllIn = walk([5000, 5000, 5000, 50]);
+  assert.deepEqual(rulesOfRecord(short).antes, [{ playerId: 'p3', amount: 30, allIn: true }]);
+  assert.deepEqual(rulesOfRecord(blindAllIn).antes, []);
+  const cases = [
+    ['the small blind pays it', full, (r) => { r.antes[0].playerId = 'p2'; }],
+    ['more than the blind left', short, (r) => { r.antes[0].amount = 31; r.antes[0].allIn = false; }],
+    ['all-in when chips are left', full, (r) => { r.antes[0].allIn = true; }],
+    ['not all-in when it took the rest', short, (r) => { r.antes[0].allIn = false; }],
+    ['no row while chips were left', full, (r) => { r.antes = []; }],
+    ['a row after the blind took everything', blindAllIn, (r) => { r.antes = [{ playerId: 'p3', amount: 1, allIn: true }]; }],
+    ['a hole for the row', full, (r) => { delete r.antes[0]; }],
+    ['the big blind post gone', full, (r) => { r.posts.pop(); }],
+    ['no starting stack for the big blind', full, (r) => { delete r.startStacks.p3; }],
+  ];
+  for (const [label, base, damage] of cases) {
+    const bad = structuredClone(base);
+    damage(bad);
+    assert.throws(() => rulesOfRecord(bad), { code: 'REPLAY_RECORD_INVALID' }, label);
+    assert.throws(() => replayRecord(bad, { reveal: 'all' }), { code: 'REPLAY_RECORD_INVALID' }, label);
+    assert.throws(() => validatePrivateRecord(bad, label), { code: 'PRIVATE_LITERAL_INVALID' }, label);
+    assert.throws(() => redactRecord(bad, 'user'), undefined, label);
+  }
+  for (const good of [full, short, blindAllIn]) {
+    validatePrivateRecord(good, 'good');
+    assert.deepEqual(redactRecord(good, 'user').antes, rulesOfRecord(good).antes);
+  }
+
+  // The relay compares a posting's ante rows by their fields, not their key order.
+  const opened = start4([5000, 5000, 5000, 5000]);
+  const events = structuredClone(opened.events.filter((event) => event.visibility === 'public'));
+  const posted = events.find((event) => event.type === 'blinds_posted');
+  posted.antes = [{ allIn: false, amount: 50, playerId: 'p3' }];
+  validateEventsAgainstEngine(events, opened.state);
+
+  // The solver lab's chip mirror has no dead money: it replays only records of the
+  // earlier rules, and none with ante rows.
+  const plain = passive(start4([5000, 5000, 5000, 5000], { ante: null }).state).lastHand;
+  const replay = replayRecord(plain, { reveal: 'all' });
+  const prefix = { blinds: replay.blinds, startStacks: replay.startStacks, posts: replay.posts, positions: replay.positions, actions: replay.actions, board: replay.board };
+  assert.ok(replayChips(prefix));
+  assert.equal(replayChips({ ...prefix, rulesVersion: 3 }), null);
+  assert.equal(replayChips({ ...prefix, rulesVersion: 4 }), null);
+  assert.equal(replayChips({ ...prefix, antes: [{ playerId: 'p3', amount: 50, allIn: false }] }), null);
+});
+
+test('R13: the LLM turn summary and both replay perspectives name the ante actually paid', () => {
+  // p3's 80 chips: the 50 blind, then a 30-chip ante (all in).
+  for (const [stacks, paid] of [[[5000, 5000, 5000, 5000], 50], [[5000, 5000, 5000, 80], 30]]) {
+    const summary = turnSummary(start4(stacks).state, 'user');
+    assert.ok(summary.includes(`블라인드 25/50 앤티 ${paid} |`), summary);
+    const prepared = prepare(walk(stacks), { reveal: 'all', names: { user: '나' } });
+    const deal = prepared.model.steps.find((step) => step.kind === 'deal');
+    for (const perspective of ['own', 'full']) {
+      const frame = createProjector({ ...prepared, perspective, viewer: 'user', name: (playerId) => playerId })
+        .at(deal.index, { amount: (value) => `${value}칩`, short: (value) => `${value}` });
+      assert.ok(frame.details.some((row) => row.text === `p3 BB 앤티 ${paid}칩`), `${perspective} ${JSON.stringify(frame.details)}`);
+    }
+  }
+  assert.equal(turnSummary(start4([5000, 5000, 5000, 5000], { ante: null }).state, 'user').includes('앤티'), false);
+});
+
 test('R8: the result card nets a big blind walk at +25 and a short big blind from what it really paid', () => {
   // button index 1 moves to p2: p3 posts the small blind and the user the big blind.
   for (const [stack, net] of [[5000, 25], [80, 25]]) {
@@ -343,6 +410,33 @@ test('R8: the result card nets a big blind walk at +25 and a short big blind fro
     assert.equal(result.myNet, net);
     assert.equal(end.seats[0].stack - stack, net);
   }
+  // An ante game's posting must list its ante rows: without them, or with a malformed
+  // one, the card has no baseline (it would show +75 for the walk); a game without an
+  // ante takes none.
+  const posting = (log) => log.find((event) => event.type === 'blinds_posted');
+  const opened = startHand(createGame({ aiCount: 3, button: 1, ante: ANTE }));
+  const view = viewFor(opened.state, 'user');
+  assert.equal(view.ante, 50);
+  for (const [label, damage] of [
+    ['rows missing', (log) => { delete posting(log).antes; }],
+    ['a string amount', (log) => { posting(log).antes[0].amount = '50'; }],
+    ['no payer', (log) => { delete posting(log).antes[0].playerId; }],
+    ['a zero row', (log) => { posting(log).antes[0].amount = 0; }],
+  ]) {
+    const log = structuredClone(opened.events);
+    damage(log);
+    assert.equal(captureHandPrior(null, { view, log, viewer: 'user' }), null, label);
+  }
+  // Another seat's ante is not this viewer's.
+  const other = startHand(createGame({ aiCount: 3, button: 0, ante: ANTE }));
+  assert.equal(captureHandPrior(null, { view: viewFor(other.state, 'user'), log: [...other.events], viewer: 'user' }).handStartStack, 5000);
+  const plain = startHand(createGame({ aiCount: 3, button: 1 }));
+  const plainView = viewFor(plain.state, 'user');
+  assert.equal(Object.hasOwn(plainView, 'ante'), false);
+  assert.equal(captureHandPrior(null, { view: plainView, log: [...plain.events], viewer: 'user' }).handStartStack, 5000);
+  const plainLog = structuredClone(plain.events);
+  posting(plainLog).antes = [{ playerId: 'user', amount: 50, allIn: false }];
+  assert.equal(captureHandPrior(null, { view: plainView, log: plainLog, viewer: 'user' }), null);
 });
 
 test('R10: the live decision aid and the facts give no single price when an earlier all-in leaves two pots', () => {

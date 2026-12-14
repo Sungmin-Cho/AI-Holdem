@@ -24,6 +24,8 @@ test('a preset id, a custom share list or a stored record normalizes to one shap
   assert.deepEqual(normalizePayouts('sng-50-30-20', { seats: 6 }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
   assert.deepEqual(normalizePayouts('mtt-ft-9', { seats: 9 }).shares, [2800, 1850, 1350, 1050, 850, 700, 580, 450, 370]);
   assert.deepEqual(normalizePayouts([6000, 4000], { seats: 3 }), { presetId: 'custom', shares: [6000, 4000] });
+  // Equal shares for neighbouring places are allowed (a lower place pays no more).
+  assert.deepEqual(normalizePayouts([5000, 5000], { seats: 2 }), { presetId: 'custom', shares: [5000, 5000] });
   assert.deepEqual(normalizePayouts({ presetId: 'custom', shares: [7000, 3000] }, { seats: 2 }), { presetId: 'custom', shares: [7000, 3000] });
   assert.deepEqual(normalizePayouts({ presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] }, { seats: 3 }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
   // The result never aliases the frozen preset or the caller's array.

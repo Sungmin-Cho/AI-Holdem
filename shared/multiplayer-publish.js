@@ -303,7 +303,10 @@ export function validateEventsAgainstEngine(events, engineState) {
             || !allowKeys(row, new Set(['playerId', 'amount', 'allIn']))) fail('BAD_EVENTS', 'ante');
         }
       }
-      if (source?.rulesVersion === 3 ? !deepEqual(event.antes, source.antes) : event.antes !== undefined) {
+      // Compared field by field: the rows' key order is not part of their meaning.
+      const sameAntes = (rows, own) => Array.isArray(rows) && Array.isArray(own) && rows.length === own.length
+        && own.every((want, i) => rows[i]?.playerId === want?.playerId && rows[i]?.amount === want?.amount && rows[i]?.allIn === want?.allIn);
+      if (source?.rulesVersion === 3 ? !sameAntes(event.antes, source.antes) : event.antes !== undefined) {
         fail('BAD_EVENTS', 'antes do not match the hand');
       }
     } else if (type === 'street') {

@@ -958,9 +958,12 @@ function assertLiveHandRules(state) {
   const paid = left === 0 ? 0 : Math.min(left, anteForBlind(blind.amount, ante));
   const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
   const rows = hand.antes;
-  if (rows.length !== expected.length || rows.some((row, i) => !row || typeof row !== 'object'
-    || Object.keys(row).length !== 3 || row.playerId !== expected[i].playerId
-    || row.amount !== expected[i].amount || row.allIn !== expected[i].allIn)) {
+  // Indexed, so a hole in the list is a missing row rather than a skipped one.
+  if (rows.length !== expected.length || expected.some((want, i) => {
+    const row = rows[i];
+    return !row || typeof row !== 'object' || Object.keys(row).length !== 3 || row.playerId !== want.playerId
+      || row.amount !== want.amount || row.allIn !== want.allIn;
+  })) {
     refuse('the ante rows are not the big blind\'s ante');
   }
 }

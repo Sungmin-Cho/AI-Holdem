@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliModeDefaults, normalizeSetup, setupToArgs } from '../shared/game-setup.js';
-import { assertNewGameRules, engineInitFlags, parseGameLoopArgs } from '../tools/game-loop.js';
+import { assertNewGameRules, engineInitFlags, parseGameLoopArgs, standaloneBootstrapArgs } from '../tools/game-loop.js';
 
 // Issue 406: the ante and payout settings, from the lobby setup through the game loop
 // to the engine CLI, are validated before anything is moved or stopped.
@@ -95,6 +95,20 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.equal(field({ ai: 2, stack: Math.floor(Number.MAX_SAFE_INTEGER / 3) + 1 }), 'USAGE:stack');
   assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: 5 }), 'USAGE:ante');
   assert.equal(field({ ai: 1, payouts: 'sng-50-30-20' }), 'USAGE:payouts');
+  // The values a direct caller passes are checked as the engine CLI reads the flags the
+  // launcher writes from them (an unknown mode, an object for the payouts, a fraction).
+  assert.equal(field({ ai: 1, mode: 'tour', payouts: [6000, 4000] }), 'USAGE:mode');
+  assert.equal(field({ ai: 2, mode: null }), 'USAGE:mode');
+  assert.equal(field({ ai: 2, ante: 'classic' }), 'USAGE:ante');
+  assert.equal(field({ ai: 1, payouts: { presetId: 'custom', shares: [6000, 4000] } }), 'USAGE:payouts');
+  assert.equal(field({ ai: 1, payouts: [] }), 'USAGE:payouts');
+  assert.equal(field({ ai: 1, payouts: [6000.5, 3999.5] }), 'USAGE:payouts');
+  assert.equal(field({ ai: 1, stack: 1.5, ante: 'bb' }), 'USAGE:stack');
+  assert.equal(field({ ai: 1, stack: 0 }), 'USAGE:stack');
+  assert.equal(field({ ai: 1, stack: '5000' }), 'USAGE:stack');
+  assert.equal(field({ ai: 1, mode: 'cash-training', stackBb: 1.5 }), 'USAGE:stack');
+  assert.equal(field({ ai: 1, mode: 'tournament', payouts: [6000, 4000], stack: 1 }), 'ok');
+  assert.equal(field({ ai: 1, payouts: 'winner-take-all', ante: 'off' }), 'ok');
   assert.equal(field({ ai: 2, mode: 'cash-training', hands: 20, stackBb: 40 }), 'ok');
   assert.equal(field({ ai: 2, levelMinutes: 2, ante: 'bb', anteBbPercent: 10 }), 'ok');
   // Every setup the lobby can save forwards arguments these checks accept.
@@ -102,6 +116,14 @@ test('C4: the game loop parses, forwards and checks the options before it starts
     { mode: 'tournament', aiCount: 8, ante: 'bb', anteBbPercent: 50, payouts: 'mtt-ft-9' }]) {
     assert.equal(field(setupToArgs(normalizeSetup(setup), '/store')), 'ok', JSON.stringify(setup));
   }
+});
+
+test('C4b: the command line hands every tournament option to bootstrap', () => {
+  const args = standaloneBootstrapArgs(parseGameLoopArgs(['--game-dir', '/g', '--ai', '2', '--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '6000,4000']));
+  assert.deepEqual([args.ai, args.ante, args.anteBbPercent, args.payouts], [2, 'bb', 50, [6000, 4000]]);
+  assert.equal(args.skipLock, false);
+  const preset = standaloneBootstrapArgs(parseGameLoopArgs(['--store-dir', '/s', '--ai', '3', '--payouts', 'sng-50-30-20']), { prepared: true });
+  assert.deepEqual([preset.payouts, preset.skipLock, preset.preinitialized], ['sng-50-30-20', true, { prepared: true }]);
 });
 
 test('C3: the engine CLI refuses bad values before it archives the current game, and stores good ones', () => {
@@ -195,7 +217,9 @@ test('C9: an app start over the room roster is refused before it is accepted whe
   const body = {
     requestId: randomUUID(), expectedInstanceId: snap.instanceId, expectedAppRevision: snap.appRevision,
     expectedGameId: snap.gameId, expectedSelectionVersion: snap.selectionVersion, kind: 'start',
-    setup: { mode: 'tournament', aiCount: 5, stack: 1500000000000000, ante: 'bb', payouts: 'sng-50-30-20' },
+    // Safe over the six seats the lobby's setup has and the seven the setup reader counts
+    // after the room is read (six AI seats and the host); not over the nine seats seated.
+    setup: { mode: 'tournament', aiCount: 5, stack: 1100000000000000, ante: 'bb', payouts: 'sng-50-30-20' },
   };
   assert.throws(() => manager.command(body), { code: 'INVALID_SETUP', field: 'stack' });
   // Nothing was accepted: no journal row, the room unlocked, the app still idle.
@@ -222,4 +246,88 @@ test('C10: a loop bootstrap forwards the ante share and the payouts to engine in
   const at = initArgs.indexOf('--ante');
   assert.deepEqual(initArgs.slice(at, at + 6), ['--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '5000,3000,2000']);
   assert.equal(fs.existsSync(path.join(root, 'state.json')), false);
+});
+
+test('C11: a direct bootstrap with options it cannot forward is refused before it locks or starts anything', async (t) => {
+  const { createGameLoop } = await import('../tools/game-loop.js');
+  for (const args of [{ ai: 2, anteBbPercent: 50 }, { ai: 1, force: true, payouts: { presetId: 'custom', shares: [6000, 4000] } },
+    { ai: 1, mode: 'tour', payouts: [6000, 4000] }, { ai: 1, stack: 1.5, ante: 'bb' }]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-direct-'));
+    const engineCalls = [];
+    const loop = createGameLoop({ gameDir: root, resolver: async () => ({ player: null, upper: null, notices: [] }), opts: {
+      port: 0, waitMs: 0, opponentRuntime: 'policy', pace: 'instant', resultHoldSec: 0,
+      onEngineInvoke: (argv) => { engineCalls.push(argv[0]); },
+    } });
+    t.after(async () => { await loop.requestStop().catch(() => {}); fs.rmSync(root, { recursive: true, force: true }); });
+    await assert.rejects(loop.bootstrap({ opponentRuntime: 'policy', ...args }), { code: 'USAGE' }, JSON.stringify(args));
+    assert.deepEqual(engineCalls, [], JSON.stringify(args));
+    // No lock, relay or game file was made.
+    assert.deepEqual(fs.readdirSync(root), [], JSON.stringify(args));
+  }
+});
+
+test('C12: a replacement accepted before the roster check existed leaves the recovered game parked', { timeout: process.platform === 'win32' ? 300000 : 60000 }, async (t) => {
+  const { createSessionManager } = await import('../tools/session-manager.js');
+  const { prepareSession, commitSession } = await import('../engine/session-catalog.js');
+  const { initializePreparedSession } = await import('../tools/game-loop.js');
+  const { sealPreparation } = await import('../tools/session-preparation.js');
+  const { resolveSessionReference } = await import('../tools/reference-source.js');
+  const { randomUUID } = await import('node:crypto');
+  const resolver = async () => ({ player: null, upper: null, notices: [] });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-recover-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let manager = createSessionManager({ storeDir: root, resolver });
+  await manager.initialize();
+  manager.close();
+  // The current game: committed, not yet played.
+  const reservation = { gameId: randomUUID(), selectionVersion: 1 };
+  const prepared = prepareSession(root, reservation);
+  const initialized = await initializePreparedSession(prepared.stagingDir, { ai: 1, mode: 'cash-training', hands: 20, opponentRuntime: 'policy' });
+  resolveSessionReference(prepared.stagingDir, { createNew: true });
+  sealPreparation(prepared, initialized);
+  commitSession(root, prepared);
+  // A replacement the earlier app accepted over a nine-seat room with two participants:
+  // its setup reads back (seven seats counted) but the nine seated pass the safe total.
+  const setup = normalizeSetup({ mode: 'tournament', stack: 1100000000000000, hostName: 'Host', totalSeats: 9, actionTimeoutSec: 60,
+    participants: [{ playerId: 'h1', name: 'Ann', participantId: 'pa' }, { playerId: 'h2', name: 'Bob', participantId: 'pb' }] });
+  assert.equal(setup.aiCount, 6);
+  const body = { requestId: randomUUID(), expectedInstanceId: 'earlier', expectedAppRevision: 0,
+    expectedGameId: reservation.gameId, expectedSelectionVersion: reservation.selectionVersion, kind: 'replace-current', setup };
+  const row = { ...body, payload: JSON.stringify(body), setup, roomLocked: false, status: 'accepted', acceptedAt: new Date().toISOString() };
+  fs.writeFileSync(path.join(root, '.app', 'commands', `${body.requestId}.json`), JSON.stringify(row));
+  // The current game's own setup reads back with the earlier six-seat check; the room
+  // now seats nine.
+  fs.writeFileSync(path.join(prepared.sessionDir, '.app-setup.json'), JSON.stringify({ mode: 'tournament', aiCount: 5, stack: 1100000000000000 }));
+  const unlocked = [];
+  const room = {
+    load: () => ({ status: 'open', totalSeats: 9 }),
+    recover() {},
+    lockForStart: () => ({ hostName: 'Host', actionTimeoutSec: 60,
+      participants: [{ name: 'Ann', participantId: 'pa' }, { name: 'Bob', participantId: 'pb' }] }),
+    unlock: (requestId) => unlocked.push(requestId),
+    bind() {},
+  };
+  manager = createSessionManager({ storeDir: root, room, resolver });
+  t.after(() => manager.close());
+  await manager.initialize();
+  const receipt = manager.receipt(body.requestId);
+  assert.equal(receipt.status, 'failed');
+  assert.equal(receipt.error, 'INVALID_SETUP');
+  // The game the replacement would have ended is still the current one, parked.
+  const snap = manager.snapshot();
+  assert.equal(snap.gameId, reservation.gameId);
+  assert.equal(snap.state, 'paused');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(prepared.sessionDir, 'state.json'), 'utf8')).sessionToken, initialized.sessionToken);
+  // A restart or a replacement asked now over the same room is refused when it is asked,
+  // before anything is accepted for it.
+  for (const [kind, extra] of [['restart', {}], ['replace-current', { setup: { mode: 'tournament', aiCount: 5, stack: 1100000000000000 } }]]) {
+    const now = manager.snapshot();
+    assert.ok(now.allowedCommands.includes(kind), kind);
+    const ask = { requestId: randomUUID(), expectedInstanceId: now.instanceId, expectedAppRevision: now.appRevision,
+      expectedGameId: now.gameId, expectedSelectionVersion: now.selectionVersion, kind, ...extra };
+    assert.throws(() => manager.command(ask), { code: 'INVALID_SETUP', field: 'stack' }, kind);
+    assert.equal(unlocked.at(-1), ask.requestId, kind);
+    assert.equal(fs.existsSync(path.join(root, '.app', 'commands', `${ask.requestId}.json`)), false, kind);
+    assert.equal(manager.snapshot().appRevision, now.appRevision, kind);
+  }
 });

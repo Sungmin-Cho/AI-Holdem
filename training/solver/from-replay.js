@@ -137,6 +137,9 @@ function replayOf(prefix, trace) {
 function replayRows(prefix, trace = null) {
   if (trace) trace.replays = (trace.replays ?? 0) + 1;
   const wrong = (at, before = []) => ({ before, failedAt: at });
+  // The mirror has no dead money (issue 406): only a record of the rules before the ante
+  // (none named, or 2) with no ante rows is replayed; rules 3 and unknown versions are not.
+  if ((prefix.rulesVersion != null && prefix.rulesVersion !== 2) || Object.hasOwn(prefix, 'antes')) return wrong(-1);
   const strict = prefix.rulesVersion === 2;
   const pids = Object.keys(prefix.startStacks ?? {});
   const order = seatOrder(prefix.positions, pids);

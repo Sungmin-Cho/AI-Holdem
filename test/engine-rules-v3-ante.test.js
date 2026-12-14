@@ -206,6 +206,7 @@ test('a live hand whose rules or ante rows disagree with the game is refused bef
     'the ante config gone': (state) => { delete state.config.ante; },
     'a malformed ante config': (state) => { state.config.ante = { format: 'bb', bbPercent: 5 }; },
     'the big blind post gone': (state) => { state.hand.posts.pop(); },
+    'a hole for the row': (state) => { delete state.hand.antes[0]; },
   };
   for (const [label, damage] of Object.entries(variants)) {
     const state = fresh();
@@ -226,6 +227,11 @@ test('a live hand whose rules or ante rows disagree with the game is refused bef
     const state = start4(stacks).state;
     if (state.hand) assert.equal(legalFor(state).handNo, state.handNo);
   }
+  // A completed hand's record is read through the same allow-list when no hand is live.
+  const done = fresh();
+  delete done.hand;
+  done.lastHand = { handNo: 1, board: [], holes: {}, folded: [], allIn: [], pots: [{ potIndex: 0, amount: 125, eligible: ['p1'], winners: [] }], rulesVersion: 4 };
+  assert.throws(() => viewFor(done, 'user'), { code: 'REPLAY_RECORD_INVALID' });
 });
 
 test('ante and payout settings are validated; cash games take neither', () => {

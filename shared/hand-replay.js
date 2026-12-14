@@ -26,12 +26,12 @@ function replayError(message) {
 // Rules v3 (issue 406): the big-blind ante rows of a record, rebuilt key by key. A
 // hand has at most one ante row (the big blind pays it); a row carries exactly
 // playerId (a seat of the hand), amount (positive chips) and allIn. Anything else -
-// an extra key, a stranger, a second row - is refused, so no path can carry a
-// private value out inside an ante row.
+// an extra key, a stranger, a second row, a hole in the list - is refused, so no path
+// can carry a private value out inside an ante row.
 export function publicAntes(rows, seatIds) {
   const seats = new Set(seatIds);
   if (!Array.isArray(rows) || rows.length > 1) throw replayError('antes must be a list of at most one row');
-  return rows.map((row) => {
+  return Array.from(rows, (row) => {
     if (!row || typeof row !== 'object' || Array.isArray(row)) throw replayError('an ante row must be an object');
     const keys = Object.keys(row);
     if (keys.length !== 3 || !keys.includes('playerId') || !keys.includes('amount') || !keys.includes('allIn')
@@ -55,7 +55,20 @@ export function rulesOfRecord(record) {
     if (Object.hasOwn(record, 'antes')) throw replayError('antes need rules version 3');
     return { rulesVersion: 2 };
   }
-  if (version === 3) return { rulesVersion: 3, antes: publicAntes(record.antes, Object.keys(record.startStacks ?? {})) };
+  if (version === 3) {
+    const antes = publicAntes(record.antes, Object.keys(record.startStacks ?? {}));
+    // The big blind (the second post) pays the ante from what its blind left: all of
+    // it is an all-in, and a blind that took the whole stack leaves no row.
+    const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
+    const start = record.startStacks?.[blind?.playerId];
+    const left = Number.isSafeInteger(start) && Number.isSafeInteger(blind?.amount) ? start - blind.amount : Number.NaN;
+    if (!(left >= 0)) throw replayError('an ante hand records its two blinds and the big blind\'s starting stack');
+    const row = antes[0];
+    if (row ? row.playerId !== blind.playerId || row.amount > left || row.allIn !== (row.amount === left) : left !== 0) {
+      throw replayError('the ante row is not the big blind\'s ante from what its blind left');
+    }
+    return { rulesVersion: 3, antes };
+  }
   throw replayError(`unknown rules version ${JSON.stringify(version)}`);
 }
 

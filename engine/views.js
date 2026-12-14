@@ -11,6 +11,8 @@ export { SAFE_ACTION_KEYS };
 function currentHandData(state) {
   if (state.hand) return state.hand;
   if (state.lastHand) {
+    // A completed record's rules come from the same allow-list as every other reader.
+    const rules = rulesOfRecord(state.lastHand);
     return {
       street: ['preflop', null, null, 'flop', 'turn', 'river'][state.lastHand.board?.length ?? 0] ?? null,
       board: state.lastHand.board ?? [],
@@ -20,7 +22,7 @@ function currentHandData(state) {
       allIn: state.lastHand.allIn ?? [],
       contribs: new Map(),
       pots: state.lastHand.pots ?? [],
-      ...(state.lastHand.rulesVersion === 3 ? { antes: state.lastHand.antes ?? [] } : {}),
+      ...(rules.rulesVersion === 3 ? { antes: rules.antes } : {}),
     };
   }
   return null;

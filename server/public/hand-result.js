@@ -240,7 +240,14 @@ export function captureHandPrior(previous, {view, log, viewer}) {
   if (view.street !== 'preflop' || !tail.some(row=>row.type==='blinds_posted') || tail.some(row=>row.type==='action')) return null;
   // A big-blind ante (rules v3, issue 406) left the stack without becoming a bet: add
   // back what this viewer actually paid (a short big blind may pay less than the ante).
-  const anteRow = tail.find(row=>row.type==='blinds_posted')?.antes;
-  const antePaid = Array.isArray(anteRow) ? anteRow.reduce((sum,row)=>sum+(row?.playerId===viewer && Number.isSafeInteger(row.amount) ? row.amount : 0),0) : 0;
+  // An ante game's view names its ante, and its posting must list the ante rows (empty
+  // when the blind took the whole stack); without them there is no baseline to show.
+  const anteRows = tail.find(row=>row.type==='blinds_posted')?.antes;
+  if (Object.hasOwn(view,'ante') !== Array.isArray(anteRows)) return null;
+  let antePaid = 0;
+  for (const row of anteRows ?? []) {
+    if (!row || typeof row.playerId !== 'string' || !Number.isSafeInteger(row.amount) || row.amount <= 0) return null;
+    if (row.playerId === viewer) antePaid += row.amount;
+  }
   return {handNo:view.handNo, start, viewer, handStartStack:seat.stack+seat.bet+antePaid};
 }
