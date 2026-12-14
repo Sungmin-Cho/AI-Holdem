@@ -147,7 +147,8 @@
 // Checks. After each event: every POST is the fold's request; on the next decision no notice; on GAP
 // no retry offer; on the old one the request is kept unless STALE_DECISION reached it while it was
 // current, and then the closed-decision notice shows; on GAP, GAP2 and NEXT the request is gone only
-// once the table applied a snapshot with no D0 decision, or the decision was closed; a snapshot the
+// once the table applied a snapshot with no D0 decision, or the decision was closed (STALE_DECISION
+// reached the request while it was held, whatever the controller's decision: #403); a snapshot the
 // table applies is never older than a view it already has, nor paired with a status for another
 // decision; no retry is offered while a send is unsettled,
 // after the acceptance was seen, or on a closed decision, and a press then sends nothing; the event's
@@ -386,12 +387,14 @@ export async function exploreFoldResume(path, { depth: wanted = {}, limit = 1500
       retry.result=end;if(end==='refused')w.refusals+=1;if(end==='timeout'&&w.stage===2)w.timeouts+=1;
       if(end==='ok'){if(!w.world.receipt)setWorld(w,{receipt:'accepted'});if(w.opened)w.stream.push('HINT');else if(!w.disconnects)w.hints+=1;}
     }
-    else if(kind==='Y'){const retry=pendingRetry(w);const current=d0&&controller.state.requestId===w.request.requestId;
+    else if(kind==='Y'){const retry=pendingRetry(w);const held=controller.state.requestId===w.request.requestId;const current=d0&&held;
       // Y:timeout: the controller's deadline passing before the answer (see the resume's Y).
       const lost=end==='timeout';if(lost)w.timeouts+=1;
       answer(w.posts[retry.post],lost?'timeout':retry.result);retry.delivered=true;
       if(retry.result==='ok'&&current&&!lost){w.accepted=true;w.known=Math.max(w.known,RANK.accepted);}
-      if(retry.result==='stale'&&current)w.closed=true;
+      // An answer that ends the request held closes its decision whatever decision the controller holds
+      // (action-controller.js sendAction, #403).
+      if(retry.result==='stale'&&held)w.closed=true;
       if(retry.result==='paused')w.paused=true;}
     // app.js:2451-2461: onopen reads the snapshot (getSnapshot, app.js:2345, then a status read inside
     // it), then connect() on it; the relay may publish meanwhile, so the view connect() gets can be older
@@ -462,7 +465,7 @@ export async function exploreFoldResume(path, { depth: wanted = {}, limit = 1500
     if(state.decisionId===NEXT_ID){if(state.notice&&onScreen===NEXT_ID)w.errors.push(`${at}: the next decision shows ${state.notice.code}`);return;}
     // GAP and GAP2: no retry is offered (the journey would press it).
     if(state.decisionId!==legal.decisionId){if(state.canRetry)w.errors.push(`${at}: a retry is offered on GAP`);return;}
-    // The decision is closed once STALE_DECISION reached the request while it was current: the old view
+    // The decision is closed once STALE_DECISION reached the request while it was held: the old view
     // shows the closed-decision notice (the journey's poll then waits, lobby-engine-fault.mjs) and offers
     // or sends nothing more.
     const {closed}=w;

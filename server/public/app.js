@@ -1894,6 +1894,9 @@ function renderSnapshot(snap) {
   const becameSpectator = !isSpectating(ui.view) && isSpectating(snap.view);
   if (isSpectating(snap.view)) {
     actionController?.disconnect(); actionController = null;
+    // #403: the last decision's notice is not the spectator's (spectator mode hides the status row,
+    // not the notice beside it), and the detached controller paints nothing more (onState).
+    const notice = $('action-notice'); if (notice) { notice.textContent = ''; notice.hidden = true; }
     pendingAction = true; lastDecisionId = null;
     $('intent-note').value = '';
     if (becameSpectator && ui.view?.viewer != null) $('seat-announcement').textContent = '탈락하여 관전으로 전환되었습니다.';
@@ -2371,7 +2374,7 @@ async function legacyGameEpoch(value) {
 async function initializeController() {
   const { uuid } = await import('./uuid.js');
   const gameEpoch = appGameId ? appEpoch : await legacyGameEpoch(token);
-  actionController = createActionController({
+  const controller = actionController = createActionController({
     gameEpoch, getSnapshot, getStatus, storage: sessionStorage, uuid,
     postAction: async (body, { signal }) => {
       const participant = new URLSearchParams(location.search).get('participant') === '1';
@@ -2388,11 +2391,16 @@ async function initializeController() {
       const result = await response.json();
       return response.ok ? result : { ...result, ok: false };
     },
+    // #403: returns whether it painted. A snapshot older than the last frame applied is skipped, and
+    // the controller must not take it for a paint.
     onSnapshot: (snapshot) => {
-      if (snapshot.revision < revision) return;
+      if (snapshot.revision < revision) return false;
       renderSnapshot(snapshot); revision = snapshot.revision;
+      return true;
     },
     onState: (state) => {
+      // #403: a controller renderSnapshot detached (the seat became a spectator's) paints nothing.
+      if (actionController !== controller) return;
       if(ui.sessionEnded){paintEndedControls();return;}
       pendingAction = state.disabled;
       $('action-status').textContent = state.phase === 'idle' && state.decisionId ? turnPrompt(ui.view) ?? state.message : state.message;
