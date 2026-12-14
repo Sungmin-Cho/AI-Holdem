@@ -22,7 +22,9 @@ function anteHandMismatch(hand) {
   // The seat list and the starting stacks the ledger reads are one record of the same
   // chips: the same seats, the same stacks.
   const stacks = isPlainObject(hand.startStacks) ? hand.startStacks : {};
-  if (Object.keys(stacks).length !== hand.seats.length || hand.seats.some((seat) => stacks[seat.playerId] !== seat.stack)) {
+  const listed = new Set(hand.seats.map((seat) => seat.playerId));
+  if (listed.size !== hand.seats.length || Object.keys(stacks).length !== listed.size
+    || hand.seats.some((seat) => !Object.hasOwn(stacks, seat.playerId) || stacks[seat.playerId] !== seat.stack)) {
     return 'seats and starting stacks do not agree';
   }
   // At most one row (the big blind's), and the two blind rows are the seats the button

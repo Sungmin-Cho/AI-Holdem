@@ -75,8 +75,10 @@ export function anteLedgerHolds(hand, antes) {
   const chips = (value) => Number.isSafeInteger(value) && value >= 0;
   const start = hand.startStacks ?? {};
   const seats = Object.keys(start);
+  // A seat is dealt in only with chips, so each one posts or pays something and the ante
+  // always has a first pot to join.
   if (!Array.isArray(hand.actions) || !Array.isArray(hand.pots) || !Array.isArray(hand.allIn) || !Array.isArray(hand.folded)
-    || !seats.every((playerId) => chips(start[playerId]))) return false;
+    || !seats.every((playerId) => chips(start[playerId]) && start[playerId] > 0)) return false;
   const spent = Object.fromEntries(seats.map((playerId) => [playerId, 0]));
   const contrib = { ...spent };
   const won = { ...spent };
@@ -122,7 +124,10 @@ export function anteLedgerHolds(hand, antes) {
   // of the live chips left after the return, open to the seats still in that put in that
   // much (a level with the same seats joins the pot before it), the ante added to the
   // first. Together they are every chip paid less the return.
+  // The fold list is the seats that folded in the actions, no more and no fewer.
   const folded = new Set(hand.folded);
+  const foldedInActions = new Set(hand.actions.filter((action) => action.action === 'fold').map((action) => action.playerId));
+  if (folded.size !== hand.folded.length || folded.size !== foldedInActions.size || [...foldedInActions].some((playerId) => !folded.has(playerId))) return false;
   const left = Object.fromEntries(seats.map((playerId) => [playerId, contrib[playerId] - (hand.uncalledReturns?.[playerId] ?? 0)]));
   const expected = [];
   let previous = 0;
@@ -141,11 +146,11 @@ export function anteLedgerHolds(hand, antes) {
     previous = level;
   }
   if (expected.length > 0) expected[0].amount += antes.reduce((total, row) => total + row.amount, 0);
-  // Each recorded pot is that pot, shared out whole to seats it was open to.
+  // Each recorded pot is that pot, at its own index, shared out whole to seats it was open to.
   if (hand.pots.length !== expected.length) return false;
   for (const [index, pot] of hand.pots.entries()) {
     const want = expected[index];
-    if (pot?.amount !== want.amount || !Array.isArray(pot.eligible) || !Array.isArray(pot.winners)
+    if (pot?.potIndex !== index || pot.amount !== want.amount || !Array.isArray(pot.eligible) || !Array.isArray(pot.winners)
       || pot.eligible.length !== want.eligible.length || want.eligible.some((playerId) => !pot.eligible.includes(playerId))) return false;
     let shared = 0;
     for (const winner of pot.winners) {

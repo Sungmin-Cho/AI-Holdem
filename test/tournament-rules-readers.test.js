@@ -252,6 +252,14 @@ test('R6: the relay accepts ante views and postings and binds state schema 3 to 
   v2Added.find((event) => event.type === 'blinds_posted').antes = [{ playerId: 'p3', amount: 50, allIn: false }];
   assert.throws(() => validateEventsAgainstEngine(v2Added, v2Opened.state), { code: 'BAD_EVENTS' });
   validatePrivateEngineState(state);
+  // Between hands the game's ante is a whole percentage from 10 to 100.
+  const idle = createGame({ aiCount: 1, ante: { format: 'bb', bbPercent: 50 } });
+  validatePrivateEngineState(idle);
+  for (const bbPercent of [50.5, 101, 9]) {
+    const changed = structuredClone(idle);
+    changed.config.ante.bbPercent = bbPercent;
+    assert.throws(() => validatePrivateEngineState(changed), { code: 'PRIVATE_LITERAL_INVALID', message: /tournament rules/ }, String(bbPercent));
+  }
   // The hand in play is bound to the game's ante: a row below the ante with chips left
   // reads as a plain ante row, and only the game's rules refuse it.
   for (const damage of [(hand) => { hand.antes[0].amount = 49; }, (hand) => { hand.antes = []; },
@@ -807,7 +815,9 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
   const open = applyAction(opened, 'user', 'raise', 125).state.hand.decisions.at(-1);
   const graded = evaluatePreflopReferenceV3(open, v3, { gameEpoch: 'a'.repeat(64) });
   assert.equal(graded.status, 'supported');
-  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED']]) {
+  // An ante hand of a multi-place game is named by its ante.
+  for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED'],
+    [{ anteChips: 0, paidPlaces: 2 }, 'ANTE_UNSUPPORTED']]) {
     const out = evaluatePreflopReferenceV3({ ...open, ...marker }, v3, { gameEpoch: 'a'.repeat(64) });
     assert.deepEqual([out.status, out.code, out.grade, out.coverage], ['unsupported', code, null, null], code);
     const hint = buildPreActionHint({ ...open, ...marker }, v3, { gameEpoch: 'a'.repeat(64), stateVersion: 3 });
@@ -822,7 +832,7 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
   assert.ok(supported);
   // Two and nine paid places are both ends of a multi-place structure.
   for (const [marker, code] of [[{ anteChips: 50 }, 'ANTE_UNSUPPORTED'], [{ anteChips: 0 }, 'ANTE_UNSUPPORTED'], [{ paidPlaces: 3 }, 'PAYOUTS_UNSUPPORTED'],
-    [{ paidPlaces: 2 }, 'PAYOUTS_UNSUPPORTED'], [{ paidPlaces: 9 }, 'PAYOUTS_UNSUPPORTED']]) {
+    [{ paidPlaces: 2 }, 'PAYOUTS_UNSUPPORTED'], [{ paidPlaces: 9 }, 'PAYOUTS_UNSUPPORTED'], [{ anteChips: 0, paidPlaces: 2 }, 'ANTE_UNSUPPORTED']]) {
     const snapshot = { ...structuredClone(supported), ...marker };
     assert.equal(resolvePreflopReference(snapshot, v2).code, code);
     const out = evaluatePreflopReference(snapshot, v2);
@@ -1048,6 +1058,18 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     ['a pot open to a seat that folded', (hand) => { hand.pots[1].eligible = ['p1', 'p3']; }],
     ['a pot open to one seat more', (hand) => { hand.pots[1].eligible = ['p2', 'p3', 'user']; }],
     ['a pot without its seats', (hand) => { delete hand.pots[1].eligible; }],
+    // A pot is named by its index: swapped indices would pay the main pot as a side pot.
+    ['swapped pot indices', (hand) => { hand.pots[0].potIndex = 1; hand.pots[1].potIndex = 0; }],
+    // The fold list is the folds in the actions.
+    ['a fold in the actions left off the list', (hand) => { hand.actions.filter((action) => action.action === 'check').at(-1).action = 'fold'; }],
+    ['a seat folded twice in the list', (hand) => { hand.folded = ['p1', 'p1']; }],
+    ['a fold list naming another seat', (hand) => { hand.folded = ['ghost']; }],
+    // A seat that never folded listed as folded, with the pots closed to it to match.
+    ['a fold list naming a seat that did not fold', (hand) => {
+      hand.folded.push('p3');
+      hand.pots[0].eligible = hand.pots[0].eligible.filter((playerId) => playerId !== 'p3');
+      hand.pots[1].eligible = ['p2'];
+    }],
   ]) {
     const record = structuredClone(sidePots);
     damage(record);
@@ -1057,9 +1079,27 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
     damage(hand);
     assert.equal(validateCanonicalHand(hand).exportStatus, 'unsupported', label);
   }
+  // The browser replay names a pot by its index too.
+  const projected = replayRecord(sidePots, { reveal: 'all' });
+  assert.equal(buildReplaySteps(projected).ok, true);
+  const swapped = structuredClone(projected);
+  swapped.pots[0].potIndex = 1;
+  swapped.pots[1].potIndex = 0;
+  const swappedSteps = buildReplaySteps(swapped);
+  assert.deepEqual([swappedSteps.ok, swappedSteps.reason], [false, 'pots']);
   // The exporter reads one record of the starting stacks, not two that disagree.
   for (const [label, damage] of [
     ['a seat stack that is not the starting stack', (hand) => { hand.seats.find((seat) => seat.playerId === 'p3').stack -= 25; }],
+    ['a seat stack above the starting stack', (hand) => { hand.seats.find((seat) => seat.playerId === 'p3').stack += 25; }],
+    // A seat row replaced by a copy of another: the counts and each stack still match.
+    ['a seat listed twice', (hand) => {
+      const p3 = hand.seats.find((seat) => seat.playerId === 'p3');
+      hand.seats[hand.seats.findIndex((seat) => seat.playerId === 'p2')] = { ...p3 };
+      hand.startStacks.p2 = 5000;
+    }],
+    ['a seat row appended twice', (hand) => { hand.seats.push({ ...hand.seats.find((seat) => seat.playerId === 'p3') }); }],
+    // The seat dealt in under the gun (no blind, not the button) renamed, with no stack.
+    ['a seat row for another seat without a stack', (hand) => { hand.seats[hand.seats.findIndex((seat) => seat.playerId === 'user')] = { playerId: 'ghost' }; }],
     // A seat that sat out the hand untouched would balance every chip.
     ['a starting stack for a seat not listed', (hand) => { hand.startStacks.ghost = 5; hand.endStacks.ghost = 5; }],
     ['no starting stacks', (hand) => { hand.startStacks = {}; }],
@@ -1133,10 +1173,16 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
   const huge = (stack) => ({
     startStacks: { a: stack, b: stack }, posts: [{ playerId: 'a', amount: stack }, { playerId: 'b', amount: stack }], actions: [],
     allIn: ['a', 'b'], folded: [], uncalledReturns: {}, endStacks: { a: stack, b: stack },
-    pots: [{ amount: 2 * stack, eligible: ['a', 'b'], winners: [{ playerId: 'a', share: stack }, { playerId: 'b', share: stack }] }],
+    pots: [{ potIndex: 0, amount: 2 * stack, eligible: ['a', 'b'], winners: [{ playerId: 'a', share: stack }, { playerId: 'b', share: stack }] }],
   });
   assert.equal(anteLedgerHolds(huge(100), []), true);
   assert.equal(anteLedgerHolds(huge(max), []), false);
+  // A seat dealt in has chips: with a 0-chip small blind and the big blind's live chips
+  // returned, no pot is left for the ante, which would vanish.
+  assert.equal(anteLedgerHolds({
+    startStacks: { user: 200, p1: 0 }, posts: [{ playerId: 'p1', amount: 0 }, { playerId: 'user', amount: 50 }], actions: [],
+    allIn: ['p1'], folded: [], uncalledReturns: { user: 50 }, pots: [], endStacks: { user: 150, p1: 0 },
+  }, [{ playerId: 'user', amount: 50 }]), false);
 
   // The text writer checks a hand with either rules-v3 key, not only one with both.
   for (const key of ['antes', 'rulesVersion']) {

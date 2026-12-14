@@ -372,7 +372,8 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
     if (rebuilt.length) rebuilt[0].amount += dead;
     else rebuilt.push({ amount: dead, eligible: players.filter((playerId) => !folded.has(playerId)) });
   }
-  if (rebuilt.length !== pots.length || rebuilt.some((pot, at) => pot.amount !== pots[at].amount
+  // Rules v3 (issue 406): a pot is also named by its index, which is its position.
+  if (rebuilt.length !== pots.length || rebuilt.some((pot, at) => pot.amount !== pots[at].amount || (rulesV3 && pots[at].potIndex !== at)
     || !Array.isArray(pots[at].eligible) || pots[at].eligible.length !== pot.eligible.length
     || pot.eligible.some((playerId) => !pots[at].eligible.includes(playerId)))) return fail('pots');
   const awards = [];

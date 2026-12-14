@@ -89,7 +89,7 @@ test('a place takes its share; a shared place takes the average of the places it
   assert.deepEqual(payoutsOf({ payouts: normalizePayouts([5000, 3000, 2000], { seats: 3 }) }), { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
   // The average is exact, half units included.
   assert.equal(prizeForPlace({ presetId: 'custom', shares: [5001, 2999, 2000] }, 2, 3), 2499.5);
-  for (const [place, placeTo] of [[0, 0], [2, 1], [1.5, 2], [1, 10], [1, 1.5]]) {
+  for (const [place, placeTo] of [[0, 0], [0, 1], [2, 1], [1.5, 2], [1, 10], [1, 1.5]]) {
     assert.throws(() => prizeForPlace(payouts, place, placeTo), invalid);
   }
   // The ninth place is a place: a final table pays it, alone or shared with the eighth.
@@ -119,6 +119,13 @@ test('busts are placed from their starting stacks; a player without a stack in c
     { playerId: 'd', place: 1, placeTo: 1, startStack: 900 },
   ]);
   assert.deepEqual(placeBusts({ busted: [p('a', 0)], survivors: [p('b', 5), p('c', 5)] }), [{ playerId: 'a', place: 3, placeTo: 3, startStack: 0 }]);
+  // A tie above a smaller bust shares the places it covers.
+  assert.deepEqual(placeBusts({ busted: [p('a', 100), p('b', 300), p('c', 300)], survivors: [p('d', 900)] }), [
+    { playerId: 'a', place: 4, placeTo: 4, startStack: 100 },
+    { playerId: 'b', place: 2, placeTo: 3, startStack: 300 },
+    { playerId: 'c', place: 2, placeTo: 3, startStack: 300 },
+    { playerId: 'd', place: 1, placeTo: 1, startStack: 900 },
+  ]);
   for (const [busted, survivors] of [[[p('a', Number.NaN)], []], [[p('a', 1.5)], []], [[p('a', '300')], []], [[p('a', -1)], []],
     [[{ startStack: 5 }], []], [[null], []], [[], [p('b', Number.NaN)]], [[], [p(7, 5)]],
     // Each argument is a list on its own, and a starting stack is a safe chip count.
