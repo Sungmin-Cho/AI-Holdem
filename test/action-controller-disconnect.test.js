@@ -1376,7 +1376,8 @@ test('#403: a read whose paint app.js skips, of a decision the table does not sh
   assert.deepEqual({ ...visible(r.state), errorCode: r.state.errorCode, applied: r.applied.length },
     { phase: 'unknown', decisionId: D1, requestId: lost.requestId, input: false, retry: false, notice: 'Failed to fetch', errorCode: 'UNPAINTED', applied: 1 },
     'nothing opens on the D0 the table shows, and D0\'s notice stays');
-  await r.controller.send('fold'); await r.controller.retry();
+  void r.controller.send('fold'); void r.controller.retry();
+  await settle();
   assert.equal(r.posts.length, 1, 'a press sends nothing');
   // The next poll paints D1.
   void r.controller.reconcile();
@@ -1436,7 +1437,8 @@ test('#403: before the first paint, a read whose paint app.js skips applies as a
   await settle();
   await r.answer(r.pending()[0], snap(2, D1), status(D1, { requestId: saved.requestId, phase: 'delivered' }));
   assert.deepEqual(visible(r.state), { phase: 'delivered', decisionId: D1, requestId: saved.requestId, input: false, retry: false, notice: null });
-  await r.controller.retry(); await r.controller.send('fold');
+  void r.controller.retry(); void r.controller.send('fold');
+  await settle();
   assert.equal(r.posts.length, 0, 'the delivered request is never sent again');
 });
 
@@ -1497,8 +1499,10 @@ for (const [label, answerOf, statusFields, endPhase, endNotice, endInput] of VIE
     await settle();
     await r.answer(r.pending()[0], snap(4, D1), status(D1, statusFields));
     assert.deepEqual(visible(r.state), { phase: endPhase, decisionId: D1, requestId: null, input: endInput, retry: false, notice: endNotice });
-    await r.controller.retry();
-    if (label === 'DECISION_CLOSED' || label === 'STALE_DECISION') await r.controller.send('fold');
+    // Neither is awaited: a POST they wrongly send is never answered, so the count fails here.
+    void r.controller.retry();
+    if (label === 'DECISION_CLOSED' || label === 'STALE_DECISION') void r.controller.send('fold');
+    await settle();
     assert.equal(r.posts.length, 1, 'the answered fold is never sent again');
   });
 }
@@ -1552,8 +1556,9 @@ test('#403: an answer during a viewless reconnect and a status listing the reque
       await settle();
       await r.answer(r.pending()[0], snap(4, D1), status(D1, fields(post.body.requestId)));
       assert.deepEqual(visible(r.state), { ...end, decisionId: D1, requestId: null, retry: false, notice: code });
-      await r.controller.retry();
-      assert.equal(r.posts.length, 1);
+      void r.controller.retry();
+      await settle();
+      assert.equal(r.posts.length, 1, 'the answered request is never sent again');
     });
   }
 });
