@@ -272,7 +272,92 @@ export const SERVER_IDENTITY_SITES = Object.freeze([
   'wait-relay-identity', 'wait-relay-lock', 'aborted-relay-start-time',
 ]);
 const PID_AFTER = new Set(['alive', 'gone']);
-export function failureDiagnostic(error) {
-  if (error?.code !== 'SERVER_IDENTITY_UNAVAILABLE' || !SERVER_IDENTITY_SITES.includes(error.site)) return null;
-  return { site: error.site, ...(PID_AFTER.has(error.pidAfter) ? { pidAfter: error.pidAfter } : {}) };
+
+// #395: SERVER_IDENTITY_CHANGED is thrown by eleven checks of the loop. Each names its check with one of
+// these sites and says, in closed tokens only (never a pid, a start time or a session token), what that
+// check compared:
+// - `changed`: the first comparison that failed, in the check's own order;
+// - `recordedStart`: the kind of the start time it compared against;
+// - `observedStart`: how the start time it read related to that one;
+// - `startGap`: for two different `win32-v1` values, how far apart they are;
+// - `pidAfter`: for an unreadable one, whether the pid still answered a signal-0 probe just after;
+// - `goneBy`: before a dead relay's lock is retired, why the first check had found that relay gone.
+// Each site admits only its own fields (`start`: the four start-time fields, and where the site also has
+// `changed`, only when the start time is what changed). Copied like the UNAVAILABLE sites above.
+const CHANGED_SITE_FIELDS = Object.freeze({
+  'force-lock-before-signal': { changed: ['absent', 'pid', 'port', 'token'] },
+  'force-lock-at-signal': { changed: ['absent', 'pid', 'port', 'token'] },
+  'force-lock-after-stop-replaced': { changed: ['pid', 'port', 'token'] },
+  'adopt-lock-confirm': { changed: ['pid', 'port', 'token', 'start'], start: true },
+  'adopt-after-binding': { start: true },
+  'adopt-after-capability': { start: true },
+  'retire-relay-alive': { start: true, goneBy: true },
+  'startup-start-time-changed': { changed: ['pid', 'start'], start: true },
+  'startup-after-binding': { changed: ['exited', 'start'], start: true },
+  'startup-lock-merge': { changed: ['absent', 'start', 'pid', 'port', 'token'] },
+  'publish-recovery-owner': { changed: ['pid', 'loop-none'] },
+});
+export const SERVER_IDENTITY_CHANGED_SITES = Object.freeze(Object.keys(CHANGED_SITE_FIELDS));
+const RECORDED_START = new Set(['win32-v1', 'utc-v1', 'none', 'invalid']);
+const OBSERVED_START = new Set(['same', 'other', 'other-kind', 'unreadable', 'invalid', 'not-read']);
+const START_GAP = new Set(['under-1ms', 'under-1s', 'at-least-1s']);
+const GONE_BY = new Set(['not-alive', 'reused', 'unreadable-then-gone', 'stopped']);
+// Every `changed` and `goneBy` token of any site, for the loop's projection (which does not know the site).
+export const SERVER_IDENTITY_CHANGE_TOKENS = Object.freeze({
+  changed: Object.freeze([...new Set(Object.values(CHANGED_SITE_FIELDS).flatMap((fields) => fields.changed ?? []))]),
+  goneBy: Object.freeze([...GONE_BY]),
+});
+
+// A field is kept only when its own value is in its closed set and every field it depends on was kept, so
+// projecting the result again (spread onto an error, or read back from a journal row) gives the same object.
+// Each field is read at most once, and only where the site admits it: the value checked is the value kept,
+// whatever the error's getters do. A read that fails is a field that is absent: the projection never throws, so
+// it cannot replace or drop the failure it describes.
+function fieldOf(error, name) {
+  try { return error[name]; } catch { return undefined; }
+}
+
+function changedDiagnostic(error) {
+  const site = fieldOf(error, 'site');
+  // A site is a string: anything else (an array, an object) would be coerced to a key — or throw — and kept as is.
+  const allowed = typeof site === 'string' && Object.hasOwn(CHANGED_SITE_FIELDS, site) ? CHANGED_SITE_FIELDS[site] : null;
+  if (!allowed) return null;
+  const out = { site };
+  if (allowed.changed) {
+    const changed = fieldOf(error, 'changed');
+    if (allowed.changed.includes(changed)) out.changed = changed;
+  }
+  if (allowed.goneBy) {
+    const goneBy = fieldOf(error, 'goneBy');
+    if (GONE_BY.has(goneBy)) out.goneBy = goneBy;
+  }
+  if (allowed.start && (!allowed.changed || out.changed === 'start')) {
+    const recordedStart = fieldOf(error, 'recordedStart');
+    if (RECORDED_START.has(recordedStart)) out.recordedStart = recordedStart;
+    const observedStart = fieldOf(error, 'observedStart');
+    if (OBSERVED_START.has(observedStart)) out.observedStart = observedStart;
+    if (out.observedStart === 'other' && out.recordedStart === 'win32-v1') {
+      const startGap = fieldOf(error, 'startGap');
+      if (START_GAP.has(startGap)) out.startGap = startGap;
+    }
+    if (out.observedStart === 'unreadable') {
+      const pidAfter = fieldOf(error, 'pidAfter');
+      if (PID_AFTER.has(pidAfter)) out.pidAfter = pidAfter;
+    }
+  }
+  return out;
+}
+
+// `failureDiagnostic(error, code)`: `code` is the error's code as the caller already read it for its own headline
+// (a journal row's `error`, a re-wrap's code), so the diagnostic is of that code whatever the error answers when
+// read again. Without it, the error's code is read once here.
+export function failureDiagnostic(error, ...given) {
+  if (error === null || error === undefined) return null;
+  const code = given.length > 0 ? given[0] : fieldOf(error, 'code');
+  if (code === 'SERVER_IDENTITY_CHANGED') return changedDiagnostic(error);
+  if (code !== 'SERVER_IDENTITY_UNAVAILABLE') return null;
+  const site = fieldOf(error, 'site');
+  if (!SERVER_IDENTITY_SITES.includes(site)) return null;
+  const pidAfter = fieldOf(error, 'pidAfter');
+  return { site, ...(PID_AFTER.has(pidAfter) ? { pidAfter } : {}) };
 }

@@ -240,13 +240,20 @@ test('action post: a deadline bounds a silent relay and a stalled body; cancel e
     return response;
   };
   const stalledDeadlineMs = 3_000;
+  // How much sooner than its delay, by performance.now(), the deadline's timer may end the call (#390, #392). Node
+  // arms and fires timers on libuv's loop clock in whole milliseconds; on Linux that clock is CLOCK_MONOTONIC_COARSE,
+  // which trails the precise clock performance.now() reads by up to a tick (more when a VM runs the tick late), so a
+  // timer armed while it trails fires early by the difference. 50 ms is a practical tolerance, not a proven maximum:
+  // far above a tick or a few, and far below what the lower bound is for — a deadline that ends the body read
+  // before its time.
+  const TIMER_CLOCK_SLACK_MS = 50;
   const stalledPost = createActionPost({ fetchImpl: seeBodyRead, requestTimeoutMs: stalledDeadlineMs });
   ended = await timed(() => { startedAt = performance.now(); return stalledPost({ port: stalled.port, sessionToken: 'tok' }, '{}'); });
   ended.note += headersMs === null ? ', no headers' : `, headers after ${headersMs} ms`;
   ended.note += bodyReadMs === null ? ', body never read' : `, body read from ${bodyReadMs} ms`;
   assert.ok(bodyReadMs !== null, `the stalled body's read was entered (${ended.note})`);
   assert.equal(ended.error?.name, 'TimeoutError', `a stalled body is refused at the deadline (${ended.note})`);
-  assert.ok(ended.elapsedMs >= stalledDeadlineMs - 1 && ended.elapsedMs < stalledDeadlineMs + 2_000,
+  assert.ok(ended.elapsedMs >= stalledDeadlineMs - TIMER_CLOCK_SLACK_MS && ended.elapsedMs < stalledDeadlineMs + 2_000,
     `the body read shares the deadline (${ended.note})`);
   const cancel = new AbortController();
   const stopTimer = setTimeout(() => cancel.abort(), 50);
