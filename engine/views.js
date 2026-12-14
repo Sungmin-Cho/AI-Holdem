@@ -1,5 +1,5 @@
 import { evaluate7 } from './evaluator.js';
-import { anteForBlind, blindsForLevel, legalFor } from './hand.js';
+import { anteForBlind, assertLastHandRules, blindsForLevel, legalFor } from './hand.js';
 import { seatedFromButton, positionsOf } from './positions.js';
 import { addDeadMoney, buildPots } from './sidepots.js';
 import { SAFE_ACTION_KEYS, rulesOfRecord } from '../shared/hand-replay.js';
@@ -11,8 +11,10 @@ export { SAFE_ACTION_KEYS };
 function currentHandData(state) {
   if (state.hand) return state.hand;
   if (state.lastHand) {
-    // A completed record's rules come from the same allow-list as every other reader.
+    // A completed record's rules come from the same allow-list as every other reader, and
+    // are this game's (its ante shown beside the record's).
     const rules = rulesOfRecord(state.lastHand);
+    assertLastHandRules(state);
     return {
       street: ['preflop', null, null, 'flop', 'turn', 'river'][state.lastHand.board?.length ?? 0] ?? null,
       board: state.lastHand.board ?? [],

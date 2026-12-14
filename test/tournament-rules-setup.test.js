@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliModeDefaults, normalizeSetup, setupToArgs } from '../shared/game-setup.js';
-import { assertNewGameRules, engineInitFlags, parseGameLoopArgs, standaloneBootstrapArgs } from '../tools/game-loop.js';
+import { assertNewGameRules, engineInitFlags, initArgText, parseGameLoopArgs, standaloneBootstrapArgs } from '../tools/game-loop.js';
 
 // Issue 406: the ante and payout settings, from the lobby setup through the game loop
 // to the engine CLI, are validated before anything is moved or stopped.
@@ -117,12 +117,21 @@ test('C4: the game loop parses, forwards and checks the options before it starts
   assert.equal(field({ ai: 2, stack: Math.floor(Number.MAX_SAFE_INTEGER / 3) + 1 }), 'USAGE:stack');
   assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: 5 }), 'USAGE:anteBbPercent');
   assert.equal(field({ ai: 1, payouts: 'sng-50-30-20' }), 'USAGE:payouts');
-  // A value init reads can still be too long to start it with: a padded number is
-  // refused before anything is stopped (1,024 characters at most).
-  assert.equal(field({ ai: 1, payouts: '0'.repeat(1_048_576) + '6000,4000' }), 'USAGE:payouts');
-  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '0'.repeat(1_048_576) + '50' }), 'USAGE:anteBbPercent');
-  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '0'.repeat(1022) + '50' }), 'ok');
-  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: '0'.repeat(1023) + '50' }), 'USAGE:anteBbPercent');
+  // A padded number init reads the same is written without its zeros, so it cannot make
+  // an argument too long to start init with: what passes here is what init is started with.
+  const pad = '0'.repeat(1_048_576);
+  assert.equal(field({ ai: pad + '1', payouts: pad + '6000,' + pad + '4000' }), 'ok');
+  assert.equal(field({ ai: 2, ante: 'bb', anteBbPercent: pad + '50', stack: pad + '5000', blinds: pad + '25/' + pad + '50', levelEvery: pad + '8' }), 'ok');
+  assert.deepEqual(engineInitFlags({ stack: pad + '5000', levelEvery: pad + '8', levelMinutes: pad + '2', blinds: pad + '25/' + pad + '50', stackBb: pad + '100',
+    hands: pad + '20', ante: 'bb', anteBbPercent: pad + '50', payouts: pad + '6000,' + pad + '4000' }), [
+    '--stack', '5000', '--level-every', '8', '--level-minutes', '2', '--blinds', '25/50', '--stack-bb', '100', '--hands', '20',
+    '--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '6000,4000']);
+  assert.deepEqual(['0', '-007', '00', '0/050', '0,0'].map(initArgText), ['0', '-7', '0', '0/50', '0,0']);
+  // Text that is not a number init reads is left for init to refuse: a preset id with
+  // padded digits is not made into another id, and a long word is still refused.
+  assert.equal(initArgText('sng-050-30-20'), 'sng-050-30-20');
+  assert.equal(field({ ai: 2, payouts: 'sng-050-30-20' }), 'USAGE:payouts');
+  assert.equal(field({ ai: 2, mode: 'x'.repeat(1_048_576) }), 'USAGE:mode');
   // The values a direct caller passes are checked as the engine CLI reads the flags the
   // launcher writes from them (an unknown mode, an object for the payouts, a fraction).
   assert.equal(field({ ai: 1, mode: 'tour', payouts: [6000, 4000] }), 'USAGE:mode');
@@ -332,6 +341,14 @@ test('C10: a loop bootstrap forwards the ante share and the payouts to engine in
   const at = initArgs.indexOf('--ante');
   assert.deepEqual(initArgs.slice(at, at + 6), ['--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '5000,3000,2000']);
   assert.equal(fs.existsSync(path.join(root, 'state.json')), false);
+  // Padded numbers reach init without their zeros, an old-rules game's blinds as well.
+  const pad = '0'.repeat(1_048_576);
+  await assert.rejects(loop.bootstrap({ ai: pad + '2', blinds: pad + '25/' + pad + '50', stack: pad + '5000', ante: 'bb', anteBbPercent: pad + '50',
+    payouts: pad + '6000,' + pad + '4000', opponentRuntime: 'policy' }), { code: 'TEST_STOP' });
+  assert.ok(initArgs.every((arg) => arg.length < 4096), 'every init argument is short');
+  for (const [flag, value] of [['--ai', '2'], ['--blinds', '25/50'], ['--stack', '5000'], ['--ante-bb-percent', '50'], ['--payouts', '6000,4000']]) {
+    assert.equal(initArgs[initArgs.indexOf(flag) + 1], value, flag);
+  }
 });
 
 test('C11: a direct bootstrap with options it cannot forward is refused before it locks or starts anything', async (t) => {

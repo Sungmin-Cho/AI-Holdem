@@ -950,6 +950,42 @@ function decisionIdOf(state) {
   return `d-${state.handNo}-${hand.street}-${hand.actionIndex}`;
 }
 
+// The one ante row a v3 hand carries: the big blind's, the configured share of the blind it
+// posted, capped by what it had left - or none when the blind took its whole stack.
+// Indexed, so a hole in the list is a missing row rather than a skipped one.
+function anteRowsAre(rows, blind, start, ante) {
+  const left = start - blind.amount;
+  const paid = left === 0 ? 0 : Math.min(left, anteForBlind(blind.amount, ante));
+  const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
+  return Array.isArray(rows) && rows.length === expected.length && expected.every((want, i) => {
+    const row = rows[i];
+    return row && typeof row === 'object' && Object.keys(row).length === 3 && row.playerId === want.playerId
+      && row.amount === want.amount && row.allIn === want.allIn;
+  });
+}
+
+const anteConfigured = (ante) => ante?.format === 'bb' && Number.isInteger(ante.bbPercent) && ante.bbPercent >= 10 && ante.bbPercent <= 100;
+
+// Issue 406: the last finished hand a state shows is one of this game's: rules 3 exactly in
+// a game with an ante (its row the configured share of the blind its big blind posted),
+// never in a game without. The record's own chips are checked by its readers.
+export function assertLastHandRules(state) {
+  const record = state.lastHand;
+  if (!record) return;
+  const refuse = (message) => {
+    throw Object.assign(new Error(`STATE_INVALID: ${message}`), { code: 'STATE_INVALID' });
+  };
+  const anteGame = Object.hasOwn(state.config ?? {}, 'ante');
+  if ((record.rulesVersion === 3) !== anteGame) refuse('the last hand\'s rules do not match the game');
+  if (!anteGame) return;
+  const blind = Array.isArray(record.posts) && record.posts.length === 2 ? record.posts[1] : null;
+  const start = record.startStacks?.[blind?.playerId];
+  if (!anteConfigured(state.config.ante) || !Number.isSafeInteger(blind?.amount) || !Number.isSafeInteger(start) || blind.amount > start
+    || !anteRowsAre(record.antes, blind, start, state.config.ante)) {
+    refuse('the last hand\'s ante is not the game\'s');
+  }
+}
+
 // Issue 406: the live hand's rules, checked before any of its chips are read (every
 // view, legal-move list and action goes through legalSnapshot). The rules version is
 // the game's: 3 exactly in a game with an ante, else 2 or none (legacy). A v3 hand
@@ -964,6 +1000,17 @@ export function assertLiveHandRules(state) {
     throw error;
   };
   const anteGame = Object.hasOwn(state.config ?? {}, 'ante');
+  // A seat is dealt in only with chips, and a new tournament ranks its busts by the stacks
+  // its seats started the hand with: an ante hand, or any hand of a new tournament, lists
+  // one positive chip count for each seat dealt in and no other.
+  if (Array.isArray(state.placements) || hand.rulesVersion === 3) {
+    const starts = hand.startStacks && typeof hand.startStacks === 'object' ? hand.startStacks : {};
+    const dealtIn = Object.keys(hand.holes ?? {});
+    if (Object.keys(starts).length !== dealtIn.length
+      || dealtIn.some((playerId) => !Number.isSafeInteger(starts[playerId]) || starts[playerId] <= 0)) {
+      refuse('the starting stacks are not the chips of the seats dealt in');
+    }
+  }
   if (hand.rulesVersion !== 3) {
     if ((hand.rulesVersion !== undefined && hand.rulesVersion !== 2) || anteGame || Object.hasOwn(hand, 'antes')) {
       refuse('the hand rules do not match the game');
@@ -971,14 +1018,8 @@ export function assertLiveHandRules(state) {
     return;
   }
   const ante = state.config?.ante;
-  if (!anteGame || ante?.format !== 'bb' || !Number.isInteger(ante.bbPercent) || ante.bbPercent < 10 || ante.bbPercent > 100
-    || !Array.isArray(hand.posts) || hand.posts.length !== 2 || !Array.isArray(hand.antes)) {
+  if (!anteGame || !anteConfigured(ante) || !Array.isArray(hand.posts) || hand.posts.length !== 2 || !Array.isArray(hand.antes)) {
     refuse('an ante hand needs the ante game, its two blinds and its ante rows');
-  }
-  // A seat is dealt in only with chips, as the finished record is read.
-  if (!hand.startStacks || typeof hand.startStacks !== 'object'
-    || Object.values(hand.startStacks).some((stack) => !Number.isSafeInteger(stack) || stack <= 0)) {
-    refuse('a seat was dealt in without chips');
   }
   // The two blind rows are this hand's blind seats (from the button, among the seats dealt
   // in; heads-up the button posts the small blind), each posting the level's blind or its
@@ -1001,18 +1042,8 @@ export function assertLiveHandRules(state) {
   if (!blind || !Number.isSafeInteger(blind.amount) || !Number.isSafeInteger(start) || blind.amount > start) {
     refuse('the big blind is not recorded');
   }
-  const left = start - blind.amount;
-  const paid = left === 0 ? 0 : Math.min(left, anteForBlind(blind.amount, ante));
-  const expected = paid === 0 ? [] : [{ playerId: blind.playerId, amount: paid, allIn: paid === left }];
   const rows = hand.antes;
-  // Indexed, so a hole in the list is a missing row rather than a skipped one.
-  if (rows.length !== expected.length || expected.some((want, i) => {
-    const row = rows[i];
-    return !row || typeof row !== 'object' || Object.keys(row).length !== 3 || row.playerId !== want.playerId
-      || row.amount !== want.amount || row.allIn !== want.allIn;
-  })) {
-    refuse('the ante rows are not the big blind\'s ante');
-  }
+  if (!anteRowsAre(rows, blind, start, ante)) refuse('the ante rows are not the big blind\'s ante');
   // Every chip a dealt seat brought is in its stack, its live contribution or its ante.
   if (Object.keys(hand.startStacks).some((playerId) => {
     const seat = state.seats.find((row) => row.playerId === playerId);

@@ -686,15 +686,24 @@ export function trimReviewReplays(records, budget = REVIEW_REPLAY_BUDGET_BYTES) 
   return { records: clone, stage: 'actions' };
 }
 
+// The text of an init option as init reads it (engine/init-options.js): an integer, a blind
+// pair or a payout list loses its leading zeros. A padded number init would read the same
+// could otherwise make an argument too long to start init with, found only after a forced
+// start has stopped the running game. Any other text is left as it is, for init to refuse.
+export function initArgText(value) {
+  const text = String(value);
+  return /^-?\d+$|^\d+\/\d+$|^\d+(,\d+)*$/.test(text) ? text.replace(/\d+/g, (digits) => digits.replace(/^0+(?=\d)/, '')) : text;
+}
+
 export function engineInitFlags(args = {}) {
   const extra = [];
-  if (args.stack !== undefined) extra.push('--stack', String(args.stack));
-  if (args.levelEvery !== undefined) extra.push('--level-every', String(args.levelEvery));
-  if (args.levelMinutes !== undefined) extra.push('--level-minutes', String(args.levelMinutes));
-  if (args.blinds !== undefined) extra.push('--blinds', String(args.blinds));
+  if (args.stack !== undefined) extra.push('--stack', initArgText(args.stack));
+  if (args.levelEvery !== undefined) extra.push('--level-every', initArgText(args.levelEvery));
+  if (args.levelMinutes !== undefined) extra.push('--level-minutes', initArgText(args.levelMinutes));
+  if (args.blinds !== undefined) extra.push('--blinds', initArgText(args.blinds));
   if (args.mode !== undefined) extra.push('--mode', String(args.mode));
-  if (args.stackBb !== undefined) extra.push('--stack-bb', String(args.stackBb));
-  if (args.hands !== undefined) extra.push('--hands', String(args.hands));
+  if (args.stackBb !== undefined) extra.push('--stack-bb', initArgText(args.stackBb));
+  if (args.hands !== undefined) extra.push('--hands', initArgText(args.hands));
   if (args.opponentRuntime !== undefined) extra.push('--opponent-runtime', validateOpponentRuntime(args.opponentRuntime));
   if (args.jevConfigFile) extra.push('--jev-config-file', args.jevConfigFile);
   if (args.showdownPolicy !== undefined) extra.push('--showdown-policy', String(args.showdownPolicy));
@@ -703,8 +712,8 @@ export function engineInitFlags(args = {}) {
   if (args.replayReveal !== undefined) extra.push('--replay-reveal', String(args.replayReveal));
   // Issue 406. 'off' (or nothing) leaves the engine default: no ante, winner-take-all.
   if (args.ante === 'bb') extra.push('--ante', 'bb');
-  if (args.anteBbPercent !== undefined) extra.push('--ante-bb-percent', String(args.anteBbPercent));
-  if (args.payouts !== undefined) extra.push('--payouts', Array.isArray(args.payouts) ? args.payouts.join(',') : String(args.payouts));
+  if (args.anteBbPercent !== undefined) extra.push('--ante-bb-percent', initArgText(args.anteBbPercent));
+  if (args.payouts !== undefined) extra.push('--payouts', initArgText(Array.isArray(args.payouts) ? args.payouts.join(',') : args.payouts));
   return extra;
 }
 
@@ -714,7 +723,6 @@ export const applyModeDefaults = cliModeDefaults;
 // every seat among them - before anything is locked, stopped or archived. The values are
 // serialized as the launcher writes them for `engine/cli.js init` and read with init's own
 // reading (engine/init-options.js), so what passes here is what init accepts.
-const MAX_INIT_ARGUMENT = 1024;
 const INIT_FLAG_FIELDS = {
   '--ai': 'aiCount', '--mode': 'mode', '--stack': 'stack', '--stack-bb': 'stack', '--hands': 'hands', '--blinds': 'blinds',
   '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
@@ -752,9 +760,6 @@ export function assertNewGameRules({
   for (let i = 0; i < argv.length; i += 2) {
     // engine/cli.js reads a value that starts with `--` as a missing value.
     if (argv[i + 1].startsWith('--')) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 필요합니다.`);
-    // A value init would read (a padded number) can still be too long to start init with,
-    // which a forced start finds only after it has stopped the running game.
-    if (argv[i + 1].length > MAX_INIT_ARGUMENT) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 너무 깁니다.`);
     flags[argv[i].slice(2)] = argv[i + 1];
   }
   try {
@@ -9221,7 +9226,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         }
       }
       if (!preinitialized && (opponentRuntime ?? opponentRuntimeOf()) === 'jev' && ai !== 0) await (opts.jevPreflight ?? preflightJev)();
-      const initArgs = ['init', '--ai', String(ai), ...engineInitFlags({
+      const initArgs = ['init', '--ai', initArgText(ai), ...engineInitFlags({
         stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands,
         opponentRuntime: opponentRuntime ?? opponentRuntimeOf(),
         showdownPolicy,
@@ -10264,7 +10269,7 @@ export async function initializePreparedSession(gameDir, args) {
     writeJsonAtomic(file, validateJevConfig(args.jevConfig ?? JEV_CONFIG));
     args = { ...args, jevConfigFile: file };
   }
-  const initArgs = ['init', '--ai', String(args.ai), '--game-dir', gameDir, ...engineInitFlags(args)];
+  const initArgs = ['init', '--ai', initArgText(args.ai), '--game-dir', gameDir, ...engineInitFlags(args)];
   if (Array.isArray(args.participants) && args.participants.length >= 1) {
     const file = path.join(gameDir, '.participants.json');
     writeJsonAtomic(file, {

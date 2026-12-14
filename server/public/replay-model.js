@@ -113,6 +113,8 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   if (replay.rulesVersion !== undefined && replay.rulesVersion !== 2 && replay.rulesVersion !== 3) return fail('rules');
   const rulesV3 = replay.rulesVersion === 3;
   if (rulesV3 ? !Array.isArray(replay.antes) || replay.antes.length > 1 : replay.antes !== undefined) return fail('ante');
+  // A seat is dealt in only with chips (the shared reader's rule for an ante record).
+  if (rulesV3 && players.some((playerId) => startStacks[playerId] === 0)) return fail('start-stacks');
   const posts = Array.isArray(replay.posts) ? replay.posts : [];
   for (const post of posts) {
     if (!known.has(post?.playerId) || !isAmount(post.amount) || post.amount > stacks[post.playerId]) return fail('post');
@@ -403,6 +405,8 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   }
   const endStacks = replay.endStacks ?? {};
   if (!players.every((playerId) => endStacks[playerId] === stacks[playerId])) return fail('end-stacks');
+  // Rules v3 (issue 406): a seat not dealt in (out of the tournament) ends with nothing.
+  if (rulesV3 && Object.keys(endStacks).some((playerId) => !players.includes(playerId) && endStacks[playerId] !== 0)) return fail('end-stacks');
   for (const playerId of players) contrib[playerId] = 0;
   snapshot({
     kind: 'result',

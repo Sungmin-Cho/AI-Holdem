@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
-import { assertLiveHandRules } from './engine/hand.js';
+import { assertLastHandRules, assertLiveHandRules } from './engine/hand.js';
 import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
 import { normalizePayouts } from './shared/payouts.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
@@ -717,6 +717,11 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
   }
   if (engineState.lastHand !== null) {
     validatePrivateRecord(engineState.lastHand, 'state.lastHand', { allowedPlayerIds: seatIds });
+    try {
+      assertLastHandRules(engineState);
+    } catch {
+      throw coded('PRIVATE_LITERAL_INVALID', 'state.lastHand does not hold the game\'s ante rules');
+    }
   }
   const lastHandNo = engineState.lastHand?.handNo ?? null;
   // `end --result abort`는 진행 중이던 핸드를 완료로 기록하지 않고 버린다(engine/cli.js의

@@ -72,13 +72,13 @@ export function uncalledReturnsMatch(returns, contrib) {
 // The exporter checks its canonical hand, which carries the same fields, with this too;
 // both callers check the blind and ante rows first.
 export function anteLedgerHolds(hand, antes) {
-  const chips = (value) => Number.isSafeInteger(value) && value >= 0;
+  // Every count read here is a positive chip count: a seat is dealt in only with chips, and
+  // the engine records no payment of nothing (a call of nothing is a check).
+  const chips = (value) => Number.isSafeInteger(value) && value > 0;
   const start = hand.startStacks ?? {};
   const seats = Object.keys(start);
-  // A seat is dealt in only with chips, so each one posts or pays something and the ante
-  // always has a first pot to join.
   if (!Array.isArray(hand.actions) || !Array.isArray(hand.pots) || !Array.isArray(hand.allIn) || !Array.isArray(hand.folded)
-    || !seats.every((playerId) => chips(start[playerId]) && start[playerId] > 0)) return false;
+    || !seats.every((playerId) => chips(start[playerId]))) return false;
   const spent = Object.fromEntries(seats.map((playerId) => [playerId, 0]));
   const contrib = { ...spent };
   const won = { ...spent };
@@ -152,26 +152,51 @@ export function anteLedgerHolds(hand, antes) {
     else expected.push({ amount, eligible });
     previous = level;
   }
-  if (expected.length > 0) expected[0].amount += antes.reduce((total, row) => total + row.amount, 0);
-  // Each recorded pot is that pot, at its own index, shared out whole to seats it was open to.
+  // Both blinds are paid, so there is always a first level for the ante to join.
+  expected[0].amount += antes.reduce((total, row) => total + row.amount, 0);
+  const oddOrder = oddChipOrderOf(hand, seats);
+  if (!oddOrder) return false;
+  // Each recorded pot is that pot, at its own index, shared out to seats it was open to as
+  // the engine shares it: the floor to each winner, then the odd chips one each in that order.
   if (hand.pots.length !== expected.length) return false;
   for (const [index, pot] of hand.pots.entries()) {
     const want = expected[index];
     if (pot?.potIndex !== index || pot.amount !== want.amount || !Array.isArray(pot.eligible) || !Array.isArray(pot.winners)
       || pot.eligible.length !== want.eligible.length || want.eligible.some((playerId) => !pot.eligible.includes(playerId))) return false;
-    // Each winner once, with a positive share (the engine's awards; the browser replay's).
-    let shared = 0;
-    if (new Set(pot.winners.map((winner) => winner?.playerId)).size !== pot.winners.length) return false;
-    for (const winner of pot.winners) {
-      if (!want.eligible.includes(winner?.playerId) || !chips(winner.share) || winner.share === 0) return false;
-      won[winner.playerId] += winner.share;
-      shared += winner.share;
-    }
-    if (shared !== pot.amount) return false;
+    // Each winner once, among the seats the pot was open to.
+    if (pot.winners.length === 0 || new Set(pot.winners.map((winner) => winner?.playerId)).size !== pot.winners.length
+      || pot.winners.some((winner) => !want.eligible.includes(winner?.playerId))) return false;
+    const ordered = [...pot.winners].sort((a, b) => oddOrder.indexOf(a.playerId) - oddOrder.indexOf(b.playerId));
+    const floor = Math.floor(pot.amount / ordered.length);
+    if (ordered.some((winner, at) => winner.share !== floor + (at < pot.amount % ordered.length ? 1 : 0))) return false;
+    for (const winner of ordered) won[winner.playerId] += winner.share;
   }
+  // A seat not dealt in (out of the tournament) ends with nothing.
   const end = hand.endStacks ?? {};
   return Number.isSafeInteger(paid)
-    && seats.every((playerId) => end[playerId] === start[playerId] - spent[playerId] + (hand.uncalledReturns?.[playerId] ?? 0) + won[playerId]);
+    && seats.every((playerId) => end[playerId] === start[playerId] - spent[playerId] + (hand.uncalledReturns?.[playerId] ?? 0) + won[playerId])
+    && Object.keys(end).every((playerId) => Object.hasOwn(start, playerId) || end[playerId] === 0);
+}
+
+// The engine's odd-chip order (engine/hand.js oddChipOrder): clockwise from the seat after
+// the button. A record and a replay projection name it by their positions, which are
+// engine/positions.js's labels from the button round the table (so they must be exactly
+// those); the exporter's canonical hand by its table seats and button. Null when a dealt
+// seat has no place in it.
+function oddChipOrderOf(hand, seats) {
+  const n = seats.length;
+  let round;
+  if (hand.positions !== undefined) {
+    const labels = n === 2 ? ['BTN/SB', 'BB']
+      : seats.map((_, i) => (i < 3 ? ['BTN', 'SB', 'BB'][i] : n >= 5 && i === n - 1 ? 'CO' : `UTG${i === 3 ? '' : `+${i - 3}`}`));
+    round = labels.map((label) => seats.find((playerId) => hand.positions?.[playerId] === label));
+  } else {
+    const table = Array.isArray(hand.tableSeats) ? hand.tableSeats : [];
+    const at = table.indexOf(hand.button);
+    round = at < 0 ? [] : [...table.slice(at), ...table.slice(0, at)];
+  }
+  if (!seats.every((playerId) => round.includes(playerId))) return null;
+  return [...round.slice(1), round[0]];
 }
 
 // Issue 406: a full ante (one that left the big blind chips) is the engine's share of the
