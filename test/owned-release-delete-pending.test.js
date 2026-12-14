@@ -1556,7 +1556,11 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
   assert.equal(typeof checkParents, 'function', 'tools/study-service.js exports checkParents');
   const refused = Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', fsCode: 'EBUSY' });
   // A completed read in the whole shape `readLock` gives: `evidence`, and `exact`, the identity of the directory it read.
-  const full = (fields) => ({ ...PARENT, evidence: null, exact: fields.stat ?? PARENT.stat, ...fields });
+  // Its identities are objects of its own (#393 (7), P5): a read never shares an object with the registration it is
+  // compared with, as a real read never does.
+  const own = (stat) => ({ ...stat });
+  const full = (fields) => ({ ...PARENT, stat: own(PARENT.stat), pidStat: own(PARENT.pidStat), evidence: null,
+    exact: own(fields.stat ?? PARENT.stat), ...fields });
   const cases = [
     // [label, read, counted alive, still registered]
     ['refused', () => { throw refused; }, false, true],
@@ -1565,8 +1569,17 @@ test('#384: a checkpoint whose read of a parent\'s loop lock throws keeps its re
     // A read that throws without a file-system code (the lock directory's identity disagreeing) observes nothing too.
     ['refused without an fs code', () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }); }, false, true],
     ['alive', () => full({ status: 'alive' }), true, true],
-    ['start time not proved', () => full({ status: 'unknown' }), false, false],
-    ['no pid file', () => ({ status: 'unknown', stat: PARENT.stat, exact: PARENT.stat }), false, false],
+    // #388 (1): a completed read of the registration's own lock (directory, pid file, pid, start time) that cannot prove
+    // its owner (`unknown`) observes nothing either: kept, not counted alive. Without its pid file, or with another
+    // record, the directory no longer holds the registered lock: ended, as before.
+    ['start time not proved', () => full({ status: 'unknown' }), false, true],
+    ['no pid file', () => ({ status: 'unknown', stat: own(PARENT.stat), exact: own(PARENT.stat) }), false, false],
+    ['start time not proved, another pid file', () => full({ pidStat: { dev: 1n, ino: 9n }, status: 'unknown' }), false, false],
+    ['start time not proved, another pid', () => full({ pid: 4243, status: 'unknown' }), false, false],
+    ['start time not proved, another start time', () => full({ startTime: 'utc-v1:Mon Dec  7 11:00:00 2026', status: 'unknown' }), false, false],
+    // The evidence line too (#256): identities that all compare equal beside another line are another stored record.
+    ['start time not proved, another evidence line', () => full({ evidence: 'linux-v1:boot=00000000-0000-4000-8000-000000000002;pidns=4026531836;timens=none;start=20', status: 'unknown' }), false, false],
+    ['another evidence line', () => full({ evidence: 'linux-v1:boot=00000000-0000-4000-8000-000000000002;pidns=4026531836;timens=none;start=20', status: 'alive' }), false, false],
     ['dead', () => full({ status: 'dead' }), false, false],
     ['no lock', () => null, false, false],
     ['another pid', () => full({ pid: 4243, status: 'alive' }), false, false],
@@ -2905,6 +2918,38 @@ for (const stage of ['opened', 'after']) {
     assert.equal(seen.length, 1, 'the refusal looked for the reclaim once');
   });
 }
+
+test('#388 (3a): a reclaim that pins the file during a read cut short by end of file is read again', { timeout: STOP_BUDGET }, async (t) => {
+  // The second name is judged before the short read: the read that ends early is the reclaim's to settle, and the read
+  // again finds the record whole. Judged the other way round, the short read would be final.
+  const { first, api, pidFile } = await stoppedWithDeadLock(t);
+  const aside = path.join(lockPath(first.storeDir), `pid.reclaim.${process.pid}.abcd1234`);
+  t.after(() => fs.rmSync(aside, { force: true }));
+  const original = { open: fs.openSync.bind(fs), read: fs.readSync.bind(fs) };
+  let pidFd = null;
+  let transfers = 0;
+  let cut = true;
+  t.mock.method(fs, 'openSync', (file, ...rest) => {
+    const fd = original.open(file, ...rest);
+    if (path.basename(String(file)) === 'pid' && path.basename(path.dirname(String(file))) === 'study.lock.d') { pidFd = fd; transfers = 0; }
+    return fd;
+  });
+  t.mock.method(fs, 'readSync', (fd, buffer, offset, length, position) => {
+    if (!cut || fd !== pidFd) return original.read(fd, buffer, offset, length, position);
+    transfers += 1;
+    if (transfers === 1) {
+      fs.linkSync(pidFile, aside);
+      return original.read(fd, buffer, offset, length - 1, position);
+    }
+    cut = false;
+    return 0;
+  });
+  const { seen, hooks } = lockListings(t);
+  hooks.onListing = () => { hooks.onListing = null; fs.unlinkSync(aside); };
+  assert.deepEqual(await api.inspectStudyService(first.storeDir), { status: 'stopped' });
+  assert.equal(cut, false, 'the read was cut short by end of file');
+  assert.equal(seen.length, 1, 'the refusal looked for the reclaim once');
+});
 
 test('#319 F4: a reclaim that ends just before the listing is not taken for a foreign name', { timeout: STOP_BUDGET }, async (t) => {
   for (const [label, finish] of [

@@ -394,8 +394,8 @@ function unsafeFile(stat, privateMode, file) {
 function safeFile(stat, privateMode, file) {
   return unsafeFile(stat, privateMode, file) === null;
 }
-function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized = false, reclaimState } = {}) {
-  if (process.platform === 'win32' && !inTransaction) return aclTransaction(ctx, () => readPrivate(ctx, file, maxBytes, { privateMode, allowOversized, reclaimState }));
+function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized = false, reclaimState, readOn = false } = {}) {
+  if (process.platform === 'win32' && !inTransaction) return aclTransaction(ctx, () => readPrivate(ctx, file, maxBytes, { privateMode, allowOversized, reclaimState, readOn }));
   assertContext(ctx);
   const before = statOrNull(file);
   if (!before) return null;
@@ -430,19 +430,40 @@ function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized =
     assertContext(ctx);
     if (allowOversized && opened.size > maxBytes) return { text: null, stat: opened };
     const bytes = Buffer.alloc(opened.size);
-    // #384, a stated boundary: one readSync, and only what it returned is parsed, as it always was. A record of this
-    // build is written once in a temporary directory and renamed into place, never written in place — but a transfer
-    // can still come back short (a FUSE file opened direct-I/O may return fewer bytes than its size): a four-line
-    // record (#256) cut inside its last number — the start tick read with digits missing — can read `dead` for
-    // `alive` (another tick in the same namespaces is death). The fix there is reading on to the size or
-    // EOF, not refusing. A build from before #157 writes its three-line record in place, and a strict prefix of it
-    // does not parse (`unknown`); fstat sees only what is written so far, so a length check cannot tell. Refusing a
-    // short read was weighed and withdrawn: the refusal becomes a thrown read with its own new boundaries.
-    const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    // #388 (3a): a transfer can come back short (a FUSE file opened direct-I/O may return fewer bytes than its size).
+    // A lock record (`readOn`) is read on to the size it was opened at: a four-line record (#256) cut inside its last
+    // number — the start tick read with digits missing — would read `dead` for `alive`. End of file before that size
+    // (the file system answered less than it said it held) refuses the read (`read:after:short`), as any other read
+    // that cannot see the whole record: a prefix may parse as another owner's record. A lock
+    // record is always a new file in a newly made directory (renamed into place by this build; written after its
+    // mkdir by a build from before #157), so no two generations share its inode and reading on cannot join them —
+    // given what engine/state.js (#385 (3)) already requires: builds are switched across #157 only with every lock
+    // user of the store stopped. A build from before #157 sharing the store writes its record by path, and can write it
+    // into a directory this build renamed over its own empty one; transfers either side of that write can join two
+    // owners' records (`dead` for a live owner) — outside this guarantee, as the two owners it follows from are. Each
+    // further transfer first checks the caller's budget: a spent one ends the read as a thrown read (#306). With no
+    // budget (the service child) the transfers are bounded by the record's size alone, as the engine's own reads are.
+    // The check admits a transfer, it does not bound one: a transfer begun with a millisecond left can outlast the
+    // budget on a file system that stalls in it — as the first transfer always could.
+    // A stated boundary: the descriptor keeps its single transfer — it is rewritten in place (`publish`), and two
+    // transfers either side of a rewrite could join two generations into one valid record. A short one is parsed as it
+    // is, as it always was: whole JSON (the rewrite's shorter generation) is used, a prefix is corrupt — what its
+    // caller does with that is unchanged (#388 (3a′)). Also stated: a build from before #157 writes its three-line
+    // record in place, and a strict prefix of it does not parse (`unknown`); an end marker would only mark records
+    // written by builds that know it, and older readers would take a marked record for an unknown format — not done
+    // (#388 (3b)).
+    let length = 0;
+    for (;;) {
+      const more = fs.readSync(fd, bytes, length, bytes.length - length, length);
+      length += more;
+      if (!readOn || more === 0 || length >= bytes.length) break;
+      platformTimeout(1);
+    }
     const after = fstatExact(fd);
     const afterRefusal = !sameInode(opened, statOrNull(file)) ? 'replaced'
       : after.size > maxBytes ? 'size' : unsafeFile(after, privateMode, file);
     if (afterRefusal) return refuse('after', afterRefusal);
+    if (readOn && length < bytes.length) return refuse('after', 'short');
     assertContext(ctx);
     return { text: bytes.subarray(0, length).toString('utf8'), stat: opened };
   } catch (error) {
@@ -518,7 +539,7 @@ function readLock(ctx, parent = false) {
     throw error;
   }
   const exact = exactInode(file);
-  const pidFile = readPrivate(ctx, path.join(file, 'pid'), 256, { privateMode: false, reclaimState: () => reclaimAsideState(file) });
+  const pidFile = readPrivate(ctx, path.join(file, 'pid'), 256, { privateMode: false, reclaimState: () => reclaimAsideState(file), readOn: true });
   let after;
   try { after = directory(file); }
   catch (error) {
@@ -699,6 +720,16 @@ async function waitForLiveService(ctx, owner, deadline, { expectedInstanceId, st
   }
   fail();
 }
+// A parent's registration is granted on proof: its lock read alive, with its pid and start time. A stated boundary
+// (#388 (1)): a read that completes without that proof — `unknown` (a start time that cannot be looked up just now, the
+// directory without its pid file for a moment) or `null` (the path found gone or replaced) — refuses the attach, 409
+// PARENT_IDENTITY_MISMATCH, final for the client (#384), so the step that registers fails: a game boot that met it
+// before its session was committed is set up again, a committed one is resumed; a publish recovery in a running game
+// (the game loop's server recovery attaches again even when it keeps its relay) fails before it publishes. The
+// checkpoint keeps a registration whose own lock it read
+// whole with the owner not proved (`checkParents`; a record that does not parse, or a directory without its pid file,
+// ends it there as before); the request cannot: telling a passing failure from a real mismatch would need a second
+// refusal code, which older clients read as a mismatch anyway.
 function validateParent(ctx, identity) {
   if (!identity || Object.keys(identity).some((key) => !['pid','startTime'].includes(key))
     || !Number.isSafeInteger(identity.pid) || identity.pid < 1 || typeof identity.startTime !== 'string') fail('PARENT_IDENTITY_MISMATCH');
@@ -728,7 +759,13 @@ async function attachParent(ctx, value, identity, deadline) {
   while (platformNow() < deadline) {
     // A parsed refusal is final (#384): classified outside the try, it is neither sent again nor followed by another
     // read of the parent. A request that got no parsed answer, and the check of the parent after a 200, go through
-    // main's catch (`attachFailedOnce`), whose rule decides whether the request is sent again.
+    // main's catch (`attachFailedOnce`), whose rule decides whether the request is sent again. #388 (7), a stated
+    // boundary: a parsed refusal that would pass if sent again (409 PARENT_IDENTITY_MISMATCH from a start time the
+    // child could not look up just then, 500 STUDY_DESCRIPTOR_CORRUPT from a refused read of the parent, 500 ERROR from
+    // a passing file system error while the child handled it) carries the same body as one that lasts (a real
+    // mismatch, a child stopping on its own lock, a lasting error), which a resend would wait on to the deadline. The
+    // step that met it fails: a boot is set up again if its session was not yet committed, resumed if it was; a publish
+    // recovery in a running game fails before it publishes.
     let response = null;
     try {
       response = await httpJson(value, '/internal/parent-attach', { control: true, body: identity, deadline });
@@ -871,6 +908,13 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     if (descriptor.state === 'valid') {
       if (descriptor.value.storeIdentity !== ctx.storeIdentity
         || descriptorIdentityStatus(descriptor.value, owner) !== 'dead') fail();
+      // A stated boundary (#388 (2)): a dead owner whose recorded identity (pid, start time) is not the dead
+      // descriptor's (the lock a reclaiming child left, beside the descriptor of the owner it reclaimed from) is refused
+      // here, and an `unknown` owner is polled to the deadline: the pair stays until it is removed by hand. Recovering
+      // on its own would let a child overwrite a descriptor it does not own — a change to the lifetime lock's start
+      // condition, not made here. The records are what is compared: two dead processes whose recorded pid and start
+      // time match exactly are taken for one owner, and the start goes on — on POSIX (`utc-v1`) a start time is kept
+      // to the second, so two such processes started in the same second match.
       if (owner && (owner.pid !== descriptor.value.pid || owner.startTime !== descriptor.value.startTime)) fail();
     }
     // A read like the first: on Windows it lists the lock and descriptor names again (#306 r1).
@@ -1202,17 +1246,36 @@ function holdUntilFile(file) {
 }
 // #384: one checkpoint's look at the registered parents — true when one of them is proved alive. A read that throws (a
 // sharing violation, a name pending deletion, any failure) observes nothing: the registration stays, though it does
-// not count as alive this time. What a completed read returns is judged as before: the same live lock counts, anything
-// else (no lock, an owner not proved, a dead owner, another lock) ends the registration. `unread` (a WeakSet of
-// registration entries) and `note(kind, key, parent, error)` say once when an entry's reads start throwing ('unread')
-// and once when one completes again ('read'); a note that throws changes nothing decided here.
-// Stated boundaries, main's and unchanged: a completed read's value decides without other evidence — a directory left
-// without its pid file in a #148 fallback window or a start time that cannot be looked up (`unknown`), a directory
-// check that failed and then found the path gone or replaced (`null`) all end the registration. (Two directory checks
-// that both completed and disagree throw: the registration stays.) And the ACL transaction
-// around the checkpoint proves the parent's loop.lock.d and pid as candidates too: a parent that lets its lock go while
-// its pid file is pending deletion (Node 20, no POSIX delete) makes that proof answer EPERM and stops the service —
-// fixing that means splitting the service's own-lock proof from its watch of parents (a lifetime lock change).
+// not count as alive this time. #388 (1): so does a completed read of the registration's own lock — the same directory,
+// pid file, pid, start time and evidence line (`sameRecord`) — that cannot prove its owner (`unknown`: a start time that cannot be looked up, or moved
+// with the clock) — handled as a read that threw, notes included. What any other completed read returns is judged as
+// before: the same live lock counts; no lock, a dead owner, another lock, or an unproven read of anything but that lock
+// ends the registration — a directory without its pid file (a release or reclaim between its unlink and rmdir) or with
+// another record no longer holds the registered lock, and a lock installed there later is not counted under it however
+// its identities compare. A kept registration never counts alive, so the idle rule is unchanged; one whose lock stays
+// unproven (a dead parent's record without evidence whose pid was given out again) stays registered, uncounted and read
+// again at every checkpoint (each registration reads its own), until a read ends it or the service stops. A later read
+// that compares alive counts it, as the live branch counts any read that compares alive: a false comparison (a dead
+// parent's pid given out again whose start time comes to read the same, the evidence not readable here) costs service
+// lifetime while it lasts — the same reading counted on main had it come first — and never an ownership, which the
+// engine judges on its own. `unread` (a WeakSet of registration entries) and
+// `note(kind, key, parent, error)` say once when an entry's reads start throwing or stay unproven ('unread') and once
+// when one completes again ('read'); a note that throws changes nothing decided here.
+// Stated boundaries, unchanged: a directory check that failed and then found the path gone or replaced (`null`) ends
+// the registration. (Two directory checks that both completed and disagree throw: the registration stays.) And the ACL
+// transaction around the checkpoint proves the parent's loop.lock.d and pid as candidates too: a parent that lets its
+// lock go while its pid file is left pending deletion (a remover without POSIX delete — Node 20, or a file system that
+// refuses it) makes that proof answer EPERM and stops the service — fixing that means splitting the service's own-lock
+// proof from its watch of parents (a lifetime lock change).
+// The registered lock's stored record: the same directory, pid file, pid and start time, and the same evidence line
+// (#256; none on a three-line record). A record is never rewritten, so a read of that record gives the same line; a
+// record with another line beside identities that all compare equal (inode numbers and a pid given out again, a start
+// time to the same second; or the same process writing its record again once its evidence could be read) is another
+// stored record, and the registration ends. A record equal in every stored field is not told apart from it — the same
+// process holding the same names again, inode numbers given out again, is counted under the registration keyed to that
+// process, as a live read always was; what a read of such a record proves is the identity verdict's (see
+// `checkParents`).
+const sameRecord = (a, b) => sameLock(a, b) && (a?.evidence ?? null) === (b?.evidence ?? null);
 export function checkParents(parents, read, { unread = null, note = null } = {}) {
   const tell = (...args) => { try { note?.(...args); } catch { /* a note only */ } };
   let liveParent = false;
@@ -1222,8 +1285,12 @@ export function checkParents(parents, read, { unread = null, note = null } = {})
       if (unread && !unread.has(parent)) { unread.add(parent); tell('unread', key, parent, error); }
       continue;
     }
+    if (current?.status === 'unknown' && sameRecord(parent, current)) {
+      if (unread && !unread.has(parent)) { unread.add(parent); tell('unread', key, parent, { code: 'unknown' }); }
+      continue;
+    }
     if (unread?.has(parent)) { unread.delete(parent); tell('read', key, parent); }
-    if (current?.status === 'alive' && sameLock(parent, current)) liveParent = true;
+    if (current?.status === 'alive' && sameRecord(parent, current)) liveParent = true;
     else parents.delete(key);
   }
   return liveParent;
@@ -1342,6 +1409,12 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       },
       onActivity() { lastActivity = Date.now(); },
       parentRegistry: { controlToken,
+        // A stated boundary (#388 (1)): an attach whose body arrives after a stop began (past `beforeRequest`, while
+        // the stop waits on the lab's cleanup) is still registered and answered 200; the service stops moments later.
+        // When that attach is the one whose URL the game's relay keeps (its ensure after the commit), the table keeps
+        // linking to the stopped service; the lobby's study button (POST /api/study, a fresh ensure) starts a new one.
+        // An attach before the commit only registers: its handle is discarded, and the relay's own ensure decides the
+        // URL. Refusing it here would fail that game's boot instead.
         attach(identity) {
           const parent = validateParent(ctx, identity);
           parents.set(`${parent.pid}:${parent.startTime}`, parent); lastActivity = Date.now(); hadLiveParent = true;
