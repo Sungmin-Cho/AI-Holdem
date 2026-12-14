@@ -1,0 +1,388 @@
+// The solver kernel (training/solver/kernel*.js) in one thread: bit for bit the numbers of cfr.js, its reference, on
+// every turn and river preset and on spots that reach the kernel's other paths; the shared storage the lab's query
+// view will use; fail-closed traversals; and the terminal utility it takes (chip EV by default, a general table).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createSolver } from '../training/solver/cfr.js';
+import { LANES, NODE, createPart } from '../training/solver/kernel.js';
+import { bindStorage, bindTree, prepareKernelSpot, verifyStorage } from '../training/solver/kernel-tree.js';
+import { createLocalSolver, createSplitSolver, planSplit, sameThreadTransport } from '../training/solver/kernel-split.js';
+import { UTILITY_LIMIT, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
+import { createWorkerSolver } from '../tools/solver-workers.js';
+import { CHIP, enumerateValues, kernelBytes, presetSpec, referenceBytes, referenceFor, spec, strategyDifference, strategyFromPages,
+  treeFor, utilityOfNode, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
+
+const codeOf = (run) => { try { run(); } catch (error) { return error.code; } return null; };
+
+/**
+ * Runs cfr.js and the kernel side by side: lanes chosen per block (null), off (0), forced (8), and shared storage
+ * (the kernel writing into a second cfr.js solver's arrays, that solver then queried). At every checkpoint every
+ * regret and strategy-sum cell, and the exploitability, must be the same bits; the shared view's queries too.
+ */
+function sideBySide(t, description, checkpoints) {
+  const kernelSpot = prepareKernelSpot(description);
+  const reference = referenceFor(kernelSpot, description);
+  const runs = [null, 0, LANES].map((lanes) => ({ lanes, local: createLocalSolver({ spot: kernelSpot, lanes }) }));
+  const viewTree = treeFor(kernelSpot, description);
+  const view = createSolver({ tree: viewTree, board: kernelSpot.board, hands: kernelSpot.hands });
+  const binding = bindStorage(kernelSpot, viewTree);
+  const shared = createLocalSolver({ spot: kernelSpot, binding });
+  const last = Math.max(...checkpoints);
+  for (let it = 1; it <= last; it += 1) {
+    reference.solver.iterate();
+    for (const run of runs) assert.equal(run.local.solver.iterate(), it);
+    assert.equal(shared.solver.iterate(), it);
+    if (!checkpoints.includes(it)) continue;
+    const expected = referenceBytes(reference.nodes);
+    const gap = reference.solver.exploitability();
+    for (const run of runs) {
+      const got = kernelBytes(run.local.pages());
+      assert.ok(got.regrets.equals(expected.regrets), `${t} lanes ${run.lanes}: regrets after ${it}`);
+      assert.ok(got.sums.equals(expected.sums), `${t} lanes ${run.lanes}: strategy sums after ${it}`);
+      assert.ok(Object.is(run.local.solver.exploitability(), gap), `${t} lanes ${run.lanes}: exploitability after ${it}`);
+    }
+    const bound = { regrets: Buffer.concat(binding.regret.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength))),
+      sums: Buffer.concat(binding.sum.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength))) };
+    assert.ok(bound.regrets.equals(expected.regrets) && bound.sums.equals(expected.sums), `${t} shared storage after ${it}`);
+    assert.ok(Object.is(shared.solver.exploitability(), gap), `${t} shared: kernel exploitability after ${it}`);
+    // The view's queries read the cells the kernel wrote, with cfr.js's own code.
+    assert.ok(Object.is(view.exploitability(), gap), `${t} shared: view exploitability after ${it}`);
+    assert.ok(Object.is(view.gameValue(0), reference.solver.gameValue(0)), `${t} shared: game value after ${it}`);
+    const viewNodes = bindTree(kernelSpot, viewTree);
+    viewNodes.forEach((node, k) => {
+      const mine = view.averageStrategy(node);
+      const theirs = reference.solver.averageStrategy(reference.nodes[k]);
+      assert.ok(Buffer.from(mine.buffer).equals(Buffer.from(theirs.buffer)), `${t} shared: average strategy ${k} after ${it}`);
+    });
+    for (const p of [0, 1]) {
+      const at = (solver, root) => Buffer.from(solver.valuesAt(root, p, Float64Array.from(kernelSpot.hands[1 - p].weight), []).buffer);
+      assert.ok(at(view, viewTree.root).equals(at(reference.solver, reference.tree.root)), `${t} shared: values at the root after ${it}`);
+    }
+  }
+  return { kernelSpot, runs, reference };
+}
+
+for (const street of ['river', 'turn']) {
+  for (const tree of ['light', 'standard', 'big']) {
+    test(`the kernel is cfr.js bit for bit: ${street} ${tree} preset, 1, 10 and 30 iterations`, () => {
+      const { runs } = sideBySide(`${street}-${tree}`, presetSpec(street, tree), [1, 10, 30]);
+      // Forced lanes really ran: every block batched both kinds of terminal.
+      const forced = runs.find((run) => run.lanes === LANES).local;
+      assert.ok(forced.lanes.blocks > 0 && forced.lanes.fold === forced.lanes.blocks && forced.lanes.showdown === forced.lanes.blocks);
+      assert.equal(runs.find((run) => run.lanes === 0).local.lanes.blocks, 0);
+    });
+  }
+}
+
+test('lanes forced on blocks whose terminals do not fill the last group of eight', () => {
+  const description = presetSpec('river', 'standard');
+  const kernelSpot = prepareKernelSpot(description);
+  const counts = kernelSpot.templateSet.templates.map((T) => {
+    let folds = 0;
+    let shows = 0;
+    for (let node = 0; node < T.size; node += 1) { folds += T.kind[node] === NODE.FOLD ? 1 : 0; shows += T.kind[node] === NODE.SHOWDOWN ? 1 : 0; }
+    return [folds, shows];
+  });
+  assert.ok(counts.some(([folds, shows]) => folds % LANES !== 0 || shows % LANES !== 0), 'a tail group exists');
+  sideBySide('river-standard-tail', description, [1, 5]);
+});
+
+test('the kernel is cfr.js bit for bit where it takes its other paths', () => {
+  const turn = presetSpec('turn', 'standard');
+  // A called all-in: the runout templates (no decision, a card, a showdown).
+  const short = { ...turn, stack: 6 };
+  const shortSpot = prepareKernelSpot(short);
+  assert.ok(shortSpot.templateSet.templates.some((T) => T.runout), 'an all-in runout is in the tree');
+  sideBySide('turn-short', short, [1, 10]);
+  // Nothing behind: the root is a deal, every block a runout.
+  sideBySide('turn-stack-0', { ...presetSpec('turn', 'light'), stack: 0 }, [1, 3]);
+  // A line and an observed action: the root template is the line's.
+  sideBySide('turn-line', { ...presetSpec('turn', 'light'), line: [{ player: 0, kind: 'check' }], observed: { player: 1, kind: 'bet', to: 3 } }, [1, 5]);
+  // Uneven ranges with ties (a straight on board) and, after some iterations, zero reach where a strategy is pure.
+  const ties = spec({ street: 'river', board: ['2c', '3d', '4h', '5s', '9c'], pot: 7.3, stack: 6,
+    ranges: [{ A6s: 1, 66: 0.3, KQo: 1, A2s: 0.7, 77: 1 }, { A6o: 0.5, 66: 1, 88: 1, KJs: 0.25 }], tree: { bet: [0.33, 0.75], raise: [0.6], maxRaises: 2 } });
+  const { kernelSpot: tiesSpot, runs } = sideBySide('river-ties', ties, [1, 10, 30]);
+  let pure = false;
+  const tree = treeFor(tiesSpot, ties);
+  const strategy = strategyFromPages(tiesSpot, tree, runs[0].local.pages());
+  (function visit(node) {
+    if (node.type !== 'decision') return;
+    if (strategy(node).some((x) => x === 0)) pure = true;
+    node.children.forEach(visit);
+  })(tree.root);
+  assert.ok(pure, 'some average strategy is exactly zero somewhere: zero reach was in play');
+  // A flop spot split at the turn in one thread (the upper part, then every turn card's blocks).
+  const flop = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 5,
+    ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  sideBySide('flop-minimal-5', flop, [1, 3]);
+});
+
+// ------------------------------------------------------------ shared storage
+const ONE_EACH = spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '9c'], pot: 10, stack: 30, ranges: [{ KK: 1 }, { 99: 1 }],
+  tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+
+test('shared storage binds by address: kernel ordinal k is the view node at the same (exit, card) path, not the k-th id', () => {
+  const kernelSpot = prepareKernelSpot(ONE_EACH);
+  assert.deepEqual([kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length], [1, 1]);
+  const tree = treeFor(kernelSpot, ONE_EACH);
+  const nodes = bindTree(kernelSpot, tree);
+  // The first street's decisions come first in the kernel's order; buildTree numbers them depth first, so the ones
+  // after the first deal have large ids.
+  const turnIds = tree.decisions.filter((node) => node.street === 'turn').map((node) => node.id);
+  assert.equal(turnIds.length, 4);
+  assert.deepEqual(nodes.slice(0, 4).map((node) => node.id), turnIds);
+  assert.notDeepEqual(turnIds, [0, 1, 2, 3]);
+  assert.ok(nodes.some((node, k) => node.id !== k));
+  assert.equal(new Set(nodes).size, tree.decisions.length);
+});
+
+test('shared storage is refused, before anything is solved, unless every array is the node own, of the right length', () => {
+  const kernelSpot = prepareKernelSpot(ONE_EACH);
+  const fresh = () => {
+    const tree = treeFor(kernelSpot, ONE_EACH);
+    createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+    return tree;
+  };
+  // A short array.
+  let tree = fresh();
+  tree.decisions[3].regret = new Float32Array(tree.decisions[3].regret.length - 1);
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // Two decisions of different lengths swap arrays.
+  tree = fresh();
+  const longer = tree.decisions.find((node) => node.regret.length !== tree.decisions[0].regret.length);
+  assert.ok(longer, 'a decision with another length');
+  [tree.decisions[0].sum, longer.sum] = [longer.sum, tree.decisions[0].sum];
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // Two decisions share one array, or two views of one buffer.
+  tree = fresh();
+  const twin = tree.decisions.find((node, k) => k > 0 && node.regret.length === tree.decisions[0].regret.length);
+  twin.regret = tree.decisions[0].regret;
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  tree = fresh();
+  const buffer = new ArrayBuffer(tree.decisions[0].regret.byteLength * 2);
+  tree.decisions[0].regret = new Float32Array(buffer, 0, tree.decisions[0].regret.length);
+  tree.decisions[0].sum = new Float32Array(buffer, tree.decisions[0].regret.byteLength, tree.decisions[0].sum.length);
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // A tree of another game: the nodes differ in order.
+  const other = spec({ ...ONE_EACH, tree: { bet: [0.75], raise: [], maxRaises: 0 } });
+  const otherTree = treeFor(prepareKernelSpot(other), other);
+  createSolver({ tree: otherTree, board: kernelSpot.board, hands: kernelSpot.hands });
+  assert.equal(codeOf(() => bindStorage(kernelSpot, otherTree)), 'SOLVER_INTERNAL');
+  // Float64 storage is not the kernel's.
+  tree = treeFor(kernelSpot, ONE_EACH);
+  createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands, float64: true });
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // An array replaced after binding is seen before the next solve (the lab's "solve more").
+  tree = fresh();
+  const binding = bindStorage(kernelSpot, tree);
+  verifyStorage(binding);
+  tree.decisions[2].sum = new Float32Array(tree.decisions[2].sum.length);
+  assert.equal(codeOf(() => verifyStorage(binding)), 'SOLVER_INTERNAL');
+});
+
+test('two decisions of the same length may swap arrays: the binding follows the nodes, and the view answers as cfr.js', () => {
+  const description = presetSpec('turn', 'light');
+  const kernelSpot = prepareKernelSpot(description);
+  const reference = referenceFor(kernelSpot, description);
+  const viewTree = treeFor(kernelSpot, description);
+  const view = createSolver({ tree: viewTree, board: kernelSpot.board, hands: kernelSpot.hands });
+  const [a, b] = viewTree.decisions.filter((node) => node.regret.length === viewTree.decisions[1].regret.length && node.player === viewTree.decisions[1].player);
+  [a.regret, b.regret] = [b.regret, a.regret];
+  [a.sum, b.sum] = [b.sum, a.sum];
+  const shared = createLocalSolver({ spot: kernelSpot, binding: bindStorage(kernelSpot, viewTree) });
+  for (let it = 0; it < 4; it += 1) { reference.solver.iterate(); shared.solver.iterate(); }
+  assert.ok(Object.is(view.exploitability(), reference.solver.exploitability()));
+  const refNodes = reference.tree.decisions;
+  viewTree.decisions.forEach((node, k) => {
+    assert.ok(Buffer.from(view.averageStrategy(node).buffer).equals(Buffer.from(reference.solver.averageStrategy(refNodes[k]).buffer)), `node ${k}`);
+  });
+});
+
+// ------------------------------------------------------------ fail-closed
+test('a traversal that throws leaves the iteration uncounted and the solver broken; later calls are refused', () => {
+  const kernelSpot = prepareKernelSpot(presetSpec('turn', 'light'));
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot);
+  const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+  const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+  let calls = 0;
+  const transport = { sync: true, eval(step) { calls += 1; if (calls === 4) throw Object.assign(new Error('injected'), { code: 'SOLVER_TOO_LARGE' }); return inner.eval(step); } };
+  const solver = createSplitSolver({ spot: kernelSpot, plan, upper, transport, utility });
+  assert.equal(solver.iterate(), 1);
+  // The second traversal of the second iteration fails.
+  assert.equal(codeOf(() => solver.iterate()), 'SOLVER_TOO_LARGE');
+  assert.equal(solver.iteration, 1);
+  assert.equal(solver.broken.code, 'SOLVER_TOO_LARGE');
+  assert.equal(codeOf(() => solver.iterate()), 'SOLVER_TOO_LARGE');
+  assert.equal(codeOf(() => solver.exploitability()), 'SOLVER_TOO_LARGE');
+  assert.equal(codeOf(() => solver.gameValue(0)), 'SOLVER_TOO_LARGE');
+  assert.equal(calls, 4, 'nothing ran after the failure');
+  // A river spot has no transport step: the upper part's own failure breaks it the same way.
+  const river = prepareKernelSpot(presetSpec('river', 'light'));
+  const riverUtility = chipUtility(river);
+  const riverPlan = planSplit(river);
+  const riverUpper = createPart({ spot: river, utility: riverUtility, role: 'upper' });
+  const bottomUp = riverUpper.bottomUp.bind(riverUpper);
+  riverUpper.bottomUp = (pl, mode, sums) => { if (pl === 1) throw new Error('not a kernel code'); return bottomUp(pl, mode, sums); };
+  const riverSolver = createSplitSolver({ spot: river, plan: riverPlan, upper: riverUpper, transport: sameThreadTransport({ spot: river, plan: riverPlan, utility: riverUtility }), utility: riverUtility });
+  assert.equal(codeOf(() => riverSolver.iterate()), 'SOLVER_INTERNAL');
+  assert.equal(riverSolver.iteration, 0);
+});
+
+test('threads 0: one operation at a time, a storage copy that later iterations do not touch, nothing after close', async () => {
+  const kernelSpot = prepareKernelSpot(presetSpec('river', 'light'));
+  const solver = await createWorkerSolver({ kernelSpot, threads: 0 });
+  assert.equal(solver.role, 'local');
+  await solver.iterate();
+  const copy = solver.peekStorage();
+  const before = kernelBytes(copy);
+  await solver.iterate();
+  await solver.iterate();
+  assert.ok(kernelBytes(copy).regrets.equals(before.regrets) && kernelBytes(copy).sums.equals(before.sums), 'the copy did not change');
+  assert.ok(!kernelBytes(solver.peekStorage()).regrets.equals(before.regrets), 'the solver did');
+  assert.equal(solver.iteration, 3);
+  const exported = await solver.exportFinal();
+  assert.equal(solver.state, 'closed');
+  assert.equal(exported.regrets.length, 1);
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
+  await assert.rejects(solver.exploitability(), { code: 'SOLVER_CLOSED' });
+  await assert.rejects(solver.exportFinal(), { code: 'SOLVER_CLOSED' });
+  assert.equal(codeOf(() => solver.peekStorage()), 'SOLVER_CLOSED');
+  assert.deepEqual(await solver.close(), { confirmed: true });
+  const aborted = new AbortController();
+  const other = await createWorkerSolver({ kernelSpot, threads: 0, signal: aborted.signal });
+  aborted.abort();
+  await assert.rejects(other.iterate(), { code: 'SOLVER_CLOSED' });
+  assert.equal(other.state, 'closed');
+});
+
+// ------------------------------------------------------------ utility
+const SMALL_RIVER = spec({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack: 20,
+  ranges: [{ KK: 1, QQ: 0.5, '87s': 1 }, { AA: 1, QQ: 1, JTs: 0.5, '65s': 1 }], tree: { bet: [0.5, 1], raise: [0.6], maxRaises: 1 } });
+const SMALL_TURN = spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '4c'], pot: 6, stack: 9,
+  ranges: [{ AA: 1, QJs: 1 }, { KQs: 1, 44: 1 }], tree: { bet: [0.75], raise: [], maxRaises: 0 } });
+
+// Each player's share of 100 chips after the hand.
+const SHARE = {
+  fold: (amount, folder, p) => (50 + CHIP.fold(amount, folder, p)) / 100,
+  showdown: (amount) => ({ win: (50 + amount) / 100, lose: (50 - amount) / 100, tie: 0.5 }),
+};
+
+function solveWith(description, table, iterations) {
+  const kernelSpot = prepareKernelSpot(description);
+  const utility = table ? generalUtility(kernelSpot, table(kernelSpot)) : chipUtility(kernelSpot);
+  const local = createLocalSolver({ spot: kernelSpot, utility });
+  for (let it = 0; it < iterations; it += 1) local.solver.iterate();
+  return { kernelSpot, local };
+}
+
+test('chip EV given as a general table: the same storage bits as cfr.js, and per-player gains as an enumeration says', () => {
+  for (const description of [SMALL_RIVER, SMALL_TURN]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const reference = referenceFor(kernelSpot, description);
+    const { local } = solveWith(description, (spot) => utilityTable(spot, CHIP), 0);
+    for (let it = 1; it <= 12; it += 1) { reference.solver.iterate(); local.solver.iterate(); }
+    const expected = referenceBytes(reference.nodes);
+    const got = kernelBytes(local.pages());
+    assert.ok(got.regrets.equals(expected.regrets) && got.sums.equals(expected.sums), 'storage');
+    const { gains } = local.solver.exploitability();
+    const tree = treeFor(kernelSpot, description);
+    const values = enumerateValues({ tree, hands: kernelSpot.hands, board: kernelSpot.board, strategyOf: strategyFromPages(kernelSpot, tree, local.pages()),
+      utilityOf: utilityOfNode(CHIP) });
+    for (const p of [0, 1]) {
+      const want = values.best[p] - values.value[p];
+      assert.ok(gains[p] > 0 && Math.abs(gains[p] - want) <= 1e-9 * (1 + Math.abs(values.best[p])), `gain ${p}: ${gains[p]} vs ${want}`);
+      assert.ok(Math.abs(local.solver.gameValue(p) - values.value[p]) <= 1e-9 * (1 + Math.abs(values.value[p])), `value ${p}`);
+    }
+    // The mean of the two gains is cfr.js's gap up to the order of the additions.
+    assert.ok(Math.abs((gains[0] + gains[1]) / 2 - reference.solver.exploitability()) < 1e-9);
+  }
+});
+
+test('a general utility with ties: gains and values as an enumeration says, every gain not negative', () => {
+  // Not zero-sum: the winner gets the pot, a tie gives both a share of 0.4 of it, a fold costs only half of what
+  // the folder put in.
+  const odd = {
+    fold: (amount, folder, p) => (folder === p ? -amount / 2 : amount),
+    showdown: (amount) => ({ win: amount, lose: -amount, tie: 0.4 * amount }),
+  };
+  const ties = spec({ street: 'river', board: ['2c', '3d', '4h', '5s', '9c'], pot: 7, stack: 6,
+    ranges: [{ A6s: 1, 66: 0.3, KQo: 1, 77: 1 }, { A6o: 0.5, 66: 1, 88: 1, KJs: 0.25 }], tree: { bet: [0.75], raise: [0.6], maxRaises: 1 } });
+  for (const description of [ties, SMALL_TURN]) {
+    const { kernelSpot, local } = solveWith(description, (spot) => utilityTable(spot, odd), 9);
+    const { gains } = local.solver.exploitability();
+    const tree = treeFor(kernelSpot, description);
+    const values = enumerateValues({ tree, hands: kernelSpot.hands, board: kernelSpot.board, strategyOf: strategyFromPages(kernelSpot, tree, local.pages()),
+      utilityOf: utilityOfNode(odd) });
+    for (const p of [0, 1]) {
+      assert.ok(gains[p] >= 0);
+      assert.ok(Math.abs(gains[p] - (values.best[p] - values.value[p])) <= 1e-9 * (1 + Math.abs(values.best[p])), `gain ${p}`);
+      assert.ok(Math.abs(local.solver.gameValue(p) - values.value[p]) <= 1e-9 * (1 + Math.abs(values.value[p])), `value ${p}`);
+    }
+    assert.ok(Math.abs(local.solver.gameValue(0) + local.solver.gameValue(1)) > 1e-3, 'the game is not zero-sum');
+  }
+});
+
+test('a zero utility has gains of exactly zero; a constant one, zero up to rounding', () => {
+  const { local } = solveWith(SMALL_RIVER, (spot) => utilityTable(spot, { fold: () => 0, showdown: () => ({ win: 0, lose: 0, tie: 0 }) }), 5);
+  assert.deepEqual(local.solver.exploitability(), { gains: [0, 0] });
+  const { local: constant } = solveWith(SMALL_TURN, (spot) => utilityTable(spot, { fold: () => 1, showdown: () => ({ win: 1, lose: 1, tie: 1 }) }), 5);
+  const { gains } = constant.solver.exploitability();
+  assert.ok(gains.every((gain) => gain >= 0 && gain < 1e-12), JSON.stringify(gains));
+});
+
+test('a winner-take-all share of the chips (an affine map of chip EV) plays the chip EV strategy', () => {
+  // Each player's share of 100 chips after the hand: (50 + chip result) / 100. The offset adds the same amount to
+  // every action's value and the scale does not change regret matching, so the strategies differ only by rounding:
+  // within the G1 tolerance (reach-weighted strategy difference at most 1%). A game with more than one equilibrium
+  // is not a test of that (an exact zero regret rounds differently and the averages settle on another
+  // equilibrium); these two settle on one.
+  const mixed = spec({ street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 10, stack: 20,
+    ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1, 99: 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1, JTs: 1 }], tree: { bet: [0.5, 1], raise: [0.6], maxRaises: 1 } });
+  for (const description of [SMALL_RIVER, mixed]) {
+    const chip = solveWith(description, null, 40);
+    const shares = solveWith(description, (spot) => utilityTable(spot, SHARE), 40);
+    const tree = treeFor(chip.kernelSpot, description);
+    const difference = strategyDifference(tree, chip.kernelSpot.hands, strategyFromPages(chip.kernelSpot, tree, chip.local.pages()),
+      strategyFromPages(shares.kernelSpot, tree, shares.local.pages()));
+    assert.ok(difference <= 0.01, `reach-weighted strategy difference ${difference}`);
+  }
+});
+
+test('under the share utility every gain is a hundredth of the chip EV gain of the same strategies', () => {
+  // Any strategies, an equilibrium or not: best response and value both move by the same offset and scale.
+  for (const description of [SMALL_TURN, SMALL_RIVER]) {
+    const { kernelSpot, local } = solveWith(description, (spot) => utilityTable(spot, SHARE), 7);
+    const { gains } = local.solver.exploitability();
+    const tree = treeFor(kernelSpot, description);
+    const chip = enumerateValues({ tree, hands: kernelSpot.hands, board: kernelSpot.board, strategyOf: strategyFromPages(kernelSpot, tree, local.pages()),
+      utilityOf: utilityOfNode(CHIP) });
+    for (const p of [0, 1]) {
+      const want = (chip.best[p] - chip.value[p]) / 100;
+      assert.ok(want > 0 && Math.abs(gains[p] - want) <= 1e-9, `gain ${p}: ${gains[p]} vs ${want}`);
+    }
+  }
+});
+
+test('a general table is checked: its shape, finite values, at most UTILITY_LIMIT', () => {
+  const kernelSpot = prepareKernelSpot(SMALL_RIVER);
+  const good = utilityTable(kernelSpot, CHIP);
+  assert.doesNotThrow(() => generalUtility(kernelSpot, good));
+  const edit = (change) => { const copy = structuredClone(good); change(copy.templates[0]); return copy; };
+  const bad = [
+    null,
+    { templates: [] },
+    edit((rows) => rows.pop()),
+    edit((rows) => rows.push({ u: [0, 0] })),
+    edit((rows) => { rows[rows.findIndex((row) => row.u)] = { win: [0, 0], lose: [0, 0], tie: [0, 0] }; }),
+    edit((rows) => { rows[rows.findIndex((row) => row.u)].u = [NaN, 0]; }),
+    edit((rows) => { rows[rows.findIndex((row) => row.u)].u = [0, Infinity]; }),
+    edit((rows) => { rows[rows.findIndex((row) => row.u)].u = [UTILITY_LIMIT * 1.0001, 0]; }),
+    edit((rows) => { rows[rows.findIndex((row) => row.win)].tie = [0]; }),
+    edit((rows) => { rows[rows.findIndex((row) => row.win)].extra = 1; }),
+    edit((rows) => { rows[rows.findIndex((row) => row.win)].lose = ['1', 0]; }),
+  ];
+  for (const table of bad) assert.equal(codeOf(() => generalUtility(kernelSpot, table)), 'SOLVER_SPEC_INVALID');
+  // At the limit is accepted.
+  assert.doesNotThrow(() => generalUtility(kernelSpot, edit((rows) => { rows[rows.findIndex((row) => row.u)].u = [UTILITY_LIMIT, -UTILITY_LIMIT]; })));
+});

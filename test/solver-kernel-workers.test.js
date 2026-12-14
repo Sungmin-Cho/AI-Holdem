@@ -1,0 +1,372 @@
+// The solver kernel's coordinator (tools/solver-workers.js): split solves on worker threads give the bytes of cfr.js
+// whatever the thread count, one operation runs at a time, and every way a worker can fail leaves nothing half done
+// (fail-closed): the iteration is not counted, every worker it started is ended (or kept owned when its end is not
+// seen), and later operations are refused. Faults are injected through fake workers that run the real worker
+// handler (test/helpers/fake-solver-worker.mjs); the bit-for-bit runs use real worker threads.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { LANES, createPart } from '../training/solver/kernel.js';
+import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
+import { chipUtility } from '../training/solver/kernel-utility.js';
+import { createWorkerSolver } from '../tools/solver-workers.js';
+import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
+import { kernelBytes, presetSpec, referenceBytes, referenceFor, spec } from './helpers/solver-kernel-fixtures.mjs';
+
+const FLOP = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 5,
+  ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+const TURN = spec({ street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 6, stack: 9,
+  ranges: [{ AA: 1, KQs: 1, T9s: 0.5 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1, '98s': 1, JTs: 1 }], tree: { bet: [0.75], raise: [], maxRaises: 0 } });
+const FAST = { terminateMs: 300 };
+
+async function solveFor(kernelSpot, options, iterations) {
+  const solver = await createWorkerSolver({ kernelSpot, ...options });
+  const gaps = [];
+  for (let it = 0; it < iterations; it += 1) { await solver.iterate(); gaps.push(await solver.exploitability()); }
+  const pages = await solver.exportFinal();
+  return { solver, gaps, bytes: kernelBytes(pages) };
+}
+
+test('split solves are cfr.js bit for bit with 0, 1, 2 and 4 threads, lanes chosen or forced, at every checkpoint', async () => {
+  for (const [name, description] of [['flop', FLOP], ['turn', TURN]]) {
+    const kernelSpot = prepareKernelSpot(description);
+    for (const checkpoint of [1, 3]) {
+      const reference = referenceFor(kernelSpot, description);
+      const gaps = [];
+      for (let it = 0; it < checkpoint; it += 1) { reference.solver.iterate(); gaps.push(reference.solver.exploitability()); }
+      const expected = referenceBytes(reference.nodes);
+      for (const threads of [0, 1, 2, 4]) {
+        for (const lanes of [null, LANES]) {
+          const run = await solveFor(kernelSpot, { threads, lanes }, checkpoint);
+          const label = `${name} threads ${threads} lanes ${lanes} after ${checkpoint}`;
+          assert.ok(run.bytes.regrets.equals(expected.regrets) && run.bytes.sums.equals(expected.sums), label);
+          run.gaps.forEach((gap, k) => assert.ok(Object.is(gap, gaps[k]), `${label}: exploitability at ${k + 1}`));
+          assert.equal(run.solver.role, threads === 0 ? 'local' : threads === 1 ? 'whole' : 'shard');
+          assert.equal(run.solver.threads, threads);
+          // Every part took the lanes it was given.
+          assert.ok(run.solver.diagnostics.lanes.length >= 2 && run.solver.diagnostics.lanes.every((entry) => entry.forced === lanes), label);
+          assert.deepEqual(await run.solver.close(), { confirmed: true });
+        }
+      }
+    }
+  }
+});
+
+test('a river spot has nothing to split: any thread count runs one whole worker', async () => {
+  const kernelSpot = prepareKernelSpot(presetSpec('river', 'light'));
+  const whole = await solveFor(kernelSpot, { threads: 4 }, 2);
+  const local = await solveFor(kernelSpot, { threads: 0 }, 2);
+  assert.equal(whole.solver.role, 'whole');
+  assert.equal(whole.solver.threads, 1);
+  assert.ok(whole.bytes.regrets.equals(local.bytes.regrets) && whole.bytes.sums.equals(local.bytes.sums));
+});
+
+test('one operation at a time: a second one is refused with SOLVER_BUSY and changes nothing', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const threads of [1, 2]) {
+    const { createWorker } = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker, ...FAST });
+    const first = solver.iterate();
+    assert.equal(solver.state, 'busy');
+    await assert.rejects(solver.iterate(), { code: 'SOLVER_BUSY' });
+    await assert.rejects(solver.exploitability(), { code: 'SOLVER_BUSY' });
+    await assert.rejects(solver.exportFinal(), { code: 'SOLVER_BUSY' });
+    assert.equal(await first, 1);
+    assert.equal(solver.state, 'ready');
+    assert.equal(solver.iteration, 1);
+    await solver.iterate();
+    assert.equal(solver.iteration, 2);
+    assert.deepEqual(await solver.close(), { confirmed: true });
+  }
+});
+
+// ------------------------------------------------------------ fail-closed
+/**
+ * Runs `scenario` on a fresh solver with fake workers and checks what every failure must leave: the iteration as it
+ * was committed, every worker ended (or kept owned), the three operations refused with `code`.
+ */
+async function failing({ threads, tamper = null, terminate = null, kernelSpot = prepareKernelSpot(TURN), before = 1, act, code, confirmed = true, options = {} }) {
+  // The fault is armed once the iterations before it are done (from the start when there are none).
+  let armed = before === 0;
+  const fakes = fakeWorkers({ tamper: tamper && ((context) => (armed ? tamper(context) : context.message)), terminate });
+  const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, ...FAST, ...options });
+  for (let it = 0; it < before; it += 1) await solver.iterate();
+  armed = true;
+  const committed = solver.iteration;
+  await assert.rejects(act(solver, fakes), { code });
+  assert.equal(solver.iteration, committed, 'the iteration was not counted');
+  assert.equal(solver.state, code === 'SOLVER_CLOSED' ? 'closed' : 'broken');
+  for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code });
+  const end = await solver.close();
+  assert.deepEqual(end, { confirmed });
+  if (confirmed) assert.ok(fakes.created.every((worker) => worker.exited), 'every worker ended');
+  return { solver, fakes };
+}
+
+const onEval = (change) => ({ worker, message }) => (message.type === 'outs' ? change(message, worker) : message);
+
+test('child values out of any traversal range fail the solve before the upper part is updated', async () => {
+  // Finite, but two of them sum to Infinity, or one is past what any reach and utility can give.
+  for (const value of [Number.MAX_VALUE, 1e50]) {
+    await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
+      tamper: onEval((message) => { message.buffer[0] = value; return message; }) });
+  }
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
+    tamper: onEval((message) => { message.buffer[0] = NaN; return message; }) });
+});
+
+test('storage that grows across iterations past one traversal range is accepted, and exported the same everywhere', async () => {
+  const oneEach = spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '9c'], pot: 10, stack: 30, ranges: [{ KK: 1 }, { 99: 1 }],
+    tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const tiny = spec({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 0.5, stack: 0.01, ranges: [{ AA: 1 }, { KK: 1 }],
+    tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  for (const [description, counts] of [[oneEach, [18, 30]], [tiny, [30]]]) {
+    const kernelSpot = prepareKernelSpot(description);
+    for (const iterations of counts) {
+      const runs = [];
+      for (const threads of [0, 1, 2, 4]) for (const lanes of [null, LANES]) runs.push(await solveFor(kernelSpot, { threads, lanes }, iterations));
+      for (const run of runs) assert.ok(run.bytes.regrets.equals(runs[0].bytes.regrets) && run.bytes.sums.equals(runs[0].bytes.sums));
+      // Past what one traversal can give (2 x utility bound x opponent hands): the cells add up over iterations.
+      const sums = new Float32Array(runs[0].bytes.sums.buffer, runs[0].bytes.sums.byteOffset, runs[0].bytes.sums.length / 4);
+      const bound = 2 * chipUtility(kernelSpot).bound * Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
+      if (description === tiny) assert.ok(Math.max(...sums) > bound, `a strategy sum passes ${bound}`);
+    }
+  }
+});
+
+test('malformed storage is refused in both roles: not finite, short, or two pages on one buffer', async () => {
+  const breakPages = (change) => ({ message }) => { if (message.type === 'pages') change(message); return message; };
+  for (const threads of [1, 2]) {
+    await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
+      tamper: breakPages((message) => { message.sums[0][0] = Infinity; }) });
+    await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
+      tamper: breakPages((message) => { message.regrets[0] = message.regrets[0].subarray(1); }) });
+    await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
+      tamper: breakPages((message) => {
+        const length = message.regrets[0].length;
+        const buffer = new ArrayBuffer(8 * length);
+        message.regrets[0] = new Float32Array(buffer, 0, length);
+        message.sums[0] = new Float32Array(buffer, 4 * length, length);
+      }) });
+  }
+});
+
+test('a start that fails ends what it started and rejects; the rejection can retry the end', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  // The second worker cannot be made.
+  const second = fakeWorkers({ throwAt: 1 });
+  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: second.createWorker, ...FAST }), (error) => {
+    assert.equal(error.code, 'SOLVER_WORKER_FAILED');
+    assert.equal(error.confirmed, true);
+    assert.equal(typeof error.close, 'function');
+    return true;
+  });
+  assert.equal(second.created.length, 1);
+  assert.ok(second.created[0].exited);
+  // A worker fails its init with a kernel code.
+  const init = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { protocol: 1, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no' } : message) });
+  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: init.createWorker, ...FAST }), { code: 'SOLVER_TOO_LARGE' });
+  assert.ok(init.created.every((worker) => worker.exited));
+  // A worker reports storage other than the estimate.
+  const bytes = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, bytes: message.bytes + 8, cells: message.cells + 1 } : message) });
+  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: bytes.createWorker, ...FAST }), { code: 'SOLVER_INTERNAL' });
+  // A worker ignores the lanes it was given.
+  const lanes = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: message.lanes.map((entry) => ({ ...entry, forced: null })) } : message) });
+  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, lanes: 0, createWorker: lanes.createWorker, ...FAST }), { code: 'SOLVER_WORKER_FAILED' });
+  // Aborted while starting.
+  const controller = new AbortController();
+  const slow = fakeWorkers({ tamper: ({ message }) => { if (message.type === 'ready') controller.abort(); return message; } });
+  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: slow.createWorker, signal: controller.signal, ...FAST }), { code: 'SOLVER_CLOSED' });
+  assert.ok(slow.created.every((worker) => worker.exited));
+  // An end that is not seen: the rejection says so, and its close() tries again.
+  const stuck = fakeWorkers({ throwAt: 1, terminate: () => new Promise(() => {}) });
+  let rejection = null;
+  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: stuck.createWorker, ...FAST }), (error) => { rejection = error; return true; });
+  assert.equal(rejection.confirmed, false);
+  stuck.created[0].terminateOverride = null;
+  assert.deepEqual(await rejection.close(), { confirmed: true });
+  assert.ok(stuck.created[0].exited);
+});
+
+test('every protocol fault breaks the solve: an exit, a wrong answer, a stale answer, a worker error, silence', async () => {
+  // The end comes after the answer has been delivered.
+  const exitAfter = (type, code) => ({ worker, message }) => { if (message.type === type) setImmediate(() => setImmediate(() => worker.exit(code))); return message; };
+  // A worker ends just after answering (even with code 0).
+  await failing({ threads: 2, before: 0, tamper: exitAfter('ready', 0), act: async (solver) => { await new Promise((resolve) => { setImmediate(resolve); }); return solver.iterate(); }, code: 'SOLVER_WORKER_FAILED' });
+  await failing({ threads: 1, before: 0, tamper: exitAfter('ready', 0), act: async (solver) => { await new Promise((resolve) => { setImmediate(resolve); }); return solver.iterate(); }, code: 'SOLVER_WORKER_FAILED' });
+  // Another kind of answer, another length, an answer to an older request.
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, type: 'pages' })) });
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, buffer: message.buffer.subarray(1) })) });
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, seq: message.seq - 1 })) });
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, protocol: 2 })) });
+  // The whole worker's values: another iteration count, a gap that is not a number, gains of the wrong shape.
+  for (const iteration of [0, 7]) {
+    await failing({ threads: 1, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'done' ? { ...message, iteration } : message) });
+  }
+  await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'value' ? { ...message, gap: NaN } : message) });
+  await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'value' ? { protocol: 1, seq: message.seq, type: 'value', gains: [0.1] } : message) });
+  // A worker error with a kernel code passes that code on.
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_TOO_LARGE', tamper: onEval((message) => ({ protocol: 1, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no' })) });
+  // Silence past the round trip.
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval(() => null), options: { roundTripMs: 200 } });
+});
+
+test('the coordinator own failure (outside any worker) breaks the solve the same way', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const fakes = fakeWorkers();
+  const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
+  await solver.iterate();
+  const committed = solver.iteration;
+  // The upper part is the coordinator's: its layout starts to throw (the workers hold their own copies).
+  const layout = kernelSpot.layout.templates[kernelSpot.templateSet.root];
+  layout.cellOffset = new Proxy(layout.cellOffset, { get(target, key) {
+    if (typeof key === 'string' && /^[0-9]+$/.test(key)) throw new Error('injected');
+    const value = Reflect.get(target, key);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_INTERNAL' });
+  assert.equal(solver.iteration, committed);
+  assert.equal(solver.state, 'broken');
+  for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code: 'SOLVER_INTERNAL' });
+  assert.deepEqual(await solver.close(), { confirmed: true });
+  assert.ok(fakes.created.every((worker) => worker.exited));
+});
+
+test('cancelling: an abort during an operation, a close() over the last answer', async () => {
+  const controller = new AbortController();
+  await failing({ threads: 2, code: 'SOLVER_CLOSED', options: { signal: controller.signal },
+    tamper: onEval((message) => { controller.abort(); return message; }), act: (solver) => solver.iterate() });
+  // close() while the answer that would complete the iteration is on its way.
+  let solverRef = null;
+  let closing = null;
+  await failing({ threads: 1, code: 'SOLVER_CLOSED', before: 1,
+    tamper: ({ message }) => { if (message.type === 'done' && message.iteration === 2) closing = solverRef.close(); return message; },
+    act: (solver) => { solverRef = solver; return solver.iterate(); } });
+  assert.deepEqual(await closing, { confirmed: true });
+});
+
+test('a worker whose end is never seen stays owned: close() says so, and the next close() tries again', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const fakes = fakeWorkers({ terminate: () => new Promise(() => {}) });
+  const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
+  await solver.iterate();
+  assert.deepEqual(await solver.close(), { confirmed: false });
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
+  fakes.created.forEach((worker) => { worker.terminateOverride = null; });
+  assert.deepEqual(await solver.close(), { confirmed: true });
+  assert.ok(fakes.created.every((worker) => worker.exited && worker.terminateCalls >= 2));
+  assert.deepEqual(await solver.close(), { confirmed: true });
+});
+
+test('exportFinal returns the storage only once every worker has ended', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const threads of [1, 2]) {
+    // The normal end.
+    const fakes = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, ...FAST });
+    await solver.iterate();
+    const exporting = solver.exportFinal();
+    assert.equal(solver.state, 'exporting');
+    await assert.rejects(solver.iterate(), { code: 'SOLVER_BUSY' });
+    const pages = await exporting;
+    assert.ok(fakes.created.every((worker) => worker.exited), 'every worker ended before the pages came back');
+    assert.equal(solver.state, 'closed');
+    assert.ok(pages.regrets.length > 1);
+    await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
+    // close() just before the last page: the pages are dropped.
+    let target = null;
+    let pagesSeen = 0;
+    const dropped = await failing({ threads, code: 'SOLVER_CLOSED',
+      tamper: ({ message }) => {
+        if (message.type === 'pages') { pagesSeen += 1; if (pagesSeen === threads) void target.close(); }
+        return message;
+      },
+      act: (solver2) => { target = solver2; return solver2.exportFinal(); } });
+    assert.ok(dropped);
+    // An end that is not seen: SOLVER_TERMINATION_UNCONFIRMED, the worker stays owned, close() tries again.
+    const stuck = fakeWorkers({ terminate: () => new Promise(() => {}) });
+    const held = await createWorkerSolver({ kernelSpot, threads, createWorker: stuck.createWorker, ...FAST });
+    await held.iterate();
+    await assert.rejects(held.exportFinal(), { code: 'SOLVER_TERMINATION_UNCONFIRMED' });
+    await assert.rejects(held.iterate(), { code: 'SOLVER_TERMINATION_UNCONFIRMED' });
+    assert.deepEqual(await held.close(), { confirmed: false });
+    stuck.created.forEach((worker) => { worker.terminateOverride = null; });
+    assert.deepEqual(await held.close(), { confirmed: true });
+  }
+});
+
+test('the spare child-vector buffer goes back to its own player when the two ranges differ in size', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  assert.notEqual(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
+  const fakes = fakeWorkers();
+  const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
+  for (let it = 0; it < 3; it += 1) await solver.iterate();
+  for (const worker of fakes.created) {
+    const entries = worker.received.find((m) => m.type === 'init').entries.length;
+    const evals = worker.log.filter((entry) => entry.type === 'eval');
+    // The first eval of each player has no spare; every later one brings back that player's own buffer.
+    assert.equal(evals.filter((entry) => entry.spare === null).length, 2);
+    for (const entry of evals.filter((item) => item.spare !== null)) assert.equal(entry.spare, entries * kernelSpot.hands[entry.pl].c1.length);
+  }
+  const reference = referenceFor(kernelSpot, TURN);
+  for (let it = 0; it < 3; it += 1) reference.solver.iterate();
+  const bytes = kernelBytes(await solver.exportFinal());
+  assert.ok(bytes.regrets.equals(referenceBytes(reference.nodes).regrets));
+});
+
+// ------------------------------------------------------------ memory
+test('the estimate counts each holder storage and strength tables exactly, overlapping runouts included', () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const utility = chipUtility(kernelSpot);
+  const n = [kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length];
+  // One traversal of each player through a holder's parts builds every strength table it can reach.
+  const runUpper = (upper, slots) => {
+    upper.begin(0);
+    for (const pl of [0, 1]) {
+      upper.topDown(pl, 0, new Float64Array(slots * n[1 - pl]));
+      upper.bottomUp(pl, 0, new Float64Array(slots * n[pl]));
+    }
+  };
+  const runShard = (shard, slots, entries) => {
+    shard.begin(0);
+    for (const pl of [0, 1]) shard.evaluate(pl, 0, new Float64Array(slots * n[1 - pl]).fill(1), new Float64Array(entries * n[pl]));
+  };
+  const total = (parts, key) => parts.reduce((sum, part) => sum + part[key], 0);
+  let whole = 0;
+  for (const threads of [0, 1, 2, 4]) {
+    const plan = planSplit(kernelSpot, { threads });
+    const estimate = estimateKernelBytes(kernelSpot, { threads });
+    const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+    runUpper(upper, plan.slots);
+    const shards = plan.entries.map((entries) => {
+      const shard = createPart({ spot: kernelSpot, utility, role: 'shard', entries });
+      runShard(shard, plan.slots, entries.length);
+      return shard;
+    });
+    const holders = plan.split ? [[upper], ...shards.map((shard) => [shard])] : [[upper, shards[0]]];
+    const shares = threads === 0 ? [estimate.coordinator] : plan.split ? [estimate.coordinator, ...estimate.workers] : [estimate.workers[0]];
+    if (threads === 4) assert.deepEqual(plan.entries.map((list) => list.length / plan.slots), [13, 12, 12, 12]);
+    holders.forEach((parts, h) => {
+      assert.equal(total(parts, 'storageBytes'), shares[h].storage, `storage of holder ${h} with ${threads} threads`);
+      assert.equal(total(parts, 'tableBytes'), shares[h].tables, `tables of holder ${h} with ${threads} threads`);
+    });
+    // A runout two shard workers both reach (a turn of one and a river of the other) is built, and counted, in both.
+    if (threads === 0) whole = shards[0].tableCount;
+    else if (plan.split) assert.ok(shards.reduce((sum, shard) => sum + shard.tableCount, 0) > whole, 'the workers build overlapping runouts');
+  }
+});
+
+test('a solve over the limit is refused before any worker starts; at the limit it starts', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const threads of [0, 1, 2]) {
+    const { total } = estimateKernelBytes(kernelSpot, { threads });
+    const fakes = fakeWorkers();
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, maxBytes: total - 1, createWorker: fakes.createWorker }), { code: 'SOLVER_TOO_LARGE' });
+    assert.equal(fakes.created.length, 0);
+    for (const maxBytes of [total, total + 1]) {
+      const solver = await createWorkerSolver({ kernelSpot, threads, maxBytes, createWorker: fakes.createWorker, ...FAST });
+      assert.equal(solver.bytes, total);
+      assert.deepEqual(await solver.close(), { confirmed: true });
+    }
+  }
+});

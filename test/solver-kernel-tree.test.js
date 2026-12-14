@@ -4,8 +4,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildTree, normalizeTreeConfig } from '../training/solver/tree.js';
 import { TREE_PRESETS } from '../training/solver/presets.js';
+import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
+import { buildTemplates, expandTemplates, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { scanModule } from './helpers/module-scan.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // Every node in traversal order with all its fields in their order (`children` stands as its length, in its own place),
 // the children below it, and the result's counts and keys.
@@ -109,4 +117,124 @@ test('decisions[k] is the k-th decision object of the tree itself, in traversal 
       assert.equal(node.id, k, `${label}: ids follow traversal order`);
     });
   }
+});
+
+const MINIMAL = Object.freeze({ bet: [0.5], raise: [], maxRaises: 0 });
+
+test('the kernel templates expand to exactly the trees buildTree builds', () => {
+  for (const [label, args] of fixtures()) {
+    const config = normalizeTreeConfig({ ...args.config });
+    const expanded = expandTemplates(buildTemplates({ ...args, config }));
+    assert.equal(expanded.decisions.length, PINNED[label][1], `${label}: decision count`);
+    assert.equal(treeDigest(expanded), PINNED[label][0], `${label}: tree digest`);
+  }
+  // A few more shapes, against buildTree itself: the smallest flop tree, an all-in root, a turn with a closed line.
+  const extra = [
+    { street: 'flop', pot: 5.5, stack: 5, config: MINIMAL, deck: deckOf(FLOP) },
+    { street: 'turn', pot: 10, stack: 2, config: TREE_PRESETS.standard, deck: deckOf(TURN) },
+    { street: 'turn', pot: 10, stack: 30, config: TREE_PRESETS.big, deck: deckOf(TURN), line: [{ player: 0, kind: 'bet', to: 5 }] },
+  ];
+  for (const args of extra) {
+    const config = normalizeTreeConfig({ ...args.config });
+    assert.equal(treeDigest(expandTemplates(buildTemplates({ ...args, config }))), treeDigest(buildTree({ ...args, config })));
+  }
+});
+
+test('the templates of one street are shared: a template stands for every block with its street and commitment', () => {
+  const config = normalizeTreeConfig({ ...TREE_PRESETS.standard });
+  const set = buildTemplates({ street: 'turn', pot: 10, stack: 100, config, deck: deckOf(TURN) });
+  const tree = buildTree({ street: 'turn', pot: 10, stack: 100, config, deck: deckOf(TURN) });
+  // Every river block of the tree is an instance of one of a handful of templates.
+  assert.ok(set.templates.length < 12, `${set.templates.length} templates`);
+  assert.ok(tree.chances > 12);
+  assert.equal(set.templates[set.root].street, 1);
+});
+
+test('the kernel files import nothing from node: or tools/ (pure, like the rest of training/)', () => {
+  const dir = path.join(ROOT, 'training/solver');
+  const files = fs.readdirSync(dir).filter((name) => /^kernel.*\.js$/.test(name));
+  assert.deepEqual(files.sort(), ['kernel-split.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel.js']);
+  for (const name of files) {
+    const scan = scanModule(fs.readFileSync(path.join(dir, name), 'utf8'));
+    assert.deepEqual(scan.unresolved, [], `${name}: every load is a literal`);
+    for (const entry of scan.imports) {
+      assert.ok(entry.specifier.startsWith('./') || entry.specifier === '../../shared/poker-eval.js', `${name} imports ${entry.specifier}`);
+    }
+  }
+});
+
+const SPEC = Object.freeze({
+  schemaVersion: 1, street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 10, stack: 30,
+  ranges: [{ AA: 1, KQs: 1, T9s: 0.5 }, { QQ: 1, AKs: 1, '76s': 1 }], tree: { bet: [0.5], raise: [0.6], maxRaises: 1 },
+});
+const codeOf = (fn) => { try { fn(); return null; } catch (error) { return error.code ?? error.message; } };
+
+test('prepareKernelSpot takes a flop spot, which the lab still refuses', () => {
+  const flop = { ...SPEC, street: 'flop', board: ['Ks', '9d', '4c'], stack: 5, tree: MINIMAL };
+  assert.equal(codeOf(() => normalizeSpec(flop)), 'SOLVER_SPEC_INVALID');
+  const spot = prepareKernelSpot(flop);
+  assert.equal(spot.street, 'flop');
+  assert.equal(spot.board.length, 3);
+  assert.equal(spot.deck.length, 49);
+  const config = normalizeTreeConfig({ ...MINIMAL });
+  assert.equal(treeDigest(expandTemplates(spot.templateSet)),
+    treeDigest(buildTree({ street: 'flop', pot: 10, stack: 5, config, deck: spot.deck })));
+});
+
+test('prepareKernelSpot refuses what the lab refuses, with the same code', () => {
+  const cases = [
+    ['duplicate board card', { board: ['Ks', 'Ks', '4c', '7h'] }],
+    ['board of the wrong length', { board: ['Ks', '9d', '4c'] }],
+    // A sparse array passes map, some and Set: every index is read.
+    ['a hole in the board', { board: [, '9d', '4c', '7h'] }], // eslint-disable-line no-sparse-arrays
+    ['ranges that cannot be dealt together', { ranges: [{ AA: 1 }, { AA: 1 }], board: ['As', 'Ah', '4c', '7h'] }],
+    ['a line that closes the street', { line: [{ player: 0, kind: 'check' }, { player: 1, kind: 'check' }] }],
+    ['a line that ends with a call', { line: [{ player: 0, kind: 'bet', to: 5 }, { player: 1, kind: 'call' }] }],
+    ['an explicit empty line with nothing behind', { stack: 0, line: [] }],
+    ['an observed action that is not an action of the decision', { observed: { player: 0, kind: 'bet', to: 0.2 } }],
+  ];
+  for (const [label, change] of cases) {
+    const spec = { ...SPEC, ...change };
+    const lab = codeOf(() => prepareSpot(normalizeSpec(spec)));
+    assert.ok(lab, `${label}: the lab refuses it`);
+    assert.equal(codeOf(() => prepareKernelSpot(spec)), lab, label);
+  }
+});
+
+test('prepareKernelSpot lists the hands as the lab and cfr.js do, and its root is the tree buildTree builds', () => {
+  const spot = prepareKernelSpot(SPEC);
+  const lab = prepareSpot(normalizeSpec(SPEC));
+  for (const p of [0, 1]) {
+    assert.deepEqual(spot.hands[p].c1, lab.hands[p].c1);
+    assert.deepEqual(spot.hands[p].c2, lab.hands[p].c2);
+    assert.deepEqual(spot.hands[p].weight, lab.hands[p].weight);
+  }
+  assert.equal(treeDigest(expandTemplates(spot.templateSet)), treeDigest(lab.tree));
+  assert.equal(spot.layout.decisionInstances, lab.tree.decisions.length);
+  let cells = 0;
+  for (const node of lab.tree.decisions) cells += node.actions.length * lab.hands[node.player].c1.length;
+  assert.equal(spot.layout.cells, cells);
+});
+
+test('prepareKernelSpot refuses a spot over the byte limit before it allocates the storage', () => {
+  const flop = { ...SPEC, street: 'flop', board: ['Ks', '9d', '4c'], stack: 90, tree: { bet: [0.5], raise: [0.6], maxRaises: 1 } };
+  const before = process.memoryUsage().arrayBuffers;
+  assert.equal(codeOf(() => prepareKernelSpot(flop, { maxBytes: 1024 * 1024 })), 'SOLVER_TOO_LARGE');
+  assert.ok(process.memoryUsage().arrayBuffers - before < 64 * 1024 * 1024, 'no storage was allocated');
+  // The template node limit stops a runaway structure on its own.
+  assert.equal(codeOf(() => prepareKernelSpot(SPEC, { maxTemplateNodes: 10 })), 'SOLVER_TOO_LARGE');
+});
+
+test('rootState starts the first street at another decision (an oracle game), and only when asked', () => {
+  const river = { ...SPEC, street: 'river', board: ['Ks', 'Kh', 'Js', 'Jd', 'Ac'], stack: 30, tree: { bet: [0.75], raise: [], maxRaises: 0 } };
+  const usual = prepareKernelSpot(river);
+  const lab = prepareSpot(normalizeSpec(river));
+  assert.equal(treeDigest(expandTemplates(usual.templateSet)), treeDigest(lab.tree));
+  const after = expandTemplates(prepareKernelSpot(river, { rootState: { player: 1, checked: true } }).templateSet);
+  // The in-position player acts after a check: a check closes the street, a bet faces a fold or a call.
+  assert.equal(after.root.player, 1);
+  assert.deepEqual(after.root.actions.map((action) => action.kind), ['check', 'bet']);
+  const { id, children, ...rest } = lab.tree.root.children[0];
+  assert.deepEqual({ ...after.root, id: 0, children: [] }, { ...rest, id: 0, children: [] });
+  assert.equal(after.root.children.length, children.length);
 });
