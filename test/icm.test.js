@@ -103,6 +103,8 @@ test('one player left takes the first prize', () => {
 test('more prizes than players: only the first places count; fewer: the rest win nothing', () => {
   close(icmEquities([500, 500], [5000, 3000, 2000]), [4000, 4000]);
   close(icmEquities([100, 100, 100, 100], [10000]), [2500, 2500, 2500, 2500]);
+  // A winner-take-all structure padded to the players left: a prize of zero is a prize.
+  close(icmEquities([1, 1], [10000, 0]), [5000, 5000]);
 });
 
 test('the result is deterministic and follows the seats when they are permuted', () => {

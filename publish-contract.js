@@ -811,8 +811,12 @@ export function collectPrivateLiteralsDetailed({ players, engineState, records }
   }
   const allowedPlayerIds = new Set(engineState.seats.map((seat) => seat.playerId));
   const seatById = new Map(engineState.seats.map((seat) => [seat.playerId, seat]));
+  // Callers list the hand in play with the archive; it is read as the hand in play (no
+  // pots yet, its blind and ante rows bound by the engine check above), issue 406.
+  const liveHandNo = engineState.hand ? engineState.handNo : null;
   for (const [recordIndex, candidate] of records.entries()) {
-    const record = validatePrivateRecord(candidate, `records.${recordIndex}`, { allowedPlayerIds });
+    const live = liveHandNo !== null && candidate?.handNo === liveHandNo && !Object.hasOwn(candidate, 'pots');
+    const record = validatePrivateRecord(candidate, `records.${recordIndex}`, { allowedPlayerIds, live });
     if (replayAll && !alwaysDenyHumanSeats) continue;
     const revealedPlayers = new Set((record.showdown?.reveals ?? []).map((reveal) => reveal.playerId));
     for (const [playerId, holeCards] of Object.entries(record.holes)) {

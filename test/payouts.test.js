@@ -50,6 +50,8 @@ test('invalid payout structures are refused with PAYOUTS_INVALID', () => {
     // Each rule alone: ordered whole shares that add up to more than the scale, and
     // ordered shares that add up to it but are not whole.
     [[6000, 5000], 3], [[6000.5, 3999.5], 3],
+    // The order holds between every pair of places, not only the first two.
+    [[5000, 2000, 3000], 3],
     // A preset's id with shares that agree in length and first place only.
     [{ presetId: 'sng-50-30-20', shares: [5000, 3500, 1500] }, 3], [{ presetId: 'sng-50-30-20', shares: [5000, 3000, 1500, 500] }, 4],
     [{ presetId: 'custom' }, 3], [{ presetId: 'custom', shares: [10000], extra: 1 }, 3], [{ shares: [10000] }, 3],

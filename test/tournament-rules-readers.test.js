@@ -5,7 +5,7 @@ import { newDeck } from '../engine/cards.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { redactRecord, turnSummary, viewFor } from '../engine/views.js';
 import { replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
-import { validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
+import { collectPrivateLiterals, validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
 import { validateEventsAgainstEngine, validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
 import { createProjector } from '../server/public/replay-perspective.js';
@@ -331,6 +331,26 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   assert.deepEqual(rulesOfRecord(tenth).antes, [{ playerId: 'p3', amount: 5, allIn: false }]);
   assert.equal(buildReplaySteps(replayRecord(tenth, { reveal: 'all' })).ok, true);
   assert.deepEqual(validateCanonicalHand(normalizeHand(tenth)), { exportStatus: 'ok' });
+  // Rounding half up from below: 99% of a 151 big blind is 149.49, an ante of 149, which
+  // the engine charges and every reader takes.
+  const rounded = walk([5000, 5000, 5000, 5000], { blinds0: [75, 151], ante: { format: 'bb', bbPercent: 99 } });
+  assert.deepEqual(rounded.antes, [{ playerId: 'p3', amount: 149, allIn: false }]);
+  assert.deepEqual(rulesOfRecord(rounded).antes, rounded.antes);
+  assert.equal(buildReplaySteps(replayRecord(rounded, { reveal: 'all' })).ok, true);
+  assert.deepEqual(validateCanonicalHand(normalizeHand(rounded)), { exportStatus: 'ok' });
+  // A nominal blind is a whole chip count even where the post is capped by the stack: a big
+  // blind of 50 that took a 50-chip stack does not read as a blind of 50.5.
+  const capped = walk([5000, 5000, 5000, 50]);
+  const halfChip = structuredClone(capped);
+  halfChip.blinds[1] = 50.5;
+  assert.throws(() => rulesOfRecord(halfChip), { code: 'REPLAY_RECORD_INVALID' });
+  const halfChipReplay = replayRecord(capped, { reveal: 'all' });
+  halfChipReplay.blinds[1] = 50.5;
+  assert.equal(buildReplaySteps(halfChipReplay).reason, 'ante');
+  const halfChipHand = normalizeHand(capped);
+  assert.deepEqual(validateCanonicalHand(structuredClone(halfChipHand)), { exportStatus: 'ok' });
+  halfChipHand.blinds[1] = 50.5;
+  assert.equal(validateCanonicalHand(halfChipHand).exportStatus, 'unsupported');
   // The smallest blinds an ante game takes, 1/2 with a full ante of 2, read everywhere.
   const tiny = walk([5000, 5000, 5000, 5000], { blinds0: [1, 2] });
   assert.deepEqual(rulesOfRecord(tiny).antes, [{ playerId: 'p3', amount: 2, allIn: false }]);
@@ -434,6 +454,19 @@ test('R11: readers outside the shared replay hold the same contract; the exporte
   assert.deepEqual(validateCanonicalHand(structuredClone(emptied)), { exportStatus: 'ok' });
   emptied.antes = [{ playerId: 'p3', amount: 0, allIn: true }];
   assert.equal(validateCanonicalHand(emptied).exportStatus, 'unsupported');
+  // And a big blind with chips left owes its row: dropping it, with the pot and the
+  // winner's share taken down to match, still balances but is not the hand.
+  const owed = normalizeHand(walk([5000, 5000, 5000, 5000]));
+  assert.deepEqual(validateCanonicalHand(structuredClone(owed)), { exportStatus: 'ok' });
+  owed.antes = [];
+  owed.pots[0].amount -= 50;
+  owed.pots[0].winners[0].share -= 50;
+  assert.equal(validateCanonicalHand(owed).exportStatus, 'unsupported');
+  // A hole where the row was is not a row.
+  const sparse = normalizeHand(walk([5000, 5000, 5000, 5000]));
+  delete sparse.antes[0];
+  assert.equal(sparse.antes.length, 1);
+  assert.equal(validateCanonicalHand(sparse).exportStatus, 'unsupported');
 });
 
 test('R12: every shared reader binds the ante row to the big blind and what its blind left', () => {
@@ -779,10 +812,12 @@ test('S1: every chart grader refuses ante and multi-place payout decisions and k
   }
 });
 
-test('R14: a level whose nominal blinds pass 2^53 is still a hand every reader reads', () => {
+test('R14: a level whose nominal blinds pass 2^53 does not stop the game: the relay, the view, the shared reader and the exporter read it', () => {
   // Heads-up at 5000/2^52 with a level a hand: the second hand's big blind is 2^53, more
   // than any stack, so both blinds are whole stacks and no ante is left. A royal flush on
-  // the board splits every pot, so both hands are the same 5000 against 5000.
+  // the board splits every pot, so both hands are the same 5000 against 5000. (The study
+  // library and the browser replay read nominal blinds past 2^53 as main does for every
+  // rules version; that is a follow-up, not this check.)
   const order = ['2c', '3d', '4h', '5c', 'As', 'Ks', 'Qs', 'Js', 'Ts'];
   const deck = () => [...order, ...newDeck().filter((card) => !order.includes(card))];
   let state = createGame({ aiCount: 1, button: 0, blinds0: [5000, 2 ** 52], levelEvery: 1, ante: { format: 'bb', bbPercent: 50 } });
@@ -798,4 +833,36 @@ test('R14: a level whose nominal blinds pass 2^53 is still a hand every reader r
   assert.equal(viewFor(state, 'user').handNo, 2);
   verifiedReplay(record);
   assert.deepEqual(validateCanonicalHand(normalizeHand(record)), { exportStatus: 'ok' });
+});
+
+test('R15: the deny-literal collector reads the ante hand in play beside the archive, as the relay and recovery list them', () => {
+  // Hand 1 done, hand 2 in play: the server's and the annotation recovery's collectors list
+  // the hand in play first, then the archive.
+  let state = play(start4([5000, 5000, 5000, 5000]).state, [['user', 'fold'], ['p1', 'fold'], ['p2', 'fold']]);
+  // Between hands nothing is in play: a potless copy of the last hand is not one.
+  const between = state;
+  const players0 = between.seats.map((seat, seatIndex) => ({ playerId: seat.playerId, seat: seatIndex, name: seat.name, kind: seat.kind }));
+  const potless0 = structuredClone(between.lastHand);
+  delete potless0.pots;
+  assert.equal(potless0.handNo, between.handNo);
+  assert.throws(() => collectPrivateLiterals({ players: players0, engineState: between, records: [potless0] }), { code: 'PRIVATE_LITERAL_INVALID' });
+  state = startHand(state).state;
+  assert.equal(state.hand.rulesVersion, 3);
+  const players = state.seats.map((seat, seatIndex) => ({ playerId: seat.playerId, seat: seatIndex, name: seat.name, kind: seat.kind }));
+  const live = { ...state.hand, handNo: state.handNo };
+  const literals = new Set(collectPrivateLiterals({ players, engineState: state, records: [live, state.lastHand] }));
+  // Every hidden card of the hand in play but the host's is on the list (a host card may
+  // be there as another seat's card of the archived hand).
+  const archivedOthers = new Set(Object.entries(state.lastHand.holes).filter(([playerId]) => playerId !== 'user').flatMap(([, cards]) => cards));
+  for (const [playerId, cards] of Object.entries(state.hand.holes)) {
+    for (const card of cards) assert.equal(literals.has(card), playerId !== 'user' || archivedOthers.has(card), `${playerId} ${card}`);
+  }
+  // A completed record under the live hand's number is still read as a completed one.
+  const forged = { ...structuredClone(state.lastHand), handNo: state.handNo };
+  forged.pots[0].amount += 1;
+  assert.throws(() => collectPrivateLiterals({ players, engineState: state, records: [forged] }), { code: 'PRIVATE_LITERAL_INVALID' });
+  // And an archived hand without its pots is not taken for the hand in play.
+  const potless = structuredClone(state.lastHand);
+  delete potless.pots;
+  assert.throws(() => collectPrivateLiterals({ players, engineState: state, records: [potless] }), { code: 'PRIVATE_LITERAL_INVALID' });
 });

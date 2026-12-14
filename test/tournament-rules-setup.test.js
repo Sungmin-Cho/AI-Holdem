@@ -34,6 +34,7 @@ test('C2/C8: the lobby setup takes the three keys only for tournaments and check
   assert.equal(normalizeSetup({ ante: 'off' }).ante, 'off');
   assert.equal(setupField(() => t({ anteBbPercent: 50 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 9 })), 'INVALID_SETUP:anteBbPercent');
+  assert.equal(setupField(() => t({ ante: 'bb', anteBbPercent: 101 })), 'INVALID_SETUP:anteBbPercent');
   assert.equal(setupField(() => t({ ante: 'classic' })), 'INVALID_SETUP:ante');
   assert.equal(setupField(() => normalizeSetup({ ante: 'bb' })), 'INVALID_SETUP:ante');
   assert.equal(setupField(() => normalizeSetup({ payouts: 'sng-50-30-20' })), 'INVALID_SETUP:payouts');
@@ -457,11 +458,33 @@ test('C14: the store launcher seats the roster it checked the payouts on, whatev
   const participants = [{ playerId: 'h1', participantId: 'pa', name: 'Ann' }];
   const args = { storeDir: store, ai: 1, port: 0, opponentRuntime: 'policy', hostName: 'Host', payouts: 'sng-50-30-20', participants };
   const preparing = prepareGameSession(args, { resolver: async () => ({ player: null, upper: null, notices: [] }) });
+  const row = participants[0];
   participants.length = 0;
+  row.name = 'Zed';
   const { loop } = await preparing;
   t.after(() => loop.requestStop().catch(() => {}));
   const state = JSON.parse(fs.readFileSync(path.join(resolveCurrentSession(store).sessionDir, 'state.json'), 'utf8'));
   // A game with a guest seats its players in a random order.
   assert.deepEqual(state.seats.map((seat) => seat.playerId).sort(), ['h1', 'p1', 'user']);
   assert.deepEqual(state.config.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+  assert.equal(state.seats.find((seat) => seat.playerId === 'h1').name, 'Ann');
+});
+
+test('C15: a roster engine init would refuse does not count seats for the payouts, and nothing is started', { timeout: process.platform === 'win32' ? 120000 : 30000 }, async (t) => {
+  const { prepareGameSession } = await import('../tools/game-loop.js');
+  const field = (args) => { try { assertNewGameRules(args); return 'ok'; } catch (error) { return `${error.code}:${error.field}`; } };
+  // One AI and a row that is not a participant: init sees two seats, where a three-place
+  // structure is refused, so the launcher refuses the roster first.
+  for (const participants of [[null], [{ playerId: 'h2', participantId: 'pa', name: 'Ann' }], [{ playerId: 'h1', participantId: 'pa', name: '호스트' }]]) {
+    assert.equal(field({ ai: 1, participants, payouts: 'sng-50-30-20' }), 'USAGE:participants', JSON.stringify(participants));
+  }
+  assert.equal(field({ ai: 1, participants: [{ playerId: 'h1', participantId: 'pa', name: 'Ann' }], payouts: 'sng-50-30-20' }), 'ok');
+  // The host's name is the one the launcher writes with the roster: a guest may not take it.
+  assert.equal(field({ ai: 1, participants: [{ playerId: 'h1', participantId: 'pa', name: 'Bob' }] }), 'ok');
+  assert.equal(field({ ai: 1, hostName: 'Bob', participants: [{ playerId: 'h1', participantId: 'pa', name: 'Bob' }] }), 'USAGE:participants');
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-badroster-'));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  await assert.rejects(prepareGameSession({ storeDir: store, ai: 1, port: 0, opponentRuntime: 'policy', payouts: 'sng-50-30-20', participants: [null] },
+    { resolver: async () => ({ player: null, upper: null, notices: [] }) }), { code: 'USAGE', field: 'participants' });
+  assert.deepEqual(fs.readdirSync(store), []);
 });

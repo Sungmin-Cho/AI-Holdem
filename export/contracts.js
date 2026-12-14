@@ -24,7 +24,7 @@ function anteHandMismatch(hand) {
   if (!hand.blinds.every((blind) => Number.isInteger(blind) && blind >= 1)) return 'blinds are not chip counts';
   // The closed row the engine writes, of a positive amount: its payer, amount and all-in
   // mark are then checked against the big blind below.
-  if (hand.antes.some((row) => !isPlainObject(row) || Object.keys(row).length !== 3 || !(row.amount > 0))) return 'ante row is not closed';
+  if ([...hand.antes].some((row) => !isPlainObject(row) || Object.keys(row).length !== 3 || !(row.amount > 0))) return 'ante row is not closed';
   const blindSeats = blindSeatsOfHand(hand);
   if (!blindSeats || hand.posts.length !== 2 || [0, 1].some((index) => {
     const post = hand.posts[index];
@@ -34,6 +34,9 @@ function anteHandMismatch(hand) {
     return 'blind rows are not the hand\'s blinds';
   }
   const blind = hand.posts[1];
+  // A big blind with chips left after its blind pays the ante: no row means its blind
+  // took the whole stack.
+  if ((hand.antes.length === 0) !== (start[blind.playerId] === blind.amount)) return 'ante row is missing or not owed';
   for (const row of hand.antes) {
     const left = (start[row.playerId] ?? 0) - (blind?.amount ?? 0);
     if (row.playerId !== blind?.playerId || row.amount > left || row.amount > (blind?.amount ?? 0)

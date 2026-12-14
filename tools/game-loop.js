@@ -21,7 +21,7 @@ import { paceFor, resultHoldMsFor, RESULT_HOLD_MAX_SEC } from '../shared/pace.js
 import {checkDealBiasResume} from '../shared/deal-selection.js';
 import { playerBudget, playerFailureCategory } from '../shared/player-budget.js';
 import { createSessionControl, retryControlWrite } from './session-control.js';
-import { HOST_ID, aiRowsOf, isHumanSeat } from '../shared/seat-roles.js';
+import { HOST_ID, aiRowsOf, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -719,10 +719,19 @@ const INIT_FLAG_FIELDS = {
   '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
 };
 export function assertNewGameRules({
-  mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants,
+  mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants, hostName,
 } = {}) {
   // `field` names the setup key, for the app's INVALID_SETUP answer.
   const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
+  // The roster counts seats for the payouts below: it is the one engine init takes, checked
+  // as init checks the participants file the launcher writes (engine/cli.js).
+  if (Array.isArray(participants) && participants.length >= 1) {
+    try {
+      validateParticipantList(participants, { hostName: hostName ?? '호스트' });
+    } catch {
+      refuse('participants', '참가자 목록이 올바르지 않습니다.');
+    }
+  }
   // The launcher writes `--ante bb` for 'bb' and nothing for 'off': any other value would
   // silently start a game without the ante asked for.
   if (ante !== undefined && ante !== 'off' && ante !== 'bb') refuse('ante', '--ante는 off 또는 bb입니다.');
