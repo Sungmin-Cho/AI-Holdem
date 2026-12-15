@@ -1326,6 +1326,11 @@ test('whatever is thrown is described without converting it: a code of the kerne
   // An allocation error that carries another package's code, and an object that only claims a kernel code.
   assert.equal(asCoded(Object.assign(new RangeError('x'), { code: 'ERR_OUT_OF_RANGE' })).code, 'SOLVER_TOO_LARGE');
   assert.equal(asCoded({ code: 'SOLVER_CLOSED', message: 'x' }).code, 'SOLVER_INTERNAL');
+  // A code that is no string, though it converts to one of the kernel's, and one behind an accessor.
+  for (const code of [['SOLVER_CLOSED'], { toString: () => 'SOLVER_CLOSED' }]) {
+    assert.equal(asCoded(Object.assign(new Error('x'), { code })).code, 'SOLVER_INTERNAL');
+  }
+  assert.equal(asCoded(Object.defineProperty(new Error('x'), 'code', { get: () => 'SOLVER_CLOSED' })).code, 'SOLVER_INTERNAL');
   // One of the kernel's codes on an allocation error is what the kernel said it was.
   assert.equal(asCoded(Object.assign(new RangeError('x'), { code: 'SOLVER_CLOSED' })).code, 'SOLVER_CLOSED');
   // A kernel code with a message that is not a string keeps the code.

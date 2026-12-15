@@ -46,10 +46,6 @@ function coded(code, message) {
 // Anything can be thrown, and converting it to text can throw as well (a symbol, an object without toString, a
 // proxy): only a string is ever put into a message, so describing a failure never replaces it.
 export const SOLVER_CODE = /^SOLVER_[A-Z_]+$/;
-const ownString = (object, key) => {
-  const property = Object.getOwnPropertyDescriptor(object, key);
-  return property && typeof property.value === 'string' ? property.value : null;
-};
 
 /** Text of a thrown value: a string as it is, an object's string message, otherwise a fixed text. Never throws. */
 export function textOf(thrown) {
@@ -70,8 +66,9 @@ export function asCoded(thrown) {
   let code = 'SOLVER_INTERNAL';
   try {
     if (thrown instanceof RangeError) code = 'SOLVER_TOO_LARGE';
-    const own = thrown instanceof Error ? ownString(thrown, 'code') : null;
-    if (SOLVER_CODE.test(own)) code = own;
+    // Its own data property: an accessor is not run, and what only converts to a code is none.
+    const own = thrown instanceof Error ? Object.getOwnPropertyDescriptor(thrown, 'code')?.value : null;
+    if (typeof own === 'string' && SOLVER_CODE.test(own)) code = own;
   } catch { /* a proxy whose traps throw */ }
   return coded(code, textOf(thrown));
 }
