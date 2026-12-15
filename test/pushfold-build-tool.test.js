@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkAgainstPinned, checkBuild, main } from '../tools/build-allin-tables.js';
+import { addTwoWay, checkAgainstPinned, checkBuild, main, twoWayPayload, twoWayTotals } from '../tools/build-allin-tables.js';
 import { solverCacheDir } from '../tools/solver-cache-dir.js';
 import { canonicalBoards, sampleCell, sweepBoards } from '../training/pushfold/allin-build.js';
 import {
@@ -194,6 +194,19 @@ test('the check builds again from nothing and compares with the pin and the comm
   assert.deepEqual([...new Set(seen)], [3]);
 });
 
+test('two-way totals stay exact where single precision would round', () => {
+  // 107,886,780 is a committed AA/K6o win count; the nearest single-precision number is 107,886,784.
+  const totals = twoWayTotals();
+  const part = (wins, ties) => ({ wins: new Float64Array(PAIR_CELLS).fill(wins), ties: new Float64Array(PAIR_CELLS).fill(ties) });
+  addTwoWay(totals, part(107886779, 16777215));
+  addTwoWay(totals, part(1, 2));
+  const view = new DataView(twoWayPayload(totals).buffer);
+  assert.equal(view.getUint32(0, true), 107886780);
+  assert.equal(view.getUint32(4, true), 16777217);
+  assert.equal(view.getUint32((PAIR_CELLS - 1) * 8, true), 107886780);
+  assert.equal(view.getUint32((PAIR_CELLS - 1) * 8 + 4, true), 16777217);
+});
+
 test('the check command passes its arguments to the check and prints its result', async () => {
   const printed = [];
   const calls = [];
@@ -203,9 +216,16 @@ test('the check command passes its arguments to the check and prints its result'
   assert.equal(calls[0].table, 3);
   assert.equal(calls[0].parts, undefined); // the check chooses its own split
   assert.ok(Number.isInteger(calls[0].workers) && calls[0].workers > 0);
+  await main(['--table', '2', '--check', '--parts', '7', '--workers', '2'], { check, write: () => {} });
+  assert.deepEqual(calls[1], { table: 2, parts: 7, workers: 2 });
+  calls.length = 1;
   assert.deepEqual(JSON.parse(printed.join('')), { table: 3, check: true, sha256: 'f'.repeat(64) });
   await assert.rejects(main(['--table', '3', '--check', '--parts', '0'], { check, write: () => {} }), /positive/);
   assert.equal(calls.length, 1);
+});
+
+test('the real check is what the command runs, and it refuses a split into more parts than units', async () => {
+  await assert.rejects(main(['--table', '2', '--check', '--parts', '134460'], { write: () => {} }), /cannot split/);
 });
 
 test('the three-way check uses five parts and compares with the pin only', async () => {

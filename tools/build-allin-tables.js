@@ -54,14 +54,35 @@ function writeAtomic(file, bytes) {
   fs.renameSync(temporary, file);
 }
 
+// Running two-way totals. Doubles: a cell's wins pass 2^24 when one part holds every board, and a single-precision sum would round.
+export function twoWayTotals() {
+  return { wins: new Float64Array(PAIR_CELLS), ties: new Float64Array(PAIR_CELLS) };
+}
+
+export function addTwoWay(totals, message) {
+  for (let cell = 0; cell < PAIR_CELLS; cell += 1) {
+    totals.wins[cell] += message.wins[cell];
+    totals.ties[cell] += message.ties[cell];
+  }
+}
+
+export function twoWayPayload(totals) {
+  const payload = new Uint8Array(PAIR_CELLS * 8);
+  const view = new DataView(payload.buffer);
+  for (let cell = 0; cell < PAIR_CELLS; cell += 1) {
+    view.setUint32(cell * 8, totals.wins[cell], true);
+    view.setUint32(cell * 8 + 4, totals.ties[cell], true);
+  }
+  return payload;
+}
+
 // The records of the units [start, end), shared out over worker threads.
 async function computePayload(table, start, end, workers) {
   const chunks = [];
   const size = Math.max(1, Math.ceil((end - start) / (workers * CHUNKS_PER_WORKER)));
   for (let at = start; at < end; at += size) chunks.push([at, Math.min(at + size, end)]);
   const shared = table === 2 ? canonicalBoards() : {};
-  const wins = new Float64Array(table === 2 ? PAIR_CELLS : 0);
-  const ties = new Float64Array(wins.length);
+  const totals = twoWayTotals();
   const counts = new Float64Array(table === 3 ? (end - start) * ORDERINGS : 0);
   let next = 0;
   let done = 0;
@@ -80,7 +101,7 @@ async function computePayload(table, start, end, workers) {
       thread.on('exit', (code) => reject(new Error(`a build worker stopped with ${code}`)));
       thread.on('message', (message) => {
         if (table === 2) {
-          for (let cell = 0; cell < PAIR_CELLS; cell += 1) { wins[cell] += message.wins[cell]; ties[cell] += message.ties[cell]; }
+          addTwoWay(totals, message);
         } else {
           counts.set(message.counts, (message.start - start) * ORDERINGS);
         }
@@ -96,14 +117,7 @@ async function computePayload(table, start, end, workers) {
   } finally {
     await Promise.all(threads.map((thread) => thread.terminate()));
   }
-  if (table === 3) return packCounts(counts);
-  const payload = new Uint8Array(PAIR_CELLS * 8);
-  const view = new DataView(payload.buffer);
-  for (let cell = 0; cell < PAIR_CELLS; cell += 1) {
-    view.setUint32(cell * 8, wins[cell], true);
-    view.setUint32(cell * 8 + 4, ties[cell], true);
-  }
-  return payload;
+  return table === 3 ? packCounts(counts) : twoWayPayload(totals);
 }
 
 async function buildPart({ table, k, parts, dir, workers }) {
