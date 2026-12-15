@@ -400,7 +400,7 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //     barrier has applied a fold the loop had taken (path 3; tools/game-loop.js:8292-8299), before the
 //     manager reports playing (tools/session-manager.js:738-743), and before the loop publishes any new
 //     view (it unparks at tools/game-loop.js:8210). The journey starts its poll once playing is reported
-//     (test/browser/lobby-session-journey.mjs:297), so the poll's presses meet an open gate;
+//     (test/browser/lobby-session-journey.mjs:302), so the poll's presses meet an open gate;
 //   - the receipt: 'unreceived'; 'accepted' until the loop's wait takes it; 'delivered' from then
 //     (:1253, at once when the loop already waits :1695; server/action-receipts.js:385); 'consumed' is
 //     acknowledged in the commit that publishes the next view (:1640), so no read sees it while the
@@ -1079,7 +1079,7 @@ function appTable(network, clock) {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 // The host's views as the engine projects them (engine/views.js viewFor, as engine/cli.js:402-413 hands
 // them to the loop), in a game set up as the lobby journey's is: the settings the journey starts with
-// (test/browser/lobby-session-journey.mjs:185-215; the lobby's defaults, shared/game-setup.js, with the
+// (test/browser/lobby-session-journey.mjs:190-220; the lobby's defaults, shared/game-setup.js, with the
 // strong deal) passed as the loop passes them to the engine's init (tools/game-loop.js:8840-8847,
 // engineInitFlags) and as init builds the game (engine/cli.js cmdInit, engine/game-archive.js
 // initGameDir: cash training, the host '나' and five AI seats named from the personas, 100 BB, 20 hands,
@@ -2056,7 +2056,7 @@ for (const order of PATH_ONE_ORDERS) {
 // In every case the loop applies the fold before the gate opens (tools/game-loop.js:8292-8299, the pause
 // barrier; :8193), and the gate opens before the poll starts: the manager reports playing after that
 // (tools/session-manager.js:738-743), and the journey starts its poll only then
-// (test/browser/lobby-session-journey.mjs:297). So the retry is pressed only once the fold is applied. `#383 app orders` below runs
+// (test/browser/lobby-session-journey.mjs:302). So the retry is pressed only once the fold is applied. `#383 app orders` below runs
 // every order of these events, these and more. Across the named cases of both paths, onopen starts
 // with the controller in each phase #383's paths reach when the stream reconnects: unknown, idle,
 // sending, reconciling, unreceived and accepted. The others are not reached there. A drop puts the

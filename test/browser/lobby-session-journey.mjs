@@ -6,6 +6,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { startAppService } from "../../tools/app-service.js";
+import { shareText } from "../../server/public/final-summary.js";
+import { standingsOf } from "../../shared/tournament-equity.js";
 import { HOST_TURN_OPEN, damageEngineState, pollResumedTurn } from "./lobby-engine-fault.mjs";
 import {
   inspectStudyService,
@@ -461,10 +463,15 @@ export async function runLobbyJourney(outDir) {
     assert.deepEqual(readEngine().placements, []);
     await wait(() => evaluate("/앤티 25/.test(document.querySelector('#shell-context')?.textContent ?? '')"));
     check("tournament-ante-payouts-setup");
-    // Nine equal stacks before the first hand: each seat's chips and prize equity are a ninth.
+    // Each seat's chips and prize equity, by the stacks the hand started with. The host's turn
+    // holds the hand still. It is the first hand, with nine equal stacks, unless the AIs all
+    // folded to the host's big blind.
+    await wait(() => evaluate(HOST_TURN_OPEN), 60000);
+    const standing = standingsOf(readEngine()).seats.map((seat) => `칩 ${shareText(seat.chipShare, 1)} · 지분 ${shareText(seat.equity, 1)}`);
+    if (readEngine().handNo === 1) assert.deepEqual(standing, Array(9).fill("칩 11.1% · 지분 11.1%"));
     const prizes = "JSON.stringify([...(document.querySelector('#table').contentDocument?.querySelectorAll('#participants-list .participant-prize') ?? [])].map((cell)=>cell.textContent))";
-    await wait(async () => JSON.parse(await evaluate(prizes)).length === 9, 30000);
-    assert.deepEqual(JSON.parse(await evaluate(prizes)), Array(9).fill("칩 11.1% · 지분 11.1%"));
+    await wait(async () => await evaluate(prizes) === JSON.stringify(standing), 30000).catch(() => {});
+    assert.deepEqual(JSON.parse(await evaluate(prizes)), standing);
     assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('#participants-list caption').textContent"), /지분은 핸드 시작 스택 기준 ICM 추정/);
     await evaluate("document.querySelector('#table').contentDocument.querySelector('#tab-participants').click()");
     await browser(["screenshot", path.join(outDir, "tournament-participants.png")]);
