@@ -539,6 +539,10 @@ test('D4: the final ranking shows the places taken and what they pay, and the eq
   assert.deepEqual(places({ summary: null, view: { seats: state.seats }, standings, pending: true }), ['미확정', '미확정', '3']);
   assert.deepEqual(places({ summary: null, pending: true, view: { mode: 'cash-training', blinds: [25, 50], seats, sessionNet: { user: 100, p1: -40, p2: -60 } } }), ['1', '2', '3']);
 
+  // Running totals have their column, with the places or without.
+  const netted = { ...summary, tournament: all, players: players.map((row, i) => ({ ...row, net: [150, -50, -100][i] })) };
+  assert.deepEqual(cells(finalPanel({ summary: netted, view }).table).map((line) => [line.length, line[2]]), [[5, '증감'], [5, '+150 칩'], [5, '−50 칩'], [5, '−100 칩']]);
+
   // Before the summary arrives the host's HUD already gives the places and the equities.
   const pending = finalPanel({ summary: null, view: { seats: state.seats.map((seat) => ({ ...seat })) }, standings });
   assert.deepEqual(cells(pending.table), cells(host.table));
@@ -584,7 +588,7 @@ test('D5: the participant\'s final table keeps the server\'s order, places and p
   assert.deepEqual(paint([{ playerId: 'h1', name: 'Guest', stack: 700 }, { playerId: 'user', name: 'Host', stack: 300 }]),
     [['순위', '이름', '최종 스택'], ['—', 'Guest', '700 칩'], ['—', 'Host', '300 칩']]);
   assert.deepEqual(paint([{ playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }, { playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }]).map((line) => line[0]), ['순위', '1', '2']);
-  assert.deepEqual(paint([{ playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }, { playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }]).map((line) => line[0]), ['순위', '1', '2']);
+  assert.deepEqual(paint([{ playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }, { playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }]).map((line) => [line[0], line[2]]), [['순위', '증감'], ['1', '+300 칩'], ['2', '−300 칩']]);
 });
 
 test('D9: a participant\'s page that meets the next game\'s end drops the last game\'s summary before it paints', async () => {
