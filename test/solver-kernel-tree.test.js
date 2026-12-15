@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { buildTree, normalizeTreeConfig } from '../training/solver/tree.js';
 import { TREE_PRESETS } from '../training/solver/presets.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
-import { buildTemplates, expandTemplates, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { buildTemplates, expandTemplates, layoutOf, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { scanModule } from './helpers/module-scan.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -140,6 +140,24 @@ test('the kernel templates expand to exactly the trees buildTree builds', () => 
   }
 });
 
+test('buildTemplates refuses what buildTree refuses, with the same code, and takes the longest line it takes', () => {
+  const config = normalizeTreeConfig({ ...MINIMAL });
+  const args = { street: 'river', pot: 10, stack: 100, config, deck: deckOf(RIVER) };
+  // Bets and raises of one more blind each, by turns: as many observed steps as asked.
+  const raises = (count) => Array.from({ length: count }, (_, i) => ({ player: i % 2, kind: i ? 'raise' : 'bet', to: i + 1 }));
+  const refused = [{ street: 'preflop' }, { street: undefined }, { pot: 0 }, { pot: -1 }, { pot: NaN }, { pot: Infinity }, { pot: '10' },
+    { stack: -1 }, { stack: NaN }, { stack: Infinity }, { stack: '100' }, { line: raises(10) }, { line: raises(9), observed: raises(10)[9] },
+    { stack: 0, line: [{ player: 0, kind: 'check' }] }, { stack: 0, observed: { player: 0, kind: 'bet', to: 5 } }, { line: [{ player: 1, kind: 'check' }] }];
+  for (const change of refused) {
+    const code = codeOf(() => buildTree({ ...args, ...change }));
+    assert.match(String(code), /^SOLVER_/, JSON.stringify(change));
+    assert.equal(codeOf(() => buildTemplates({ ...args, ...change })), code, JSON.stringify(change));
+  }
+  for (const change of [{ line: raises(9) }, { line: raises(8), observed: raises(9)[8] }]) {
+    assert.equal(treeDigest(expandTemplates(buildTemplates({ ...args, ...change }))), treeDigest(buildTree({ ...args, ...change })));
+  }
+});
+
 test('the templates of one street are shared: a template stands for every block with its street and commitment', () => {
   const config = normalizeTreeConfig({ ...TREE_PRESETS.standard });
   const set = buildTemplates({ street: 'turn', pot: 10, stack: 100, config, deck: deckOf(TURN) });
@@ -223,6 +241,19 @@ test('prepareKernelSpot refuses a spot over the byte limit before it allocates t
   assert.ok(process.memoryUsage().arrayBuffers - before < 64 * 1024 * 1024, 'no storage was allocated');
   // The template node limit stops a runaway structure on its own.
   assert.equal(codeOf(() => prepareKernelSpot(SPEC, { maxTemplateNodes: 10 })), 'SOLVER_TOO_LARGE');
+  // At the limit is taken, one node more is not.
+  const { templates } = prepareKernelSpot(SPEC).templateSet;
+  const nodes = templates.reduce((sum, T) => sum + T.size, 0);
+  assert.equal(prepareKernelSpot(SPEC, { maxTemplateNodes: nodes }).templateSet.templates.length, templates.length);
+  assert.equal(codeOf(() => prepareKernelSpot(SPEC, { maxTemplateNodes: nodes - 1 })), 'SOLVER_TOO_LARGE');
+  // Offsets inside a block are 32-bit: a block of more cells is refused, the largest that fits is addressed.
+  const set = buildTemplates({ street: 'river', pot: 10, stack: 100, config: normalizeTreeConfig({ ...MINIMAL }), deck: deckOf(RIVER) });
+  const perHand = [0, 1].map((p) => layoutOf(set, p ? [0, 1] : [1, 0]).cells);
+  const most = Math.floor((2 ** 31 - 1) / perHand[0]);
+  const fits = layoutOf(set, [most, 0]);
+  assert.equal(fits.cells, most * perHand[0]);
+  assert.ok(fits.templates[0].cellOffset.every((offset) => offset >= -1));
+  assert.equal(codeOf(() => layoutOf(set, [most + 1, 0])), 'SOLVER_TOO_LARGE');
 });
 
 test('rootState starts the first street at another decision (an oracle game), and only when asked', () => {
@@ -237,4 +268,13 @@ test('rootState starts the first street at another decision (an oracle game), an
   const { id, children, ...rest } = lab.tree.root.children[0];
   assert.deepEqual({ ...after.root, id: 0, children: [] }, { ...rest, id: 0, children: [] });
   assert.equal(after.root.children.length, children.length);
+  // The default by its name is the default; no other state is one a street starts in.
+  assert.equal(treeDigest(expandTemplates(prepareKernelSpot(river, { rootState: { player: 0, checked: false } }).templateSet)), treeDigest(lab.tree));
+  for (const rootState of [{ player: 0, checked: true }, { player: 1, checked: false }, { player: 0 }, { player: 1 }, { checked: true }, {}, [], 5, 'x', true,
+    { player: 1, checked: 1 }, { player: '1', checked: true }, { player: 1, checked: true, pot: 10 }, { player: 0, checked: false, line: [] }]) {
+    assert.equal(codeOf(() => prepareKernelSpot(river, { rootState })), 'SOLVER_SPEC_INVALID', JSON.stringify(rootState));
+  }
+  // With nothing behind nobody decides, so there is no other decision to start at.
+  assert.equal(codeOf(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 1, checked: true } })), 'SOLVER_SPEC_INVALID');
+  assert.doesNotThrow(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 0, checked: false } }));
 });

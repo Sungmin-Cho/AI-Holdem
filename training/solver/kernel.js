@@ -14,7 +14,6 @@
 // one card each). Storage is either pages (Float32Array pairs, one per part root) or shared: the arrays of another
 // solver's decision nodes, by kernel ordinal (kernel-tree.js bindStorage), written in place.
 import { scoreCards } from '../../shared/poker-eval.js';
-import { BOARD_CARDS } from './tree.js';
 
 export const NODE = Object.freeze({ DECISION: 0, FOLD: 1, SHOWDOWN: 2, EXIT: 3 });
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
@@ -22,8 +21,8 @@ const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 const ALPHA = 1.5;
 const GAMMA = 2;
 const NEGATIVE_DISCOUNT = 0.5;
-// Terminal batching: a block's folds (showdowns) are swept LANES at a time when it has at least this many of them.
-// Fewer terminals leave lanes empty, and an empty lane costs as much as a full one.
+// Terminal batching: a block's showdowns are swept LANES at a time when it has at least this many of them (fewer leave
+// lanes empty, and an empty lane costs as much as a full one); its folds only when lanes are forced.
 // Measured (Node 26, shared lock, a new process per configuration, median of 3 interleaved rounds, ms per iteration):
 //   - Batched folds never paid: flop light 40BB with folds only 8,264 against 7,866 unbatched; turn standard late
 //     iterations 188.0 with folds from 8 against 183.2 without. A fold sweep is one pass already.
@@ -31,7 +30,7 @@ const NEGATIVE_DISCOUNT = 0.5;
 //     against 9,937, turn standard 184 against 227. From 3 they lost on flop minimal 100BB (1,922 against 1,711),
 //     whose river blocks have 3 or 4 showdowns; from 5 that spot batches none.
 export const LANES = 8;
-export const LANE_THRESHOLDS = Object.freeze({ fold: Infinity, showdown: 5 });
+export const LANE_THRESHOLDS = Object.freeze({ showdown: 5 });
 // Bytes of one runout's strength table per hand: the order (Int32), the strengths in that order (Int32) and the two
 // cards in that order (Uint8 each).
 export const TABLE_BYTES_PER_HAND = 10;
@@ -42,10 +41,50 @@ function coded(code, message) {
   return error;
 }
 
+// ------------------------------------------------------------ thrown values
+// Anything can be thrown, and converting it to text can throw as well (a symbol, an object without toString, a
+// proxy): only a string is ever put into a message, so describing a failure never replaces it.
+export const SOLVER_CODE = /^SOLVER_[A-Z_]+$/;
+const ownString = (object, key) => {
+  const property = Object.getOwnPropertyDescriptor(object, key);
+  return property && typeof property.value === 'string' ? property.value : null;
+};
+
+/** Text of a thrown value: a string as it is, an object's string message, otherwise a fixed text. Never throws. */
+export function textOf(thrown) {
+  try {
+    if (typeof thrown === 'string') return thrown;
+    const message = thrown?.message;
+    if (typeof message === 'string') return message;
+  } catch { /* a getter or a proxy trap that throws */ }
+  return '(no message)';
+}
+
+/**
+ * `thrown` as an error with a SOLVER_ code and a string message: itself when it is one, its code with another
+ * message when only the message is unusable, otherwise a new error: SOLVER_TOO_LARGE for a RangeError (an
+ * allocation that failed), SOLVER_INTERNAL for the rest.
+ */
+export function asCoded(thrown) {
+  try {
+    if (thrown instanceof Error) {
+      const code = ownString(thrown, 'code');
+      if (SOLVER_CODE.test(code)) return ownString(thrown, 'message') !== null ? thrown : coded(code, textOf(thrown));
+    }
+  } catch { /* a proxy whose traps throw */ }
+  let range = false;
+  try { range = thrown instanceof RangeError; } catch { /* the same */ }
+  return coded(range ? 'SOLVER_TOO_LARGE' : 'SOLVER_INTERNAL', textOf(thrown));
+}
+
 // ------------------------------------------------------------ typed arrays
 // Read through the intrinsic accessors: an object can take a typed array's prototype or own a `length` or `buffer`
 // of its own, and a SharedArrayBuffer can be given ArrayBuffer's prototype; the internal slots cannot be changed.
 const TYPED = Object.getPrototypeOf(Float32Array.prototype);
+const TYPES = { Float32Array, Float64Array };
+// The public members of a typed array (accessors, methods, the iterator): an own property of one of these names
+// would answer in its place to whoever reads the array through its interface (cfr.js reads `length`).
+const MEMBERS = [...new Set([...Reflect.ownKeys(TYPED), ...Reflect.ownKeys(Float32Array.prototype), ...Reflect.ownKeys(Float64Array.prototype)])];
 const accessor = (object, key) => Object.getOwnPropertyDescriptor(object, key)?.get ?? null;
 const typedName = accessor(TYPED, Symbol.toStringTag);
 const typedLength = accessor(TYPED, 'length');
@@ -55,15 +94,18 @@ const plainResizable = accessor(ArrayBuffer.prototype, 'resizable');
 
 /**
  * `x` if it is a typed array of type `name` ('Float32Array', 'Float64Array') on an ordinary ArrayBuffer of fixed
- * length: { length, buffer } from its internal slots. Otherwise null: a SharedArrayBuffer can share its bytes with
+ * length, with the type's own prototype and no property in place of a member: { length, buffer } from its internal
+ * slots, which is then also what its interface says. Otherwise null: a SharedArrayBuffer can share its bytes with
  * another buffer object (a structured clone of it), which no identity check sees, and a resizable one can change the
  * array's length after it was checked.
  */
 export function plainTyped(x, name) {
   if (typedName.call(x) !== name) return null;
+  if (Object.getPrototypeOf(x) !== TYPES[name].prototype) return null;
+  for (const member of MEMBERS) if (Object.hasOwn(x, member)) return null;
   const buffer = typedBuffer.call(x);
   try { plainByteLength.call(buffer); } catch { return null; } // shared
-  if (plainResizable && plainResizable.call(buffer)) return null;
+  if (plainResizable.call(buffer)) return null;
   return { length: typedLength.call(x), buffer };
 }
 
@@ -86,52 +128,74 @@ export function decisionCells(spot) {
 }
 
 // ------------------------------------------------------------ shared storage
-// Every binding sealBinding made, with the spot it was made for: createPart takes no other.
+// Every binding sealBinding made, with the spot it was made for and each array's cells: createPart takes no other.
 const SEALED = new WeakMap();
 
 /**
  * Shared storage over `nodes` (the decision nodes of another solver's tree by kernel ordinal: kernel-tree.js
- * bindTree pairs them with the spot), for createPart. Each node's `regret` and `sum` are read once; every one must be
- * a Float32Array of exactly the node's cells on an ordinary ArrayBuffer of its own (plainTyped), since two decisions on
- * one buffer would pass every length check and still write into each other. SOLVER_INTERNAL otherwise, before
- * anything is written.
+ * bindTree pairs them with the spot), for createPart. Each node's `regret` and `sum` are read once, all of them before
+ * any is checked (an accessor runs code, and nothing may run between a check and what it protects). Every one must
+ * be a Float32Array of exactly the node's cells on an ordinary ArrayBuffer of its own (plainTyped), since two
+ * decisions on one buffer would pass every length check and still write into each other. SOLVER_INTERNAL otherwise,
+ * before anything is written.
  *
  * Then what was checked is fixed: each node's `regret` and `sum` become data properties holding the checked arrays,
  * not writable, not configurable (an array put there later would be read by the tree's queries and never written by
- * the kernel, so assigning or redefining either one throws instead; this module and cfr.js are strict), and the
- * binding and its lists are frozen (the kernel reads them for as long as it runs). The arrays' cells are written as
- * before. A property that cannot be fixed (an accessor that cannot be redefined) refuses the binding; the nodes fixed
- * before it stay fixed.
+ * the kernel, so assigning or redefining either one throws instead; this module and cfr.js are strict); no property
+ * can be added to the arrays, nor their prototype changed; and the binding and its lists are frozen (the kernel reads
+ * them for as long as it runs). The arrays' cells are written as before. A property that cannot be fixed (an accessor
+ * that cannot be redefined) refuses the binding; the nodes fixed before it stay fixed. What cannot be prevented, the
+ * transfer of an array's buffer elsewhere, is checked before every operation (assertBinding).
  */
 export function sealBinding(spot, nodes) {
+  const bad = () => coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
   const cells = decisionCells(spot);
-  if (!Array.isArray(nodes) || nodes.length !== cells.length) throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
-  const buffers = new Set();
+  if (!Array.isArray(nodes) || nodes.length !== cells.length) throw bad();
+  const held = new Array(cells.length);
   const regret = new Array(cells.length);
   const sum = new Array(cells.length);
-  const check = (array, k) => {
-    const typed = plainTyped(array, 'Float32Array');
-    if (!typed || typed.length !== cells[k] || buffers.has(typed.buffer)) throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
-    buffers.add(typed.buffer);
-    return array;
-  };
   for (let k = 0; k < cells.length; k += 1) {
     const node = nodes[k];
-    if (!node || typeof node !== 'object') throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
-    regret[k] = check(node.regret, k);
-    sum[k] = check(node.sum, k);
+    if (!node) throw bad();
+    held[k] = node;
+    regret[k] = node.regret;
+    sum[k] = node.sum;
+  }
+  const buffers = new Set();
+  for (const arrays of [regret, sum]) {
+    for (let k = 0; k < cells.length; k += 1) {
+      const typed = plainTyped(arrays[k], 'Float32Array');
+      if (!typed || typed.length !== cells[k] || buffers.has(typed.buffer)) throw bad();
+      buffers.add(typed.buffer);
+    }
   }
   for (let k = 0; k < cells.length; k += 1) {
     try {
-      Object.defineProperty(nodes[k], 'regret', { value: regret[k], writable: false, configurable: false, enumerable: true });
-      Object.defineProperty(nodes[k], 'sum', { value: sum[k], writable: false, configurable: false, enumerable: true });
+      Object.defineProperty(held[k], 'regret', { value: regret[k], writable: false, configurable: false, enumerable: true });
+      Object.defineProperty(held[k], 'sum', { value: sum[k], writable: false, configurable: false, enumerable: true });
+      Object.preventExtensions(regret[k]);
+      Object.preventExtensions(sum[k]);
     } catch (error) {
-      throw coded('SOLVER_INTERNAL', `the storage of the tree cannot be fixed in place: ${error?.message ?? error}`);
+      throw coded('SOLVER_INTERNAL', `the storage of the tree cannot be fixed in place: ${textOf(error)}`);
     }
   }
-  const binding = Object.freeze({ nodes: Object.freeze(Array.from(nodes)), regret: Object.freeze(regret), sum: Object.freeze(sum) });
-  SEALED.set(binding, spot);
+  const binding = Object.freeze({ nodes: Object.freeze(held), regret: Object.freeze(regret), sum: Object.freeze(sum) });
+  SEALED.set(binding, { spot, cells });
   return binding;
+}
+
+/**
+ * SOLVER_INTERNAL unless every array of a sealed binding still holds its cells: a buffer transferred elsewhere leaves
+ * its array empty, which would be written and read as nothing.
+ */
+export function assertBinding(binding) {
+  const sealed = SEALED.get(binding);
+  if (!sealed) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound');
+  for (const arrays of [binding.regret, binding.sum]) {
+    for (let k = 0; k < arrays.length; k += 1) {
+      if (typedLength.call(arrays[k]) !== sealed.cells[k]) throw coded('SOLVER_INTERNAL', 'shared storage whose memory was taken away');
+    }
+  }
 }
 
 /** The discounts of the iteration after `previous` iterations, as cfr.js computes them. */
@@ -152,23 +216,18 @@ const RUNOUT_KEYS = 53 + 52 * 52;
 
 /**
  * Which blocks are walked in three passes, and with which lanes. A block is a template with decisions and no exit
- * (a river betting tree). `lanes`: 0 none, LANES every block (both kinds of terminal), null by the thresholds. A
- * general utility walks every block recursively (P1 batches chip EV only).
+ * (a river betting tree). `lanes`: 0 none, LANES every block (both kinds of terminal), null the showdowns of the blocks
+ * with enough of them. A general utility walks every block recursively (P1 batches chip EV only).
  */
 export function laneChoice(templates, lanes, general) {
   if (lanes !== null && lanes !== 0 && lanes !== LANES) throw coded('SOLVER_SPEC_INVALID', 'lanes');
   if (general && lanes) throw coded('SOLVER_SPEC_INVALID', 'lanes with a general utility');
   return templates.map((T) => {
     if (T.exits !== 0 || T.decisions === 0 || general || lanes === 0) return null;
-    let folds = 0;
+    if (lanes === LANES) return { fold: true, showdown: true };
     let shows = 0;
-    for (let node = 0; node < T.size; node += 1) {
-      if (T.kind[node] === FOLD) folds += 1;
-      else if (T.kind[node] === SHOWDOWN) shows += 1;
-    }
-    const fold = lanes === LANES || folds >= LANE_THRESHOLDS.fold;
-    const showdown = lanes === LANES || shows >= LANE_THRESHOLDS.showdown;
-    return fold || showdown ? { fold, showdown } : null;
+    for (let node = 0; node < T.size; node += 1) if (T.kind[node] === SHOWDOWN) shows += 1;
+    return shows >= LANE_THRESHOLDS.showdown ? { fold: false, showdown: true } : null;
   });
 }
 
@@ -181,11 +240,9 @@ export function laneChoice(templates, lanes, general) {
  *   entries  a shard's roots: [{ slot, card, ord }] (the child block of root exit `slot` for `card`; its first
  *            decision's kernel ordinal)
  *   binding  shared storage: what sealBinding (kernel-tree.js bindStorage) made for this spot, or null for pages
- *   refuse   null, or a function that throws when the storage must not be read any more (a solve that failed):
- *            pages() calls it first
  */
-export function createPart({ spot, utility, lanes = null, role, entries = [], binding = null, refuse = null }) {
-  if (binding !== null && SEALED.get(binding) !== spot) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
+export function createPart({ spot, utility, lanes = null, role, entries = [], binding = null }) {
+  if (binding !== null && SEALED.get(binding)?.spot !== spot) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
   const { hands, board } = spot;
   const { templates, deck: deckBytes, root: rootTemplate } = spot.templateSet;
   const deck = Array.from(deckBytes);
@@ -246,7 +303,6 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
     const have = tables[key];
     if (have) return have;
     const full = [...board, ...dealt];
-    if (full.length !== BOARD_CARDS.river) throw coded('SOLVER_INTERNAL', 'showdown before the river');
     for (let k = 0; k < 5; k += 1) seven[k + 2] = full[k];
     const n0 = size[0];
     const n1 = size[1];
@@ -448,7 +504,7 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
     reachViews.push(reachArena.subarray(s * maxN, (s + 1) * maxN));
     valViews.push(valArena.subarray(s * maxN, (s + 1) * maxN));
   }
-  const rp = new Int32Array(largest);
+  const rp = new Int32Array(largest); // where each node's opponent reach is: the root's stays at 0
   let maxActions = 1;
   for (const T of templates) for (let node = 0; node < T.size; node += 1) if (T.childCount[node] > maxActions) maxActions = T.childCount[node];
   const blockSigma = new Float64Array(blockOn ? maxActions * maxN : 0);
@@ -673,18 +729,13 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
       valArena[o7 + i] = laneF[f + 7] - A7 * (s7 - laneCs[a + 7] - laneCs[b + 7]);
     }
   }
-  // The terminals of a block, a group of lanes at a time; a block that batches only one kind sweeps the other node by
-  // node into the same slots.
+  // The terminals of one kind of a block, a group of lanes at a time; folds that are not batched are swept node by node
+  // into the same slots.
   function terminals(t, block, pl, list, isFold, table) {
     const zero = largest * maxN;
     const u = U[t];
-    if (!(isFold ? block.fold : block.showdown)) {
-      for (let x = 0; x < list.length; x += 1) {
-        const node = list[x];
-        const opp = reachViews[rp[node] / maxN];
-        if (isFold) foldValue(t, node, pl, opp, valViews[block.slot[node]]);
-        else showdownValue(t, node, pl, opp, valViews[block.slot[node]], table);
-      }
+    if (isFold && !block.fold) {
+      for (let x = 0; x < list.length; x += 1) foldValue(t, list[x], pl, reachViews[rp[list[x]] / maxN], valViews[block.slot[list[x]]]);
       return;
     }
     for (let start = 0; start < list.length; start += LANES) {
@@ -711,7 +762,6 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
     const m = size[1 - pl];
     const count = T.size;
     for (let j = 0; j < m; j += 1) reachArena[j] = opp[j];
-    rp[0] = 0;
     const sigma = blockSigma;
     for (let li = 0; li < count; li += 1) {
       if (T.kind[li] !== DECISION) continue;
@@ -738,15 +788,14 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
         }
       }
     }
-    const table = block.shows.length ? tableFor(dealt) : null;
     terminals(t, block, pl, block.folds, true, null);
-    terminals(t, block, pl, block.shows, false, table);
+    terminals(t, block, pl, block.shows, false, tableFor(dealt));
     for (let li = count - 1; li >= 0; li -= 1) {
       if (T.kind[li] !== DECISION) continue;
       const first = T.childStart[li];
       const actions = T.childCount[li];
       const dst = li === 0 ? out : valArena;
-      const o = li === 0 ? 0 : slot[li] * maxN;
+      const o = slot[li] * maxN; // 0 for the root
       const v0 = slot[kids[first]] * maxN;
       if (T.player[li] !== pl) {
         for (let i = 0; i < n; i += 1) {
@@ -791,7 +840,7 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
   // strategy (values only). (R, S, off) is the page and offset of the instance, `ord` its first decision's ordinal.
   let slotSums = null;
   function walk(t, node, R, S, off, ord, pl, opp, out, depth, mode) {
-    if (node === 0 && blocks[t]) { walkBlock(t, R, S, off, ord, pl, opp, out, mode); return; }
+    if (blocks[t]) { walkBlock(t, R, S, off, ord, pl, opp, out, mode); return; }
     const T = templates[t];
     const kind = T.kind[node];
     if (kind === FOLD) { foldValue(t, node, pl, opp, out); return; }
@@ -935,7 +984,6 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
     size,
     get storageBytes() { return storageBytes; },
     get tableBytes() { return tableBytes; },
-    get tableCount() { return tables.reduce((count, table) => count + (table ? 1 : 0), 0); },
     scratchBytes,
     lanes: { forced: lanes, blocks: blocks.filter(Boolean).length, fold: blocks.filter((b) => b?.fold).length,
       showdown: blocks.filter((b) => b?.showdown).length },
@@ -989,9 +1037,6 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
       }
     },
     /** The pages (the arrays themselves): { regrets, sums }, null with shared storage. */
-    pages() {
-      refuse?.();
-      return binding ? null : { regrets: regretPages, sums: sumPages };
-    },
+    pages() { return binding ? null : { regrets: regretPages, sums: sumPages }; },
   };
 }

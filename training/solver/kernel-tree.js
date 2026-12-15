@@ -38,17 +38,19 @@ const DEFAULT_ROOT = Object.freeze({ player: 0, checked: false });
 // The first decision of the subgame: the player out of position (the default), or the player in position after a
 // check (an oracle game that starts there). Nothing else is a state a street can start in.
 function rootStateOf(value) {
-  if (value === null || value === undefined) return DEFAULT_ROOT;
-  if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some((key) => key !== 'player' && key !== 'checked')) {
-    throw coded('SOLVER_SPEC_INVALID', 'rootState');
+  if (value === null) return DEFAULT_ROOT;
+  if (Object.keys(value).every((key) => key === 'player' || key === 'checked')) {
+    if (value.player === 0 && value.checked === false) return DEFAULT_ROOT;
+    if (value.player === 1 && value.checked === true) return { player: 1, checked: true };
   }
-  if (value.player === 0 && value.checked === false) return DEFAULT_ROOT;
-  if (value.player === 1 && value.checked === true) return { player: 1, checked: true };
   throw coded('SOLVER_SPEC_INVALID', 'rootState');
 }
 
-/** One street block (the JS nodes the builder made, exits as leaves) as a template of typed arrays, nodes in preorder. */
-function flatten(block, street, commit, runout) {
+/**
+ * One street block (the JS nodes the builder made, exits as leaves) as a template of typed arrays, nodes in preorder,
+ * and the exits it ends in, whose templates are not made yet: [template, exits].
+ */
+function flatten(block, street, commit) {
   const order = [];
   const parentOf = [];
   (function visit(node, parent) {
@@ -72,7 +74,7 @@ function flatten(block, street, commit, runout) {
   const meta = [];
   const exits = [];
   order.forEach((node, i) => {
-    const parent = parentOf[i] < 0 ? null : order[parentOf[i]];
+    const parent = order[parentOf[i]]; // none for the block itself
     if (node.type === 'decision') {
       kind[i] = DECISION;
       player[i] = node.player;
@@ -94,17 +96,15 @@ function flatten(block, street, commit, runout) {
       const both = parent ? Math.max(parent.commit[0], parent.commit[1]) : commit;
       terminalCommit[2 * i] = both;
       terminalCommit[2 * i + 1] = both;
-    } else if (node.type === 'exit') {
+    } else {
       kind[i] = EXIT;
       exitIndex[i] = exits.length;
-      exits.push({ next: node.next, commit: node.commit, allIn: node.allIn });
-    } else {
-      throw coded('SOLVER_INTERNAL', 'a street block holds an unknown node');
+      exits.push(node);
     }
   });
-  return { id: -1, street, commit, runout, size, kind, player, amount, childStart, childCount, kids: Int32Array.from(kids),
+  return [{ id: -1, street, commit, size, kind, player, amount, childStart, childCount, kids: Int32Array.from(kids),
     decisionIndex, decisions: meta.length, exitIndex, exits: exits.length, exitTemplate: new Int32Array(exits.length),
-    meta, terminalCommit, pendingExits: exits };
+    meta, terminalCommit }, exits];
 }
 
 /**
@@ -126,21 +126,20 @@ export function buildTemplates({ street, pot, stack, config, deck, line = null, 
 
   // A street both players saw through ends at an exit. Their commitments are equal there (a call matches, a check
   // adds nothing), so one number keys the next street's template.
-  const exit = (next, commit) => {
-    if (commit[0] !== commit[1]) throw coded('SOLVER_INTERNAL', 'a street closed with unequal commitments');
-    return { type: 'exit', next, commit: commit[0], allIn: commit[0] >= stack };
-  };
+  const exit = (next, commit) => ({ type: 'exit', next, commit: commit[0], allIn: commit[0] >= stack });
   const builder = (steps0, base) => createBlockBuilder({ pot, stack, config, deck: [], steps: steps0, base, exit });
 
   const templates = [];
+  const exitsOf = [];
   let nodes = 0;
-  const add = (block, streetIndex, commit, runout) => {
-    const template = flatten(block, streetIndex, commit, runout);
+  const add = (block, streetIndex, commit) => {
+    const [template, exits] = flatten(block, streetIndex, commit);
     nodes += template.size;
     if (nodes > maxTemplateNodes) throw coded('SOLVER_TOO_LARGE', 'the tree has too many template nodes');
     template.id = templates.length;
     templates.push(template);
-    return template;
+    exitsOf.push(exits);
+    return template.id;
   };
 
   const rootBuilder = builder(steps, 0);
@@ -148,30 +147,28 @@ export function buildTemplates({ street, pot, stack, config, deck, line = null, 
   if (stack > 0) {
     rootBlock = rootBuilder.decide(first, start.player, [0, 0], 0, 0, start.checked, [], steps);
   } else {
-    if (steps.length) throw coded('SOLVER_LINE_INVALID', 'nobody can act with nothing behind');
+    // Nobody acts: a line leads nowhere (unresolved below).
     if (start !== DEFAULT_ROOT) throw coded('SOLVER_SPEC_INVALID', 'rootState');
     rootBlock = rootBuilder.closeStreet(first, [0, 0], [], []);
   }
   if (!rootBuilder.resolved) throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
-  add(rootBlock, first, 0, stack <= 0);
+  add(rootBlock, first, 0);
 
   // The next streets, breadth first: a template's exits point at templates made after it.
   const byKey = new Map();
   for (let at = 0; at < templates.length; at += 1) {
-    const template = templates[at];
-    template.pendingExits.forEach(({ next, commit, allIn }, e) => {
+    exitsOf[at].forEach(({ next, commit, allIn }, e) => {
       const key = `${allIn ? 'runout' : 'street'} ${next} ${commit}`;
       let child = byKey.get(key);
       if (child === undefined) {
         // After an all-in, what closeStreet does once the next card is out: another card, or the showdown.
         const block = allIn ? builder([], commit).closeStreet(next, [commit, commit], [], [])
           : builder([], commit).decide(next, 0, [commit, commit], 0, 0, false, [], []);
-        child = add(block, next, commit, allIn).id;
+        child = add(block, next, commit);
         byKey.set(key, child);
       }
-      template.exitTemplate[e] = child;
+      templates[at].exitTemplate[e] = child;
     });
-    delete template.pendingExits;
   }
   return { street: first, pot, stack, deck: Uint8Array.from(deck), root: 0, templates, rootBlock };
 }
@@ -236,20 +233,20 @@ export function layoutOf(set, counts) {
       cellOffset[node] = cells;
       cells += T.childCount[node] * counts[T.player[node]];
     }
+    // cellOffset holds 32-bit integers: a block past them would be addressed at the wrong cells.
+    if (cells > 0x7fffffff) throw coded('SOLVER_TOO_LARGE', 'a street block is too large to address');
     const cardCount = set.deck.length - (T.street - set.street);
     const exitBase = new Float64Array(T.exits);
     const exitDBase = new Float64Array(T.exits);
     let size = cells;
     let dsize = T.decisions;
     for (let e = 0; e < T.exits; e += 1) {
-      const child = out[T.exitTemplate[e]];
-      if (!child) throw coded('SOLVER_INTERNAL', 'an exit leads to a template of the same street');
+      const child = out[T.exitTemplate[e]]; // of the next street: laid out before this one
       exitBase[e] = size;
       exitDBase[e] = dsize;
       size += cardCount * child.size;
       dsize += cardCount * child.dsize;
     }
-    if (!Number.isSafeInteger(size)) throw coded('SOLVER_TOO_LARGE', 'the storage is too large to address');
     out[id] = { cells, cellOffset, cardCount, size, dsize, exitBase, exitDBase };
   }
   const root = out[set.root];
@@ -270,7 +267,7 @@ export function prepareKernelSpot(spec, { maxBytes = KERNEL_LIMITS.maxBytes, max
   const normalized = normalizeSpotFields(spec, STREETS);
   const board = normalized.board.map((card) => cardInt(card));
   const hands = normalized.ranges.map((range) => rangeHands(range, board));
-  if (!hands[0].c1.length || !hands[1].c1.length || !(pairMass(hands) > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together on this board');
+  if (!(pairMass(hands) > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together on this board');
   const deck = [];
   for (let card = 0; card < 52; card += 1) if (!board.includes(card)) deck.push(card);
   const { rootBlock, ...templateSet } = buildTemplates({ street: normalized.street, pot: normalized.pot, stack: normalized.stack,
@@ -294,16 +291,13 @@ export function prepareKernelSpot(spec, { maxBytes = KERNEL_LIMITS.maxBytes, max
 export function bindTree(spot, tree) {
   const { templateSet: set, layout } = spot;
   const { templates, deck } = set;
-  if (!tree || !Array.isArray(tree.decisions) || tree.decisions.length !== layout.decisionInstances) {
-    throw coded('SOLVER_INTERNAL', 'the tree does not have the decisions of the spot');
-  }
   const nodes = new Array(layout.decisionInstances).fill(null);
   const fail = () => { throw coded('SOLVER_INTERNAL', 'the tree does not match the spot'); };
   function walk(t, node, js, ord, dealt) {
     const T = templates[t];
     const L = layout.templates[t];
     const kind = T.kind[node];
-    if (!js || typeof js !== 'object') fail();
+    if (!js) fail();
     if (kind === FOLD) {
       if (js.type !== 'fold' || js.folder !== T.player[node] || js.amount !== T.amount[node]) fail();
       return;
@@ -334,13 +328,10 @@ export function bindTree(spot, tree) {
     for (let a = 0; a < count; a += 1) {
       if (js.actions[a]?.kind !== meta.actions[a].kind || js.actions[a]?.to !== meta.actions[a].to) fail();
     }
-    const k = ord + T.decisionIndex[node];
-    if (nodes[k] !== null) fail();
-    nodes[k] = js;
+    nodes[ord + T.decisionIndex[node]] = js;
     for (let a = 0; a < count; a += 1) walk(t, T.kids[T.childStart[node] + a], js.children[a], ord, dealt);
   }
-  walk(set.root, 0, tree.root, 0, []);
-  if (nodes.some((node) => node === null)) fail();
+  walk(set.root, 0, tree?.root, 0, []);
   return nodes;
 }
 

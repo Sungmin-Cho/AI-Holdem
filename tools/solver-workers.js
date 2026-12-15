@@ -13,8 +13,9 @@
 // worker is checked before it is used; a worker that fails, dies, exits, answers wrongly or too late breaks the
 // solver. Breaking rejects what is in flight, drops the uncommitted iteration and terminates every owned worker; a
 // worker whose end is not seen within `terminateMs` stays owned, and close() tries again. Nothing half done leaves.
+import { addAbortListener } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { LANES, createPart, plainTyped } from '../training/solver/kernel.js';
+import { SOLVER_CODE, asCoded, createPart, plainTyped, textOf } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
@@ -34,9 +35,15 @@ function coded(code, message) {
   return error;
 }
 
-const KERNEL_CODE = /^SOLVER_[A-Z_]+$/;
-const asCoded = (error) => (typeof error?.code === 'string' && KERNEL_CODE.test(error.code) ? error
-  : coded(error instanceof RangeError ? 'SOLVER_TOO_LARGE' : 'SOLVER_INTERNAL', String(error?.message ?? error)));
+/**
+ * Calls `run` when `signal` aborts; the returned function stops listening. An earlier listener that stops the event
+ * cannot hide it (addAbortListener), so a cancelled solve never goes on as if it were not.
+ */
+function onAbort(signal, run) {
+  if (signal === null) return () => {};
+  const listening = addAbortListener(signal, run);
+  return () => listening[Symbol.dispose]();
+}
 
 /** A worker of `role` ('whole' or 'shard'): its own heap limit, none of the parent's flags. */
 export function defaultCreateWorker(role) {
@@ -57,7 +64,6 @@ const lanesOf = (part, role) => ({ role, forced: part.lanes.forced, blocks: part
  */
 function checkPages(pages, cells, buffers = new Set()) {
   const bad = () => coded('SOLVER_WORKER_FAILED', 'the storage a worker sent is malformed');
-  if (!pages || typeof pages !== 'object') throw bad();
   const lists = [pages.regrets, pages.sums];
   if (!lists.every((list) => Array.isArray(list) && list.length === cells.length)) throw bad();
   const [regrets, sums] = lists.map((list) => {
@@ -94,10 +100,9 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  */
 export async function createWorkerSolver({ kernelSpot: spot, threads = 0, maxBytes = Infinity, utility = null, signal = null,
   roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null } = {}) {
-  if (!Number.isInteger(threads) || threads < 0) throw coded('SOLVER_SPEC_INVALID', 'threads');
-  if (lanes !== null && lanes !== 0 && lanes !== LANES) throw coded('SOLVER_SPEC_INVALID', 'lanes');
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
   if (!timerOk(roundTripMs) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
+  if (signal !== null && !(signal instanceof AbortSignal)) throw coded('SOLVER_SPEC_INVALID', 'signal');
   const internal = checkUtility(spot, utility === null ? chipUtility(spot) : generalUtility(spot, utility));
   const plan = planSplit(spot, { threads });
   const estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
@@ -115,19 +120,21 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
   let state = 'ready';
   let failure = null;
   const refusal = () => coded(failure.code, failure.message);
-  const onAbort = () => { if (!failure) { failure = coded('SOLVER_CLOSED', 'cancelled'); state = 'closed'; } };
-  signal?.addEventListener('abort', onAbort, { once: true });
+  let forget = () => {};
+  // The first reason stays.
+  const end = (reason) => {
+    if (failure) return;
+    failure = reason;
+    state = reason.code === 'SOLVER_CLOSED' ? 'closed' : 'broken';
+    forget();
+  };
+  forget = onAbort(signal, () => end(coded('SOLVER_CLOSED', 'cancelled')));
   const operate = (run) => {
     if (failure) return Promise.reject(refusal());
-    if (state !== 'ready') return Promise.reject(coded('SOLVER_BUSY', 'another operation is running'));
-    state = 'busy';
     try {
-      const result = run();
-      if (state === 'busy') state = 'ready';
-      return Promise.resolve(result);
+      return Promise.resolve(run());
     } catch (error) {
-      failure = asCoded(error);
-      state = 'broken';
+      end(asCoded(error));
       return Promise.reject(refusal());
     }
   };
@@ -138,27 +145,23 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
     bytes: estimate.total,
     threads: 0,
     role: 'local',
-    diagnostics: { lanes: [lanesOf(local.upper, 'upper'), lanesOf(local.shard, 'shard')] },
+    diagnostics: { lanes: [lanesOf(local.parts.upper, 'upper'), lanesOf(local.parts.shard, 'shard')] },
     iterate: () => operate(() => local.solver.iterate()),
     exploitability: () => operate(() => local.solver.exploitability()),
     /** A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. */
     peekStorage() {
       if (failure) throw refusal();
-      if (state !== 'ready') throw coded('SOLVER_BUSY', 'another operation is running');
       return copy(local.pages());
     },
     exportFinal() {
       return operate(() => {
         const pages = local.pages();
-        failure = coded('SOLVER_CLOSED', 'the storage was exported');
-        state = 'closed';
-        signal?.removeEventListener('abort', onAbort);
+        end(coded('SOLVER_CLOSED', 'the storage was exported'));
         return pages;
       });
     },
     close() {
-      if (!failure) { failure = coded('SOLVER_CLOSED', 'closed'); state = 'closed'; }
-      signal?.removeEventListener('abort', onAbort);
+      end(coded('SOLVER_CLOSED', 'closed'));
       return Promise.resolve({ confirmed: true });
     },
   };
@@ -173,6 +176,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   let failure = null;
   let closing = false;
   let terminating = null;
+  let forget = () => {};
   let seq = 0;
   let split = null;
   let iteration = 0;
@@ -211,7 +215,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       return { confirmed: owned.size === 0 };
     })();
     terminating = run;
-    run.then(() => { if (terminating === run) terminating = null; });
+    run.then(() => { terminating = null; });
     return run;
   }
 
@@ -220,19 +224,16 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       failure = error;
       state = error.code === 'SOLVER_CLOSED' ? 'closed' : 'broken';
       split?.breakWith(error);
-      signal?.removeEventListener('abort', onAbort);
-      for (const record of records) {
-        const pending = record.pending;
+      forget();
+      for (const { pending } of records) {
         if (!pending) continue;
-        record.pending = null;
         clearTimeout(pending.timer);
         pending.reject(error);
       }
     }
     return endAll();
   }
-  const onAbort = () => { void fail(coded('SOLVER_CLOSED', 'cancelled')); };
-  signal?.addEventListener('abort', onAbort, { once: true });
+  forget = onAbort(signal, () => { void fail(coded('SOLVER_CLOSED', 'cancelled')); });
 
   // ------------------------------------------------------------ messages
   // Every field is read once and only its type is trusted before it is used: a field of another type (an object
@@ -243,13 +244,13 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     try {
       const pending = record.pending;
       if (!pending) return wrong('an answer nobody asked for');
-      if (!message || typeof message !== 'object' || message.protocol !== PROTOCOL || message.seq !== pending.seq) return wrong('not the answer to the request');
+      if (message.protocol !== PROTOCOL || message.seq !== pending.seq) return wrong('not the answer to the request');
       const type = message.type;
       if (type === 'error') {
         const code = message.code;
         const text = message.message;
-        return void fail(coded(typeof code === 'string' && KERNEL_CODE.test(code) ? code : 'SOLVER_WORKER_FAILED',
-          `a worker failed: ${typeof text === 'string' ? text : '(no message)'}`));
+        return void fail(coded(typeof code === 'string' && SOLVER_CODE.test(code) ? code : 'SOLVER_WORKER_FAILED',
+          `a worker failed: ${textOf(text)}`));
       }
       if (type !== pending.expect) return wrong(`${typeof type === 'string' ? type : 'an answer of no type'} for ${pending.type}`);
       record.pending = null;
@@ -263,28 +264,28 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   function request(record, type, expect, body = {}, transfer = []) {
     return new Promise((resolve, reject) => {
       if (failure) { reject(refusal()); return; }
-      if (record.pending) { reject(coded('SOLVER_INTERNAL', 'a worker already has a request')); return; }
       seq += 1;
       const timer = setTimeout(() => { void fail(coded('SOLVER_WORKER_FAILED', `a worker did not answer ${type} in time`)); }, roundTripMs);
       record.pending = { seq, type, expect, resolve, reject, timer };
       try {
         record.worker.postMessage({ protocol: PROTOCOL, seq, type, ...body }, transfer);
       } catch (error) {
-        void fail(coded('SOLVER_WORKER_FAILED', `could not send ${type}: ${error?.message ?? error}`));
+        void fail(coded('SOLVER_WORKER_FAILED', `could not send ${type}: ${textOf(error)}`));
       }
     });
   }
 
   function startWorker(role, index) {
     let worker;
-    try { worker = createWorker(role); } catch (error) { throw coded('SOLVER_WORKER_FAILED', `could not start a worker: ${error?.message ?? error}`); }
+    try { worker = createWorker(role); } catch (error) { throw coded('SOLVER_WORKER_FAILED', `could not start a worker: ${textOf(error)}`); }
     const record = { role, index, worker, pending: null, exited: false };
     record.end = new Promise((resolve) => { record.ended = () => { record.exited = true; resolve(); }; });
     owned.add(record);
     records.push(record);
     try {
       worker.on('message', (message) => onMessage(record, message));
-      worker.on('error', (error) => { void fail(coded('SOLVER_WORKER_FAILED', `a worker died: ${error?.message ?? error}`)); });
+      // Whatever the worker threw: a value that cannot be converted to text must not stop the failure here.
+      worker.on('error', (error) => { void fail(coded('SOLVER_WORKER_FAILED', `a worker died: ${textOf(error)}`)); });
       worker.on('messageerror', () => { void fail(coded('SOLVER_WORKER_FAILED', 'a message could not be read')); });
       // A latch: an ended worker does not announce it again (Node 26 emits no second exit after terminate()).
       worker.on('exit', (code) => {
@@ -292,7 +293,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
         if (!closing) void fail(coded('SOLVER_WORKER_FAILED', `a worker exited (${code})`));
       });
     } catch (error) {
-      throw coded('SOLVER_WORKER_FAILED', `could not watch a worker: ${error?.message ?? error}`);
+      throw coded('SOLVER_WORKER_FAILED', `could not watch a worker: ${textOf(error)}`);
     }
     return record;
   }
@@ -331,7 +332,6 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
         async eval({ previous, pl, mode, reach }) {
           const outs = await Promise.all(records.map((record, h) => {
             const spare = spares[h][pl];
-            spares[h][pl] = null;
             const body = spare ? { previous, pl, mode, reach, spare } : { previous, pl, mode, reach };
             return request(record, 'eval', 'outs', body, spare ? [spare.buffer] : []).then((answer) => {
               const buffer = answer.buffer;
@@ -340,7 +340,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
                 throw coded('SOLVER_WORKER_FAILED', 'child vectors of the wrong shape');
               }
               // Before anything is summed or updated: a finite value can still be out of any traversal's range.
-              for (let i = 0; i < buffer.length; i += 1) if (!(Math.abs(buffer[i]) <= limit[pl])) throw coded('SOLVER_WORKER_FAILED', 'a child value is out of range');
+              for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(buffer[i]) <= limit[pl])) throw coded('SOLVER_WORKER_FAILED', 'a child value is out of range');
               return buffer;
             });
           }));
@@ -379,7 +379,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       if (failure) throw refusal();
       value = commit(answer);
     } catch (error) {
-      if (!failure) void fail(asCoded(error));
+      void fail(asCoded(error));
       throw refusal();
     }
     state = 'ready';
@@ -403,7 +403,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     return { gains: [first, second] };
   }
 
-  const whole = shards ? null : records[0];
+  const [whole] = records;
   return {
     get state() { return state; },
     // The coordinator's own count, published only by a completed operation (a split solver counts too, but a close
@@ -416,7 +416,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     iterate() {
       return operate(() => (shards ? split.iterate() : request(whole, 'iterate', 'done')), (answer) => {
         const next = shards ? answer : answer.iteration;
-        if (next !== iteration + 1) throw coded(shards ? 'SOLVER_INTERNAL' : 'SOLVER_WORKER_FAILED', 'another iteration was counted');
+        if (next !== iteration + 1) throw coded('SOLVER_WORKER_FAILED', 'another iteration was counted');
         iteration = next;
         return iteration;
       });
@@ -439,30 +439,26 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
           const buffers = new Set();
           const own = checkPages(upper.pages(), [plan.pageCells.upper], buffers);
           const held = await Promise.all(records.map((record) => request(record, 'export', 'pages')));
-          if (failure) throw refusal();
           const holderPages = held.map((answer, h) => checkPages(answer, plan.entries[h].map((entry) => plan.pageCells.slot[entry.slot]), buffers));
           pages = canonicalPages(plan, own, holderPages);
         } else {
-          const answer = await request(whole, 'export', 'pages');
-          if (failure) throw refusal();
-          pages = checkPages(answer, canonicalPageCells(plan));
+          pages = checkPages(await request(whole, 'export', 'pages'), canonicalPageCells(plan));
         }
       } catch (error) {
-        if (!failure) void fail(asCoded(error));
+        void fail(asCoded(error));
         throw refusal();
       }
       const { confirmed } = await endAll();
-      if (failure) { pages = null; throw refusal(); }
+      if (failure) throw refusal();
       if (!confirmed) {
-        pages = null;
         failure = coded('SOLVER_TERMINATION_UNCONFIRMED', 'a worker was not seen to end');
         state = 'broken';
-        signal?.removeEventListener('abort', onAbort);
+        forget();
         throw refusal();
       }
       failure = coded('SOLVER_CLOSED', 'the storage was exported');
       state = 'closed';
-      signal?.removeEventListener('abort', onAbort);
+      forget();
       return pages;
     },
     /** Ends every worker; { confirmed } says whether all were seen to end. Call again to retry. */

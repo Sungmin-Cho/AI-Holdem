@@ -5,11 +5,14 @@
 // handler (test/helpers/fake-solver-worker.mjs); the bit-for-bit runs use real worker threads.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { LANES, createPart } from '../training/solver/kernel.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
+import { createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { CHIP, kernelBytes, presetSpec, referenceBytes, referenceFor, spec, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
 
@@ -75,7 +78,28 @@ test('a river spot has nothing to split: any thread count runs one whole worker'
   const local = await solveFor(kernelSpot, { threads: 0 }, 2);
   assert.equal(whole.solver.role, 'whole');
   assert.equal(whole.solver.threads, 1);
+  // What every part chose, one entry per part, named by who holds it.
+  const named = (solver) => solver.diagnostics.lanes.map(({ role, worker }) => [role, worker]);
+  assert.deepEqual(named(whole.solver), [['upper', 0], ['shard', 0]]);
+  assert.deepEqual(named(local.solver), [['upper', undefined], ['shard', undefined]]);
+  const split = await createWorkerSolver({ kernelSpot: prepareKernelSpot(TURN), threads: 2, createWorker: fakeWorkers().createWorker, ...FAST });
+  assert.deepEqual(named(split), [['upper', undefined], ['shard', 0], ['shard', 1]]);
+  await split.close();
   assert.ok(whole.bytes.regrets.equals(local.bytes.regrets) && whole.bytes.sums.equals(local.bytes.sums));
+});
+
+test('a first street that decides nothing (both all in) runs one whole worker whatever the thread count', async () => {
+  const description = { ...TURN, stack: 0 };
+  const kernelSpot = prepareKernelSpot(description);
+  const reference = referenceFor(kernelSpot, description);
+  const fakes = fakeWorkers();
+  const solver = await createWorkerSolver({ kernelSpot, threads: 4, createWorker: fakes.createWorker, ...FAST });
+  assert.deepEqual(fakes.created.map((worker) => worker.role), ['whole']);
+  assert.deepEqual([solver.role, solver.threads], ['whole', 1]);
+  assert.equal(await solver.iterate(), 1);
+  reference.solver.iterate();
+  assert.ok(Object.is(await solver.exploitability(), reference.solver.exploitability()));
+  assert.deepEqual(await solver.close(), { confirmed: true });
 });
 
 test('one operation at a time: a second one is refused with SOLVER_BUSY and changes nothing', async () => {
@@ -116,6 +140,9 @@ async function failing({ threads, tamper = null, terminate = null, kernelSpot = 
   for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code });
   const end = await solver.close();
   assert.deepEqual(end, { confirmed });
+  // The first reason stays, whatever comes after it.
+  assert.equal(solver.state, code === 'SOLVER_CLOSED' ? 'closed' : 'broken');
+  await assert.rejects(solver.iterate(), { code });
   if (confirmed) assert.ok(fakes.created.every((worker) => worker.exited), 'every worker ended');
   return { solver, fakes };
 }
@@ -130,6 +157,20 @@ test('child values out of any traversal range fail the solve before the upper pa
   }
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
     tamper: onEval((message) => { message.buffer[0] = NaN; return message; }) });
+  // The range is inclusive: its last value is taken, the next one is not.
+  const kernelSpot = prepareKernelSpot(TURN);
+  const bound = kernelSpot.pot + 2 * kernelSpot.stack;
+  for (const [factor, accepted] of [[1, true], [1 + Number.EPSILON, false]]) {
+    const { createWorker } = fakeWorkers({ tamper: onEval((message, worker) => {
+      const { pl } = worker.log.findLast((entry) => entry.type === 'eval');
+      message.buffer[0] = factor * 2 * bound * kernelSpot.hands[1 - pl].c1.length;
+      return message;
+    }) });
+    const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker, ...FAST });
+    if (accepted) assert.equal(await solver.iterate(), 1);
+    else await assert.rejects(solver.iterate(), { code: 'SOLVER_WORKER_FAILED' });
+    assert.deepEqual(await solver.close(), { confirmed: true });
+  }
 });
 
 test('storage that grows across iterations past one traversal range is accepted, and exported the same everywhere', async () => {
@@ -165,6 +206,11 @@ test('malformed storage is refused in both roles: not finite, short, or two page
         message.regrets[0] = new Float32Array(buffer, 0, length);
         message.sums[0] = new Float32Array(buffer, 4 * length, length);
       }) });
+    // No list, an object with a length, a page too few, a page too many.
+    for (const change of [(m) => { delete m.sums; }, (m) => { m.regrets = { ...m.regrets, length: m.regrets.length }; },
+      (m) => { m.sums.pop(); }, (m) => { m.regrets.push(new Float32Array(1)); }]) {
+      await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED', tamper: breakPages(change) });
+    }
     // A list with a hole keeps its length: every page is looked at, not only the ones it holds.
     await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
       tamper: breakPages((message) => { delete message.regrets[0]; }) });
@@ -202,6 +248,11 @@ test('a start that fails ends what it started and rejects; the rejection can ret
   const holed = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: [, message.lanes[1]] } : message) }); // eslint-disable-line no-sparse-arrays
   await assert.rejects(createWorkerSolver({ kernelSpot, threads: 1, createWorker: holed.createWorker, ...FAST }), { code: 'SOLVER_WORKER_FAILED' });
   assert.ok(holed.created.every((worker) => worker.exited));
+  // No report, an object with a length, a part too many.
+  for (const change of [() => undefined, (lanes) => ({ ...lanes, length: lanes.length }), (lanes) => [...lanes, lanes[0]]]) {
+    const odd = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: change(message.lanes) } : message) });
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads: 1, createWorker: odd.createWorker, ...FAST }), { code: 'SOLVER_WORKER_FAILED' });
+  }
   // Aborted inside the making of the second worker: no third one is made, and both that were made are ended.
   const making = fakeWorkers();
   const stop = new AbortController();
@@ -245,6 +296,7 @@ test('a worker that ends by itself breaks an idle solve at once, before any call
     assert.equal(solver.iteration, 1);
     assert.deepEqual(await solver.close(), { confirmed: true });
     assert.ok(fakes.created.every((worker) => worker.exited));
+    assert.equal(fakes.created[threads - 1].terminateCalls, 0, 'a worker that has ended is not asked to');
   }
 });
 
@@ -259,6 +311,9 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, buffer: message.buffer.subarray(1) })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, seq: message.seq - 1 })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, protocol: 2 })) });
+  // A vector whose own `length` hides its NaN from a loop over `length`.
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
+    tamper: onEval((message) => { message.buffer[0] = NaN; Object.defineProperty(message.buffer, 'length', { value: 0 }); return message; }) });
   // Child vectors on shared memory (the right length, values in range): another thread could still write into them.
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
     tamper: onEval((message) => ({ ...message, buffer: new Float64Array(new SharedArrayBuffer(8 * message.buffer.length)) })) });
@@ -279,12 +334,43 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
     await failing({ threads, code: 'SOLVER_WORKER_FAILED',
       act: (solver, fakes) => { const running = solver.iterate(); fakes.created[0].emit('messageerror', new Error('could not deserialize')); return running; } });
   }
+  // What a worker can throw that is no error with a message (a thrown value is structured-cloned to the listener),
+  // and what a Worker's own calls could throw: the solve still fails and its workers are still ended.
+  for (const thrown of [Symbol('odd'), Object.create(null), { message: { toString: null, valueOf: null } }, undefined]) {
+    for (const threads of [1, 2]) {
+      await failing({ threads, code: 'SOLVER_WORKER_FAILED',
+        act: (solver, fakes) => { const running = solver.iterate(); fakes.created[threads - 1].emit('error', thrown); return running; } });
+      await failing({ threads, code: 'SOLVER_WORKER_FAILED',
+        act: (solver, fakes) => { fakes.created[threads - 1].postMessage = () => { throw thrown; }; return solver.iterate(); } });
+    }
+    const spotOf = prepareKernelSpot(TURN);
+    await assert.rejects(createWorkerSolver({ kernelSpot: spotOf, threads: 1, ...FAST, createWorker: () => { throw thrown; } }), { code: 'SOLVER_WORKER_FAILED' });
+    const deaf = fakeWorkers();
+    await assert.rejects(createWorkerSolver({ kernelSpot: spotOf, threads: 1, ...FAST,
+      createWorker: (role) => { const worker = deaf.createWorker(role); worker.on = () => { throw thrown; }; return worker; } }), { code: 'SOLVER_WORKER_FAILED' });
+    assert.ok(deaf.created.every((worker) => worker.terminateCalls >= 1), 'a worker that could not be watched is ended');
+  }
   // The second gain alone a hole, or not a number; the first alone not a number; a finite negative gap.
   for (const gains of [[0.25, , ], [0.25, NaN], [NaN, 0.25], [0.25, -0.5]]) { // eslint-disable-line no-sparse-arrays
     await failing({ threads: 1, kernelSpot: general, options: { utility: utilityTable(general, CHIP) }, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED',
       tamper: ({ message }) => (message.type === 'value' ? { protocol: 1, seq: message.seq, type: 'value', gains } : message) });
   }
-  await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'value' ? { ...message, gap: -0.5 } : message) });
+  const onValue = (change) => ({ message }) => (message.type === 'value' ? { ...message, ...change } : message);
+  for (const change of [{ gap: -0.5 }, { gap: Infinity }, { gap: '0.5' }, { gains: [0.25, 0.25] }]) {
+    await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: onValue(change) });
+  }
+  for (const change of [{ gap: 0.5 }, { gains: { 0: 0.25, 1: 0.25, length: 2 } }, { gains: [0.25, 0.25, 0.25] }, { gains: undefined }]) {
+    await failing({ threads: 1, kernelSpot: general, options: { utility: utilityTable(general, CHIP) }, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: onValue(change) });
+  }
+  // A gap of exactly zero is one.
+  const solved = await createWorkerSolver({ kernelSpot: general, threads: 1, ...FAST, createWorker: fakeWorkers({ tamper: onValue({ gap: 0 }) }).createWorker });
+  assert.equal(await solved.exploitability(), 0);
+  await solved.close();
+  // What arrives is no message at all, or one that cannot be read.
+  for (const message of [null, undefined, 'text', 7, { get protocol() { throw new Error('a getter'); } }]) {
+    await failing({ threads: 2, code: 'SOLVER_WORKER_FAILED',
+      act: (solver, fakes) => { const running = solver.iterate(); fakes.created[1].emit('message', message); return running; } });
+  }
   // Fields of another type, as a structured clone can carry them: a type, or an error's message, whose conversion
   // to text throws. A protocol error like any other, not an exception out of the message handler.
   const unprintable = () => structuredClone({ toString: null, valueOf: null });
@@ -330,6 +416,12 @@ test('a close that lands while the last answer of an iteration is on its way: re
       const fakes = fakeWorkers();
       const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, ...FAST });
       await solver.iterate();
+      // Counts what the coordinator's own part reads from here on (the workers hold their own copies of the layout).
+      const layout = kernelSpot.layout.templates[kernelSpot.templateSet.root];
+      const { cellOffset } = layout;
+      let reads = 0;
+      let readsAtClose = null;
+      layout.cellOffset = new Proxy(cellOffset, { get(target, key) { reads += 1; const value = Reflect.get(target, key); return typeof value === 'function' ? value.bind(target) : value; } });
       // The last answer: the whole worker's 'done', or the fourth child vector (two traversals of two shards).
       const last = threads === 1 ? 1 : 4;
       let seen = 0;
@@ -338,13 +430,16 @@ test('a close that lands while the last answer of an iteration is on its way: re
         worker.on('message', (message) => {
           if (message.type !== 'done' && message.type !== 'outs') return;
           seen += 1;
-          if (seen === last) after(k, () => { closing = solver.close(); });
+          if (seen === last) after(k, () => { readsAtClose = reads; closing = solver.close(); });
         });
       }
       const outcome = await solver.iterate().then((value) => ({ value }), (error) => ({ error }));
       for (let turn = 0; closing === null && turn < 100; turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
       assert.deepEqual(await closing, { confirmed: true });
+      layout.cellOffset = cellOffset;
       const label = `threads ${threads}, close after ${k} microtasks`;
+      assert.equal(reads, readsAtClose, `${label}: a closed solver computes nothing more`);
+      if (threads === 2) assert.ok(reads > 0, `${label}: the coordinator's part ran`);
       if (outcome.error) {
         refused += 1;
         assert.equal(outcome.error.code, 'SOLVER_CLOSED', label);
@@ -405,13 +500,221 @@ test('cancelling: an abort during an operation, a close() over the last answer',
   assert.deepEqual(await closing, { confirmed: true });
 });
 
+test('an already aborted signal starts nothing; a signal that is none is refused', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const threads of [0, 1, 2]) {
+    const fakes = fakeWorkers();
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: AbortSignal.abort(), ...FAST }), { code: 'SOLVER_CLOSED' });
+    for (const signal of [{ aborted: false }, new EventTarget(), 1]) {
+      await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal, ...FAST }), { code: 'SOLVER_SPEC_INVALID' });
+    }
+    assert.equal(fakes.created.length, 0, `threads ${threads}: no worker was made`);
+  }
+});
+
+test('an abort is seen even when an earlier listener stops the event, and no listener outlives the solve', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const listeners = (controller) => getEventListeners(controller.signal, 'abort').length;
+  for (const threads of [0, 1, 2]) {
+    const controller = new AbortController();
+    controller.signal.addEventListener('abort', (event) => event.stopImmediatePropagation());
+    const fakes = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
+    await solver.iterate();
+    controller.abort();
+    assert.equal(solver.state, 'closed', `threads ${threads}`);
+    for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code: 'SOLVER_CLOSED' });
+    assert.equal(solver.iteration, 1);
+    assert.deepEqual(await solver.close(), { confirmed: true });
+    assert.ok(fakes.created.every((worker) => worker.exited));
+    // Closed, or its storage exported: the signal keeps nothing of the solver.
+    for (const end of ['close', 'exportFinal']) {
+      const other = new AbortController();
+      const ended = await createWorkerSolver({ kernelSpot, threads, createWorker: fakeWorkers().createWorker, signal: other.signal, ...FAST });
+      assert.equal(listeners(other), 1);
+      await ended[end]();
+      assert.equal(listeners(other), 0, `threads ${threads}: ${end}`);
+    }
+  }
+});
+
+test('options that are none are refused before any worker starts', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const fakes = fakeWorkers();
+  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 4 }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
+  }
+  assert.equal(fakes.created.length, 0);
+});
+
+test('an abort that lands as the start completes is a refusal or a closed solver, never a ready one', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const after = (k, run) => { if (k === 0) run(); else queueMicrotask(() => after(k - 1, run)); };
+  for (const threads of [1, 2]) {
+    const seen = { refused: 0, closed: 0 };
+    for (let k = 0; k <= 40; k += 1) {
+      const controller = new AbortController();
+      const fakes = fakeWorkers();
+      let ready = 0;
+      const createWorker = (role) => {
+        const worker = fakes.createWorker(role);
+        // Counted after the coordinator's own listener has taken the answer.
+        setImmediate(() => worker.on('message', (message) => { if (message.type === 'ready') { ready += 1; if (ready === threads) after(k, () => controller.abort()); } }));
+        return worker;
+      };
+      const outcome = await createWorkerSolver({ kernelSpot, threads, createWorker, signal: controller.signal, ...FAST }).then((solver) => ({ solver }), (error) => ({ error }));
+      while (!controller.signal.aborted) await new Promise((resolve) => { setImmediate(resolve); });
+      if (outcome.error) { seen.refused += 1; assert.equal(outcome.error.code, 'SOLVER_CLOSED', `after ${k}`); } else {
+        seen.closed += 1;
+        assert.equal(outcome.solver.state, 'closed', `threads ${threads}, after ${k} microtasks`);
+        await assert.rejects(outcome.solver.iterate(), { code: 'SOLVER_CLOSED' });
+        assert.deepEqual(await outcome.solver.close(), { confirmed: true });
+      }
+      assert.ok(fakes.created.every((worker) => worker.exited));
+    }
+    assert.ok(seen.refused > 0 && seen.closed > 0, JSON.stringify(seen));
+  }
+});
+
+test('no timer outlives a solve, however it ended', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const timers = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  const before = timers();
+  const long = { roundTripMs: 600_000, terminateMs: 600_000 };
+  for (const threads of [1, 2]) {
+    const closed = await createWorkerSolver({ kernelSpot, threads, createWorker: fakeWorkers().createWorker, ...long });
+    await closed.iterate();
+    await closed.close();
+    assert.equal(timers(), before, 'closed');
+    // Failed with a request out that nobody will answer.
+    const fakes = fakeWorkers({ tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? null : message) });
+    const failed = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, ...long });
+    const running = failed.iterate();
+    fakes.created[0].exit(1);
+    await assert.rejects(running, { code: 'SOLVER_WORKER_FAILED' });
+    await failed.close();
+    assert.equal(timers(), before, 'failed');
+  }
+});
+
+test('threads 0: the first reason stays, and a closed solver is closed', async () => {
+  const kernelSpot = prepareKernelSpot(presetSpec('river', 'light'));
+  const solver = await createWorkerSolver({ kernelSpot, threads: 0 });
+  assert.deepEqual(await solver.close(), { confirmed: true });
+  assert.equal(solver.state, 'closed');
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
+  // A failure in the traversal, then a close and an abort: still the failure.
+  const controller = new AbortController();
+  const failed = await createWorkerSolver({ kernelSpot, threads: 0, signal: controller.signal });
+  const layout = kernelSpot.layout.templates[kernelSpot.templateSet.root];
+  const { cellOffset } = layout;
+  layout.cellOffset = new Proxy(cellOffset, { get() { throw new Error('injected'); } });
+  await assert.rejects(failed.iterate(), { code: 'SOLVER_INTERNAL' });
+  layout.cellOffset = cellOffset;
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  controller.abort();
+  await failed.close();
+  assert.equal(failed.state, 'broken');
+  for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(failed[operation](), { code: 'SOLVER_INTERNAL' });
+  assert.throws(() => failed.peekStorage(), { code: 'SOLVER_INTERNAL' });
+});
+
+test('a worker takes its messages in turn: init once, the requests of its role, nothing after the end', () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const utility = chipUtility(kernelSpot);
+  const { entries } = planSplit(kernelSpot, { threads: 2 });
+  const evaluate = { type: 'eval', previous: 0, pl: 0, mode: 0, reach: new Float64Array(planSplit(kernelSpot).slots * kernelSpot.hands[1].c1.length) };
+  const talk = (role) => {
+    const answers = [];
+    const handle = createWorkerHandler(role, (message) => answers.push(message));
+    return (message) => { answers.length = 0; handle({ protocol: 1, seq: 9, ...message }); return answers.length ? answers[0] : null; };
+  };
+  const init = { shard: { type: 'init', spot: kernelSpot, utility, entries: entries[0] }, whole: { type: 'init', spot: kernelSpot, utility } };
+  const work = { shard: evaluate, whole: { type: 'iterate' } };
+  for (const role of ['shard', 'whole']) {
+    const refused = (answer, reason) => {
+      assert.deepEqual([answer.type, answer.code, answer.seq], ['error', 'SOLVER_INTERNAL', 9]);
+      assert.match(answer.message, reason);
+    };
+    const say = talk(role);
+    refused(say(work[role]), /out of turn/);
+    refused(say({ ...init[role], protocol: 2 }), /protocol/);
+    assert.equal(say(init[role]).type, 'ready');
+    refused(say(init[role]), /out of turn/);
+    assert.notEqual(say(work[role]).type, 'error');
+    // The other role's request, and names every object has.
+    for (const type of [role === 'shard' ? 'iterate' : 'eval', 'constructor', '__proto__', 'toString', 'nothing']) refused(say({ type }), /unknown message/);
+    assert.equal(say({ type: 'export' }).type, 'pages');
+    for (const message of [{ type: 'export' }, work[role], init[role]]) refused(say(message), /out of turn/);
+    // Ended before anything, or after the start: no answer, and nothing more is taken.
+    for (const before of [[], [init[role]]]) {
+      const other = talk(role);
+      for (const message of before) other(message);
+      assert.equal(other({ type: 'close' }), null);
+      for (const message of [init[role], work[role], { type: 'export' }]) refused(other(message), /out of turn/);
+    }
+  }
+  assert.throws(() => createWorkerHandler('other', () => {}), /worker role/);
+  // No message at all is answered too.
+  const answers = [];
+  createWorkerHandler('whole', (message) => answers.push(message))(null);
+  assert.deepEqual([answers[0].type, answers[0].code], ['error', 'SOLVER_INTERNAL']);
+});
+
+test('a thread that is not a worker of the kernel may import the worker module: it listens to nothing', async () => {
+  const url = new URL('../tools/solver-worker-thread.js', import.meta.url).href;
+  const worker = new Worker(`import(${JSON.stringify(url)}).then(() => require('node:worker_threads').parentPort.postMessage('imported'))`, { eval: true, execArgv: [], workerData: { role: 'lab' } });
+  const seen = [];
+  worker.on('message', (message) => seen.push(message));
+  // A listener on its port would keep it alive: it ends by itself.
+  const code = await new Promise((resolve, reject) => { worker.once('error', reject); worker.once('exit', resolve); });
+  assert.deepEqual([code, seen], [0, ['imported']]);
+});
+
+test('what goes wrong after the first failure or a close does not replace its reason', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  // The first worker says it ran out of memory; then the other one dies.
+  const fakes = fakeWorkers({ tamper: ({ message }) => (message.type === 'outs' ? { protocol: 1, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no memory' } : message) });
+  const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_TOO_LARGE' });
+  fakes.created[1].emit('error', new Error('later'));
+  assert.equal(solver.state, 'broken');
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_TOO_LARGE' });
+  await solver.close();
+  const other = fakeWorkers();
+  const closed = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: other.createWorker, ...FAST });
+  await closed.close();
+  other.created[0].emit('error', new Error('later'));
+  other.created[1].emit('messageerror', new Error('later'));
+  assert.equal(closed.state, 'closed');
+  await assert.rejects(closed.iterate(), { code: 'SOLVER_CLOSED' });
+});
+
+test('a worker answers whatever goes wrong in it: an allocation that failed as too large, the rest as internal', () => {
+  for (const role of ['whole', 'shard']) {
+    for (const [thrown, code] of [[new RangeError('Array buffer allocation failed'), 'SOLVER_TOO_LARGE'], [new Error('injected'), 'SOLVER_INTERNAL'],
+      [Object.assign(new Error('mine'), { code: 'SOLVER_SPEC_INVALID' }), 'SOLVER_SPEC_INVALID'], [Symbol('odd'), 'SOLVER_INTERNAL'], [Object.create(null), 'SOLVER_INTERNAL']]) {
+      const answers = [];
+      const handle = createWorkerHandler(role, (message) => answers.push(message));
+      handle({ protocol: 1, seq: 5, type: 'init', get spot() { throw thrown; } });
+      assert.equal(answers.length, 1);
+      assert.deepEqual([answers[0].type, answers[0].seq, answers[0].code, typeof answers[0].message], ['error', 5, code, 'string']);
+    }
+  }
+});
+
 test('a worker whose end is never seen stays owned: close() says so, and the next close() tries again', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const fakes = fakeWorkers({ terminate: () => new Promise(() => {}) });
   const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
   await solver.iterate();
-  assert.deepEqual(await solver.close(), { confirmed: false });
+  // Two closes at once are one: each worker is asked once, and both see the same answer.
+  assert.deepEqual(await Promise.all([solver.close(), solver.close()]), [{ confirmed: false }, { confirmed: false }]);
+  assert.ok(fakes.created.every((worker) => worker.terminateCalls === 1));
   await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
+  // An answer that still arrives from it changes nothing and asks nothing.
+  fakes.created[0].emit('message', { protocol: 1, seq: 1, type: 'outs' });
+  assert.ok(fakes.created.every((worker) => worker.terminateCalls === 1));
   fakes.created.forEach((worker) => { worker.terminateOverride = null; });
   assert.deepEqual(await solver.close(), { confirmed: true });
   assert.ok(fakes.created.every((worker) => worker.exited && worker.terminateCalls >= 2));
@@ -476,6 +779,7 @@ test('exportFinal returns the storage only once every worker has ended', async (
     const held = await createWorkerSolver({ kernelSpot, threads, createWorker: stuck.createWorker, ...FAST });
     await held.iterate();
     await assert.rejects(held.exportFinal(), { code: 'SOLVER_TERMINATION_UNCONFIRMED' });
+    assert.equal(held.state, 'broken');
     await assert.rejects(held.iterate(), { code: 'SOLVER_TERMINATION_UNCONFIRMED' });
     assert.deepEqual(await held.close(), { confirmed: false });
     stuck.created.forEach((worker) => { worker.terminateOverride = null; });
@@ -495,6 +799,17 @@ test('the spare child-vector buffer goes back to its own player when the two ran
     // The first eval of each player has no spare; every later one brings back that player's own buffer.
     assert.equal(evals.filter((entry) => entry.spare === null).length, 2);
     for (const entry of evals.filter((item) => item.spare !== null)) assert.equal(entry.spare, entries * kernelSpot.hands[entry.pl].c1.length);
+    // It is the same memory going round, never a copy: the coordinator hands it over (nothing of it stays there),
+    // and the worker writes its next answer into it.
+    const asked = worker.received.filter((message) => message.type === 'eval');
+    const handed = worker.handed.filter((entry) => entry.type === 'eval');
+    const answered = worker.answers.filter((message) => message.type === 'outs');
+    assert.deepEqual([handed.length, answered.length], [asked.length, asked.length]);
+    asked.forEach((message, k) => {
+      assert.equal(handed[k].transfer.length, message.spare ? 1 : 0);
+      assert.ok(handed[k].transfer.every((buffer) => buffer.byteLength === 0), 'the spare left the coordinator');
+      if (message.spare) assert.equal(answered[k].buffer, message.spare, 'the spare is the next answer');
+    });
   }
   const reference = referenceFor(kernelSpot, TURN);
   for (let it = 0; it < 3; it += 1) reference.solver.iterate();
@@ -503,8 +818,46 @@ test('the spare child-vector buffer goes back to its own player when the two ran
 });
 
 // ------------------------------------------------------------ memory
-test('the estimate counts each holder storage and strength tables exactly, overlapping runouts included', () => {
-  const kernelSpot = prepareKernelSpot(FLOP);
+test('the estimate covers the arenas every holder allocates, with the lanes chosen, off or forced', () => {
+  const sizes = [];
+  for (const description of [FLOP, TURN, presetSpec('river', 'light'), presetSpec('turn', 'big')]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const utility = chipUtility(kernelSpot);
+    const { templates } = kernelSpot.templateSet;
+    // Besides the arenas, per part: two vectors and two strategies at every level a traversal can be at (no more than
+    // the nodes there are, 64 a street), and four vectors.
+    const maxN = Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
+    const actions = Math.max(...templates.map((T) => Math.max(...T.childCount)));
+    const nodes = templates.reduce((sum, T) => sum + T.size, 0);
+    sizes.push(nodes);
+    const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * (2 + 2 * actions) + 4 * 8 * maxN;
+    // The templates and the layout as they are in memory: at least their typed arrays.
+    const typed = (value) => (ArrayBuffer.isView(value) ? value.byteLength : Array.isArray(value) || (value && typeof value === 'object') ? Object.values(value).reduce((sum, item) => sum + typed(item), 0) : 0);
+    const held = typed(templates) + typed(kernelSpot.layout.templates);
+    for (const lanes of [null, 0, LANES]) {
+      for (const threads of [0, 1, 2, 4]) {
+        const plan = planSplit(kernelSpot, { threads });
+        const estimate = estimateKernelBytes(kernelSpot, { threads, lanes });
+        const upper = createPart({ spot: kernelSpot, utility, lanes, role: 'upper' });
+        const shards = plan.entries.map((entries) => createPart({ spot: kernelSpot, utility, lanes, role: 'shard', entries }));
+        const holders = plan.split ? [[upper], ...shards.map((shard) => [shard])] : [[upper, shards[0]]];
+        const shares = threads === 0 ? [estimate.coordinator] : plan.split ? [estimate.coordinator, ...estimate.workers] : [estimate.workers[0]];
+        assert.equal(holders.length, shares.length);
+        holders.forEach((parts, h) => {
+          const arenas = parts.reduce((sum, part) => sum + part.scratchBytes, 0);
+          const label = `${kernelSpot.street} lanes ${lanes} threads ${threads} holder ${h}`;
+          assert.equal(arenas > 0, lanes === LANES || (lanes === null && shares[h].scratch > parts.length * perPart), label);
+          assert.equal(shares[h].scratch, arenas + parts.length * perPart, label);
+          assert.ok(shares[h].templates >= held && shares[h].templates < 4 * held, `${label}: templates ${shares[h].templates} for ${held}`);
+        });
+      }
+    }
+  }
+  assert.ok(sizes.some((nodes) => nodes < 192) && sizes.some((nodes) => nodes > 192), `nodes ${sizes}`);
+});
+
+for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['river', presetSpec('river', 'light')]]) test(`the estimate counts each holder storage and strength tables exactly, overlapping runouts included: ${street}`, () => {
+  const kernelSpot = prepareKernelSpot(description);
   const utility = chipUtility(kernelSpot);
   const n = [kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length];
   // One traversal of each player through a holder's parts builds every strength table it can reach.
@@ -533,7 +886,7 @@ test('the estimate counts each holder storage and strength tables exactly, overl
     });
     const holders = plan.split ? [[upper], ...shards.map((shard) => [shard])] : [[upper, shards[0]]];
     const shares = threads === 0 ? [estimate.coordinator] : plan.split ? [estimate.coordinator, ...estimate.workers] : [estimate.workers[0]];
-    if (threads === 4) assert.deepEqual(plan.entries.map((list) => list.length / plan.slots), [13, 12, 12, 12]);
+    if (threads === 4 && street === 'flop') assert.deepEqual(plan.entries.map((list) => list.length / plan.slots), [13, 12, 12, 12]);
     // The total is every holder's share, the coordinator's and each worker's, summed from its parts.
     const shareOf = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
     assert.equal(estimate.workers.length, threads === 0 ? 0 : plan.split ? plan.entries.length : 1);
@@ -559,8 +912,8 @@ test('the estimate counts each holder storage and strength tables exactly, overl
       assert.equal(total(parts, 'tableBytes'), shares[h].tables, `tables of holder ${h} with ${threads} threads`);
     });
     // A runout two shard workers both reach (a turn of one and a river of the other) is built, and counted, in both.
-    if (threads === 0) whole = shards[0].tableCount;
-    else if (plan.split) assert.ok(shards.reduce((sum, shard) => sum + shard.tableCount, 0) > whole, 'the workers build overlapping runouts');
+    if (threads === 0) whole = shards[0].tableBytes;
+    else if (plan.split && street === 'flop') assert.ok(shards.reduce((sum, shard) => sum + shard.tableBytes, 0) > whole, 'the workers build overlapping runouts');
   }
 });
 

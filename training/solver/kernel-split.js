@@ -12,7 +12,7 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { createPart, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, plainTyped } from './kernel.js';
+import { asCoded, assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, plainTyped } from './kernel.js';
 import { pairMass } from './cfr.js';
 import { chipUtility } from './kernel-utility.js';
 
@@ -54,11 +54,6 @@ export function planSplit(spot, { threads = 0 } = {}) {
       entries[holder].push({ slot: s, card: cards[k], cardIndex: k, ord: L.exitDBase[s] + k * dsizeOf(s) });
     }
   }
-  // A whole holder keeps its entries in the canonical order (slot by slot, card by card), the order of its pages.
-  if (!split) {
-    entries[0].sort((a, b) => a.slot - b.slot || a.cardIndex - b.cardIndex);
-    entries[0].forEach((entry, index) => { entryAt[2 * (entry.slot * cards.length + entry.cardIndex) + 1] = index; });
-  }
   const pageCells = { upper: L.cells, slot: Array.from({ length: slots }, (_, s) => spot.layout.templates[R.exitTemplate[s]].size) };
   return { threads, slots, cards, split, workers, entries, entryAt, pageCells };
 }
@@ -79,16 +74,16 @@ export function sumSlot(plan, outs, n, s, dst) {
 }
 
 /** A transport that evaluates every entry in this thread: one shard part holding them all. */
-export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null, refuse = null }) {
+export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null }) {
   if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
-  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding, refuse });
+  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding });
   const count = plan.entries[0].length;
   const outs = [new Float64Array(count * shard.size[0]), new Float64Array(count * shard.size[1])];
   return {
     sync: true,
     shard,
     eval({ previous, pl, mode, reach }) {
-      if (mode === 0) shard.begin(previous);
+      shard.begin(previous);
       shard.evaluate(pl, mode, reach, outs[pl]);
       return [outs[pl]];
     },
@@ -123,43 +118,47 @@ async function runAsync(steps, transport, stop) {
  * `exploitability()` return their result (a synchronous transport) or a promise of it (an asynchronous one).
  *   iterate()         one DCFR iteration (both players); the iteration count rises only once both traversals are done
  *   exploitability()  chip EV: cfr.js's number; a general utility: { gains: [g0, g1] } (best response minus value)
- * A traversal that fails leaves the solver broken: the iteration is not counted and every later call is refused with
- * the failure's code (fail-closed: half an iteration is never read as a whole one).
+ * One operation at a time: another one asked for meanwhile is refused with SOLVER_BUSY and changes nothing (two
+ * traversals at once would write each other's reach and sums). A traversal that fails leaves the solver broken: the
+ * iteration is not counted and every later call is refused with the failure's code (fail-closed: half an iteration
+ * is never read as a whole one). `intact`, if given, is called before every operation and breaks it by throwing
+ * (shared storage that was taken away).
  */
-export function createSplitSolver({ spot, plan, upper, transport, utility }) {
+export function createSplitSolver({ spot, plan, upper, transport, utility, intact = null }) {
   const { hands } = spot;
   const size = [hands[0].c1.length, hands[1].c1.length];
   const { slots } = plan;
   const reach = [new Float64Array(slots * size[1]), new Float64Array(slots * size[0])];
   const sums = [new Float64Array(slots * size[0]), new Float64Array(slots * size[1])];
   const pairs = pairMass(hands);
-  if (!(pairs > 0) || !Number.isFinite(pairs)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
   // A child vector is a sum over the opponent's hands of reach (at most 1 each) times a utility (at most `bound`).
   const limit = [2 * utility.bound * size[1], 2 * utility.bound * size[0]];
-  const counts = plan.split ? plan.entries.map((list) => list.length) : [plan.entries[0].length];
+  const counts = plan.entries.map((list) => list.length);
   let iteration = 0;
   let broken = null;
+  let running = false;
 
+  // The child vectors of one traversal, each read once and checked over the length it has (plainTyped: an ordinary
+  // buffer, no member of its own), in a new list: what is checked here is what is summed.
   function checkOuts(outs, pl) {
     if (!Array.isArray(outs) || outs.length !== counts.length) throw coded('SOLVER_INTERNAL', 'child vectors');
     const n = size[pl];
-    // By index: a list with a hole keeps its length. On an ordinary buffer: a shared one can change after the check.
+    const checked = new Array(counts.length);
+    // By index: a list with a hole keeps its length.
     for (let h = 0; h < counts.length; h += 1) {
       const out = outs[h];
       const typed = plainTyped(out, 'Float64Array');
-      if (!typed || typed.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
-      for (let i = 0; i < out.length; i += 1) {
-        const v = out[i];
-        if (!(Math.abs(v) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a child value is out of range');
-      }
+      if (typed?.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
+      for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(out[i]) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a child value is out of range');
+      checked[h] = out;
     }
+    return checked;
   }
 
   function* traversal(pl, mode, previous) {
     if (slots > 0) {
       upper.topDown(pl, mode, reach[pl]);
-      const outs = yield { previous, pl, mode, reach: reach[pl] };
-      checkOuts(outs, pl);
+      const outs = checkOuts(yield { previous, pl, mode, reach: reach[pl] }, pl);
       for (let s = 0; s < slots; s += 1) sumSlot(plan, outs, size[pl], s, sums[pl]);
     }
     return upper.bottomUp(pl, mode, sums[pl]);
@@ -193,29 +192,33 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
     return { gains };
   }
 
-  // The first failure stays (breakWith may have come first). An allocation that fails inside a traversal (a
-  // RangeError) is SOLVER_TOO_LARGE, as everywhere in the kernel.
-  const fail = (error) => {
-    if (!broken) {
-      broken = error && error.code ? error
-        : coded(error instanceof RangeError ? 'SOLVER_TOO_LARGE' : 'SOLVER_INTERNAL', String(error?.message ?? error));
-    }
+  // The first failure stays (breakWith may have come first). Whatever was thrown becomes a coded error without
+  // converting it to text (asCoded), so a failure is always recorded; an allocation that fails inside a traversal
+  // (a RangeError) is SOLVER_TOO_LARGE, as everywhere in the kernel.
+  const fail = (thrown) => {
+    if (!broken) broken = asCoded(thrown);
     throw broken;
   };
-  const guard = () => { if (broken) throw coded(broken.code, broken.message); };
   const stop = () => { if (broken) throw broken; };
+  const refuse = () => (broken ? coded(broken.code, broken.message) : running ? coded('SOLVER_BUSY', 'another operation is running') : null);
   function run(steps, done) {
+    const refused = refuse();
     if (transport.sync) {
-      guard();
-      let result;
-      // Checked once more just before the result is taken, as below.
-      try { result = runSync(steps, transport, stop); stop(); } catch (error) { fail(error); }
-      return done(result);
+      if (refused) throw refused;
+      running = true;
+      try {
+        let result;
+        // Checked once more just before the result is taken, as below.
+        try { intact?.(); result = runSync(steps, transport, stop); stop(); } catch (error) { fail(error); }
+        return done(result);
+      } finally { running = false; }
     }
     // An asynchronous solve answers with a promise, a refusal too.
-    if (broken) return Promise.reject(coded(broken.code, broken.message));
+    if (refused) return Promise.reject(refused);
+    running = true;
+    const solve = async () => { intact?.(); return runAsync(steps, transport, stop); };
     // Checked once more just before the result is taken: nothing is committed by a broken solver.
-    return runAsync(steps, transport, stop).then((result) => { stop(); return done(result); }).catch(fail);
+    return solve().then((result) => { stop(); return done(result); }).catch(fail).finally(() => { running = false; });
   }
 
   return {
@@ -230,7 +233,7 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
       return run((function* value() { return (yield* traversal(pl, 2, iteration)) / pairs; })(), (value) => value);
     },
     /** Marks the solver broken from outside (a coordinator that lost a worker). */
-    breakWith(error) { if (!broken) broken = error; },
+    breakWith(error) { if (!broken) broken = asCoded(error); },
   };
 }
 
@@ -266,26 +269,38 @@ export function canonicalPageCells(plan) {
 export function createLocalSolver({ spot, utility = null, lanes = null, binding = null }) {
   const internal = utility ?? chipUtility(spot);
   const plan = planSplit(spot, { threads: 0 });
-  // Neither part's storage is read once the solver is broken: a failed iteration may have updated part of it.
-  let solver = null;
-  const refuse = () => { if (solver?.broken) throw coded(solver.broken.code, solver.broken.message); };
-  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding, refuse });
-  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding, refuse });
-  solver = createSplitSolver({ spot, plan, upper, transport, utility: internal });
+  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding });
+  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding });
+  // The storage is out of these hands: shared, or given out by pages(). A buffer transferred elsewhere leaves its
+  // array empty, which would be solved on as nothing.
+  const own = () => canonicalPages(plan, upper.pages(), [transport.shard.pages()]);
+  const cells = canonicalPageCells(plan);
+  const held = binding ? null : own();
+  const intact = () => {
+    if (binding) { assertBinding(binding); return; }
+    for (const pages of [held.regrets, held.sums]) {
+      pages.forEach((page, k) => { if (plainTyped(page, 'Float32Array')?.length !== cells[k]) throw coded('SOLVER_INTERNAL', 'storage whose memory was taken away'); });
+    }
+  };
+  const solver = createSplitSolver({ spot, plan, upper, transport, utility: internal, intact });
+  // What a part chose and holds, for diagnostics; the parts themselves stay here, since their traversals and pages
+  // would show the storage of a solve that failed.
+  const describe = (part) => Object.freeze({ storageBytes: part.storageBytes,
+    lanes: Object.freeze({ forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown }) });
+  const parts = Object.freeze({ upper: describe(upper), shard: describe(transport.shard) });
   return {
     solver,
     plan,
-    upper,
-    shard: transport.shard,
+    parts,
     /**
      * Canonical pages (the arrays themselves), or null with shared storage. Refused with the failure's code once the
      * solver is broken: a failed iteration may have updated part of the storage.
      */
     pages() {
-      refuse();
-      return binding ? null : canonicalPages(plan, upper.pages(), [transport.shard.pages()]);
+      if (solver.broken) throw coded(solver.broken.code, solver.broken.message);
+      return binding ? null : own();
     },
-    lanes: transport.shard.lanes,
+    lanes: parts.shard.lanes,
   };
 }
 
@@ -304,8 +319,11 @@ function templateBytes(spot) {
   return bytes;
 }
 
-/** Runouts a holder of `entries` reaches, as keys (the upper part's own showdowns included when `upper`). */
-function runoutsOf(spot, entries, upper) {
+/**
+ * Runouts a holder of `entries` reaches, as keys. A first street that shows down itself is a river, whose one holder has
+ * the upper part as well.
+ */
+function runoutsOf(spot, entries) {
   const set = spot.templateSet;
   const { templates } = set;
   // depths[t]: how many more cards are dealt below an instance of t before each of its showdowns.
@@ -319,16 +337,13 @@ function runoutsOf(spot, entries, upper) {
     depths[t] = own;
   }
   const keys = new Set();
-  if (upper) {
-    const R = templates[set.root];
-    for (let node = 0; node < R.size; node += 1) if (R.kind[node] === NODE.SHOWDOWN) keys.add(runoutKey([]));
-  }
+  if (depths[set.root].has(0)) keys.add(runoutKey([]));
   const deck = Array.from(set.deck);
   for (const { slot, card } of entries) {
     for (const d of depths[templates[set.root].exitTemplate[slot]]) {
       if (d === 0) keys.add(runoutKey([card]));
-      else if (d === 1) for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
-      else throw coded('SOLVER_INTERNAL', 'a runout deeper than the river');
+      // From the flop: the turn card of the entry and any river card.
+      else for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
     }
   }
   return keys.size;
@@ -362,12 +377,13 @@ export function estimateKernelBytes(spot, { threads = 0, lanes = null, general =
   const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + maxActions * maxN + 2 * LANES * maxN + LANES * 52) : 0)
     + levels * 8 * maxN * (2 + 2 * maxActions) + 8 * 4 * maxN;
   const entryBytes = (list) => list.reduce((total, { slot }) => total + plan.pageCells.slot[slot] * 8, 0);
-  const holder = (list, upper) => {
+  // A holder of `parts` parts: the upper one, a shard, or both.
+  const holder = (list, upper, parts) => {
     const storage = entryBytes(list) + (upper ? plan.pageCells.upper * 8 : 0);
-    const tables = runoutsOf(spot, list, upper) * perTable;
+    const tables = runoutsOf(spot, list) * perTable;
     // The child vectors of its entries (both players) and the slot reach it reads.
     const messages = list.length * 8 * (n[0] + n[1]) + plan.slots * 8 * maxN;
-    return { storage, tables, scratch: partScratch * (upper && list.length ? 2 : 1), messages, templates };
+    return { storage, tables, scratch: partScratch * parts, messages, templates };
   };
   const total = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
   let coordinator;
@@ -375,19 +391,19 @@ export function estimateKernelBytes(spot, { threads = 0, lanes = null, general =
   // The split order's own buffers: slot reach and sums for both players.
   const order = plan.slots * 8 * 2 * (n[0] + n[1]);
   if (threads === 0) {
-    coordinator = { ...holder(plan.entries[0], true), base: BASE_BYTES.process };
+    coordinator = { ...holder(plan.entries[0], true, 2), base: BASE_BYTES.process };
     coordinator.messages += order;
   } else if (!plan.split) {
     coordinator = { storage: 0, tables: 0, scratch: 0, messages: 0, templates, base: BASE_BYTES.process };
-    const share = { ...holder(plan.entries[0], true), base: BASE_BYTES.worker };
+    const share = { ...holder(plan.entries[0], true, 2), base: BASE_BYTES.worker };
     share.messages += order;
     workers.push(share);
   } else {
-    const upper = holder([], true);
+    const upper = holder([], true, 1);
     // Every worker's child vectors arrive at the coordinator; a transfer holds them twice for a moment.
     const arriving = plan.entries.reduce((sum, list) => sum + list.length * 8 * maxN * 2, 0);
     coordinator = { ...upper, messages: upper.messages + order + arriving, base: BASE_BYTES.process };
-    for (const list of plan.entries) workers.push({ ...holder(list, false), base: BASE_BYTES.worker });
+    for (const list of plan.entries) workers.push({ ...holder(list, false, 1), base: BASE_BYTES.worker });
   }
   coordinator.total = total(coordinator);
   for (const share of workers) share.total = total(share);

@@ -31,7 +31,7 @@ export function chipUtility(spot) {
       for (let p = 0; p < 2; p += 1) {
         const at = 6 * node + 3 * p;
         if (T.kind[node] === FOLD) table[at] = T.player[node] === p ? -amount : amount;
-        else if (T.kind[node] === SHOWDOWN) { table[at] = amount; table[at + 1] = -amount; }
+        else { table[at] = amount; table[at + 1] = -amount; } // a showdown (any other node's amount is 0 and never read)
       }
     }
     return table;
@@ -42,7 +42,7 @@ export function chipUtility(spot) {
 
 // A pair is read once, both values by index (a pair with a hole keeps its length, and every() would skip the hole):
 // the values checked are the values compiled. null unless both are finite numbers of magnitude at most UTILITY_LIMIT.
-const valueOk = (x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= UTILITY_LIMIT;
+const valueOk = (x) => typeof x === 'number' && Math.abs(x) <= UTILITY_LIMIT;
 const pairOf = (value) => {
   if (!Array.isArray(value) || value.length !== 2) return null;
   const a = value[0];
@@ -57,7 +57,7 @@ const pairOf = (value) => {
  */
 export function generalUtility(spot, table) {
   const { templates } = spot.templateSet;
-  if (!table || typeof table !== 'object' || !Array.isArray(table.templates) || table.templates.length !== templates.length) {
+  if (!Array.isArray(table?.templates) || table.templates.length !== templates.length) {
     throw coded('SOLVER_SPEC_INVALID', 'utility table');
   }
   const tables = templates.map((T, t) => {
@@ -70,8 +70,7 @@ export function generalUtility(spot, table) {
       if (kind !== FOLD && kind !== SHOWDOWN) continue;
       const entry = rows[row];
       row += 1;
-      if (!entry || typeof entry !== 'object') throw coded('SOLVER_SPEC_INVALID', 'utility table');
-      const keys = Object.keys(entry).sort().join(',');
+      const keys = Object.keys(entry ?? {}).sort().join(',');
       if (kind === FOLD) {
         const u = keys === 'u' ? pairOf(entry.u) : null;
         if (!u) throw coded('SOLVER_SPEC_INVALID', 'utility of a fold');
@@ -97,24 +96,24 @@ export function generalUtility(spot, table) {
 
 /**
  * The kernel's own check of an internal utility (a worker receives it in a message; the coordinator checks what it
- * compiled, so every thread count takes the same tables): shape and values. Returns a new utility of the values
- * read, each read once, so what was checked is what is solved.
+ * compiled, so every thread count takes the same tables): shape, the bound its kind has (chip EV: the pot and both
+ * stacks; a general table: UTILITY_LIMIT; a bound of its own would let a value past every range check), and every
+ * value within it. Returns a new utility of the values read, each read once, so what was checked is what is solved.
  */
 export function checkUtility(spot, utility) {
   const { templates } = spot.templateSet;
   const bad = () => coded('SOLVER_SPEC_INVALID', 'utility');
-  if (!utility || typeof utility !== 'object') throw bad();
+  if (!utility) throw bad();
   const general = utility.general;
   const bound = utility.bound;
   const list = utility.tables;
-  if (typeof general !== 'boolean' || typeof bound !== 'number' || !(bound > 0) || !Number.isFinite(bound)
+  if (typeof general !== 'boolean' || bound !== (general ? UTILITY_LIMIT : spot.pot + 2 * spot.stack)
     || !Array.isArray(list) || list.length !== templates.length) throw bad();
-  const limit = Math.max(bound, UTILITY_LIMIT);
   const tables = templates.map((T, t) => {
     const table = list[t];
     const typed = plainTyped(table, 'Float64Array');
     if (!typed || typed.length !== 6 * T.size) throw bad();
-    for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(table[i]) <= limit)) throw bad();
+    for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(table[i]) <= bound)) throw bad();
     return table;
   });
   return { general, bound, tables };
