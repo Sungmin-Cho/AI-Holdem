@@ -51,7 +51,8 @@ export function disjointTripleCount(i, j, k) {
 
 // The reader works on its own copy: what was hashed is what is read, whatever the caller does to its buffer later.
 function verified(input, expectedSha, table) {
-  const bytes = new Uint8Array(input);
+  if (!ArrayBuffer.isView(input)) throw new TypeError('the table bytes must be a Uint8Array or Buffer');
+  const bytes = new Uint8Array(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
   const actual = sha256Hex(bytes);
   if (actual !== expectedSha) throw new Error(`table ${table}: SHA-256 ${actual} is not the pinned ${expectedSha}`);
   return { bytes, records: recordsOf(bytes, table) };

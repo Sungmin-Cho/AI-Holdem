@@ -93,6 +93,13 @@ test('dealable triples: counts add up to every ordered deal of three hands', () 
   assert.equal(disjointTripleCount(cls('AA'), cls('AA'), cls('KK')), 36);
 });
 
+test('the reader takes bytes it can copy, and only those', () => {
+  assert.throws(() => openAllin2(bytes2.buffer.slice(bytes2.byteOffset, bytes2.byteOffset + bytes2.byteLength), pinned('allin2-v1')), /Uint8Array/);
+  const offset = new Uint8Array(bytes2.length + 5);
+  offset.set(bytes2, 5);
+  assert.equal(openAllin2(offset.subarray(5), pinned('allin2-v1')).lookup(cls('AA'), cls('AA')).combos, 6);
+});
+
 test('the reader works on its own copy of the bytes', () => {
   const copy = Buffer.from(bytes2);
   const table = openAllin2(copy, pinned('allin2-v1'));
@@ -170,6 +177,7 @@ test('three different classes: every probability, equity and error, asked in all
     // Seat n of the question holds sorted class slots[n].
     const cell = table3.lookup(...slots.map((slot) => sorted[slot]));
     assert.equal(cell.possible, true);
+    assert.equal(cell.prob.length, 13);
     assert.equal(cell.combos, bruteForceDeals(sorted));
     for (const key of ORDER) {
       const ranks = [...key].map(Number);
@@ -188,6 +196,7 @@ test('three different classes: every probability, equity and error, asked in all
 
 test('the two aces of AA/AA/KK are one class: their probabilities are averaged, not left alone', () => {
   const cell = table3.lookup(cls('AA'), cls('AA'), cls('KK'));
+  assert.equal(cell.prob.length, 13);
   const want = { '011': 0.35, 101: 0.35, '012': 0.05, 102: 0.05, 201: 0.075, '021': 0.075, 210: 0.025, 120: 0.025 };
   for (const key of ORDER) close(cell.prob[ORDER.indexOf(key)], want[key] ?? 0, `ordering ${key}`);
   // An ace wins in 011, 012 and 201 (one or the other); a king in 210. The aces share each deal's ace result.
@@ -201,6 +210,7 @@ test('the two aces of AA/AA/KK are one class: their probabilities are averaged, 
 test('the two kings of AA/KK/KK sit in the last sorted slots and are averaged too', () => {
   for (const asked of [[cls('AA'), cls('KK'), cls('KK')], [cls('KK'), cls('AA'), cls('KK')], [cls('KK'), cls('KK'), cls('AA')]]) {
     const cell = table3.lookup(...asked);
+    assert.equal(cell.prob.length, 13);
     const aceSeat = asked.indexOf(cls('AA'));
     const kingSeats = [0, 1, 2].filter((seat) => seat !== aceSeat);
     const want = { '012': 0.25, '021': 0.25, '100': 0.15, 120: 0.1, 102: 0.1, 210: 0.075, 201: 0.075 };

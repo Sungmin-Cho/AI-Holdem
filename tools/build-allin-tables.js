@@ -147,7 +147,7 @@ export function checkAgainstPinned(table, bytes, dataDir = DATA) {
 const CHECK_PARTS = Object.freeze({ 2: 3, 3: 5 }); // not the split a release is made with, so a check is a second witness
 
 /** Builds the table from nothing in a temporary folder and compares it with what is pinned. */
-export async function checkBuild({ table, parts = CHECK_PARTS[table], workers, dataDir = DATA, build = buildPart }) {
+export async function checkBuild({ table, parts = CHECK_PARTS[table], workers = os.availableParallelism(), dataDir = DATA, build = buildPart }) {
   const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'allin-check-'));
   try {
     for (let k = 1; k <= parts; k += 1) await build({ table, k, parts, dir: fresh, workers });
@@ -195,10 +195,11 @@ function parseArgs(argv) {
   return options;
 }
 
-export async function main(argv) {
+// `check` and `write` are there for tests: the real check rebuilds a whole table.
+export async function main(argv, { check = checkBuild, write = (text) => process.stdout.write(text) } = {}) {
   const options = parseArgs(argv);
   const { table, parts, workers } = options;
-  const print = (report) => process.stdout.write(`${JSON.stringify(report)}\n`);
+  const print = (report) => write(`${JSON.stringify(report)}\n`);
   const dir = options.dir ?? solverCacheDir();
   if (options.k !== undefined) {
     print(await buildPart({ table, k: options.k, parts, dir, workers }));
@@ -211,7 +212,7 @@ export async function main(argv) {
     print({ table, parts, bytes: bytes.length, sha256: sha256Hex(bytes), out });
     return;
   }
-  print({ table, check: true, sha256: await checkBuild({ table, parts, workers }) });
+  print({ table, check: true, sha256: await check({ table, parts, workers }) });
 }
 
 if (!isMainThread) {

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkAgainstPinned, checkBuild } from '../tools/build-allin-tables.js';
+import { checkAgainstPinned, checkBuild, main } from '../tools/build-allin-tables.js';
 import { solverCacheDir } from '../tools/solver-cache-dir.js';
 import { canonicalBoards, sampleCell, sweepBoards } from '../training/pushfold/allin-build.js';
 import {
@@ -66,19 +66,25 @@ test('a part is written under its range, kept on resume, and rebuilt when it doe
 });
 
 test('a two-way part is the sum of the sweeps of its boards, however the threads share them', () => {
-  const dir = createOwnedTempDir('pushfold-build');
-  const parts = 67229; // two boards in the first part
+  // 134 boards: the counts of a cell pass 65,535 (so a narrower field would show) and the threads get several chunks.
+  const parts = 1000;
   const [from, to] = partRange(CANONICAL_BOARDS, 1, parts);
-  assert.equal(to - from, 2);
-  const result = run('--table', '2', '--part', `1/${parts}`, '--dir', dir, '--workers', '2');
-  assert.equal(result.status, 0, result.stderr);
-  const part = decodeShard(fs.readFileSync(path.join(dir, 'parts', `allin2-v1.part-${from}-${to}.bin`)));
-  const view = new DataView(part.payload.buffer, part.payload.byteOffset, part.payload.byteLength);
+  assert.equal(to - from, 134);
   const { boards, weights } = canonicalBoards();
   const expected = sweepBoards(boards, weights, from, to);
+  assert.ok(expected.wins.some((n) => n > 65535) && expected.ties.some((n) => n > 65535));
+  const bytes = [1, 2].map((workers) => {
+    const dir = createOwnedTempDir('pushfold-build');
+    const result = run('--table', '2', '--part', `1/${parts}`, '--dir', dir, '--workers', String(workers));
+    assert.equal(result.status, 0, result.stderr);
+    return fs.readFileSync(path.join(dir, 'parts', `allin2-v1.part-${from}-${to}.bin`));
+  });
+  assert.ok(bytes[0].equals(bytes[1]));
+  const part = decodeShard(bytes[0]);
+  const view = new DataView(part.payload.buffer, part.payload.byteOffset, part.payload.byteLength);
   for (let cell = 0; cell < PAIR_CELLS; cell += 1) {
-    assert.equal(view.getUint32(cell * 8, true), expected.wins[cell]);
-    assert.equal(view.getUint32(cell * 8 + 4, true), expected.ties[cell]);
+    assert.equal(view.getUint32(cell * 8, true), expected.wins[cell], `wins ${cell}`);
+    assert.equal(view.getUint32(cell * 8 + 4, true), expected.ties[cell], `ties ${cell}`);
   }
 });
 
@@ -152,6 +158,7 @@ test('a three-way part is the same bytes whatever the number of threads, and eve
 // A stand-in for the real build: every part is a valid shard of zeros, so the check has something to compare.
 function zeroBuild({ skip = [] } = {}) {
   return async ({ table, k, parts, dir }) => {
+    await new Promise((resolve) => setImmediate(resolve)); // a real build finishes later, not at once
     if (skip.includes(k)) return;
     const [start, end] = partRange(table === 2 ? CANONICAL_BOARDS : TRIPLE_CELLS, k, parts);
     const payload = new Uint8Array(table === 2 ? PAIR_CELLS * 8 : (end - start) * 24);
@@ -185,4 +192,36 @@ test('the check builds again from nothing and compares with the pin and the comm
   const seen = [];
   await checkBuild({ table: 2, dataDir: good, build: async (args) => { seen.push(args.parts); return zeroBuild()(args); } });
   assert.deepEqual([...new Set(seen)], [3]);
+});
+
+test('the check command passes its arguments to the check and prints its result', async () => {
+  const printed = [];
+  const calls = [];
+  const check = async (args) => { calls.push(args); return 'f'.repeat(64); };
+  await main(['--table', '3', '--check'], { check, write: (text) => printed.push(text) });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].table, 3);
+  assert.equal(calls[0].parts, undefined); // the check chooses its own split
+  assert.ok(Number.isInteger(calls[0].workers) && calls[0].workers > 0);
+  assert.deepEqual(JSON.parse(printed.join('')), { table: 3, check: true, sha256: 'f'.repeat(64) });
+  await assert.rejects(main(['--table', '3', '--check', '--parts', '0'], { check, write: () => {} }), /positive/);
+  assert.equal(calls.length, 1);
+});
+
+test('the three-way check uses five parts and compares with the pin only', async () => {
+  const dir = createOwnedTempDir('pushfold-pins');
+  const zero = encodeAllin3(new Float64Array(TRIPLE_CELLS * 13), { samples: 10000 });
+  fs.writeFileSync(path.join(dir, 'allin3-v1.sha256'), `${sha256Hex(zero)}  allin3-v1.bin\n`);
+  const seen = [];
+  const build = async (args) => { seen.push(args.parts); return zeroBuild()(args); };
+  assert.equal(await checkBuild({ table: 3, dataDir: dir, build }), sha256Hex(zero));
+  assert.deepEqual([...new Set(seen)], [5]);
+  assert.equal(seen.length, 5);
+  assert.equal(checkAgainstPinned(3, zero, dir), sha256Hex(zero)); // no committed three-way file to compare
+});
+
+test('the check gives its builder a positive number of threads by default', async () => {
+  const seen = [];
+  await checkBuild({ table: 2, parts: 3, dataDir: pinnedFolder(), build: async (args) => { seen.push(args.workers); return zeroBuild()(args); } });
+  assert.ok(seen.every((workers) => Number.isInteger(workers) && workers > 0));
 });

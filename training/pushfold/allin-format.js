@@ -132,7 +132,11 @@ export function encodeAllin3(counts, { samples }) {
   if (counts.length !== TRIPLE_CELLS * ORDERINGS) throw new Error(`expected ${TRIPLE_CELLS * ORDERINGS} counts, got ${counts.length}`);
   for (let cell = 0; cell < TRIPLE_CELLS; cell += 1) {
     let sum = 0;
-    for (let o = 0; o < ORDERINGS; o += 1) sum += counts[cell * ORDERINGS + o];
+    for (let o = 0; o < ORDERINGS; o += 1) {
+      const count = counts[cell * ORDERINGS + o];
+      if (!Number.isInteger(count) || count < 0) throw new Error(`cell ${cell} has the count ${count}`);
+      sum += count;
+    }
     if (sum !== 0 && sum !== samples) throw new Error(`cell ${cell} counts ${sum} deals, not ${samples}`);
   }
   const bytes = emptyFile(3);
