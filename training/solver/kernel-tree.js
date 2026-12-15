@@ -39,7 +39,7 @@ const DEFAULT_ROOT = Object.freeze({ player: 0, checked: false });
 // check (an oracle game that starts there). Nothing else is a state a street can start in.
 function rootStateOf(value) {
   if (value === null) return DEFAULT_ROOT;
-  if (Object.keys(value).every((key) => key === 'player' || key === 'checked')) {
+  if (!Array.isArray(value) && Object.keys(value).every((key) => key === 'player' || key === 'checked')) {
     if (value.player === 0 && value.checked === false) return DEFAULT_ROOT;
     if (value.player === 1 && value.checked === true) return { player: 1, checked: true };
   }
@@ -242,11 +242,13 @@ export function layoutOf(set, counts) {
     let dsize = T.decisions;
     for (let e = 0; e < T.exits; e += 1) {
       const child = out[T.exitTemplate[e]]; // of the next street: laid out before this one
+      if (!child) throw coded('SOLVER_INTERNAL', 'an exit leads to a template of the same street');
       exitBase[e] = size;
       exitDBase[e] = dsize;
       size += cardCount * child.size;
       dsize += cardCount * child.dsize;
     }
+    if (!Number.isSafeInteger(size)) throw coded('SOLVER_TOO_LARGE', 'the storage is too large to address');
     out[id] = { cells, cellOffset, cardCount, size, dsize, exitBase, exitDBase };
   }
   const root = out[set.root];
@@ -286,13 +288,17 @@ export function prepareKernelSpot(spec, { maxBytes = KERNEL_LIMITS.maxBytes, max
  * the node the k-th decision instance stands for. The two are walked together by address (every (exit, card) step),
  * so a node is never matched by its place in a traversal (the kernel numbers a block's decisions before the blocks
  * below it; buildTree numbers them depth first). Every node is compared on the way: its kind, player, street,
- * actions and amounts, a chance node's cards. Any difference is SOLVER_INTERNAL.
+ * actions and amounts, a chance node's cards; and the tree's own list of decisions must be the ones met, in that order.
+ * Any difference is SOLVER_INTERNAL.
  */
 export function bindTree(spot, tree) {
   const { templateSet: set, layout } = spot;
   const { templates, deck } = set;
-  const nodes = new Array(layout.decisionInstances).fill(null);
   const fail = () => { throw coded('SOLVER_INTERNAL', 'the tree does not match the spot'); };
+  const decisions = tree?.decisions;
+  if (!Array.isArray(decisions) || decisions.length !== layout.decisionInstances) fail();
+  const nodes = new Array(layout.decisionInstances).fill(null);
+  let met = 0;
   function walk(t, node, js, ord, dealt) {
     const T = templates[t];
     const L = layout.templates[t];
@@ -328,10 +334,13 @@ export function bindTree(spot, tree) {
     for (let a = 0; a < count; a += 1) {
       if (js.actions[a]?.kind !== meta.actions[a].kind || js.actions[a]?.to !== meta.actions[a].to) fail();
     }
+    if (decisions[met] !== js) fail();
+    met += 1;
     nodes[ord + T.decisionIndex[node]] = js;
     for (let a = 0; a < count; a += 1) walk(t, T.kids[T.childStart[node] + a], js.children[a], ord, dealt);
   }
-  walk(set.root, 0, tree?.root, 0, []);
+  walk(set.root, 0, tree.root, 0, []);
+  if (nodes.includes(null)) fail();
   return nodes;
 }
 

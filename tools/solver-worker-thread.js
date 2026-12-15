@@ -21,7 +21,7 @@ const lanesOf = (part) => ({ forced: part.lanes.forced, blocks: part.lanes.block
  * `handle(message)`: `init` once, then the requests of the role, then nothing after an export or `close`.
  */
 export function createWorkerHandler(role, post) {
-  if (role !== 'whole' && role !== 'shard') throw new Error('worker role');
+  if (role !== 'whole' && role !== 'shard') throw asCoded(new Error('worker role'));
   // What the worker solves with: a shard part, or the whole local solve. null before `init` and once it is given up.
   let held = null;
   let done = false;
@@ -70,13 +70,15 @@ export function createWorkerHandler(role, post) {
   const handlers = role === 'shard' ? shard : whole;
 
   return function handle(message) {
-    const seq = message?.seq;
+    let seq;
     try {
+      seq = message?.seq;
       if (message?.protocol !== PROTOCOL) throw new Error('protocol');
       const { type } = message;
       if (type === 'close') { held = null; done = true; return; }
       if (type === 'init' ? held !== null || done : held === null) throw new Error(`${textOf(type)} out of turn`);
-      const handler = handlers[type];
+      // By a string only: anything else is turned into one to look a property up (['init'] would set it up again).
+      const handler = typeof type === 'string' ? handlers[type] : null;
       if (!handler) throw new Error('unknown message');
       const answer = handler(message);
       reply(seq, answer.type, answer.body, answer.transfer ?? []);

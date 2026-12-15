@@ -9,7 +9,7 @@ import { getEventListeners } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { LANES, createPart } from '../training/solver/kernel.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
+import { BASE_BYTES, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
 import { createWorkerHandler } from '../tools/solver-worker-thread.js';
@@ -174,7 +174,7 @@ test('child values out of any traversal range fail the solve before the upper pa
 });
 
 test('storage that grows across iterations past one traversal range is accepted, and exported the same everywhere', async () => {
-  const oneEach = spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '9c'], pot: 10, stack: 30, ranges: [{ KK: 1 }, { 99: 1 }],
+  const oneEach = spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '9c'], pot: 1, stack: 1, ranges: [{ KK: 1 }, { 99: 1 }],
     tree: { bet: [0.5], raise: [], maxRaises: 0 } });
   const tiny = spec({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 0.5, stack: 0.01, ranges: [{ AA: 1 }, { KK: 1 }],
     tree: { bet: [0.5], raise: [], maxRaises: 0 } });
@@ -187,7 +187,7 @@ test('storage that grows across iterations past one traversal range is accepted,
       // Past what one traversal can give (2 x utility bound x opponent hands): the cells add up over iterations.
       const sums = new Float32Array(runs[0].bytes.sums.buffer, runs[0].bytes.sums.byteOffset, runs[0].bytes.sums.length / 4);
       const bound = 2 * chipUtility(kernelSpot).bound * Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
-      if (description === tiny) assert.ok(Math.max(...sums) > bound, `a strategy sum passes ${bound}`);
+      if (iterations === 30) assert.ok(Math.max(...sums) > bound, `a strategy sum passes ${bound}`);
     }
   }
 });
@@ -216,9 +216,46 @@ test('malformed storage is refused in both roles: not finite, short, or two page
       tamper: breakPages((message) => { delete message.regrets[0]; }) });
     await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
       tamper: breakPages((message) => { delete message.sums[message.sums.length - 1]; }) });
+    // Every page of a message is read before any is checked: reading one cannot change another already checked.
+    let reads = 0;
+    let sent = 0;
+    await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
+      tamper: breakPages((message) => {
+        const page = message.sums[0];
+        sent += 1;
+        Object.defineProperty(message.sums, 0, { get: () => { reads += 1; message.regrets[0][0] = NaN; return page; } });
+      }) });
+    assert.deepEqual([sent, reads], [threads, threads], 'each page is read once');
+    // The same across two workers' messages: both lists are read before either worker's pages are checked.
+    if (threads === 2) {
+      const held = [];
+      await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
+        tamper: ({ worker, message }) => {
+          if (message.type !== 'pages') return message;
+          held[worker.index] = message;
+          if (worker.index === 1) {
+            const page = message.sums[0];
+            Object.defineProperty(message.sums, 0, { get: () => { held[0].regrets[0][0] = NaN; return page; } });
+          }
+          return message;
+        } });
+      assert.equal(held.length, 2);
+    }
     // A page on shared memory (zeros, the right length): another thread could still write into it.
     await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
       tamper: breakPages((message) => { message.regrets[0] = new Float32Array(new SharedArrayBuffer(4 * message.regrets[0].length)); }) });
+  }
+});
+
+test('ranges that cannot be dealt together are refused at the start, whatever the thread count', async () => {
+  const prepared = prepareKernelSpot(spec({ street: 'turn', board: ['Ks', 'Kh', '9d', '9c'], pot: 10, stack: 30,
+    ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } }));
+  const kernelSpot = { ...prepared, hands: [prepared.hands[0], prepared.hands[0]] };
+  for (const threads of [0, 1, 2]) {
+    const fakes = fakeWorkers();
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, ...FAST }), { code: 'SOLVER_RANGE_EMPTY' }, `threads ${threads}`);
+    assert.equal(fakes.created.length, threads);
+    assert.ok(fakes.created.every((worker) => worker.exited));
   }
 });
 
@@ -472,10 +509,12 @@ test('the coordinator own failure (outside any worker) breaks the solve the same
   const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
   await solver.iterate();
   const committed = solver.iteration;
-  // The upper part is the coordinator's: its layout starts to throw (the workers hold their own copies).
+  // The upper part is the coordinator's: its layout starts to throw (the workers hold their own copies), and what it
+  // throws looks like an error of the kernel but cannot be read.
+  const thrown = new Proxy(Object.assign(new Error('boom'), { code: 'SOLVER_INTERNAL' }), { get() { throw new Error('a trap'); } });
   const layout = kernelSpot.layout.templates[kernelSpot.templateSet.root];
   layout.cellOffset = new Proxy(layout.cellOffset, { get(target, key) {
-    if (typeof key === 'string' && /^[0-9]+$/.test(key)) throw new Error('injected');
+    if (typeof key === 'string' && /^[0-9]+$/.test(key)) throw thrown;
     const value = Reflect.get(target, key);
     return typeof value === 'function' ? value.bind(target) : value;
   } });
@@ -491,6 +530,16 @@ test('cancelling: an abort during an operation, a close() over the last answer',
   const controller = new AbortController();
   await failing({ threads: 2, code: 'SOLVER_CLOSED', options: { signal: controller.signal },
     tamper: onEval((message) => { controller.abort(); return message; }), act: (solver) => solver.iterate() });
+  // The abort lands while the whole worker's answer is read: the answer is not committed.
+  for (const [type, field, act] of [['done', 'iteration', (solver) => solver.iterate()], ['value', 'gap', (solver) => solver.exploitability()]]) {
+    const reading = new AbortController();
+    await failing({ threads: 1, code: 'SOLVER_CLOSED', options: { signal: reading.signal }, act,
+      tamper: ({ message }) => {
+        if (message.type !== type) return message;
+        const value = message[field];
+        return Object.defineProperty(message, field, { get: () => { reading.abort(); return value; } });
+      } });
+  }
   // close() while the answer that would complete the iteration is on its way.
   let solverRef = null;
   let closing = null;
@@ -505,7 +554,8 @@ test('an already aborted signal starts nothing; a signal that is none is refused
   for (const threads of [0, 1, 2]) {
     const fakes = fakeWorkers();
     await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: AbortSignal.abort(), ...FAST }), { code: 'SOLVER_CLOSED' });
-    for (const signal of [{ aborted: false }, new EventTarget(), 1]) {
+    const claims = Object.assign(Object.create(AbortSignal.prototype, { aborted: { value: false } }), { addEventListener() {}, removeEventListener() {} });
+    for (const signal of [{ aborted: false }, new EventTarget(), 1, Object.create(AbortSignal.prototype), claims]) {
       await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal, ...FAST }), { code: 'SOLVER_SPEC_INVALID' });
     }
     assert.equal(fakes.created.length, 0, `threads ${threads}: no worker was made`);
@@ -642,6 +692,8 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
     assert.equal(say(init[role]).type, 'ready');
     refused(say(init[role]), /out of turn/);
     assert.notEqual(say(work[role]).type, 'error');
+    // A type that only reads as a name of ours: a list of one is the same property key, and can be sent.
+    for (const type of [['init'], [work[role].type], ['export']]) refused(say({ ...init[role], ...work[role], type }), /unknown message/);
     // The other role's request, and names every object has.
     for (const type of [role === 'shard' ? 'iterate' : 'eval', 'constructor', '__proto__', 'toString', 'nothing']) refused(say({ type }), /unknown message/);
     assert.equal(say({ type: 'export' }).type, 'pages');
@@ -654,11 +706,19 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
       for (const message of [init[role], work[role], { type: 'export' }]) refused(other(message), /out of turn/);
     }
   }
-  assert.throws(() => createWorkerHandler('other', () => {}), /worker role/);
+  for (const role of ['other', undefined]) assert.throws(() => createWorkerHandler(role, () => {}), { code: 'SOLVER_INTERNAL', message: 'worker role' });
   // No message at all is answered too.
   const answers = [];
   createWorkerHandler('whole', (message) => answers.push(message))(null);
   assert.deepEqual([answers[0].type, answers[0].code], ['error', 'SOLVER_INTERNAL']);
+  // So is one that cannot be read, whichever field.
+  for (const field of ['seq', 'protocol', 'type']) {
+    answers.length = 0;
+    const message = { protocol: 1, seq: 4, type: 'init' };
+    Object.defineProperty(message, field, { get() { throw new Error('unreadable'); } });
+    createWorkerHandler('whole', (answer) => answers.push(answer))(message);
+    assert.deepEqual([answers.length, answers[0].type, answers[0].code], [1, 'error', 'SOLVER_INTERNAL'], field);
+  }
 });
 
 test('a thread that is not a worker of the kernel may import the worker module: it listens to nothing', async () => {
@@ -914,6 +974,16 @@ for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['river', p
     // A runout two shard workers both reach (a turn of one and a river of the other) is built, and counted, in both.
     if (threads === 0) whole = shards[0].tableBytes;
     else if (plan.split && street === 'flop') assert.ok(shards.reduce((sum, shard) => sum + shard.tableBytes, 0) > whole, 'the workers build overlapping runouts');
+  }
+});
+
+test('the estimate carries the measured base of the process and of each worker', () => {
+  // Measured (PR body): what a process and a worker thread hold before any solve. The other shares are computed above.
+  assert.deepEqual(BASE_BYTES, { process: 64 * 1024 ** 2, worker: 24 * 1024 ** 2 });
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const [threads, bytes] of [[0, 64], [1, 64 + 24], [2, 64 + 2 * 24], [4, 64 + 4 * 24]]) {
+    const { total } = estimateKernelBytes(kernelSpot, { threads });
+    assert.ok(total > bytes * 1024 ** 2 && total < (bytes + 8) * 1024 ** 2, `threads ${threads}: ${total}`);
   }
 });
 

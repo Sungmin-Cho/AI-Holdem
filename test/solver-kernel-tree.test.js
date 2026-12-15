@@ -206,6 +206,7 @@ test('prepareKernelSpot refuses what the lab refuses, with the same code', () =>
     // A sparse array passes map, some and Set: every index is read.
     ['a hole in the board', { board: [, '9d', '4c', '7h'] }], // eslint-disable-line no-sparse-arrays
     ['ranges that cannot be dealt together', { ranges: [{ AA: 1 }, { AA: 1 }], board: ['As', 'Ah', '4c', '7h'] }],
+    ['a range of which the board leaves no hand', { ranges: [{ KK: 1 }, { AA: 1 }], board: ['Ks', 'Kh', 'Kd', 'Kc'] }],
     ['a line that closes the street', { line: [{ player: 0, kind: 'check' }, { player: 1, kind: 'check' }] }],
     ['a line that ends with a call', { line: [{ player: 0, kind: 'bet', to: 5 }, { player: 1, kind: 'call' }] }],
     ['an explicit empty line with nothing behind', { stack: 0, line: [] }],
@@ -254,6 +255,18 @@ test('prepareKernelSpot refuses a spot over the byte limit before it allocates t
   assert.equal(fits.cells, most * perHand[0]);
   assert.ok(fits.templates[0].cellOffset.every((offset) => offset >= -1));
   assert.equal(codeOf(() => layoutOf(set, [most + 1, 0])), 'SOLVER_TOO_LARGE');
+  // The most a block may hold, exactly: two actions of one player with one hand and three of the other.
+  const exact = prepareKernelSpot({ ...SPEC, street: 'river', board: ['Ks', 'Kh', '9d', '9c', '2c'], pot: 10, stack: 20, ranges: [{ KK: 1 }, { 99: 1 }], tree: MINIMAL },
+    { rootState: { player: 1, checked: true } }).templateSet;
+  assert.equal(layoutOf(exact, [1, 715827881]).cells, 2 ** 31 - 1);
+  assert.equal(codeOf(() => layoutOf(exact, [2, 715827881])), 'SOLVER_TOO_LARGE');
+  // A size that is no exact number of cells (too many, or not a number at all) is refused, too.
+  for (const counts of [[NaN, 1], [1, undefined], [1, 0.3]]) assert.equal(codeOf(() => layoutOf(set, counts)), 'SOLVER_TOO_LARGE', String(counts));
+  // An exit that leads back to a template of its own street has nothing laid out to lead to.
+  const turn = prepareKernelSpot({ ...SPEC, street: 'turn', board: ['Ks', '9d', '4c', '7h'], tree: MINIMAL }).templateSet;
+  const [root, ...below] = turn.templates;
+  assert.ok(root.exits > 0);
+  assert.equal(codeOf(() => layoutOf({ ...turn, templates: [{ ...root, exitTemplate: root.exitTemplate.map(() => turn.root) }, ...below] }, [1, 1])), 'SOLVER_INTERNAL');
 });
 
 test('rootState starts the first street at another decision (an oracle game), and only when asked', () => {
@@ -268,12 +281,14 @@ test('rootState starts the first street at another decision (an oracle game), an
   const { id, children, ...rest } = lab.tree.root.children[0];
   assert.deepEqual({ ...after.root, id: 0, children: [] }, { ...rest, id: 0, children: [] });
   assert.equal(after.root.children.length, children.length);
-  // The default by its name is the default; no other state is one a street starts in.
+  // The default by its name is the default, and so is none given; no other state is one a street starts in.
+  assert.equal(treeDigest(expandTemplates(prepareKernelSpot(river, { rootState: undefined }).templateSet)), treeDigest(lab.tree));
   assert.equal(treeDigest(expandTemplates(prepareKernelSpot(river, { rootState: { player: 0, checked: false } }).templateSet)), treeDigest(lab.tree));
   for (const rootState of [{ player: 0, checked: true }, { player: 1, checked: false }, { player: 0 }, { player: 1 }, { checked: true }, {}, [], 5, 'x', true,
     { player: 1, checked: 1 }, { player: '1', checked: true }, { player: 1, checked: true, pot: 10 }, { player: 0, checked: false, line: [] }]) {
     assert.equal(codeOf(() => prepareKernelSpot(river, { rootState })), 'SOLVER_SPEC_INVALID', JSON.stringify(rootState));
   }
+  assert.equal(codeOf(() => prepareKernelSpot(river, { rootState: Object.assign([], { player: 1, checked: true }) })), 'SOLVER_SPEC_INVALID', 'a list');
   // With nothing behind nobody decides, so there is no other decision to start at.
   assert.equal(codeOf(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 1, checked: true } })), 'SOLVER_SPEC_INVALID');
   assert.doesNotThrow(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 0, checked: false } }));

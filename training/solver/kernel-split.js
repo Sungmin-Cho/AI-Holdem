@@ -12,9 +12,9 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { asCoded, assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, plainTyped } from './kernel.js';
+import { asCoded, assertBinding, createPart, entriesOf, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, plainTyped } from './kernel.js';
 import { pairMass } from './cfr.js';
-import { chipUtility } from './kernel-utility.js';
+import { checkUtility, chipUtility } from './kernel-utility.js';
 
 function coded(code, message) {
   const error = new Error(message);
@@ -131,6 +131,7 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   const reach = [new Float64Array(slots * size[1]), new Float64Array(slots * size[0])];
   const sums = [new Float64Array(slots * size[0]), new Float64Array(slots * size[1])];
   const pairs = pairMass(hands);
+  if (!(pairs > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
   // A child vector is a sum over the opponent's hands of reach (at most 1 each) times a utility (at most `bound`).
   const limit = [2 * utility.bound * size[1], 2 * utility.bound * size[0]];
   const counts = plan.entries.map((list) => list.length);
@@ -138,19 +139,17 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   let broken = null;
   let running = false;
 
-  // The child vectors of one traversal, each read once and checked over the length it has (plainTyped: an ordinary
-  // buffer, no member of its own), in a new list: what is checked here is what is summed.
+  // The child vectors of one traversal, in a new list: all of them read, then each checked over the length it has
+  // (plainTyped: an ordinary buffer, no member of its own). What is checked here is what is summed.
   function checkOuts(outs, pl) {
     if (!Array.isArray(outs) || outs.length !== counts.length) throw coded('SOLVER_INTERNAL', 'child vectors');
     const n = size[pl];
-    const checked = new Array(counts.length);
-    // By index: a list with a hole keeps its length.
+    const checked = entriesOf(outs, counts.length);
     for (let h = 0; h < counts.length; h += 1) {
-      const out = outs[h];
+      const out = checked[h];
       const typed = plainTyped(out, 'Float64Array');
       if (typed?.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
       for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(out[i]) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a child value is out of range');
-      checked[h] = out;
     }
     return checked;
   }
@@ -224,6 +223,8 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   return {
     get iteration() { return iteration; },
     get broken() { return broken; },
+    /** What another operation would be refused with now (the failure, or SOLVER_BUSY), or null. */
+    get refusal() { return refuse(); },
     pairs,
     iterate() { return run(iterateSteps(), (next) => { iteration = next; return iteration; }); },
     exploitability() { return run(exploitabilitySteps(), (value) => value); },
@@ -267,7 +268,7 @@ export function canonicalPageCells(plan) {
  * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages.
  */
 export function createLocalSolver({ spot, utility = null, lanes = null, binding = null }) {
-  const internal = utility ?? chipUtility(spot);
+  const internal = checkUtility(spot, utility ?? chipUtility(spot));
   const plan = planSplit(spot, { threads: 0 });
   const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding });
   const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding });
@@ -293,11 +294,14 @@ export function createLocalSolver({ spot, utility = null, lanes = null, binding 
     plan,
     parts,
     /**
-     * Canonical pages (the arrays themselves), or null with shared storage. Refused with the failure's code once the
-     * solver is broken: a failed iteration may have updated part of the storage.
+     * Canonical pages (the arrays themselves), or null with shared storage. Refused while an operation runs and, with
+     * the failure's code, once the solver is broken (either may have updated part of the storage), and when memory was
+     * taken away from it.
      */
     pages() {
-      if (solver.broken) throw coded(solver.broken.code, solver.broken.message);
+      const { refusal } = solver;
+      if (refusal) throw refusal;
+      intact();
       return binding ? null : own();
     },
     lanes: parts.shard.lanes,
@@ -328,7 +332,7 @@ function runoutsOf(spot, entries) {
   const { templates } = set;
   // depths[t]: how many more cards are dealt below an instance of t before each of its showdowns.
   const depths = new Array(templates.length);
-  const order = templates.map((T) => T.id).sort((a, b) => templates[b].street - templates[a].street);
+  const order = [...templates.keys()].sort((a, b) => templates[b].street - templates[a].street);
   for (const t of order) {
     const T = templates[t];
     const own = new Set();
@@ -343,7 +347,8 @@ function runoutsOf(spot, entries) {
     for (const d of depths[templates[set.root].exitTemplate[slot]]) {
       if (d === 0) keys.add(runoutKey([card]));
       // From the flop: the turn card of the entry and any river card.
-      else for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
+      else if (d === 1) for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
+      else throw coded('SOLVER_INTERNAL', 'a runout deeper than the river');
     }
   }
   return keys.size;

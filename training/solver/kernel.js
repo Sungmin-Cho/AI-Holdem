@@ -14,6 +14,7 @@
 // one card each). Storage is either pages (Float32Array pairs, one per part root) or shared: the arrays of another
 // solver's decision nodes, by kernel ordinal (kernel-tree.js bindStorage), written in place.
 import { scoreCards } from '../../shared/poker-eval.js';
+import { BOARD_CARDS } from './tree.js';
 
 export const NODE = Object.freeze({ DECISION: 0, FOLD: 1, SHOWDOWN: 2, EXIT: 3 });
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
@@ -61,20 +62,18 @@ export function textOf(thrown) {
 }
 
 /**
- * `thrown` as an error with a SOLVER_ code and a string message: itself when it is one, its code with another
- * message when only the message is unusable, otherwise a new error: SOLVER_TOO_LARGE for a RangeError (an
- * allocation that failed), SOLVER_INTERNAL for the rest.
+ * `thrown` as a new error with a SOLVER_ code and a string message: the code of an Error that has one, otherwise
+ * SOLVER_TOO_LARGE for a RangeError (an allocation that failed) and SOLVER_INTERNAL for the rest. Always a new one:
+ * what was thrown may be a proxy that looks like an error of ours and throws when it is read later.
  */
 export function asCoded(thrown) {
+  let code = 'SOLVER_INTERNAL';
   try {
-    if (thrown instanceof Error) {
-      const code = ownString(thrown, 'code');
-      if (SOLVER_CODE.test(code)) return ownString(thrown, 'message') !== null ? thrown : coded(code, textOf(thrown));
-    }
+    if (thrown instanceof RangeError) code = 'SOLVER_TOO_LARGE';
+    const own = thrown instanceof Error ? ownString(thrown, 'code') : null;
+    if (SOLVER_CODE.test(own)) code = own;
   } catch { /* a proxy whose traps throw */ }
-  let range = false;
-  try { range = thrown instanceof RangeError; } catch { /* the same */ }
-  return coded(range ? 'SOLVER_TOO_LARGE' : 'SOLVER_INTERNAL', textOf(thrown));
+  return coded(code, textOf(thrown));
 }
 
 // ------------------------------------------------------------ typed arrays
@@ -109,6 +108,12 @@ export function plainTyped(x, name) {
   return { length: typedLength.call(x), buffer };
 }
 
+/**
+ * The first `length` entries of `list`, each read once (by index: a list with a hole keeps its length). A list is read
+ * whole before any entry is checked: an accessor runs code, which could change an entry that was already checked.
+ */
+export const entriesOf = (list, length) => Array.from({ length }, (_, k) => list[k]);
+
 /** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
 export function decisionCells(spot) {
   const { templateSet: set, layout } = spot;
@@ -139,13 +144,14 @@ const SEALED = new WeakMap();
  * decisions on one buffer would pass every length check and still write into each other. SOLVER_INTERNAL otherwise,
  * before anything is written.
  *
- * Then what was checked is fixed: each node's `regret` and `sum` become data properties holding the checked arrays,
- * not writable, not configurable (an array put there later would be read by the tree's queries and never written by
- * the kernel, so assigning or redefining either one throws instead; this module and cfr.js are strict); no property
- * can be added to the arrays, nor their prototype changed; and the binding and its lists are frozen (the kernel reads
- * them for as long as it runs). The arrays' cells are written as before. A property that cannot be fixed (an accessor
- * that cannot be redefined) refuses the binding; the nodes fixed before it stay fixed. What cannot be prevented, the
- * transfer of an array's buffer elsewhere, is checked before every operation (assertBinding).
+ * Then what was checked is fixed: no property can be added to the arrays, nor their prototype changed (first, since
+ * fixing a node can run code of its own); each node's `regret` and `sum` become data properties holding the checked
+ * arrays, not writable, not configurable (an array put there later would be read by the tree's queries and never
+ * written by the kernel, so assigning or redefining either one throws instead; this module and cfr.js are strict);
+ * and the binding and its lists are frozen (the kernel reads them for as long as it runs). The arrays' cells are
+ * written as before. A property that cannot be fixed (an accessor that cannot be redefined) refuses the binding; the
+ * nodes fixed before it stay fixed. What cannot be prevented, the transfer of an array's buffer elsewhere, is checked
+ * before every operation (assertBinding).
  */
 export function sealBinding(spot, nodes) {
   const bad = () => coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
@@ -169,12 +175,11 @@ export function sealBinding(spot, nodes) {
       buffers.add(typed.buffer);
     }
   }
+  for (const arrays of [regret, sum]) arrays.forEach((array) => Object.preventExtensions(array));
   for (let k = 0; k < cells.length; k += 1) {
     try {
       Object.defineProperty(held[k], 'regret', { value: regret[k], writable: false, configurable: false, enumerable: true });
       Object.defineProperty(held[k], 'sum', { value: sum[k], writable: false, configurable: false, enumerable: true });
-      Object.preventExtensions(regret[k]);
-      Object.preventExtensions(sum[k]);
     } catch (error) {
       throw coded('SOLVER_INTERNAL', `the storage of the tree cannot be fixed in place: ${textOf(error)}`);
     }
@@ -299,6 +304,9 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
   let tableBytes = 0;
   const seven = new Array(7);
   function tableFor(dealt) {
+    // Before the lookup: a key names two cards at most, so a longer runout would find the table of its first two. Also
+    // what ends a walk over templates that lead back to their own street.
+    if (boardSize + dealt.length !== BOARD_CARDS.river) throw coded('SOLVER_INTERNAL', 'a showdown without five board cards');
     const key = runoutKey(dealt);
     const have = tables[key];
     if (have) return have;

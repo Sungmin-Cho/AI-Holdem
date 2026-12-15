@@ -8,7 +8,7 @@
 //
 // Inside the kernel a utility is { general, bound, tables }: per template a Float64Array of 6 per node, player p's
 // values of node i at 6i + 3p (a fold uses the first of its three).
-import { NODE, plainTyped } from './kernel.js';
+import { NODE, entriesOf, plainTyped } from './kernel.js';
 
 const { FOLD, SHOWDOWN } = NODE;
 // No utility value may exceed this in magnitude: a finite value can still overflow the f32 storage (1e39 turns a
@@ -98,7 +98,9 @@ export function generalUtility(spot, table) {
  * The kernel's own check of an internal utility (a worker receives it in a message; the coordinator checks what it
  * compiled, so every thread count takes the same tables): shape, the bound its kind has (chip EV: the pot and both
  * stacks; a general table: UTILITY_LIMIT; a bound of its own would let a value past every range check), and every
- * value within it. Returns a new utility of the values read, each read once, so what was checked is what is solved.
+ * value within it. Chip EV is the spot's own table and no other: the batched terminals compute a win, a loss and a tie
+ * from the pot, so other values would give one answer in lanes and another without. Returns a new utility of the
+ * values read, each read once and all before any table is checked, so what was checked is what is solved.
  */
 export function checkUtility(spot, utility) {
   const { templates } = spot.templateSet;
@@ -107,14 +109,17 @@ export function checkUtility(spot, utility) {
   const general = utility.general;
   const bound = utility.bound;
   const list = utility.tables;
-  if (typeof general !== 'boolean' || bound !== (general ? UTILITY_LIMIT : spot.pot + 2 * spot.stack)
-    || !Array.isArray(list) || list.length !== templates.length) throw bad();
-  const tables = templates.map((T, t) => {
-    const table = list[t];
+  if (typeof general !== 'boolean' || !Array.isArray(list) || list.length !== templates.length) throw bad();
+  const chips = general ? null : chipUtility(spot);
+  if (bound !== (general ? UTILITY_LIMIT : chips.bound) || !(bound > 0 && bound < Infinity)) throw bad();
+  const tables = entriesOf(list, templates.length);
+  templates.forEach((T, t) => {
+    const table = tables[t];
     const typed = plainTyped(table, 'Float64Array');
     if (!typed || typed.length !== 6 * T.size) throw bad();
-    for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(table[i]) <= bound)) throw bad();
-    return table;
+    for (let i = 0; i < typed.length; i += 1) {
+      if (!(Math.abs(table[i]) <= bound) || (chips && !Object.is(table[i], chips.tables[t][i]))) throw bad();
+    }
   });
   return { general, bound, tables };
 }
