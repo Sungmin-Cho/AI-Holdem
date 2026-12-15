@@ -12,6 +12,7 @@ import { saveState, writeHandArchive } from '../engine/state.js';
 import { replayRecord } from '../shared/hand-replay.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
 import { openContained } from '../tools/training-store.js';
+import { lstatExact } from '../shared/exact-stat.js';
 import { mulberry32 } from './helpers/fixtures.js';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 
@@ -120,6 +121,7 @@ const REPLAY_SCHEMA = {
   schemaVersion: leaf, reveal: leaf, handNo: leaf, level: leaf, button: leaf, blinds: leaf, board: leaf, folded: leaf, allIn: leaf,
   startStacks: leaf, endStacks: leaf, uncalledReturns: leaf, holes: leaf, positions: leaf, rulesVersion: leaf,
   posts: [{ playerId: leaf, amount: leaf, allIn: leaf }],
+  antes: [{ playerId: leaf, amount: leaf, allIn: leaf }],
   showdown: { reveals: [{ playerId: leaf, cards: leaf, handName: leaf }], mucks: leaf },
   pots: [{ potIndex: leaf, amount: leaf, eligible: leaf, winners: [{ playerId: leaf, share: leaf }] }],
   actions: [{
@@ -454,7 +456,8 @@ test('known schema versions pass, unknown ones are unsupported rows; missing mod
   const { lib } = library(store);
   writeJson(statePath(game.dir), { ...base, schemaVersion: 2 });
   assert.equal((await lib.listGames()).games[0].status, 'unfinished');
-  const unsupported = [{ schemaVersion: 3 }, { schemaVersion: '1' }, { config: { ...base.config, mode: 'league' } },
+  // Schema 3 is an ante game (issue 406); 4 stands for a version from the future.
+  const unsupported = [{ schemaVersion: 4 }, { schemaVersion: '1' }, { config: { ...base.config, mode: 'league' } },
     { config: { ...base.config, replayReveal: 'everyone' } }];
   for (const patch of unsupported) {
     writeJson(statePath(game.dir), { ...base, ...patch });
@@ -477,7 +480,8 @@ test('unknown record versions are unsupported, an old record without rules/posit
   const store = makeStore();
   const game = buildGame(store, { hands: 4, seed: 14, replayReveal: 'all' });
   const { lib } = library(store);
-  editHand(game.dir, 1, (r) => { r.rulesVersion = 3; });
+  // Rules 3 is the ante version (issue 406); 4 stands for a version from the future.
+  editHand(game.dir, 1, (r) => { r.rulesVersion = 4; });
   editHand(game.dir, 2, (r) => { r.hintContractVersion = 2; });
   editHand(game.dir, 3, (r) => { r.dealSelectionContractVersion = 2; r.dealSelection = { schemaVersion: 1, algorithmVersion: 'weighted-holes-v1', mode: 'light' }; });
   editHand(game.dir, 4, (r) => { delete r.rulesVersion; delete r.positions; delete r.tableSeats; });
@@ -492,6 +496,83 @@ test('unknown record versions are unsupported, an old record without rules/posit
   assert.equal('positions' in legacy.replay, false);
   assert.equal(page.hands[3].heroPosition, null);
   assert.equal(page.hands[3].heroDealt, true);
+});
+
+test('an ante game (rules v3, state schema 3) replays with its closed ante rows; a damaged row is unsupported', async () => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 4, seed: 5, cash: false, ante: { format: 'bb', bbPercent: 100 }, replayReveal: 'all' });
+  assert.equal(game.state.schemaVersion, 3);
+  const { lib } = library(store);
+  assert.equal((await lib.listGames()).games[0].unavailableCode ?? null, null);
+  const detail = await lib.readHand(game.gameId, 1);
+  assertDetail(detail);
+  assert.equal(detail.replay.rulesVersion, 3);
+  assert.deepEqual(detail.replay.antes, game.records[0].antes);
+  assert.equal(buildReplaySteps(detail.replay).ok, true);
+  // A damaged ante row (an extra key, or antes on a v2 record) is a damaged record; a
+  // rules version from the future is unsupported.
+  editHand(game.dir, 2, (r) => { r.antes[0].cards = ['As', 'Ah']; });
+  editHand(game.dir, 3, (r) => { r.rulesVersion = 2; });
+  editHand(game.dir, 4, (r) => { r.rulesVersion = 4; });
+  const page = await lib.listHands(game.gameId);
+  assert.deepEqual(page.hands.map((h) => [h.available, h.unavailableCode]), [
+    [true, null], [false, 'REPLAY_UNAVAILABLE'], [false, 'REPLAY_UNAVAILABLE'], [false, 'REPLAY_UNSUPPORTED'],
+  ]);
+});
+
+test('an ante game reads an archived hand only under its own rules, and a big blind the ante puts all in replays as recorded', async () => {
+  // Issue 406: a 100% ante hand, or a hand without an ante, restored over hand 1 of a 50%
+  // ante game with the same seats and blinds is unavailable to the replay and unread by the
+  // report; the game's own hand is read.
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 7, cash: false, aiCount: 1, ante: { format: 'bb', bbPercent: 50 }, replayReveal: 'all' });
+  assert.equal(game.records.length, 2);
+  const { lib } = library(store);
+  const budget = () => ({ budget: { used: 0, limit: lib.reportReadBytes } });
+  assertDetail(await lib.readHand(game.gameId, 1));
+  assert.equal((await lib.readReportGame(game.gameId, budget())).unreadable, 0);
+  const own = fs.readFileSync(handPath(game.dir, 1));
+  const walkOf = (config) => {
+    const opened = startHand(createGame({ aiCount: 1, startStack: 1000, ...config })).state;
+    return applyAction(opened, legalFor(opened).toAct, 'fold').state.lastHand;
+  };
+  for (const stranger of [walkOf({ ante: { format: 'bb', bbPercent: 100 } }), walkOf({})]) {
+    writeJson(handPath(game.dir, 1), stranger);
+    await rejectCode(lib.readHand(game.gameId, 1), 'REPLAY_UNAVAILABLE');
+    assert.deepEqual((await lib.listHands(game.gameId)).hands.map((h) => h.unavailableCode), ['REPLAY_UNAVAILABLE', null]);
+    assert.equal((await library(store).lib.readReportGame(game.gameId, budget())).unreadable, 1);
+  }
+  fs.writeFileSync(handPath(game.dir, 1), own);
+  assertDetail(await library(store).lib.readHand(game.gameId, 1));
+  // A report game read before is reused only while its state and every hand archive it read
+  // are unchanged: hand 1 replaced by a 100% ante hand under the same state is read again.
+  const first = await lib.readReportGame(game.gameId, budget());
+  assert.equal(first.unreadable, 0);
+  assert.equal((await lib.readReportGame(game.gameId, { ...budget(), known: first.identity })).reused, true);
+  const swap = `${handPath(game.dir, 1)}.swap`;
+  writeJson(swap, walkOf({ ante: { format: 'bb', bbPercent: 100 } }));
+  fs.renameSync(swap, handPath(game.dir, 1));
+  const again = await lib.readReportGame(game.gameId, { ...budget(), known: first.identity });
+  assert.equal(again.reused, undefined);
+  assert.equal(again.unreadable, 1);
+  fs.writeFileSync(handPath(game.dir, 1), own);
+
+  // An 80-chip big blind posts 50 and puts its last 30 in as the ante: the row keeps its
+  // all-in mark through the library, and the browser replays it.
+  const shortStore = makeStore();
+  const session = newSession(shortStore);
+  const shortGame = createGame({ aiCount: 1, button: 0, startStack: 1000, ante: { format: 'bb', bbPercent: 100 } });
+  shortGame.seats.find((seat) => seat.playerId === 'user').stack = 80;
+  saveState(session.dir, shortGame);
+  const opened = startHand(shortGame).state;
+  const walked = applyAction(opened, legalFor(opened).toAct, 'fold').state;
+  assert.deepEqual(walked.lastHand.antes, [{ playerId: 'user', amount: 30, allIn: true }]);
+  writeHandArchive(session.dir, walked.lastHand);
+  saveState(session.dir, walked);
+  const detail = await library(shortStore).lib.readHand(session.gameId, 1);
+  assertDetail(detail);
+  assert.deepEqual(detail.replay.antes, [{ playerId: 'user', amount: 30, allIn: true }]);
+  assert.equal(buildReplaySteps(detail.replay).ok, true);
 });
 
 test('latest hand falls back to state.lastHand only on a true ENOENT; nothing else is hidden by it', async () => {
@@ -1431,4 +1512,42 @@ test('many pre-read permission failures do not spend bytes or hide a healthy ses
   const page=await lib.listGames();assert.equal(page.games.length,10);
   assert.equal(page.games.find(row=>row.gameId===good.gameId).status,'unfinished');
   assert.equal(page.games.filter(row=>row.unavailableCode==='REPLAY_UNAVAILABLE').length,9);
+});
+
+// Issue 406 (round i22): the report's reuse is bound to every archive it reads, the last one
+// included, and an archive whose metadata cannot be read costs that hand, not the game.
+test('a report game is read again when its last archive is replaced, and an archive whose metadata fails is one unreadable hand', async () => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 1, seed: 11, cash: false, aiCount: 1, ante: { format: 'bb', bbPercent: 50 }, replayReveal: 'all' });
+  assert.equal(game.records.length, 1);
+  const { lib } = library(store);
+  const budget = () => ({ budget: { used: 0, limit: lib.reportReadBytes } });
+  const first = await lib.readReportGame(game.gameId, budget());
+  assert.equal(first.unreadable, 0);
+  assert.equal((await lib.readReportGame(game.gameId, { ...budget(), known: first.identity })).reused, true);
+  const opened = startHand(createGame({ aiCount: 1, startStack: 1000, ante: { format: 'bb', bbPercent: 100 } })).state;
+  const swap = `${handPath(game.dir, 1)}.swap`;
+  writeJson(swap, applyAction(opened, legalFor(opened).toAct, 'fold').state.lastHand);
+  fs.renameSync(swap, handPath(game.dir, 1));
+  const again = await lib.readReportGame(game.gameId, { ...budget(), known: first.identity });
+  assert.equal(again.reused, undefined);
+  assert.equal(again.unreadable, 1);
+
+  // Three hands; hand 2's archive answers lstat with EIO. The game is read with hands 1 and 3
+  // and one unreadable hand, never reused, every time.
+  const three = makeStore();
+  const cash = buildGame(three, { hands: 3, seed: 12, aiCount: 1 });
+  assert.equal(cash.records.length, 3);
+  // Matched by name, as the library reads the store under its own root path.
+  const lstat = (file, ...rest) => {
+    if (path.basename(file) === 'hand-0002.json') throw Object.assign(new Error('injected EIO'), { code: 'EIO' });
+    return lstatExact(file, ...rest);
+  };
+  const failing = library(three, { lstat }).lib;
+  const limit = () => ({ budget: { used: 0, limit: failing.reportReadBytes } });
+  const partial = await failing.readReportGame(cash.gameId, limit());
+  assert.deepEqual([partial.hands.length, partial.unreadable], [2, 1]);
+  const repeated = await failing.readReportGame(cash.gameId, { ...limit(), known: partial.identity });
+  assert.equal(repeated.reused, undefined);
+  assert.deepEqual([repeated.hands.length, repeated.unreadable], [2, 1]);
 });

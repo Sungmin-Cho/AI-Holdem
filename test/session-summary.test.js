@@ -86,3 +86,30 @@ test('a failed rebuild clears the previous complete summary',async()=>{
  fs.writeFileSync(path.join(root,'state.json'),'broken');
  await assert.rejects(builder.get({gameId:'a',sessionDir:root}));assert.equal(builder.peek('a'),null);
 });
+test('a summary is exactly the state\'s mode, stack and seats beside its hands',async()=>{
+  const a=record(1,{user:100,p1:100},{user:200,p1:0}),root=fixture([a]);
+  const ended={...state(a,'tournament'),seats:[{playerId:'user',name:'나',kind:'human',stack:200,out:false},{playerId:'p1',name:'상대',kind:'ai',stack:0,out:true}]};
+  assert.deepEqual(await (await cache()).get({gameId:'a',sessionDir:root,state:ended}),{
+    schemaVersion:1,mode:'tournament',handCount:1,startStack:100,complete:true,
+    players:[{playerId:'user',name:'나',kind:'human',net:100,finalStack:200,out:false},{playerId:'p1',name:'상대',kind:'ai',net:-100,finalStack:0,out:true}],
+    hands:[{handNo:1,potTotal:40,winners:[{playerId:'user',share:40}],net:{user:100,p1:-100}}],
+  });
+  for(const [mode,given] of [['cash-training','cash-training'],[undefined,'tournament']]) {
+    assert.equal((await (await cache()).get({gameId:'a',sessionDir:root,state:{...ended,config:{mode,startStack:100}}})).mode,given);
+  }
+});
+test('a total past the safe integers is not given as a net',async()=>{
+  const most=Number.MAX_SAFE_INTEGER,rows=[1,2].map(handNo=>record(handNo,{user:0,p1:0},{user:most,p1:0}));
+  const result=await (await cache()).get({gameId:'a',sessionDir:fixture(rows),state:state(rows[1])});
+  assert.equal(result.hands.length,2);assert.equal(result.complete,false);assert.deepEqual(result.players.map(p=>p.net),[null,null]);
+});
+test('peek gives an incomplete summary while its archive stays unreadable, and none once a last hand\'s archive cannot be parsed',async()=>{
+  const a=record(1),unreadable=fixture([]),builder=await cache();
+  fs.mkdirSync(path.join(unreadable,'hands','hand-0001.json'));
+  const partial=await builder.get({gameId:'a',sessionDir:unreadable,state:state(a)});
+  assert.equal(partial.complete,false);assert.equal(builder.peek('a',state(a)),partial);
+  const pending=fixture([]),whole=await builder.get({gameId:'b',sessionDir:pending,state:state(a)});
+  assert.equal(whole.complete,true);assert.equal(builder.peek('b',state(a)),whole);
+  fs.writeFileSync(path.join(pending,'hands','hand-0001.json'),'bad json');
+  assert.equal(builder.peek('b',state(a)),null);
+});

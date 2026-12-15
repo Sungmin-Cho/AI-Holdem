@@ -12,7 +12,8 @@ import {
   resolveCurrentSession,
   ensureSessionStore,
 } from "../engine/session-catalog.js";
-import { normalizeSetup, setupToArgs } from "../shared/game-setup.js";
+import { normalizeSetup, setupError, setupToArgs } from "../shared/game-setup.js";
+import { assertNewGameRules } from "./game-loop.js";
 import {
   ALLOWED_COMMANDS,
   ABORTABLE_ERROR_CODES,
@@ -856,6 +857,17 @@ export function createSessionManager({
         throw err;
       }
     }
+    // Issue 406: a new game's chip total is checked over the roster resolved here (the
+    // room's participants included) before the command is accepted: a replacement or a
+    // restart that the launcher would refuse must not end the current game first.
+    if (setup && ["restart", "replace-current", "start"].includes(body.kind)) {
+      try {
+        assertNewSetup(setup);
+      } catch (error) {
+        if (roomLocked) safeUnlock(body.requestId);
+        throw error;
+      }
+    }
     let jevConfig;
     try {
       // A same-setup restart is a new game: a known older descriptor starts on the current one.
@@ -902,6 +914,15 @@ export function createSessionManager({
     });
     return publicReceipt(row);
   }
+  // Issue 406: the game loop's new-game check over a setup whose roster is resolved,
+  // answered as the setup error the lobby shows.
+  function assertNewSetup(setup) {
+    try {
+      assertNewGameRules(setupToArgs(setup));
+    } catch (error) {
+      throw error?.code === "USAGE" ? setupError(error.field ?? "stack") : error;
+    }
+  }
   async function initialize() {
     try {
       current = resolveCurrentSession(root);
@@ -940,6 +961,9 @@ export function createSessionManager({
             if (row.roomLocked || setupHasParticipants(row.setup)) safeBind(current.gameId);
             await recoverPaused();
           } else if (row.recovery?.kind==='abort-unrecoverable') {
+            // A row accepted before this check existed (issue 406) is checked before
+            // anything is ended for it.
+            if (row.kind === 'restart') assertNewSetup(row.setup);
             await abortUnrecoverable(row);
             if (row.kind==='restart') {
               await start(row,{recover:true});
@@ -951,6 +975,9 @@ export function createSessionManager({
           }
           else {
             await recoverPaused();
+            // The recovered game stays parked when a row accepted before this check
+            // existed (issue 406) names a game the launcher would refuse.
+            if (["restart", "replace-current"].includes(row.kind)) assertNewSetup(row.setup);
             if (["end", "restart", "replace-current"].includes(row.kind)) {
               if (session) {
                 emit("stopping");

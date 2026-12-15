@@ -22,10 +22,13 @@ export function decisionAid(view, viewer) {
   const winnable = pot - excess;
   const partial = call > 0 && call < currentBet - (hero.bet ?? 0);
   // Several pots with different prices: an opponent all-in for less than hero
-  // will have in (this street, or out of the last pot from an earlier street).
+  // will have in. That is any all-in opponent who cannot match the call on this
+  // street - including one who went all-in on an earlier street for exactly what
+  // was matched, so no side pot exists yet (issue 406 review: a big blind all-in
+  // through its ante) - or one already left out of the last pot.
   // Uneven blinds alone also split the public pot list, so its length is no signal.
   const lastPot = view.pots?.at?.(-1);
-  const sidePots = opponents.some((seat) => seat.allIn && (((seat.bet ?? 0) > 0 && (seat.bet ?? 0) < cap)
+  const sidePots = opponents.some((seat) => seat.allIn && ((seat.bet ?? 0) < cap
     || (lastPot && Array.isArray(lastPot.eligible) && lastPot.eligible.includes(viewer) && !lastPot.eligible.includes(seat.playerId))));
   const effective = Math.min(hero.stack, Math.max(0, ...opponents.map((seat) => seat.stack + (seat.bet ?? 0))));
   // Most useful first: the line is a single row that may be cut at the end.

@@ -3,10 +3,12 @@ import { newDeck, shuffle } from './cards.js';
 import { snapshotDecision } from './decision.js';
 import { compareScore, evaluate7 } from './evaluator.js';
 import { positionsOf } from './positions.js';
-import { awardPots, buildPots } from './sidepots.js';
+import { addDeadMoney, awardPots, buildPots } from './sidepots.js';
 import { selectedDeck } from './deal-selection.js';
 import { DEAL_BIAS_MODES, checkDealBiasResume, dealSelectionFields } from '../shared/deal-selection.js';
 import { HOST_ID, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
+import { isWinnerTakeAll, normalizePayouts, placeBusts } from '../shared/payouts.js';
+import { anteConfigured, anteRowsMatch, anteShareOf, recordOfGameHolds } from '../shared/hand-replay.js';
 
 const DEFAULT_BLINDS = [25, 50];
 const BASE_BLINDS = [
@@ -34,6 +36,58 @@ export function blindsForLevel(level, blinds0 = DEFAULT_BLINDS) {
   return [Math.round(sb * (sb0 / 25)), Math.round(bb * (bb0 / 50))];
 }
 
+// Rules v3 (issue 406): a big-blind ante. The ante is a share of the level's big blind,
+// rounded half up, never below one chip, and never reduced as the field shrinks (TDA
+// RP-11). The share is taken in integers: `bb * percent` can pass 2^53 well before the
+// ante does, and a float product would round a .5 the wrong way.
+export function anteForBlind(bb, ante) {
+  if (ante?.format !== 'bb') return 0;
+  return anteShareOf(bb, ante);
+}
+
+function normalizeAnte(ante) {
+  if (ante === undefined || ante === null) return null;
+  if (!ante || typeof ante !== 'object' || Array.isArray(ante)
+    || Object.keys(ante).some((key) => key !== 'format' && key !== 'bbPercent') || ante.format !== 'bb') {
+    throwBadConfig('ante는 { format: "bb", bbPercent } 형식이어야 합니다.', 'ante');
+  }
+  // The default share applies to an omitted value only: an explicit null is refused.
+  const { bbPercent = 100 } = ante;
+  if (!Number.isInteger(bbPercent) || bbPercent < 10 || bbPercent > 100) {
+    throwBadConfig('ante.bbPercent는 10~100 정수여야 합니다.', 'anteBbPercent');
+  }
+  return { format: 'bb', bbPercent };
+}
+
+/** The issue-406 rules of a new game, validated: `{ ante, payouts }`, each null when
+ * the game has none (no ante; winner-take-all, which is not stored). Throws BAD_CONFIG
+ * with the setting's `field`. createGame calls it; engine/init-options.js calls it while
+ * it reads init's flags. Input: plain JSON values (defined at rulesOfRecord,
+ * shared/hand-replay.js). */
+export function tournamentRulesOf({ mode = 'tournament', ante, payouts, seats } = {}) {
+  // An unknown mode is refused rather than read as one without payout rules.
+  if (mode !== 'tournament' && mode !== 'cash-training') throwBadConfig('mode는 tournament 또는 cash-training이어야 합니다.', 'mode');
+  const anteConfig = normalizeAnte(ante);
+  if (mode === 'cash-training' && (anteConfig || payouts !== undefined)) {
+    throwBadConfig('앤티와 상금 구조는 tournament 전용입니다.', 'mode');
+  }
+  // A new tournament validates its payout structure but stores it only when it pays more
+  // than one place: no config.payouts reads as winner-take-all, as for older games.
+  let payoutsRecord = null;
+  if (mode === 'tournament') {
+    let normalized;
+    try {
+      // Winner-take-all is the default of an omitted value only: an explicit null is refused.
+      normalized = normalizePayouts(payouts === undefined ? 'winner-take-all' : payouts, { seats });
+    } catch (error) {
+      if (error.code !== 'PAYOUTS_INVALID') throw error;
+      throwBadConfig(error.message, 'payouts');
+    }
+    if (!isWinnerTakeAll(normalized)) payoutsRecord = normalized;
+  }
+  return { ante: anteConfig, payouts: payoutsRecord };
+}
+
 function emptyStats() {
   return {
     hands: 0,
@@ -52,12 +106,16 @@ function emptyStats() {
   };
 }
 
-function throwBadConfig(message) {
+// `field` (issue 406) names the setting a tournament-rules refusal is about, for callers
+// that report it (engine/init-options.js).
+function throwBadConfig(message, field) {
   const error = new Error(message);
   error.code = 'BAD_CONFIG';
+  if (field !== undefined) error.field = field;
   throw error;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function createGame({
   aiCount,
   startStack = 5000,
@@ -76,6 +134,8 @@ export function createGame({
   hostName,
   button,
   seatOrder,
+  ante,
+  payouts,
 } = {}) {
   const resolvedMode = mode ?? 'tournament';
   const timed = levelMinutes != null;
@@ -92,8 +152,8 @@ export function createGame({
     }
     if (levelEvery != null) throwBadConfig('levelEvery와 levelMinutes는 함께 쓸 수 없습니다.');
   } else if (resolvedMode === 'tournament') {
-    if (!Number.isInteger(levelEvery) || levelEvery < 1) {
-      throwBadConfig('tournament의 levelEvery는 1 이상 정수여야 합니다.');
+    if (!Number.isSafeInteger(levelEvery) || levelEvery < 1) {
+      throwBadConfig('tournament의 levelEvery는 1 이상 안전 정수여야 합니다.');
     }
   } else if (levelEvery != null) {
     throwBadConfig('cash-training의 levelEvery는 null이어야 합니다.');
@@ -105,6 +165,21 @@ export function createGame({
   }
   if (resolvedMode === 'tournament' && handLimit != null) {
     throwBadConfig('handLimit은 cash-training 전용입니다.');
+  }
+  // Issue 406: a tournament's stack is given in chips (a BB depth is a cash option), and
+  // the starting blinds are two positive safe integers - read once, so a one-shot list
+  // is not consumed twice. An ante is a share of the big blind.
+  if (resolvedMode === 'tournament' && startStackBb != null) {
+    throwBadConfig('startStackBb는 cash-training 전용입니다.');
+  }
+  let blindPair;
+  try {
+    blindPair = [...blinds0];
+  } catch {
+    throwBadConfig('blinds0는 [SB, BB] 목록이어야 합니다.');
+  }
+  if (blindPair.length !== 2 || !blindPair.every((blind) => Number.isSafeInteger(blind) && blind >= 1)) {
+    throwBadConfig('blinds0는 양의 안전 정수 두 개여야 합니다.');
   }
 
   const participantList = Array.isArray(participants) ? participants : [];
@@ -129,6 +204,16 @@ export function createGame({
   if (K >= 1 && ((dealBias ?? 'off') !== 'off' || hints === 'on')) {
     throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.');
   }
+  // Every chip on the table must stay a safe integer: pots, the ICM and the summaries
+  // add stacks up (a new game only; resume never calls createGame).
+  if (!Number.isSafeInteger(startStack) || startStack < 1 || !Number.isSafeInteger(startStack * totalSeats)) {
+    throwBadConfig('시작 스택 합계는 안전 정수여야 합니다.');
+  }
+  const { ante: anteConfig, payouts: payoutsRecord } = tournamentRulesOf({ mode: resolvedMode, ante, payouts, seats: totalSeats });
+  // An ante game's small blind is at most half its big blind, so the two stay ordered at
+  // every level: a small blind over the big blind lets a raise go below the poster's own
+  // bet, which no ante record can pay (issue 406).
+  if (anteConfig && blindPair[0] * 2 > blindPair[1]) throwBadConfig('앤티 게임의 small blind는 big blind의 절반 이하여야 합니다.', 'blinds');
 
   const resolvedHostName = hostName ?? (K >= 1 ? '호스트' : '나');
   const seats = [{
@@ -191,7 +276,7 @@ export function createGame({
   const config = {
     aiCount,
     startStack,
-    blinds0: [...blinds0],
+    blinds0: blindPair,
     levelEvery: resolvedMode === 'cash-training' || timed ? null : levelEvery,
     showdownPolicy: resolvedShowdown,
     replayReveal: resolvedReplay,
@@ -208,9 +293,13 @@ export function createGame({
     if (startStackBb != null) config.startStackBb = startStackBb;
     if (handLimit != null) config.handLimit = handLimit;
   }
+  if (anteConfig) config.ante = anteConfig;
+  if (payoutsRecord) config.payouts = payoutsRecord;
 
   return {
-    schemaVersion: K >= 1 ? 2 : 1,
+    // An ante game is schema 3 so that readers from before rules v3, which accept only
+    // 1 and 2, refuse it instead of misreading its pots (issue 406 roll-forward boundary).
+    schemaVersion: anteConfig || payoutsRecord ? 3 : (K >= 1 ? 2 : 1),
     stateVersion: 0,
     config,
     sessionToken: randomBytes(16).toString('hex'),
@@ -225,6 +314,8 @@ export function createGame({
     gameOver: false,
     result: null,
     bustedPlayerIds: [],
+    // Every new tournament records placements; older games and cash games have no key.
+    ...(resolvedMode === 'tournament' ? { placements: [] } : {}),
     ...(resolvedMode === 'cash-training'
       ? { sessionNet: Object.fromEntries(seats.map((seat) => [seat.playerId, 0])) }
       : {}),
@@ -289,6 +380,7 @@ function handLimitReached(state) {
 export function startHand(state, options = {}) {
   const cash = isCashTraining(state);
   if (state.gameOver) throwGameOver();
+  assertStoredTournamentRules(state);
   const liveHumans = state.seats.filter((seat) => isHumanSeat(seat) && isLive(seat));
   if (!cash && liveHumans.length === 0) throwGameOver();
   if (cash && handLimitReached(state)) {
@@ -352,6 +444,21 @@ export function startHand(state, options = {}) {
 
   post(sbIdx, sb);
   post(bbIdx, bb);
+  // Blinds first, then the big blind pays the ante from what is left (TDA 2024 RP-11).
+  // The ante is dead money: it stays out of contribs and bets, so calls, raises and
+  // the uncalled return see only live chips.
+  const anteRules = next.config.ante?.format === 'bb';
+  const antes = [];
+  if (anteRules) {
+    const seat = next.seats[bbIdx];
+    const paid = Math.min(seat.stack, anteForBlind(bb, next.config.ante));
+    if (paid > 0) {
+      seat.stack -= paid;
+      const wentAllIn = seat.stack === 0;
+      if (wentAllIn) allIn.push(seat.playerId);
+      antes.push({ playerId: seat.playerId, amount: paid, allIn: wentAllIn });
+    }
+  }
 
   const dealBias = checkDealBiasResume(state.config);
   if(options.deck && dealBias !== 'off') throwBadConfig('편향 딜은 명시적 테스트 덱과 함께 사용할 수 없습니다.');
@@ -384,7 +491,7 @@ export function startHand(state, options = {}) {
     acted: [],
     // Rules v2: TDA cumulative short all-in reopening, the lone player left to act
     // only matches what others can still win, and all-in showdowns are tabled.
-    rulesVersion: 2,
+    rulesVersion: anteRules ? 3 : 2,
     actedAt: {},
     preflopActed: [],
     actions: [],
@@ -393,6 +500,7 @@ export function startHand(state, options = {}) {
       dealSelection:{schemaVersion:1,algorithmVersion:'weighted-holes-v1',mode:dealBias}} : {}),
     ...(state.config.hintContractVersion === 1 ? { hintContractVersion: 1, hintExposures: {} } : {}),
     posts,
+    ...(anteRules ? { antes } : {}),
     startStacks,
     vpipped: [],
     pfrd: [],
@@ -412,7 +520,7 @@ export function startHand(state, options = {}) {
   if (next.level !== previousLevel) {
     emit(events, 'public', 'level_up', { level: next.level, sb, bb });
   }
-  emit(events, 'public', 'blinds_posted', { sb, bb, posts });
+  emit(events, 'public', 'blinds_posted', { sb, bb, posts, ...(anteRules ? { antes: antes.map((row) => ({ ...row })) } : {}) });
   for (const seatIdx of dealOrder) {
     const pid = next.seats[seatIdx].playerId;
     emit(events, `actor:${pid}`, 'deal_hole', { playerId: pid, cards: [...holes[pid]] });
@@ -429,9 +537,13 @@ function throwIllegal(message) {
   throw error;
 }
 
+function deadChips(hand) {
+  return (hand.antes ?? []).reduce((sum, row) => sum + row.amount, 0);
+}
+
 function potTotal(hand) {
   if (!hand) return 0;
-  return Object.values(hand.contribs).reduce((sum, chips) => sum + chips, 0);
+  return Object.values(hand.contribs).reduce((sum, chips) => sum + chips, 0) + deadChips(hand);
 }
 
 function inPotPids(hand) {
@@ -657,7 +769,7 @@ function finishHand(state, events) {
   const uncalledReturns = returnUncalled(state);
   if (contested) runout(state, events);
 
-  const pots = buildPots(new Map(Object.entries(hand.contribs)), new Set(hand.folded));
+  const pots = addDeadMoney(buildPots(new Map(Object.entries(hand.contribs)), new Set(hand.folded)), deadChips(hand), inPot);
   const evals = {};
   const scores = new Map();
   if (contested) {
@@ -738,7 +850,8 @@ function finishHand(state, events) {
     posts: structuredClone(hand.posts ?? []),
     uncalledReturns,
     positions: positionsOf(state),
-    ...(hand.rulesVersion >= 2 ? { rulesVersion: 2, allInRevealed, tableSeats: state.seats.map((seat) => seat.playerId) } : {}),
+    ...(hand.rulesVersion >= 2 ? { rulesVersion: hand.rulesVersion, allInRevealed, tableSeats: state.seats.map((seat) => seat.playerId) } : {}),
+    ...(hand.rulesVersion === 3 ? { antes: structuredClone(hand.antes) } : {}),
   };
 
   if (isCashTraining(state)) {
@@ -769,6 +882,7 @@ function finishHand(state, events) {
     }
 
     const live = state.seats.filter((seat) => !seat.out && seat.stack > 0);
+    if (Array.isArray(state.placements)) recordPlacements(state, hand, bustedPlayerIds, live);
     const liveHumans = live.filter((seat) => isHumanSeat(seat));
     if (liveHumans.length === 0) {
       state.gameOver = true;
@@ -794,6 +908,19 @@ function finishHand(state, events) {
 
   state.phase = 'idle';
   state.hand = null;
+}
+
+// Placements (issue 406): the rule lives in shared/payouts.js (placeBusts) so the replay
+// and the push/fold module rank busts the same way.
+function recordPlacements(state, hand, bustedPlayerIds, live) {
+  const startOf = (pid) => hand.startStacks[pid] ?? 0;
+  const rows = placeBusts({
+    busted: bustedPlayerIds.map((playerId) => ({ playerId, startStack: startOf(playerId) })),
+    survivors: live.map((seat) => ({ playerId: seat.playerId, startStack: startOf(seat.playerId) })),
+  });
+  for (const row of rows) {
+    state.placements.push({ playerId: row.playerId, place: row.place, placeTo: row.placeTo, handNo: state.handNo, startStack: row.startStack });
+  }
 }
 
 function afterAction(state, events) {
@@ -827,8 +954,131 @@ function decisionIdOf(state) {
   return `d-${state.handNo}-${hand.street}-${hand.actionIndex}`;
 }
 
+// Issue 406: a finished hand shown or replayed as one of a game's is played under its
+// rules (shared/hand-replay.js recordOfGameHolds, which the study library and the
+// exporter read too).
+export function assertRecordOfGame(config, record) {
+  if (!recordOfGameHolds(config, record)) {
+    throw Object.assign(new Error('STATE_INVALID: a finished hand is not played under the game\'s rules'), { code: 'STATE_INVALID' });
+  }
+}
+
+// The last finished hand a state shows.
+export function assertLastHandRules(state) {
+  if (state.lastHand) assertRecordOfGame(state.config, state.lastHand);
+}
+
+// Issue 406: the tournament rules a state stores are ones createGame stores. Schema 3 is
+// exactly a tournament with an ante, { format: 'bb', bbPercent 10..100 }, or with payouts, a
+// normalized structure paying two places or more. The chart exclusion marks of a decision come
+// from these settings, so any other state is refused before a hand is dealt and before a
+// decision is written; the relay refuses it too.
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
+export function assertStoredTournamentRules(state) {
+  const config = state.config ?? {};
+  const hasAnte = Object.hasOwn(config, 'ante');
+  const hasPayouts = Object.hasOwn(config, 'payouts');
+  let valid = (state.schemaVersion === 3) === (hasAnte || hasPayouts)
+    && !((hasAnte || hasPayouts) && config.mode === 'cash-training');
+  if (valid && hasAnte) valid = anteConfigured(config.ante) && Object.keys(config.ante).length === 2;
+  if (valid && hasPayouts) {
+    try {
+      const normalized = normalizePayouts(config.payouts, { seats: state.seats.length });
+      valid = normalized.shares.length >= 2 && normalized.presetId === config.payouts.presetId;
+    } catch {
+      valid = false;
+    }
+  }
+  if (!valid) {
+    throw Object.assign(new Error('STATE_INVALID: the stored ante or payouts are not a tournament\'s'), { code: 'STATE_INVALID' });
+  }
+}
+
+// Issue 406: the live hand's rules, checked before any of its chips are read (every
+// view, legal-move list and action goes through legalSnapshot). The rules version is
+// the game's: 3 exactly in a game with an ante, else 2 or none (legacy). A v3 hand
+// carries the one ante row startHand wrote: the big blind's, the configured share of
+// the blind it posted, capped by what it had left — or none when the blind took its
+// whole stack. A state that disagrees is refused rather than settled.
+export function assertLiveHandRules(state) {
+  const hand = state.hand;
+  const refuse = (message) => {
+    const error = new Error(`STATE_INVALID: ${message}`);
+    error.code = 'STATE_INVALID';
+    throw error;
+  };
+  const anteGame = Object.hasOwn(state.config ?? {}, 'ante');
+  // A seat is dealt in only with chips, and a new tournament ranks its busts by the stacks
+  // its seats started the hand with: an ante hand, or any hand of a new tournament, lists
+  // one positive chip count for each seat dealt in and no other.
+  if (Array.isArray(state.placements) || hand.rulesVersion === 3) {
+    const starts = hand.startStacks && typeof hand.startStacks === 'object' ? hand.startStacks : {};
+    const dealtIn = Object.keys(hand.holes ?? {});
+    if (Object.keys(starts).length !== dealtIn.length
+      || dealtIn.some((playerId) => !Number.isSafeInteger(starts[playerId]) || starts[playerId] <= 0)) {
+      refuse('the starting stacks are not the chips of the seats dealt in');
+    }
+  }
+  // An ante hand's record is read seat by seat, out seats included: the seats dealt in are
+  // the seats still in the tournament (a seat is marked out only when a hand ends with it
+  // bust), and a seat out of it holds no chips, so the record ends it with none.
+  // Out is read as the engine reads it (isLive, positionsOf: a truthy flag).
+  if (hand.rulesVersion === 3) {
+    const stillIn = state.seats.filter((seat) => !seat.out);
+    if (stillIn.length !== Object.keys(hand.holes ?? {}).length || stillIn.some((seat) => !Object.hasOwn(hand.holes ?? {}, seat.playerId))
+      || state.seats.some((seat) => seat.out && seat.stack !== 0)) {
+      refuse('the seats dealt in are not the seats still in the tournament');
+    }
+  }
+  if (hand.rulesVersion !== 3) {
+    if ((hand.rulesVersion !== undefined && hand.rulesVersion !== 2) || anteGame || Object.hasOwn(hand, 'antes')) {
+      refuse('the hand rules do not match the game');
+    }
+    return;
+  }
+  const ante = state.config?.ante;
+  if (!anteGame || !anteConfigured(ante) || !Array.isArray(hand.posts) || hand.posts.length !== 2 || !Array.isArray(hand.antes)) {
+    refuse('an ante hand needs the ante game, its two blinds and its ante rows');
+  }
+  // The two blind rows are this hand's blind seats (from the button, among the seats dealt
+  // in; heads-up the button posts the small blind), each posting the level's blind or its
+  // whole starting stack when that is less. The ante below is then the level's.
+  const dealt = state.seats.flatMap((seat, index) => (Object.hasOwn(hand.startStacks ?? {}, seat.playerId) ? [index] : []));
+  const at = dealt.indexOf(state.button);
+  const small = dealt.length === 2 ? at : (at + 1) % dealt.length;
+  const blindIndexes = [dealt[small], dealt[(small + 1) % dealt.length]];
+  const levelBlinds = blindsForLevel(state.level, state.config.blinds0);
+  if (at < 0 || dealt.length < 2 || [0, 1].some((i) => {
+    const post = hand.posts[i];
+    const playerId = state.seats[blindIndexes[i]].playerId;
+    const start = hand.startStacks[playerId];
+    return post?.playerId !== playerId || post.amount !== Math.min(start, levelBlinds[i]) || post.allIn !== (post.amount === start);
+  })) {
+    refuse('the blinds are not this hand\'s');
+  }
+  const blind = hand.posts[1];
+  const start = hand.startStacks?.[blind?.playerId];
+  if (!blind || !Number.isSafeInteger(blind.amount) || !Number.isSafeInteger(start) || blind.amount > start) {
+    refuse('the big blind is not recorded');
+  }
+  const rows = hand.antes;
+  if (!anteRowsMatch(rows, blind, start, ante)) refuse('the ante rows are not the big blind\'s ante');
+  // Every chip a dealt seat brought is in its stack, its live contribution or its ante.
+  if (Object.keys(hand.startStacks).some((playerId) => {
+    const seat = state.seats.find((row) => row.playerId === playerId);
+    const ante = rows.find((row) => row.playerId === playerId)?.amount ?? 0;
+    return seat?.stack + (hand.contribs?.[playerId] ?? 0) + ante !== hand.startStacks[playerId];
+  })) {
+    refuse('the stacks do not hold the chips the hand started with');
+  }
+}
+
 function legalSnapshot(state) {
   const hand = state.hand;
+  if (hand) {
+    assertStoredTournamentRules(state);
+    assertLiveHandRules(state);
+  }
   const idle = !hand || state.phase !== 'in_hand';
   const toActIdx = idle ? null : hand.toActIdx;
   const toAct = toActIdx != null && needsAction(state, toActIdx)

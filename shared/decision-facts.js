@@ -20,7 +20,10 @@ function seatOf(snapshot, playerId) {
 function potStructure(snapshot, heroTotal) {
   const seats = snapshot.publicSeats ?? [];
   const contribution = (seat) => (seat.playerId === snapshot.actorId ? heroTotal : seat.contribution);
-  const winnable = seats.reduce((sum, seat) => sum + Math.min(contribution(seat), heroTotal), 0);
+  // A big-blind ante (issue 406) is dead money in the first pot, which every player
+  // still in the hand can win: it counts once, outside the capped contributions.
+  const dead = Number.isSafeInteger(snapshot.anteChips) && snapshot.anteChips > 0 ? snapshot.anteChips : 0;
+  const winnable = seats.reduce((sum, seat) => sum + Math.min(contribution(seat), heroTotal), 0) + dead;
   const live = seats.filter((seat) => !seat.folded && !seat.out && seat.playerId !== snapshot.actorId);
   const heroLevels = new Set(live.map((seat) => Math.min(seat.contribution, heroTotal)).filter((c) => c > 0 && c < heroTotal));
   const multiPot = live.some((seat) => seat.allIn && seat.contribution < heroTotal) && heroLevels.size > 0;

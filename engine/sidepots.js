@@ -29,6 +29,16 @@ export function buildPots(contribs, folded) {
   return pots;
 }
 
+// Dead money (a big-blind ante) goes to the first pot. Every player still in the hand
+// put in at least the smallest positive contribution, so all of them are eligible for
+// it. Without a pot (cannot happen while a blind is posted) the live players share one.
+export function addDeadMoney(pots, chips, live) {
+  if (!(chips > 0)) return pots;
+  if (pots.length === 0) return [{ amount: chips, eligible: [...live] }];
+  pots[0].amount += chips;
+  return pots;
+}
+
 export function awardPots(pots, scores, oddChipOrder) {
   const payouts = new Map();
 

@@ -1,3 +1,5 @@
+import { rulesOfRecord } from '../shared/hand-replay.js';
+
 const STREETS = new Set(['preflop', 'flop', 'turn', 'river']);
 const ACTIONS = new Set(['fold', 'check', 'call', 'bet', 'raise']);
 const CHIP_KEYS = ['potBefore', 'currentBet', 'actorBet', 'toCall', 'minRaiseTo', 'maxRaiseTo', 'effectiveStack'];
@@ -49,7 +51,9 @@ function unavailable(snapshot, code) {
   };
 }
 
-function projectDecision(snapshot) {
+// `anteTotal`: the chips of the hand's ante rows when it was played under rules v3, else
+// null. A decision of an ante hand carries exactly that as anteChips, any other none.
+function projectDecision(snapshot, anteTotal) {
   const legal = legalEvidence(snapshot);
   if (!legal.ok) return unavailable(snapshot, legal.code);
   try {
@@ -105,11 +109,18 @@ function projectDecision(snapshot) {
         street: action.street, board: actionBoard, stacks,
       };
     });
+    // Issue 406 markers survive the projection, so the reference charts and the price
+    // facts downstream see an ante hand or a multi-place payout as the engine wrote it.
+    requireValue(anteTotal === null ? snapshot.anteChips === undefined : snapshot.anteChips === anteTotal);
+    requireValue(snapshot.paidPlaces === undefined
+      || (Number.isInteger(snapshot.paidPlaces) && snapshot.paidPlaces >= 2 && snapshot.paidPlaces <= 9));
     return {
       schemaVersion: 2, decisionId: snapshot.decisionId, gameMode: snapshot.gameMode,
       handNo: snapshot.handNo, actorId: snapshot.actorId, street: snapshot.street,
       position: snapshot.position, holeCards, board, blinds: [...snapshot.blinds],
       ...Object.fromEntries(CHIP_KEYS.map((key) => [key, snapshot[key]])),
+      ...(snapshot.anteChips !== undefined ? { anteChips: snapshot.anteChips } : {}),
+      ...(snapshot.paidPlaces !== undefined ? { paidPlaces: snapshot.paidPlaces } : {}),
       forced: snapshot.forced,
       chosenAction: { action: snapshot.chosenAction.action, amount: snapshot.chosenAction.amount },
       publicSeats, priorActions, legal: legal.value, processStatus: 'available',
@@ -123,7 +134,18 @@ export function toProcessReview(record, { viewerId = 'user' } = {}) {
   const snapshots = Array.isArray(record?.decisions)
     ? record.decisions.filter((snapshot) => snapshot?.actorId === viewerId)
     : [];
-  const decisions = snapshots.map(projectDecision);
+  // Issue 406: the record's own rules (the contract every reader shares) decide the ante
+  // marker its decisions must carry; a record that breaks the contract yields none.
+  let anteTotal;
+  try {
+    const rules = rulesOfRecord(record);
+    anteTotal = rules.rulesVersion === 3 ? rules.antes.reduce((sum, row) => sum + row.amount, 0) : null;
+  } catch {
+    anteTotal = undefined;
+  }
+  const decisions = snapshots.map((snapshot) => (anteTotal === undefined
+    ? unavailable(snapshot, 'PROCESS_SNAPSHOT_INVALID')
+    : projectDecision(snapshot, anteTotal)));
   const unavailableReasons = decisions
     .filter((decision) => decision.processStatus === 'unavailable')
     .map((decision) => ({

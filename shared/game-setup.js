@@ -1,6 +1,7 @@
 // Browser-safe settings. CLI and lobby profiles deliberately differ for tournament.
 import { playerBudget } from './player-budget.js';
 import { PACE_PRESETS, validResultHoldSec } from './pace.js';
+import { normalizePayouts, snapshotShares } from './payouts.js';
 export const SETUP_KEYS = Object.freeze([
   "mode",
   "pace",
@@ -25,6 +26,11 @@ export const SETUP_KEYS = Object.freeze([
   "actionTimeoutSec",
   "hostName",
   "participants",
+  // Issue 406, tournament only and never filled in: absent means no ante and
+  // winner-take-all, so an older .app-setup.json gains no key.
+  "ante",
+  "anteBbPercent",
+  "payouts",
 ]);
 export function setupError(field) {
   return Object.assign(new Error(`게임 설정을 확인하세요: ${field}`), {
@@ -35,12 +41,16 @@ export function setupError(field) {
 export function cliModeDefaults(args) {
   const next = { ...args };
   const fresh = next.storeDir !== undefined && !next.resume;
+  // A tournament-only option without a mode keeps the tournament, as --stack does.
   if (
     fresh &&
     next.mode === undefined &&
     next.stack === undefined &&
     next.levelEvery === undefined &&
-    next.levelMinutes === undefined
+    next.levelMinutes === undefined &&
+    (next.ante === undefined || next.ante === "off") &&
+    next.anteBbPercent === undefined &&
+    next.payouts === undefined
   )
     next.mode = "cash-training";
   if (!next.resume && next.mode === "cash-training" && next.ai === undefined)
@@ -59,6 +69,7 @@ export function cliModeDefaults(args) {
   }
   return next;
 }
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function normalizeSetup(input = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw setupError("setup");
@@ -78,6 +89,12 @@ export function normalizeSetup(input = {}) {
     exploitSelf: false,
     ...input,
   };
+  // Issue 406: the setup holds its own copy of a payout list, read by index (not through its
+  // iterator), so what is checked is the caller's list and a caller that keeps the array it
+  // passed cannot change a setup after it was checked.
+  if (Array.isArray(value.payouts)) {
+    try { value.payouts = snapshotShares(value.payouts); } catch { throw setupError("payouts"); }
+  }
   let budget;
   try { budget = playerBudget({
     ...(value.playerSoftMs !== undefined ? { softMs: value.playerSoftMs } : {}),
@@ -175,7 +192,38 @@ export function normalizeSetup(input = {}) {
     }
     value.aiCount = value.totalSeats - 1;
   }
+  // The chip total over the resolved roster (participants sit too) is checked where a
+  // new game starts (the game loop's assertNewGameRules, the engine), not here: a saved
+  // setup is read back through this function on resume and must read as it did.
+  tournamentRules(value);
   return value;
+}
+
+// Issue 406: the ante and payout structure, checked once the seat count is final.
+// The engine checks them again when it creates the game.
+function tournamentRules(value) {
+  if (value.ante !== undefined && value.ante !== "off" && value.ante !== "bb") throw setupError("ante");
+  // An ante game's small blind is at most half its big blind (the engine says why).
+  if (value.ante === "bb") {
+    const [sb, bb] = value.blinds.split("/").map(Number);
+    if (sb * 2 > bb) throw setupError("blinds");
+  }
+  if (value.anteBbPercent !== undefined) {
+    if (value.ante !== "bb" || !Number.isInteger(value.anteBbPercent)
+      || value.anteBbPercent < 10 || value.anteBbPercent > 100) throw setupError("anteBbPercent");
+  }
+  if (value.payouts !== undefined && typeof value.payouts !== "string" && !Array.isArray(value.payouts)) {
+    throw setupError("payouts");
+  }
+  if (value.mode === "cash-training") {
+    if (value.ante === "bb") throw setupError("ante");
+    if (value.payouts !== undefined) throw setupError("payouts");
+    return;
+  }
+  if (value.payouts !== undefined) {
+    const seats = value.aiCount + 1 + (Array.isArray(value.participants) ? value.participants.length : 0);
+    try { normalizePayouts(value.payouts, { seats }); } catch { throw setupError("payouts"); }
+  }
 }
 export function setupToArgs(setup, storeDir) {
   const normalized = normalizeSetup(setup);

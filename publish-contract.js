@@ -3,10 +3,12 @@ import { projectAssistance } from './shared/assistance.js';
 import {dealSelectionFields} from './shared/deal-selection.js';
 import { projectCoverageFor } from './shared/reference-coverage.js';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
-import { replayRecord } from './shared/hand-replay.js';
+import { assertLastHandRules, assertLiveHandRules, assertRecordOfGame, assertStoredTournamentRules } from './engine/hand.js';
+import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
 import { HOST_ID, aiRowsOf, humanIdsOf, isHumanSeat } from './shared/seat-roles.js';
 
@@ -462,6 +464,8 @@ export function materializeHandReplay({ handNo, engineState, record, source }) {
     }
   }
   try {
+    // A hand read from the archive is this game's only if it was played under its rules.
+    assertRecordOfGame(engineState.config, record);
     return replayRecord(record, {
       reveal: engineState.config?.replayReveal ?? 'showdown',
       humanIds: Array.isArray(engineState.seats) ? humanIdsOf(engineState.seats) : undefined,
@@ -558,7 +562,7 @@ function privateCards(value, label) {
   return value;
 }
 
-export function validatePrivateRecord(record, label, { allowedPlayerIds = null } = {}) {
+export function validatePrivateRecord(record, label, { allowedPlayerIds = null, live = false } = {}) {
   if (!plainObject(record) || !Number.isInteger(record.handNo) || record.handNo < 1
     || !plainObject(record.holes) || Object.keys(record.holes).length === 0
     || !plainObject(record.startStacks)) {
@@ -593,6 +597,13 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null }
   }
   if (!Array.isArray(record.board) || record.board.length > 5) {
     throw coded('PRIVATE_LITERAL_INVALID', `${label}.board is invalid`);
+  }
+  // Rules version allow-list and closed ante rows (issue 406): an unknown version or an
+  // ante row with any extra key never reaches a replay.
+  try {
+    rulesOfRecord(record, { live });
+  } catch {
+    throw coded('PRIVATE_LITERAL_INVALID', `${label} has an unknown rules version or an invalid ante row`);
   }
   const cardZones = [['board', record.board]];
   if (Object.hasOwn(record, 'deck')) cardZones.push(['deck', record.deck]);
@@ -630,9 +641,10 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null }
   return record;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function validatePrivateEngineState(engineState, { expectedSessionToken = null } = {}) {
   if (!plainObject(engineState)
-    || (engineState.schemaVersion !== 1 && engineState.schemaVersion !== 2)
+    || ![1, 2, 3].includes(engineState.schemaVersion)
     || !Number.isInteger(engineState.stateVersion) || engineState.stateVersion < 0
     || !plainObject(engineState.config)
     || typeof engineState.sessionToken !== 'string' || engineState.sessionToken.length === 0
@@ -643,6 +655,13 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
     || !Object.hasOwn(engineState, 'hand')
     || !Object.hasOwn(engineState, 'lastHand')) {
     throw coded('PRIVATE_LITERAL_INVALID', 'engine state security schema is incomplete');
+  }
+  // Schema 3 is exactly a game with an ante or a multi-place payout (issue 406), stored as
+  // createGame stores it: an older relay refuses it closed.
+  try {
+    assertStoredTournamentRules(engineState);
+  } catch {
+    throw coded('PRIVATE_LITERAL_INVALID', 'engine state tournament rules are not a stored ante or multi-place payout');
   }
   const seatIds = new Set();
   for (const seat of engineState.seats) {
@@ -659,14 +678,26 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
     throw coded('PRIVATE_LITERAL_INVALID', 'engine phase does not bind hand presence');
   }
   if (engineState.hand !== null) {
+    // The hand in play has no pots yet; its ante rows are bound to the game's ante by
+    // the engine's own check (issue 406).
     validatePrivateRecord(
       { ...engineState.hand, handNo: engineState.handNo },
       'state.hand',
-      { allowedPlayerIds: seatIds },
+      { allowedPlayerIds: seatIds, live: true },
     );
+    try {
+      assertLiveHandRules(engineState);
+    } catch {
+      throw coded('PRIVATE_LITERAL_INVALID', 'state.hand does not hold the game\'s ante rules');
+    }
   }
   if (engineState.lastHand !== null) {
     validatePrivateRecord(engineState.lastHand, 'state.lastHand', { allowedPlayerIds: seatIds });
+    try {
+      assertLastHandRules(engineState);
+    } catch {
+      throw coded('PRIVATE_LITERAL_INVALID', 'state.lastHand does not hold the game\'s ante rules');
+    }
   }
   const lastHandNo = engineState.lastHand?.handNo ?? null;
   // `end --result abort`는 진행 중이던 핸드를 완료로 기록하지 않고 버린다(engine/cli.js의
@@ -762,8 +793,13 @@ export function collectPrivateLiteralsDetailed({ players, engineState, records }
   }
   const allowedPlayerIds = new Set(engineState.seats.map((seat) => seat.playerId));
   const seatById = new Map(engineState.seats.map((seat) => [seat.playerId, seat]));
+  // Callers list the hand in play with the archive; that record, exactly the engine's hand
+  // the check above validated (its blind and ante rows included), is read as the hand in
+  // play, which has no pots yet (issue 406).
+  const liveRecord = engineState.hand ? { ...engineState.hand, handNo: engineState.handNo } : null;
   for (const [recordIndex, candidate] of records.entries()) {
-    const record = validatePrivateRecord(candidate, `records.${recordIndex}`, { allowedPlayerIds });
+    const live = liveRecord !== null && isDeepStrictEqual(candidate, liveRecord);
+    const record = validatePrivateRecord(candidate, `records.${recordIndex}`, { allowedPlayerIds, live });
     if (replayAll && !alwaysDenyHumanSeats) continue;
     const revealedPlayers = new Set((record.showdown?.reveals ?? []).map((reveal) => reveal.playerId));
     for (const [playerId, holeCards] of Object.entries(record.holes)) {
