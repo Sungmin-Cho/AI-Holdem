@@ -133,9 +133,10 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
           }
         }
         hands.push(projected);
-      } catch {complete=false;entry.records.delete(handNo);}
+      } catch {entry.records.delete(handNo);}
       sources.push(source);
     }
+    // A hand that could not be read is missing here.
     if(hands.length!==handCount)complete=false;
     const read={rules,head:JSON.stringify(head),sources};
     for(const player of players) {

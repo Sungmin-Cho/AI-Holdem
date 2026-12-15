@@ -234,7 +234,7 @@ Schema 1~5 derived profile을 `show` 등으로 읽어 schema 6으로 재구축�
 
 - **앤티는 죽은 돈이다.** 순서는 SB → BB → BB가 남은 스택에서 앤티(`max(1, round(BB×bbPercent/100))`, 정수 반올림). 기록은 `hand.antes = [{playerId, amount, allIn}]`(행 최대 하나, 블라인드가 스택을 다 쓰면 빈 배열)이고, `contribs`·`bets`·`currentBet`은 살아 있는 칩만 센다. `potTotal`·`potBefore`·`pots[0]`에는 앤티가 들어 있다 — 앤티를 낸 좌석이 올인이어도 앤티는 모든 좌석이 다툴 수 있는 첫 팟에만 들어간다.
 - **읽는 자리는 허용 목록이다.** 기록·복기·내보내기·relay 검사는 `rulesOfRecord`로 버전 없는 옛 기록과 v2·v3만 받고, v3는 `antes` 배열을, 그 밖은 `antes`가 없음을 요구한다. 모르는 버전은 고치지 않고 "지원하지 않음"이다. 솔버 연구실은 그렇게 걸러진 복기 DTO를 받아 v3를 사유 `ante`로, 버전 없는 기록을 `legacy`로 거절한다.
-- **state schema 3**은 앤티 또는 승자 독식이 아닌 상금이 있는 게임이다(`validatePrivateEngineState`가 둘을 묶는다). 상금만 있는 게임의 핸드는 v2이지만 state는 3이다 — 옛 학습 서비스가 그 게임을 칩 기준으로 채점하지 못하게 하려는 것이다.
+- **state schema 3**은 앤티 또는 승자 독식이 아닌 상금이 있는 게임이다(`engine/hand.js` `assertStoredTournamentRules`가 둘을 묶고 저장된 설정의 모양을 검사한다 — 엔진은 딜과 결정 기록 전에 `STATE_INVALID`로, relay는 `validatePrivateEngineState`에서 거절한다). 상금만 있는 게임의 핸드는 v2이지만 state는 3이다 — 옛 학습 서비스가 그 게임을 칩 기준으로 채점하지 못하게 하려는 것이다.
 - **순위**: 새 토너먼트는 `state.placements`에 탈락 순서대로 순위를 남긴다(같은 핸드에서 둘 이상 탈락하면 시작 스택이 큰 쪽이 위, 같으면 공동 순위). 옛 게임 재개에는 이 키가 생기지 않는다.
 - **채점 제외**: 결정 스냅샷의 `anteChips`(v3 핸드면 0이어도 있음)·`paidPlaces`(2 이상)를 보고 기준표 v1·v2·v3 채점기·사전 힌트·플레이 리포트 대조가 `ANTE_UNSUPPORTED`·`PAYOUTS_UNSUPPORTED`로 뺀다(`tournamentScopeReason` 하나). 솔버 연구실은 v3 핸드를 사유 `ante`로 거절한다. 기준표·정책·솔버는 앤티와 상금 구조를 모델링하지 않는다.
 - **바이트 보장**: 옛 게임의 재개, 앤티 없는 새 승자 독식 토너먼트(`placements` 키만 다름), cash는 이전과 기록·이벤트·뷰가 바이트까지 같다(`test/rules-v2-unchanged.test.js`의 골든 대조).

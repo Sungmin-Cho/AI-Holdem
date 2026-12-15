@@ -731,9 +731,8 @@ const INIT_FLAG_FIELDS = {
 };
 // Issue 406: a launcher copies a payout list by index before anything reads it (never through
 // its iterator, which could give other shares than its elements), as the setup does; a list
-// that cannot be read so is refused as the check below refuses it.
+// that cannot be read so is refused as the check below refuses it. Any other value is given back.
 function copyPayoutList(payouts) {
-  if (!Array.isArray(payouts)) return payouts;
   try { return snapshotShares(payouts); } catch {
     throw Object.assign(codedError('USAGE', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.'), { field: 'payouts' });
   }
