@@ -146,8 +146,10 @@ test('the header context shows hand, blinds, net and a lost connection, and clea
   assert.equal(node.querySelector('.shell-conn')?.textContent, '재연결 중', 'the phone header finds the lost connection to show it first');
   assert.ok(node.querySelector('.ui-neg'), 'a loss wears the negative colour');
   assert.doesNotMatch(node.textContent, /앤티/);
-  paintShellContext(node, { handNo: 3, handLimit: null, level: 2, blinds: [500, 1000], ante: 400, sessionNet: null, conn: 'on' }, { doc, preference: 'bb' });
-  assert.match(node.textContent, /레벨 2 · 500\/1,000앤티 400/);
+  assert.equal(node.querySelector('.shell-ante'), null);
+  paintShellContext(node, { handNo: 3, handLimit: null, level: 2, blinds: [500, 1000], ante: 1000, sessionNet: null, conn: 'on' }, { doc, preference: 'bb' });
+  assert.match(node.textContent, /레벨 2 · 500\/1,000앤티 1,000/);
+  assert.equal(node.querySelector('.shell-ante')?.textContent, '1,000', 'the styles bound the height of a line with an ante');
   assert.equal(node.querySelector('.shell-conn'), null);
   paintShellContext(node, { handNo: 3, handLimit: null, level: null, blinds: null, sessionNet: null, conn: 'off' }, { doc, preference: 'bb' });
   assert.equal(node.textContent, '핸드 3연결 종료');

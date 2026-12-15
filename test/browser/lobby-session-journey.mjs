@@ -489,7 +489,7 @@ export async function runLobbyJourney(outDir) {
     check("tournament-hud-prizes");
     // On a phone the header stays one line high, as the table takes the rest of the screen: at a
     // late level it scrolls sideways to every label with its value, and a lost connection shows
-    // without scrolling. A copy of the header is painted, as this game stays at its first level.
+    // wherever the line was scrolled to. A copy of the header is painted, as this game stays at its first level.
     await browser(["set", "viewport", "360", "800"]);
     assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
       const {paintShellContext}=await import('/shell-context.js');
@@ -500,9 +500,25 @@ export async function runLobbyJourney(outDir) {
       const late=paint({blinds:[3200,6400],level:8,ante:6400,conn:'retry'}).height;
       const first=[...copy.children].filter(inside).map((item)=>item.textContent);
       const reached=[...copy.children].map((item)=>{copy.scrollLeft=item.offsetLeft-copy.offsetLeft;return inside(item)?item.textContent:null;});
-      copy.remove();return JSON.stringify({oneLine:late===height,connection:first.includes('연결 재연결 중'),reached});
-    })()`)), { oneLine: true, connection: true, reached: ['핸드 88', '레벨 8 · 3,200/6,400', '앤티 6,400', '다음 레벨 1:35', '연결 재연결 중'] });
+      const large={blinds:[1000000,2000000],level:1,ante:2000000};paint({...large,conn:'on'});copy.scrollLeft=copy.scrollWidth;
+      const scrolled=copy.scrollLeft>0;paint({...large,conn:'retry'});
+      const notice=[...copy.children].find((item)=>item.textContent==='연결 재연결 중'),box=notice.getBoundingClientRect();
+      const kept=inside(notice)&&notice.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2));
+      copy.remove();return JSON.stringify({oneLine:late===height,connection:first.includes('연결 재연결 중'),reached,scrolled,kept});
+    })()`)), { oneLine: true, connection: true, scrolled: true, kept: true, reached: ['핸드 88', '레벨 8 · 3,200/6,400', '앤티 6,400', '다음 레벨 1:35', '연결 재연결 중'] });
     await browser(["screenshot", path.join(outDir, "tournament-header-phone.png")]);
+    // On a wide but low screen the same line stands beside the buttons, and however long the ante
+    // makes it, it leaves the header as high as it is without the line.
+    await browser(["set", "viewport", "768", "380"]);
+    assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
+      const {paintShellContext}=await import('/shell-context.js');
+      const live=document.querySelector('#shell-context'),kept=[...live.childNodes],hidden=live.hidden;
+      const height=(context)=>{paintShellContext(live,context);return document.querySelector('.app-header').getBoundingClientRect().height;};
+      const without=height(null);
+      const withLine=height({handNo:88,handLimit:null,blinds:[10000,800000000000000],level:1,ante:800000000000000,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,conn:'retry'});
+      const labels=live.children.length;live.replaceChildren(...kept);live.hidden=hidden;
+      return JSON.stringify({labels,taller:withLine-without});
+    })()`)), { labels: 5, taller: 0 });
     await browser(["set", "viewport", "1280", "900"]);
     // Finish a hand: an aborted game's equities are the last finished hand's.
     await wait(async () => {
