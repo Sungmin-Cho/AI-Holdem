@@ -213,7 +213,7 @@ test('a two-way build adds the results of its workers exactly, past single preci
   // Fake workers answer each chunk with the next number of wins and ties; 107,886,780 is a committed win count.
   const answers = [[107886779, 16777215], [1, 2]];
   const made = [];
-  const spawn = () => {
+  const startWorker = () => {
     const thread = new EventEmitter();
     thread.postMessage = () => {
       const [wins, ties] = answers.shift();
@@ -223,7 +223,7 @@ test('a two-way build adds the results of its workers exactly, past single preci
     made.push(thread);
     return thread;
   };
-  const payload = await computePayload(2, 0, 2, 1, spawn);
+  const payload = await computePayload(2, 0, 2, 1, startWorker);
   assert.equal(made.length, 1);
   assert.equal(answers.length, 0);
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);

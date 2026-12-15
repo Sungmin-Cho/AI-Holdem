@@ -76,8 +76,8 @@ export function twoWayPayload(totals) {
   return payload;
 }
 
-// The records of the units [start, end), shared out over worker threads. `spawn` is there for tests.
-export async function computePayload(table, start, end, workers, spawn = (workerData) => new Worker(SELF, { workerData })) {
+// The records of the units [start, end), shared out over worker threads. `startWorker` is there for tests.
+export async function computePayload(table, start, end, workers, startWorker = (workerData) => new Worker(SELF, { workerData })) {
   const chunks = [];
   const size = Math.max(1, Math.ceil((end - start) / (workers * CHUNKS_PER_WORKER)));
   for (let at = start; at < end; at += size) chunks.push([at, Math.min(at + size, end)]);
@@ -89,7 +89,7 @@ export async function computePayload(table, start, end, workers, spawn = (worker
   let reported = Date.now();
   const threads = [];
   try {
-    for (let n = 0; n < Math.min(workers, chunks.length); n += 1) threads.push(spawn({ allin: true, table, ...shared }));
+    for (let n = 0; n < Math.min(workers, chunks.length); n += 1) threads.push(startWorker({ allin: true, table, ...shared }));
     await Promise.all(threads.map((thread) => new Promise((resolve, reject) => {
       const give = () => {
         if (next >= chunks.length) return resolve();
