@@ -495,30 +495,43 @@ export async function runLobbyJourney(outDir) {
       const {paintShellContext}=await import('/shell-context.js');
       const live=document.querySelector('#shell-context'),copy=live.cloneNode(false);copy.removeAttribute('id');live.after(copy);
       const paint=(context)=>{paintShellContext(copy,{handNo:88,handLimit:null,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,...context});return copy.getBoundingClientRect();};
-      const inside=(item)=>{const room=copy.getBoundingClientRect(),box=item.getBoundingClientRect();return box.width>0&&box.left>=room.left-0.5&&box.right<=room.right+0.5&&box.bottom<=room.bottom+0.5;};
+      const seen=(item)=>{const box=item.getBoundingClientRect();return [box.left+2,(box.left+box.right)/2,box.right-2].every((x)=>item.contains(document.elementFromPoint(x,(box.top+box.bottom)/2)));};
       const height=paint({blinds:[25,50],level:1,conn:'on'}).height;
       const late=paint({blinds:[3200,6400],level:8,ante:6400,conn:'retry'}).height;
-      const first=[...copy.children].filter(inside).map((item)=>item.textContent);
-      const reached=[...copy.children].map((item)=>{copy.scrollLeft=item.offsetLeft-copy.offsetLeft;return inside(item)?item.textContent:null;});
+      const first=[...copy.children].filter(seen).map((item)=>item.textContent);
+      const steps=Array.from({length:Math.ceil(copy.scrollWidth/20)+1},(_,step)=>step*20);
+      const reached=[...copy.children].map((item)=>steps.some((left)=>{copy.scrollLeft=left;return seen(item);})?item.textContent:null);
       const large={blinds:[1000000,2000000],level:1,ante:2000000};paint({...large,conn:'on'});copy.scrollLeft=copy.scrollWidth;
       const scrolled=copy.scrollLeft>0;paint({...large,conn:'retry'});
-      const notice=[...copy.children].find((item)=>item.textContent==='연결 재연결 중'),box=notice.getBoundingClientRect();
-      const kept=inside(notice)&&notice.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2));
+      const kept=seen([...copy.children].find((item)=>item.textContent==='연결 재연결 중'));
       copy.remove();return JSON.stringify({oneLine:late===height,connection:first.includes('연결 재연결 중'),reached,scrolled,kept});
     })()`)), { oneLine: true, connection: true, scrolled: true, kept: true, reached: ['핸드 88', '레벨 8 · 3,200/6,400', '앤티 6,400', '다음 레벨 1:35', '연결 재연결 중'] });
     await browser(["screenshot", path.join(outDir, "tournament-header-phone.png")]);
-    // On a wide but low screen the same line stands beside the buttons, and however long the ante
-    // makes it, it leaves the header as high as it is without the line.
+    // On a wide but low screen the line stands beside the buttons. With the most that header can
+    // hold (a notice, a slow AI and its button, the largest blinds) every label and button shows
+    // whole, and the buttons of a finished game below the table can be scrolled to.
     await browser(["set", "viewport", "768", "380"]);
     assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
       const {paintShellContext}=await import('/shell-context.js');
-      const live=document.querySelector('#shell-context'),kept=[...live.childNodes],hidden=live.hidden;
-      const height=(context)=>{paintShellContext(live,context);return document.querySelector('.app-header').getBoundingClientRect().height;};
-      const without=height(null);
-      const withLine=height({handNo:88,handLimit:null,blinds:[10000,800000000000000],level:1,ante:800000000000000,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,conn:'retry'});
-      const labels=live.children.length;live.replaceChildren(...kept);live.hidden=hidden;
-      return JSON.stringify({labels,taller:withLine-without});
-    })()`)), { labels: 5, taller: 0 });
+      const $=(id)=>document.getElementById(id),live=$('shell-context'),labels=[...live.childNodes];
+      const ids=['shell-context','notices','notices-title','status','interrupt-decision','result'],before=ids.map((id)=>[$(id).hidden,$(id).textContent]);
+      paintShellContext(live,{handNo:88,handLimit:null,blinds:[4000000000000000,8000000000000000],level:1,ante:8000000000000000,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,conn:'retry'});
+      for(const id of ['notices','interrupt-decision','result'])$(id).hidden=false;
+      $('notices-title').textContent='확인이 필요한 알림';$('status').textContent='AI가 계속 생각하고 있습니다';
+      window.scrollTo(0,0);
+      const whole=(node)=>{const range=document.createRange();range.selectNodeContents(node);return [...range.getClientRects()].filter((box)=>box.width>1).every((box)=>[box.left+2,(box.left+box.right)/2,box.right-2].every((x)=>node.contains(document.elementFromPoint(x,(box.top+box.bottom)/2))));};
+      const header=[...live.children,$('status'),...document.querySelectorAll('.app-header > .ui-btn')].filter((node)=>node.getClientRects().length);
+      const hidden=header.filter((node)=>!whole(node)).map((node)=>node.textContent);
+      const buttons=[...document.querySelectorAll('#result button')].filter((node)=>node.getClientRects().length);
+      // A script can scroll a page whose overflow is hidden; a person cannot.
+      if(getComputedStyle(document.body).overflowY!=='hidden')window.scrollTo(0,document.scrollingElement.scrollHeight);
+      const unreachable=buttons.filter((node)=>!whole(node)).map((node)=>node.id);window.scrollTo(0,0);
+      const counted={labels:live.children.length,buttons:buttons.length>0};
+      ids.forEach((id,index)=>{$(id).hidden=before[index][0];});
+      for(const id of ['notices-title','status'])$(id).textContent=before[ids.indexOf(id)][1];
+      live.replaceChildren(...labels);
+      return JSON.stringify({...counted,hidden,unreachable});
+    })()`)), { labels: 5, buttons: true, hidden: [], unreachable: [] });
     await browser(["set", "viewport", "1280", "900"]);
     // Finish a hand: an aborted game's equities are the last finished hand's.
     await wait(async () => {
