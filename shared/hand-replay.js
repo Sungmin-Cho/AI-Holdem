@@ -327,9 +327,10 @@ function blindRowsOfRecord(record) {
 //
 // Input: plain JSON values, here and wherever a comment points to this one. That is what
 // JSON.parse can make: null, booleans, finite numbers, strings, arrays, and objects whose
-// prototype is Object.prototype, with data properties only. A setting that is undefined reads as
-// one left out. The checks hold for those values, not for a getter, an array with an iterator of
-// its own, or a property that is not enumerable.
+// prototype is Object.prototype, with data properties only. A new game's setting that is undefined
+// reads as one left out; a stored state or record has no undefined, and a key it has counts as
+// present. The checks hold for those values, not for a getter, an array with an iterator of its
+// own, or a property that is not enumerable.
 export function rulesOfRecord(record, { live = false } = {}) {
   const version = record?.rulesVersion;
   if (version === undefined) {
