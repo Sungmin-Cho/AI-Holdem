@@ -204,10 +204,12 @@ body.has-game .seat-management { order: 11; flex: none; max-width: none; max-hei
   body.has-game #help-menu { width: var(--tap); padding: 0; }
   body.has-game #help-menu::before { content: "?" / ""; font-size: var(--fs-16); }
   /* Setup on a phone: what is about to start and the start button stay at the
-     bottom, in the thumb's reach, while the settings scroll above them. The room below them
-     clears the summary at its tallest, when it explains the prizes. */
-  .lobby-setup { padding-bottom: calc(200px + env(safe-area-inset-bottom, 0px)); }
-  .lobby-side .summary-card { position: fixed; z-index: var(--z-floating); left: 0; right: 0; bottom: 0; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: var(--r-sheet) var(--r-sheet) 0 0; box-shadow: var(--sh-3); }
+     bottom, in the thumb's reach, while the settings scroll above them. The summary keeps its
+     own place at the end of the form, so however tall it is, it covers nothing once scrolled to. */
+  .lobby-setup { padding-bottom: 0; }
+  .lobby-grid { display: flex; flex-direction: column; align-items: stretch; }
+  .lobby-side { display: contents; }
+  .lobby-side .summary-card { order: 1; position: sticky; z-index: var(--z-floating); bottom: 0; margin: 0 calc(-1 * var(--sp-4)); gap: var(--sp-2); padding: var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: var(--r-sheet) var(--r-sheet) 0 0; box-shadow: var(--sh-3); }
   .lobby-side .summary-card .setup-summary { gap: 0; }
   #setup-summary { font-size: var(--fs-14); }
 }

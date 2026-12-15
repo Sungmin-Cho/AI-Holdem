@@ -418,9 +418,13 @@ export async function runLobbyJourney(outDir) {
     await wait(() => evaluate("document.activeElement?.name==='payoutShares' && document.activeElement.getAttribute('aria-invalid')==='true'"));
     assert.equal(app.manager.snapshot().state, "paused");
     await browser(["screenshot", path.join(outDir, "tournament-payouts-refused.png")]);
+    // On a phone the summary stays at the bottom. At its tallest, with the refusal and the way
+    // back to the pause menu, it covers nothing at the end of the page.
+    await browser(["set", "viewport", "390", "844"]);
+    assert.deepEqual(JSON.parse(await evaluate("(()=>{window.scrollTo(0,document.documentElement.scrollHeight);const button=document.querySelector('#room-open'),box=button.getBoundingClientRect();return JSON.stringify({back:!document.querySelector('#back').hidden,refused:document.querySelector('#setup-summary').textContent.includes('상금 구조를 확인하세요'),reached:[box.top+2,box.bottom-2].every((y)=>button.contains(document.elementFromPoint(box.left+box.width/2,y)))});})()")), { back: true, refused: true, reached: true });
+    await browser(["screenshot", path.join(outDir, "tournament-refused-phone.png")]);
     await browser(["select", "[name=payouts]", "mtt-ft-9"]);
     await wait(() => evaluate("/ · BB 앤티 50% · 상금 파이널 테이블 9자리/.test(document.querySelector('#setup-summary').textContent)"));
-    await browser(["set", "viewport", "390", "844"]);
     assert.deepEqual(JSON.parse(await evaluate("JSON.stringify([...document.querySelectorAll('#tournament-fields select, #tournament-fields input')].filter((n)=>n.getClientRects().length).map((n)=>({name:n.name,h:Math.round(n.getBoundingClientRect().height)})).filter((t)=>t.h<44))")), [], "the tournament controls are 44px targets on a phone");
     assert.ok(await evaluate("document.documentElement.scrollWidth<=390"), "a long setup line does not widen the page");
     await evaluate("document.querySelector('[name=payouts]').scrollIntoView({block:'center'})");
