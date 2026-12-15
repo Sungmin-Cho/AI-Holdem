@@ -4,7 +4,8 @@ export function finalScreen({view,sessionEnded=false,terminal=false,review=null,
   return {open:!!(view?.gameOver||sessionEnded||terminal)&&!holding,review:review?'ready':sessionEnded||terminal?'absent':'pending'};
 }
 /** A tournament that recorded its places (issue 406) is ranked by them; its players still in
- * play have none yet (rank null). Any other game is ranked by its totals or its chips. */
+ * play have none yet (rank null). One whose places are incomplete is ranked by its chips, any
+ * other game by its totals or its chips. */
 export function rankPlayers({summary,view,tournament=summary?.tournament}) {
   const complete=summary?.complete===true;
   const rows=complete?summary.players:(view?.seats??[]).map(seat=>({
@@ -18,10 +19,10 @@ export function rankPlayers({summary,view,tournament=summary?.tournament}) {
     const placed=ordered.map(row=>{const at=places.get(row.playerId);return {...row,rank:at?.place??null,rankTo:at?.placeTo??null,prize:at?.prize??null};});
     return placed.sort((a,b)=>(a.rank??0)-(b.rank??0)||(b.finalStack??0)-(a.finalStack??0)||a.playerId.localeCompare(b.playerId));
   }
-  const score=row=>withNet?row.net:row.finalStack??0;
-  ordered.sort((a,b)=>(!withNet?Number(a.out)-Number(b.out):0)||score(b)-score(a)||a.playerId.localeCompare(b.playerId));
+  const byNet=withNet&&tournament?.ranking!=='incomplete',score=row=>byNet?row.net:row.finalStack??0;
+  ordered.sort((a,b)=>(!byNet?Number(a.out)-Number(b.out):0)||score(b)-score(a)||a.playerId.localeCompare(b.playerId));
   let rank=0,previous=null;
-  return ordered.map((row,index)=>{const key=[!withNet&&row.out,score(row)].join(':');if(key!==previous)rank=index+1;previous=key;return {...row,rank};});
+  return ordered.map((row,index)=>{const key=[!byNet&&row.out,score(row)].join(':');if(key!==previous)rank=index+1;previous=key;return {...row,rank};});
 }
 /** A share of the prize pool (parts of 10000) in percent, at most `digits` decimals. */
 export const shareText=(parts,digits=2)=>`${Number((parts/100).toFixed(digits))}%`;

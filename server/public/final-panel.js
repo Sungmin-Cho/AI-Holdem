@@ -48,12 +48,14 @@ function paintChart(container,series,fmt,replay=null){
 }
 /** Public fields only. Callers supply viewer authority and replay navigation; `standings` (the
  * host's HUD) adds the prize equity of the players still in play, which no public field has, and
- * gives the places until the summary does. */
-export function paintFinalPanel(container,{summary,view,viewer=null,standings=null,onReplay=null,canReplay=()=>true,includeRanking=true}) {
+ * gives the places until the summary does. `pending`: the summary is on its way, and a
+ * tournament's places with it; chips alone cannot say who went out when, so none is named. */
+export function paintFinalPanel(container,{summary,view,viewer=null,standings=null,pending=false,onReplay=null,canReplay=()=>true,includeRanking=true}) {
   container.replaceChildren();
   const fmt=amountFormat(view),cash=view?.mode==='cash-training';
   const tournament=summary?.tournament??standings;
   const rows=rankPlayers({summary,view,tournament}),withNet=rows.some(row=>Object.hasOwn(row,'net'));
+  const unknown=pending&&!cash&&!tournament;
   // Cash stacks are restored every hand, so a final stack says nothing there.
   const withStack=!cash;
   // Places and prizes (issue 406): what a place pays, or the equity of a player who has none yet.
@@ -66,7 +68,7 @@ export function paintFinalPanel(container,{summary,view,viewer=null,standings=nu
   const thead=node('thead');thead.append(head);table.append(thead);const body=node('tbody');
   for(const row of rows){
     const tr=node('tr',undefined,row.playerId===viewer?'is-viewer':undefined);
-    for(const value of [rankLabel(row),row.name??row.playerId,...(withNet?[fmt.signed(row.net)]:[]),...(withStack?[Number.isSafeInteger(row.finalStack)?fmt.plain(row.finalStack):'—']:[]),...(withPrize?[prizeText(row)]:[])])tr.append(node('td',String(value)));
+    for(const value of [rankLabel(unknown?{}:row),row.name??row.playerId,...(withNet?[fmt.signed(row.net)]:[]),...(withStack?[Number.isSafeInteger(row.finalStack)?fmt.plain(row.finalStack):'—']:[]),...(withPrize?[prizeText(row)]:[])])tr.append(node('td',String(value)));
     body.append(tr);
   }
   table.append(body);if(includeRanking)container.append(table);

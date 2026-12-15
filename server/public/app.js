@@ -1543,7 +1543,7 @@ function paintReplay() {
   const body = $('replay-body');
   const replay = ui.handReplays?.[openReplayHandNo];
   // The report reads the hand again: its equity is this replay's while the stacks are the same.
-  const stacksOf = (row) => JSON.stringify([row?.startStacks, row?.endStacks]);
+  const stacksOf = (row) => JSON.stringify([row?.startStacks, row?.endStacks].map((stacks) => Object.entries(stacks ?? {}).sort()));
   const equity=participantMode?null:report?.equity?.find((row)=>row.handNo===openReplayHandNo&&stacksOf(row)===stacksOf(replay))??null;
   const ante = anteOf(replay);
   const signature=JSON.stringify([view,displayUnit,replayUi.listOpen,equity,ante]);
@@ -1662,6 +1662,8 @@ async function loadFinalSummary() {
     summaryLoading=false;
     // Ending can open the state gate while the initial bounded series is in flight.
     if(!finalSummary && !!(ui.sessionEnded||terminalRecord)!==ended)void loadFinalSummary();
+    // No summary came: the ranking that waited for it falls back to the view's.
+    if(!finalSummary)paintReview(ui.view);
   }
 }
 // Each review heading becomes a section the reader can fold; the practice plan
@@ -1717,10 +1719,11 @@ function paintReview(view) {
   const spectator=isSpectating(view),viewer=spectator?null:viewerId(view);
   // The final ranking takes the HUD's places only when they are this view's.
   const prizes=standings(view)&&hudFits(view)?standings(view):null;
-  const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit,prizes]);
+  const pending=summaryLoading&&!finalSummary;
+  const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit,prizes,pending]);
   if(key!==finalPanelKey){
     finalPanelKey=key;
-    paintFinalPanel($('final-summary'),{summary:finalSummary,view,viewer,standings:prizes,
+    paintFinalPanel($('final-summary'),{summary:finalSummary,view,viewer,standings:prizes,pending,
       onReplay:participantMode||spectator?null:handNo=>{if(!ui.handReplays[handNo])return;overlay.dataset.dismissed='true';dialogs.close();openReplay(handNo);},
       canReplay:handNo=>!!ui.handReplays[handNo]});
     const last=$('final-last-hand');last.replaceChildren();

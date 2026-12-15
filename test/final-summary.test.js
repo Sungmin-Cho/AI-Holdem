@@ -101,5 +101,11 @@ test('recorded placements rank a tournament; without them, or with a gap, the ra
  const plain=rankPlayers({summary:{complete:true,players},view:null});
  assert.deepEqual(rankPlayers({summary:{...summary,tournament:{...tournament,ranking:'incomplete',placements:[]}},view:null}),plain);
  assert.deepEqual(plain.map(row=>row.rank),[1,2,3,3,3]);
+ // With places missing the order is the chips', as the screen says, though the totals are known:
+ // a hand that was stopped moved chips no total has.
+ const stopped={complete:true,players:[{playerId:'user',finalStack:900,net:-50},{playerId:'h1',finalStack:0,net:50},{playerId:'p1',finalStack:0,net:-1000,out:true}]};
+ const gap={...tournament,ranking:'incomplete',placements:[]};
+ assert.deepEqual(rankPlayers({summary:stopped,tournament:gap,view:null}).map(row=>[row.playerId,row.rank,row.net]),[['user',1,-50],['h1',2,50],['p1',3,-1000]]);
+ assert.deepEqual(rankPlayers({summary:stopped,view:null}).map(row=>row.playerId),['h1','user','p1']);
  assert.deepEqual([rankLabel({rank:1}),rankLabel({})],['1','—']);
 });
