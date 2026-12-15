@@ -267,6 +267,20 @@ test('prepareKernelSpot refuses a spot over the byte limit before it allocates t
   const [root, ...below] = turn.templates;
   assert.ok(root.exits > 0);
   assert.equal(codeOf(() => layoutOf({ ...turn, templates: [{ ...root, exitTemplate: root.exitTemplate.map(() => turn.root) }, ...below] }, [1, 1])), 'SOLVER_INTERNAL');
+  // One to another template of its street, laid out before it or after it, to the street after the next, or to none.
+  const { templateSet: flopSet } = prepareKernelSpot({ ...SPEC, street: 'flop', board: ['Ks', '9d', '4c'], stack: 12, tree: MINIMAL });
+  const turns = flopSet.templates.filter((T) => T.street === 1 && T.exits > 0);
+  assert.ok(turns.length > 1);
+  const river = flopSet.templates.find((T) => T.street === 2);
+  const leading = (from, to) => ({ ...flopSet, templates: flopSet.templates.map((T) => (T === from ? { ...T, exitTemplate: T.exitTemplate.map(() => to) } : T)) });
+  for (const [from, to] of [[turns[1], turns[0].id], [turns[0], turns[1].id], [flopSet.templates[flopSet.root], river.id], [turns[0], flopSet.templates.length], [turns[0], -1]]) {
+    assert.equal(codeOf(() => layoutOf(leading(from, to), [1, 1])), 'SOLVER_INTERNAL', `${from.id} to ${to}`);
+  }
+  assert.doesNotThrow(() => layoutOf(leading(turns[1], river.id), [1, 1]));
+  // A template that goes by another's number: the exits that lead to it lead to nothing.
+  for (const id of [undefined, turns[0].id]) {
+    assert.equal(codeOf(() => layoutOf({ ...flopSet, templates: flopSet.templates.map((T) => (T === river ? { ...T, id } : T)) }, [1, 1])), 'SOLVER_INTERNAL', `id ${id}`);
+  }
 });
 
 test('rootState starts the first street at another decision (an oracle game), and only when asked', () => {
@@ -288,7 +302,9 @@ test('rootState starts the first street at another decision (an oracle game), an
     { player: 1, checked: 1 }, { player: '1', checked: true }, { player: 1, checked: true, pot: 10 }, { player: 0, checked: false, line: [] }]) {
     assert.equal(codeOf(() => prepareKernelSpot(river, { rootState })), 'SOLVER_SPEC_INVALID', JSON.stringify(rootState));
   }
-  assert.equal(codeOf(() => prepareKernelSpot(river, { rootState: Object.assign([], { player: 1, checked: true }) })), 'SOLVER_SPEC_INVALID', 'a list');
+  for (const [label, empty] of [['a list', []], ['a function', () => {}]]) {
+    assert.equal(codeOf(() => prepareKernelSpot(river, { rootState: Object.assign(empty, { player: 1, checked: true }) })), 'SOLVER_SPEC_INVALID', label);
+  }
   // With nothing behind nobody decides, so there is no other decision to start at.
   assert.equal(codeOf(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 1, checked: true } })), 'SOLVER_SPEC_INVALID');
   assert.doesNotThrow(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 0, checked: false } }));

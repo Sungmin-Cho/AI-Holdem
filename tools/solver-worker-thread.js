@@ -8,7 +8,7 @@
 // as those thrown here, as SOLVER_INTERNAL). The handler is exported so that tests can run it in the main thread
 // behind a fake worker.
 import { parentPort, workerData } from 'node:worker_threads';
-import { asCoded, createPart, plainTyped, textOf } from '../training/solver/kernel.js';
+import { asCoded, createPart, isObject, plainTyped, textOf } from '../training/solver/kernel.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { checkUtility } from '../training/solver/kernel-utility.js';
 
@@ -73,7 +73,7 @@ export function createWorkerHandler(role, post) {
     let seq;
     try {
       seq = message?.seq;
-      if (message?.protocol !== PROTOCOL) throw new Error('protocol');
+      if (!isObject(message) || message.protocol !== PROTOCOL) throw new Error('protocol');
       const { type } = message;
       if (type === 'close') { held = null; done = true; return; }
       if (type === 'init' ? held !== null || done : held === null) throw new Error(`${textOf(type)} out of turn`);

@@ -77,7 +77,7 @@ export function asCoded(thrown) {
 // Read through the intrinsic accessors: an object can take a typed array's prototype or own a `length` or `buffer`
 // of its own, and a SharedArrayBuffer can be given ArrayBuffer's prototype; the internal slots cannot be changed.
 const TYPED = Object.getPrototypeOf(Float32Array.prototype);
-const TYPES = { Float32Array, Float64Array };
+const TYPES = { Uint8Array, Float32Array, Float64Array };
 // The public members of a typed array (accessors, methods, the iterator): an own property of one of these names
 // would answer in its place to whoever reads the array through its interface (cfr.js reads `length`).
 const MEMBERS = [...new Set([...Reflect.ownKeys(TYPED), ...Reflect.ownKeys(Float32Array.prototype), ...Reflect.ownKeys(Float64Array.prototype)])];
@@ -89,7 +89,7 @@ const plainByteLength = accessor(ArrayBuffer.prototype, 'byteLength');
 const plainResizable = accessor(ArrayBuffer.prototype, 'resizable');
 
 /**
- * `x` if it is a typed array of type `name` ('Float32Array', 'Float64Array') on an ordinary ArrayBuffer of fixed
+ * `x` if it is a typed array of type `name` (one of TYPES) on an ordinary ArrayBuffer of fixed
  * length, with the type's own prototype and no property in place of a member: { length, buffer } from its internal
  * slots, which is then also what its interface says. Otherwise null: a SharedArrayBuffer can share its bytes with
  * another buffer object (a structured clone of it), which no identity check sees, and a resizable one can change the
@@ -105,11 +105,62 @@ export function plainTyped(x, name) {
   return { length: typedLength.call(x), buffer };
 }
 
+/** Whether `x` is an object. A function that carries the right fields is none. */
+export const isObject = (x) => typeof x === 'object' && x !== null;
+
 /**
  * The first `length` entries of `list`, each read once (by index: a list with a hole keeps its length). A list is read
  * whole before any entry is checked: an accessor runs code, which could change an entry that was already checked.
  */
 export const entriesOf = (list, length) => Array.from({ length }, (_, k) => list[k]);
+
+// ------------------------------------------------------------ the spot
+// Every spot ownSpot made, with the one it was made from.
+const OWN = new WeakMap();
+
+/**
+ * The spot a solve computes on: what was dealt and what is at stake, each read once from `given` into arrays of its own
+ * and checked there, so what was checked is what is solved, whatever is done to `given` later. SOLVER_SPEC_INVALID
+ * unless
+ *   - pot and stack are numbers a street can be built for;
+ *   - the board and the deck are the 52 cards, each once;
+ *   - each player has as many hands as the storage is laid out for, every one two different cards off the board, lower
+ *     card first, listed once, with a weight in (0, 1] (SOLVER_RANGE_EMPTY for none).
+ * The templates and their layout, the kernel's own product, are not copied. Given a spot it made, it returns that.
+ */
+export function ownSpot(given) {
+  if (OWN.has(given)) return given;
+  const bad = (what) => coded('SOLVER_SPEC_INVALID', what);
+  if (!isObject(given)) throw bad('a spot');
+  const { pot, stack, board: cards, hands: ranges, templateSet, layout } = given;
+  if (typeof pot !== 'number' || typeof stack !== 'number' || !(pot > 0 && pot < Infinity && stack >= 0 && stack < Infinity)) throw bad('pot/stack');
+  const deck = plainTyped(templateSet?.deck, 'Uint8Array');
+  if (!deck || !Array.isArray(layout?.counts) || !Array.isArray(cards) || !Array.isArray(ranges) || ranges.length !== 2) throw bad('a spot');
+  const board = entriesOf(cards, cards.length);
+  const dealt = new Set([...board, ...templateSet.deck]);
+  for (let card = 0; card < 52; card += 1) if (!dealt.has(card)) throw bad('the board and the deck are not the 52 cards');
+  if (board.length + deck.length !== 52) throw bad('the board and the deck are not the 52 cards');
+  const copyOf = (array, name) => (plainTyped(array, name) ? new TYPES[name](array) : null);
+  const hands = entriesOf(ranges, 2).map((range) => (isObject(range)
+    ? { c1: copyOf(range.c1, 'Uint8Array'), c2: copyOf(range.c2, 'Uint8Array'), weight: copyOf(range.weight, 'Float64Array') } : {}));
+  hands.forEach(({ c1, c2, weight }, p) => {
+    const count = layout.counts[p];
+    if (!c1 || !c2 || !weight) throw bad('a range is malformed');
+    if (c1.length === 0) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
+    if (c1.length !== count || c2.length !== count || weight.length !== count) throw bad('a range of another size than the storage is laid out for');
+    const seen = new Set();
+    for (let i = 0; i < count; i += 1) {
+      const a = c1[i];
+      const b = c2[i];
+      if (!(a < b) || b > 51 || board.includes(a) || board.includes(b) || seen.has(a * 64 + b)
+        || !(weight[i] > 0) || !(weight[i] <= 1)) throw bad('a range holds a malformed hand');
+      seen.add(a * 64 + b);
+    }
+  });
+  const spot = { pot, stack, board, hands, templateSet, layout };
+  OWN.set(spot, given);
+  return spot;
+}
 
 /** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
 export function decisionCells(spot) {
@@ -159,7 +210,7 @@ export function sealBinding(spot, nodes) {
   const sum = new Array(cells.length);
   for (let k = 0; k < cells.length; k += 1) {
     const node = nodes[k];
-    if (!node) throw bad();
+    if (!isObject(node)) throw bad();
     held[k] = node;
     regret[k] = node.regret;
     sum[k] = node.sum;
@@ -235,7 +286,7 @@ export function laneChoice(templates, lanes, general) {
 
 /**
  * One part of a solve. Arguments:
- *   spot     a kernel spot (kernel-tree.js prepareKernelSpot): hands, board, templateSet, layout
+ *   spot     a kernel spot (kernel-tree.js prepareKernelSpot), taken as ownSpot takes it
  *   utility  the internal utility (kernel-utility.js): { general, bound, tables }
  *   lanes    0, LANES or null (see laneChoice)
  *   role     'upper' (the root block; its exits are external) or 'shard'
@@ -243,31 +294,19 @@ export function laneChoice(templates, lanes, general) {
  *            decision's kernel ordinal)
  *   binding  shared storage: what sealBinding (kernel-tree.js bindStorage) made for this spot, or null for pages
  */
-export function createPart({ spot, utility, lanes = null, role, entries = [], binding = null }) {
-  if (binding !== null && SEALED.get(binding)?.spot !== spot) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
+export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null }) {
+  const spot = ownSpot(given);
+  if (binding !== null && SEALED.get(binding)?.spot !== OWN.get(spot)) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
   const { hands, board } = spot;
   const { templates, deck: deckBytes, root: rootTemplate } = spot.templateSet;
   const deck = Array.from(deckBytes);
   const Ls = spot.layout.templates;
   const U = utility.tables;
   const size = [hands[0].c1.length, hands[1].c1.length];
-  if (!size[0] || !size[1]) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
   if (role !== 'upper' && role !== 'shard') throw coded('SOLVER_INTERNAL', 'part role');
   if (U.length !== templates.length) throw coded('SOLVER_INTERNAL', 'the utility does not fit the templates');
   const boardSize = board.length;
   const maxN = Math.max(size[0], size[1]);
-  // Every hand is two different cards off the board, lower card first, listed once, with a weight in (0, 1].
-  for (let p = 0; p < 2; p += 1) {
-    const seen = new Set();
-    for (let i = 0; i < size[p]; i += 1) {
-      const a = hands[p].c1[i];
-      const b = hands[p].c2[i];
-      const weight = hands[p].weight[i];
-      if (!(a < b) || b > 51 || board.includes(a) || board.includes(b) || seen.has(a * 64 + b)
-        || !(weight > 0) || !(weight <= 1)) throw coded('SOLVER_SPEC_INVALID', 'a range holds a malformed hand');
-      seen.add(a * 64 + b);
-    }
-  }
   const external = role === 'upper';
 
   // same[p][i]: index of the identical two cards in the opponent's range, or -1.

@@ -15,7 +15,7 @@
 // worker whose end is not seen within `terminateMs` stays owned, and close() tries again. Nothing half done leaves.
 import { addAbortListener } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { SOLVER_CODE, asCoded, createPart, entriesOf, plainTyped, textOf } from '../training/solver/kernel.js';
+import { SOLVER_CODE, asCoded, createPart, entriesOf, isObject, ownSpot, plainTyped, textOf } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
@@ -55,10 +55,6 @@ function onAbort(signal, run) {
 export function defaultCreateWorker(role) {
   return new Worker(WORKER_URL, { execArgv: [], resourceLimits: { maxOldGenerationSizeMb: WORKER_LIMITS.maxOldGenerationSizeMb }, workerData: { role } });
 }
-
-// What a worker needs of a kernel spot (structured clone copies it).
-const spotForWorker = (spot) => ({ street: spot.street, pot: spot.pot, stack: spot.stack, board: spot.board, deck: spot.deck, hands: spot.hands,
-  templateSet: spot.templateSet, layout: spot.layout });
 
 const lanesOf = (part, role) => ({ role, forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown });
 
@@ -102,11 +98,12 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed.
  */
-export async function createWorkerSolver({ kernelSpot: spot, threads = 0, maxBytes = Infinity, utility = null, signal = null,
+export async function createWorkerSolver({ kernelSpot, threads = 0, maxBytes = Infinity, utility = null, signal = null,
   roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null } = {}) {
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
   if (!timerOk(roundTripMs) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
   if (signal !== null && abortedNow(signal) === null) throw coded('SOLVER_SPEC_INVALID', 'signal');
+  const spot = ownSpot(kernelSpot);
   const internal = checkUtility(spot, utility === null ? chipUtility(spot) : generalUtility(spot, utility));
   const plan = planSplit(spot, { threads });
   const estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
@@ -117,7 +114,7 @@ export async function createWorkerSolver({ kernelSpot: spot, threads = 0, maxByt
 }
 
 // threads: 0. An operation runs to its end in the call (the kernel is synchronous). Code the kernel runs on the way (an
-// accessor of the spot) can still ask for another one, or end the solve: the first is refused with SOLVER_BUSY, and
+// accessor of the spot's layout) can still ask for another one, or end the solve: the first is refused with SOLVER_BUSY, and
 // after the second the operation is refused and its iteration not counted. A failure leaves the solver broken.
 function localSolver({ spot, internal, lanes, estimate, signal }) {
   let local;
@@ -134,8 +131,11 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
     local.solver.breakWith(reason);
     forget();
   };
-  forget = onAbort(signal, () => end(coded('SOLVER_CLOSED', 'cancelled')));
-  const refused = () => (failure ? refusal() : state === 'ready' ? null : coded('SOLVER_BUSY', 'another operation is running'));
+  const cancel = () => end(coded('SOLVER_CLOSED', 'cancelled'));
+  forget = onAbort(signal, cancel);
+  // The signal's own state decides: an earlier listener of it can ask for something before this one has run.
+  const ended = () => { if (abortedNow(signal)) cancel(); return failure !== null; };
+  const refused = () => (ended() ? refusal() : state === 'ready' ? null : coded('SOLVER_BUSY', 'another operation is running'));
   const operate = (run) => {
     const reason = refused();
     if (reason) return Promise.reject(reason);
@@ -163,7 +163,7 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
      * A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. Refused
      * by pages() as an operation would be: end() breaks the solve below with the same failure.
      */
-    peekStorage: () => copy(local.pages()),
+    peekStorage: () => { ended(); return copy(local.pages()); },
     exportFinal() {
       return operate(() => {
         const pages = local.pages();
@@ -244,7 +244,11 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     }
     return endAll();
   }
-  forget = onAbort(signal, () => { void fail(coded('SOLVER_CLOSED', 'cancelled')); });
+  const cancel = () => { void fail(coded('SOLVER_CLOSED', 'cancelled')); };
+  forget = onAbort(signal, cancel);
+  // As in localSolver: asked when an operation starts, and again just before its result is taken. Once the solve has
+  // failed nothing is done again here (fail() would end its workers once more).
+  const ended = () => { if (!failure && abortedNow(signal)) cancel(); return failure !== null; };
 
   // ------------------------------------------------------------ messages
   // Every field is read once and only its type is trusted before it is used: a field of another type (an object
@@ -255,7 +259,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     try {
       const pending = record.pending;
       if (!pending) return wrong('an answer nobody asked for');
-      if (message.protocol !== PROTOCOL || message.seq !== pending.seq) return wrong('not the answer to the request');
+      if (!isObject(message) || 'then' in message || message.protocol !== PROTOCOL || message.seq !== pending.seq) return wrong('not the answer to the request');
       const type = message.type;
       if (type === 'error') {
         const code = message.code;
@@ -320,9 +324,8 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     const roles = shards ? plan.entries.map(() => 'shard') : ['whole'];
     // A cancellation (even one inside a worker's constructor) stops the start: no further worker is made.
     for (let index = 0; index < roles.length && !failure; index += 1) startWorker(roles[index], index);
-    const shared = spotForWorker(spot);
     const answers = await Promise.all(records.map((record, h) => request(record, 'init', 'ready',
-      shards ? { spot: shared, utility: internal, entries: plan.entries[h], lanes } : { spot: shared, utility: internal, lanes })));
+      shards ? { spot, utility: internal, entries: plan.entries[h], lanes } : { spot, utility: internal, lanes })));
     answers.forEach((answer, h) => {
       if (answer.bytes !== expected[h] || answer.cells !== expected[h] / 8) throw coded('SOLVER_INTERNAL', 'a worker holds other storage than the estimate');
       const reported = Array.isArray(answer.lanes) ? answer.lanes : [];
@@ -365,7 +368,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
 
   try {
     await start();
-    if (failure) throw refusal();
+    if (ended()) throw refusal();
   } catch (error) {
     const reason = failure ?? asCoded(error);
     const { confirmed } = await fail(reason);
@@ -381,13 +384,13 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   // the same step as the last failure check, with nothing awaited and nothing read between them, so a close that lands
   // while the result is on its way meets nothing published: the caller is refused and the iteration count stays.
   async function operate(run, commit) {
-    if (failure) throw refusal();
+    if (ended()) throw refusal();
     if (state !== 'ready') throw coded('SOLVER_BUSY', 'another operation is running');
     state = 'busy';
     let value;
     try {
       const answer = await run();
-      if (failure) throw refusal();
+      if (ended()) throw refusal();
       value = commit(answer);
     } catch (error) {
       void fail(asCoded(error));
@@ -439,7 +442,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
      * that is not confirmed, drops it: the call is refused (SOLVER_CLOSED, SOLVER_TERMINATION_UNCONFIRMED).
      */
     async exportFinal() {
-      if (failure) throw refusal();
+      if (ended()) throw refusal();
       if (state !== 'ready') throw coded('SOLVER_BUSY', 'another operation is running');
       state = 'exporting';
       let pages;
@@ -457,7 +460,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
         throw refusal();
       }
       const { confirmed } = await endAll();
-      if (failure) throw refusal();
+      if (ended()) throw refusal();
       if (!confirmed) {
         failure = coded('SOLVER_TERMINATION_UNCONFIRMED', 'a worker was not seen to end');
         state = 'broken';

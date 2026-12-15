@@ -360,6 +360,15 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, buffer: message.buffer.subarray(1) })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, seq: message.seq - 1 })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, protocol: 2 })) });
+  // No message at all, and a function that carries an answer's fields.
+  // An answer that is a promise of its own would never be taken (and its timer is gone by then).
+  for (const change of [() => 7, (message) => Object.assign(() => {}, message), (message) => ({ ...message, then() {} })]) {
+    const act = (solver) => {
+      let timer;
+      return Promise.race([solver.iterate(), new Promise((resolve) => { timer = setTimeout(resolve, 2000); })]).finally(() => clearTimeout(timer));
+    };
+    await failing({ threads: 2, act, code: 'SOLVER_WORKER_FAILED', tamper: onEval(change) });
+  }
   // A vector whose own `length` hides its NaN from a loop over `length`.
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
     tamper: onEval((message) => { message.buffer[0] = NaN; Object.defineProperty(message.buffer, 'length', { value: 0 }); return message; }) });
@@ -570,6 +579,10 @@ test('an already aborted signal starts nothing; a signal that is none is refused
     for (const signal of [{ aborted: false }, new EventTarget(), 1, Object.create(AbortSignal.prototype), claims]) {
       await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal, ...FAST }), { code: 'SOLVER_SPEC_INVALID' });
     }
+    // A signal that says of itself it is not aborted, while it is.
+    const denies = Object.defineProperty(AbortSignal.abort(), 'aborted', { value: false });
+    assert.equal(denies.aborted, false);
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: denies, ...FAST }), { code: 'SOLVER_CLOSED' });
     assert.equal(fakes.created.length, 0, `threads ${threads}: no worker was made`);
   }
 });
@@ -596,6 +609,89 @@ test('an abort is seen even when an earlier listener stops the event, and no lis
       assert.equal(listeners(other), 1);
       await ended[end]();
       assert.equal(listeners(other), 0, `threads ${threads}: ${end}`);
+    }
+  }
+});
+
+test('a solve whose signal is aborted does nothing more, whether or not its own listener has run', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const OPERATIONS = ['iterate', 'exploitability', 'exportFinal'];
+  for (const threads of [0, 1, 2]) {
+    // A listener added before the solver's runs first: what it asks for is asked of a cancelled solve.
+    for (const operation of [...OPERATIONS, 'peekStorage']) {
+      if (operation === 'peekStorage' && threads > 0) continue;
+      const controller = new AbortController();
+      const fakes = fakeWorkers();
+      let asked = null;
+      let solver = null;
+      let sent = [];
+      controller.signal.addEventListener('abort', () => {
+        sent = fakes.created.map((worker) => worker.handed.length);
+        asked = assert.rejects(async () => solver[operation](), { code: 'SOLVER_CLOSED' }, `threads ${threads}: ${operation}`);
+        assert.equal(solver.state, 'closed');
+      });
+      solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
+      await solver.iterate();
+      controller.abort();
+      await asked;
+      assert.equal(solver.iteration, 1);
+      const later = fakes.created.flatMap((worker, k) => worker.handed.slice(sent[k])).map(({ type }) => type);
+      assert.ok(later.every((type) => type === 'close'), `nothing was asked of a worker: ${later}`);
+      assert.deepEqual(await solver.close(), { confirmed: true });
+    }
+    // A signal whose listeners never hear of it (its own addEventListener does nothing): the signal's state decides,
+    // when an operation starts and again when its result is taken.
+    for (const operation of OPERATIONS) {
+      for (const when of threads === 0 ? ['before'] : ['before', 'during']) {
+        const controller = new AbortController();
+        controller.signal.addEventListener = () => {};
+        const fakes = fakeWorkers({ tamper: ({ message }) => { if (when === 'during' && ['done', 'value', 'outs', 'pages'].includes(message.type)) controller.abort(); return message; } });
+        const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
+        if (when === 'before') controller.abort();
+        await assert.rejects(solver[operation](), { code: 'SOLVER_CLOSED' }, `threads ${threads}: ${operation}, aborted ${when}`);
+        assert.deepEqual([solver.iteration, solver.state], [0, 'closed']);
+        assert.deepEqual(await solver.close(), { confirmed: true });
+        assert.ok(fakes.created.every((worker) => worker.exited));
+      }
+    }
+    if (threads === 0) continue;
+    // The same while the workers start.
+    const controller = new AbortController();
+    controller.signal.addEventListener = () => {};
+    const fakes = fakeWorkers({ tamper: ({ message }) => { controller.abort(); return message; } });
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST }), { code: 'SOLVER_CLOSED' });
+    assert.ok(fakes.created.length === threads && fakes.created.every((worker) => worker.exited));
+    // A cancelled solve whose workers were not seen to end: a refused operation does not try to end them again.
+    const late = new AbortController();
+    const stuck = fakeWorkers({ terminate: () => new Promise(() => {}) });
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: stuck.createWorker, signal: late.signal, terminateMs: 20 });
+    late.abort();
+    assert.deepEqual(await solver.close(), { confirmed: false });
+    const tries = () => stuck.created.map((worker) => worker.terminateCalls);
+    const before = tries();
+    for (const operation of OPERATIONS) await assert.rejects(solver[operation](), { code: 'SOLVER_CLOSED' });
+    assert.deepEqual(tries(), before);
+    assert.ok(before.every((calls) => calls >= 1));
+  }
+});
+
+test('a spot is taken when a solve is asked for: what is written into it while the workers start changes nothing', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const solved = async (threads, change) => {
+    const given = { ...kernelSpot, board: [...kernelSpot.board], hands: kernelSpot.hands.map(({ c1, c2, weight }) => ({ c1: c1.slice(), c2: c2.slice(), weight: weight.slice() })) };
+    const fakes = fakeWorkers();
+    const starting = createWorkerSolver({ kernelSpot: given, threads, createWorker: fakes.createWorker, ...FAST });
+    change(given);
+    const solver = await starting;
+    for (let it = 0; it < 2; it += 1) await solver.iterate();
+    const gap = await solver.exploitability();
+    const pages = await solver.exportFinal();
+    return [gap, kernelBytes(pages).regrets.toString('hex')];
+  };
+  for (const threads of [0, 1, 2]) {
+    const want = await solved(threads, () => {});
+    for (const change of [(given) => given.board.reverse().pop(), (given) => given.hands.forEach(({ weight }) => weight.fill(0)), (given) => { given.hands = []; given.pot = NaN; }]) {
+      assert.deepEqual(await solved(threads, change), want, `threads ${threads}: ${change}`);
     }
   }
 });
@@ -721,8 +817,11 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
   for (const role of ['other', undefined]) assert.throws(() => createWorkerHandler(role, () => {}), { code: 'SOLVER_INTERNAL', message: 'worker role' });
   // No message at all is answered too.
   const answers = [];
-  createWorkerHandler('whole', (message) => answers.push(message))(null);
-  assert.deepEqual([answers[0].type, answers[0].code], ['error', 'SOLVER_INTERNAL']);
+  for (const message of [null, Object.assign(() => {}, { protocol: 1, seq: 4, ...init.whole })]) {
+    answers.length = 0;
+    createWorkerHandler('whole', (answer) => answers.push(answer))(message);
+    assert.deepEqual([answers[0].type, answers[0].code], ['error', 'SOLVER_INTERNAL']);
+  }
   // So is one that cannot be read, whichever field.
   for (const field of ['seq', 'protocol', 'type']) {
     answers.length = 0;
@@ -791,6 +890,19 @@ test('a worker whose end is never seen stays owned: close() says so, and the nex
   assert.deepEqual(await solver.close(), { confirmed: true });
   assert.ok(fakes.created.every((worker) => worker.exited && worker.terminateCalls >= 2));
   assert.deepEqual(await solver.close(), { confirmed: true });
+  // A terminate() that fails says nothing about the worker: only its end does.
+  for (const threads of [1, 2]) {
+    for (const failed of [() => Promise.reject(new Error('still running')), () => { throw new Error('still running'); }]) {
+      const running = fakeWorkers({ terminate: failed });
+      const exporting = await createWorkerSolver({ kernelSpot, threads, createWorker: running.createWorker, terminateMs: 20 });
+      await exporting.iterate();
+      await assert.rejects(exporting.exportFinal(), { code: 'SOLVER_TERMINATION_UNCONFIRMED' }, `threads ${threads}`);
+      assert.deepEqual(await exporting.close(), { confirmed: false });
+      assert.ok(running.created.every((worker) => !worker.exited));
+      running.created.forEach((worker) => { worker.terminateOverride = null; });
+      assert.deepEqual(await exporting.close(), { confirmed: true });
+    }
+  }
 });
 
 test('exportFinal returns the storage only once every worker has ended', async () => {

@@ -12,7 +12,7 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { asCoded, assertBinding, createPart, entriesOf, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, plainTyped } from './kernel.js';
+import { asCoded, assertBinding, createPart, entriesOf, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, ownSpot, plainTyped } from './kernel.js';
 import { pairMass } from './cfr.js';
 import { checkUtility, chipUtility } from './kernel-utility.js';
 
@@ -121,11 +121,11 @@ async function runAsync(steps, transport, stop) {
  * One operation at a time: another one asked for meanwhile is refused with SOLVER_BUSY and changes nothing (two
  * traversals at once would write each other's reach and sums). A traversal that fails leaves the solver broken: the
  * iteration is not counted and every later call is refused with the failure's code (fail-closed: half an iteration
- * is never read as a whole one). `intact`, if given, is called before every operation and breaks it by throwing
- * (shared storage that was taken away).
+ * is never read as a whole one). `intact`, if given, is called before every operation and again before its result is
+ * taken, and breaks it by throwing (storage whose memory was taken away, between operations or during one).
  */
 export function createSplitSolver({ spot, plan, upper, transport, utility, intact = null }) {
-  const { hands } = spot;
+  const { hands } = ownSpot(spot);
   const size = [hands[0].c1.length, hands[1].c1.length];
   const { slots } = plan;
   const reach = [new Float64Array(slots * size[1]), new Float64Array(slots * size[0])];
@@ -194,11 +194,12 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   // The first failure stays (breakWith may have come first). Whatever was thrown becomes a coded error without
   // converting it to text (asCoded), so a failure is always recorded; an allocation that fails inside a traversal
   // (a RangeError) is SOLVER_TOO_LARGE, as everywhere in the kernel.
+  // What is given out is a new error each time: the one kept is never in a caller's hands.
   const fail = (thrown) => {
     if (!broken) broken = asCoded(thrown);
-    throw broken;
+    throw refuse();
   };
-  const stop = () => { if (broken) throw broken; };
+  const stop = () => { if (broken) throw refuse(); };
   const refuse = () => (broken ? coded(broken.code, broken.message) : running ? coded('SOLVER_BUSY', 'another operation is running') : null);
   function run(steps, done) {
     const refused = refuse();
@@ -208,7 +209,7 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
       try {
         let result;
         // Checked once more just before the result is taken, as below.
-        try { intact?.(); result = runSync(steps, transport, stop); stop(); } catch (error) { fail(error); }
+        try { intact?.(); result = runSync(steps, transport, stop); stop(); intact?.(); } catch (error) { fail(error); }
         return done(result);
       } finally { running = false; }
     }
@@ -217,12 +218,12 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
     running = true;
     const solve = async () => { intact?.(); return runAsync(steps, transport, stop); };
     // Checked once more just before the result is taken: nothing is committed by a broken solver.
-    return solve().then((result) => { stop(); return done(result); }).catch(fail).finally(() => { running = false; });
+    return solve().then((result) => { stop(); intact?.(); return done(result); }).catch(fail).finally(() => { running = false; });
   }
 
   return {
     get iteration() { return iteration; },
-    get broken() { return broken; },
+    get broken() { return broken ? refuse() : null; },
     /** What another operation would be refused with now (the failure, or SOLVER_BUSY), or null. */
     get refusal() { return refuse(); },
     pairs,
@@ -267,7 +268,8 @@ export function canonicalPageCells(plan) {
  * A solve in this thread (threads: 0): the upper part, a shard of every entry, the split order. `binding` (shared
  * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages.
  */
-export function createLocalSolver({ spot, utility = null, lanes = null, binding = null }) {
+export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null }) {
+  const spot = ownSpot(given);
   const internal = checkUtility(spot, utility ?? chipUtility(spot));
   const plan = planSplit(spot, { threads: 0 });
   const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding });
@@ -360,7 +362,8 @@ function runoutsOf(spot, entries) {
  * scratch, messages and templates are estimates; the fixed base of a process and of a worker is measured.
  * Returns { total, storage, coordinator: {...}, workers: [{...}] }, each holder with its share.
  */
-export function estimateKernelBytes(spot, { threads = 0, lanes = null, general = false } = {}) {
+export function estimateKernelBytes(given, { threads = 0, lanes = null, general = false } = {}) {
+  const spot = ownSpot(given);
   const plan = planSplit(spot, { threads });
   const n = spot.layout.counts;
   const maxN = Math.max(n[0], n[1]);

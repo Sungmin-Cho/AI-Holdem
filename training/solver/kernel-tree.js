@@ -16,7 +16,7 @@ import { rangeHands } from './ranges.js';
 import { pairMass } from './cfr.js';
 import { focusOf, normalizeSpotFields } from './spot.js';
 import { estimateKernelBytes } from './kernel-split.js';
-import { NODE, decisionCells, sealBinding } from './kernel.js';
+import { NODE, decisionCells, isObject, sealBinding } from './kernel.js';
 
 export { NODE, decisionCells };
 export const KERNEL_LIMITS = Object.freeze({
@@ -39,7 +39,7 @@ const DEFAULT_ROOT = Object.freeze({ player: 0, checked: false });
 // check (an oracle game that starts there). Nothing else is a state a street can start in.
 function rootStateOf(value) {
   if (value === null) return DEFAULT_ROOT;
-  if (!Array.isArray(value) && Object.keys(value).every((key) => key === 'player' || key === 'checked')) {
+  if (isObject(value) && !Array.isArray(value) && Object.keys(value).every((key) => key === 'player' || key === 'checked')) {
     if (value.player === 0 && value.checked === false) return DEFAULT_ROOT;
     if (value.player === 1 && value.checked === true) return { player: 1, checked: true };
   }
@@ -241,8 +241,9 @@ export function layoutOf(set, counts) {
     let size = cells;
     let dsize = T.decisions;
     for (let e = 0; e < T.exits; e += 1) {
-      const child = out[T.exitTemplate[e]]; // of the next street: laid out before this one
-      if (!child) throw coded('SOLVER_INTERNAL', 'an exit leads to a template of the same street');
+      const below = T.exitTemplate[e];
+      const child = out[below]; // of the next street: laid out before this one
+      if (!child || templates[below].street !== T.street + 1) throw coded('SOLVER_INTERNAL', 'an exit does not lead to the next street');
       exitBase[e] = size;
       exitDBase[e] = dsize;
       size += cardCount * child.size;
@@ -295,7 +296,8 @@ export function bindTree(spot, tree) {
   const { templateSet: set, layout } = spot;
   const { templates, deck } = set;
   const fail = () => { throw coded('SOLVER_INTERNAL', 'the tree does not match the spot'); };
-  const decisions = tree?.decisions;
+  if (!isObject(tree)) fail();
+  const { decisions } = tree;
   if (!Array.isArray(decisions) || decisions.length !== layout.decisionInstances) fail();
   const nodes = new Array(layout.decisionInstances).fill(null);
   let met = 0;
@@ -303,7 +305,7 @@ export function bindTree(spot, tree) {
     const T = templates[t];
     const L = layout.templates[t];
     const kind = T.kind[node];
-    if (!js) fail();
+    if (!isObject(js)) fail();
     if (kind === FOLD) {
       if (js.type !== 'fold' || js.folder !== T.player[node] || js.amount !== T.amount[node]) fail();
       return;

@@ -171,11 +171,17 @@ test('shared storage is refused, before anything is solved, unless every array i
   tree = fresh();
   const listed = bindTree(kernelSpot, tree);
   for (const nodes of [null, { ...listed, length: listed.length }, listed.slice(1), listed.slice(0, -1), [...listed, {}], [null, ...listed.slice(1)],
-    [undefined, ...listed.slice(1)], ['text', ...listed.slice(1)], Object.assign([], listed, { 0: undefined })]) {
+    [undefined, ...listed.slice(1)], ['text', ...listed.slice(1)], Object.assign([], listed, { 0: undefined }),
+    [Object.assign(() => {}, listed[0]), ...listed.slice(1)]]) {
     assert.equal(codeOf(() => sealBinding(kernelSpot, nodes)), 'SOLVER_INTERNAL');
   }
   for (const binding of [{}, { nodes: listed, regret: [], sum: [] }]) assert.equal(codeOf(() => assertBinding(binding)), 'SOLVER_INTERNAL');
-  assert.doesNotThrow(() => assertBinding(sealBinding(kernelSpot, listed)));
+  const sealed = sealBinding(kernelSpot, listed);
+  assert.doesNotThrow(() => assertBinding(sealed));
+  // It is the storage of the spot it was made for, and of no other, though prepared alike.
+  const take = (spot) => codeOf(() => createPart({ spot, utility: chipUtility(spot), role: 'upper', binding: sealed }));
+  assert.equal(take(kernelSpot), null);
+  for (const spot of [prepareKernelSpot(ONE_EACH), { ...kernelSpot }]) assert.equal(take(spot), 'SOLVER_INTERNAL');
   // Two decisions of different lengths swap arrays.
   tree = fresh();
   const longer = tree.decisions.find((node) => node.regret.length !== tree.decisions[0].regret.length);
@@ -356,6 +362,48 @@ test('memory taken away from the storage breaks the solve: nothing is computed o
       assert.equal(codeOf(() => local.pages()), 'SOLVER_INTERNAL');
     }
   }
+  // Taken away while an operation runs (an accessor of the spot runs code then): what was computed on nothing is refused
+  // when the operation ends, the iteration uncounted.
+  const during = (take) => {
+    const spot = prepareKernelSpot(ONE_EACH);
+    const tree = treeFor(spot, ONE_EACH);
+    createSolver({ tree, board: spot.board, hands: spot.hands });
+    const local = createLocalSolver({ spot, binding: take === 'own' ? null : bindStorage(spot, tree) });
+    const held = take === 'own' ? local.pages().sums[0] : tree.root[take];
+    const layout = spot.layout.templates[spot.templateSet.root];
+    let reads = 0;
+    layout.cellOffset = new Proxy(layout.cellOffset, { get(target, key) {
+      if (key === '0') { reads += 1; if (reads === 2) structuredClone(held.buffer, { transfer: [held.buffer] }); }
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    return { local, taken: () => held.length === 0 };
+  };
+  for (const take of ['own', 'regret', 'sum']) {
+    for (const operation of ['iterate', 'exploitability']) {
+      const { local, taken } = during(take);
+      assert.equal(codeOf(() => local.solver[operation]()), 'SOLVER_INTERNAL', `${take}: ${operation}`);
+      assert.ok(taken() && local.solver.iteration === 0, `${take}: ${operation}`);
+    }
+  }
+});
+
+test('the storage is checked before an operation and again before its result is taken, whatever the transport', async () => {
+  const kernelSpot = prepareKernelSpot(ONE_EACH);
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot);
+  for (const sync of [true, false]) {
+    for (const [at, ran] of [[1, 0], [2, 2]]) {
+      const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+      let checks = 0;
+      let calls = 0;
+      const solver = createSplitSolver({ spot: kernelSpot, plan, utility, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }),
+        transport: { sync, eval(step) { calls += 1; return inner.eval(step); } },
+        intact() { checks += 1; if (checks === at) throw Object.assign(new Error('gone'), { code: 'SOLVER_INTERNAL' }); } });
+      await assert.rejects(async () => solver.iterate(), { code: 'SOLVER_INTERNAL', message: 'gone' });
+      assert.deepEqual([checks, calls, solver.iteration], [at, ran, 0], `${sync ? 'in this thread' : 'asynchronous'}, the check ${at}`);
+    }
+  }
 });
 
 test('a tree that differs from the spot in one field of one node is refused, whichever field', () => {
@@ -406,6 +454,18 @@ test('a tree that differs from the spot in one field of one node is refused, whi
   refused(bet, 'kind', 'raise', 'an action kind');
   refused(deciding, 'actions', deciding.actions.slice(1), 'actions');
   refused(deciding, 'children', deciding.children.slice(1), 'children');
+  // A function that carries the right fields is no node, and no tree.
+  const parent = nodes.decision.find((node) => node.children[0].type === 'decision');
+  const callable = (object) => Object.assign(() => {}, object);
+  const child = callable(parent.children[0]);
+  tree.decisions[tree.decisions.indexOf(parent.children[0])] = child;
+  const { children } = parent;
+  parent.children = [child, ...children.slice(1)];
+  assert.equal(codeOf(() => bindTree(kernelSpot, tree)), 'SOLVER_INTERNAL', 'a callable node');
+  parent.children = children;
+  tree.decisions[tree.decisions.indexOf(child)] = children[0];
+  assert.equal(codeOf(() => bindTree(kernelSpot, callable(tree))), 'SOLVER_INTERNAL', 'a callable tree');
+  assert.doesNotThrow(() => bindTree(kernelSpot, tree));
   // A list of decisions other than the spot's: shorter, longer, or none.
   const { decisions } = tree;
   for (const [label, list] of [['in another order', [decisions[1], decisions[0], ...decisions.slice(2)]], ['one of another tree', [...decisions.slice(0, -1), { ...decisions.at(-1), id: -1 }]],
@@ -541,6 +601,40 @@ test('child values out of any traversal range break the split solve before the u
   }
 });
 
+test('a utility is taken as it was when it was checked: what its owner writes into it later changes no solve', () => {
+  const spot = prepareKernelSpot(SMALL_RIVER);
+  for (const kind of ['chip', 'general']) {
+    for (const lanes of kind === 'chip' ? [0, LANES] : [null]) {
+      const utility = kind === 'chip' ? chipUtility(spot) : generalUtility(spot, utilityTable(spot, CHIP));
+      const reference = createLocalSolver({ spot, utility: kind === 'chip' ? chipUtility(spot) : generalUtility(spot, utilityTable(spot, CHIP)), lanes });
+      const { solver, pages } = createLocalSolver({ spot, utility, lanes });
+      for (const table of utility.tables) table.fill(NaN);
+      for (let it = 0; it < 3; it += 1) { solver.iterate(); reference.solver.iterate(); }
+      assert.ok(kernelBytes(pages()).regrets.equals(kernelBytes(reference.pages()).regrets), `${kind}, lanes ${lanes}`);
+      assert.deepEqual(solver.exploitability(), reference.solver.exploitability());
+    }
+  }
+  // The same when the table's memory is the solve's own shared storage, which the first traversal writes.
+  for (const lanes of [0, LANES]) {
+    const tree = treeFor(spot, SMALL_RIVER);
+    createSolver({ tree, board: spot.board, hands: spot.hands });
+    const own = chipUtility(spot);
+    const [table] = own.tables;
+    const [node] = tree.decisions;
+    const buffer = new ArrayBuffer(8 * Math.ceil(Math.max(table.byteLength, 4 * node.regret.length) / 8));
+    const over = new Float64Array(buffer, 0, table.length);
+    over.set(table);
+    node.regret = new Float32Array(buffer, 0, node.regret.length);
+    const shared = createLocalSolver({ spot, utility: { ...own, tables: [over] }, binding: bindStorage(spot, tree), lanes });
+    node.regret.fill(0);
+    shared.solver.iterate();
+    const plain = createLocalSolver({ spot, lanes });
+    plain.solver.iterate();
+    assert.deepEqual([...node.regret], [...plain.pages().regrets[0].subarray(0, node.regret.length)], `lanes ${lanes}`);
+    assert.ok(Object.is(shared.solver.gameValue(0), plain.solver.gameValue(0)));
+  }
+});
+
 test('every child vector is read before any is checked: reading one cannot change another that was already checked', () => {
   const kernelSpot = prepareKernelSpot(presetSpec('turn', 'light'));
   const utility = chipUtility(kernelSpot);
@@ -574,13 +668,21 @@ test('a solve refuses ranges that cannot be dealt together and a showdown withou
   const same = { ...kernelSpot, hands: [kernelSpot.hands[0], kernelSpot.hands[0]] };
   assert.equal(codeOf(() => createSolver({ tree: treeFor(kernelSpot, ONE_EACH), board: same.board, hands: same.hands })), 'SOLVER_RANGE_EMPTY');
   assert.equal(codeOf(() => createLocalSolver({ spot: same })), 'SOLVER_RANGE_EMPTY');
+  // Weights whose sum is no number to divide by (a gap over it would read as 0, a solved spot), or that add up as text.
+  const digits = `${'0'.repeat(70)}1`;
+  for (const weightOf of [() => Infinity, () => NaN, (weight) => Array.from(weight, () => digits)]) {
+    const plan = planSplit(kernelSpot);
+    const utility = chipUtility(kernelSpot);
+    const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+    const spot = { ...kernelSpot, hands: kernelSpot.hands.map((hands) => ({ ...hands, weight: weightOf.length ? weightOf(hands.weight) : hands.weight.map(weightOf) })) };
+    assert.equal(codeOf(() => createSplitSolver({ spot, plan, upper, transport: { sync: true }, utility })), 'SOLVER_SPEC_INVALID', String(weightOf));
+    assert.equal(codeOf(() => createLocalSolver({ spot })), 'SOLVER_SPEC_INVALID', String(weightOf));
+  }
   const river = prepareKernelSpot(SMALL_RIVER);
   for (const [name, spot] of [['turn', kernelSpot], ['river', river]]) {
     const free = spot.deck.find((card) => spot.hands.every(({ c1, c2 }) => !c1.includes(card) && !c2.includes(card)));
     for (const board of [spot.board.slice(0, -1), spot.board.slice(0, 2), [...spot.board, free]]) {
-      const { solver } = createLocalSolver({ spot: { ...spot, board } });
-      assert.equal(codeOf(() => solver.iterate()), 'SOLVER_INTERNAL', `${name}, a board of ${board.length}`);
-      assert.equal(solver.iteration, 0);
+      assert.equal(codeOf(() => createLocalSolver({ spot: { ...spot, board } })), 'SOLVER_SPEC_INVALID', `${name}, a board of ${board.length}`);
     }
   }
   const flop = prepareKernelSpot({ ...ONE_EACH, street: 'flop', board: ['Ks', '9d', '9c'], stack: 5 });
@@ -600,7 +702,100 @@ test('a solve refuses ranges that cannot be dealt together and a showdown withou
   const below = set.templates.map((T) => ({ ...T, street: T.street + 1 }));
   const top = { ...below[set.root], id: below.length, street: 0, exitTemplate: below[set.root].exitTemplate.map(() => set.root) };
   const deep = { ...set, root: top.id, templates: [...below, top] };
-  assert.equal(codeOf(() => estimateKernelBytes({ ...kernelSpot, templateSet: deep, layout: layoutOf(deep, layout.counts) })), 'SOLVER_INTERNAL');
+  assert.equal(codeOf(() => estimateKernelBytes({ ...flop, templateSet: deep, layout: layoutOf(deep, layout.counts) })), 'SOLVER_INTERNAL');
+});
+
+test('a solve takes the board, the hands and the stakes of its spot once and checks them: no other way in, no change later', async () => {
+  const description = { ...SMALL_RIVER, ranges: [{ AKs: 1 }, { QJs: 1 }] };
+  const spot = prepareKernelSpot(description);
+  const utility = chipUtility(spot);
+  const plan = planSplit(spot);
+  const upper = createPart({ spot, utility, role: 'upper' });
+  const entries = {
+    part: (given) => createPart({ spot: given, utility, role: 'upper' }),
+    split: (given) => createSplitSolver({ spot: given, plan, upper, transport: { sync: true }, utility }),
+    local: (given) => createLocalSolver({ spot: given }),
+    estimate: (given) => estimateKernelBytes(given),
+  };
+  for (const [name, take] of Object.entries(entries)) assert.doesNotThrow(() => take(spot), name);
+  // Hands that are good ones, of another spot on the same board: the storage is laid out for other counts.
+  const other = prepareKernelSpot({ ...description, ranges: [{ AA: 1 }, { QQ: 1 }] });
+  assert.notDeepEqual(other.layout.counts, spot.layout.counts);
+  const hand = (p, change) => ({ hands: spot.hands.map((own, q) => (q === p ? { ...own, ...change(own) } : own)) });
+  const [first, ...rest] = spot.board;
+  const left = spot.deck[0];
+  const bad = [
+    ['the hands of another spot', { hands: other.hands }],
+    ['the layout of another spot', { layout: other.layout }],
+    ['one hand too many for player 0', { hands: [other.hands[0], spot.hands[1]] }],
+    ['one hand too many for player 1', { hands: [spot.hands[0], other.hands[1]] }],
+    ...[0, 1].flatMap((p) => ['c1', 'c2', 'weight'].flatMap((key) => [
+      [`player ${p}: ${key} one shorter`, hand(p, (own) => ({ [key]: own[key].slice(1) }))],
+      [`player ${p}: ${key} one longer`, hand(p, (own) => { const copy = new own[key].constructor(own[key].length + 1); copy.set(own[key]); return { [key]: copy }; })],
+      [`player ${p}: ${key} a list`, hand(p, (own) => ({ [key]: [...own[key]] }))],
+      [`player ${p}: ${key} text`, hand(p, (own) => ({ [key]: Array.from(own[key], String) }))],
+      [`player ${p}: ${key} on shared memory`, hand(p, (own) => { const copy = new own[key].constructor(new SharedArrayBuffer(own[key].byteLength)); copy.set(own[key]); return { [key]: copy }; })],
+    ])),
+    ['one player', { hands: [spot.hands[0]] }],
+    ['three players', { hands: [...spot.hands, spot.hands[0]] }],
+    ['hands that are no list', { hands: { ...spot.hands, length: 2 } }],
+    ['no hands', { hands: [null, spot.hands[1]] }],
+    ['hands that are a function', { hands: [Object.assign(() => {}, spot.hands[0]), spot.hands[1]] }],
+    ['a board card twice', { board: [rest[0], ...rest] }],
+    ['a board card of the deck', { board: [left, ...rest] }],
+    ['a board card missing', { board: rest }],
+    ['a board card too many', { board: [...spot.board, left] }],
+    ['a board card that is text', { board: [String(first), ...rest] }],
+    ['a board with a hole', { board: [, ...rest] }], // eslint-disable-line no-sparse-arrays
+    ['a board that is no list', { board: { ...spot.board, length: 5 } }],
+    ['no board', { board: undefined }],
+    ...[undefined, null, {}, { ...spot.templateSet, deck: [...spot.deck] }, { ...spot.templateSet, deck: undefined }].map((templateSet, k) => [`templates without a deck of their own ${k}`, { templateSet }]),
+    ...[undefined, null, {}, { ...spot.layout, counts: { 0: 4, 1: 4, length: 2 } }, { ...spot.layout, counts: [4] }].map((layout, k) => [`a layout of no two counts ${k}`, { layout }]),
+    ...['10', NaN, Infinity, -1, null, undefined, 0].map((pot) => [`a pot of ${typeof pot} ${pot}`, { pot }]),
+    ...['20', NaN, Infinity, -1, null, undefined].map((stack) => [`a stack of ${typeof stack} ${stack}`, { stack }]),
+  ];
+  for (const [label, change] of bad) {
+    for (const [name, take] of Object.entries(entries)) assert.equal(codeOf(() => take({ ...spot, ...change })), 'SOLVER_SPEC_INVALID', `${name}: ${label}`);
+    for (const threads of [0, 2]) {
+      await assert.rejects(createWorkerSolver({ kernelSpot: { ...spot, ...change }, threads, createWorker: () => assert.fail('a worker was made') }), { code: 'SOLVER_SPEC_INVALID' }, `threads ${threads}: ${label}`);
+    }
+  }
+  for (const none of [null, undefined, 5, Object.assign(() => {}, spot)]) {
+    for (const [name, take] of Object.entries(entries)) assert.equal(codeOf(() => take(none)), 'SOLVER_SPEC_INVALID', `${name}: ${typeof none}`);
+  }
+  // The utility alone: the bound of a pot that is text is text.
+  assert.equal(codeOf(() => checkUtility({ ...spot, pot: '10' }, chipUtility({ ...spot, pot: '10' }))), 'SOLVER_SPEC_INVALID');
+  // Each of them is read once by whoever takes the spot (a second reading could be another one).
+  const solvers = { local: entries.local, 'threads 0': (kernelSpot) => createWorkerSolver({ kernelSpot, threads: 0 }) };
+  for (const [name, take] of Object.entries({ ...entries, ...solvers })) {
+    const reads = { pot: 0, stack: 0, board: 0, hands: 0 };
+    const counted = Object.defineProperties({ ...spot }, Object.fromEntries(Object.keys(reads).map((key) => [key, { get() { reads[key] += 1; return spot[key]; } }])));
+    await take(counted);
+    assert.deepEqual(reads, { pot: 1, stack: 1, board: 1, hands: 1 }, name);
+  }
+  // What is written into the spot once it was taken changes nothing, and the board is read by index.
+  const solved = (given, after = () => {}) => {
+    const local = createLocalSolver({ spot: given });
+    after(given);
+    for (let it = 0; it < 3; it += 1) local.solver.iterate();
+    return [local.solver.exploitability(), local.solver.gameValue(0), kernelBytes(local.pages()).regrets.toString('hex')];
+  };
+  const turn = prepareKernelSpot(ONE_EACH);
+  for (const base of [spot, turn]) {
+    const want = solved(base);
+    const fresh = () => ({ ...base, board: [...base.board], hands: base.hands.map(({ c1, c2, weight }) => ({ c1: c1.slice(), c2: c2.slice(), weight: weight.slice() })) });
+    for (const [label, change] of [
+      ['a board card gone', (given) => given.board.shift()],
+      ['another board card', (given) => { given.board[0] = given.deck[0]; }],
+      ['the hands emptied', (given) => given.hands.forEach((own) => { own.c1.fill(0); own.c2.fill(0); own.weight.fill(0); })],
+      ['other hands', (given) => { given.hands.length = 0; }],
+      ['their memory taken away', (given) => given.hands.forEach((own) => Object.values(own).forEach(({ buffer }) => structuredClone(buffer, { transfer: [buffer] })))],
+      ['other stakes', (given) => { given.pot = NaN; given.stack = NaN; }],
+    ]) assert.deepEqual(solved(fresh(), change), want, label);
+    const own = fresh();
+    own.board[Symbol.iterator] = function* four() { yield* base.board.slice(1); };
+    assert.deepEqual(solved(own), want, 'a board that iterates over fewer cards');
+  }
 });
 
 test('a river solve asks its transport nothing, and a best response below the strategy it answers is refused', () => {
@@ -627,15 +822,24 @@ test('a river solve asks its transport nothing, and a best response below the st
   // Exactly at the tolerance is still a rounding error. One pair of hands, so what the upper part says is what counts.
   const one = prepareKernelSpot(ONE_RIVER);
   const onePlan = planSplit(one);
-  const at = (utility, best) => createSplitSolver({ spot: one, plan: onePlan, utility, transport,
-    upper: { begin() {}, topDown() {}, bottomUp: (pl, mode) => (pl === 0 && mode === 1 ? best : 0) } });
-  assert.equal(at(chipUtility(one), 0).pairs, 1);
+  const at = (utility, who, best, value = 0) => createSplitSolver({ spot: one, plan: onePlan, utility, transport,
+    upper: { begin() {}, topDown() {}, bottomUp: (pl, mode) => (pl !== who ? 0 : mode === 1 ? best : value) } });
+  assert.equal(at(chipUtility(one), 0, 0).pairs, 1);
   const edge = -2.000000004e-9;
   assert.equal(edge / 2, -1e-9 * (1 + Math.abs(edge)), 'the two sides are the same number');
-  assert.ok(Object.is(at(chipUtility(one), edge).exploitability(), 0));
   const generalEdge = -1.0000000010000002e-9;
   assert.equal(generalEdge, -1e-9 * (1 + Math.abs(generalEdge)), 'the two sides are the same number');
-  assert.deepEqual(at(generalUtility(one, utilityTable(one, CHIP)), generalEdge).exploitability(), { gains: [0, 0] });
+  const table = generalUtility(one, utilityTable(one, CHIP));
+  const past = (x) => x * (1 + Number.EPSILON);
+  for (const who of [0, 1]) {
+    // Either player's number alone, then either term of a gain alone; the next number further out is refused.
+    assert.ok(Object.is(at(chipUtility(one), who, edge).exploitability(), 0), `player ${who}`);
+    assert.equal(codeOf(() => at(chipUtility(one), who, past(edge)).exploitability()), 'SOLVER_INTERNAL', `player ${who}`);
+    for (const terms of [(x) => [x, 0], (x) => [0, -x]]) {
+      assert.deepEqual(at(table, who, ...terms(generalEdge)).exploitability(), { gains: [0, 0] }, `player ${who}`);
+      assert.equal(codeOf(() => at(table, who, ...terms(past(generalEdge))).exploitability()), 'SOLVER_INTERNAL', `player ${who}`);
+    }
+  }
   assert.deepEqual(gainsOf([1, 2], [0.5, 1]), [0.5, 1]);
   assert.ok(Object.is(gainsOf([1, 1 - 1e-12], [0, 1])[1], 0));
   for (const [best, value] of [[[0, 1], [1, 0]], [[1, 0], [0, 1]], [[NaN, 1], [0, 0]], [[1, Infinity], [0, 0]], [[1, 1], [0, 1 + 1e-7]]]) {
@@ -663,6 +867,18 @@ test('breakWith marks the split solver broken from outside: the first error stay
   assert.equal(codeOf(() => solver.gameValue(1)), 'SOLVER_WORKER_FAILED');
   assert.equal(solver.iteration, 1);
   assert.equal(calls, ran, 'nothing ran after breakWith');
+  // What is given out is a copy: changing it changes no later refusal.
+  const given = [solver.broken];
+  try { solver.iterate(); } catch (error) { given.push(error); }
+  const failing = createSplitSolver({ spot: kernelSpot, plan, upper, transport: { sync: true, eval() { throw lost; } }, utility });
+  assert.equal(failing.broken, null);
+  try { failing.iterate(); } catch (error) { given.push(error); }
+  assert.equal(given.length, 3);
+  for (const error of given) { error.code = 'changed'; error.message = 'changed'; }
+  for (const broken of [solver, failing]) {
+    assert.deepEqual([broken.broken.code, broken.broken.message], ['SOLVER_WORKER_FAILED', 'a worker exited']);
+    assert.equal(codeOf(() => broken.iterate()), 'SOLVER_WORKER_FAILED');
+  }
 });
 
 test('threads 0: one operation at a time, a storage copy that later iterations do not touch, nothing after close', async () => {
@@ -871,8 +1087,20 @@ test('a general table is checked: its shape, finite values, at most UTILITY_LIMI
   }
   const chips = chipUtility(kernelSpot);
   assert.deepEqual(checkUtility(kernelSpot, chips), chips);
+  // Its six values at every node, the sign of a zero included (they are compared so): a table made outside this module.
+  for (const spot of [kernelSpot, prepareKernelSpot(SMALL_TURN)]) {
+    const tables = spot.templateSet.templates.map((T) => Float64Array.from(Array.from({ length: T.size }, (_, node) => {
+      const a = T.amount[node];
+      if (T.kind[node] !== NODE.FOLD) return [a, -a, 0, a, -a, 0];
+      return T.player[node] === 0 ? [-a, 0, 0, a, 0, 0] : [a, 0, 0, -a, 0, 0];
+    }).flat()));
+    assert.deepEqual(checkUtility(spot, { general: false, bound: spot.pot + 2 * spot.stack, tables }).tables, tables);
+    assert.deepEqual(chipUtility(spot).tables, tables);
+  }
   // Not a utility, a kind that is no boolean, and tables that are not one per template of six values a node.
-  for (const none of [null, undefined, 5, 'chips', {}]) assert.equal(codeOf(() => checkUtility(kernelSpot, none)), 'SOLVER_SPEC_INVALID');
+  const callable = (object) => Object.assign(() => {}, object);
+  for (const none of [null, undefined, 5, 'chips', {}, callable(chips), callable(compiled)]) assert.equal(codeOf(() => checkUtility(kernelSpot, none)), 'SOLVER_SPEC_INVALID');
+  for (const table of [callable(good), edit((rows) => { rows[0] = callable(rows[0]); })]) assert.equal(codeOf(() => generalUtility(kernelSpot, table)), 'SOLVER_SPEC_INVALID', 'a function');
   const [table] = compiled.tables;
   for (const change of [{ general: 1 }, { tables: { 0: table, length: 1 } }, { tables: [] }, { tables: [table, table] }, { tables: [null] },
     { tables: [table.slice(1)] }, { tables: [new Float64Array(table.length + 6)] }, { tables: [Float32Array.from(table)] }]) {
@@ -1061,19 +1289,20 @@ test('the lanes chosen are the lanes used: terminals swept in groups where they 
   const [T] = kernelSpot.templateSet.templates;
   const chips = chipUtility(kernelSpot);
   for (const [lanes, fold, showdown] of [[0, false, false], [null, false, true], [LANES, true, true]]) {
-    // What a traversal reads: utility values by index, a hand's card as null.
+    // What a traversal does in turn: a utility value it reads, by index; a card sum it starts (a fill), as null.
     const reads = [];
     const watched = (array, note) => new Proxy(array, { get(target, key) {
       if (typeof key === 'string' && /^[0-9]+$/.test(key)) reads.push(note(Number(key)));
       const value = Reflect.get(target, key);
       return typeof value === 'function' ? value.bind(target) : value;
     } });
-    const spot = { ...kernelSpot, hands: kernelSpot.hands.map((own) => ({ ...own, c1: watched(own.c1, () => null) })) };
-    const part = createPart({ spot, utility: { ...chips, tables: [watched(chips.tables[0], (index) => index)] }, lanes, role: 'upper' });
+    const part = createPart({ spot: kernelSpot, utility: { ...chips, tables: [watched(chips.tables[0], (index) => index)] }, lanes, role: 'upper' });
     reads.length = 0;
     part.begin(0);
-    part.bottomUp(0, 0, null);
-    // A fold alone reads the hands before its value; a group reads its values together.
+    const { fill } = Float64Array.prototype;
+    Float64Array.prototype.fill = function noted(...args) { reads.push(null); return fill.apply(this, args); }; // eslint-disable-line no-extend-native
+    try { part.bottomUp(0, 0, null); } finally { Float64Array.prototype.fill = fill; } // eslint-disable-line no-extend-native
+    // A fold alone starts a card sum before it reads its value; a group reads its values together.
     let run = [];
     let most = 0;
     for (const index of reads) {
@@ -1370,6 +1599,7 @@ test('the split solver runs one operation at a time: another asked for meanwhile
     const first = solver.iterate();
     // All asked for at once, while the first waits on its transport.
     const others = [solver.iterate(), solver.exploitability(), solver.gameValue(0)];
+    assert.equal(solver.broken, null, 'a solver at work is not a broken one');
     await Promise.all(others.map((other) => assert.rejects(other, { code: 'SOLVER_BUSY' })));
     assert.equal(await first, it);
     reference.solver.iterate();
@@ -1402,6 +1632,13 @@ test('a split has at most one holder per card, and none where the first street d
     const plan = planSplit(turn, { threads });
     assert.deepEqual([plan.split, plan.workers, plan.entries.length], [true, workers, workers], `threads ${threads}`);
     assert.ok(plan.entries.every((list) => list.length > 0), 'every worker has a card');
+    // Card k is worker k mod W's, in the deck's order, and entryAt finds it there.
+    plan.entries.forEach((list, holder) => list.forEach((entry, e) => {
+      assert.equal(entry.cardIndex % workers, holder);
+      assert.equal(plan.cards[entry.cardIndex], entry.card);
+      assert.deepEqual([...plan.entryAt.subarray(2 * (entry.slot * cards + entry.cardIndex)).subarray(0, 2)], [holder, e]);
+    }));
+    assert.ok(plan.entries.every((list) => list.every((entry, e) => e === 0 || list[e - 1].cardIndex <= entry.cardIndex)));
   }
   for (const threads of [0, 1]) assert.deepEqual([planSplit(turn, { threads }).split, planSplit(turn, { threads }).workers], [false, 0]);
   // Both players all in before the turn card's betting: runouts to deal, nothing to decide.

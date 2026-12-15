@@ -8,7 +8,7 @@
 //
 // Inside the kernel a utility is { general, bound, tables }: per template a Float64Array of 6 per node, player p's
 // values of node i at 6i + 3p (a fold uses the first of its three).
-import { NODE, entriesOf, plainTyped } from './kernel.js';
+import { NODE, entriesOf, isObject, plainTyped } from './kernel.js';
 
 const { FOLD, SHOWDOWN } = NODE;
 // No utility value may exceed this in magnitude: a finite value can still overflow the f32 storage (1e39 turns a
@@ -57,7 +57,7 @@ const pairOf = (value) => {
  */
 export function generalUtility(spot, table) {
   const { templates } = spot.templateSet;
-  if (!Array.isArray(table?.templates) || table.templates.length !== templates.length) {
+  if (!isObject(table) || !Array.isArray(table.templates) || table.templates.length !== templates.length) {
     throw coded('SOLVER_SPEC_INVALID', 'utility table');
   }
   const tables = templates.map((T, t) => {
@@ -70,7 +70,7 @@ export function generalUtility(spot, table) {
       if (kind !== FOLD && kind !== SHOWDOWN) continue;
       const entry = rows[row];
       row += 1;
-      const keys = Object.keys(entry ?? {}).sort().join(',');
+      const keys = isObject(entry) ? Object.keys(entry).sort().join(',') : '';
       if (kind === FOLD) {
         const u = keys === 'u' ? pairOf(entry.u) : null;
         if (!u) throw coded('SOLVER_SPEC_INVALID', 'utility of a fold');
@@ -99,27 +99,29 @@ export function generalUtility(spot, table) {
  * compiled, so every thread count takes the same tables): shape, the bound its kind has (chip EV: the pot and both
  * stacks; a general table: UTILITY_LIMIT; a bound of its own would let a value past every range check), and every
  * value within it. Chip EV is the spot's own table and no other: the batched terminals compute a win, a loss and a tie
- * from the pot, so other values would give one answer in lanes and another without. Returns a new utility of the
- * values read, each read once and all before any table is checked, so what was checked is what is solved.
+ * from the pot, so other values would give one answer in lanes and another without. Returns a new utility with tables
+ * of its own: each table is read once, all before any is checked, and copied, and the copy is what is checked and
+ * solved, whatever is written into the given one later.
  */
 export function checkUtility(spot, utility) {
   const { templates } = spot.templateSet;
   const bad = () => coded('SOLVER_SPEC_INVALID', 'utility');
-  if (!utility) throw bad();
+  if (!isObject(utility)) throw bad();
   const general = utility.general;
   const bound = utility.bound;
   const list = utility.tables;
   if (typeof general !== 'boolean' || !Array.isArray(list) || list.length !== templates.length) throw bad();
   const chips = general ? null : chipUtility(spot);
-  if (bound !== (general ? UTILITY_LIMIT : chips.bound) || !(bound > 0 && bound < Infinity)) throw bad();
-  const tables = entriesOf(list, templates.length);
-  templates.forEach((T, t) => {
-    const table = tables[t];
-    const typed = plainTyped(table, 'Float64Array');
+  if (typeof bound !== 'number' || bound !== (general ? UTILITY_LIMIT : chips.bound) || !(bound > 0 && bound < Infinity)) throw bad();
+  const held = entriesOf(list, templates.length);
+  const tables = templates.map((T, t) => {
+    const typed = plainTyped(held[t], 'Float64Array');
     if (!typed || typed.length !== 6 * T.size) throw bad();
-    for (let i = 0; i < typed.length; i += 1) {
+    const table = new Float64Array(held[t]);
+    for (let i = 0; i < table.length; i += 1) {
       if (!(Math.abs(table[i]) <= bound) || (chips && !Object.is(table[i], chips.tables[t][i]))) throw bad();
     }
+    return table;
   });
   return { general, bound, tables };
 }
