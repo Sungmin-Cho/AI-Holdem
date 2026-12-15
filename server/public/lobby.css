@@ -213,6 +213,11 @@ body.has-game .seat-management { order: 11; flex: none; max-width: none; max-hei
   .lobby-side .summary-card .setup-summary { gap: 0; }
   #setup-summary { font-size: var(--fs-14); }
 }
+/* On a screen this low (a phone on its side) the header and the summary would leave the settings
+   no room between them: the summary waits at the end of the form. */
+@media (max-width: 767px) and (max-height: 500px) {
+  .lobby-side .summary-card { position: static; }
+}
 
 /* Help and display settings (design §3.4, §10.4). */
 .help-menu { position: relative; }

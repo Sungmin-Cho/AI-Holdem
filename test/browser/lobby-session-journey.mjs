@@ -419,9 +419,12 @@ export async function runLobbyJourney(outDir) {
     assert.equal(app.manager.snapshot().state, "paused");
     await browser(["screenshot", path.join(outDir, "tournament-payouts-refused.png")]);
     // On a phone the summary stays at the bottom. At its tallest, with the refusal and the way
-    // back to the pause menu, it covers nothing at the end of the page.
-    await browser(["set", "viewport", "390", "844"]);
-    assert.deepEqual(JSON.parse(await evaluate("(()=>{window.scrollTo(0,document.documentElement.scrollHeight);const button=document.querySelector('#room-open'),box=button.getBoundingClientRect();return JSON.stringify({back:!document.querySelector('#back').hidden,refused:document.querySelector('#setup-summary').textContent.includes('상금 구조를 확인하세요'),reached:[box.top+2,box.bottom-2].every((y)=>button.contains(document.elementFromPoint(box.left+box.width/2,y)))});})()")), { back: true, refused: true, reached: true });
+    // back to the pause menu, the last setting can still be brought clear of it, also on a low screen.
+    const roomButton = async () => JSON.parse(await evaluate("(()=>{const button=document.querySelector('#room-open'),box=(button.scrollIntoView({block:'center'}),button.getBoundingClientRect());return JSON.stringify({back:!document.querySelector('#back').hidden,refused:document.querySelector('#setup-summary').textContent.includes('상금 구조를 확인하세요'),reached:[box.top+2,box.bottom-2].every((y)=>button.contains(document.elementFromPoint(box.left+box.width/2,y)))});})()"));
+    for (const [width, height] of [[360, 300], [390, 844]]) {
+      await browser(["set", "viewport", String(width), String(height)]);
+      assert.deepEqual(await roomButton(), { back: true, refused: true, reached: true }, `${width}x${height}`);
+    }
     await browser(["screenshot", path.join(outDir, "tournament-refused-phone.png")]);
     await browser(["select", "[name=payouts]", "mtt-ft-9"]);
     await wait(() => evaluate("/ · BB 앤티 50% · 상금 파이널 테이블 9자리/.test(document.querySelector('#setup-summary').textContent)"));
