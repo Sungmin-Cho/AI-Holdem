@@ -40,8 +40,9 @@ export function chipUtility(spot) {
   return { general: false, bound: spot.pot + 2 * spot.stack, tables };
 }
 
-const pair = (value) => Array.isArray(value) && value.length === 2
-  && value.every((x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= UTILITY_LIMIT);
+// Both values by index: a pair with a hole keeps its length, and every() would skip the hole.
+const valueOk = (x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= UTILITY_LIMIT;
+const pair = (value) => Array.isArray(value) && value.length === 2 && valueOk(value[0]) && valueOk(value[1]);
 
 /**
  * A general utility from a table: `templates[t]` lists the terminals of template t in preorder, a fold as

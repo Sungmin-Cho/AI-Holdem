@@ -49,17 +49,22 @@ const spotForWorker = (spot) => ({ street: spot.street, pot: spot.pot, stack: sp
 
 const lanesOf = (part, role) => ({ role, forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown });
 
-/** SOLVER_WORKER_FAILED unless `pages` holds Float32Array pages of exactly `cells` lengths, finite, none sharing a buffer. */
+/**
+ * SOLVER_WORKER_FAILED unless `pages` holds Float32Array pages of exactly `cells` lengths, finite, each on an
+ * ArrayBuffer of its own (shared memory could still be written by another thread). Every index is looked at: a list
+ * with a hole keeps its length.
+ */
 function checkPages(pages, cells, buffers = new Set()) {
   const bad = () => coded('SOLVER_WORKER_FAILED', 'the storage a worker sent is malformed');
   if (!pages || !Array.isArray(pages.regrets) || !Array.isArray(pages.sums)
     || pages.regrets.length !== cells.length || pages.sums.length !== cells.length) throw bad();
   for (const list of [pages.regrets, pages.sums]) {
-    list.forEach((page, k) => {
-      if (!(page instanceof Float32Array) || page.length !== cells[k] || buffers.has(page.buffer)) throw bad();
+    for (let k = 0; k < cells.length; k += 1) {
+      const page = list[k];
+      if (!(page instanceof Float32Array) || page.length !== cells[k] || !(page.buffer instanceof ArrayBuffer) || buffers.has(page.buffer)) throw bad();
       buffers.add(page.buffer);
       for (let i = 0; i < page.length; i += 1) if (!Number.isFinite(page[i])) throw bad();
-    });
+    }
   }
   return { regrets: pages.regrets, sums: pages.sums };
 }
@@ -165,23 +170,34 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   const refusal = () => coded(failure.code, failure.message);
 
   // ------------------------------------------------------------ failure and the end of the workers
+  function askToEnd(record) {
+    try { record.worker.postMessage({ protocol: PROTOCOL, seq: 0, type: 'close' }); } catch { /* it may be gone already */ }
+    try {
+      Promise.resolve(record.worker.terminate()).then(() => record.ended(), () => { /* not confirmed */ });
+    } catch { /* not confirmed */ }
+  }
+
+  // Asks every owned worker to end and waits for their ends, at most terminateMs. A worker that becomes owned while
+  // this runs (its constructor returned during a cancellation) is asked in the same run.
   function endAll() {
     closing = true;
     if (terminating) return terminating;
-    const list = [...owned];
     const run = (async () => {
-      for (const record of list) {
-        if (record.exited) continue;
-        try { record.worker.postMessage({ protocol: PROTOCOL, seq: 0, type: 'close' }); } catch { /* it may be gone already */ }
-        try {
-          Promise.resolve(record.worker.terminate()).then(() => record.ended(), () => { /* not confirmed */ });
-        } catch { /* not confirmed */ }
-      }
       let timer = null;
       const bound = new Promise((resolve) => { timer = setTimeout(resolve, terminateMs); });
-      await Promise.race([Promise.all(list.map((record) => record.end)), bound]);
+      const asked = new Set();
+      for (;;) {
+        const fresh = [...owned].filter((record) => !asked.has(record));
+        if (fresh.length === 0) break;
+        for (const record of fresh) {
+          asked.add(record);
+          if (!record.exited) askToEnd(record);
+        }
+        // Past the bound this returns at once: what is still running stays owned.
+        await Promise.race([Promise.all(fresh.map((record) => record.end)), bound]);
+      }
       clearTimeout(timer);
-      for (const record of list) if (record.exited) owned.delete(record);
+      for (const record of [...owned]) if (record.exited) owned.delete(record);
       return { confirmed: owned.size === 0 };
     })();
     terminating = run;
@@ -271,18 +287,22 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       lanesSeen.push(lanesOf(upper, 'upper'));
     }
     const roles = shards ? plan.entries.map(() => 'shard') : ['whole'];
-    roles.forEach((role, index) => startWorker(role, index));
+    // A cancellation (even one inside a worker's constructor) stops the start: no further worker is made.
+    for (let index = 0; index < roles.length && !failure; index += 1) startWorker(roles[index], index);
     const shared = spotForWorker(spot);
     const answers = await Promise.all(records.map((record, h) => request(record, 'init', 'ready',
       shards ? { spot: shared, utility: internal, entries: plan.entries[h], lanes } : { spot: shared, utility: internal, lanes })));
     answers.forEach((answer, h) => {
       if (answer.bytes !== expected[h] || answer.cells !== expected[h] / 8) throw coded('SOLVER_INTERNAL', 'a worker holds other storage than the estimate');
       const reported = Array.isArray(answer.lanes) ? answer.lanes : [];
-      if (reported.length !== (shards ? 1 : 2) || reported.some((entry) => !entry || entry.forced !== lanes)) {
-        throw coded('SOLVER_WORKER_FAILED', 'a worker did not take the lanes it was given');
-      }
       const names = shards ? ['shard'] : ['upper', 'shard'];
-      reported.forEach((entry, k) => lanesSeen.push({ role: names[k], worker: h, forced: entry.forced, blocks: entry.blocks, fold: entry.fold, showdown: entry.showdown }));
+      // By index: a report with a hole keeps its length.
+      if (reported.length !== names.length) throw coded('SOLVER_WORKER_FAILED', 'a worker did not take the lanes it was given');
+      for (let k = 0; k < names.length; k += 1) {
+        const entry = reported[k];
+        if (!entry || entry.forced !== lanes) throw coded('SOLVER_WORKER_FAILED', 'a worker did not take the lanes it was given');
+        lanesSeen.push({ role: names[k], worker: h, forced: entry.forced, blocks: entry.blocks, fold: entry.fold, showdown: entry.showdown });
+      }
     });
     if (shards) {
       const spares = records.map(() => [null, null]);
@@ -296,7 +316,9 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
             const body = spare ? { previous, pl, mode, reach, spare } : { previous, pl, mode, reach };
             return request(record, 'eval', 'outs', body, spare ? [spare.buffer] : []).then((answer) => {
               const buffer = answer.buffer;
-              if (!(buffer instanceof Float64Array) || buffer.length !== plan.entries[h].length * size[pl]) throw coded('SOLVER_WORKER_FAILED', 'child vectors of the wrong shape');
+              if (!(buffer instanceof Float64Array) || buffer.length !== plan.entries[h].length * size[pl] || !(buffer.buffer instanceof ArrayBuffer)) {
+                throw coded('SOLVER_WORKER_FAILED', 'child vectors of the wrong shape');
+              }
               // Before anything is summed or updated: a finite value can still be out of any traversal's range.
               for (let i = 0; i < buffer.length; i += 1) if (!(Math.abs(buffer[i]) <= limit[pl])) throw coded('SOLVER_WORKER_FAILED', 'a child value is out of range');
               return buffer;
@@ -368,8 +390,11 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
           return answer.gap;
         }
         const gains = answer.gains;
-        if (!Array.isArray(gains) || gains.length !== 2 || answer.gap !== undefined
-          || gains.some((gain) => typeof gain !== 'number' || !Number.isFinite(gain) || gain < 0)) throw coded('SOLVER_WORKER_FAILED', 'not two gains');
+        // Both by index: a list with a hole keeps its length.
+        const gainOk = (gain) => typeof gain === 'number' && Number.isFinite(gain) && gain >= 0;
+        if (!Array.isArray(gains) || gains.length !== 2 || answer.gap !== undefined || !gainOk(gains[0]) || !gainOk(gains[1])) {
+          throw coded('SOLVER_WORKER_FAILED', 'not two gains');
+        }
         return { gains: [gains[0], gains[1]] };
       });
     },

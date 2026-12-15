@@ -367,7 +367,14 @@ export function decisionCells(spot) {
  * from the decision nodes of `tree` (a cfr.js solver's tree: createSolver gives every decision node its own
  * `regret` and `sum`). Refused with SOLVER_INTERNAL, before anything is solved, unless the tree matches the spot
  * (bindTree) and every array is a Float32Array of exactly the node's cells, on an ArrayBuffer of its own: two
- * decisions on one buffer would pass every length check and still write into each other.
+ * decisions on one buffer would pass every length check and still write into each other, and a SharedArrayBuffer
+ * can share its bytes with another buffer object (a structured clone of it), which no identity check sees.
+ *
+ * Once every array has passed, each node's `regret` and `sum` are fixed in place (data properties, not writable, not
+ * configurable): an array put there later would be read by the tree's queries and never written by the kernel, so
+ * assigning or redefining either one throws instead (this module and cfr.js are strict). Their cells are written as
+ * before, and cfr.js assigns them only in createSolver, which has run by then. A property that cannot be fixed (an
+ * accessor that cannot be redefined) refuses the binding; the nodes fixed before it stay fixed.
  */
 export function bindStorage(spot, tree) {
   const nodes = bindTree(spot, tree);
@@ -377,7 +384,8 @@ export function bindStorage(spot, tree) {
   const sum = new Array(nodes.length);
   nodes.forEach((node, k) => {
     for (const array of [node.regret, node.sum]) {
-      if (!(array instanceof Float32Array) || array.length !== cells[k] || buffers.has(array.buffer)) {
+      if (!(array instanceof Float32Array) || array.length !== cells[k] || !(array.buffer instanceof ArrayBuffer)
+        || buffers.has(array.buffer)) {
         throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
       }
       buffers.add(array.buffer);
@@ -385,14 +393,15 @@ export function bindStorage(spot, tree) {
     regret[k] = node.regret;
     sum[k] = node.sum;
   });
-  return { nodes, regret, sum };
-}
-
-/** SOLVER_INTERNAL unless every node still holds the arrays the binding took from it. */
-export function verifyStorage(binding) {
-  binding.nodes.forEach((node, k) => {
-    if (node.regret !== binding.regret[k] || node.sum !== binding.sum[k]) throw coded('SOLVER_INTERNAL', 'the storage of the tree has changed');
+  nodes.forEach((node, k) => {
+    try {
+      Object.defineProperty(node, 'regret', { value: regret[k], writable: false, configurable: false, enumerable: true });
+      Object.defineProperty(node, 'sum', { value: sum[k], writable: false, configurable: false, enumerable: true });
+    } catch (error) {
+      throw coded('SOLVER_INTERNAL', `the storage of the tree cannot be fixed in place: ${error?.message ?? error}`);
+    }
   });
+  return { nodes, regret, sum };
 }
 
 /**

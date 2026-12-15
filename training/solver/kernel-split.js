@@ -101,9 +101,15 @@ function runSync(steps, transport) {
   return step.value;
 }
 
-async function runAsync(steps, transport) {
+// `stop()` throws once the solver is broken: checked after every wait, a failure that lands while a traversal waits
+// (a close over the last answer) ends it there, before the upper part or the iteration count is touched again.
+async function runAsync(steps, transport, stop) {
   let step = steps.next();
-  while (!step.done) step = steps.next(await transport.eval(step.value));
+  while (!step.done) {
+    const answer = await transport.eval(step.value);
+    stop();
+    step = steps.next(answer);
+  }
   return step.value;
 }
 
@@ -132,13 +138,15 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
   function checkOuts(outs, pl) {
     if (!Array.isArray(outs) || outs.length !== counts.length) throw coded('SOLVER_INTERNAL', 'child vectors');
     const n = size[pl];
-    outs.forEach((out, h) => {
+    // By index: a list with a hole keeps its length.
+    for (let h = 0; h < counts.length; h += 1) {
+      const out = outs[h];
       if (!(out instanceof Float64Array) || out.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
       for (let i = 0; i < out.length; i += 1) {
         const v = out[i];
         if (!(Math.abs(v) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a child value is out of range');
       }
-    });
+    }
   }
 
   function* traversal(pl, mode, previous) {
@@ -179,11 +187,17 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
     return { gains };
   }
 
+  // The first failure stays (breakWith may have come first). An allocation that fails inside a traversal (a
+  // RangeError) is SOLVER_TOO_LARGE, as everywhere in the kernel.
   const fail = (error) => {
-    broken = error && error.code ? error : coded('SOLVER_INTERNAL', String(error?.message ?? error));
+    if (!broken) {
+      broken = error && error.code ? error
+        : coded(error instanceof RangeError ? 'SOLVER_TOO_LARGE' : 'SOLVER_INTERNAL', String(error?.message ?? error));
+    }
     throw broken;
   };
   const guard = () => { if (broken) throw coded(broken.code, broken.message); };
+  const stop = () => { if (broken) throw broken; };
   function run(steps, done) {
     guard();
     if (transport.sync) {
@@ -191,7 +205,8 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
       try { result = runSync(steps, transport); } catch (error) { fail(error); }
       return done(result);
     }
-    return runAsync(steps, transport).then(done, fail);
+    // Checked once more just before the result is taken: nothing is committed by a broken solver.
+    return runAsync(steps, transport, stop).then((result) => { stop(); return done(result); }).catch(fail);
   }
 
   return {
@@ -250,8 +265,14 @@ export function createLocalSolver({ spot, utility = null, lanes = null, binding 
     plan,
     upper,
     shard: transport.shard,
-    /** Canonical pages (the arrays themselves), or null with shared storage. */
-    pages() { return binding ? null : canonicalPages(plan, upper.pages(), [transport.shard.pages()]); },
+    /**
+     * Canonical pages (the arrays themselves), or null with shared storage. Refused with the failure's code once the
+     * solver is broken: a failed iteration may have updated part of the storage.
+     */
+    pages() {
+      if (solver.broken) throw coded(solver.broken.code, solver.broken.message);
+      return binding ? null : canonicalPages(plan, upper.pages(), [transport.shard.pages()]);
+    },
     lanes: transport.shard.lanes,
   };
 }
