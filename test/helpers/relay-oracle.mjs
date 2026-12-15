@@ -30,7 +30,7 @@ export function createRelayOracle({ token, label = 'relay-oracle' }) {
   const flag = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL('./relay-oracle-worker.mjs', import.meta.url), {
-    workerData: { port: port2, flag, root, token, parkedWaitMs: PARKED_WAIT_MS, recordWaitMs: RECORD_WAIT_MS },
+    workerData: { relayOracle: true, port: port2, flag, root, token, parkedWaitMs: PARKED_WAIT_MS, recordWaitMs: RECORD_WAIT_MS },
     transferList: [port2],
   });
   worker.unref();

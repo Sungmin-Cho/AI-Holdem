@@ -6,13 +6,16 @@
 // recording what each op it applies produces, then the asked read.
 import fs from 'node:fs';
 import path from 'node:path';
-import { workerData } from 'node:worker_threads';
+import { isMainThread, workerData } from 'node:worker_threads';
 import { startServer } from '../../server/server.js';
 import { gameEpochOf } from '../../publish-contract.js';
 import { createSessionControl } from '../../tools/session-control.js';
 
-const { port, flag, root, token, parkedWaitMs, recordWaitMs } = workerData;
-const epoch = gameEpochOf(token);
+// `node --test` with no file list runs every file under test/, this one too: run that way, outside the
+// oracle's worker, it patches nothing and does nothing.
+const inOracle = !isMainThread && workerData?.relayOracle === true;
+const { port, flag, root, token, parkedWaitMs, recordWaitMs } = inOracle ? workerData : {};
+const epoch = inOracle ? gameEpochOf(token) : null;
 const CONTROL_FILE = '.session-control.json';
 
 // The relay's timers that the recording controls: each stream's 15 s heartbeat never fires on its own (its
@@ -20,22 +23,24 @@ const CONTROL_FILE = '.session-control.json';
 // timer, whose length no other timer of the relay has.
 const realSetInterval = globalThis.setInterval, realSetTimeout = globalThis.setTimeout;
 let lastHeartbeat = null, parkedRegistered = null;
-globalThis.setInterval = function (fn, ms, ...rest) {
-  if (ms === 15000) { lastHeartbeat = fn; const id = realSetInterval.call(this, fn, 2 ** 31 - 1, ...rest); id.unref?.(); return id; }
-  return realSetInterval.call(this, fn, ms, ...rest);
-};
-globalThis.setTimeout = function (fn, ms, ...rest) {
-  const id = realSetTimeout.call(this, fn, ms, ...rest);
-  if (ms === parkedWaitMs && parkedRegistered) { const done = parkedRegistered; parkedRegistered = null; done(); }
-  return id;
-};
+if (inOracle) {
+  globalThis.setInterval = function (fn, ms, ...rest) {
+    if (ms === 15000) { lastHeartbeat = fn; const id = realSetInterval.call(this, fn, 2 ** 31 - 1, ...rest); id.unref?.(); return id; }
+    return realSetInterval.call(this, fn, ms, ...rest);
+  };
+  globalThis.setTimeout = function (fn, ms, ...rest) {
+    const id = realSetTimeout.call(this, fn, ms, ...rest);
+    if (ms === parkedWaitMs && parkedRegistered) { const done = parkedRegistered; parkedRegistered = null; done(); }
+    return id;
+  };
+}
 const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
 // The relay's flushes to disk (fs.fsyncSync, server/action-receipts.js and tools/app-files.js) are skipped in
 // this thread: every byte the relay writes to its files, and every answer and record it gives, is the same
 // with or without them, and the recordings are of those bytes, not of what a crash leaves on disk (the
 // relay's own tests keep the flush). A flush costs milliseconds per write, and the relay writes on every
 // publication, action, wait and gate change.
-fs.fsyncSync = () => {};
+if (inOracle) fs.fsyncSync = () => {};
 // Wakes a recording waiting for a stream's records (waitFor) when one arrives.
 const wakers = new Set();
 const wake = () => { for (const waker of [...wakers]) waker(); };
@@ -241,14 +246,16 @@ async function handle({ ops, read: request }) {
   return { outputs, answer: request ? await timed(`read:${request.type}`, () => read(request)) : null, replayed: !shared };
 }
 
-port.on('message', async (message) => {
-  let reply;
-  try {
-    reply = message.type === 'close' ? { result: await closeLive() ?? null } : { result: await handle(message) };
-  } catch (error) { reply = { error: String(error?.stack ?? error) }; }
-  port.postMessage(reply);
-  Atomics.store(flag, 0, 1);
+if (inOracle) {
+  port.on('message', async (message) => {
+    let reply;
+    try {
+      reply = message.type === 'close' ? { result: await closeLive() ?? null } : { result: await handle(message) };
+    } catch (error) { reply = { error: String(error?.stack ?? error) }; }
+    port.postMessage(reply);
+    Atomics.store(flag, 0, 1);
+    Atomics.notify(flag, 0);
+  });
+  Atomics.store(flag, 0, 2);
   Atomics.notify(flag, 0);
-});
-Atomics.store(flag, 0, 2);
-Atomics.notify(flag, 0);
+}
