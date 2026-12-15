@@ -4,6 +4,9 @@
 // then lets go and exits 0 on its own. Its own stopwatch, started before `held`, bounds its life should `go()` never
 // come: past `gateMs` it lets go and exits 3 — a bound on the holder, not something a test asserts about time.
 // `goFile` must be outside the directory under test (it is how the test tells the holder to start counting).
+// With `directory: true` it holds a directory instead, opened for listing without sharing anything (as a backup tool
+// might): Node's listing of it then fails EBUSY, while its metadata and its ACL still read. .NET Framework has no way to
+// open a directory, so the holder declares CreateFileW (FILE_LIST_DIRECTORY, no sharing, FILE_FLAG_BACKUP_SEMANTICS).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,11 +19,19 @@ export function within(promise, ms, what) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000 }) {
+const DIRECTORY_OPEN = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; "
+  + 'public static class HeldDirectory { [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] '
+  + "public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); }'; ";
+
+export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000, directory = false }) {
   if (process.platform !== 'win32') throw new Error('holdWithoutSharing needs Windows');
   if (!goFile) throw new TypeError('goFile is required');
   const quoted = (name) => name.replace(/'/g, "''");
-  const script = `try { $f = [System.IO.File]::Open('${quoted(file)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `
+  const open = directory
+    ? `${DIRECTORY_OPEN}$f = [HeldDirectory]::CreateFileW('${quoted(file)}', 1, 0, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero); `
+      + 'if ($f.IsInvalid) { [Console]::Error.WriteLine([Runtime.InteropServices.Marshal]::GetLastWin32Error()); exit 2 }; '
+    : `try { $f = [System.IO.File]::Open('${quoted(file)}', 'Open', 'Read', 'None') } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 2 }; `;
+  const script = open
     + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
     + `while (-not (Test-Path -LiteralPath '${quoted(goFile)}')) { if ($gate.ElapsedMilliseconds -ge ${gateMs}) { $f.Close(); exit 3 }; Start-Sleep -Milliseconds 20 }; `
     + `Start-Sleep -Milliseconds ${holdMs}; $f.Close(); [Console]::Out.WriteLine('closed')`;
