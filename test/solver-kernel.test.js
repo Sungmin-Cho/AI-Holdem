@@ -1220,8 +1220,27 @@ test('a hand that never reached a decision answers with its regrets there, as in
     const cells = binding.regret[k].length;
     for (let i = 0; i < cells; i += 1) { binding.regret[k][i] = next() - 0.6; binding.sum[k][i] = next() < 0.8 ? 0 : next(); }
   }
-  assert.ok(Object.is(solver.exploitability(), view.exploitability()));
-  for (const p of [0, 1]) assert.ok(Object.is(solver.gameValue(p), view.gameValue(p)), `game value ${p}`);
+  const gap = view.exploitability();
+  const values = [0, 1].map((p) => view.gameValue(p));
+  assert.ok(Object.is(solver.exploitability(), gap));
+  for (const p of [0, 1]) assert.ok(Object.is(solver.gameValue(p), values[p]), `game value ${p}`);
+  // The same cells in pages, where the cells of the next decision follow: each decision reads its own only.
+  for (const lanes of [null, 0]) {
+    const paged = createLocalSolver({ spot: kernelSpot, lanes });
+    const pages = paged.pages();
+    for (const [arrays, lists] of [[binding.regret, pages.regrets], [binding.sum, pages.sums]]) {
+      let page = 0;
+      let at = 0;
+      for (const array of arrays) {
+        if (at === lists[page].length) { page += 1; at = 0; }
+        lists[page].set(array, at);
+        at += array.length;
+      }
+      assert.deepEqual([page, at], [lists.length - 1, lists.at(-1).length], 'every cell is written');
+    }
+    assert.ok(Object.is(paged.solver.exploitability(), gap), `pages, lanes ${lanes}`);
+    for (const p of [0, 1]) assert.ok(Object.is(paged.solver.gameValue(p), values[p]), `pages, lanes ${lanes}: game value ${p}`);
+  }
 });
 
 test('every terminal carries what each player has in, as the betting to it says', () => {
