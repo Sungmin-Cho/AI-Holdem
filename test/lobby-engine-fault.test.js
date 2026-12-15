@@ -3804,6 +3804,12 @@ test('#397: an oracle call that runs out of time ends the oracle, and no later c
   assert.throws(() => oracle.read(oracle.root, { type: 'snapshot' }), /a recording took over 0 ms/);
   for (const type of ['status', 'snapshot']) assert.throws(() => oracle.read(oracle.root, { type }), /the recording oracle is broken: .*took over 0 ms/);
 });
+// The file's cases share one oracle (relayOracle() above): one whose worker does not start is kept, broken,
+// so each case fails at once instead of waiting for a new worker.
+test('#397: an oracle whose worker does not start is made once, and every call of it fails at once', POLL, () => {
+  const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault start', startTimeoutMs: 0 });
+  for (const type of ['snapshot', 'status']) assert.throws(() => oracle.read(oracle.root, { type }), /the recording oracle is broken: the recording worker did not start in 0 ms/);
+});
 
 // #397: the relay writes the 'hint-clear' of an action it accepts to the host's stream before it answers
 // the action (server/server.js handleAction, clearHintClients at :1694). The answer and the stream are two

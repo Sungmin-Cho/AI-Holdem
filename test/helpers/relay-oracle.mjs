@@ -25,7 +25,7 @@ const CALL_TIMEOUT_MS = 120000;
 
 const keyOf = (value) => JSON.stringify(value);
 
-export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS }) {
+export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS, startTimeoutMs = CALL_TIMEOUT_MS }) {
   const root = createOwnedTempDir('relay-oracle');
   const flag = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
@@ -50,20 +50,19 @@ export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs
     },
   };
   registerOwnedServer(handle, label);
-  if (Atomics.wait(flag, 0, 0, CALL_TIMEOUT_MS) === 'timed-out' || Atomics.load(flag, 0) !== 2) {
-    throw new Error(`${label}: the recording worker did not start${workerError ? `: ${workerError.message}` : ''}`);
-  }
   // A call the worker did not answer in time (or answered with nothing) leaves its request outstanding: a
   // late answer would wake the next call and be taken for its own. So the first such failure ends the
-  // oracle: the worker is stopped and every later call fails at once.
+  // oracle: the worker is stopped and every later call fails at once. So does a worker that does not start:
+  // the file's cases share one oracle, and each must fail at once, not wait for a worker of its own.
   let broken = null;
-  const fail = (message) => {
-    broken = message;
-    void worker.terminate().catch(() => {});
-    throw new Error(message);
-  };
+  const end = (message) => { broken = message; void worker.terminate().catch(() => {}); };
+  const fail = (message) => { end(message); throw new Error(message); };
+  if (Atomics.wait(flag, 0, 0, startTimeoutMs) === 'timed-out' || Atomics.load(flag, 0) !== 2) {
+    end(`the recording worker did not start in ${startTimeoutMs} ms`);
+  }
   const call = (message) => {
-    if (broken) throw new Error(`${label}: the recording oracle is broken: ${broken}`);
+    // The worker's own error arrives once this thread is back in its event loop: a later call names it.
+    if (broken) throw new Error(`${label}: the recording oracle is broken: ${broken}${workerError ? ` (${workerError.message})` : ''}`);
     if (workerError) throw new Error(`${label}: the recording worker failed: ${workerError.message}`);
     Atomics.store(flag, 0, 0);
     port1.postMessage(message);
