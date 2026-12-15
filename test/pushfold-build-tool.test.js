@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { addTwoWay, checkAgainstPinned, checkBuild, computePayload, main, twoWayPayload, twoWayTotals } from '../tools/build-allin-tables.js';
 import { solverCacheDir } from '../tools/solver-cache-dir.js';
 import { canonicalBoards, sampleCell, sweepBoards } from '../training/pushfold/allin-build.js';
@@ -262,7 +263,7 @@ test('the default check builds with the real part builder', async (t) => {
 });
 
 test('the real check runs through the command and reports the pinned digest', async (t) => {
-  t.mock.method(fs, 'renameSync', () => { throw new Error('the check built a real shard'); });
+  t.mock.method(Worker.prototype, 'postMessage', () => { throw new Error('the check started real work'); });
   const dir = createOwnedTempDir('pushfold-pins');
   const zero = encodeAllin3(new Float64Array(TRIPLE_CELLS * 13), { samples: 10000 });
   fs.writeFileSync(path.join(dir, 'allin3-v1.sha256'), `${sha256Hex(zero)}  allin3-v1.bin\n`);

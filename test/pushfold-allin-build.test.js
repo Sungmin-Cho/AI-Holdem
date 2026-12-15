@@ -142,6 +142,18 @@ test('a release cell has pinned bytes', () => {
   assert.equal(counts[12], 37);
 });
 
+test('a release cell of three different classes has pinned bytes, so the order of the cell index matters', () => {
+  // AA, AKs, KK in class order (0, 1, 25); the bytes were recomputed outside this code in design review.
+  const counts = sampleCell(0, 1, 25);
+  assert.equal(counts.reduce((sum, n) => sum + n, 0), RELEASE.samples);
+  const stored = new Uint8Array(24);
+  const view = new DataView(stored.buffer);
+  for (let o = 0; o < 12; o += 1) view.setUint16(o * 2, counts[o], true);
+  assert.equal(hex(stored), '26004800000005008303051b0f000e00c0030300c5035f00');
+  assert.equal(counts[12], 17);
+  assert.notDeepEqual([...sampleCell(0, 25, 1)], [...counts]); // another asking order is another cell
+});
+
 test('a clash redraws all three hands, not only the one that clashed', () => {
   const [a, b, c] = ['AQs', 'KJs', 'QJs'].map(cls);
   const next = xoshiro128(cellState(RELEASE.baseSeed, a, b, c));
