@@ -66,8 +66,9 @@ async function computePayload(table, start, end, workers) {
   let next = 0;
   let done = 0;
   let reported = Date.now();
-  const threads = Array.from({ length: Math.min(workers, chunks.length) }, () => new Worker(SELF, { workerData: { allin: true, table, ...shared } }));
+  const threads = [];
   try {
+    for (let n = 0; n < Math.min(workers, chunks.length); n += 1) threads.push(new Worker(SELF, { workerData: { allin: true, table, ...shared } }));
     await Promise.all(threads.map((thread) => new Promise((resolve, reject) => {
       const give = () => {
         if (next >= chunks.length) return resolve();
@@ -134,15 +135,26 @@ function mergedBytes({ table, parts, dir }) {
   return mergeShards(shards, { table, parts });
 }
 
-function pinnedSha(table) {
-  return fs.readFileSync(path.join(DATA, `allin${table}-v1.sha256`), 'utf8').split(/\s+/)[0];
+/** Throws unless `bytes` is the pinned table (and, for two ways, the committed file). Returns its SHA-256. */
+export function checkAgainstPinned(table, bytes, dataDir = DATA) {
+  const sha256 = sha256Hex(bytes);
+  const pinned = fs.readFileSync(path.join(dataDir, `allin${table}-v1.sha256`), 'utf8').split(/\s+/)[0];
+  if (sha256 !== pinned) throw new Error(`table ${table}: this build has SHA-256 ${sha256}, not the pinned ${pinned}`);
+  if (table === 2 && !fs.readFileSync(path.join(dataDir, 'allin2-v1.bin')).equals(bytes)) throw new Error('table 2: the committed file differs from the build');
+  return sha256;
 }
 
-/** Throws unless `bytes` is the pinned table. Returns its SHA-256. */
-export function checkAgainstPinned(table, bytes) {
-  const sha256 = sha256Hex(bytes);
-  if (sha256 !== pinnedSha(table)) throw new Error(`table ${table}: this build has SHA-256 ${sha256}, not the pinned ${pinnedSha(table)}`);
-  return sha256;
+const CHECK_PARTS = Object.freeze({ 2: 3, 3: 5 }); // not the split a release is made with, so a check is a second witness
+
+/** Builds the table from nothing in a temporary folder and compares it with what is pinned. */
+export async function checkBuild({ table, parts = CHECK_PARTS[table], workers, dataDir = DATA, build = buildPart }) {
+  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'allin-check-'));
+  try {
+    for (let k = 1; k <= parts; k += 1) await build({ table, k, parts, dir: fresh, workers });
+    return checkAgainstPinned(table, mergedBytes({ table, parts, dir: fresh }), dataDir);
+  } finally {
+    fs.rmSync(fresh, { recursive: true, force: true });
+  }
 }
 
 // ---- the command ---------------------------------------------------------
@@ -179,7 +191,7 @@ function parseArgs(argv) {
   if ([options.k !== undefined, options.merge === true, options.check === true].filter(Boolean).length !== 1) {
     throw usage('give one of --part k/n, --merge or --check');
   }
-  if (!options.parts) throw usage('--merge and --check need --parts n');
+  if (!options.parts && !options.check) throw usage('--merge needs --parts n');
   return options;
 }
 
@@ -199,13 +211,7 @@ export async function main(argv) {
     print({ table, parts, bytes: bytes.length, sha256: sha256Hex(bytes), out });
     return;
   }
-  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'allin-check-'));
-  try {
-    for (let k = 1; k <= parts; k += 1) print(await buildPart({ table, k, parts, dir: fresh, workers }));
-    print({ table, check: true, sha256: checkAgainstPinned(table, mergedBytes({ table, parts, dir: fresh })) });
-  } finally {
-    fs.rmSync(fresh, { recursive: true, force: true });
-  }
+  print({ table, check: true, sha256: await checkBuild({ table, parts, workers }) });
 }
 
 if (!isMainThread) {

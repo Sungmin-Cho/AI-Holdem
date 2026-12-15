@@ -2,9 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import {
   BOARDS_PER_MATCHUP, CANONICAL_BOARDS, PAIR_CELLS, RELEASE, TRIPLE_CELLS, WEAK_ORDERINGS,
-  decodeShard, encodeAllin2, encodeAllin3, encodeShard, mergeShards, orderingIndex, pairIndex,
+  checkShard, decodeShard, encodeAllin2, encodeAllin3, encodeShard, mergeShards, orderingIndex, packCounts, pairIndex,
   partRange, tripleAt, tripleIndex,
 } from '../training/pushfold/allin-format.js';
 import {
@@ -233,13 +234,17 @@ test('file serialisation: little-endian header and records, release sample count
   const counts = new Float64Array(TRIPLE_CELLS * 13);
   counts[0] = 0x0102;
   counts[11] = 3;
+  counts[12] = RELEASE.samples - 0x0102 - 3; // the implicit thirteenth count
   const three = encodeAllin3(counts, { samples: RELEASE.samples });
   assert.equal(three.length, 32 + TRIPLE_CELLS * 24);
   assert.equal(hex(three.subarray(0, 32)), '41495133' + '0100' + '1800' + '757e0c00' + '10270000' + '01000000' + '88130000' + '0000000000000000');
   assert.equal(hex(three.subarray(32, 36)), '02010000');
   assert.throws(() => encodeAllin3(counts, { samples: 200000 }), /release sample count/);
-  counts[1] = 65536;
-  assert.throws(() => encodeAllin3(counts, { samples: RELEASE.samples }), /u16/);
+  assert.throws(() => packCounts(Float64Array.from({ length: 13 }, (_, o) => (o === 1 ? 65536 : 0))), /u16/);
+  assert.throws(() => encodeAllin3(new Float64Array(13), { samples: RELEASE.samples }), /expected/);
+  const short = Float64Array.from(counts);
+  short[12] -= 1; // a cell that does not add up to the samples
+  assert.throws(() => encodeAllin3(short, { samples: RELEASE.samples }), /counts 9999 deals/);
 });
 
 const SHARD = { table: 2, start: 0, end: CANONICAL_BOARDS };
@@ -311,7 +316,68 @@ test('three-way parts merge by cell range into the release file', () => {
   const view = new DataView(merged.buffer, merged.byteOffset);
   for (let k = 1; k <= parts; k += 1) assert.equal(view.getUint16(32 + partRange(TRIPLE_CELLS, k, parts)[0] * 24, true), k);
   const counts = new Float64Array(TRIPLE_CELLS * 13);
-  for (let k = 1; k <= parts; k += 1) counts[partRange(TRIPLE_CELLS, k, parts)[0] * 13] = k;
+  for (let k = 1; k <= parts; k += 1) {
+    const first = partRange(TRIPLE_CELLS, k, parts)[0] * 13;
+    counts[first] = k;
+    counts[first + 12] = RELEASE.samples - k;
+  }
   assert.equal(sha256(merged), sha256(encodeAllin3(counts, { samples: RELEASE.samples })));
   assert.equal(BOARDS_PER_MATCHUP, 1712304);
+});
+
+test('part counts beyond the number of units are refused', () => {
+  assert.throws(() => partRange(CANONICAL_BOARDS, 1, CANONICAL_BOARDS + 1), /cannot split/);
+  assert.deepEqual(partRange(CANONICAL_BOARDS, CANONICAL_BOARDS, CANONICAL_BOARDS), [CANONICAL_BOARDS - 1, CANONICAL_BOARDS]);
+});
+
+test('two-way parts merge into the sums of wins and ties in every cell, whole file round trip', () => {
+  const parts = 3;
+  const expected = new Float64Array(PAIR_CELLS * 2);
+  const shards = [];
+  for (let k = 1; k <= parts; k += 1) {
+    const payload = new Uint8Array(PAIR_CELLS * 8);
+    const view = new DataView(payload.buffer);
+    for (let n = 0; n < PAIR_CELLS * 2; n += 1) {
+      const value = 0x00010000 * ((n + k) % 7) + ((n * 37 + k * 11) % 65536) + k;
+      view.setUint32(n * 4, value, true);
+      expected[n] += value;
+    }
+    const [start, end] = partRange(CANONICAL_BOARDS, k, parts);
+    shards.push(encodeShard({ table: 2, start, end, payload }));
+  }
+  const merged = mergeShards(shards, { table: 2, parts });
+  const view = new DataView(merged.buffer, merged.byteOffset);
+  for (let n = 0; n < PAIR_CELLS * 2; n += 1) assert.equal(view.getUint32(32 + n * 4, true), expected[n], `field ${n}`);
+  // The committed file, cut into one shard and merged back, is itself.
+  const committed = fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url));
+  const whole = encodeShard({ table: 2, start: 0, end: CANONICAL_BOARDS, payload: committed.subarray(32) });
+  assert.ok(Buffer.from(mergeShards([whole], { table: 2, parts: 1 })).equals(committed));
+});
+
+test('a shard is accepted only for exactly the range asked for', () => {
+  const payload = new Uint8Array(PAIR_CELLS * 8);
+  const shard = (start, end) => encodeShard({ table: 2, start, end, payload });
+  assert.equal(checkShard(shard(0, 2), { table: 2, start: 0, end: 2 }).end, 2);
+  assert.throws(() => checkShard(shard(1, 2), { table: 2, start: 0, end: 2 }), /range/);
+  assert.throws(() => checkShard(shard(0, 3), { table: 2, start: 0, end: 2 }), /range/);
+  assert.throws(() => checkShard(shard(0, 2), { table: 2, start: 1, end: 2 }), /range/);
+  assert.throws(() => checkShard(shard(0, 2), { table: 3, start: 0, end: 2 }), /table|release/);
+});
+
+test('each canonical board keeps the weight of its own suit orbit, the smallest tuple standing for it', () => {
+  const { boards, weights } = canonicalBoards();
+  const key = (cards) => cards.join(',');
+  const picks = [0, 1, 2, 3, 100, 5000, 67229, 134457, 134458];
+  for (let n = 997; n < CANONICAL_BOARDS; n += 997) picks.push(n);
+  for (const at of picks) {
+    const board = [...boards.subarray(at * 5, at * 5 + 5)];
+    const images = new Map();
+    for (const perm of SUIT_PERMS) {
+      const image = board.map((card) => (card & ~3) + perm[card & 3]).sort((p, q) => p - q);
+      images.set(key(image), image);
+    }
+    assert.equal(weights[at], images.size, `weight of board ${at}`);
+    const smallest = [...images.values()].sort((p, q) => { for (let i = 0; i < 5; i += 1) if (p[i] !== q[i]) return p[i] - q[i]; return 0; })[0];
+    assert.deepEqual(board, smallest, `board ${at} is its orbit's smallest`);
+  }
 });

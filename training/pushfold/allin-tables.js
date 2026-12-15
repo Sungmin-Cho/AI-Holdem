@@ -49,14 +49,16 @@ export function disjointTripleCount(i, j, k) {
   return count;
 }
 
-function verified(bytes, expectedSha, table) {
+// The reader works on its own copy: what was hashed is what is read, whatever the caller does to its buffer later.
+function verified(input, expectedSha, table) {
+  const bytes = new Uint8Array(input);
   const actual = sha256Hex(bytes);
   if (actual !== expectedSha) throw new Error(`table ${table}: SHA-256 ${actual} is not the pinned ${expectedSha}`);
-  return recordsOf(bytes, table);
+  return { bytes, records: recordsOf(bytes, table) };
 }
 
-export function openAllin2(bytes, expectedSha) {
-  const records = verified(bytes, expectedSha, 2);
+export function openAllin2(input, expectedSha) {
+  const { records } = verified(input, expectedSha, 2);
   const combos = new Map();
   return {
     /** Exact counts for class a against class b over every disjoint combo pair and board. */
@@ -83,8 +85,8 @@ const SHARE12 = WEAK_ORDERINGS.map((ranks) => {
   return ranks.map((rank) => (rank === 0 ? 12 / winners : 0));
 });
 
-export function openAllin3(bytes, expectedSha) {
-  const records = verified(bytes, expectedSha, 3);
+export function openAllin3(input, expectedSha) {
+  const { bytes, records } = verified(input, expectedSha, 3);
   const samples = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(12, true);
   const combos = new Map();
   const counts = new Float64Array(ORDERINGS);

@@ -5,11 +5,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkAgainstPinned } from '../tools/build-allin-tables.js';
+import { checkAgainstPinned, checkBuild } from '../tools/build-allin-tables.js';
 import { solverCacheDir } from '../tools/solver-cache-dir.js';
-import { canonicalBoards, sweepBoards } from '../training/pushfold/allin-build.js';
+import { canonicalBoards, sampleCell, sweepBoards } from '../training/pushfold/allin-build.js';
 import {
-  CANONICAL_BOARDS, PAIR_CELLS, TRIPLE_CELLS, decodeShard, encodeAllin3, encodeShard, partRange,
+  CANONICAL_BOARDS, PAIR_CELLS, TRIPLE_CELLS, decodeShard, encodeAllin2, encodeAllin3, encodeShard, packCounts, partRange, sha256Hex, tripleAt,
 } from '../training/pushfold/allin-format.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
@@ -92,7 +92,11 @@ test('merging a complete split writes the release file', () => {
     fs.writeFileSync(path.join(dir, 'parts', `allin3-v1.part-${start}-${end}.bin`), encodeShard({ table: 3, start, end, payload }));
   }
   const counts = new Float64Array(TRIPLE_CELLS * 13);
-  for (let k = 1; k <= 2; k += 1) counts[partRange(TRIPLE_CELLS, k, 2)[0] * 13] = k;
+  for (let k = 1; k <= 2; k += 1) {
+    const first = partRange(TRIPLE_CELLS, k, 2)[0] * 13;
+    counts[first] = k;
+    counts[first + 12] = 10000 - k;
+  }
   const expected = Buffer.from(encodeAllin3(counts, { samples: 10000 }));
   const merged = run('--table', '3', '--merge', '--parts', '2', '--dir', dir);
   assert.equal(merged.status, 0, merged.stderr);
@@ -121,4 +125,64 @@ test('merging an incomplete split and unknown arguments fail', () => {
     assert.equal(bad.status, 2, args.join(' '));
   }
   assert.equal(fs.existsSync(path.join(dir, 'allin3-v1.bin')), false);
+});
+
+test('a three-way part is the same bytes whatever the number of threads, and every cell is its own sample', () => {
+  // 41 cells: one thread cuts them into chunks of three, four threads into chunks of one.
+  const parts = 20000;
+  const [start, end] = partRange(TRIPLE_CELLS, 10000, parts);
+  assert.ok(end - start >= 17);
+  const built = [1, 4].map((workers) => {
+    const dir = createOwnedTempDir('pushfold-build');
+    const result = run('--table', '3', '--part', `10000/${parts}`, '--dir', dir, '--workers', String(workers));
+    assert.equal(result.status, 0, result.stderr);
+    return fs.readFileSync(path.join(dir, 'parts', `allin3-v1.part-${start}-${end}.bin`));
+  });
+  assert.ok(built[0].equals(built[1]));
+  const payload = decodeShard(built[0]).payload;
+  let dealable = 0;
+  for (let cell = start; cell < end; cell += 1) {
+    const counts = sampleCell(...tripleAt(cell));
+    if (counts.some((n) => n > 0)) dealable += 1;
+    assert.ok(Buffer.from(payload.subarray((cell - start) * 24, (cell - start + 1) * 24)).equals(Buffer.from(packCounts(counts))), `cell ${cell}`);
+  }
+  assert.ok(dealable >= 17);
+});
+
+// A stand-in for the real build: every part is a valid shard of zeros, so the check has something to compare.
+function zeroBuild({ skip = [] } = {}) {
+  return async ({ table, k, parts, dir }) => {
+    if (skip.includes(k)) return;
+    const [start, end] = partRange(table === 2 ? CANONICAL_BOARDS : TRIPLE_CELLS, k, parts);
+    const payload = new Uint8Array(table === 2 ? PAIR_CELLS * 8 : (end - start) * 24);
+    fs.mkdirSync(path.join(dir, 'parts'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'parts', `allin${table}-v1.part-${start}-${end}.bin`), encodeShard({ table, start, end, payload }));
+  };
+}
+function pinnedFolder({ pin, bytes = encodeAllin2(new Float64Array(PAIR_CELLS), new Float64Array(PAIR_CELLS)) } = {}) {
+  const dir = createOwnedTempDir('pushfold-pins');
+  fs.writeFileSync(path.join(dir, 'allin2-v1.bin'), bytes);
+  fs.writeFileSync(path.join(dir, 'allin2-v1.sha256'), `${pin ?? sha256Hex(encodeAllin2(new Float64Array(PAIR_CELLS), new Float64Array(PAIR_CELLS)))}  allin2-v1.bin\n`);
+  return dir;
+}
+
+test('the check builds again from nothing and compares with the pin and the committed file', async () => {
+  const good = pinnedFolder();
+  const sha = await checkBuild({ table: 2, parts: 3, dataDir: good, build: zeroBuild() });
+  assert.equal(sha, sha256Hex(fs.readFileSync(path.join(good, 'allin2-v1.bin'))));
+  // Another pin: the build is not the pinned table.
+  await assert.rejects(checkBuild({ table: 2, parts: 3, dataDir: pinnedFolder({ pin: 'a'.repeat(64) }), build: zeroBuild() }), /pinned/);
+  // The pin is right but the committed file is not what it pins.
+  const altered = Buffer.from(encodeAllin2(new Float64Array(PAIR_CELLS), new Float64Array(PAIR_CELLS)));
+  altered[40] = 1;
+  await assert.rejects(checkBuild({ table: 2, parts: 3, dataDir: pinnedFolder({ bytes: altered }), build: zeroBuild() }), /committed/);
+  const noFile = pinnedFolder();
+  fs.rmSync(path.join(noFile, 'allin2-v1.bin'));
+  await assert.rejects(checkBuild({ table: 2, parts: 3, dataDir: noFile, build: zeroBuild() }), /ENOENT/);
+  // A part the build did not make cannot be merged.
+  await assert.rejects(checkBuild({ table: 2, parts: 3, dataDir: good, build: zeroBuild({ skip: [2] }) }), /missing part/);
+  // The default split of a check is not the split of a release build.
+  const seen = [];
+  await checkBuild({ table: 2, dataDir: good, build: async (args) => { seen.push(args.parts); return zeroBuild()(args); } });
+  assert.deepEqual([...new Set(seen)], [3]);
 });

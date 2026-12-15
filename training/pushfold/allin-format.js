@@ -129,6 +129,12 @@ export function encodeAllin2(wins, ties) {
 /** Release bytes of the three-way table from 13 counts per cell. */
 export function encodeAllin3(counts, { samples }) {
   if (samples !== RELEASE.samples) throw new Error(`the file holds the release sample count ${RELEASE.samples}, not ${samples}`);
+  if (counts.length !== TRIPLE_CELLS * ORDERINGS) throw new Error(`expected ${TRIPLE_CELLS * ORDERINGS} counts, got ${counts.length}`);
+  for (let cell = 0; cell < TRIPLE_CELLS; cell += 1) {
+    let sum = 0;
+    for (let o = 0; o < ORDERINGS; o += 1) sum += counts[cell * ORDERINGS + o];
+    if (sum !== 0 && sum !== samples) throw new Error(`cell ${cell} counts ${sum} deals, not ${samples}`);
+  }
   const bytes = emptyFile(3);
   bytes.set(packCounts(counts), HEADER_BYTES);
   return bytes;
@@ -152,6 +158,7 @@ export function packCounts(counts) {
 /** Half-open range of part k (from 1) of n over `total` units. */
 export function partRange(total, k, n) {
   if (!Number.isInteger(n) || !Number.isInteger(k) || n < 1 || k < 1 || k > n) throw new TypeError(`no part ${k}/${n}`);
+  if (n > total) throw new TypeError(`cannot split ${total} units into ${n} parts`);
   return [Math.floor((total * (k - 1)) / n), Math.floor((total * k) / n)];
 }
 

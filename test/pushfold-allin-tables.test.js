@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import {
-  BOARDS_PER_MATCHUP, RELEASE, TRIPLE_CELLS, encodeAllin3, tripleAt, tripleIndex,
+  BOARDS_PER_MATCHUP, RELEASE, TRIPLE_CELLS, WEAK_ORDERINGS, encodeAllin3, tripleAt, tripleIndex,
 } from '../training/pushfold/allin-format.js';
 import {
   disjointPairCount, disjointTripleCount, openAllin2, openAllin3,
 } from '../training/pushfold/allin-tables.js';
-import { HAND_CLASSES, cardInt, scoreCards } from '../shared/poker-eval.js';
+import { HAND_CLASSES, cardInt, combosOfClass, scoreCards } from '../shared/poker-eval.js';
 
 const cls = (name) => HAND_CLASSES.indexOf(name);
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -93,21 +93,135 @@ test('dealable triples: counts add up to every ordered deal of three hands', () 
   assert.equal(disjointTripleCount(cls('AA'), cls('AA'), cls('KK')), 36);
 });
 
-// A synthetic three-way file: all zeros except the cells a test sets.
-const AKO = cls('AKo');
-const CELLS = {
-  [tripleIndex(AKO, AKO, AKO)]: [9582, 0, 0, 77, 30, 27, 0, 60, 42, 72, 33, 40],
-  // AA/AA/KK with shares that differ from deal to deal.
-  [tripleIndex(cls('AA'), cls('AA'), cls('KK'))]: [0, 0, 0, 7000, 1000, 0, 0, 0, 0, 0, 0, 1500],
-  // A damaged record: more deals than were sampled.
-  [tripleIndex(cls('AKs'), cls('AKs'), cls('AKs'))]: [10000, 1],
-  // Everything in the thirteenth (implicit) ordering: the stored record is all zeros.
-  [tripleIndex(cls('72o'), cls('72o'), cls('72o'))]: [],
-};
+test('the reader works on its own copy of the bytes', () => {
+  const copy = Buffer.from(bytes2);
+  const table = openAllin2(copy, pinned('allin2-v1'));
+  const before = table.lookup(cls('AA'), cls('AKs'));
+  copy[40] ^= 1; // the caller changes its buffer after the check
+  assert.deepEqual(table.lookup(cls('AA'), cls('AKs')), before);
+});
+
+// ---- a synthetic three-way file, with expectations worked out by hand ------
+
+const N = RELEASE.samples;
+const ORDER = WEAK_ORDERINGS.map((ranks) => ranks.join(''));
+const ordering = (...ranks) => ORDER.indexOf(ranks.join(''));
 const counts = new Float64Array(TRIPLE_CELLS * 13);
-for (const [cell, values] of Object.entries(CELLS)) values.forEach((n, o) => { counts[Number(cell) * 13 + o] = n; });
-const bytes3 = encodeAllin3(counts, { samples: RELEASE.samples });
+// Sets a cell from `{ '012': n, ... }` over the thirteen orderings of the *sorted* classes; the counts must add up to N.
+function setCell(classes, byOrdering) {
+  const sorted = [...classes].sort((a, b) => a - b);
+  const cell = tripleIndex(...sorted);
+  let sum = 0;
+  for (const [key, n] of Object.entries(byOrdering)) { counts[cell * 13 + ORDER.indexOf(key)] = n; sum += n; }
+  assert.equal(sum, N, 'fixture counts must add up');
+  return sorted;
+}
+const AKO = cls('AKo');
+setCell([AKO, AKO, AKO], { '000': 9582, '011': 77, '012': 30, '021': 27, 101: 60, 102: 42, 110: 72, 120: 33, 201: 40, 210: 37 });
+// AA/AA/KK: the two aces are interchangeable.
+setCell([cls('AA'), cls('AA'), cls('KK')], { '011': 7000, '012': 1000, 201: 1500, 210: 500 });
+// AA/KK/KK: the two kings are the last two sorted classes.
+setCell([cls('AA'), cls('KK'), cls('KK')], { '012': 4000, '021': 1000, '100': 1500, 120: 2000, 210: 1500 });
+// Three different classes (all six orders of asking are checked below).
+const DISTINCT = [cls('AA'), cls('KK'), cls('QQ')];
+const DISTINCT_COUNTS = { '012': 3000, 120: 1000, '000': 1000, '011': 500, '100': 2000, '021': 1500, 210: 1000 };
+setCell(DISTINCT, DISTINCT_COUNTS);
+// A share that is 1 half the time and 0 the other half: the largest standard error, exactly 0.005.
+const EXTREME = [cls('AA'), cls('KK'), cls('22')];
+setCell(EXTREME, { '012': 5000, 120: 5000 });
+// Everything in the thirteenth (implicit) ordering: the stored record is all zeros.
+const SEVEN_TWO = cls('72o');
+setCell([SEVEN_TWO, SEVEN_TWO, SEVEN_TWO], { 210: N });
+const bytes3 = encodeAllin3(counts, { samples: N });
 const table3 = openAllin3(bytes3, sha256(bytes3));
+
+// The share of the pot of each sorted slot in an ordering (a tie splits it equally).
+const shareOf = (key) => {
+  const ranks = [...key].map(Number);
+  const winners = ranks.filter((rank) => rank === 0).length;
+  return ranks.map((rank) => (rank === 0 ? 1 / winners : 0));
+};
+const mean = (values, weights) => values.reduce((sum, v, n) => sum + v * weights[n], 0) / N;
+function expectedSeat(byOrdering, slot) {
+  const keys = Object.keys(byOrdering);
+  const weights = keys.map((key) => byOrdering[key]);
+  const shares = keys.map((key) => shareOf(key)[slot]);
+  const m = mean(shares, weights);
+  return { equity: m, se: Math.sqrt((mean(shares.map((s) => s * s), weights) - m * m) / N) };
+}
+const permutationsOf = (list) => (list.length < 2 ? [list] : list.flatMap((x, n) => permutationsOf([...list.slice(0, n), ...list.slice(n + 1)]).map((rest) => [x, ...rest])));
+const close = (a, b, message) => assert.ok(Math.abs(a - b) < 1e-12, `${message}: ${a} vs ${b}`);
+
+function bruteForceDeals(classes) {
+  let deals = 0;
+  for (const x of combosOfClass(HAND_CLASSES[classes[0]])) {
+    for (const y of combosOfClass(HAND_CLASSES[classes[1]])) {
+      for (const z of combosOfClass(HAND_CLASSES[classes[2]])) if (new Set([...x, ...y, ...z]).size === 6) deals += 1;
+    }
+  }
+  return deals;
+}
+
+test('three different classes: every probability, equity and error, asked in all six orders', () => {
+  const sorted = [...DISTINCT].sort((a, b) => a - b);
+  const keys = Object.keys(DISTINCT_COUNTS);
+  assert.equal(disjointTripleCount(...sorted), bruteForceDeals(sorted));
+  for (const slots of permutationsOf([0, 1, 2])) {
+    // Seat n of the question holds sorted class slots[n].
+    const cell = table3.lookup(...slots.map((slot) => sorted[slot]));
+    assert.equal(cell.possible, true);
+    assert.equal(cell.combos, bruteForceDeals(sorted));
+    for (const key of ORDER) {
+      const ranks = [...key].map(Number);
+      const asked = ordering(...slots.map((slot) => ranks[slot]));
+      close(cell.prob[asked], (DISTINCT_COUNTS[key] ?? 0) / N, `ordering ${key} asked as ${slots}`);
+    }
+    slots.forEach((slot, seat) => {
+      const want = expectedSeat(DISTINCT_COUNTS, slot);
+      close(cell.equity[seat], want.equity, `equity of seat ${seat}`);
+      close(cell.se[seat], want.se, `error of seat ${seat}`);
+    });
+    close(cell.equity.reduce((sum, e) => sum + e, 0), 1, 'the pot is shared out');
+  }
+  assert.ok(keys.length > 0);
+});
+
+test('the two aces of AA/AA/KK are one class: their probabilities are averaged, not left alone', () => {
+  const cell = table3.lookup(cls('AA'), cls('AA'), cls('KK'));
+  const want = { '011': 0.35, 101: 0.35, '012': 0.05, 102: 0.05, 201: 0.075, '021': 0.075, 210: 0.025, 120: 0.025 };
+  for (const key of ORDER) close(cell.prob[ORDER.indexOf(key)], want[key] ?? 0, `ordering ${key}`);
+  // An ace wins in 011, 012 and 201 (one or the other); a king in 210. The aces share each deal's ace result.
+  const share = [0.5 * 9500 / N, 0.5 * 9500 / N, 500 / N];
+  cell.equity.forEach((e, seat) => close(e, share[seat], `equity of seat ${seat}`));
+  const m = 0.5 * 9500 / N;
+  close(cell.se[0], Math.sqrt(((0.25 * 9500) / N - m * m) / N), 'error of the aces');
+  assert.equal(cell.se[0], cell.se[1]);
+});
+
+test('the two kings of AA/KK/KK sit in the last sorted slots and are averaged too', () => {
+  for (const asked of [[cls('AA'), cls('KK'), cls('KK')], [cls('KK'), cls('AA'), cls('KK')], [cls('KK'), cls('KK'), cls('AA')]]) {
+    const cell = table3.lookup(...asked);
+    const aceSeat = asked.indexOf(cls('AA'));
+    const kingSeats = [0, 1, 2].filter((seat) => seat !== aceSeat);
+    const want = { '012': 0.25, '021': 0.25, '100': 0.15, 120: 0.1, 102: 0.1, 210: 0.075, 201: 0.075 };
+    for (const key of ORDER) {
+      const ranks = [...key].map(Number); // ranks of the sorted slots (ace, king, king)
+      const seatRanks = [0, 0, 0];
+      seatRanks[aceSeat] = ranks[0];
+      seatRanks[kingSeats[0]] = ranks[1];
+      seatRanks[kingSeats[1]] = ranks[2];
+      close(cell.prob[ordering(...seatRanks)], want[key] ?? 0, `ordering ${key} asked ${asked}`);
+    }
+    close(cell.equity[aceSeat], 0.5, 'the ace');
+    kingSeats.forEach((seat) => { close(cell.equity[seat], 0.25, 'a king'); close(cell.se[seat], 0.0025, 'error of a king'); });
+  }
+});
+
+test('the largest standard error, a share of 1 or 0 equally often, is exactly the bound', () => {
+  const cell = table3.lookup(...EXTREME);
+  assert.equal(cell.se[0], 0.005);
+  for (const se of cell.se) assert.ok(se <= 0.005);
+});
 
 test('a constant share has exactly no standard error, and equal classes get equal equity', () => {
   const cell = table3.lookup(AKO, AKO, AKO);
@@ -115,53 +229,24 @@ test('a constant share has exactly no standard error, and equal classes get equa
   assert.equal(cell.samples, RELEASE.samples);
   assert.ok(Math.abs(cell.prob.reduce((sum, p) => sum + p, 0) - 1) < 1e-12);
   assert.deepEqual(cell.se, [0, 0, 0]);
+  assert.deepEqual(table3.lookup(SEVEN_TWO, SEVEN_TWO, SEVEN_TWO).se, [0, 0, 0]);
   assert.equal(cell.equity[0], cell.equity[1]);
   assert.equal(cell.equity[1], cell.equity[2]);
-  assert.ok(Math.abs(cell.equity[0] - 1 / 3) < 1e-12);
-});
-
-test('the standard error of a repeated pair follows the symmetrised share', () => {
-  const cell = table3.lookup(cls('AA'), cls('AA'), cls('KK'));
-  // Orderings 3 (011), 4 (012), 11 (201) and 12 (210); the two AA seats are averaged per deal.
-  const tally = [[7000, [1, 0, 0]], [1000, [1, 0, 0]], [1500, [0, 1, 0]], [500, [0, 0, 1]]];
-  let first = 0;
-  let second = 0;
-  for (const [n, [x, y]] of tally) {
-    const share = (x + y) / 2;
-    first += n * share;
-    second += n * share * share;
-  }
-  const mean = first / 10000;
-  const se = Math.sqrt((second / 10000 - mean * mean) / 10000);
-  assert.ok(Math.abs(cell.equity[0] - mean) < 1e-12);
-  assert.equal(cell.equity[0], cell.equity[1]);
-  assert.ok(Math.abs(cell.se[0] - se) < 1e-12);
-  assert.ok(cell.se[0] > 0 && cell.se[0] <= 0.005);
-});
-
-test('asking in another seat order relabels the same answer, bit for bit', () => {
-  const [a, k] = [cls('AA'), cls('KK')];
-  const base = table3.lookup(a, a, k);
-  const moved = table3.lookup(k, a, a);
-  assert.equal(base.prob.length, 13);
-  assert.ok(base.equity[0] > base.equity[2]); // the seats are not interchangeable here
-  assert.deepEqual([moved.equity[1], moved.equity[2], moved.equity[0]], [base.equity[0], base.equity[1], base.equity[2]]);
-  assert.deepEqual([moved.se[1], moved.se[2], moved.se[0]], [base.se[0], base.se[1], base.se[2]]);
-  const ranks = ['000', '001', '010', '011', '012', '021', '100', '101', '102', '110', '120', '201', '210'];
-  ranks.forEach((r, o) => {
-    const relabelled = ranks.indexOf(`${r[2]}${r[0]}${r[1]}`);
-    assert.equal(moved.prob[relabelled], base.prob[o], `ordering ${r}`);
-  });
+  close(cell.equity[0], 1 / 3, 'three equal classes share the pot');
 });
 
 test('a record that counts more deals than the samples is refused', () => {
+  const damaged = Uint8Array.from(bytes3);
+  const cell = tripleIndex(cls('AKs'), cls('AKs'), cls('AKs'));
+  const view = new DataView(damaged.buffer);
+  view.setUint16(32 + cell * 24, N, true);
+  view.setUint16(32 + cell * 24 + 2, 1, true);
   const c = cls('AKs');
-  assert.throws(() => table3.lookup(c, c, c), /more than the samples/);
+  assert.throws(() => openAllin3(damaged, sha256(damaged)).lookup(c, c, c), /more than the samples/);
 });
 
 test('an implicit-only cell is not an impossible one', () => {
-  const c = cls('72o');
-  const cell = table3.lookup(c, c, c);
+  const cell = table3.lookup(SEVEN_TWO, SEVEN_TWO, SEVEN_TWO);
   assert.equal(cell.possible, true);
   assert.ok(Math.abs(cell.prob.reduce((sum, p) => sum + p, 0) - 1) < 1e-12);
   const none = table3.lookup(cls('AA'), cls('AA'), cls('AA'));
