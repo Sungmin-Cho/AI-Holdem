@@ -5,6 +5,10 @@
 import { icmEquities } from './icm.js';
 import { normalizePayouts, PAYOUT_SCALE, payoutsOf, placeBusts, prizeForPlace, remainingPrizes } from './payouts.js';
 
+// A share to a millionth of a part: the last bits of a sum are noise, and they would put a share
+// that is exactly the half of a shown decimal on either side of it.
+const settled = (parts) => Math.round(parts * 1e6) / 1e6;
+
 // ICM for the players still in play, `rows` of { playerId, stack } with chips: they play for
 // places 1..rows.length, whatever was paid below. Its sums depend, in their last bits, on the
 // order of the stacks, so they are taken largest first and each size of stack has one value:
@@ -12,7 +16,7 @@ import { normalizePayouts, PAYOUT_SCALE, payoutsOf, placeBusts, prizeForPlace, r
 function equitiesOf(payouts, rows) {
   const stacks = rows.map((row) => row.stack).sort((a, b) => b - a);
   const shares = icmEquities(stacks, remainingPrizes(payouts, rows.length));
-  return Object.fromEntries(rows.map((row) => [row.playerId, shares[stacks.indexOf(row.stack)]]));
+  return Object.fromEntries(rows.map((row) => [row.playerId, settled(shares[stacks.indexOf(row.stack)])]));
 }
 
 const chips = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -101,7 +105,7 @@ export function standingsOf(state) {
     if (basis && rows.every((row) => chips(row.stack) && row.stack > 0)) {
       const total = rows.reduce((sum, row) => sum + row.stack, 0);
       const equities = equitiesOf(read.payouts, rows);
-      return { ...read, basis, seats: rows.map((row) => ({ ...row, chipShare: row.stack / total * PAYOUT_SCALE, equity: equities[row.playerId] })) };
+      return { ...read, basis, seats: rows.map((row) => ({ ...row, chipShare: settled(row.stack / total * PAYOUT_SCALE), equity: equities[row.playerId] })) };
     }
   } catch { /* stacks that cannot be read */ }
   return { ...read, basis: null, seats: [] };

@@ -8,6 +8,7 @@ import { icmEquities } from '../shared/icm.js';
 import { normalizePayouts, payoutsOf, remainingPrizes } from '../shared/payouts.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { hudFromState } from '../tools/host-insights.js';
+import { shareText } from '../server/public/final-summary.js';
 
 const SNG = payoutsOf({ payouts: { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] } });
 const WTA = payoutsOf({});
@@ -248,5 +249,24 @@ test('T6: a size of stack has one equity, whatever the seats\' order and whereve
       assert.equal(values.size, 1, `${stack}: ${[...values]}`);
       near([...values][0] / [...summed.get(stack)][0], 1, 'the same equity');
     }
+  }
+  // Worth exactly 34.85%: 64.8% for 17/48 of first place and 35.2% for 119/352 of second. Two
+  // folds to the host in the big blind, as the table between hands, the replay and an abort of
+  // the next hand read it.
+  const played = playOut(game([400, 400, 400], { startStack: 400, payouts: [6480, 3520] }), foldRound);
+  assert.deepEqual(played.seats.map((seat) => seat.stack), [425, 400, 375]);
+  const equities = [
+    standingsOf(played).seats[0].equity,
+    handEquities(payoutsOf(played.config), played.lastHand).end.user,
+    standingsOf({ ...startHand(played).state, gameOver: true, result: 'abort', hand: null, phase: 'idle' }).seats[0].equity,
+  ];
+  assert.deepEqual([equities, equities.map((equity) => shareText(equity, 1))], [[3485, 3485, 3485], ['34.9%', '34.9%', '34.9%']]);
+  // A prize every player left is sure of is that prize, to the last bit.
+  const sure = handEquities(normalizePayouts([2525, 2525, 2525, 2425], { seats: 4 }), { startStacks: { user: 500, p1: 500, p2: 500, p3: 500 }, endStacks: { user: 0, p1: 1075, p2: 475, p3: 450 } });
+  assert.deepEqual(sure.end, { user: 2425, p1: 2525, p2: 2525, p3: 2525 });
+  // The chips beside it are read the same way: in a winner-take-all game the two are one number.
+  for (let stack = 1; stack < 2000; stack += 1) {
+    const [row] = standingsOf(game([stack, 2000 - stack], { payouts: 'winner-take-all' })).seats;
+    assert.deepEqual([row.chipShare, row.equity], [stack * 5, stack * 5]);
   }
 });
