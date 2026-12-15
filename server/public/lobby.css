@@ -67,6 +67,8 @@
 .training-preset__text .ui-help, .training-preset > .ui-help { margin: 0; }
 .training-preset .ui-btn[aria-pressed="true"] { border-color: var(--c-action); }
 .training-progress { margin: 0; color: var(--c-text); font-weight: 600; }
+/* The value is one line that may be long (an ante and nine prizes): it is cut, and never widens the page. */
+.lobby-details { min-width: 0; }
 .lobby-details .ui-accordion__value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .detail-group { display: grid; gap: var(--sp-3); }
 /* The pace select keeps its bare markup (pinned by a contract test). */

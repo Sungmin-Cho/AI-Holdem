@@ -1192,6 +1192,7 @@ main:has(.pre-action-hint:not([hidden])) { min-height: min-content; }
 .final-highlight.is-neg .final-highlight-value {color:var(--c-neg);}
 .final-highlight .btn {justify-self:start;}
 .final-ranking tr.is-viewer td {color:var(--c-info-text);font-weight:700;}
+.final-ranking tr > :first-child {white-space:nowrap;}
 .final-pots {padding-left:1.2rem;}
 .review-section {padding:6px 0;border-top:1px solid var(--c-line);}
 .review-section > summary {display:flex;align-items:center;min-height:36px;cursor:pointer;font-size:15px;font-weight:700;color:var(--c-text);}
@@ -1285,6 +1286,9 @@ select {border:1px solid var(--c-control-border);background:var(--c-surface-2);c
 .participants-table td {color:var(--c-text-2);}
 .participants-table td:last-child,.participants-table thead th:last-child {text-align:right;}
 .participants-table .amount-pair {justify-content:flex-end;}
+/* A tournament's prize column leaves the stacks little room: their numbers stay whole. */
+.participants-table:has(.participant-prize) :is(th,td) {padding-inline:4px;word-break:keep-all;}
+.participants-table:has(.participant-prize) .amount-pair {white-space:nowrap;}
 .participant-row.is-hero th {color:var(--c-info-text);}
 .cash-reset-note {font-size:12px;color:var(--muted);line-height:1.6;margin:0;}
 .overlay {padding:16px;}

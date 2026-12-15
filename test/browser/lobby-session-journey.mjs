@@ -422,6 +422,7 @@ export async function runLobbyJourney(outDir) {
     await wait(() => evaluate("/ · BB 앤티 50% · 상금 파이널 테이블 9자리/.test(document.querySelector('#setup-summary').textContent)"));
     await browser(["set", "viewport", "390", "844"]);
     assert.deepEqual(JSON.parse(await evaluate("JSON.stringify([...document.querySelectorAll('#tournament-fields select, #tournament-fields input')].filter((n)=>n.getClientRects().length).map((n)=>({name:n.name,h:Math.round(n.getBoundingClientRect().height)})).filter((t)=>t.h<44))")), [], "the tournament controls are 44px targets on a phone");
+    assert.ok(await evaluate("document.documentElement.scrollWidth<=390"), "a long setup line does not widen the page");
     await evaluate("document.querySelector('[name=payouts]').scrollIntoView({block:'center'})");
     await browser(["screenshot", path.join(outDir, "tournament-setup-phone.png")]);
     await browser(["set", "viewport", "1280", "900"]);
@@ -474,6 +475,8 @@ export async function runLobbyJourney(outDir) {
     assert.deepEqual(JSON.parse(await evaluate(prizes)), standing);
     assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('#participants-list caption').textContent"), /지분은 핸드 시작 스택 기준 ICM 추정/);
     await evaluate("document.querySelector('#table').contentDocument.querySelector('#tab-participants').click()");
+    // The prize column leaves the stacks narrow, and a number is never cut in two.
+    assert.deepEqual(JSON.parse(await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;return JSON.stringify([...d.querySelectorAll('#participants-list .amount-pair span')].filter((node)=>{const range=d.createRange();range.selectNodeContents(node);return new Set([...range.getClientRects()].map((rect)=>Math.round(rect.top))).size!==1;}).map((node)=>node.textContent));})()")), []);
     await browser(["screenshot", path.join(outDir, "tournament-participants.png")]);
     check("tournament-hud-prizes");
     // Finish a hand: an aborted game's equities are the last finished hand's.

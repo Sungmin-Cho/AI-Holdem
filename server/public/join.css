@@ -151,4 +151,5 @@ body.has-game #final { flex: none; max-height: 45vh; overflow: auto; margin: 0; 
 .final-highlight.is-neg .final-highlight-value {color:var(--c-neg);}
 .final-highlight .btn {justify-self:start;}
 .final-ranking tr.is-viewer td {color:var(--c-info-text);font-weight:700;}
+#final-stacks tr > :first-child, .final-ranking tr > :first-child {white-space:nowrap;}
 .final-pots {padding-left:1.2rem;}
