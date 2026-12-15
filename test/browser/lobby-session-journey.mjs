@@ -502,36 +502,34 @@ export async function runLobbyJourney(outDir) {
       const steps=Array.from({length:Math.ceil(copy.scrollWidth/20)+1},(_,step)=>step*20);
       const reached=[...copy.children].map((item)=>steps.some((left)=>{copy.scrollLeft=left;return seen(item);})?item.textContent:null);
       const large={blinds:[1000000,2000000],level:1,ante:2000000};paint({...large,conn:'on'});copy.scrollLeft=copy.scrollWidth;
-      const scrolled=copy.scrollLeft>0;paint({...large,conn:'retry'});
+      // A script can scroll a line whose overflow is hidden; a person cannot.
+      const scrolled=copy.scrollLeft>0&&getComputedStyle(copy).overflowX==='auto';paint({...large,conn:'retry'});
       const kept=seen([...copy.children].find((item)=>item.textContent==='연결 재연결 중'));
       copy.remove();return JSON.stringify({oneLine:late===height,connection:first.includes('연결 재연결 중'),reached,scrolled,kept});
     })()`)), { oneLine: true, connection: true, scrolled: true, kept: true, reached: ['핸드 88', '레벨 8 · 3,200/6,400', '앤티 6,400', '다음 레벨 1:35', '연결 재연결 중'] });
     await browser(["screenshot", path.join(outDir, "tournament-header-phone.png")]);
-    // On a wide but low screen the line stands beside the buttons. With the most that header can
-    // hold (a notice, a slow AI and its button, the largest blinds) every label and button shows
-    // whole, and the buttons of a finished game below the table can be scrolled to.
+    // On a wide but low screen the line stands beside the buttons. With the largest blinds every
+    // label and button shows whole, also beside the most that header can hold (a notice, a slow AI
+    // and its button).
     await browser(["set", "viewport", "768", "380"]);
     assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
       const {paintShellContext}=await import('/shell-context.js');
       const $=(id)=>document.getElementById(id),live=$('shell-context'),labels=[...live.childNodes];
-      const ids=['shell-context','notices','notices-title','status','interrupt-decision','result'],before=ids.map((id)=>[$(id).hidden,$(id).textContent]);
+      const ids=['shell-context','notices','notices-title','status','interrupt-decision'],before=ids.map((id)=>[$(id).hidden,$(id).textContent]);
       paintShellContext(live,{handNo:88,handLimit:null,blinds:[4000000000000000,8000000000000000],level:1,ante:8000000000000000,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,conn:'retry'});
-      for(const id of ['notices','interrupt-decision','result'])$(id).hidden=false;
-      $('notices-title').textContent='확인이 필요한 알림';$('status').textContent='AI가 계속 생각하고 있습니다';
       window.scrollTo(0,0);
       const whole=(node)=>{const range=document.createRange();range.selectNodeContents(node);return [...range.getClientRects()].filter((box)=>box.width>1).every((box)=>[box.left+2,(box.left+box.right)/2,box.right-2].every((x)=>node.contains(document.elementFromPoint(x,(box.top+box.bottom)/2))));};
-      const header=[...live.children,$('status'),...document.querySelectorAll('.app-header > .ui-btn')].filter((node)=>node.getClientRects().length);
-      const hidden=header.filter((node)=>!whole(node)).map((node)=>node.textContent);
-      const buttons=[...document.querySelectorAll('#result button')].filter((node)=>node.getClientRects().length);
-      // A script can scroll a page whose overflow is hidden; a person cannot.
-      if(getComputedStyle(document.body).overflowY!=='hidden')window.scrollTo(0,document.scrollingElement.scrollHeight);
-      const unreachable=buttons.filter((node)=>!whole(node)).map((node)=>node.id);window.scrollTo(0,0);
-      const counted={labels:live.children.length,buttons:buttons.length>0};
+      const parts=()=>[...live.children,$('status'),...document.querySelectorAll('.app-header > .ui-btn')].filter((node)=>node.getClientRects().length);
+      const hidden=()=>parts().filter((node)=>!whole(node)).map((node)=>node.textContent);
+      const plain=hidden();
+      for(const id of ['notices','interrupt-decision'])$(id).hidden=false;
+      $('notices-title').textContent='확인이 필요한 알림';$('status').textContent='AI가 계속 생각하고 있습니다';
+      const count=parts().length,crowded=hidden();
       ids.forEach((id,index)=>{$(id).hidden=before[index][0];});
       for(const id of ['notices-title','status'])$(id).textContent=before[ids.indexOf(id)][1];
       live.replaceChildren(...labels);
-      return JSON.stringify({...counted,hidden,unreachable});
-    })()`)), { labels: 5, buttons: true, hidden: [], unreachable: [] });
+      return JSON.stringify({count,plain,crowded});
+    })()`)), { count: 9, plain: [], crowded: [] });
     await browser(["set", "viewport", "1280", "900"]);
     // Finish a hand: an aborted game's equities are the last finished hand's.
     await wait(async () => {
@@ -570,6 +568,23 @@ export async function runLobbyJourney(outDir) {
     assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('.final-payouts').textContent"), /^상금 구조 .*% · 지분은 마지막으로 끝난 핸드의 스택 기준 ICM 추정$/);
     await browser(["screenshot", path.join(outDir, "tournament-final.png")]);
     check("tournament-final-prizes");
+    // On a low screen the finished game's buttons stand below the table: none covers it (an open
+    // room's row above the table included), and a person can scroll to each.
+    await browser(["set", "viewport", "768", "380"]);
+    assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
+      const {paintShellContext}=await import('/shell-context.js');
+      const $=(id)=>document.getElementById(id),live=$('shell-context'),labels=[...live.childNodes],hidden=[live.hidden,$('live-observers').hidden];
+      paintShellContext(live,{handNo:88,handLimit:null,blinds:[4000000000000000,8000000000000000],level:1,ante:8000000000000000,levelSecondsLeft:null,levelLeft:null,sessionNet:null,gameOver:true,conn:'on'});
+      $('live-observers').hidden=false;
+      const buttons=[...document.querySelectorAll('#result button')].filter((node)=>node.getClientRects().length);
+      const covered=Math.max(0,Math.round($('table').getBoundingClientRect().bottom-$('result').getBoundingClientRect().top));
+      // A script can scroll a page whose overflow is hidden; a person cannot.
+      if(getComputedStyle(document.body).overflowY!=='hidden')window.scrollTo(0,document.scrollingElement.scrollHeight);
+      const reached=buttons.filter((node)=>{const box=node.getBoundingClientRect();return node.contains(document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2));}).map((node)=>node.id);
+      window.scrollTo(0,0);live.replaceChildren(...labels);live.hidden=hidden[0];$('live-observers').hidden=hidden[1];
+      return JSON.stringify({covered,reached});
+    })()`)), { covered: 0, reached: ["review", "result-restart", "result-modes"] });
+    await browser(["set", "viewport", "1280", "900"]);
     await click("#result-modes");
     await browser(["check", 'input[value="cash-training"]']);
     await browser(["select", "#ai-count", "1"]);

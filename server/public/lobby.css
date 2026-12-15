@@ -26,6 +26,7 @@
    page scrolls where it is higher than the screen, and above phone width the header takes another
    row before it squeezes its buttons, so the line can show every label. */
 body.has-game:has(.shell-ante) { overflow: hidden auto; }
+body.has-game:has(.shell-ante) #game { min-height: auto; }
 @media not all and (max-width: 767px) {
   body.has-game:has(.shell-ante) > .app-header { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--sp-1); }
   body.has-game .shell-context:has(.shell-ante) { flex: 1000 1 200px; overflow-wrap: anywhere; }
