@@ -27,7 +27,7 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
   const streams = new Set();
   // #397: an answer the relay writes in chunks (`splitNext`): the next request on that path gets the first
   // chunk at once and each next one when the case lets it go, the last ending the answer.
-  const splits = new Map();
+  const splits = new Map(), cuts = new Set();
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
@@ -40,6 +40,8 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
         headers: req.headers,
         body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : null,
       });
+      // #397: the next request on a path in `cuts` loses its socket before the relay writes its headers.
+      if (cuts.delete(url.pathname)) { req.socket.destroy(); return; }
       if (url.pathname === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('data: hello\n\n');
@@ -89,6 +91,9 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
         closed: split.closed.promise,
       };
     },
+    // #397: the next request on `pathname` reaches the relay, whose socket then goes away before any header
+    // (a relay crash seen from the proxy before it answers).
+    cutNext: (pathname) => { cuts.add(pathname); },
     push: (text) => { for (const res of streams) res.write(text); },
     // Abruptly closes every open event stream's socket (a relay crash seen from the proxy).
     drop: () => { for (const res of streams) res.destroy(); },

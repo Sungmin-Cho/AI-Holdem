@@ -25,7 +25,7 @@ const CALL_TIMEOUT_MS = 120000;
 
 const keyOf = (value) => JSON.stringify(value);
 
-export function createRelayOracle({ token, label = 'relay-oracle' }) {
+export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS }) {
   const root = createOwnedTempDir('relay-oracle');
   const flag = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
@@ -53,13 +53,24 @@ export function createRelayOracle({ token, label = 'relay-oracle' }) {
   if (Atomics.wait(flag, 0, 0, CALL_TIMEOUT_MS) === 'timed-out' || Atomics.load(flag, 0) !== 2) {
     throw new Error(`${label}: the recording worker did not start${workerError ? `: ${workerError.message}` : ''}`);
   }
+  // A call the worker did not answer in time (or answered with nothing) leaves its request outstanding: a
+  // late answer would wake the next call and be taken for its own. So the first such failure ends the
+  // oracle: the worker is stopped and every later call fails at once.
+  let broken = null;
+  const fail = (message) => {
+    broken = message;
+    void worker.terminate().catch(() => {});
+    throw new Error(message);
+  };
   const call = (message) => {
+    if (broken) throw new Error(`${label}: the recording oracle is broken: ${broken}`);
     if (workerError) throw new Error(`${label}: the recording worker failed: ${workerError.message}`);
     Atomics.store(flag, 0, 0);
     port1.postMessage(message);
-    if (Atomics.wait(flag, 0, 0, CALL_TIMEOUT_MS) === 'timed-out') throw new Error(`${label}: a recording took over ${CALL_TIMEOUT_MS} ms`);
+    if (Atomics.wait(flag, 0, 0, callTimeoutMs) === 'timed-out') fail(`${label}: a recording took over ${callTimeoutMs} ms`);
     const received = receiveMessageOnPort(port1);
-    if (!received) throw new Error(`${label}: the recording worker answered nothing`);
+    if (!received) fail(`${label}: the recording worker answered nothing`);
+    if (receiveMessageOnPort(port1)) fail(`${label}: the recording worker answered one call twice`);
     if (received.message.error) throw new Error(`${label}: ${received.message.error}`);
     return received.message.result;
   };

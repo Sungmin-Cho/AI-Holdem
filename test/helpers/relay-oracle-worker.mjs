@@ -41,6 +41,26 @@ const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
 // relay's own tests keep the flush). A flush costs milliseconds per write, and the relay writes on every
 // publication, action, wait and gate change.
 if (inOracle) fs.fsyncSync = () => {};
+// The control file as a reader of the relay's finds it when the loop replaces it (a rename over it,
+// tools/app-files.js writePrivateJson) between the reader's open and its stat: the descriptor holds the old
+// file, whose contents are whole and valid but which has no link left (tools/session-control.js:19-20).
+// While `replacing`, every open of the control file through this module's fs gets such a descriptor.
+let replacing = false;
+if (inOracle) {
+  const { openSync, fstatSync, closeSync } = fs, replaced = new Set();
+  fs.openSync = function (file, ...rest) {
+    const fd = openSync.call(this, file, ...rest);
+    if (replacing && typeof file === 'string' && path.basename(file) === CONTROL_FILE) replaced.add(fd);
+    return fd;
+  };
+  fs.fstatSync = function (fd, ...rest) {
+    const stat = fstatSync.call(this, fd, ...rest);
+    if (!replaced.has(fd)) return stat;
+    return Object.create(Object.getPrototypeOf(stat), { ...Object.getOwnPropertyDescriptors(stat),
+      nlink: { value: typeof stat.nlink === 'bigint' ? 0n : 0, writable: true, enumerable: true, configurable: true } });
+  };
+  fs.closeSync = function (fd) { replaced.delete(fd); return closeSync.call(this, fd); };
+}
 // Wakes a recording waiting for a stream's records (waitFor) when one arrives.
 const wakers = new Set();
 const wake = () => { for (const waker of [...wakers]) waker(); };
@@ -134,7 +154,8 @@ async function freshLive() {
   const dir = path.join(root, `store-${++stores}`);
   fs.mkdirSync(dir, { mode: 0o700 });
   createSessionControl(dir, epoch);
-  live = { dir, keys: [], revision: 0, parked: new Map(), controlBackup: null };
+  replacing = false;
+  live = { dir, keys: [], revision: 0, parked: new Map() };
   Object.assign(live, await startRelay(dir, 0));
 }
 
@@ -181,12 +202,9 @@ async function apply(op) {
   } else if (op.type === 'gate') {
     createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
   } else if (op.type === 'unreadable') {
-    const file = path.join(live.dir, CONTROL_FILE);
-    live.controlBackup = fs.readFileSync(file);
-    fs.writeFileSync(file, '{');
+    replacing = true;
   } else if (op.type === 'readable') {
-    fs.writeFileSync(path.join(live.dir, CONTROL_FILE), live.controlBackup);
-    live.controlBackup = null;
+    replacing = false;
   } else if (op.type === 'restart') {
     // The same store under a new relay: what it restores (receipt, revision, history) is recorded with the
     // restart, beside what the old relay answered just before it stopped.

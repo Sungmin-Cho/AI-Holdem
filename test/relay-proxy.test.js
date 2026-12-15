@@ -281,6 +281,23 @@ test('#270 an upstream relay that drops an SSE stream ends the proxied stream an
   assert.deepEqual([h.relay.seen.connections, h.loop.calls.listener], [2, 2], 'the next request is a fresh verified connection');
 });
 
+// #397: the relay's socket lost before the stream's headers (tools/app-server.js openUpstream's request
+// error): the app answers the table 409 APP_UNAVAILABLE, which app-transport.js retries, and keeps serving.
+test('#397 an upstream relay lost before the stream\'s headers is answered 409 APP_UNAVAILABLE, and the next attach is served', { timeout: TIMEOUT }, async (t) => {
+  const h = await boot(t);
+  h.relay.cutNext('/api/events');
+  const refused = await fetch(h.hostUrl('events'), { headers: h.hostHeaders() });
+  assert.deepEqual({ status: refused.status, type: refused.headers.get('content-type'), body: await refused.text() },
+    { status: 409, type: 'application/json', body: JSON.stringify({ code: 'APP_UNAVAILABLE' }) });
+  assert.deepEqual([h.relay.seen.requests.map(({ path }) => path), h.relay.seen.connections], [['/api/events'], 1], 'the relay saw the attach, on one connection');
+  const again = await fetch(h.hostUrl('events'), { headers: h.hostHeaders() });
+  assert.equal(again.status, 200);
+  const reader = again.body.getReader();
+  assert.match(Buffer.from((await reader.read()).value).toString(), /hello/, 'the next attach reaches the relay\'s stream');
+  await reader.cancel();
+  assert.deepEqual([h.relay.seen.requests.length, h.relay.seen.connections], [2, 2], 'a fresh connection for the next attach');
+});
+
 for (const viewer of ['host', 'participant', 'spectator']) {
   test(`#270 a ${viewer} disconnect during SSE backpressure closes upstream and permits a fresh request`, { timeout: TIMEOUT }, async (t) => {
     const h = await boot(t);
