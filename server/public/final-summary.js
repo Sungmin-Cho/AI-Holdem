@@ -24,10 +24,9 @@ export function rankPlayers({summary,view,tournament=summary?.tournament}) {
   let rank=0,previous=null;
   return ordered.map((row,index)=>{const key=[!byNet&&row.out,score(row)].join(':');if(key!==previous)rank=index+1;previous=key;return {...row,rank};});
 }
-/** A share of the prize pool (parts of 10000) in percent, at most `digits` decimals. ICM sums
- * the same stacks in another order to a value a few last bits away: a half is rounded up from
- * either side of it, so that equal equities read the same wherever they are shown. */
-export const shareText=(parts,digits=2)=>`${Number((parts/100+1e-6).toFixed(digits))}%`;
+/** A share of the prize pool (parts of 10000) in percent to two decimals, or one: half up, on
+ * the parts themselves (as a percentage, 50.05 is stored a little below its half). */
+export const shareText=(parts,digits=2)=>`${digits===1?Math.round(parts/10)/10:Math.round(parts)/100}%`;
 /** A payout structure by place, first place first. */
 export const payoutText=payouts=>payouts.shares.length===1?'승자 독식':payouts.shares.map(share=>shareText(share)).join(' / ');
 const EQUITY_BASIS={'hand-start':'핸드 시작 스택',settled:'현재 스택','last-hand':'마지막으로 끝난 핸드의 스택'};

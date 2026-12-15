@@ -6,10 +6,13 @@ import { icmEquities } from './icm.js';
 import { normalizePayouts, PAYOUT_SCALE, payoutsOf, placeBusts, prizeForPlace, remainingPrizes } from './payouts.js';
 
 // ICM for the players still in play, `rows` of { playerId, stack } with chips: they play for
-// places 1..rows.length, whatever was paid below.
+// places 1..rows.length, whatever was paid below. Its sums depend, in their last bits, on the
+// order of the stacks, so they are taken largest first and each size of stack has one value:
+// the same table reads the same wherever it is shown, and so do equal stacks in it.
 function equitiesOf(payouts, rows) {
-  const shares = icmEquities(rows.map((row) => row.stack), remainingPrizes(payouts, rows.length));
-  return Object.fromEntries(rows.map((row, index) => [row.playerId, shares[index]]));
+  const stacks = rows.map((row) => row.stack).sort((a, b) => b - a);
+  const shares = icmEquities(stacks, remainingPrizes(payouts, rows.length));
+  return Object.fromEntries(rows.map((row) => [row.playerId, shares[stacks.indexOf(row.stack)]]));
 }
 
 const chips = (value) => Number.isSafeInteger(value) && value >= 0;

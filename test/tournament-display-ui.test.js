@@ -11,7 +11,6 @@ import { replayRecord } from '../shared/hand-replay.js';
 import { placementsOf } from '../shared/tournament-equity.js';
 import { hudFromState } from '../tools/host-insights.js';
 import { formatAmount, formatSignedAmount } from '../server/public/chip-format.js';
-import { icmEquities } from '../shared/icm.js';
 import { equityText, payoutText, rankLabel, shareText } from '../server/public/final-summary.js';
 import { paintFinalPanel } from '../server/public/final-panel.js';
 import { formatReplay } from '../server/public/replay-format.js';
@@ -53,6 +52,7 @@ function lobby({ room = null, over = {}, mode = 'tournament' } = {}) {
   const nodes = new Map();
   const $ = (id) => {
     if (id === 'ai-count') return fields.aiCount;
+    if (!nodes.has(id) && !html.includes(` id="${id}"`)) return null;
     if (!nodes.has(id)) nodes.set(id, { id, hidden: false, disabled: false, textContent: '', value: id === 'total-seats' ? '6' : '', dataset: {}, setAttribute() {} });
     return nodes.get(id);
   };
@@ -99,6 +99,12 @@ test('U2: the chosen ante and payouts are the ones the start command carries and
   page.form.onchange();
   assert.deepEqual(['ante-percent-field', 'payout-shares-field'].map((id) => page.$(id).hidden), [false, true]);
   for (const id of ['setup-summary', 'details-value']) assert.match(page.$(id).textContent, / · BB 앤티 50% · 상금 50 \/ 30 \/ 20%( · |$)/, id);
+  for (const [runtime, label] of [['policy', '로컬 정책'], ['llm', 'LLM'], ['jev', 'JEV']]) {
+    page.fields.opponentRuntime.value = runtime;
+    page.form.onchange();
+    assert.ok(page.$('setup-summary').textContent.startsWith(`토너먼트 · ${label} · 총 6명 · `), page.$('setup-summary').textContent);
+  }
+  page.fields.opponentRuntime.value = 'policy';
   // The whole big blind is the ante's usual size: it is not repeated.
   page.fields.anteBbPercent.value = '100';
   page.form.onchange();
@@ -125,6 +131,17 @@ test('U3: a structure the game would refuse is refused in the form, at the field
   typing.context.marked.length = 0;
   typing.form.onchange();
   assert.deepEqual(typing.context.marked, ['payouts']);
+  // What the last valid setup said about itself goes with it.
+  typing.fields.payouts.value = 'winner-take-all';
+  typing.form.onchange();
+  assert.match(typing.$('setup-assistance').textContent, /쇼다운 모두 공개/);
+  typing.fields.payouts.value = 'custom';
+  typing.form.onchange();
+  assert.equal(typing.$('setup-assistance').textContent, '유효한 설정을 입력하면 시작 전 요약을 확인할 수 있습니다.');
+  assert.equal(typing.$('details-value').textContent, '설정 확인 필요');
+  delete typing.context.FIELD_ERRORS.payouts;
+  typing.form.onchange();
+  assert.equal(typing.$('setup-summary').textContent, '설정 확인 필요 · 입력값을 확인하세요.');
   const page = lobby({ over: { payouts: 'custom' } });
   for (const text of ['', '50, 30', '20, 30, 50', '50, 30, 20.001', '50, 50, 0', 'fifty', '-50, 150', '101, -1', '20,20,20,20,10,5,5', '0050, 0050', '6%5/35%', '5%0, 50%', '50%%, 50%', '%50, 50']) {
     page.fields.payoutShares.value = text;
@@ -468,7 +485,7 @@ test('D3: the blinds line, the shell header and the log name the ante, and nothi
   assert.equal(line(view), '25 / 50 칩 · 앤티 50 · 1 BB = 50 칩');
   assert.equal(line({ ...view, ante: 20 }), '25 / 50 칩 · 앤티 20 · 1 BB = 50 칩');
   assert.equal(line(without), '25 / 50 칩 · 1 BB = 50 칩');
-  const posted = (item) => { screen.context.item = { type: 'blinds_posted', sb: 500, bb: 1000, ...item }; return screen.run('logNode(item)').textContent; };
+  const posted = (item) => { screen.context.item = { type: 'blinds_posted', sb: 500, bb: 1000, ...item }; const row = screen.run('logNode(item)'); assert.equal(row.querySelectorAll('span.log-amount.num').length, 1); return row.textContent; };
   assert.equal(posted({ antes: [{ playerId: 'p2', amount: 1000 }] }), '블라인드 게시500/1,000 · 앤티 1,000');
   assert.equal(posted({}), '블라인드 게시500/1,000');
   // The chips posted, not the level's ante: a big blind with less left posts less.
@@ -539,6 +556,12 @@ test('D4: the final ranking shows the places taken and what they pay, and the eq
   assert.deepEqual(places({ summary: null, view: { seats: state.seats }, standings, pending: true }), ['미확정', '미확정', '3']);
   assert.deepEqual(places({ summary: null, pending: true, view: { mode: 'cash-training', blinds: [25, 50], seats, sessionNet: { user: 100, p1: -40, p2: -60 } } }), ['1', '2', '3']);
 
+  // No rows, no columns that only a row's value calls for. A chip count that is not one is not
+  // shown as one, and a host may have left the name empty.
+  assert.deepEqual(cells(finalPanel({ summary: null, view: { seats: [] } }).table), [['순위', '이름', '최종 스택']]);
+  const unnamed = { ...summary, players: players.map((row) => (row.playerId === 'user' ? { ...row, name: '' } : row.playerId === 'p1' ? { ...row, finalStack: null } : row)) };
+  assert.deepEqual(cells(finalPanel({ summary: unnamed, view }).table).slice(1).map((line) => [line[1], line[2] === '—']).sort(), [['', false], ['영희', false], ['철수', true]]);
+
   // Running totals have their column, with the places or without.
   const netted = { ...summary, tournament: all, players: players.map((row, i) => ({ ...row, net: [150, -50, -100][i] })) };
   assert.deepEqual(cells(finalPanel({ summary: netted, view }).table).map((line) => [line.length, line[2]]), [[5, '증감'], [5, '+150 칩'], [5, '−50 칩'], [5, '−100 칩']]);
@@ -589,6 +612,7 @@ test('D5: the participant\'s final table keeps the server\'s order, places and p
     [['순위', '이름', '최종 스택'], ['—', 'Guest', '700 칩'], ['—', 'Host', '300 칩']]);
   assert.deepEqual(paint([{ playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }, { playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }]).map((line) => line[0]), ['순위', '1', '2']);
   assert.deepEqual(paint([{ playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }, { playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }]).map((line) => [line[0], line[2]]), [['순위', '증감'], ['1', '+300 칩'], ['2', '−300 칩']]);
+  assert.deepEqual(paint([{ playerId: 'user', name: '', stack: 1000, rank: 1 }])[1], ['1', '', '1,000 칩']);
 });
 
 test('D9: a participant\'s page that meets the next game\'s end drops the last game\'s summary before it paints', async () => {
@@ -700,22 +724,8 @@ test('D6: a replay names the ante that was posted, and the host\'s names the equ
 
 test('D7: shares keep two decimals at most, and the final screen is painted again when the host\'s equities arrive', () => {
   assert.deepEqual([shareText(10000), shareText(0), shareText(1450), shareText(3333.3333), shareText(6666.6667, 1)], ['100%', '0%', '14.5%', '33.33%', '66.7%']);
-  // Equal stacks, or the same table summed in another order, read the same: these shares are
-  // halves of the last decimal shown, and ICM's sums leave them a few last bits to either side.
-  const orders = (rows) => (rows.length < 2 ? [rows] : rows.flatMap((row, i) => orders([...rows.slice(0, i), ...rows.slice(i + 1)]).map((rest) => [row, ...rest])));
-  for (const [stacks, prizes, expected] of [[[100, 75, 125, 100], [4935, 4330, 735, 0], { 100: '25.3%' }], [[400, 425, 375], [6480, 3520, 0], {}]]) {
-    const raw = new Map();
-    const shown = new Map();
-    for (const order of orders(stacks)) {
-      icmEquities(order, prizes).forEach((equity, i) => {
-        raw.set(order[i], (raw.get(order[i]) ?? new Set()).add(equity));
-        shown.set(order[i], (shown.get(order[i]) ?? new Set()).add(shareText(equity, 1)));
-      });
-    }
-    assert.ok([...raw.values()].some((values) => values.size > 1), 'the sums do differ');
-    for (const [stack, texts] of shown) assert.equal(texts.size, 1, `${stack}: ${[...texts]}`);
-    for (const [stack, text] of Object.entries(expected)) assert.deepEqual([...shown.get(Number(stack))], [text]);
-  }
+  // Half up, and only from the half: 100,101 of 200,002 chips are a little under 50.05%.
+  assert.deepEqual([shareText(5005, 1), shareText(100101 / 200002 * 10000, 1), shareText(4632.5), shareText(4632.4999)], ['50.1%', '50%', '46.33%', '46.32%']);
   assert.deepEqual([equityText(null), equityText({ basis: null })], [null, null]);
   const painted = [];
   const context = { JSON, Object, $: (id) => id, summaryVersion: 1, view: { handNo: 3 }, viewer: 'user', ui: { log: [], handReplays: {}, lastHandResult: null }, displayUnit: 'bb', hud: null, participantMode: false,
@@ -802,6 +812,19 @@ test('D11: a finished game\'s page, which nothing else paints, asks again by a t
     for (const [done] of waiting) done();
     await new Promise((resolve) => { setImmediate(resolve); });
     assert.deepEqual(unanswered.context.requests, round <= 3 ? ['hud', 'report'] : [], `round ${round}`);
+  }
+  // After the last of them only a paint asks, five seconds after the last answer and no sooner.
+  let clock = 1_000_000;
+  const spent = tableScreen({ hud: 'off' });
+  spent.context.Date = { now: () => clock };
+  spent.context.answers = { report: { checks: [], hands: 1 } };
+  await spent.load(now);
+  while (spent.context.timers.length) { spent.context.timers.shift()[0](); await new Promise((resolve) => { setImmediate(resolve); }); }
+  for (const [wait, asked] of [[4999, []], [5000, ['hud', 'report']]]) {
+    spent.context.requests.length = 0;
+    clock = 1_000_000 + wait;
+    await spent.load(now);
+    assert.deepEqual(spent.context.requests, asked, `${wait} ms`);
   }
   // Another moment of the game has three of its own.
   await unanswered.load({ ...now, handNo: now.handNo + 1 });
