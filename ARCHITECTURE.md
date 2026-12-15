@@ -45,6 +45,8 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `training/solver/` | 솔버 연구실의 순수 계층. `tree.js`(베팅 트리 추상화), `cfr.js`(벡터형 할인 CFR·착취 가능성), `spot.js`·`ranges.js`(스팟 정규형·digest·한도), `solution.js`(노드 조회·비교·문제 추첨), `preflop.js`·`presets.js`(프리플랍 상황 → 레인지, 프리셋 스팟), `from-replay.js`(복기 접두사 → 스팟). 난수·시계·I/O·데이터셋 읽기가 없다(주입받는다). |
 | `tools/lab-service.js`, `tools/lab-solver-worker.js` | 솔버 연구실의 서비스: 서버가 들고 있는 스팟, 워커 스레드 하나의 풀이, 내용이 나가는 문(`labGate`). 학습 서비스 핸들러(`tools/drill-server.js`)가 첫 `/api/lab/*` 요청 때 만든다. |
 | `server/drill-public/lab.html`·`lab.js`·`lab-format.js`·`lab.css` | 솔버 연구실 페이지. 수치는 전부 `/api/lab/*`에서 받고, `shared/`의 솔버 상수를 import하지 않는다. |
+| `training/pushfold/` | 푸시/폴드 솔버의 순수 계층. `allin-format.js`(올인 에퀴티 표의 바이트 형식·조각·병합), `allin-build.js`(2인 정확 열거·3인 몬테카를로 생성), `allin-tables.js`(SHA-256을 대조하고 클래스 번호로 조회). |
+| `tools/build-allin-tables.js`, `tools/solver-cache-dir.js` | 올인 표를 조각으로 만들고 합치는 명령. 2인 표는 `training/data/allin2-v1.bin`으로 커밋하고, 3인 표(19.7 MB)는 해시(`allin3-v1.sha256`)만 커밋해 사용자 캐시에 만든다. |
 | `shared/reference.js` | 휴리스틱 기준표의 출처·허용 액션·분포 일치 계약. 학습 효과나 solver 권위로 승격하지 않는다. |
 | `shared/free-text.js` | 사유·메모 정규화(`normalizeFreeText`). 코드포인트·바이트 상한. import 없음. |
 | `shared/seat-roles.js` | 호스트 id `'user'`, 참가자 `h1..hK`, `isHumanSeat`/`humanIdsOf`/`seatLabel`. 서버는 `publish-contract.js` 재수출만 쓴다. |
