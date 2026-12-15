@@ -415,6 +415,21 @@ export async function startAppServer({
   // Host-only learning aids (hud, report, reveal): the current game and epoch
   // only, a closed projection, and no participant or spectator route.
   const insightCache = new Map();
+  // Each hand archive's exact identity, by name; an archive gone since the listing is simply not
+  // there. null when one cannot be described.
+  function archiveIdentities(sessionDir) {
+    let names;
+    try {names=fs.readdirSync(path.join(sessionDir,'hands')).filter(name=>/^hand-\d+\.json$/.test(name)).sort();}
+    catch(error) {return error?.code==='ENOENT'?[]:null;}
+    const out=[];
+    for(const name of names) {
+      let leaf;
+      try {leaf=statExact(path.join(sessionDir,'hands',name));}
+      catch(error) {if(error?.code==='ENOENT')continue;return null;}
+      out.push([name,String(leaf.dev),String(leaf.ino),leaf.size,leaf.mtimeMs,leaf.ctimeMs]);
+    }
+    return out;
+  }
   async function serveInsight(req,res,gameId,kind) {
     if (req.method !== 'GET') {json(res,405,{code:'METHOD_NOT_ALLOWED'});return;}
     const snapshot=manager.snapshot(),current=manager.current;
@@ -429,18 +444,13 @@ export async function startAppServer({
         // One build per committed state file; the report reads every archived hand. The identity is
         // exact (#308): a Number-valued ino past 2^53 (Windows) can match a replacement.
         const stat=statExact(path.join(current.sessionDir,'state.json'));
-        // ...and every hand archive it reads: a restored archive under the same state is read again.
-        const archives=[];
-        let names=[];
-        try {names=fs.readdirSync(path.join(current.sessionDir,'hands')).filter(name=>/^hand-\d+\.json$/.test(name)).sort();}
-        catch(error) {if(error.code!=='ENOENT')throw error;}
-        for(const name of names) {
-          const leaf=statExact(path.join(current.sessionDir,'hands',name));
-          archives.push([name,String(leaf.dev),String(leaf.ino),leaf.size,leaf.mtimeMs,leaf.ctimeMs]);
-        }
-        const key=JSON.stringify([kind,gameId,String(stat.dev),String(stat.ino),stat.size,stat.mtimeMs,stat.ctimeMs,archives]);
-        body=insightCache.get(kind)?.key===key?insightCache.get(kind).body:null;
-        if(!body){body=kind==='hud'?readHud(current.sessionDir):readReport(current.sessionDir);insightCache.set(kind,{key,body});}
+        // The report also holds for every hand archive it reads (a restored archive under the same
+        // state is read again); one that cannot be described leaves this report uncached. The HUD
+        // reads the state alone.
+        const archives=kind==='report'?archiveIdentities(current.sessionDir):[];
+        const key=archives===null?null:JSON.stringify([kind,gameId,String(stat.dev),String(stat.ino),stat.size,stat.mtimeMs,stat.ctimeMs,archives]);
+        body=key!==null&&insightCache.get(kind)?.key===key?insightCache.get(kind).body:null;
+        if(!body){body=kind==='hud'?readHud(current.sessionDir):readReport(current.sessionDir);if(key!==null)insightCache.set(kind,{key,body});}
       }
       const latest=manager.snapshot();
       if(manager.current?.gameId!==gameId || latest.gameEpoch!==snapshot.gameEpoch) {json(res,409,{code:'STALE_GAME'});return;}

@@ -59,7 +59,16 @@ function custom(shares, seats) {
 // Each value is read once and the copy is what is checked and stored, so a value that reads
 // differently a second time (a getter, an accessor element) cannot pass as one thing and be
 // stored as another.
-const snapshotShares = (shares) => (Array.isArray(shares) ? Array.from(shares) : shares);
+// A list is copied by index, its length read once (never through its own iterator, which could
+// give other values than its elements).
+const snapshotShares = (shares) => {
+  if (!Array.isArray(shares)) return shares;
+  const length = shares.length;
+  if (!Number.isSafeInteger(length) || length < 1 || length > 9) throw invalid('one share per paid place, at most one per seat');
+  const copy = [];
+  for (let i = 0; i < length; i += 1) copy.push(shares[i]);
+  return copy;
+};
 
 export function normalizePayouts(input, { seats } = {}) {
   checkSeats(seats);

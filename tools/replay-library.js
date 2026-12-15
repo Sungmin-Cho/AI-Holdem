@@ -748,10 +748,20 @@ export function createReplayLibrary(storeDir, options = {}) {
       if (info.completed > MAX_HAND_NO) throw overLimit();
       const stat = read.stat;
       // A summary built from this game holds for the state file and every hand archive it
-      // read (a restored archive under the same state is read again).
+      // read (a restored archive under the same state is read again). An archive that cannot
+      // be described leaves the game unreusable, and the hands below are read as before (an
+      // unreadable one is counted, not the whole game).
       const archives = createHash('sha256');
+      let reusable = true;
       for (let handNo = 1; handNo <= info.completed; handNo += 1) {
-        const leaf = lstatOrNull(path.join(root, CATALOG, SESSIONS, gameId, 'hands', handFileName(handNo)));
+        let leaf;
+        try {
+          leaf = lstatOrNull(path.join(root, CATALOG, SESSIONS, gameId, 'hands', handFileName(handNo)));
+        } catch {
+          reusable = false;
+          archives.update(`${handNo}:?\n`);
+          continue;
+        }
         archives.update(leaf ? `${handNo}:${leaf.dev}:${leaf.ino}:${leaf.size}:${leaf.mtimeMs}:${leaf.ctimeMs}\n` : `${handNo}:-\n`);
       }
       const identity = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, info.completed, info.status, archives.digest('hex')].join(':');
@@ -760,7 +770,7 @@ export function createReplayLibrary(storeDir, options = {}) {
         solo: info.seats.every((seat) => seat.kind === 'ai' || seat.playerId === 'user'),
         seats: info.seats.length, stackBb: info.stackBb, policy: null,
       };
-      if (known !== null && known === identity) return { identity, meta, reused: true };
+      if (reusable && known !== null && known === identity) return { identity, meta, reused: true };
       const game = { gameId, info };
       const hands = [];
       let unreadable = 0;

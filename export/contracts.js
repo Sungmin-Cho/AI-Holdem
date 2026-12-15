@@ -36,7 +36,9 @@ function anteHandMismatch(hand) {
   if (!hand.blinds.every((blind) => Number.isInteger(blind) && blind >= 1)) return 'blinds are not chip counts';
   // The closed row the engine writes, of a positive amount: its payer, amount and all-in
   // mark are then checked against the big blind below.
-  if ([...hand.antes].some((row) => !isPlainObject(row) || Object.keys(row).length !== 3 || !(row.amount > 0))) return 'ante row is not closed';
+  // Nothing is read from a value that only coerces to a number or a name.
+  if ([...hand.antes].some((row) => !isPlainObject(row) || Object.keys(row).length !== 3 || typeof row.playerId !== 'string'
+    || !Number.isSafeInteger(row.amount) || row.amount <= 0 || typeof row.allIn !== 'boolean')) return 'ante row is not closed';
   const blindSeats = blindSeatsOfHand(hand);
   if (!blindSeats || hand.posts.length !== 2 || [0, 1].some((index) => {
     const post = hand.posts[index];
@@ -110,7 +112,13 @@ export function validateCanonicalHand(hand) {
     }
   }
   if (hand.antes !== undefined) {
-    const mismatch = Array.isArray(hand.antes) ? anteHandMismatch(hand) : 'ante rows are not a list';
+    // A row this check cannot read (one that throws when read) is a hand it cannot vouch for.
+    let mismatch;
+    try {
+      mismatch = Array.isArray(hand.antes) ? anteHandMismatch(hand) : 'ante rows are not a list';
+    } catch {
+      mismatch = 'ante hand is not readable';
+    }
     if (mismatch) return { exportStatus: 'unsupported', reason: mismatch };
   }
   return { exportStatus: 'ok' };

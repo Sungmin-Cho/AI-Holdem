@@ -97,34 +97,80 @@ export function anteLedgerHolds(hand, antes) {
     bets[post.playerId] = post.amount;
   }
   for (const row of antes) pay(row.playerId, row.amount, false);
-  let street = 'preflop';
+  // Each payment is the one the engine charges for its verb at that point (engine/hand.js
+  // applyAction; the browser replay checks the same, with the turn order): a check owes
+  // nothing, a call is exactly what is owed (or the whole stack, when less), a raise is to
+  // more than the bet, at least a full raise unless it is the whole stack. Preflop the bet
+  // is the level's big blind, even over a short big blind's post (a whole number that may pass
+  // 2^53, as every reader takes a level's blinds).
+  const bigBlind = Array.isArray(hand.blinds) ? hand.blinds[1] : undefined;
+  if (!Number.isInteger(bigBlind) || bigBlind < 1) return false;
+  let currentBet = bigBlind;
+  let lastRaiseSize = bigBlind;
   const foldedSoFar = new Set();
+  const behind = (playerId) => start[playerId] - spent[playerId];
+  // Rules 2 and 3: a seat that is the only one left able to put chips in matches no more
+  // than the most another seat still in has bet.
+  const betToMatch = (playerId) => {
+    const open = seats.filter((id) => !foldedSoFar.has(id) && behind(id) > 0);
+    if (open.length !== 1 || open[0] !== playerId) return currentBet;
+    const others = seats.filter((id) => id !== playerId && !foldedSoFar.has(id)).map((id) => bets[id] ?? 0);
+    return others.length ? Math.min(currentBet, Math.max(...others)) : currentBet;
+  };
+  // A street closes only with every seat still in and able to pay matched (no chips are
+  // left owing on it).
+  const streetSettled = () => seats.filter((id) => !foldedSoFar.has(id)).length < 2
+    || seats.every((id) => foldedSoFar.has(id) || behind(id) === 0 || (bets[id] ?? 0) >= betToMatch(id));
+  const STREETS = ['preflop', 'flop', 'turn', 'river'];
+  let street = 'preflop';
   for (const action of hand.actions) {
     // Every action is a dealt seat's, named by a string: any other key would charge the
     // same stack as the string it reads as.
     if (!action || typeof action !== 'object' || typeof action.playerId !== 'string' || !Object.hasOwn(spent, action.playerId)) return false;
+    if (!['fold', 'check', 'call', 'raise'].includes(action.action)) return false;
     // Only a seat that can still act does: one that has folded, or has nothing left (all
-    // in, the ante included), has no turn.
-    if (foldedSoFar.has(action.playerId) || spent[action.playerId] === start[action.playerId]) return false;
-    if (action.action === 'fold') foldedSoFar.add(action.playerId);
+    // in, the ante included), has no turn; and none once every other seat has folded.
+    if (foldedSoFar.has(action.playerId) || behind(action.playerId) === 0
+      || seats.filter((id) => !foldedSoFar.has(id)).length < 2) return false;
     if (action.potTotal !== undefined && action.potTotal !== paid) return false;
     // The stacks the engine recorded before the action are what each seat brought less
     // what it has paid (the canonical hand carries none).
     if (Object.hasOwn(action, 'stacks') && (!action.stacks || typeof action.stacks !== 'object'
       || seats.some((playerId) => action.stacks[playerId] !== start[playerId] - spent[playerId]))) return false;
     if (action.street !== street) {
+      // The next street, after the one before is settled.
+      if (STREETS.indexOf(action.street) !== STREETS.indexOf(street) + 1 || !streetSettled()) return false;
       street = action.street;
       bets = {};
+      currentBet = 0;
+      lastRaiseSize = bigBlind;
     }
-    if (action.action === 'call' || action.action === 'raise') {
+    const before = bets[action.playerId] ?? 0;
+    const owed = Math.min(Math.max(0, betToMatch(action.playerId) - before), behind(action.playerId));
+    if (action.action === 'fold') {
+      foldedSoFar.add(action.playerId);
+    } else if (action.action === 'check') {
+      if (owed > 0) return false;
+    } else if (action.action === 'call') {
+      if (owed <= 0 || action.amount !== owed) return false;
+      pay(action.playerId, owed, true);
+      bets[action.playerId] = before + owed;
+    } else {
       // A raise is to a chip count; nothing is read from a value that only coerces to one.
-      if (!chips(action.amount)) return false;
-      const before = bets[action.playerId] ?? 0;
-      const added = action.action === 'call' ? action.amount : action.amount - before;
+      if (!chips(action.amount) || action.amount <= currentBet) return false;
+      const added = action.amount - before;
+      const most = before + behind(action.playerId);
+      if (added > behind(action.playerId)) return false;
+      const minTo = currentBet + lastRaiseSize;
+      if (minTo > most ? action.amount !== most : action.amount < minTo) return false;
+      if (action.amount >= minTo) lastRaiseSize = action.amount - currentBet;
+      currentBet = action.amount;
       if (!pay(action.playerId, added, true)) return false;
-      bets[action.playerId] = before + added;
+      bets[action.playerId] = action.amount;
     }
   }
+  // The last street is settled too: nothing is left owing when the hand ends.
+  if (!streetSettled()) return false;
   const allIn = new Set(hand.allIn);
   // Each all-in seat is a dealt seat named by a string, as every action is.
   if (allIn.size !== hand.allIn.length || [...allIn].some((playerId) => typeof playerId !== 'string' || !Object.hasOwn(start, playerId))

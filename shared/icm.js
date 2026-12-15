@@ -19,14 +19,27 @@ function invalid(message) {
   return error;
 }
 
-export function icmEquities(stacks, prizes) {
-  if (!Array.isArray(stacks) || stacks.length < 1 || stacks.length > MAX_SEATS) throw invalid('stacks must list 1 to 9 seats');
+// Each list is read once, by index (its length too): what is checked is what is computed with.
+function copyOf(list) {
+  const length = list.length;
+  const copy = [];
+  for (let i = 0; i < length; i += 1) copy.push(list[i]);
+  return copy;
+}
+
+export function icmEquities(stackList, prizeList) {
+  if (!Array.isArray(stackList)) throw invalid('stacks must list 1 to 9 seats');
+  const stackCount = stackList.length;
+  if (!(stackCount >= 1 && stackCount <= MAX_SEATS)) throw invalid('stacks must list 1 to 9 seats');
+  const stacks = copyOf(stackList);
   // Indexed loops: `every` skips the holes of a sparse list, which would then come back
   // as holes in the result.
   for (let i = 0; i < stacks.length; i += 1) {
     if (!Number.isSafeInteger(stacks[i]) || stacks[i] < 0) throw invalid('stacks must be non-negative integer chips');
   }
-  if (!Array.isArray(prizes) || prizes.length < 1) throw invalid('prizes must list at least one place');
+  if (!Array.isArray(prizeList)) throw invalid('prizes must list at least one place');
+  const prizes = copyOf(prizeList);
+  if (prizes.length < 1) throw invalid('prizes must list at least one place');
   for (let k = 0; k < prizes.length; k += 1) {
     if (!Number.isSafeInteger(prizes[k]) || prizes[k] < 0) throw invalid('prizes must be non-negative whole units');
   }

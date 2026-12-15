@@ -5,6 +5,8 @@ import path from 'node:path';
 import {createOwnedTempDir} from './helpers/owned-fixtures.mjs';
 import {startAppServer} from '../tools/app-server.js';
 import {createRoomManager} from '../tools/room-manager.js';
+import {applyAction,createGame,legalFor,startHand} from '../engine/hand.js';
+import {saveState,writeHandArchive} from '../engine/state.js';
 const gameId='00000000-0000-4000-8000-000000000009',epoch='ab'.repeat(32);
 async function fixture(t,{initial='playing',mode='cash-training',summaryCache}={}) {
  const root=createOwnedTempDir('summary-api'),room=createRoomManager({storeDir:root});
@@ -85,4 +87,44 @@ test('participant final uses complete cached net and rank without triggering a b
  const response=await fetch(f.app.publicOrigin+'/api/p/state',{headers:f.participant});
  const data=await response.json();assert.equal(builds,0);
  assert.deepEqual(data.game.final.stacks.map(row=>[row.playerId,row.net,row.rank]),[['user',-10,2],['h1',10,1]]);
+});
+
+// Issue 406 (round i22): with the real summary cache, a participant's final net and rank come
+// only from a summary built under the state's rules and from the archives it read.
+test('participant final net and rank follow the state rules and the archives the cached summary read',async t=>{
+ const f=await fixture(t,{initial:'completed',mode:'tournament'});
+ // Heads-up host against the guest at 25/50: the small blind raises to 150, the big blind folds
+ // its blind and its ante.
+ const handAt=bbPercent=>{
+  let state=createGame({aiCount:0,mode:'tournament',participants:[{playerId:'h1',participantId:'pa',name:'Guest'}],hostName:'Host',seatOrder:['user','h1'],
+   button:0,startStack:1000,ante:{format:'bb',bbPercent}});
+  state=startHand(state).state;
+  const opener=legalFor(state).toAct;
+  state=applyAction(state,opener,'raise',150).state;
+  return applyAction(state,legalFor(state).toAct,'fold').state;
+ };
+ const game=handAt(50);
+ fs.rmSync(path.join(f.root,'state.json'));
+ writeHandArchive(f.root,game.lastHand);
+ saveState(f.root,game);
+ const host=await fetch(f.app.origin+`/api/game/${gameId}/summary`,{headers:f.headers});
+ assert.equal(host.status,200);
+ const built=await host.json();
+ assert.equal(built.complete,true);
+ const winner=game.lastHand.pots[0].winners[0].playerId;
+ const finalOf=async()=>(await (await fetch(f.app.publicOrigin+'/api/p/state',{headers:f.participant})).json()).game.final.stacks;
+ const ranked=rows=>rows.map(row=>[row.playerId,row.net??null,row.rank??null]).sort((a,b)=>a[0].localeCompare(b[0]));
+ const expected=[['h1',winner==='h1'?75:-75,winner==='h1'?1:2],['user',winner==='user'?75:-75,winner==='user'?1:2]];
+ assert.deepEqual(ranked(await finalOf()),expected);
+ // The state restored under a 100% ante: the 50% summary is not this game's.
+ const stateFile=path.join(f.root,'state.json'),saved=fs.readFileSync(stateFile);
+ const restored=JSON.parse(saved);restored.config.ante={format:'bb',bbPercent:100};
+ fs.writeFileSync(stateFile,JSON.stringify(restored));
+ assert.ok((await finalOf()).every(row=>!Object.hasOwn(row,'net')&&!Object.hasOwn(row,'rank')));
+ fs.writeFileSync(stateFile,saved);
+ assert.deepEqual(ranked(await finalOf()),expected);
+ // The same state, hand 1's archive restored from a 100% ante game: not what the summary read.
+ const archive=path.join(f.root,'hands','hand-0001.json'),swap=`${archive}.swap`;
+ fs.writeFileSync(swap,JSON.stringify(handAt(100).lastHand));fs.renameSync(swap,archive);
+ assert.ok((await finalOf()).every(row=>!Object.hasOwn(row,'net')&&!Object.hasOwn(row,'rank')));
 });

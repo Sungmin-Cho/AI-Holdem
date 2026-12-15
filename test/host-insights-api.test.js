@@ -108,3 +108,33 @@ test('the host report is read again when a hand archive is restored under an unc
   const after=await (await fetch(url,{headers:f.headers})).json();
   assert.deepEqual([after.hands,after.unreadable],[0,1]);
 });
+
+// Issue 406 (round i22): the HUD reads the state alone, and the report's archive identities
+// never cost the response: an archive gone since the listing is not there, and archives that
+// cannot be listed leave the report uncached.
+test('the HUD and report answer while an archive vanishes or the archive folder cannot be listed',async t=>{
+  const f=await fixture(t);
+  const hands=path.join(f.root,'hands');
+  // An entry that names nothing by the time it is read (a restore in progress).
+  fs.symlinkSync(path.join(f.root,'gone.json'),path.join(hands,'hand-0002.json'));
+  for(const kind of ['hud','report']) {
+    const response=await fetch(f.app.origin+`/api/game/${gameId}/${kind}`,{headers:f.headers});
+    assert.equal(response.status,200,kind);
+  }
+  fs.unlinkSync(path.join(hands,'hand-0002.json'));
+  if(process.platform==='win32' || process.getuid?.()===0) return;
+  // Searchable, not listable: the state and each named archive can still be read.
+  fs.chmodSync(hands,0o300);
+  t.after(()=>fs.chmodSync(hands,0o755));
+  const hud=await fetch(f.app.origin+`/api/game/${gameId}/hud`,{headers:f.headers});
+  assert.equal(hud.status,200);
+  const url=f.app.origin+`/api/game/${gameId}/report`;
+  const before=await (await fetch(url,{headers:f.headers})).json();
+  assert.deepEqual([before.hands,before.unreadable],[1,0]);
+  // Uncached: hand 1 restored as a record of unknown rules is read on the next request.
+  const swap=path.join(hands,'hand-0001.json.swap');
+  fs.writeFileSync(swap,JSON.stringify({...f.state.lastHand,rulesVersion:4}));
+  fs.renameSync(swap,path.join(hands,'hand-0001.json'));
+  const after=await (await fetch(url,{headers:f.headers})).json();
+  assert.deepEqual([after.hands,after.unreadable],[0,1]);
+});

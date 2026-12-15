@@ -9,7 +9,8 @@ import { saveState, writeHandArchive } from '../engine/state.js';
 import { newDeck } from '../engine/cards.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { redactRecord, turnSummary, viewFor } from '../engine/views.js';
-import { anteLedgerHolds, fullAnteAttainable, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
+import { anteLedgerHolds, fullAnteAttainable, replayRecord, rulesOfRecord, uncalledReturnOf } from '../shared/hand-replay.js';
+import { icmEquities } from '../shared/icm.js';
 import { collectPrivateLiterals, materializeHandReplay, validatePrivateEngineState, validatePrivateRecord } from '../publish-contract.js';
 import { validateEventsAgainstEngine, validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
@@ -1293,13 +1294,16 @@ test('R17: an ante hand\'s chips are reconciled seat by seat, live and recorded'
   // The totals are whole chip counts: two seats of 2^53 - 1 cannot add up to a pot.
   const max = Number.MAX_SAFE_INTEGER;
   const huge = (stack) => ({
-    startStacks: { a: stack, b: stack }, tableSeats: ['a', 'b'], button: 'a',
+    startStacks: { a: stack, b: stack }, tableSeats: ['a', 'b'], button: 'a', blinds: [stack, stack],
     posts: [{ playerId: 'a', amount: stack }, { playerId: 'b', amount: stack }], actions: [],
     allIn: ['a', 'b'], folded: [], uncalledReturns: {}, endStacks: { a: stack, b: stack },
     pots: [{ potIndex: 0, amount: 2 * stack, eligible: ['a', 'b'], winners: [{ playerId: 'a', share: stack }, { playerId: 'b', share: stack }] }],
   });
   assert.equal(anteLedgerHolds(huge(100), []), true);
   assert.equal(anteLedgerHolds(huge(max), []), false);
+  // The bet each street opens at is the big blind: a hand without one, or with a 0 or
+  // fractional one, is not read.
+  for (const blinds of [undefined, [100, 0], [100, 99.5]]) assert.equal(anteLedgerHolds({ ...huge(100), blinds }, []), false, String(blinds));
   // A seat dealt in has chips: with a 0-chip small blind and the big blind's live chips
   // returned, no pot is left for the ante, which would vanish.
   assert.equal(anteLedgerHolds({
@@ -2354,6 +2358,183 @@ test('R24: no seat acts once all in or folded; a payout record is read once; a m
     assert.equal((text.text.match(/PokerStars Hand #/g) ?? []).length, 1);
     assert.match(text.text, /PokerStars Hand #AIHr24-2:/);
     assert.deepEqual(text.warnings.filter((warning) => warning.handNo === 1).map((warning) => warning.exportStatus), ['unsupported']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A record's chips made to agree after its actions were edited, by the ledger's own
+// arithmetic: the pot and stacks before each action, the return, the pots (paid to `winner`
+// where it is eligible), the folds, the all-ins and the end stacks. What is left is a record
+// whose only fault is the betting rule the edit broke.
+function settleChips(record, winner) {
+  const start = record.startStacks;
+  const seats = Object.keys(start);
+  const spent = Object.fromEntries(seats.map((id) => [id, 0]));
+  const contrib = { ...spent };
+  let paid = 0;
+  const pay = (id, amount, live) => { spent[id] += amount; if (live) contrib[id] += amount; paid += amount; };
+  let bets = {};
+  for (const post of record.posts) { pay(post.playerId, post.amount, true); bets[post.playerId] = post.amount; }
+  for (const row of record.antes ?? []) pay(row.playerId, row.amount, false);
+  let street = 'preflop';
+  for (const action of record.actions) {
+    if (action.street !== street) { street = action.street; bets = {}; }
+    if (Object.hasOwn(action, 'potTotal')) action.potTotal = paid;
+    if (Object.hasOwn(action, 'stacks')) action.stacks = Object.fromEntries(seats.map((id) => [id, start[id] - spent[id]]));
+    const before = bets[action.playerId] ?? 0;
+    if (action.action === 'call') { pay(action.playerId, action.amount, true); bets[action.playerId] = before + action.amount; }
+    if (action.action === 'raise') { pay(action.playerId, action.amount - before, true); bets[action.playerId] = action.amount; }
+  }
+  const folded = [...new Set(record.actions.filter((action) => action.action === 'fold').map((action) => action.playerId))];
+  const returns = uncalledReturnOf(contrib);
+  const left = Object.fromEntries(seats.map((id) => [id, contrib[id] - (returns[id] ?? 0)]));
+  const pots = [];
+  let previous = 0;
+  for (const level of [...new Set(Object.values(left).filter((value) => value > 0))].sort((a, b) => a - b)) {
+    let amount = 0;
+    const eligible = [];
+    for (const id of seats) {
+      amount += Math.max(0, Math.min(left[id], level) - previous);
+      if (left[id] >= level && !folded.includes(id)) eligible.push(id);
+    }
+    const last = pots.at(-1);
+    if (last && last.eligible.every((id) => eligible.includes(id))) last.amount += amount;
+    else pots.push({ amount, eligible });
+    previous = level;
+  }
+  pots[0].amount += (record.antes ?? []).reduce((total, row) => total + row.amount, 0);
+  const won = Object.fromEntries(seats.map((id) => [id, 0]));
+  record.pots = pots.map((pot, potIndex) => {
+    const to = pot.eligible.includes(winner) ? winner : pot.eligible[0];
+    won[to] += pot.amount;
+    return { potIndex, amount: pot.amount, eligible: pot.eligible, winners: [{ playerId: to, share: pot.amount }] };
+  });
+  record.folded = folded;
+  record.allIn = seats.filter((id) => spent[id] === start[id]);
+  record.uncalledReturns = returns;
+  record.endStacks = Object.fromEntries(seats.map((id) => [id, start[id] - spent[id] + (returns[id] ?? 0) + won[id]]));
+  return record;
+}
+
+// Issue 406 (round i22): the ledger charges each verb what the engine charges for it.
+test('R25: each payment of an ante hand is what the engine charges for its verb, and no street closes with chips owing', async () => {
+  const refusedEverywhere = (state, record, label) => {
+    assert.throws(() => rulesOfRecord(record), { code: 'REPLAY_RECORD_INVALID' }, label);
+    assert.throws(() => validatePrivateEngineState({ ...state, lastHand: record }), { code: 'PRIVATE_LITERAL_INVALID' }, label);
+    assert.equal(materializeHandReplay({ handNo: record.handNo, engineState: state, record, source: 'archive' }).unavailable, true, label);
+    assert.equal(validateCanonicalHand(normalizeHand(structuredClone(record))).exportStatus, 'unsupported', label);
+  };
+  // 70-chip stacks at 25/50 with a 100% ante: the big blind posts 50 and its last 20 as the
+  // ante, all in. The small blind owes 25 and calls them; a call of 5 is not one.
+  const short = play(startHand(createGame({ aiCount: 1, button: 0, startStack: 70, ante: ANTE })).state, [['p1', 'call']]);
+  assert.deepEqual(short.lastHand.actions.map((action) => [action.playerId, action.action, action.amount]), [['p1', 'call', 25]]);
+  rulesOfRecord(short.lastHand);
+  const underpaid = settleChips(structuredClone(short.lastHand), 'user');
+  underpaid.actions[0].amount = 5;
+  settleChips(underpaid, 'user');
+  refusedEverywhere(short, underpaid, 'a call of less than is owed');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r25-'));
+  try {
+    writeHandArchive(dir, underpaid);
+    saveState(dir, short);
+    assert.equal((await createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir, state: short })).complete, false);
+    writeHandArchive(dir, short.lastHand);
+    const genuine = await createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir, state: short });
+    assert.equal(genuine.complete, true);
+    // The big blind's ante is dead money it alone paid: the hand nets its end stacks.
+    const nets = Object.fromEntries(['user', 'p1'].map((id) => [id, short.lastHand.endStacks[id] - short.lastHand.startStacks[id]]));
+    assert.deepEqual(genuine.hands[0].net, nets);
+    assert.equal(nets.user + nets.p1, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Deep stacks at 50%: each forged record keeps its chips in agreement and breaks one rule.
+  const deep = (script) => play(startHand(createGame({ aiCount: 1, button: 0, startStack: 1000, ante: { format: 'bb', bbPercent: 50 } })).state, script);
+  // A check by a seat that owes: limp, raise to 150, a check, then the fold.
+  const limpRaise = deep([['p1', 'call'], ['user', 'raise', 150], ['p1', 'fold']]);
+  rulesOfRecord(limpRaise.lastHand);
+  const owes = structuredClone(limpRaise.lastHand);
+  owes.actions.splice(2, 0, { ...owes.actions[2], action: 'check' });
+  refusedEverywhere(limpRaise, settleChips(owes, 'user'), 'a check that owes');
+  // A raise short of a full one that is not the whole stack: 150, then 200 (a full raise is
+  // to 250), then the fold.
+  const reraised = deep([['p1', 'raise', 150], ['user', 'raise', 250], ['p1', 'fold']]);
+  rulesOfRecord(reraised.lastHand);
+  const shortRaise = structuredClone(reraised.lastHand);
+  shortRaise.actions[1].amount = 200;
+  refusedEverywhere(reraised, settleChips(shortRaise, 'user'), 'a raise short of a full raise');
+  // ...while a short all-in raise is one: a 220-chip big blind (50, then its 25 ante) puts
+  // in its last 145, to 195, short of the full raise to 250.
+  const unequal = createGame({ aiCount: 1, button: 0, startStack: 1000, ante: { format: 'bb', bbPercent: 50 } });
+  unequal.seats.find((seat) => seat.playerId === 'user').stack = 220;
+  const shortShove = play(startHand(unequal).state, [['p1', 'raise', 150], ['user', 'raise', 195], ['p1', 'call']]);
+  assert.deepEqual(shortShove.lastHand.allIn, ['user']);
+  rulesOfRecord(shortShove.lastHand);
+  assert.equal(validateCanonicalHand(normalizeHand(structuredClone(shortShove.lastHand))).exportStatus, 'ok');
+  // A street skipped: the flop's checks dropped, the turn's next.
+  const checkedDown = deep([['p1', 'call'], ['user', 'check'], ['user', 'check'], ['p1', 'check'], ['user', 'check'], ['p1', 'check'], ['user', 'check'], ['p1', 'check']]);
+  rulesOfRecord(checkedDown.lastHand);
+  const skipped = structuredClone(checkedDown.lastHand);
+  skipped.actions = skipped.actions.filter((action) => action.street !== 'flop');
+  refusedEverywhere(checkedDown, settleChips(skipped, 'user'), 'a street skipped');
+  // Chips left owing when the hand ends: a raise to 150 the big blind never answers.
+  const opened = deep([['p1', 'raise', 150], ['user', 'fold']]);
+  const unanswered = structuredClone(opened.lastHand);
+  unanswered.actions = unanswered.actions.slice(0, 1);
+  refusedEverywhere(opened, settleChips(unanswered, 'p1'), 'chips owing at the end');
+});
+
+// Issue 406 (round i22): what is checked is what is used, for payouts, ICM and canonical rows.
+test('R26: payout lists and ICM inputs are read once by index, and a canonical ante row that is not a number is warned', () => {
+  // A stored record's share that reads 6000 once and 4000 after is stored as checked.
+  let reads = 0;
+  const shifting = [6000, 4000];
+  Object.defineProperty(shifting, 0, { get: () => (reads++ === 0 ? 6000 : 4000), enumerable: true });
+  assert.deepEqual(createGame({ aiCount: 2, payouts: { presetId: 'custom', shares: shifting } }).config.payouts, { presetId: 'custom', shares: [6000, 4000] });
+  // A list is its elements, not what its iterator gives: [4000, 6000] pays a lower place more,
+  // whatever order its iterator yields.
+  const ascending = [4000, 6000];
+  ascending[Symbol.iterator] = function* reversed() { yield 6000; yield 4000; };
+  assert.throws(() => createGame({ aiCount: 2, payouts: ascending }), /PAYOUTS_INVALID|상금/);
+  assert.throws(() => createGame({ aiCount: 2, payouts: { presetId: 'custom', shares: ascending } }), /PAYOUTS_INVALID|상금/);
+
+  // ICM computes with the values it checked: equal stacks have equal equity, and a prize that
+  // reads -1 after its check is never used.
+  let prizeReads = 30;
+  const prizes = [100, 30];
+  Object.defineProperty(prizes, 1, { get: () => prizeReads++, enumerable: true });
+  assert.deepEqual(icmEquities([50, 50], prizes), [65, 65]);
+  let flips = 0;
+  const sign = [1];
+  Object.defineProperty(sign, 0, { get: () => (flips++ < 1 ? 1 : -1), enumerable: true });
+  assert.deepEqual(icmEquities([1, 1], sign), [0.5, 0.5]);
+  let stackReads = 0;
+  const stacks = [50, 50];
+  Object.defineProperty(stacks, 0, { get: () => (stackReads++ === 0 ? 50 : 5000), enumerable: true });
+  assert.deepEqual(icmEquities(stacks, [100, 30]), [65, 65]);
+
+  // A canonical ante row whose amount is not a number is warned and left out; the next hand
+  // is printed.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r26-'));
+  try {
+    let game = createGame({ aiCount: 1, button: 0, ante: { format: 'bb', bbPercent: 50 } });
+    for (let n = 0; n < 2; n += 1) {
+      const start = startHand(game).state;
+      game = applyAction(start, legalFor(start).toAct, 'fold').state;
+      writeHandArchive(dir, game.lastHand);
+    }
+    saveState(dir, game);
+    for (const amount of [{ toString: null }, '25', 12.5]) {
+      const canonical = buildCanonical(dir);
+      assert.equal(canonical.hands[0].antes.length, 1);
+      canonical.hands[0].antes[0].amount = amount;
+      const text = buildText(canonical, { gameId: 'r26' });
+      assert.equal((text.text.match(/PokerStars Hand #/g) ?? []).length, 1, JSON.stringify(amount));
+      assert.match(text.text, /PokerStars Hand #AIHr26-2:/);
+      assert.deepEqual(text.warnings.filter((warning) => warning.handNo === 1).map((warning) => warning.exportStatus), ['unsupported']);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

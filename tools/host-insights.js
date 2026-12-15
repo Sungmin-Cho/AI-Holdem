@@ -65,7 +65,6 @@ export function gameChecksOf(records, { seats = [], reveal = 'showdown', key = '
         summary = { signature, checks: summarizeGame({}, [{ replay: replayRecord(record, { reveal, humanIds }), decisions: toProcessReview(record).decisions }],
           { dataset: null, factsOf: decisionFacts, checksOnly: true }) };
       } catch {
-        handChecks.byHand.delete(handNo);
         continue;
       }
       handChecks.byHand.set(handNo, summary);

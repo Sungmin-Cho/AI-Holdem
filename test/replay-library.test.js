@@ -12,6 +12,7 @@ import { saveState, writeHandArchive } from '../engine/state.js';
 import { replayRecord } from '../shared/hand-replay.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
 import { openContained } from '../tools/training-store.js';
+import { lstatExact } from '../shared/exact-stat.js';
 import { mulberry32 } from './helpers/fixtures.js';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 
@@ -1511,4 +1512,42 @@ test('many pre-read permission failures do not spend bytes or hide a healthy ses
   const page=await lib.listGames();assert.equal(page.games.length,10);
   assert.equal(page.games.find(row=>row.gameId===good.gameId).status,'unfinished');
   assert.equal(page.games.filter(row=>row.unavailableCode==='REPLAY_UNAVAILABLE').length,9);
+});
+
+// Issue 406 (round i22): the report's reuse is bound to every archive it reads, the last one
+// included, and an archive whose metadata cannot be read costs that hand, not the game.
+test('a report game is read again when its last archive is replaced, and an archive whose metadata fails is one unreadable hand', async () => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 1, seed: 11, cash: false, aiCount: 1, ante: { format: 'bb', bbPercent: 50 }, replayReveal: 'all' });
+  assert.equal(game.records.length, 1);
+  const { lib } = library(store);
+  const budget = () => ({ budget: { used: 0, limit: lib.reportReadBytes } });
+  const first = await lib.readReportGame(game.gameId, budget());
+  assert.equal(first.unreadable, 0);
+  assert.equal((await lib.readReportGame(game.gameId, { ...budget(), known: first.identity })).reused, true);
+  const opened = startHand(createGame({ aiCount: 1, startStack: 1000, ante: { format: 'bb', bbPercent: 100 } })).state;
+  const swap = `${handPath(game.dir, 1)}.swap`;
+  writeJson(swap, applyAction(opened, legalFor(opened).toAct, 'fold').state.lastHand);
+  fs.renameSync(swap, handPath(game.dir, 1));
+  const again = await lib.readReportGame(game.gameId, { ...budget(), known: first.identity });
+  assert.equal(again.reused, undefined);
+  assert.equal(again.unreadable, 1);
+
+  // Three hands; hand 2's archive answers lstat with EIO. The game is read with hands 1 and 3
+  // and one unreadable hand, never reused, every time.
+  const three = makeStore();
+  const cash = buildGame(three, { hands: 3, seed: 12, aiCount: 1 });
+  assert.equal(cash.records.length, 3);
+  // Matched by name, as the library reads the store under its own root path.
+  const lstat = (file, ...rest) => {
+    if (path.basename(file) === 'hand-0002.json') throw Object.assign(new Error('injected EIO'), { code: 'EIO' });
+    return lstatExact(file, ...rest);
+  };
+  const failing = library(three, { lstat }).lib;
+  const limit = () => ({ budget: { used: 0, limit: failing.reportReadBytes } });
+  const partial = await failing.readReportGame(cash.gameId, limit());
+  assert.deepEqual([partial.hands.length, partial.unreadable], [2, 1]);
+  const repeated = await failing.readReportGame(cash.gameId, { ...limit(), known: partial.identity });
+  assert.equal(repeated.reused, undefined);
+  assert.deepEqual([repeated.hands.length, repeated.unreadable], [2, 1]);
 });

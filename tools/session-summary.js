@@ -4,9 +4,17 @@ import {openContained} from './training-store.js';
 import {isHumanSeat} from '../shared/seat-roles.js';
 import {lstatExact} from '../shared/exact-stat.js';
 import {recordOfGameHolds,rulesOfRecord} from '../shared/hand-replay.js';
+import {createHash} from 'node:crypto';
 
 const MAX_BYTES=256*1024,MAX_HANDS=1000,BATCH=25;
 const integer=value=>Number.isSafeInteger(value);
+// The rules a summary is built under: the game's ante (its format and share, read by field, so
+// the key order of a restored state does not matter), or none.
+const rulesKeyOf=config=>{
+  if(!Object.hasOwn(config??{},'ante'))return 'none';
+  const ante=config.ante;
+  return JSON.stringify([ante?.format??null,ante?.bbPercent??null]);
+};
 // Issue 406: a hand is summed as one of this game's only through the record allow-list
 // and under the game's rules (its ante, or none).
 function projectHand(record,handNo,playerIds,config) {
@@ -44,19 +52,33 @@ function archiveIdentity(sessionDir,name) {
   return [stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(':');
 }
 
+// What a summary read for one hand: its archive (by exact identity, under the rules), the
+// state's last hand while that archive is not written yet, or nothing readable.
+function sourceOf(sessionDir,name,handNo,engine,rules) {
+  try {return archiveIdentity(sessionDir,name)+'|'+rules;}
+  catch(error) {
+    if(error.code==='ENOENT'&&engine.lastHand?.handNo===handNo)return 'last:'+createHash('sha256').update(JSON.stringify(engine.lastHand)).digest('hex');
+    return 'unreadable';
+  }
+}
+const handCountOf=engine=>{
+  const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
+  return integer(completed)&&completed>=0?completed:0;
+};
+
 /** Cache only explicitly selected public fields; keep one game and one build. */
 export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>new Promise(setImmediate)}={}) {
   let current=null;
   const get=({gameId,sessionDir,state})=>{
     const key=gameId+':'+path.resolve(sessionDir);
-    if(current?.key!==key)current={key,gameId,records:new Map(),summary:null,summaryRules:null,flight:null,flightRules:null,token:null};
+    if(current?.key!==key)current={key,gameId,sessionDir,records:new Map(),summary:null,summaryRules:null,summarySources:null,flight:null,flightRules:null,token:null};
     const entry=current;
     // A projection holds for the game's rules it was checked under (its ante, or none), so a
     // build in flight answers only a request read under the same rules.
     let engine,rules;
     try {
       engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
-      rules=Object.hasOwn(engine.config??{},'ante')?JSON.stringify(engine.config.ante):'none';
+      rules=rulesKeyOf(engine.config);
     } catch(error) {entry.summary=null;return Promise.reject(error);}
     if(entry.flight&&entry.flightRules===rules)return entry.flight;
     // The latest build alone publishes its summary and clears the flight.
@@ -69,9 +91,11 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       const handCount=integer(completed)&&completed>=0?completed:0;
       let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&seats.length>=2;
       const hands=[];
+      const sources=[];
       for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
         if(handNo>1&&(handNo-1)%BATCH===0)await yieldTurn();
         const name='hand-'+String(handNo).padStart(4,'0')+'.json';
+        sources.push(sourceOf(sessionDir,name,handNo,engine,rules));
         let projected;
         try {
           let identity;
@@ -102,7 +126,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       if(!complete)for(const player of players)player.net=null;
       const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
         startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
-      if(entry.token===token){entry.summary=summary;entry.summaryRules=rules;}
+      if(entry.token===token){entry.summary=summary;entry.summaryRules=rules;entry.summarySources=sources;}
       return summary;
     })().catch(error=>{if(entry.token===token)entry.summary=null;throw error;}).finally(()=>{if(entry.token===token){entry.flight=null;entry.flightRules=null;}});
     entry.flight=flight;
@@ -110,13 +134,24 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
     return flight;
   };
   // With the state it is read against, a finished summary is given only under the rules it
-  // was built under.
+  // was built under, for the same hands, while every hand it read is still what it read: a
+  // restored archive, or an archive written over the state's last hand, is for get to read.
   const peek=(gameId,state)=>{
     if(current?.gameId!==gameId)return null;
     if(state!==undefined){
-      let rules;
-      try {rules=Object.hasOwn(state?.config??{},'ante')?JSON.stringify(state.config.ante):'none';} catch {return null;}
-      if(rules!==current.summaryRules)return null;
+      const entry=current,summary=entry.summary;
+      if(!summary)return null;
+      try {
+        const rules=rulesKeyOf(state?.config);
+        if(rules!==entry.summaryRules)return null;
+        const handCount=handCountOf(state);
+        if(handCount!==summary.handCount)return null;
+        for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
+          const name='hand-'+String(handNo).padStart(4,'0')+'.json';
+          if(sourceOf(entry.sessionDir,name,handNo,state,rules)!==entry.summarySources?.[handNo-1])return null;
+        }
+      } catch {return null;}
+      return summary;
     }
     return current.summary;
   };
