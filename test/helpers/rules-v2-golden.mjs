@@ -150,7 +150,9 @@ export async function buildGolden(root) {
   return { version: 1, builtWith: 'main@dbc64e0', games };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+// A bare `node --test` runs the helpers too, with no arguments: there is nothing to build then.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href
+  && (process.argv.length > 2 || !process.env.NODE_TEST_CONTEXT)) {
   const args = process.argv.slice(2);
   const root = args[args.indexOf('--root') + 1];
   const out = args[args.indexOf('--out') + 1];
