@@ -1,4 +1,4 @@
-import {finalScreen,payoutText,rankLabel,shareText} from './final-summary.js';
+import {equityText,finalScreen,payoutText,rankLabel,shareText} from './final-summary.js';
 import {paintFinalPanel} from './final-panel.js';
 import {appGameId, appEpoch, appFetch as transportFetch, eventStream, recoverFinalSnapshot, participantMode, authToken} from './app-transport.js';
 import { HOST_TOKEN_KEY, goToLogin, isRemoteHostPage, reloadWhenRestored } from './remote-host.js';
@@ -369,10 +369,8 @@ function showCoachToast(handNo) {
   coachToastTimer=setTimeout(()=>{toast.hidden=true;},8000);
 }
 const hudRow=(playerId)=>hudShown()?hud?.players?.find(row=>row.playerId===playerId)??null:null;
-const STANDINGS_BASIS={'hand-start':'핸드 시작 스택 기준',settled:'현재 스택 기준','last-hand':'마지막으로 끝난 핸드 기준'};
 const standingsCaption=(prizes)=>[`상금 ${payoutText(prizes.payouts)}`,
-  prizes.ranking==='incomplete'?'탈락 순위 기록 없음':null,
-  prizes.basis?`지분은 ${STANDINGS_BASIS[prizes.basis]} ICM 추정`:null].filter(Boolean).join(' · ');
+  prizes.ranking==='incomplete'?'탈락 순위 기록 없음':null,equityText(prizes)].filter(Boolean).join(' · ');
 // A player in play: the share of the chips and what it is worth in prizes. Out: the place and its prize.
 function standingsCell(prizes,playerId) {
   const seat=prizes.seats.find(row=>row.playerId===playerId);

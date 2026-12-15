@@ -1,4 +1,4 @@
-import {rankPlayers,rankLabel,shareText,payoutText,summarizeHands,graphPoints} from './final-summary.js';
+import {rankPlayers,rankLabel,shareText,payoutText,equityText,summarizeHands,graphPoints} from './final-summary.js';
 import {formatAmount,formatSignedAmount} from './chip-format.js';
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 const SVG='http://www.w3.org/2000/svg';
@@ -72,7 +72,7 @@ export function paintFinalPanel(container,{summary,view,viewer=null,standings=nu
     const unplaced=withPrize&&rows.some(row=>row.prize===null&&equityOf.has(row.playerId));
     container.append(node('p',[`상금 구조 ${payoutText(tournament.payouts)}`,
       tournament.ranking==='incomplete'?'탈락 순위 기록이 빠져 있어 칩 순서로 보입니다':null,
-      unplaced?'지분은 남은 칩으로 계산한 ICM 추정입니다':null].filter(Boolean).join(' · '),'final-payouts'));
+      unplaced?equityText(standings):null].filter(Boolean).join(' · '),'final-payouts'));
   }
   const data=summarizeHands(summary,viewer);
   if(!data){if(summary?.complete===false)container.append(node('p','일부 핸드 기록을 읽지 못해 생략했습니다'));return;}

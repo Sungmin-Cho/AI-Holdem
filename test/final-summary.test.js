@@ -84,14 +84,14 @@ test('cash results read in the fixed big blind without a meaningless final stack
 // Issue 406: a tournament that records its places is ranked by them, shared places together;
 // the players still in play have no place yet and stand above, by chips.
 test('recorded placements rank a tournament; without them, or with a gap, the ranking is by chips as before',()=>{
- const players=[['a',0,true],['b',700,false],['c',0,true],['d',300,false],['e',0,true]]
+ const players=[['a',0,true],['b',300,false],['c',0,true],['d',700,false],['e',0,true]]
   .map(([playerId,finalStack,out])=>({playerId,name:playerId.toUpperCase(),kind:'ai',finalStack,out,net:finalStack-200}));
- const placements=[{playerId:'e',place:5,placeTo:5,prize:0},{playerId:'c',place:3,placeTo:4,prize:1000},{playerId:'a',place:3,placeTo:4,prize:1000}];
+ const placements=[{playerId:'a',place:5,placeTo:5,prize:0},{playerId:'e',place:3,placeTo:4,prize:1000},{playerId:'c',place:3,placeTo:4,prize:1000}];
  const tournament={payouts:{presetId:'sng-50-30-20',shares:[5000,3000,2000]},ranking:'recorded',placements};
  const summary={complete:true,players,tournament};
  const rows=rankPlayers({summary,view:null});
  assert.deepEqual(rows.map(row=>[row.playerId,row.rank,row.rankTo,row.prize]),
-  [['b',null,null,null],['d',null,null,null],['a',3,4,1000],['c',3,4,1000],['e',5,5,0]]);
+  [['d',null,null,null],['b',null,null,null],['c',3,4,1000],['e',3,4,1000],['a',5,5,0]]);
  assert.ok(rows.every(row=>Object.hasOwn(row,'net')));
  assert.deepEqual(rows.map(rankLabel),['미확정','미확정','3–4','3–4','5']);
  // Totals that could not be read lose the net, not the places.

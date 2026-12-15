@@ -467,6 +467,11 @@ export async function runLobbyJourney(outDir) {
     await evaluate("document.querySelector('#table').contentDocument.querySelector('#tab-participants').click()");
     await browser(["screenshot", path.join(outDir, "tournament-participants.png")]);
     check("tournament-hud-prizes");
+    // Finish a hand: an aborted game's equities are the last finished hand's.
+    await wait(async () => {
+      await evaluate("(()=>{const b=document.querySelector('#table').contentDocument?.querySelector('#btn-fold');if(b&&!b.disabled&&!b.closest('[hidden]'))b.click();})()");
+      return readEngine().lastHand?.handNo >= 1 && readEngine().hand !== null;
+    }, 60000);
     await click("#menu");
     await state("paused");
     await wait(() => evaluate("(document.querySelector('#shell-context')?.textContent ?? '').includes('다음 레벨 일시정지')"));
@@ -485,11 +490,18 @@ export async function runLobbyJourney(outDir) {
     await wait(()=>evaluate("document.querySelector('#table').contentDocument.querySelector('#review-overlay')?.hidden===false"));
     assert.equal(await evaluate("!document.querySelector('#game').hidden && document.querySelector('#table').contentDocument===window.__endingFrame"),true);
     check("final-overlay-ended");
-    // Stopped in the first hand: nobody has a place yet, and the host sees what each stack is worth.
+    // Stopped early: a seat still in has no place, and the host sees what its stack was worth.
     const finalRows = "JSON.stringify([...document.querySelector('#table').contentDocument.querySelectorAll('.final-ranking tr')].map((row)=>[row.cells[0].textContent,row.cells[row.cells.length-1].textContent]))";
-    await wait(async () => JSON.parse(await evaluate(finalRows)).at(-1)?.[1] === "지분 11.1%", 30000);
-    assert.deepEqual(JSON.parse(await evaluate(finalRows)), [["순위", "상금"], ...Array(9).fill(["미확정", "지분 11.1%"])]);
-    assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('.final-payouts').textContent"), /^상금 구조 .*% · 지분은 남은 칩으로 계산한 ICM 추정입니다$/);
+    await wait(async () => /^지분 /.test(JSON.parse(await evaluate(finalRows))[1]?.[1] ?? ""), 30000);
+    const [finalHead, ...finalPlayers] = JSON.parse(await evaluate(finalRows));
+    assert.deepEqual(finalHead, ["순위", "상금"]);
+    assert.equal(finalPlayers.length, 9);
+    const placed = readEngine().placements.length;
+    finalPlayers.forEach(([rank, prize], index) => {
+      if (index < 9 - placed) assert.match(`${rank} ${prize}`, /^미확정 지분 \d+(\.\d)?%$/);
+      else assert.match(`${rank} ${prize}`, /^\d(–\d)? \d+(\.\d+)?%$/);
+    });
+    assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('.final-payouts').textContent"), /^상금 구조 .*% · 지분은 마지막으로 끝난 핸드의 스택 기준 ICM 추정$/);
     await browser(["screenshot", path.join(outDir, "tournament-final.png")]);
     check("tournament-final-prizes");
     await click("#result-modes");

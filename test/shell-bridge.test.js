@@ -117,7 +117,7 @@ test('sanitizeContext rejects non-objects and requires identity and connection s
   assert.equal(sanitizeContext(context({ handNo: -1 })).handNo, null);
   assert.equal(sanitizeContext(context({ mode: 'weird' })).mode, null);
   // The big-blind ante (issue 406) is a positive chip amount or nothing.
-  assert.equal(sanitizeContext(context({ ante: 50 })).ante, 50);
+  for (const ante of [1, 50]) assert.equal(sanitizeContext(context({ ante })).ante, ante);
   for (const ante of [undefined, null, 0, -50, 12.5, '50', ['As']]) assert.equal(sanitizeContext(context({ ante })).ante, null, String(ante));
 });
 

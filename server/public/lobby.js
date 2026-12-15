@@ -866,7 +866,7 @@ function setupFromForm() {
 // The seats a game started now would have: an open room's own count (a new tab on an open room
 // still has its form's default, and the server seats the room's count), or the host and the AIs.
 function roomSeatsOf() {
-  return roomIsLive() ? snapshot.room.totalSeats ?? Number($("total-seats")?.value || 6) : null;
+  return roomIsLive() ? snapshot.room.totalSeats : null;
 }
 // "50, 30, 20" in percent, at most two decimals each, as parts of 10000. Anything else gives an
 // empty list, which the setup check refuses as payouts.

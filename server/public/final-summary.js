@@ -27,6 +27,9 @@ export function rankPlayers({summary,view,tournament=summary?.tournament}) {
 export const shareText=(parts,digits=2)=>`${Number((parts/100).toFixed(digits))}%`;
 /** A payout structure by place, first place first. */
 export const payoutText=payouts=>payouts.shares.length===1?'승자 독식':payouts.shares.map(share=>shareText(share)).join(' / ');
+const EQUITY_BASIS={'hand-start':'핸드 시작 스택',settled:'현재 스택','last-hand':'마지막으로 끝난 핸드의 스택'};
+/** What the host's prize equities were computed from, or null when there are none. */
+export const equityText=standings=>standings?.basis?`지분은 ${EQUITY_BASIS[standings.basis]} 기준 ICM 추정`:null;
 /** "3", "3–4" for a shared place, and no place yet for a player still in play. */
 export function rankLabel({rank,rankTo}) {
   if(rank===undefined)return '—';

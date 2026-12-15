@@ -132,7 +132,7 @@ test('a form whose cash stack is in chips sends stackBb 100 once the preset is c
 
 test('while a session room is open the preset cannot be chosen and is never shown as applied', () => {
   for (const status of ['open', 'locked']) {
-    const { context, $, form } = lobby({ room: { status } });
+    const { context, $, form } = lobby({ room: { status, totalSeats: 6 } });
     context.paintPreset();
     assert.equal($('training-preset').disabled, true, status);
     assert.equal($('training-preset-room').hidden, false, status);
@@ -142,12 +142,12 @@ test('while a session room is open the preset cannot be chosen and is never show
     assert.equal(JSON.stringify(context.setupFromForm()), before, 'a click that slipped through changes nothing');
     assert.equal(form.form.changes.length, 0);
     // Even a form that holds the preset values is not "applied": the request names totalSeats.
-    const live = lobby({ room: { status }, form: lobbyForm({ hands: 50, pace: 'fast' }) });
+    const live = lobby({ room: { status, totalSeats: 6 }, form: lobbyForm({ hands: 50, pace: 'fast' }) });
     assert.equal(live.context.setupFromForm().totalSeats, 6);
     assert.equal(live.context.presetMatches(), false);
   }
   // A closed room is not live: the preset is available again.
-  const closed = lobby({ room: { status: 'closed' } });
+  const closed = lobby({ room: { status: 'closed', totalSeats: 6 } });
   closed.context.paintPreset();
   assert.equal(closed.$('training-preset').disabled, false);
   assert.equal(closed.$('training-preset-room').hidden, true);
@@ -307,7 +307,7 @@ test('the setup summary repaints the preset, and the start or replace request is
   }
   // A room opened or closed later, with no form event: the summary repaint follows it.
   context.snapshot.state = 'lobby';
-  context.snapshot.room = { status: 'open' };
+  context.snapshot.room = { status: 'open', totalSeats: 6 };
   context.updateSetupSummary();
   assert.equal($('training-preset').disabled, true);
   assert.equal($('training-preset').getAttribute('aria-pressed'), 'false');
