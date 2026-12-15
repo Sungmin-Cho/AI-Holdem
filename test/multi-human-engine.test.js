@@ -583,7 +583,9 @@ test('validatePrivateRecord 조건부 holes.user와 alwaysDenyHumanSeats', () =>
   mismatch.startStacks.ghost = 1;
   assert.throws(() => validatePrivateRecord(mismatch, 'keys'), { code: 'PRIVATE_LITERAL_INVALID' });
   validatePrivateEngineState(after);
+  // Schema 3 belongs to an ante game only (issue 406); 4 is from the future.
   assert.throws(() => validatePrivateEngineState({ ...after, schemaVersion: 3 }), { code: 'PRIVATE_LITERAL_INVALID' });
+  assert.throws(() => validatePrivateEngineState({ ...after, schemaVersion: 4 }), { code: 'PRIVATE_LITERAL_INVALID' });
 
   const folded = setButtonLast(game({ aiCount: 1, replayReveal: 'all' }));
   let cur = startHand(folded, { deck: dealDeck([['7h', '2c'], ['3c', '3d'], ['As', 'Ah']]) }).state;

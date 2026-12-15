@@ -7,6 +7,26 @@
  * falls back to the text list (design §10.1). */
 import { actionVerbs } from './replay-format.js';
 
+function fullAnteAttainable(bigBlind, amount) {
+  if (!Number.isSafeInteger(bigBlind) || bigBlind < 1) return false;
+  for (let percent = 10; percent <= 100; percent += 1) {
+    if (Math.max(1, Number((BigInt(bigBlind) * BigInt(percent) + 50n) / 100n)) === amount) return true;
+  }
+  return false;
+}
+
+// A level's blinds may pass 2^53; a post is never more than a starting stack.
+function blindRowsMatch(replay, posts) {
+  const blinds = replay.blinds;
+  if (!Array.isArray(blinds) || blinds.length !== 2 || !blinds.every((blind) => Number.isInteger(blind) && blind >= 1)) return false;
+  const position = (row) => replay.positions?.[row?.playerId];
+  if (!['SB', 'BTN/SB'].includes(position(posts[0])) || position(posts[1]) !== 'BB') return false;
+  return posts.every((row, index) => {
+    const start = replay.startStacks?.[row.playerId];
+    return Number.isSafeInteger(start) && row.amount === Math.min(start, blinds[index]) && row.allIn === (row.amount === start);
+  });
+}
+
 const STREET_BOARD = Object.freeze({ preflop: 0, flop: 3, turn: 4, river: 5 });
 const STREET_OF_LENGTH = Object.freeze({ 3: 'flop', 4: 'turn', 5: 'river' });
 const NEXT_STREET = Object.freeze({ preflop: 'flop', flop: 'turn', turn: 'river' });
@@ -40,6 +60,17 @@ export function replaySeatOrder(replay, fallbackOrder = []) {
 }
 
 const isAmount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+// Rules v3 (issue 406): the positions are exactly engine/positions.js's labels for the seats
+// dealt in, the button's first, so the turn order and the odd chips are always checked
+// (shared/hand-replay.js reads a projection the same way).
+function enginePositions(replay, players) {
+  const n = players.length;
+  const labels = n === 2 ? ['BTN/SB', 'BB']
+    : players.map((_, i) => (i < 3 ? ['BTN', 'SB', 'BB'][i] : n >= 5 && i === n - 1 ? 'CO' : `UTG${i === 3 ? '' : `+${i - 3}`}`));
+  const round = labels.map((label) => players.find((playerId) => replay.positions?.[playerId] === label));
+  return players.every((playerId) => round.includes(playerId)) && round[0] === replay.button;
+}
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 const fail = (reason, at = null) => ({ ok: false, reason, at });
 
@@ -59,11 +90,13 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   const contrib = Object.fromEntries(players.map((playerId) => [playerId, 0]));
   const folded = new Set();
   const allIn = new Set();
+  // Rules v3 (issue 406): the big-blind ante is dead money - in the pot, never a bet.
+  let dead = 0;
   let street = 'preflop';
   let shownBoard = [];
   const steps = [];
   const snapshot = (fields) => {
-    const total = sum(Object.values(contrib));
+    const total = sum(Object.values(contrib)) + dead;
     steps.push({
       index: steps.length,
       street,
@@ -87,16 +120,50 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   };
   const collect = () => { for (const playerId of players) bets[playerId] = 0; };
 
+  // Rules versions this model knows: none (legacy), 2, and 3 with its ante rows.
+  if (replay.rulesVersion !== undefined && replay.rulesVersion !== 2 && replay.rulesVersion !== 3) return fail('rules');
+  const rulesV3 = replay.rulesVersion === 3;
+  if (rulesV3 ? !Array.isArray(replay.antes) || replay.antes.length > 1 : replay.antes !== undefined) return fail('ante');
+  // A seat is dealt in only with chips (the shared reader's rule for an ante record).
+  if (rulesV3 && players.some((playerId) => startStacks[playerId] === 0)) return fail('start-stacks');
   const posts = Array.isArray(replay.posts) ? replay.posts : [];
   for (const post of posts) {
     if (!known.has(post?.playerId) || !isAmount(post.amount) || post.amount > stacks[post.playerId]) return fail('post');
     put(post.playerId, post.amount);
   }
+  // Blinds first, then the big blind's ante from what is left (engine startHand): an
+  // ante hand posts both blinds, and lists no ante row only when the big blind's post
+  // took its whole stack. No ante is more than the big blind (a row means its post was
+  // the whole big blind).
+  const antes = rulesV3 ? replay.antes : [];
+  if (rulesV3 && (posts.length !== 2 || (antes.length === 0 && stacks[posts[1].playerId] !== 0))) return fail('ante');
+  // The blind rows are the small and big blind seats the positions name, each posting the
+  // level's blind or the whole starting stack when that is less (shared/hand-replay.js).
+  if (rulesV3 && !blindRowsMatch(replay, posts)) return fail('ante');
+  for (const row of antes) {
+    // The closed row the engine writes, paid by the big blind (the last post).
+    if (!row || typeof row !== 'object' || Object.keys(row).length !== 3 || typeof row.allIn !== 'boolean'
+      || row.playerId !== posts[posts.length - 1]?.playerId) return fail('ante');
+    if (!known.has(row?.playerId) || !isAmount(row.amount) || row.amount <= 0 || row.amount > stacks[row.playerId]
+      || row.amount > posts[1].amount) return fail('ante');
+    stacks[row.playerId] -= row.amount;
+    dead += row.amount;
+    if (row.allIn !== (stacks[row.playerId] === 0)) return fail('ante');
+    // A full ante is the engine's share of the big blind for some percentage 10..100
+    // (shared/hand-replay.js fullAnteAttainable; this module is served alone).
+    if (!row.allIn && !fullAnteAttainable(posts[1].amount, row.amount)) return fail('ante');
+    if (stacks[row.playerId] === 0) allIn.add(row.playerId);
+  }
+  if (rulesV3 && !enginePositions(replay, players)) return fail('seat-order');
   const bigBlind = Array.isArray(replay.blinds) && isAmount(replay.blinds[1]) ? replay.blinds[1] : Math.max(0, ...posts.map((post) => post.amount));
   let currentBet = bigBlind;
   // The engine's minimum raise: the last full raise's size, a big blind at each street's start.
   let lastRaiseSize = bigBlind;
-  snapshot({ kind: 'deal', posts: posts.map((post) => ({ playerId: post.playerId, amount: post.amount })) });
+  snapshot({
+    kind: 'deal',
+    posts: posts.map((post) => ({ playerId: post.playerId, amount: post.amount })),
+    ...(rulesV3 ? { antes: antes.map((row) => ({ playerId: row.playerId, amount: row.amount })) } : {}),
+  });
 
   // Turn order, as the engine keeps it (needsAction / nextNeedingAction /
   // bettingRoundClosed / afterAction). When a round closes and whether the hand
@@ -105,9 +172,10 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   // button) — a legacy record without them skips only that part.
   const positional = players.every((playerId) => positionRank(replay.positions?.[playerId]) !== null) ? replaySeatOrder(replay) : null;
   const acted = new Set();
-  // Rules v2 (engine hand.rulesVersion 2): cumulative short all-ins reopen the
-  // betting, and a lone player left to act only matches what others can win.
-  const rulesV2 = replay.rulesVersion === 2;
+  // Rules v2 (engine hand.rulesVersion 2, and 3 which only adds the ante): cumulative
+  // short all-ins reopen the betting, and a lone player left to act only matches what
+  // others can win.
+  const rulesV2 = replay.rulesVersion === 2 || rulesV3;
   let actedAt = {};
   let reopenEligible = true, handOver = false, roundClosed = false, toAct = null;
   const canPut = (playerId) => !folded.has(playerId) && stacks[playerId] > 0;
@@ -180,7 +248,7 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
     if (Array.isArray(action.board) && (action.board.length !== STREET_BOARD[street]
       || action.board.some((card, at) => card !== shownBoard[at]))) return fail('board', index);
     // The engine's own pre-action numbers must match the rebuilt state.
-    if (action.potTotal !== undefined && action.potTotal !== sum(Object.values(contrib))) return fail('pot-total', index);
+    if (action.potTotal !== undefined && action.potTotal !== sum(Object.values(contrib)) + dead) return fail('pot-total', index);
     if (action.currentBet !== undefined && action.currentBet !== currentBet) return fail('current-bet', index);
     if (action.maxRaiseTo !== undefined && action.maxRaiseTo !== bets[playerId] + stacks[playerId]) return fail('max-raise', index);
     if (action.minRaiseTo !== undefined && action.minRaiseTo !== currentBet + lastRaiseSize) return fail('min-raise', index);
@@ -292,7 +360,7 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   }
 
   const pots = Array.isArray(replay.pots) ? replay.pots : [];
-  if (!pots.length || sum(pots.map((pot) => (isAmount(pot?.amount) ? pot.amount : NaN))) !== sum(Object.values(contrib))) return fail('pots');
+  if (!pots.length || sum(pots.map((pot) => (isAmount(pot?.amount) ? pot.amount : NaN))) !== sum(Object.values(contrib)) + dead) return fail('pots');
   // Each pot, rebuilt from the contributions as engine/sidepots.js buildPots
   // does (one layer per contribution level, merged while the eligible seats
   // stay the same), must be the recorded pot: same count, order, amount, seats.
@@ -312,7 +380,14 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
     }
     previousLevel = level;
   }
-  if (rebuilt.length !== pots.length || rebuilt.some((pot, at) => pot.amount !== pots[at].amount
+  // The dead ante joins the first pot, which every player still in can win
+  // (engine/sidepots.js addDeadMoney).
+  if (dead > 0) {
+    if (rebuilt.length) rebuilt[0].amount += dead;
+    else rebuilt.push({ amount: dead, eligible: players.filter((playerId) => !folded.has(playerId)) });
+  }
+  // Rules v3 (issue 406): a pot is also named by its index, which is its position.
+  if (rebuilt.length !== pots.length || rebuilt.some((pot, at) => pot.amount !== pots[at].amount || (rulesV3 && pots[at].potIndex !== at)
     || !Array.isArray(pots[at].eligible) || pots[at].eligible.length !== pot.eligible.length
     || pot.eligible.some((playerId) => !pots[at].eligible.includes(playerId)))) return fail('pots');
   const awards = [];
@@ -342,6 +417,8 @@ export function buildReplaySteps(replay, { seatOrder } = {}) {
   }
   const endStacks = replay.endStacks ?? {};
   if (!players.every((playerId) => endStacks[playerId] === stacks[playerId])) return fail('end-stacks');
+  // Rules v3 (issue 406): a seat not dealt in (out of the tournament) ends with nothing.
+  if (rulesV3 && Object.keys(endStacks).some((playerId) => !players.includes(playerId) && endStacks[playerId] !== 0)) return fail('end-stacks');
   for (const playerId of players) contrib[playerId] = 0;
   snapshot({
     kind: 'result',

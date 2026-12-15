@@ -33,8 +33,12 @@ const PRIOR = ['playerId','decisionId','action','amount','street'];
 const pick = (value, keys) => Object.fromEntries(keys.map(key => [key, value[key]]));
 const chips = value => Number.isSafeInteger(value) && value >= 0;
 export function projectDecisionObservation(snapshot) {
-  closed(snapshot, [...ROOT, 'forced'], ['chosenAction', 'assistance','dealSelection','dealSelectionContractVersion']);
+  closed(snapshot, [...ROOT, 'forced'], ['chosenAction', 'assistance','dealSelection','dealSelectionContractVersion','anteChips','paidPlaces']);
   dealSelectionFields(snapshot);
+  // Issue 406 markers: not part of the observation hash (the charts never grade these
+  // decisions), but a present marker must still have its shape.
+  if (snapshot.anteChips !== undefined && !chips(snapshot.anteChips)) throw hintError();
+  if (snapshot.paidPlaces !== undefined && !(Number.isInteger(snapshot.paidPlaces) && snapshot.paidPlaces >= 2 && snapshot.paidPlaces <= 9)) throw hintError();
   if (snapshot.schemaVersion !== 2 || typeof snapshot.forced !== 'boolean') throw hintError();
   if (snapshot.assistance !== undefined) projectAssistance(snapshot.assistance);
   if (snapshot.chosenAction !== undefined) closed(snapshot.chosenAction, ['action','amount']);

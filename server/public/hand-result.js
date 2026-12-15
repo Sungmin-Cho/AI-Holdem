@@ -228,6 +228,68 @@ export function handResultFrame({result, hold, log, view, now=Date.now(), reduce
   };
 }
 
+// What `viewer` paid as the ante in this posting, or null when the posting cannot say. An
+// ante game's view names its ante: the posting then lists the big blind's one ante row -
+// the full ante, or less and all in - or no row when its blind took the whole stack. A
+// game without an ante posts no ante rows. The view before any action is the check: its
+// button and seat order name the two blind seats and their bets, the ante is the one chip
+// count in its pots that no bet holds, and the big blind's stack there says whether the
+// blind or the ante took everything.
+function antePaidBy(posting, view, viewer) {
+  if (!Object.hasOwn(view,'ante')) return Object.hasOwn(posting,'antes') ? null : 0;
+  const rows = posting.antes;
+  const blind = Array.isArray(posting.posts) && posting.posts.length === 2 ? posting.posts[1] : null;
+  if (!Array.isArray(rows) || rows.length > 1 || !blind || typeof blind.playerId !== 'string'
+    || typeof blind.allIn !== 'boolean') return null;
+  const dead = deadChips(view);
+  if (dead === null) return null;
+  const blindSeats = blindSeatsOf(view);
+  if (!blindSeats || posting.posts.some((post, index) => post?.playerId !== blindSeats[index].playerId
+    || post.amount !== blindSeats[index].bet)) return null;
+  const emptied = blindSeats[1].stack === 0;
+  if (rows.length === 0) return blind.allIn && emptied && dead === 0 ? 0 : null;
+  const row = rows[0];
+  if (blind.allIn || !row || typeof row !== 'object' || Object.keys(row).length !== 3 || row.playerId !== blind.playerId
+    || row.allIn !== emptied || !Number.isSafeInteger(row.amount) || row.amount <= 0 || row.amount !== dead
+    || (row.allIn ? row.amount > view.ante : row.amount !== view.ante)) return null;
+  return row.playerId === viewer ? row.amount : 0;
+}
+
+// The small and big blind seats of the view's hand, as the engine picks them at the start:
+// the seats not out, in table order from the button (heads-up the button posts the small
+// blind). Null when the view has no such button.
+function blindSeatsOf(view) {
+  const seats = view.seats;
+  const button = seats.findIndex((seat) => seat.isButton === true);
+  if (button < 0) return null;
+  const live = seats.filter((seat) => !seat.out).length;
+  const next = (from) => {
+    for (let step = 1; step < seats.length; step += 1) {
+      const index = (from + step) % seats.length;
+      if (!seats[index].out) return index;
+    }
+    return from;
+  };
+  const small = live === 2 ? button : next(button);
+  return [seats[small], seats[next(small)]];
+}
+
+// The chips in the view's pots beyond its seats' bets, or null when the view cannot say.
+function deadChips(view) {
+  if (!Array.isArray(view.pots) || !Array.isArray(view.seats)) return null;
+  let pots = 0;
+  let bets = 0;
+  for (const pot of view.pots) {
+    if (!Number.isSafeInteger(pot?.amount) || pot.amount < 0) return null;
+    pots += pot.amount;
+  }
+  for (const seat of view.seats) {
+    if (!Number.isSafeInteger(seat?.bet) || seat.bet < 0) return null;
+    bets += seat.bet;
+  }
+  return pots >= bets ? pots - bets : null;
+}
+
 export function captureHandPrior(previous, {view, log, viewer}) {
   if (!view || view.handInProgress !== true || viewer == null) return previous?.handNo === view?.handNo ? previous : null;
   const rows = Array.isArray(log) ? log : [];
@@ -238,5 +300,9 @@ export function captureHandPrior(previous, {view, log, viewer}) {
   if (view.mode === 'cash-training') return {handNo:view.handNo, start, viewer, sessionNet:{...view.sessionNet}};
   const tail = handTail(rows,view.handNo);
   if (view.street !== 'preflop' || !tail.some(row=>row.type==='blinds_posted') || tail.some(row=>row.type==='action')) return null;
-  return {handNo:view.handNo, start, viewer, handStartStack:seat.stack+seat.bet};
+  // A big-blind ante (rules v3, issue 406) left the stack without becoming a bet: add
+  // back what this viewer actually paid (a short big blind may pay less than the ante).
+  const antePaid = antePaidBy(tail.find(row=>row.type==='blinds_posted'), view, viewer);
+  if (antePaid === null) return null;
+  return {handNo:view.handNo, start, viewer, handStartStack:seat.stack+seat.bet+antePaid};
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyAction, legalFor } from '../engine/hand.js';
+import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { replayRecord } from '../shared/hand-replay.js';
 import { CANONICAL_REFERENCE_SOURCE, coachingClaimAllowed, referenceClaimAllowed, sanitizeCoachingText } from '../shared/reference.js';
 import { loadReferenceDataset } from '../tools/preflop-dataset.js';
@@ -13,7 +13,7 @@ import { VERSION_V3 } from '../training/policies/contracts.js';
 import { toProcessReview } from '../training/process-review.js';
 import { lookup } from '../training/providers/preflop-json.js';
 import { handClassOf } from '../training/cards.js';
-import { setup3 } from './helpers/fixtures.js';
+import { fixedDeck, setup3 } from './helpers/fixtures.js';
 
 const dataset = loadReferenceDataset(CANONICAL_REFERENCE_SOURCE);
 const options = { dataset, factsOf: decisionFacts };
@@ -32,6 +32,53 @@ function play(state, user, others = (legal) => (legal.canCheck ? ['check'] : ['f
 const handOf = (record, reveal = 'all') => ({ replay: replayRecord(record, { reveal }), decisions: toProcessReview(record).decisions });
 const meta = (over = {}) => ({ gameId: '11111111-1111-4111-8111-111111111111', savedAt: '2026-11-01T00:00:00.000Z', mode: 'tournament', opponent: 'llm', ...over });
 const checkOrCall = (legal) => (legal.canCheck ? ['check'] : ['call']);
+
+test('ante and multi-place payout tournaments stay out of the chart comparison; winner-take-all is compared (issue 406)', () => {
+  const open = (legal) => (legal.canCheck ? ['check'] : legal.callAmount === 50 ? ['raise', 125] : ['fold']);
+  const start = (config, bigBlindStack = 5000) => {
+    const st = createGame({ aiCount: 2, ...config });
+    st.button = 2;
+    st.seats[1].stack = 600;
+    st.seats[2].stack = bigBlindStack;
+    return startHand(st, { deck: fixedDeck() }).state;
+  };
+  // The boundaries too: an ante hand whose big blind took its whole stack with the blind
+  // (no ante paid, marker 0) and a structure that pays two places.
+  for (const [config, code, marker, value, bigBlindStack] of [[{ ante: { format: 'bb', bbPercent: 100 } }, 'ANTE_UNSUPPORTED', 'anteChips', 50],
+    [{ ante: { format: 'bb', bbPercent: 100 } }, 'ANTE_UNSUPPORTED', 'anteChips', 0, 30],
+    [{ payouts: 'sng-50-30-20' }, 'PAYOUTS_UNSUPPORTED', 'paidPlaces', 3], [{ payouts: [7000, 3000] }, 'PAYOUTS_UNSUPPORTED', 'paidPlaces', 2]]) {
+    const record = play(start(config, bigBlindStack), open);
+    const hand = handOf(record);
+    // The report's own projection keeps the marker the grader reads.
+    assert.equal(hand.decisions.find((d) => d.actorId === 'user')[marker], value);
+    const summary = summarizeGame(meta(), [hand], options);
+    assert.deepEqual(summary.preflop.unopened, { n: 1, raise: 1, limp: 0, fold: 0 });
+    for (const group of Object.values(summary.reference.groups)) assert.deepEqual([group.n, group.exact, group.missed], [0, 0, 0]);
+    assert.deepEqual(summary.reference.unsupported, { [code]: 1 });
+  }
+  const plain = summarizeGame(meta(), [handOf(play(start({}), open))], options);
+  assert.equal(plain.reference.groups.rfi.n, 1);
+
+  // A full final table pays nine places: the user's fold on the button is still a review
+  // decision, carries that marker and stays out of the comparison.
+  const nine = createGame({ aiCount: 8, payouts: 'mtt-ft-9' });
+  nine.button = 8;
+  const nineHand = handOf(play(startHand(nine, { deck: fixedDeck() }).state, () => ['fold']));
+  assert.equal(nineHand.decisions.find((d) => d.actorId === 'user')?.paidPlaces, 9);
+  assert.deepEqual(summarizeGame(meta(), [nineHand], options).reference.unsupported, { PAYOUTS_UNSUPPORTED: 1 });
+
+  // A closed decision in an ante game is still priced, with the dead ante in the pot:
+  // the user calls p1's 600 shove for 475 more into 825 (ante 50 included) -> 475/1300.
+  const shove = play(start({ ante: { format: 'bb', bbPercent: 100 } }),
+    (legal) => (legal.canCheck ? ['check'] : legal.callAmount === 50 ? ['raise', 125] : ['call']),
+    (legal) => (legal.toAct === 'p1' && legal.canRaise ? ['raise', legal.maxRaiseTo] : legal.canCheck ? ['check'] : ['fold']));
+  const closedHand = handOf(shove);
+  const call = closedHand.decisions.filter((d) => d.actorId === 'user').at(-1);
+  assert.equal(call.chosenAction.action, 'call');
+  assert.equal(decisionFacts(call).chips.requiredEquity, 36.5);
+  const closed = summarizeGame(meta(), [closedHand], options);
+  assert.deepEqual([closed.checks.closed, closed.checks.closedCalls], [1, 1]);
+});
 
 test('an open limp on the button is a limp, a voluntary entry and an open-limp check', () => {
   // 3-handed, 100BB, user on the button acts first.

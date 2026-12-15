@@ -1,8 +1,8 @@
 import { evaluate7 } from './evaluator.js';
-import { blindsForLevel, legalFor } from './hand.js';
+import { anteForBlind, assertLastHandRules, assertRecordOfGame, blindsForLevel, legalFor } from './hand.js';
 import { seatedFromButton, positionsOf } from './positions.js';
-import { buildPots } from './sidepots.js';
-import { SAFE_ACTION_KEYS } from '../shared/hand-replay.js';
+import { addDeadMoney, buildPots } from './sidepots.js';
+import { SAFE_ACTION_KEYS, rulesOfRecord } from '../shared/hand-replay.js';
 import {dealSelectionFields} from '../shared/deal-selection.js';
 import { HOST_ID, isHumanSeat, seatLabel } from '../shared/seat-roles.js';
 
@@ -11,6 +11,10 @@ export { SAFE_ACTION_KEYS };
 function currentHandData(state) {
   if (state.hand) return state.hand;
   if (state.lastHand) {
+    // A completed record's rules come from the same allow-list as every other reader, and
+    // are this game's (its ante shown beside the record's).
+    const rules = rulesOfRecord(state.lastHand);
+    assertLastHandRules(state);
     return {
       street: ['preflop', null, null, 'flop', 'turn', 'river'][state.lastHand.board?.length ?? 0] ?? null,
       board: state.lastHand.board ?? [],
@@ -20,6 +24,7 @@ function currentHandData(state) {
       allIn: state.lastHand.allIn ?? [],
       contribs: new Map(),
       pots: state.lastHand.pots ?? [],
+      ...(rules.rulesVersion === 3 ? { antes: rules.antes } : {}),
     };
   }
   return null;
@@ -35,10 +40,12 @@ function publicPots(hand) {
       winners: (pot.winners ?? []).map((winner) => ({ ...winner })),
     }));
   }
-  const pots = buildPots(
+  const live = Object.keys(hand.holes ?? {}).filter((pid) => !(hand.folded ?? []).includes(pid));
+  const dead = (hand.antes ?? []).reduce((sum, row) => sum + row.amount, 0);
+  const pots = addDeadMoney(buildPots(
     new Map(Object.entries(hand.contribs ?? {})),
     new Set(hand.folded ?? []),
-  );
+  ), dead, live);
   return pots.map((pot, potIndex) => ({ potIndex, winners: [], ...pot }));
 }
 
@@ -65,14 +72,17 @@ function displayName(state, pid) {
 export function viewFor(state, playerId) {
   const hand = currentHandData(state);
   const legal = state.hand ? legalFor(state) : null;
+  const blinds = state.hand
+    ? blindsForLevel(state.level, state.config.blinds0)
+    : (state.lastHand?.blinds ? [...state.lastHand.blinds] : blindsForLevel(state.level, state.config.blinds0));
   const view = {
     handNo: state.handNo,
     handInProgress: Boolean(state.hand && state.phase === 'in_hand'),
     level: state.level,
     levelEvery: state.config.levelEvery,
-    blinds: state.hand
-      ? blindsForLevel(state.level, state.config.blinds0)
-      : (state.lastHand?.blinds ? [...state.lastHand.blinds] : blindsForLevel(state.level, state.config.blinds0)),
+    blinds,
+    // The ante that goes with the blinds shown (rules v3 games only).
+    ...(state.config.ante ? { ante: anteForBlind(blinds[1], state.config.ante) } : {}),
     street: hand?.street ?? null,
     board: [...(hand?.board ?? [])],
     pots: publicPots(hand),
@@ -118,6 +128,15 @@ const ACTION_KO = { fold: '폴드', check: '체크', call: '콜', raise: '레이
 function completedHandObservation(state) {
   const record = state.lastHand;
   if (!record || !Number.isInteger(record.handNo)) return null;
+  // The previous hand is read through the record allow-list and as one of this game's
+  // (issue 406); a record either refuses gives the summary no observation rather than a
+  // reading of other rules.
+  try {
+    rulesOfRecord(record);
+    assertRecordOfGame(state.config, record);
+  } catch {
+    return null;
+  }
   const nameOf = (pid) => displayName(state, pid);
   const actions = (record.actions ?? []).slice(-12).map((entry) => {
     const amount = entry.action === 'raise' || entry.action === 'call' ? ` ${entry.amount}` : '';
@@ -154,7 +173,13 @@ function decisionAid(state, playerId, legal, view, evaluate) {
     const remainingEffectiveStack = Math.min(me.stack, Math.max(0, ...opponents.map(seat => seat.stack)));
     const partialCall = hand.currentBet - (hand.bets[playerId] ?? 0) > me.stack;
     const call = legal.callAmount;
+    // Rules v3 (issue 406): a call past an all-in opponent's chips puts them in a side
+    // pot the opponent cannot win, so no single price fits, as in the host's aid. A v2
+    // hand keeps its line unchanged.
+    const splitPot = hand.rulesVersion === 3 && opponents.some((seat) => hand.allIn.includes(seat.playerId)
+      && (hand.contribs[seat.playerId] ?? 0) < (hand.contribs[playerId] ?? 0) + call);
     const parts = [partialCall ? '부분 올인 콜(필요 승률 생략)' : call === 0 ? '콜 비용 없음'
+      : splitPot ? '팟이 나뉨(필요 승률 생략)'
       : `필요 승률 ${Math.round(100 * call / (legal.potTotal + call))}% (콜 ${call} / 최종 팟 ${legal.potTotal + call})`,
     `내 스택 ${(me.stack / bb).toFixed(1)}BB`, `유효 잔여 스택 ${(remainingEffectiveStack / bb).toFixed(1)}BB`];
     if (legal.potTotal > 0) parts.push(`SPR ${(remainingEffectiveStack / legal.potTotal).toFixed(1)}`);
@@ -175,6 +200,8 @@ export function turnSummary(state, playerId, { evaluate = evaluate7 } = {}) {
   const me = state.seats.find((seat) => seat.playerId === playerId);
   const nameOf = (pid) => displayName(state, pid);
   const [sb, bb] = view.blinds;
+  // A rules v3 hand names the ante actually paid (a short big blind may pay less).
+  const antePaid = hand?.rulesVersion === 3 ? (hand.antes ?? []).reduce((sum, row) => sum + row.amount, 0) : null;
 
   // Unequal blinds split the pot too; the breakdown only informs a decision once someone is all-in.
   const sidePots = hand?.allIn?.length && view.pots.length > 1;
@@ -208,7 +235,7 @@ export function turnSummary(state, playerId, { evaluate = evaluate7 } = {}) {
   const lines = [
     `[핸드 ${view.handNo} / ${STREET_KO[view.street] ?? view.street}] 당신: ${nameOf(playerId)} (${pos[playerId]}, 스택 ${me.stack}) | decisionId: ${legal.decisionId}`,
     `홀카드: ${view.myCards.join(' ')} | 보드: ${view.board.length ? view.board.join(' ') : '없음'}`,
-    `팟: ${pots} | 블라인드 ${sb}/${bb} | 내 이번 스트리트 베팅: ${hand?.bets?.[playerId] ?? 0}`,
+    `팟: ${pots} | 블라인드 ${sb}/${bb}${antePaid === null ? '' : ` 앤티 ${antePaid}`} | 내 이번 스트리트 베팅: ${hand?.bets?.[playerId] ?? 0}`,
     `생존자: ${survivors.join(' / ')}`,
     `이번 핸드 공개 액션: ${actions.length ? actions.join(' → ') : '없음'}`,
     ...[decisionAid(state, playerId, legal, view, evaluate)].filter(Boolean),
@@ -263,6 +290,14 @@ export function redactRecord(record, viewerId = 'user') {
     result.showdown = null;
   }
   if (record.hintContractVersion === 1) result.hintContractVersion = 1;
+  const rules = rulesOfRecord(record);
+  if (rules.rulesVersion === 3) {
+    result.rulesVersion = 3;
+    result.antes = rules.antes;
+    // The seats' position labels are public, and every reader binds an ante hand's blind
+    // rows to them (shared/hand-replay.js).
+    result.positions = { ...record.positions };
+  }
   Object.assign(result,dealSelectionFields(record));
   if (Array.isArray(record.decisions)) {
     result.decisions = record.decisions

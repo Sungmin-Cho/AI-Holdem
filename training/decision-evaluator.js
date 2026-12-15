@@ -1,6 +1,6 @@
 import { projectAssistance } from '../shared/assistance.js';
 import {dealSelectionFields} from '../shared/deal-selection.js';
-import { matchReferenceAction } from '../shared/reference.js';
+import { matchReferenceAction, tournamentScopeReason } from '../shared/reference.js';
 import { evaluationIdOf } from './contracts.js';
 import { handClassOf } from './cards.js';
 import { normalizePreflopSpot } from './preflop-spot.js';
@@ -42,7 +42,10 @@ export function evaluateDecision(snapshot, strategy, { gameEpoch } = {}) {
     providerVersion,
   });
 
-  const spot = normalizePreflopSpot(snapshot);
+  // The legacy chart path refuses issue-406 decisions too (normalizePreflopSpot stays
+  // as it is: the baseline policy uses it to play).
+  const outOfScope = snapshot.street === 'preflop' ? tournamentScopeReason(snapshot) : null;
+  const spot = outOfScope ? { ok: false, code: outOfScope, reason: outOfScope } : normalizePreflopSpot(snapshot);
   if (!spot.ok) {
     return {
       schemaVersion: 1,

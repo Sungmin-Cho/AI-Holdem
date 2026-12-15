@@ -4,7 +4,7 @@ import { assertSnapshot, coded, evaluationIdOf } from './contracts.js';
 import { handClassOf } from './cards.js';
 import { lookup } from './providers/preflop-json.js';
 import { PREFLOP_ORDERS, trainingPositionV2 } from '../shared/preflop-key.js';
-import { referenceQuality, referenceSizeMatches } from '../shared/reference.js';
+import { referenceQuality, referenceSizeMatches, tournamentScopeReason } from '../shared/reference.js';
 
 const MINTED = new WeakMap();
 export const COVERAGE_REASONS = Object.freeze(['MODE_UNSUPPORTED','SEAT_COUNT_UNSUPPORTED','POSITION_INVALID',
@@ -44,7 +44,12 @@ function observation(s) {
     currentBet:s.currentBet,actorBet:s.actorBet,toCall:s.toCall,minRaiseTo:s.minRaiseTo,maxRaiseTo:s.maxRaiseTo,
     effectiveStack:s.effectiveStack,forced:s.forced,publicSeats:seats,priorActions:priors,
     legal:{decisionId:s.legal.decisionId,canCheck:s.legal.canCheck,canRaise:s.legal.canRaise,
-      callAmount:s.legal.callAmount,minRaiseTo:s.legal.minRaiseTo,maxRaiseTo:s.legal.maxRaiseTo}};
+      callAmount:s.legal.callAmount,minRaiseTo:s.legal.minRaiseTo,maxRaiseTo:s.legal.maxRaiseTo},
+    // Issue 406: the scoring-exclusion markers bind a reference to its decision too, so a
+    // reference resolved without them never grades a snapshot that carries one. Absent on
+    // every other snapshot, which keeps their observation as it was.
+    ...(Object.hasOwn(s,'anteChips')?{anteChips:s.anteChips}:{}),
+    ...(Object.hasOwn(s,'paidPlaces')?{paidPlaces:s.paidPlaces}:{})};
 }
 
 export function resolvePreflopReference(snapshot, dataset) {
@@ -60,6 +65,8 @@ export function resolvePreflopReference(snapshot, dataset) {
   };
   const finish=r=>{freeze(r);MINTED.set(r,JSON.stringify(s));return r;};
   if(s.street!=='preflop')return fail('UNSUPPORTED_SPOT');
+  const outOfScope=tournamentScopeReason(snapshot);
+  if(outOfScope)return fail(outOfScope);
   const live=s.publicSeats.filter(p=>!p.out),order=PREFLOP_ORDERS[live.length];
   if(s.gameMode!=='cash-training')reasons.push('MODE_UNSUPPORTED');
   if(!order)reasons.push('SEAT_COUNT_UNSUPPORTED');
