@@ -547,18 +547,25 @@ test('every child vector is read before any is checked: reading one cannot chang
   const plan = planSplit(kernelSpot, { threads: 2 });
   assert.equal(plan.entries.length, 2);
   const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
-  let reads = 0;
   const transport = { sync: true, eval({ pl }) {
     const outs = plan.entries.map((list) => new Float64Array(list.length * kernelSpot.hands[pl].c1.length));
     const [first, second] = outs;
-    Object.defineProperty(outs, 1, { get: () => { reads += 1; first[0] = NaN; return second; } });
+    Object.defineProperty(outs, 1, { get: () => { first[0] = NaN; return second; } });
     return outs;
   } };
   const solver = createSplitSolver({ spot: kernelSpot, plan, upper, transport, utility });
   assert.equal(codeOf(() => solver.iterate()), 'SOLVER_INTERNAL');
   assert.equal(solver.iteration, 0);
-  assert.equal(reads, 1, 'what was read is what is checked: no second read');
   assert.ok(upper.pages().regrets[0].every((value) => value === 0), 'nothing was summed');
+  // Nor is an entry read again when it is checked: a second read would run the same code after the check of the first.
+  const reads = [];
+  const counted = { sync: true, eval({ pl }) {
+    const outs = plan.entries.map((list) => new Float64Array(list.length * kernelSpot.hands[pl].c1.length));
+    outs.forEach((out, h) => Object.defineProperty(outs, h, { get: () => { reads.push(h); return out; } }));
+    return outs;
+  } };
+  assert.equal(createSplitSolver({ spot: kernelSpot, plan, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }), transport: counted, utility }).iterate(), 1);
+  assert.deepEqual(reads, [0, 1, 0, 1], 'one read of each list in each of the two traversals');
 });
 
 test('a solve refuses ranges that cannot be dealt together and a showdown without five board cards, as prepareKernelSpot does', () => {
@@ -906,10 +913,14 @@ test('a general table is checked: its shape, finite values, at most UTILITY_LIMI
   const last = own.tables.length - 1;
   const tables = own.tables.map((values) => values.slice());
   const lastTable = tables[last];
-  let tableReads = 0;
-  Object.defineProperty(tables, last, { get: () => { tableReads += 1; tables[0][0] = NaN; return lastTable; } });
+  Object.defineProperty(tables, last, { get: () => { tables[0][0] = NaN; return lastTable; } });
   assert.equal(codeOf(() => checkUtility(turn, { ...own, tables })), 'SOLVER_SPEC_INVALID');
-  assert.equal(tableReads, 1);
+  // Nor is one read again when it is checked.
+  const tableReads = [];
+  const counted = own.tables.slice();
+  own.tables.forEach((values, t) => Object.defineProperty(counted, t, { get: () => { tableReads.push(t); return values; } }));
+  assert.deepEqual(checkUtility(turn, { ...own, tables: counted }), own);
+  assert.deepEqual(tableReads, own.tables.map((_, t) => t));
   // At the limit is accepted, by both checks.
   const atLimit = generalUtility(kernelSpot, edit((rows) => { rows[rows.findIndex((row) => row.u)].u = [UTILITY_LIMIT, -UTILITY_LIMIT]; }));
   assert.deepEqual(checkUtility(kernelSpot, atLimit), atLimit);

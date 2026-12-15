@@ -217,15 +217,11 @@ test('malformed storage is refused in both roles: not finite, short, or two page
     await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
       tamper: breakPages((message) => { delete message.sums[message.sums.length - 1]; }) });
     // Every page of a message is read before any is checked: reading one cannot change another already checked.
-    let reads = 0;
-    let sent = 0;
     await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
       tamper: breakPages((message) => {
         const page = message.sums[0];
-        sent += 1;
-        Object.defineProperty(message.sums, 0, { get: () => { reads += 1; message.regrets[0][0] = NaN; return page; } });
+        Object.defineProperty(message.sums, 0, { get: () => { message.regrets[0][0] = NaN; return page; } });
       }) });
-    assert.deepEqual([sent, reads], [threads, threads], 'each page is read once');
     // The same across two workers' messages: both lists are read before either worker's pages are checked.
     if (threads === 2) {
       const held = [];
@@ -241,6 +237,22 @@ test('malformed storage is refused in both roles: not finite, short, or two page
         } });
       assert.equal(held.length, 2);
     }
+    // Nor is a page read again when it is checked: each one is read once, by its place in its list.
+    const places = [];
+    const reads = [];
+    const fakes = fakeWorkers({ tamper: breakPages((message) => {
+      for (const name of ['regrets', 'sums']) {
+        message[name].forEach((page, k) => {
+          const place = `${name} ${places.length}`;
+          places.push(place);
+          Object.defineProperty(message[name], k, { get: () => { reads.push(place); return page; } });
+        });
+      }
+    }) });
+    const solver = await createWorkerSolver({ kernelSpot: prepareKernelSpot(TURN), threads, createWorker: fakes.createWorker, ...FAST });
+    await solver.exportFinal();
+    assert.ok(places.length > 2 * threads);
+    assert.deepEqual(reads, places);
     // A page on shared memory (zeros, the right length): another thread could still write into it.
     await failing({ threads, act: (solver) => solver.exportFinal(), code: 'SOLVER_WORKER_FAILED',
       tamper: breakPages((message) => { message.regrets[0] = new Float32Array(new SharedArrayBuffer(4 * message.regrets[0].length)); }) });
