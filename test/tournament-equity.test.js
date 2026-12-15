@@ -223,9 +223,10 @@ test('T5: a cash game and a tournament from before placements have no standings,
 });
 
 test('T6: a size of stack has one equity, whatever the seats\' order and wherever it is read', () => {
-  // ICM adds the same stacks in another order to a value a few last bits away. Each of these
-  // tables, all reached by folding to the big blind, has a share on the edge of the decimal
-  // shown, where those bits made equal stacks, or the HUD and the replay, read differently.
+  // ICM adds the same stacks in another order to a value a few last bits away. The first three
+  // tables, all reached by folding to the big blind, have a share on the edge of the decimal
+  // shown, where those bits made equal stacks, or the HUD and the replay, read differently. In
+  // the last one they fall on either side of a millionth of a part.
   const orders = (rows) => (rows.length < 2 ? [rows] : rows.flatMap((row, i) => orders([...rows.slice(0, i), ...rows.slice(i + 1)]).map((rest) => [row, ...rest])));
   const small = 108172289430043;
   const deep = 1e15;
@@ -233,6 +234,7 @@ test('T6: a size of stack has one equity, whatever the seats\' order and whereve
     [[100, 75, 125, 100], [4935, 4330, 735]],
     [[400, 425, 375], [6480, 3520]],
     [[deep, deep - small, deep + small, deep], [5000, 3000, 2000]],
+    [[1866, 1727, 1532, 285], [5000, 3000, 2000]],
   ]) {
     const payouts = normalizePayouts(list, { seats: stacks.length });
     const summed = new Map(stacks.map((stack) => [stack, new Set()]));
