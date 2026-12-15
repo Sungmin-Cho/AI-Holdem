@@ -14,9 +14,9 @@
 // solver. Breaking rejects what is in flight, drops the uncommitted iteration and terminates every owned worker; a
 // worker whose end is not seen within `terminateMs` stays owned, and close() tries again. Nothing half done leaves.
 import { Worker } from 'node:worker_threads';
-import { LANES, createPart } from '../training/solver/kernel.js';
+import { LANES, createPart, plainTyped } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
-import { chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
+import { checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
 
 const WORKER_URL = new URL('./solver-worker-thread.js', import.meta.url);
@@ -50,24 +50,34 @@ const spotForWorker = (spot) => ({ street: spot.street, pot: spot.pot, stack: sp
 const lanesOf = (part, role) => ({ role, forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown });
 
 /**
- * SOLVER_WORKER_FAILED unless `pages` holds Float32Array pages of exactly `cells` lengths, finite, each on an
- * ArrayBuffer of its own (shared memory could still be written by another thread). Every index is looked at: a list
- * with a hole keeps its length.
+ * SOLVER_WORKER_FAILED unless `pages` holds Float32Array pages of exactly `cells` lengths, finite, each on an ordinary
+ * ArrayBuffer of its own (kernel.js plainTyped: shared memory could still be written by another thread). Every index
+ * is looked at (a list with a hole keeps its length), and each page is read once: the lists returned are new ones
+ * holding the pages checked.
  */
 function checkPages(pages, cells, buffers = new Set()) {
   const bad = () => coded('SOLVER_WORKER_FAILED', 'the storage a worker sent is malformed');
-  if (!pages || !Array.isArray(pages.regrets) || !Array.isArray(pages.sums)
-    || pages.regrets.length !== cells.length || pages.sums.length !== cells.length) throw bad();
-  for (const list of [pages.regrets, pages.sums]) {
+  if (!pages || typeof pages !== 'object') throw bad();
+  const lists = [pages.regrets, pages.sums];
+  if (!lists.every((list) => Array.isArray(list) && list.length === cells.length)) throw bad();
+  const [regrets, sums] = lists.map((list) => {
+    const out = new Array(cells.length);
     for (let k = 0; k < cells.length; k += 1) {
       const page = list[k];
-      if (!(page instanceof Float32Array) || page.length !== cells[k] || !(page.buffer instanceof ArrayBuffer) || buffers.has(page.buffer)) throw bad();
-      buffers.add(page.buffer);
-      for (let i = 0; i < page.length; i += 1) if (!Number.isFinite(page[i])) throw bad();
+      const typed = plainTyped(page, 'Float32Array');
+      if (!typed || typed.length !== cells[k] || buffers.has(typed.buffer)) throw bad();
+      buffers.add(typed.buffer);
+      for (let i = 0; i < typed.length; i += 1) if (!Number.isFinite(page[i])) throw bad();
+      out[k] = page;
     }
-  }
-  return { regrets: pages.regrets, sums: pages.sums };
+    return out;
+  });
+  return { regrets, sums };
 }
+
+// The longest delay a Node timer keeps: a longer one (or Infinity) fires after 1 ms, with a warning.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
 
 /**
  * A solver for a kernel spot (training/solver/kernel-tree.js prepareKernelSpot). Options:
@@ -87,8 +97,8 @@ export async function createWorkerSolver({ kernelSpot: spot, threads = 0, maxByt
   if (!Number.isInteger(threads) || threads < 0) throw coded('SOLVER_SPEC_INVALID', 'threads');
   if (lanes !== null && lanes !== 0 && lanes !== LANES) throw coded('SOLVER_SPEC_INVALID', 'lanes');
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
-  if (!(roundTripMs > 0) || !(terminateMs > 0)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
-  const internal = utility === null ? chipUtility(spot) : generalUtility(spot, utility);
+  if (!timerOk(roundTripMs) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
+  const internal = checkUtility(spot, utility === null ? chipUtility(spot) : generalUtility(spot, utility));
   const plan = planSplit(spot, { threads });
   const estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
   if (!(estimate.total <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
@@ -225,20 +235,29 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   signal?.addEventListener('abort', onAbort, { once: true });
 
   // ------------------------------------------------------------ messages
+  // Every field is read once and only its type is trusted before it is used: a field of another type (an object
+  // whose conversion to text throws, say) is a protocol error like any other, never an exception out of here.
   function onMessage(record, message) {
     if (failure) return; // an answer that arrives after a failure is ignored
-    const pending = record.pending;
-    const wrong = (what) => fail(coded('SOLVER_WORKER_FAILED', `protocol error: ${what}`));
-    if (!pending) return void wrong('an answer nobody asked for');
-    if (!message || typeof message !== 'object' || message.protocol !== PROTOCOL || message.seq !== pending.seq) return void wrong('not the answer to the request');
-    if (message.type === 'error') {
-      const code = typeof message.code === 'string' && KERNEL_CODE.test(message.code) ? message.code : 'SOLVER_WORKER_FAILED';
-      return void fail(coded(code, `a worker failed: ${String(message.message ?? '')}`));
+    const wrong = (what) => void fail(coded('SOLVER_WORKER_FAILED', `protocol error: ${what}`));
+    try {
+      const pending = record.pending;
+      if (!pending) return wrong('an answer nobody asked for');
+      if (!message || typeof message !== 'object' || message.protocol !== PROTOCOL || message.seq !== pending.seq) return wrong('not the answer to the request');
+      const type = message.type;
+      if (type === 'error') {
+        const code = message.code;
+        const text = message.message;
+        return void fail(coded(typeof code === 'string' && KERNEL_CODE.test(code) ? code : 'SOLVER_WORKER_FAILED',
+          `a worker failed: ${typeof text === 'string' ? text : '(no message)'}`));
+      }
+      if (type !== pending.expect) return wrong(`${typeof type === 'string' ? type : 'an answer of no type'} for ${pending.type}`);
+      record.pending = null;
+      clearTimeout(pending.timer);
+      pending.resolve(message);
+    } catch {
+      wrong('a malformed answer');
     }
-    if (message.type !== pending.expect) return void wrong(`${message.type} for ${pending.type}`);
-    record.pending = null;
-    clearTimeout(pending.timer);
-    pending.resolve(message);
   }
 
   function request(record, type, expect, body = {}, transfer = []) {
@@ -316,7 +335,8 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
             const body = spare ? { previous, pl, mode, reach, spare } : { previous, pl, mode, reach };
             return request(record, 'eval', 'outs', body, spare ? [spare.buffer] : []).then((answer) => {
               const buffer = answer.buffer;
-              if (!(buffer instanceof Float64Array) || buffer.length !== plan.entries[h].length * size[pl] || !(buffer.buffer instanceof ArrayBuffer)) {
+              const typed = plainTyped(buffer, 'Float64Array');
+              if (!typed || typed.length !== plan.entries[h].length * size[pl]) {
                 throw coded('SOLVER_WORKER_FAILED', 'child vectors of the wrong shape');
               }
               // Before anything is summed or updated: a finite value can still be out of any traversal's range.
@@ -346,57 +366,64 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   state = 'ready';
 
   // ------------------------------------------------------------ operations
-  async function operate(run) {
+  // `run` does the work (it may wait); `commit` takes its result in the same step as the last failure check, with
+  // nothing awaited between them, so a close that lands while the result is on its way meets nothing published: the
+  // caller is refused and the iteration count stays.
+  async function operate(run, commit) {
     if (failure) throw refusal();
     if (state !== 'ready') throw coded('SOLVER_BUSY', 'another operation is running');
     state = 'busy';
-    let result;
+    let value;
     try {
-      result = await run();
+      const answer = await run();
+      if (failure) throw refusal();
+      value = commit(answer);
     } catch (error) {
       if (!failure) void fail(asCoded(error));
       throw refusal();
     }
-    if (failure) throw refusal();
     state = 'ready';
-    return result;
+    return value;
+  }
+
+  // A worker's exploitability answer: the gap (chip EV) or two gains, each value read once.
+  function valueOf(answer) {
+    const gap = answer.gap;
+    const gains = answer.gains;
+    const ok = (x) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
+    if (!internal.general) {
+      if (!ok(gap) || gains !== undefined) throw coded('SOLVER_WORKER_FAILED', 'not an exploitability');
+      return gap;
+    }
+    // Both by index: a list with a hole keeps its length.
+    if (gap !== undefined || !Array.isArray(gains) || gains.length !== 2) throw coded('SOLVER_WORKER_FAILED', 'not two gains');
+    const first = gains[0];
+    const second = gains[1];
+    if (!ok(first) || !ok(second)) throw coded('SOLVER_WORKER_FAILED', 'not two gains');
+    return { gains: [first, second] };
   }
 
   const whole = shards ? null : records[0];
   return {
     get state() { return state; },
-    get iteration() { return shards ? split.iteration : iteration; },
+    // The coordinator's own count, published only by a completed operation (a split solver counts too, but a close
+    // can land after its count and before the operation completes).
+    get iteration() { return iteration; },
     bytes: estimate.total,
     threads: records.length,
     role: shards ? 'shard' : 'whole',
     diagnostics: { lanes: lanesSeen },
     iterate() {
-      return operate(async () => {
-        if (shards) return split.iterate();
-        const answer = await request(whole, 'iterate', 'done');
-        if (failure) throw refusal();
-        if (answer.iteration !== iteration + 1) throw coded('SOLVER_WORKER_FAILED', 'the worker counted another iteration');
-        iteration = answer.iteration;
+      return operate(() => (shards ? split.iterate() : request(whole, 'iterate', 'done')), (answer) => {
+        const next = shards ? answer : answer.iteration;
+        if (next !== iteration + 1) throw coded(shards ? 'SOLVER_INTERNAL' : 'SOLVER_WORKER_FAILED', 'another iteration was counted');
+        iteration = next;
         return iteration;
       });
     },
     exploitability() {
-      return operate(async () => {
-        if (shards) return split.exploitability();
-        const answer = await request(whole, 'exploitability', 'value');
-        if (failure) throw refusal();
-        if (!internal.general) {
-          if (typeof answer.gap !== 'number' || !Number.isFinite(answer.gap) || answer.gap < 0 || answer.gains !== undefined) throw coded('SOLVER_WORKER_FAILED', 'not an exploitability');
-          return answer.gap;
-        }
-        const gains = answer.gains;
-        // Both by index: a list with a hole keeps its length.
-        const gainOk = (gain) => typeof gain === 'number' && Number.isFinite(gain) && gain >= 0;
-        if (!Array.isArray(gains) || gains.length !== 2 || answer.gap !== undefined || !gainOk(gains[0]) || !gainOk(gains[1])) {
-          throw coded('SOLVER_WORKER_FAILED', 'not two gains');
-        }
-        return { gains: [gains[0], gains[1]] };
-      });
+      return operate(() => (shards ? split.exploitability() : request(whole, 'exploitability', 'value')),
+        (answer) => (shards ? answer : valueOf(answer)));
     },
     /**
      * The storage, in canonical order, once every worker has ended. A close() or an abort before that, or an end
@@ -410,8 +437,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       try {
         if (shards) {
           const buffers = new Set();
-          const own = upper.pages();
-          checkPages(own, [plan.pageCells.upper], buffers);
+          const own = checkPages(upper.pages(), [plan.pageCells.upper], buffers);
           const held = await Promise.all(records.map((record) => request(record, 'export', 'pages')));
           if (failure) throw refusal();
           const holderPages = held.map((answer, h) => checkPages(answer, plan.entries[h].map((entry) => plan.pageCells.slot[entry.slot]), buffers));

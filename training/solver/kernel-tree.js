@@ -16,9 +16,9 @@ import { rangeHands } from './ranges.js';
 import { pairMass } from './cfr.js';
 import { focusOf, normalizeSpotFields } from './spot.js';
 import { estimateKernelBytes } from './kernel-split.js';
-import { NODE } from './kernel.js';
+import { NODE, decisionCells, sealBinding } from './kernel.js';
 
-export { NODE };
+export { NODE, decisionCells };
 export const KERNEL_LIMITS = Object.freeze({
   // Nodes of all templates together: a bound on the structure, whatever the hands (a flop light tree has a few
   // thousand).
@@ -344,64 +344,15 @@ export function bindTree(spot, tree) {
   return nodes;
 }
 
-/** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
-export function decisionCells(spot) {
-  const { templateSet: set, layout } = spot;
-  const out = new Int32Array(layout.decisionInstances);
-  (function walk(t, ord) {
-    const T = set.templates[t];
-    const L = layout.templates[t];
-    for (let node = 0; node < T.size; node += 1) {
-      if (T.kind[node] === DECISION) out[ord + T.decisionIndex[node]] = T.childCount[node] * layout.counts[T.player[node]];
-    }
-    for (let e = 0; e < T.exits; e += 1) {
-      const child = T.exitTemplate[e];
-      for (let k = 0; k < L.cardCount; k += 1) walk(child, ord + L.exitDBase[e] + k * layout.templates[child].dsize);
-    }
-  })(set.root, 0);
-  return out;
-}
-
 /**
- * Shared storage (see kernel.js): the regret and strategy-sum arrays the kernel writes into, by kernel ordinal, taken
- * from the decision nodes of `tree` (a cfr.js solver's tree: createSolver gives every decision node its own
- * `regret` and `sum`). Refused with SOLVER_INTERNAL, before anything is solved, unless the tree matches the spot
- * (bindTree) and every array is a Float32Array of exactly the node's cells, on an ArrayBuffer of its own: two
- * decisions on one buffer would pass every length check and still write into each other, and a SharedArrayBuffer
- * can share its bytes with another buffer object (a structured clone of it), which no identity check sees.
- *
- * Once every array has passed, each node's `regret` and `sum` are fixed in place (data properties, not writable, not
- * configurable): an array put there later would be read by the tree's queries and never written by the kernel, so
- * assigning or redefining either one throws instead (this module and cfr.js are strict). Their cells are written as
- * before, and cfr.js assigns them only in createSolver, which has run by then. A property that cannot be fixed (an
- * accessor that cannot be redefined) refuses the binding; the nodes fixed before it stay fixed.
+ * Shared storage (see kernel.js sealBinding): the regret and strategy-sum arrays the kernel writes into, by kernel
+ * ordinal, taken from the decision nodes of `tree` (a cfr.js solver's tree: createSolver gives every decision node its
+ * own `regret` and `sum`, and assigns them only there, which has run by then). Refused with SOLVER_INTERNAL, before
+ * anything is solved, unless the tree matches the spot (bindTree) and every array is a Float32Array of exactly the
+ * node's cells on an ordinary ArrayBuffer of its own. Once bound, the nodes' arrays and the binding are fixed.
  */
 export function bindStorage(spot, tree) {
-  const nodes = bindTree(spot, tree);
-  const cells = decisionCells(spot);
-  const buffers = new Set();
-  const regret = new Array(nodes.length);
-  const sum = new Array(nodes.length);
-  nodes.forEach((node, k) => {
-    for (const array of [node.regret, node.sum]) {
-      if (!(array instanceof Float32Array) || array.length !== cells[k] || !(array.buffer instanceof ArrayBuffer)
-        || buffers.has(array.buffer)) {
-        throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
-      }
-      buffers.add(array.buffer);
-    }
-    regret[k] = node.regret;
-    sum[k] = node.sum;
-  });
-  nodes.forEach((node, k) => {
-    try {
-      Object.defineProperty(node, 'regret', { value: regret[k], writable: false, configurable: false, enumerable: true });
-      Object.defineProperty(node, 'sum', { value: sum[k], writable: false, configurable: false, enumerable: true });
-    } catch (error) {
-      throw coded('SOLVER_INTERNAL', `the storage of the tree cannot be fixed in place: ${error?.message ?? error}`);
-    }
-  });
-  return { nodes, regret, sum };
+  return sealBinding(spot, bindTree(spot, tree));
 }
 
 /**

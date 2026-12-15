@@ -7,7 +7,7 @@ import { createSolver } from '../training/solver/cfr.js';
 import { LANES, LANE_THRESHOLDS, NODE, createPart, laneChoice } from '../training/solver/kernel.js';
 import { bindStorage, bindTree, prepareKernelSpot, terminalsOf } from '../training/solver/kernel-tree.js';
 import { createLocalSolver, createSplitSolver, planSplit, sameThreadTransport } from '../training/solver/kernel-split.js';
-import { UTILITY_LIMIT, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
+import { UTILITY_LIMIT, checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
 import { CHIP, enumerateValues, kernelBytes, presetSpec, referenceBytes, referenceFor, spec, strategyDifference, strategyFromPages,
   treeFor, utilityOfNode, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
@@ -202,6 +202,38 @@ test('shared storage is refused, before anything is solved, unless every array i
   tree = fresh();
   tree.decisions[1].sum = new Float32Array(new SharedArrayBuffer(tree.decisions[1].sum.byteLength));
   assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // An array on a resizable buffer (its length could change after the check), or an object that only claims a
+  // Float32Array's prototype and owns a length of the right size.
+  tree = fresh();
+  const size = tree.decisions[1].sum.byteLength;
+  tree.decisions[1].sum = new Float32Array(new ArrayBuffer(size, { maxByteLength: 2 * size }));
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  tree = fresh();
+  tree.decisions[1].sum = Object.setPrototypeOf({ length: tree.decisions[1].sum.length }, Float32Array.prototype);
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // The cards of a chance node (and its children with them) in another order: every count and length still matches.
+  tree = fresh();
+  const chance = (function find(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (node.type === 'chance') return node;
+    for (const child of node.children ?? []) { const found = find(child); if (found) return found; }
+    return null;
+  })(tree.root);
+  assert.ok(chance && chance.cards.length > 1, 'a chance node');
+  chance.cards.reverse();
+  chance.children.reverse();
+  assert.equal(codeOf(() => bindStorage(kernelSpot, tree)), 'SOLVER_INTERNAL');
+  // An accessor that answers its own array when checked and another decision's array afterwards: each property is
+  // read once, and what was checked is what is bound.
+  tree = fresh();
+  const own = tree.decisions[0].sum;
+  const theirs = tree.decisions[0].regret;
+  let reads = 0;
+  Object.defineProperty(tree.decisions[0], 'sum', { get: () => { reads += 1; return reads === 1 ? own : theirs; }, enumerable: true, configurable: true });
+  const once = bindStorage(kernelSpot, tree);
+  assert.equal(reads, 1, 'read once');
+  assert.equal(once.sum[once.nodes.indexOf(tree.decisions[0])], own);
+  assert.equal(tree.decisions[0].sum, own, 'the checked array is the one fixed in place');
   // A property the binding cannot fix in place (an accessor that cannot be redefined) is refused.
   tree = fresh();
   const held = tree.decisions[2].regret;
@@ -225,6 +257,10 @@ test('bound storage cannot be replaced: every bound property is fixed in place, 
       assert.equal(descriptor.value, list[k], `${k} ${key} value`);
     }
   });
+  // The binding the kernel reads is fixed as well: its lists cannot be given another array either.
+  for (const object of [binding, binding.nodes, binding.regret, binding.sum]) assert.ok(Object.isFrozen(object));
+  assert.throws(() => { binding.regret[0] = new Float32Array(binding.regret[0].length); }, TypeError);
+  assert.throws(() => { binding.sum = []; }, TypeError);
   // By attempt (this module is strict): assignment and redefinition throw, and the array stays.
   const node = tree.decisions[2];
   const before = node.sum;
@@ -239,6 +275,12 @@ test('bound storage cannot be replaced: every bound property is fixed in place, 
   assert.ok(Object.is(view.exploitability(), reference.solver.exploitability()));
   // Binding the same tree again (already fixed) is accepted: nothing about the arrays has changed.
   assert.doesNotThrow(() => bindStorage(kernelSpot, tree));
+  // The kernel takes only a binding made for its spot: a copy of one, or one made for an equal spot, is refused.
+  const utility = chipUtility(kernelSpot);
+  const copy = { nodes: [...binding.nodes], regret: [...binding.regret], sum: [...binding.sum] };
+  assert.equal(codeOf(() => createPart({ spot: kernelSpot, utility, role: 'upper', binding: copy })), 'SOLVER_INTERNAL');
+  assert.equal(codeOf(() => createPart({ spot: prepareKernelSpot(ONE_EACH), utility, role: 'upper', binding })), 'SOLVER_INTERNAL');
+  assert.doesNotThrow(() => createPart({ spot: kernelSpot, utility, role: 'upper', binding }));
 });
 
 test('two decisions of the same length may swap arrays: the binding follows the nodes, and the view answers as cfr.js', () => {
@@ -310,6 +352,17 @@ test('child values out of any traversal range break the split solve before the u
     assert.equal(calls, 3, 'nothing ran after the failure');
     // The bad vector never reached the upper part's update of this traversal.
     assert.equal(Buffer.from(upper.pages().regrets[0].buffer).toString('base64'), before, `${value}: upper regrets unchanged`);
+  }
+  // Child vectors of the right shape and values on shared memory (they could change after the check), or an object
+  // that only claims a Float64Array's prototype: refused before anything is summed.
+  const claims = (outs) => outs.map((out) => Object.setPrototypeOf({ length: out.length }, Float64Array.prototype));
+  const shares = (outs) => outs.map((out) => { const copy = new Float64Array(new SharedArrayBuffer(out.byteLength)); copy.set(out); return copy; });
+  for (const change of [shares, claims]) {
+    const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+    const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+    const solver = createSplitSolver({ spot: kernelSpot, plan, upper, utility, transport: { sync: true, eval: (step) => change(inner.eval(step)) } });
+    assert.equal(codeOf(() => solver.iterate()), 'SOLVER_INTERNAL', change.name);
+    assert.equal(solver.iteration, 0);
   }
 });
 
@@ -475,6 +528,14 @@ test('under the share utility every gain is a hundredth of the chip EV gain of t
   }
 });
 
+test('a spot is prepared at its own estimate and refused one byte below it', () => {
+  const { bytes } = prepareKernelSpot(SMALL_TURN);
+  assert.ok(bytes > 0);
+  assert.equal(prepareKernelSpot(SMALL_TURN, { maxBytes: bytes }).bytes, bytes);
+  assert.equal(prepareKernelSpot(SMALL_TURN, { maxBytes: bytes + 1 }).bytes, bytes);
+  assert.equal(codeOf(() => prepareKernelSpot(SMALL_TURN, { maxBytes: bytes - 1 })), 'SOLVER_TOO_LARGE');
+});
+
 test('a general table is checked: its shape, finite values, at most UTILITY_LIMIT', () => {
   const kernelSpot = prepareKernelSpot(SMALL_RIVER);
   const good = utilityTable(kernelSpot, CHIP);
@@ -498,6 +559,22 @@ test('a general table is checked: its shape, finite values, at most UTILITY_LIMI
     edit((rows) => { const row = rows[rows.findIndex((r) => r.win)]; delete row.tie[0]; }),
   ];
   for (const table of bad) assert.equal(codeOf(() => generalUtility(kernelSpot, table)), 'SOLVER_SPEC_INVALID');
+  // A pair that reads as valid once and as NaN afterwards: what is checked is what is compiled.
+  const changing = edit((rows) => {
+    const row = rows[rows.findIndex((r) => r.u)];
+    const pair = row.u;
+    let reads = 0;
+    Object.defineProperty(row, 'u', { get: () => { reads += 1; return reads === 1 ? pair : [NaN, NaN]; }, enumerable: true });
+  });
+  const compiled = generalUtility(kernelSpot, changing);
+  assert.ok(compiled.tables.every((table) => table.every((value) => Number.isFinite(value))));
+  // The kernel's own check of a compiled utility (what a worker receives): tables on shared memory are refused, and
+  // what it returns is a new utility of the values it read.
+  const onShared = { ...compiled, tables: compiled.tables.map((table) => { const copy = new Float64Array(new SharedArrayBuffer(table.byteLength)); copy.set(table); return copy; }) };
+  assert.equal(codeOf(() => checkUtility(kernelSpot, onShared)), 'SOLVER_SPEC_INVALID');
+  const checked = checkUtility(kernelSpot, compiled);
+  assert.notEqual(checked, compiled);
+  assert.deepEqual(checked, compiled);
   // At the limit is accepted.
   assert.doesNotThrow(() => generalUtility(kernelSpot, edit((rows) => { rows[rows.findIndex((row) => row.u)].u = [UTILITY_LIMIT, -UTILITY_LIMIT]; })));
 });
@@ -520,6 +597,18 @@ test('every terminal carries what each player has in, as the betting to it says'
     'showdown null 5/5', // a bet of 5 called, by either player
     'showdown null 5/5',
   ]);
+});
+
+test('a runout carries the all-in both players called, on the street it runs out to', () => {
+  // A turn of 10 with stacks of 6: a bet of 5 or all in (6). A called all in runs the river out with 6 in each.
+  const description = spec({ street: 'turn', board: ['2c', '7d', '9h', '3s'], pot: 10, stack: 6, ranges: [{ KK: 1 }, { AA: 1 }],
+    tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const kernelSpot = prepareKernelSpot(description);
+  const lists = terminalsOf(kernelSpot);
+  const runouts = kernelSpot.templateSet.templates.map((T, t) => [T, t]).filter(([T]) => T.decisions === 0);
+  assert.equal(runouts.length, 1);
+  const [runout, at] = runouts[0];
+  assert.deepEqual(lists[at].map(({ type, commit }) => `${type} ${commit.join('/')} ${runout.amount[lists[at][0].node]}`), ['showdown 6/6 11']);
 });
 
 test('automatic lanes: showdowns are batched in a block with five or more of them, folds never', () => {
@@ -567,6 +656,15 @@ test('a split solve broken while a traversal waits on its transport does not cou
     await assert.rejects(solver.exploitability(), (error) => error.code === 'SOLVER_CLOSED');
     assert.equal(calls, at, `broken at ${at}: nothing ran after the failure`);
   }
+  // A synchronous transport broken after its first answer: the same.
+  let syncCalls = 0;
+  let syncSolver = null;
+  const syncInner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+  syncSolver = createSplitSolver({ spot: kernelSpot, plan, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }), utility,
+    transport: { sync: true, eval: (step) => { syncCalls += 1; const outs = syncInner.eval(step); syncSolver.breakWith(closed); return outs; } } });
+  assert.equal(codeOf(() => syncSolver.iterate()), 'SOLVER_CLOSED');
+  assert.equal(syncSolver.iteration, 0);
+  assert.equal(syncCalls, 1);
   // Broken after the last wait, before the result is taken (here inside the upper part's last update): not counted.
   const lastUpper = createPart({ spot: kernelSpot, utility, role: 'upper' });
   const bottomUp = lastUpper.bottomUp.bind(lastUpper);
@@ -577,6 +675,14 @@ test('a split solve broken while a traversal waits on its transport does not cou
     transport: { sync: false, eval: (step) => Promise.resolve(lateInner.eval(step)) } });
   await assert.rejects(late.iterate(), (error) => error.code === 'SOLVER_CLOSED');
   assert.equal(late.iteration, 0);
+  // The same with a synchronous transport.
+  const syncUpper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+  const syncBottomUp = syncUpper.bottomUp.bind(syncUpper);
+  let syncLate = null;
+  syncUpper.bottomUp = (pl, mode, sums) => { const value = syncBottomUp(pl, mode, sums); if (pl === 1) syncLate.breakWith(closed); return value; };
+  syncLate = createSplitSolver({ spot: kernelSpot, plan, upper: syncUpper, utility, transport: sameThreadTransport({ spot: kernelSpot, plan, utility }) });
+  assert.equal(codeOf(() => syncLate.iterate()), 'SOLVER_CLOSED');
+  assert.equal(syncLate.iteration, 0);
   // Broken from outside, then the wait itself fails with another error: the first failure is the one kept.
   const other = Object.assign(new Error('the worker answered late'), { code: 'SOLVER_WORKER_FAILED' });
   let first = null;
@@ -597,5 +703,8 @@ test('a local solve that failed keeps its storage closed: pages() is refused wit
     assert.equal(codeOf(() => local.solver.iterate()), code);
     assert.equal(local.solver.iteration, 0);
     assert.equal(codeOf(() => local.pages()), code);
+    // Nor through the parts it exposes.
+    assert.equal(codeOf(() => local.upper.pages()), code);
+    assert.equal(codeOf(() => local.shard.pages()), code);
   }
 });

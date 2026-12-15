@@ -8,7 +8,7 @@
 //
 // Inside the kernel a utility is { general, bound, tables }: per template a Float64Array of 6 per node, player p's
 // values of node i at 6i + 3p (a fold uses the first of its three).
-import { NODE } from './kernel.js';
+import { NODE, plainTyped } from './kernel.js';
 
 const { FOLD, SHOWDOWN } = NODE;
 // No utility value may exceed this in magnitude: a finite value can still overflow the f32 storage (1e39 turns a
@@ -40,9 +40,15 @@ export function chipUtility(spot) {
   return { general: false, bound: spot.pot + 2 * spot.stack, tables };
 }
 
-// Both values by index: a pair with a hole keeps its length, and every() would skip the hole.
+// A pair is read once, both values by index (a pair with a hole keeps its length, and every() would skip the hole):
+// the values checked are the values compiled. null unless both are finite numbers of magnitude at most UTILITY_LIMIT.
 const valueOk = (x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= UTILITY_LIMIT;
-const pair = (value) => Array.isArray(value) && value.length === 2 && valueOk(value[0]) && valueOk(value[1]);
+const pairOf = (value) => {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const a = value[0];
+  const b = value[1];
+  return valueOk(a) && valueOk(b) ? [a, b] : null;
+};
 
 /**
  * A general utility from a table: `templates[t]` lists the terminals of template t in preorder, a fold as
@@ -67,15 +73,19 @@ export function generalUtility(spot, table) {
       if (!entry || typeof entry !== 'object') throw coded('SOLVER_SPEC_INVALID', 'utility table');
       const keys = Object.keys(entry).sort().join(',');
       if (kind === FOLD) {
-        if (keys !== 'u' || !pair(entry.u)) throw coded('SOLVER_SPEC_INVALID', 'utility of a fold');
-        out[6 * node] = entry.u[0];
-        out[6 * node + 3] = entry.u[1];
+        const u = keys === 'u' ? pairOf(entry.u) : null;
+        if (!u) throw coded('SOLVER_SPEC_INVALID', 'utility of a fold');
+        out[6 * node] = u[0];
+        out[6 * node + 3] = u[1];
       } else {
-        if (keys !== 'lose,tie,win' || !pair(entry.win) || !pair(entry.lose) || !pair(entry.tie)) throw coded('SOLVER_SPEC_INVALID', 'utility of a showdown');
+        const win = keys === 'lose,tie,win' ? pairOf(entry.win) : null;
+        const lose = win ? pairOf(entry.lose) : null;
+        const tie = lose ? pairOf(entry.tie) : null;
+        if (!tie) throw coded('SOLVER_SPEC_INVALID', 'utility of a showdown');
         for (let p = 0; p < 2; p += 1) {
-          out[6 * node + 3 * p] = entry.win[p];
-          out[6 * node + 3 * p + 1] = entry.lose[p];
-          out[6 * node + 3 * p + 2] = entry.tie[p];
+          out[6 * node + 3 * p] = win[p];
+          out[6 * node + 3 * p + 1] = lose[p];
+          out[6 * node + 3 * p + 2] = tie[p];
         }
       }
     }
@@ -85,19 +95,27 @@ export function generalUtility(spot, table) {
   return { general: true, bound: UTILITY_LIMIT, tables };
 }
 
-/** The kernel's own check of an internal utility (a worker receives it in a message): shape and values. */
+/**
+ * The kernel's own check of an internal utility (a worker receives it in a message; the coordinator checks what it
+ * compiled, so every thread count takes the same tables): shape and values. Returns a new utility of the values
+ * read, each read once, so what was checked is what is solved.
+ */
 export function checkUtility(spot, utility) {
   const { templates } = spot.templateSet;
-  if (!utility || typeof utility !== 'object' || typeof utility.general !== 'boolean' || !(utility.bound > 0)
-    || !Number.isFinite(utility.bound) || !Array.isArray(utility.tables) || utility.tables.length !== templates.length) {
-    throw coded('SOLVER_SPEC_INVALID', 'utility');
-  }
-  templates.forEach((T, t) => {
-    const table = utility.tables[t];
-    if (!(table instanceof Float64Array) || table.length !== 6 * T.size) throw coded('SOLVER_SPEC_INVALID', 'utility');
-    for (let i = 0; i < table.length; i += 1) {
-      if (!Number.isFinite(table[i]) || Math.abs(table[i]) > Math.max(utility.bound, UTILITY_LIMIT)) throw coded('SOLVER_SPEC_INVALID', 'utility');
-    }
+  const bad = () => coded('SOLVER_SPEC_INVALID', 'utility');
+  if (!utility || typeof utility !== 'object') throw bad();
+  const general = utility.general;
+  const bound = utility.bound;
+  const list = utility.tables;
+  if (typeof general !== 'boolean' || typeof bound !== 'number' || !(bound > 0) || !Number.isFinite(bound)
+    || !Array.isArray(list) || list.length !== templates.length) throw bad();
+  const limit = Math.max(bound, UTILITY_LIMIT);
+  const tables = templates.map((T, t) => {
+    const table = list[t];
+    const typed = plainTyped(table, 'Float64Array');
+    if (!typed || typed.length !== 6 * T.size) throw bad();
+    for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(table[i]) <= limit)) throw bad();
+    return table;
   });
-  return utility;
+  return { general, bound, tables };
 }

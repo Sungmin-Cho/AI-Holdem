@@ -12,7 +12,7 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { createPart, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice } from './kernel.js';
+import { createPart, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, plainTyped } from './kernel.js';
 import { pairMass } from './cfr.js';
 import { chipUtility } from './kernel-utility.js';
 
@@ -79,9 +79,9 @@ export function sumSlot(plan, outs, n, s, dst) {
 }
 
 /** A transport that evaluates every entry in this thread: one shard part holding them all. */
-export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null }) {
+export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null, refuse = null }) {
   if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
-  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding });
+  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding, refuse });
   const count = plan.entries[0].length;
   const outs = [new Float64Array(count * shard.size[0]), new Float64Array(count * shard.size[1])];
   return {
@@ -95,14 +95,19 @@ export function sameThreadTransport({ spot, plan, utility, lanes = null, binding
   };
 }
 
-function runSync(steps, transport) {
+// `stop()` throws once the solver is broken: checked after every answer (and, asynchronously, after every wait), a
+// failure that lands while a traversal is out (a close over the last answer) ends it there, before the upper part or
+// the iteration count is touched again.
+function runSync(steps, transport, stop) {
   let step = steps.next();
-  while (!step.done) step = steps.next(transport.eval(step.value));
+  while (!step.done) {
+    const answer = transport.eval(step.value);
+    stop();
+    step = steps.next(answer);
+  }
   return step.value;
 }
 
-// `stop()` throws once the solver is broken: checked after every wait, a failure that lands while a traversal waits
-// (a close over the last answer) ends it there, before the upper part or the iteration count is touched again.
 async function runAsync(steps, transport, stop) {
   let step = steps.next();
   while (!step.done) {
@@ -138,10 +143,11 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
   function checkOuts(outs, pl) {
     if (!Array.isArray(outs) || outs.length !== counts.length) throw coded('SOLVER_INTERNAL', 'child vectors');
     const n = size[pl];
-    // By index: a list with a hole keeps its length.
+    // By index: a list with a hole keeps its length. On an ordinary buffer: a shared one can change after the check.
     for (let h = 0; h < counts.length; h += 1) {
       const out = outs[h];
-      if (!(out instanceof Float64Array) || out.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
+      const typed = plainTyped(out, 'Float64Array');
+      if (!typed || typed.length !== counts[h] * n) throw coded('SOLVER_INTERNAL', 'child vectors');
       for (let i = 0; i < out.length; i += 1) {
         const v = out[i];
         if (!(Math.abs(v) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a child value is out of range');
@@ -202,7 +208,8 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
     if (transport.sync) {
       guard();
       let result;
-      try { result = runSync(steps, transport); } catch (error) { fail(error); }
+      // Checked once more just before the result is taken, as below.
+      try { result = runSync(steps, transport, stop); stop(); } catch (error) { fail(error); }
       return done(result);
     }
     // An asynchronous solve answers with a promise, a refusal too.
@@ -259,9 +266,12 @@ export function canonicalPageCells(plan) {
 export function createLocalSolver({ spot, utility = null, lanes = null, binding = null }) {
   const internal = utility ?? chipUtility(spot);
   const plan = planSplit(spot, { threads: 0 });
-  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding });
-  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding });
-  const solver = createSplitSolver({ spot, plan, upper, transport, utility: internal });
+  // Neither part's storage is read once the solver is broken: a failed iteration may have updated part of it.
+  let solver = null;
+  const refuse = () => { if (solver?.broken) throw coded(solver.broken.code, solver.broken.message); };
+  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding, refuse });
+  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding, refuse });
+  solver = createSplitSolver({ spot, plan, upper, transport, utility: internal });
   return {
     solver,
     plan,
@@ -272,7 +282,7 @@ export function createLocalSolver({ spot, utility = null, lanes = null, binding 
      * solver is broken: a failed iteration may have updated part of the storage.
      */
     pages() {
-      if (solver.broken) throw coded(solver.broken.code, solver.broken.message);
+      refuse();
       return binding ? null : canonicalPages(plan, upper.pages(), [transport.shard.pages()]);
     },
     lanes: transport.shard.lanes,

@@ -42,6 +42,98 @@ function coded(code, message) {
   return error;
 }
 
+// ------------------------------------------------------------ typed arrays
+// Read through the intrinsic accessors: an object can take a typed array's prototype or own a `length` or `buffer`
+// of its own, and a SharedArrayBuffer can be given ArrayBuffer's prototype; the internal slots cannot be changed.
+const TYPED = Object.getPrototypeOf(Float32Array.prototype);
+const accessor = (object, key) => Object.getOwnPropertyDescriptor(object, key)?.get ?? null;
+const typedName = accessor(TYPED, Symbol.toStringTag);
+const typedLength = accessor(TYPED, 'length');
+const typedBuffer = accessor(TYPED, 'buffer');
+const plainByteLength = accessor(ArrayBuffer.prototype, 'byteLength');
+const plainResizable = accessor(ArrayBuffer.prototype, 'resizable');
+
+/**
+ * `x` if it is a typed array of type `name` ('Float32Array', 'Float64Array') on an ordinary ArrayBuffer of fixed
+ * length: { length, buffer } from its internal slots. Otherwise null: a SharedArrayBuffer can share its bytes with
+ * another buffer object (a structured clone of it), which no identity check sees, and a resizable one can change the
+ * array's length after it was checked.
+ */
+export function plainTyped(x, name) {
+  if (typedName.call(x) !== name) return null;
+  const buffer = typedBuffer.call(x);
+  try { plainByteLength.call(buffer); } catch { return null; } // shared
+  if (plainResizable && plainResizable.call(buffer)) return null;
+  return { length: typedLength.call(x), buffer };
+}
+
+/** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
+export function decisionCells(spot) {
+  const { templateSet: set, layout } = spot;
+  const out = new Int32Array(layout.decisionInstances);
+  (function walk(t, ord) {
+    const T = set.templates[t];
+    const L = layout.templates[t];
+    for (let node = 0; node < T.size; node += 1) {
+      if (T.kind[node] === DECISION) out[ord + T.decisionIndex[node]] = T.childCount[node] * layout.counts[T.player[node]];
+    }
+    for (let e = 0; e < T.exits; e += 1) {
+      const child = T.exitTemplate[e];
+      for (let k = 0; k < L.cardCount; k += 1) walk(child, ord + L.exitDBase[e] + k * layout.templates[child].dsize);
+    }
+  })(set.root, 0);
+  return out;
+}
+
+// ------------------------------------------------------------ shared storage
+// Every binding sealBinding made, with the spot it was made for: createPart takes no other.
+const SEALED = new WeakMap();
+
+/**
+ * Shared storage over `nodes` (the decision nodes of another solver's tree by kernel ordinal: kernel-tree.js
+ * bindTree pairs them with the spot), for createPart. Each node's `regret` and `sum` are read once; every one must be
+ * a Float32Array of exactly the node's cells on an ordinary ArrayBuffer of its own (plainTyped), since two decisions on
+ * one buffer would pass every length check and still write into each other. SOLVER_INTERNAL otherwise, before
+ * anything is written.
+ *
+ * Then what was checked is fixed: each node's `regret` and `sum` become data properties holding the checked arrays,
+ * not writable, not configurable (an array put there later would be read by the tree's queries and never written by
+ * the kernel, so assigning or redefining either one throws instead; this module and cfr.js are strict), and the
+ * binding and its lists are frozen (the kernel reads them for as long as it runs). The arrays' cells are written as
+ * before. A property that cannot be fixed (an accessor that cannot be redefined) refuses the binding; the nodes fixed
+ * before it stay fixed.
+ */
+export function sealBinding(spot, nodes) {
+  const cells = decisionCells(spot);
+  if (!Array.isArray(nodes) || nodes.length !== cells.length) throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
+  const buffers = new Set();
+  const regret = new Array(cells.length);
+  const sum = new Array(cells.length);
+  const check = (array, k) => {
+    const typed = plainTyped(array, 'Float32Array');
+    if (!typed || typed.length !== cells[k] || buffers.has(typed.buffer)) throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
+    buffers.add(typed.buffer);
+    return array;
+  };
+  for (let k = 0; k < cells.length; k += 1) {
+    const node = nodes[k];
+    if (!node || typeof node !== 'object') throw coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
+    regret[k] = check(node.regret, k);
+    sum[k] = check(node.sum, k);
+  }
+  for (let k = 0; k < cells.length; k += 1) {
+    try {
+      Object.defineProperty(nodes[k], 'regret', { value: regret[k], writable: false, configurable: false, enumerable: true });
+      Object.defineProperty(nodes[k], 'sum', { value: sum[k], writable: false, configurable: false, enumerable: true });
+    } catch (error) {
+      throw coded('SOLVER_INTERNAL', `the storage of the tree cannot be fixed in place: ${error?.message ?? error}`);
+    }
+  }
+  const binding = Object.freeze({ nodes: Object.freeze(Array.from(nodes)), regret: Object.freeze(regret), sum: Object.freeze(sum) });
+  SEALED.set(binding, spot);
+  return binding;
+}
+
 /** The discounts of the iteration after `previous` iterations, as cfr.js computes them. */
 export function discountsAfter(previous) {
   const power = previous ** ALPHA;
@@ -88,9 +180,12 @@ export function laneChoice(templates, lanes, general) {
  *   role     'upper' (the root block; its exits are external) or 'shard'
  *   entries  a shard's roots: [{ slot, card, ord }] (the child block of root exit `slot` for `card`; its first
  *            decision's kernel ordinal)
- *   binding  shared storage: { regret, sum } arrays by kernel ordinal, or null for pages
+ *   binding  shared storage: what sealBinding (kernel-tree.js bindStorage) made for this spot, or null for pages
+ *   refuse   null, or a function that throws when the storage must not be read any more (a solve that failed):
+ *            pages() calls it first
  */
-export function createPart({ spot, utility, lanes = null, role, entries = [], binding = null }) {
+export function createPart({ spot, utility, lanes = null, role, entries = [], binding = null, refuse = null }) {
+  if (binding !== null && SEALED.get(binding) !== spot) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
   const { hands, board } = spot;
   const { templates, deck: deckBytes, root: rootTemplate } = spot.templateSet;
   const deck = Array.from(deckBytes);
@@ -894,6 +989,9 @@ export function createPart({ spot, utility, lanes = null, role, entries = [], bi
       }
     },
     /** The pages (the arrays themselves): { regrets, sums }, null with shared storage. */
-    pages() { return binding ? null : { regrets: regretPages, sums: sumPages }; },
+    pages() {
+      refuse?.();
+      return binding ? null : { regrets: regretPages, sums: sumPages };
+    },
   };
 }

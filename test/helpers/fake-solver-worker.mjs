@@ -22,6 +22,8 @@ export class FakeWorker extends EventEmitter {
     // What each request looked like when it arrived (a buffer in it may be handed back, and so emptied, later).
     this.log = [];
     this.sent = [];
+    // Each answer's type and the buffers it transferred (a transferred buffer is left detached: byteLength 0).
+    this.transfers = [];
     this.tamper = tamper;
     this.terminateOverride = terminate;
     this.handler = createWorkerHandler(role, (message, transfer) => this.answer(message, transfer));
@@ -36,6 +38,7 @@ export class FakeWorker extends EventEmitter {
   }
 
   answer(message, transfer) {
+    this.transfers.push({ type: message.type, transfer });
     const copy = structuredClone(message, { transfer });
     const out = this.tamper ? this.tamper({ worker: this, message: copy }) : copy;
     if (out === null || out === undefined) return;
