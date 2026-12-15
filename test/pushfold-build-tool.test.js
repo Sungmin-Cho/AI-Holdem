@@ -252,7 +252,17 @@ test('the real check is what the command runs, and it refuses a split into more 
   await assert.rejects(main(['--table', '2', '--check', '--parts', '900000'], { write: () => {} }), /cannot split/);
 });
 
-test('the real check runs through the command and reports the pinned digest', async () => {
+test('the default check builds with the real part builder', async (t) => {
+  // One part per cell, so the first part is the single impossible cell AA/AA/AA; stop at its first write.
+  const written = [];
+  t.mock.method(fs, 'renameSync', (from, to) => { written.push(to); throw new Error('stopped at the first shard'); });
+  await assert.rejects(checkBuild({ table: 3, parts: TRIPLE_CELLS, workers: 1 }), /stopped at the first shard/);
+  assert.equal(written.length, 1);
+  assert.equal(path.basename(written[0]), 'allin3-v1.part-0-1.bin');
+});
+
+test('the real check runs through the command and reports the pinned digest', async (t) => {
+  t.mock.method(fs, 'renameSync', () => { throw new Error('the check built a real shard'); });
   const dir = createOwnedTempDir('pushfold-pins');
   const zero = encodeAllin3(new Float64Array(TRIPLE_CELLS * 13), { samples: 10000 });
   fs.writeFileSync(path.join(dir, 'allin3-v1.sha256'), `${sha256Hex(zero)}  allin3-v1.bin\n`);
