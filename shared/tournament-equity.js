@@ -3,7 +3,7 @@
 // are parts of PAYOUT_SCALE of the prize pool. Public stacks and the public payout structure
 // only: no card is read. Server side: the browser gets the numbers, not this module.
 import { icmEquities } from './icm.js';
-import { PAYOUT_SCALE, payoutsOf, placeBusts, prizeForPlace, remainingPrizes } from './payouts.js';
+import { normalizePayouts, PAYOUT_SCALE, payoutsOf, placeBusts, prizeForPlace, remainingPrizes } from './payouts.js';
 
 // ICM for the players still in play, `rows` of { playerId, stack } with chips: they play for
 // places 1..rows.length, whatever was paid below.
@@ -12,10 +12,16 @@ function equitiesOf(payouts, rows) {
   return Object.fromEntries(rows.map((row, index) => [row.playerId, shares[index]]));
 }
 
+const chips = (value) => Number.isSafeInteger(value) && value >= 0;
+
 /** Each dealt player's share before and after one hand. After it, a player it eliminated has
- * the prize of the place it took, and the others play for the places above. */
+ * the prize of the place it took, and the others play for the places above. Throws for a hand
+ * that does not give every dealt player's stack after it, or whose chips do not add up. */
 export function handEquities(payouts, { startStacks, endStacks }) {
-  const dealt = Object.entries(startStacks).filter(([, stack]) => stack > 0).map(([playerId, stack]) => ({ playerId, stack }));
+  const dealt = Object.entries(startStacks).filter(([, stack]) => stack !== 0).map(([playerId, stack]) => ({ playerId, stack }));
+  const sum = (stackOf) => dealt.reduce((total, row) => total + stackOf(row), 0);
+  if (!dealt.every((row) => chips(row.stack) && Object.hasOwn(endStacks, row.playerId) && chips(endStacks[row.playerId]))
+    || sum((row) => row.stack) !== sum((row) => endStacks[row.playerId])) throw new TypeError('the stacks of a whole hand');
   const left = dealt.filter((row) => endStacks[row.playerId] > 0);
   const asBust = (row) => ({ playerId: row.playerId, startStack: row.stack });
   const placed = placeBusts({ busted: dealt.filter((row) => !left.includes(row)).map(asBust), survivors: left.map(asBust) });
@@ -24,25 +30,46 @@ export function handEquities(payouts, { startStacks, endStacks }) {
   return { start: equitiesOf(payouts, dealt), end: Object.fromEntries(dealt.map((row) => [row.playerId, end[row.playerId]])) };
 }
 
+// The structure the state records, or null for one this table could not have been given (a
+// hand-edited file: the engine deals no hand under it).
+function storedPayouts(state) {
+  try {
+    return state.config.payouts === undefined ? payoutsOf({}) : normalizePayouts(state.config.payouts, { seats: state.seats.length });
+  } catch {
+    return null;
+  }
+}
+
+// The places taken so far, and no others: from last place up to the number still in play, and
+// first place once one is left; a shared place has exactly as many rows as places it covers.
+function placesHold(rows, seats) {
+  const alive = seats.filter((seat) => seat.out !== true);
+  const expected = alive.length === 1 ? seats : seats.filter((seat) => seat.out === true);
+  const ids = rows.map((row) => row?.playerId);
+  if (ids.length !== expected.length || !expected.every((seat) => ids.includes(seat.playerId))) return false;
+  if (alive.length === 1 && rows.find((row) => row.playerId === alive[0].playerId).place !== 1) return false;
+  const ordered = [...rows].sort((a, b) => a.place - b.place);
+  for (let at = 0, place = seats.length - rows.length + 1; at < ordered.length;) {
+    const { place: from, placeTo } = ordered[at];
+    const span = placeTo - from + 1;
+    const group = ordered.slice(at, at + span);
+    if (from !== place || !Number.isInteger(placeTo) || group.length !== span || !group.every((row) => row.place === from && row.placeTo === placeTo)) return false;
+    at += span;
+    place += span;
+  }
+  return true;
+}
+
 /** The places taken and what they pay, public facts; null for a game that records none (cash,
- * and tournaments from before placements). A seat that is out without a row (its game was
- * carried on by an older version) or a row that is not one of this table's leaves the
- * placements incomplete: none is given rather than a guess. */
+ * whatever its file holds, and tournaments from before placements) or whose payout structure
+ * cannot be read. Rows that are not exactly this table's places (a seat out without one: its
+ * game was carried on by an older version; a hand-edited file) leave them incomplete: none is
+ * given rather than a guess. */
 export function placementsOf(state) {
-  if (!Array.isArray(state?.placements)) return null;
-  const payouts = payoutsOf(state.config);
-  const seats = state.seats;
-  const alive = seats.filter((seat) => !seat.out).length;
-  const seen = new Set();
-  const holds = state.placements.every((row) => {
-    const seat = seats.find((entry) => entry.playerId === row?.playerId);
-    if (!seat || seen.has(row.playerId)) return false;
-    seen.add(row.playerId);
-    // Only the last one standing has a place without being out.
-    if (!seat.out && alive !== 1) return false;
-    return Number.isInteger(row.place) && Number.isInteger(row.placeTo)
-      && row.place >= 1 && row.place <= row.placeTo && row.placeTo <= seats.length;
-  }) && seats.every((seat) => !seat.out || seen.has(seat.playerId));
+  if (!Array.isArray(state?.placements) || !Array.isArray(state.seats) || state.config?.mode === 'cash-training') return null;
+  const payouts = storedPayouts(state);
+  if (!payouts) return null;
+  const holds = placesHold(state.placements, state.seats);
   return {
     payouts,
     ranking: holds ? 'recorded' : 'incomplete',
@@ -59,22 +86,23 @@ function chipsOf(state) {
   if (state.hand) return { basis: 'hand-start', stackOf: (seat) => state.hand.startStacks[seat.playerId] };
   if (state.result !== 'abort') return { basis: 'settled', stackOf: (seat) => seat.stack };
   if (state.lastHand) return { basis: 'last-hand', stackOf: (seat) => state.lastHand.endStacks[seat.playerId] };
-  return { basis: null, stackOf: () => 0 };
+  return { basis: null };
 }
 
 /** placementsOf, and for each player in play the chips, their share of all chips and the ICM
- * equity: the host's own displays (the HUD). */
+ * equity: the host's own displays (the HUD). Without every one of those stacks there is no
+ * basis and no equity. */
 export function standingsOf(state) {
   const read = placementsOf(state);
   if (!read) return null;
-  const { basis, stackOf } = chipsOf(state);
-  const rows = state.seats.map((seat) => ({ playerId: seat.playerId, stack: stackOf(seat) })).filter((row) => row.stack > 0);
-  if (!rows.length) return { ...read, basis: null, seats: [] };
-  const chips = rows.reduce((sum, row) => sum + row.stack, 0);
-  const equities = equitiesOf(read.payouts, rows);
-  return {
-    ...read,
-    basis,
-    seats: rows.map((row) => ({ ...row, chipShare: row.stack / chips * PAYOUT_SCALE, equity: equities[row.playerId] })),
-  };
+  try {
+    const { basis, stackOf } = chipsOf(state);
+    const rows = state.seats.filter((seat) => seat.out !== true).map((seat) => ({ playerId: seat.playerId, stack: stackOf(seat) }));
+    if (basis && rows.every((row) => chips(row.stack) && row.stack > 0)) {
+      const total = rows.reduce((sum, row) => sum + row.stack, 0);
+      const equities = equitiesOf(read.payouts, rows);
+      return { ...read, basis, seats: rows.map((row) => ({ ...row, chipShare: row.stack / total * PAYOUT_SCALE, equity: equities[row.playerId] })) };
+    }
+  } catch { /* stacks that cannot be read */ }
+  return { ...read, basis: null, seats: [] };
 }

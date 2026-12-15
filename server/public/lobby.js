@@ -34,7 +34,7 @@ let snapshot = null,
 // click answers at once. Cleared when the command settles.
 let preparing = null;
 let qrFor = null;
-let roomShown = null;
+let roomShown;
 let startingSeen = null;
 let bootShown = false;
 let validationShown = false;
@@ -409,7 +409,8 @@ function paintShell() {
   }
   $("status").classList.toggle("ui-sr-only", s === "lobby" && !booting);
   $("coach-chip").hidden = snapshot.upperStatus !== "probing" || !document.body.classList.contains("has-game");
-  if (roomIsLive() !== roomShown) { roomShown = roomIsLive(); updateSetupSummary(); }
+  // A room opened, closed or resized changes the seats the setup is checked against.
+  if (roomSeatsOf() !== roomShown) { roomShown = roomSeatsOf(); updateSetupSummary(); }
   $("room-open").hidden = roomIsLive();
   // Plain-http join links travel unencrypted; TLS sessions need no warning.
   $("tls-warning").hidden = !roomIsLive() || snapshot.room.tls === true;
@@ -788,8 +789,6 @@ form.onchange = () => {
   $("ante-percent-field").hidden = form.elements.ante.value !== "bb";
   $("payout-shares-field").hidden = form.elements.payouts.value !== "custom";
   $("tournament-rules-help").hidden = mode !== "tournament";
-  const count = Number($("ai-count").value);
-  $("seats").textContent = `나 1명 + AI ${count}명 = 총 ${count + 1}명`;
   updateSetupSummary();
 };
 const OPPONENT_HELP = {
@@ -959,9 +958,9 @@ function updateSetupSummary() {
   paintPreset();
   $('llm-settings').hidden=form.elements.opponentRuntime.value==='policy';
   $('opponent-help').textContent=OPPONENT_HELP[form.elements.opponentRuntime.value] ?? '';
-  const roomSeats=roomSeatsOf();
-  if (roomSeats) $('seats').textContent=`호스트 포함 총 ${roomSeats}명 · 빈 자리는 AI`;
-  paintSeatDots(roomSeats ?? Number($('ai-count').value)+1);
+  const roomSeats=roomSeatsOf(), aiCount=Number($('ai-count').value);
+  $('seats').textContent=roomSeats ? `호스트 포함 총 ${roomSeats}명 · 빈 자리는 AI` : `나 1명 + AI ${aiCount}명 = 총 ${aiCount+1}명`;
+  paintSeatDots(roomSeats ?? aiCount+1);
   $('llm-budget-help').textContent=`알림 ${Number(form.elements.playerSoftMs.value)/1000}초 · 호출 최대 ${Number(form.elements.playerHardMs.value)/60000}분`;
   try {
     const setup=normalizeSetup(setupFromForm());
@@ -974,7 +973,7 @@ function updateSetupSummary() {
     $('details-value').textContent=`${setup.blinds} · ${amount.primary}${setup.hands?` · ${setup.hands}핸드`:''}${levels}${rules} · ${PACE_LABELS[setup.pace] ?? ''} · 결과 ${setup.resultHoldSec ? `${setup.resultHoldSec}초` : '대기 없음'}`;
     if (validationShown) markFieldError(null);
     if ($('error').dataset.kind === 'setup') { $('error').textContent=''; $('error').dataset.kind=''; }
-  } catch(e) {if (validationShown) markFieldError(e);$('setup-summary').textContent=`설정 확인 필요 · ${FIELD_ERRORS[e.field] ?? '입력값을 확인하세요.'}`;$('setup-assistance').textContent='유효한 설정을 입력하면 시작 전 요약을 확인할 수 있습니다.';}
+  } catch(e) {if (validationShown) markFieldError(e);$('setup-summary').textContent=`설정 확인 필요 · ${FIELD_ERRORS[e.field] ?? '입력값을 확인하세요.'}`;$('details-value').textContent='설정 확인 필요';$('setup-assistance').textContent='유효한 설정을 입력하면 시작 전 요약을 확인할 수 있습니다.';}
 }
 const FIELD_ERRORS = {
   blinds: '블라인드는 "작은 블라인드/큰 블라인드" 숫자로 입력하세요. 예: 25/50. BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다.',

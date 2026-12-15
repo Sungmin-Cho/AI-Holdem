@@ -58,6 +58,21 @@ test('T1: a hand\'s equities are ICM before it and, after it, each place paid pl
   assert.deepEqual(handEquities(WTA, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 80, p1: 20, p2: 0 } }),
     { start: { user: 5000, p1: 3000, p2: 2000 }, end: { user: 8000, p1: 2000, p2: 0 } });
   for (const { start: before, end } of [bust, shared]) near(total(before), total(end), 'nothing is paid twice');
+  // A seat whose stack after the hand is not given did not bust: the hand has no equities.
+  const whole = { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 75, p1: 25, p2: 0 } };
+  const torn = {
+    'no end stack': (hand) => { delete hand.endStacks.p2; },
+    'an end stack that is no number': (hand) => { hand.endStacks.p2 = '0'; },
+    'a negative end stack': (hand) => { hand.endStacks = { user: 125, p1: 25, p2: -50 }; },
+    'a fraction of a chip': (hand) => { hand.endStacks = { user: 75.5, p1: 24.5, p2: 0 }; },
+    'a negative start stack': (hand) => { hand.startStacks = { user: 150, p1: 30, p2: -80 }; },
+    'more chips than the hand began with': (hand) => { hand.endStacks.user = 76; },
+  };
+  for (const [label, damage] of Object.entries(torn)) {
+    const hand = structuredClone(whole);
+    damage(hand);
+    assert.throws(() => handEquities(SNG, hand), TypeError, label);
+  }
 });
 
 test('T2: seats out before the hand are not in it, and the prizes left are those of the seats that are', () => {
@@ -93,6 +108,15 @@ test('T3: standings read the stacks a hand started with, the settled stacks betw
   assert.equal(stopped.basis, 'last-hand');
   assert.deepEqual(stopped.seats.map((row) => row.stack), Object.values(played.lastHand.endStacks));
   near(stopped.seats.reduce((sum, row) => sum + row.equity, 0), 10000, 'the whole pool');
+  // Without every stack there is no equity, and no basis to name; the places and prizes stay.
+  for (const damage of [(stacks) => { delete stacks.p1; }, (stacks) => { stacks.p1 = '300'; }, (stacks) => { stacks.p1 = 0; }, (stacks) => { stacks.p1 = 0.5; }]) {
+    const changed = structuredClone(live);
+    damage(changed.hand.startStacks);
+    assert.deepEqual(standingsOf(changed), { ...placementsOf(live), basis: null, seats: [] });
+  }
+  const headless = structuredClone(live);
+  delete headless.hand.startStacks;
+  assert.deepEqual(standingsOf(headless), { ...placementsOf(live), basis: null, seats: [] });
 });
 
 test('T4: placements are the engine\'s rows with their prizes; a missing or damaged row makes them incomplete, never a guess', () => {
@@ -127,12 +151,37 @@ test('T4: placements are the engine\'s rows with their prizes; a missing or dama
     'a place that is no number': (rows) => { rows[0].place = '3'; },
     'places the wrong way round': (rows) => { rows[0].place = rows[0].placeTo + 1; },
     'no row at all': (rows) => { rows[0] = null; },
+    'first place with two still in play': (rows) => { Object.assign(rows[0], { place: 1, placeTo: 1 }); },
+    'a shared place nobody shares': (rows) => { rows[0].place = 2; },
   };
   for (const [label, damage] of Object.entries(damages)) {
     const changed = structuredClone(state);
     damage(changed.placements);
     assert.deepEqual([placementsOf(changed).ranking, placementsOf(changed).placements], ['incomplete', []], label);
     assert.deepEqual(standingsOf(changed).seats, standings.seats, label);
+  }
+  // Once one is left every place is taken, each of them once: no prize is paid twice or not at all.
+  const finished = {
+    'no row for the winner': (rows) => { rows.splice(rows.findIndex((row) => row.playerId === 'user'), 1); },
+    'a place taken twice': (rows) => { rows.find((row) => row.playerId === 'p2').place = 2; },
+    'the winner second': (rows) => { for (const row of rows) if (row.place < 3) { row.place = 3 - row.place; row.placeTo = row.place; } },
+    'one end of a shared place': (rows) => { Object.assign(rows.find((row) => row.playerId === 'p1'), { place: 2, placeTo: 3 }); },
+  };
+  for (const [label, damage] of Object.entries(finished)) {
+    const changed = structuredClone(won);
+    damage(changed.placements);
+    assert.deepEqual([placementsOf(changed).ranking, placementsOf(changed).placements], ['incomplete', []], label);
+  }
+  // Rows of a shared place that disagree on how far it reaches.
+  const uneven = structuredClone(tied);
+  uneven.placements.find((row) => row.playerId === 'p2').placeTo = 2;
+  assert.equal(placementsOf(uneven).ranking, 'incomplete');
+  // The structure is this table's own, as normalized, or nothing is said about prizes.
+  for (const payouts of [{ presetId: { secret: 1 }, shares: [5000, 3000, 2000] }, { presetId: 'sng-50-30-20', shares: [5000, 3000] }, { presetId: 'custom', shares: [4000, 3000, 2000, 1000] }, 'nothing', null]) {
+    const changed = structuredClone(state);
+    changed.config.payouts = payouts;
+    assert.deepEqual([placementsOf(changed), standingsOf(changed)], [null, null], JSON.stringify(payouts));
+    assert.equal(Object.hasOwn(hudFromState(changed), 'tournament'), false);
   }
   // A seat still in play has no place while another one is too.
   const alive = structuredClone(game([500, 300, 200]));
@@ -150,6 +199,8 @@ test('T5: a cash game and a tournament from before placements have no standings,
   const cash = createGame({ mode: 'cash-training', aiCount: 2, startStack: 1000, levelEvery: null, handLimit: 3 });
   assert.equal(standingsOf(cash), null);
   assert.deepEqual(Object.keys(hudFromState(cash)), ['schemaVersion', 'handNo', 'players']);
+  // A cash game has none even with a list of places in its file.
+  assert.deepEqual([placementsOf({ ...cash, placements: [] }), standingsOf({ ...cash, placements: [] })], [null, null]);
   // A new tournament's HUD carries them beside the same counts.
   const state = startHand(game([500, 300, 200])).state;
   const { tournament, ...rest } = hudFromState(state);

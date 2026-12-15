@@ -282,7 +282,7 @@ function shellContext(view) {
     handLimit: Number.isSafeInteger(view?.handLimit) ? view.handLimit : null,
     level: view && !cash && Number.isSafeInteger(view.level) ? view.level + 1 : null,
     blinds: Array.isArray(view?.blinds) && view.blinds.length === 2 ? [view.blinds[0], view.blinds[1]] : null,
-    ante: Number.isSafeInteger(view?.ante) ? view.ante : null,
+    ante: view?.ante ?? null,
     levelLeft: view && !cash ? handsUntilLevel(view) : null,
     levelSecondsLeft: view && !cash ? levelSecondsOf(view) : null,
     sessionNet: cash && !isSpectating(view) && Number.isSafeInteger(net) ? net : null,
@@ -324,7 +324,14 @@ const hudShown=()=>!participantMode&&!!appGameId&&currentDisplaySettings().hud!=
 // A tournament's places, prizes and equities come with the HUD (issue 406); hiding the
 // opponents' statistics does not hide them. A tournament's view names no mode.
 const hudWanted=(view)=>hudShown()||(!participantMode&&!!appGameId&&view?.mode!=='cash-training');
-const standings=()=>participantMode?null:hud?.tournament??null;
+// A HUD is read at one moment of the game: its equities hold while the table shows that hand and
+// phase, and until the next one is read there are none (the payout structure and the places stay).
+const basisOf=(view)=>view.handInProgress?'hand-start':view.result==='abort'?'last-hand':'settled';
+const hudFits=(view)=>hud?.handNo===view?.handNo&&[null,basisOf(view)].includes(hud.tournament.basis);
+const standings=(view)=>{
+  const prizes=participantMode?null:hud?.tournament??null;
+  return prizes&&!hudFits(view)?{...prizes,basis:null,seats:[]}:prizes;
+};
 // HUD and the process report refresh once per hand boundary (host only). Only
 // the latest request may paint; a failed one is retried by a later paint.
 async function loadInsights(view) {
@@ -339,11 +346,15 @@ async function loadInsights(view) {
       return response.ok?await response.json():null;
     } catch {return null;}
   };
-  const [hudBody,reportBody]=await Promise.all([hudWanted(view)?fetchJson('hud'):null,fetchJson('report')]);
+  // The HUD is painted when it arrives: the report reads every hand and may take longer.
+  const paintHud=(body)=>{
+    if(generation!==insightGeneration||!Array.isArray(body?.players))return false;
+    hud=body;paintParticipants(ui.view);paintReview(ui.view);
+    return !hud.tournament||hudFits(ui.view);
+  };
+  const [hudOk,reportBody]=await Promise.all([hudWanted(view)?fetchJson('hud').then(paintHud):true,fetchJson('report')]);
   if(generation!==insightGeneration)return;
   hudKey=null;
-  const hudOk=!hudWanted(view)||Array.isArray(hudBody?.players);
-  if(Array.isArray(hudBody?.players)){hud=hudBody;paintParticipants(ui.view);paintReview(ui.view);}
   if(Array.isArray(reportBody?.checks)){report=reportBody;paintReport();paintReview(ui.view);if(openReplayHandNo!==null)paintReplay();}
   if(hudOk&&Array.isArray(reportBody?.checks))insightLoaded=key;
   else {insightRetryKey=key;insightRetryAt=Date.now()+5000;}
@@ -380,13 +391,13 @@ function standingsCell(prizes,playerId) {
 }
 function paintParticipants(view) {
   const list=$('participants-list');
-  const signature=JSON.stringify([view?.seats,view?.handInProgress,view?.toAct,displayUnit,view?.blinds,hudShown()?hud:null,standings()]);
+  const signature=JSON.stringify([view?.seats,view?.handInProgress,view?.toAct,displayUnit,view?.blinds,hudShown()?hud:null,standings(view)]);
   if(list._signature===signature)return;
   list._signature=signature;list.replaceChildren();
   if(view?.seats?.length) {
     const table=el('table','participants-table');
     const head=el('tr');
-    const showHud=hudShown()&&!!hud,prizes=standings();
+    const showHud=hudShown()&&!!hud,prizes=standings(view);
     for(const label of ['이름','상태','스택',...(prizes?['상금']:[]),...(showHud?['통계']:[])])head.append(el('th','',label));
     table.append(el('caption','',[participantSummary(view),prizes?standingsCaption(prizes):null].filter(Boolean).join(' · ')),el('thead'),el('tbody'));
     table.tHead.append(head);
@@ -1528,7 +1539,9 @@ function paintReplay() {
   const disclaimer = $('replay-disclaimer');
   const body = $('replay-body');
   const equity=participantMode?null:report?.equity?.find((row)=>row.handNo===openReplayHandNo)??null;
-  const signature=JSON.stringify([view,displayUnit,replayUi.listOpen,equity]);
+  const replay = ui.handReplays?.[openReplayHandNo];
+  const ante = anteOf(replay);
+  const signature=JSON.stringify([view,displayUnit,replayUi.listOpen,equity,ante]);
   if(body._signature===signature){replayMount?.paint();return;}
   body._signature=signature;
   const scroll=body.scrollTop;
@@ -1552,9 +1565,7 @@ function paintReplay() {
   if (view.header.blinds) {
     meta.append(el('span', 'replay-blinds', `블라인드 ${formatChip(view.header.blinds[0])}/${formatChip(view.header.blinds[1])}`));
   }
-  const replay = ui.handReplays?.[openReplayHandNo];
   const names = seatNames();
-  const ante = anteOf(replay);
   if (ante) meta.append(el('span', 'replay-ante', `앤티 ${formatChip(ante)}`));
   if (equity) meta.append(el('span', 'replay-equity', `내 상금 지분 ${shareText(equity.start, 1)} → ${shareText(equity.end, 1)}`));
   if (typeof replay?.button === 'string') meta.append(el('span', 'replay-button', `버튼 ${names[replay.button] ?? replay.button}`));
@@ -1699,10 +1710,12 @@ function paintReview(view) {
   result.textContent=title+(Number.isSafeInteger(finalSummary?.handCount)?` · 완료 ${finalSummary.handCount}핸드`:'');
   result.classList.toggle('is-win',view?.result==='win');result.classList.toggle('is-lose',view?.result==='lose');
   const spectator=isSpectating(view),viewer=spectator?null:viewerId(view);
-  const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit,standings()]);
+  // The final ranking takes the HUD's places only when they are this view's.
+  const prizes=standings(view)&&hudFits(view)?standings(view):null;
+  const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit,prizes]);
   if(key!==finalPanelKey){
     finalPanelKey=key;
-    paintFinalPanel($('final-summary'),{summary:finalSummary,view,viewer,standings:standings(),
+    paintFinalPanel($('final-summary'),{summary:finalSummary,view,viewer,standings:prizes,
       onReplay:participantMode||spectator?null:handNo=>{if(!ui.handReplays[handNo])return;overlay.dataset.dismissed='true';dialogs.close();openReplay(handNo);},
       canReplay:handNo=>!!ui.handReplays[handNo]});
     const last=$('final-last-hand');last.replaceChildren();

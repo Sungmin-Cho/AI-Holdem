@@ -10,8 +10,7 @@
 import { aggressionFactor, preflopRates } from '../engine/views.js';
 import { HOST_ID, isHumanSeat, seatLabel } from '../shared/seat-roles.js';
 import { recordOfGameHolds, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
-import { payoutsOf } from '../shared/payouts.js';
-import { handEquities, standingsOf } from '../shared/tournament-equity.js';
+import { handEquities, placementsOf, standingsOf } from '../shared/tournament-equity.js';
 import { gameCheckLinesKo, mergeGameSummaries, summarizeGame } from '../training/play-report.js';
 import { toProcessReview } from '../training/process-review.js';
 import { decisionFacts, detectorLinesKo, processDetectors } from './review-facts.js';
@@ -20,6 +19,8 @@ import { openContained } from './training-store.js';
 const STATE_MAX = 2 * 1024 * 1024;
 const HAND_MAX = 2 * 1024 * 1024;
 const MAX_HANDS = 1000;
+// The table keeps the replays of its newest 200 hands (HAND_REPLAY_KEEP, server/server.js).
+const REPLAYED_HANDS = 200;
 export const REVEAL_PHASES = Object.freeze(new Set(['review_published', 'done']));
 
 const finite = (value) => (Number.isFinite(value) ? value : 0);
@@ -114,16 +115,19 @@ export function readHud(sessionDir) {
   return hudFromState(readJson(sessionDir, ['state.json'], STATE_MAX));
 }
 
-// The host's prize equity over each completed hand it was dealt in (issue 406): public stacks
-// and the payout structure alone. A hand whose stacks cannot be read has none.
-function hostEquities(state, records) {
-  if (!Array.isArray(state?.placements)) return {};
-  const payouts = payoutsOf(state.config);
+// The host's prize equity over each hand it was dealt in whose replay the table keeps (issue
+// 406): public stacks and the payout structure alone, from the record the replay is made from
+// (`recordOf`). A hand whose stacks cannot be read has none.
+function hostEquities(state, completed, recordOf) {
+  const tournament = placementsOf(state);
+  if (!tournament) return {};
   const equity = [];
-  for (const record of records) {
+  for (let handNo = Math.max(1, completed - REPLAYED_HANDS + 1); handNo <= completed; handNo += 1) {
+    const record = recordOf(handNo);
+    if (record?.handNo !== handNo) continue;
     try {
-      const { start, end } = handEquities(payouts, record);
-      if (Object.hasOwn(start, HOST_ID)) equity.push({ handNo: record.handNo, start: start[HOST_ID], end: end[HOST_ID] });
+      const { start, end } = handEquities(tournament.payouts, record);
+      if (Object.hasOwn(start, HOST_ID)) equity.push({ handNo, start: start[HOST_ID], end: end[HOST_ID] });
     } catch { /* no equity for this hand */ }
   }
   return { equity };
@@ -146,14 +150,18 @@ export function readReport(sessionDir) {
     }
     return recordOfGameHolds(state.config, record);
   };
-  for (let handNo = 1; handNo <= Math.min(completed, MAX_HANDS); handNo += 1) {
-    const name = `hand-${String(handNo).padStart(4, '0')}.json`;
-    let record;
-    try {
-      record = readJson(sessionDir, ['hands', name], HAND_MAX);
-    } catch {
-      record = state.lastHand?.handNo === handNo ? state.lastHand : null;
+  const archived = new Map();
+  const archiveOf = (handNo) => {
+    if (!archived.has(handNo)) {
+      let record = null;
+      try { record = readJson(sessionDir, ['hands', `hand-${String(handNo).padStart(4, '0')}.json`], HAND_MAX); } catch { /* none */ }
+      archived.set(handNo, record);
     }
+    return archived.get(handNo);
+  };
+  const lastHandOf = (handNo) => (state.lastHand?.handNo === handNo ? state.lastHand : null);
+  for (let handNo = 1; handNo <= Math.min(completed, MAX_HANDS); handNo += 1) {
+    const record = archiveOf(handNo) ?? lastHandOf(handNo);
     if (record && ownHand(record)) records.push(record);
     else unreadable += 1;
   }
@@ -161,7 +169,10 @@ export function readReport(sessionDir) {
     seats: Array.isArray(state?.seats) ? state.seats : [],
     reveal: state?.config?.replayReveal === 'all' ? 'all' : 'showdown',
     key: `${sessionDir}\u0000${typeof state?.sessionToken === 'string' ? state.sessionToken : ''}`,
-  }), ...hostEquities(state, records), unreadable };
+  }), ...hostEquities(state, completed, (handNo) => {
+    const record = lastHandOf(handNo) ?? archiveOf(handNo);
+    return record && ownHand(record) ? record : null;
+  }), unreadable };
 }
 
 export function readReveal(sessionDir, phase) {

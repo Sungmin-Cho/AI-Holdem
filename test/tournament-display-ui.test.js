@@ -159,6 +159,27 @@ test('U4: while a room is open the payouts are checked against the room\'s seats
   assert.equal(closed.submit(), null);
 });
 
+test('U6: a room opened, resized or closed repaints the seats and the settings they allow', () => {
+  const screen = lobby({ over: { payouts: 'sng-50-30-20', ante: 'bb' } });
+  vm.runInContext(`var roomShown; function follow() { ${source.match(/^ +if \(\w+\(\) !== roomShown\).*$/m)[0]} }`, screen.context);
+  const text = (id) => screen.$(id).textContent;
+  const seen = (room) => {
+    screen.context.snapshot.room = room;
+    screen.context.follow();
+    return [text('seats'), /총 (\d)명/.exec(text('setup-summary'))?.[1] ?? null, text('details-value')];
+  };
+  const own = seen(null);
+  assert.deepEqual(own.slice(0, 2), ['나 1명 + AI 5명 = 총 6명', '6']);
+  assert.match(own[2], / · BB 앤티 · 상금 50 \/ 30 \/ 20%/);
+  assert.deepEqual(seen({ status: 'open', totalSeats: 9 }).slice(0, 2), ['호스트 포함 총 9명 · 빈 자리는 AI', '9']);
+  assert.deepEqual(seen({ status: 'open', totalSeats: 3 }).slice(0, 2), ['호스트 포함 총 3명 · 빈 자리는 AI', '3']);
+  // Two seats cannot pay three places: nothing of the settings before it is left standing.
+  const two = seen({ status: 'open', totalSeats: 2 });
+  assert.deepEqual(two, ['호스트 포함 총 2명 · 빈 자리는 AI', null, '설정 확인 필요']);
+  assert.match(text('setup-summary'), /^설정 확인 필요 · 상금 구조를 확인하세요/);
+  assert.deepEqual(seen({ status: 'closed', totalSeats: 2 }), own);
+});
+
 test('U5: the setup the server keeps as its default fills the ante and the payouts in, a custom list as percents', () => {
   const fill = (defaults) => {
     const page = lobby();
@@ -284,6 +305,69 @@ test('D1: the host\'s participants table names each seat\'s chips and prize equi
   assert.deepEqual(cells(screen.paint(after))[0], ['이름', '상태', '스택', '상금', '통계']);
 });
 
+test('D8: the equities are those of the hand and the phase the table shows, or none', async () => {
+  const { opening, state } = bustedGame();
+  const hudOf = (game) => JSON.parse(JSON.stringify(hudFromState(game)));
+  const stopped = { ...opening, gameOver: true, result: 'abort', hand: null, phase: 'idle' };
+  const later = startHand(state).state;
+  const ended = { ...later, gameOver: true, result: 'abort', hand: null, phase: 'idle' };
+  const games = { opening, state, stopped, later, ended };
+  const bases = { opening: 'hand-start', state: 'settled', stopped: null, later: 'hand-start', ended: 'last-hand' };
+  // Every moment of a game against the HUD read at every other: only its own gives equities.
+  for (const [shown, game] of Object.entries(games)) {
+    for (const [read, other] of Object.entries(games)) {
+      const screen = tableScreen({ hud: 'off' });
+      const view = viewFor(game, 'user');
+      screen.context.answers = { hud: hudOf(other), report: { checks: [] } };
+      await screen.load(view);
+      const table = screen.paint(view);
+      const equities = cells(table).filter((line) => /지분/.test(line.at(-1))).length;
+      // A HUD without equities has none to be out of date.
+      const fits = shown === read || (bases[read] === null && game.handNo === other.handNo);
+      assert.equal(equities, fits && bases[read] ? game.seats.filter((seat) => !seat.out).length : 0, `${shown} with the HUD of ${read}`);
+      assert.equal(/ICM 추정/.test(table.querySelector('caption').textContent), equities > 0, `${shown} with the HUD of ${read}`);
+      // The structure and the places taken hold whatever the hand.
+      assert.match(table.querySelector('caption').textContent, /상금 50% \/ 30% \/ 20%/);
+      assert.equal(cells(table).find((line) => line[0] === '영희').at(-1), other.seats[2].out ? '3위 · 20%' : equities ? '칩 20% · 지분 28.9%' : '—');
+      // A HUD of another moment is not the answer: it is asked for again, after a pause.
+      screen.context.requests.length = 0;
+      await screen.load(view);
+      assert.deepEqual(screen.context.requests, []);
+      screen.run('insightRetryAt=0');
+      await screen.load(view);
+      assert.deepEqual(screen.context.requests, fits ? [] : ['hud', 'report'], `${shown} with the HUD of ${read}`);
+    }
+  }
+  // The HUD is painted as soon as it answers, however long the report takes; an answer that a
+  // later request overtook is not.
+  const slow = tableScreen({ hud: 'off' });
+  const view = viewFor(state, 'user');
+  slow.context.answers = { hud: hudOf(state) };
+  const answer = slow.context.appFetch;
+  let finish;
+  const report = new Promise((resolve) => { finish = resolve; });
+  slow.context.appFetch = async (endpoint) => (endpoint === 'report' ? report : answer(endpoint));
+  const loading = slow.load(view);
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.deepEqual(slow.context.painted, ['review']);
+  assert.match(cells(slow.paint(view)).find((line) => line[0] === '나').at(-1), /지분/);
+  finish({ ok: true, json: async () => ({ checks: [] }) });
+  await loading;
+  assert.deepEqual(slow.context.painted, ['review', 'review']);
+  const overtaken = tableScreen({ hud: 'off' });
+  let late;
+  overtaken.context.appFetch = (endpoint) => (endpoint === 'hud' ? new Promise((resolve) => { late = resolve; }) : Promise.resolve({ ok: true, json: async () => ({ checks: [] }) }));
+  const first = overtaken.load(view);
+  const answerFirst = late;
+  const second = overtaken.load(viewFor(later, 'user'));
+  answerFirst({ ok: true, json: async () => hudOf(state) });
+  await first;
+  assert.equal(overtaken.run('hud'), null);
+  late({ ok: true, json: async () => hudOf(later) });
+  await second;
+  assert.equal(overtaken.run('hud.handNo'), later.handNo);
+});
+
 test('D2: prizes are asked for and shown only on the host\'s table of a tournament', async () => {
   const { state } = bustedGame();
   const view = viewFor(state, 'user');
@@ -333,6 +417,9 @@ test('D3: the blinds line, the shell header and the log name the ante, and nothi
   assert.equal(view.ante, 50);
   screen.context.next = view;
   assert.equal(screen.run('shellContext(next)').ante, 50);
+  // An ante follows its blind past the safe integers, and the shell reads it all the same.
+  screen.context.next = { ...view, ante: 2 ** 53 };
+  assert.equal(screen.run('shellContext(next)').ante, 2 ** 53);
   const { ante, ...without } = view;
   screen.context.next = without;
   assert.equal(screen.run('shellContext(next)').ante, null);
@@ -391,14 +478,23 @@ test('D4: the final ranking shows the places taken and what they pay, and the eq
   assert.deepEqual(cells(done.table).slice(1).map((line) => [line[0], line[1], line.at(-1)]), [['1', '호스트', '50%'], ['2–3', '철수', '25%'], ['2–3', '영희', '25%']]);
   assert.doesNotMatch(done.note, /지분/);
 
+  // Before the summary arrives the host's HUD already gives the places and the equities.
+  const pending = finalPanel({ summary: null, view: { seats: state.seats.map((seat) => ({ ...seat })) }, standings });
+  assert.deepEqual(cells(pending.table), cells(host.table));
+  assert.equal(pending.note, host.note);
+
   // Winner-take-all is named; incomplete places fall back to the chips and say so.
   const incomplete = finalPanel({ view, standings, summary: { ...summary, tournament: { payouts: { presetId: 'winner-take-all', shares: [10000] }, ranking: 'incomplete', placements: [] } } });
-  assert.equal(incomplete.note, '상금 구조 승자 독식 · 탈락 순위 기록이 빠져 있어 칩 순서로 보입니다');
-  assert.equal(cells(incomplete.table)[0].includes('상금'), false);
+  assert.equal(incomplete.note, '상금 구조 승자 독식 · 탈락 순위 기록이 빠져 있어 칩 순서로 보입니다 · 지분은 현재 스택 기준 ICM 추정');
+  assert.deepEqual(cells(incomplete.table).slice(1).map((line) => line.at(-1)), cells(host.table).slice(1).map((line) => (line.at(-1) === '20%' ? '—' : line.at(-1))));
+  // A participant, who is sent no equity, has nothing to put in the column.
+  const public_ = finalPanel({ view, summary: { ...summary, tournament: { payouts: { presetId: 'winner-take-all', shares: [10000] }, ranking: 'incomplete', placements: [] } } });
+  assert.equal(public_.note, '상금 구조 승자 독식 · 탈락 순위 기록이 빠져 있어 칩 순서로 보입니다');
+  assert.equal(cells(public_.table)[0].includes('상금'), false);
   // A game without placements has the old table and no note.
   const { tournament, ...before } = summary;
   assert.ok(tournament);
-  const old = finalPanel({ summary: before, view, standings });
+  const old = finalPanel({ summary: before, view });
   assert.equal(old.note, null);
   assert.equal(cells(old.table)[0].includes('상금'), false);
 });
@@ -429,12 +525,47 @@ test('D5: the participant\'s final table keeps the server\'s order, places and p
   assert.deepEqual(paint([{ playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }, { playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }]).map((line) => line[0]), ['순위', '1', '2']);
 });
 
+test('D9: a participant\'s page that meets the next game\'s end drops the last game\'s summary before it paints', async () => {
+  const doc = page();
+  const nodes = new Map();
+  const $ = (id) => { if (!nodes.has(id)) nodes.set(id, doc.createElement('div')); return nodes.get(id); };
+  const panels = [];
+  const asked = [];
+  const context = { $, document: doc, AbortSignal, Promise, JSON, setTimeout, formatAmount, formatSignedAmount, rankLabel, shareText, isSpectating: () => false, latest: null, token: 'member',
+    fetch: (url, { headers }) => new Promise((resolve) => { asked.push({ url, epoch: headers['x-game-epoch'], answer: (summary) => resolve({ ok: true, json: async () => summary }) }); }),
+    paintFinalPanel: (_node, options) => panels.push(options.summary) };
+  vm.createContext(context);
+  vm.runInContext(cut(join, 'let summaryIdentity=null', 'const JOIN_ERRORS'), context);
+  vm.runInContext(cut(join, 'function paintFinal(final,state) {', 'let tableGame = null;'), context);
+  vm.runInContext(`function finalShown(state) { const final = state.game.final; latest = state; ${cut(join, 'if (final) {', "$('final-reason')")} } }`, context);
+  const ended = (gameId, gameEpoch) => ({ me: { playerId: 'h1', roomRole: 'seated' }, game: { gameId, gameEpoch, final: { result: 'win', stacks: [{ playerId: 'h1', name: 'Guest', stack: 700 }] } } });
+  const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+  context.finalShown(ended('a', 'e1'));
+  asked[0].answer({ game: 'a' });
+  await settle();
+  assert.deepEqual(panels, [null, { game: 'a' }]);
+  // The same end again asks and paints nothing.
+  context.finalShown(ended('a', 'e1'));
+  assert.deepEqual([asked.length, panels.length], [1, 2]);
+  // Straight to another game's end, and to the same game's later epoch: nothing of the old one.
+  for (const [gameId, gameEpoch] of [['b', 'e1'], ['b', 'e2']]) {
+    panels.length = 0;
+    context.finalShown(ended(gameId, gameEpoch));
+    assert.deepEqual(panels, [null], `${gameId} ${gameEpoch}`);
+    assert.deepEqual([asked.at(-1).url, asked.at(-1).epoch], [`/api/p/game/${gameId}/summary`, gameEpoch]);
+    asked.at(-1).answer({ game: gameEpoch });
+    await settle();
+    assert.deepEqual(panels, [null, { game: gameEpoch }]);
+  }
+});
+
 test('D6: a replay names the ante that was posted, and the host\'s names the equity the hand cost or won', () => {
   const { state } = bustedGame();
   const replay = replayRecord(state.lastHand, { reveal: 'all' });
   assert.equal(anteOf(replay), 50);
   assert.equal(anteOf({ ...replay, antes: [] }), null);
   assert.equal(anteOf(null), null);
+  for (const antes of [[null], ['50'], [{}], [{ amount: '50' }], [{ amount: 0 }], [{ amount: 12.5 }], { amount: 50 }]) assert.equal(anteOf({ antes }), null, JSON.stringify(antes));
   const model = buildReplaySteps(replay);
   const header = (value, perspective) => createProjector({ perspective, replay: value, model, view: formatReplay(value), viewer: 'user', name: (id) => id }).header;
   for (const perspective of ['own', 'full']) {
@@ -463,6 +594,9 @@ test('D6: a replay names the ante that was posted, and the host\'s names the equ
   const meta = (selector) => { context.paintReplay(); return $('replay-body').querySelector(selector)?.textContent ?? null; };
   assert.equal(meta('span.replay-ante'), '앤티 50');
   assert.equal(meta('span.replay-equity'), '내 상금 지분 38.4% → 44%');
+  // A replay sent again with another ante (a restored record) is painted again.
+  context.ui.handReplays = { 1: { ...replay, antes: [{ ...replay.antes[0], amount: 40 }] } };
+  assert.equal(meta('span.replay-ante'), '앤티 40');
   // Equity that arrives after the replay opened is painted; a participant's replay has none.
   context.report = null;
   assert.equal(meta('span.replay-equity'), null);
@@ -479,11 +613,17 @@ test('D7: shares keep two decimals at most, and the final screen is painted agai
   const context = { JSON, Object, $: (id) => id, summaryVersion: 1, view: { handNo: 3 }, viewer: 'user', ui: { log: [], handReplays: {}, lastHandResult: null }, displayUnit: 'bb', hud: null, participantMode: false,
     finalPanelKey: null, finalSummary: { handCount: 2 }, spectator: false, paintFinalPanel: (...args) => painted.push(args) };
   vm.createContext(context);
-  vm.runInContext(`${cut(app, 'const standings=', '\n').replace('const', 'var')}\nfunction paint() {${cut(app, 'const key=JSON.stringify([summaryVersion', "const last=$('final-last-hand')")}}}`, context);
+  vm.runInContext(`${cut(app, 'const basisOf=', '// HUD and the process report')}\nfunction paint() {${cut(app, '// The final ranking takes the HUD', "const last=$('final-last-hand')")}}}`, context);
   context.paint();
   context.paint();
   assert.equal(painted.length, 1, 'nothing new, nothing painted');
-  context.hud = { tournament: { basis: 'settled', seats: [] } };
+  // One read before the last hand ended is not this ranking's: its places may be short of one.
+  context.hud = { handNo: 3, tournament: { basis: 'hand-start', seats: [] } };
+  context.paint();
+  context.hud = { handNo: 2, tournament: { basis: 'settled', seats: [] } };
+  context.paint();
+  assert.equal(painted.length, 1);
+  context.hud = { handNo: 3, tournament: { basis: 'settled', seats: [] } };
   context.paint();
   assert.equal(painted.length, 2);
   assert.equal(painted[1][0], 'final-summary');

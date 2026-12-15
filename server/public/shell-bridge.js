@@ -34,7 +34,8 @@ export function sanitizeContext(data) {
     handLimit: int(data.handLimit, 1),
     level: int(data.level, 1),
     blinds,
-    ante: int(data.ante, 1),
+    // The level's ante follows its blind, which may be past the safe integers.
+    ante: Number.isInteger(data.ante) && data.ante > 0 ? data.ante : null,
     levelLeft: int(data.levelLeft, 0),
     levelSecondsLeft: int(data.levelSecondsLeft, 0),
     sessionNet: Number.isSafeInteger(data.sessionNet) ? data.sessionNet : null,

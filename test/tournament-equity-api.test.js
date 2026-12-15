@@ -20,10 +20,11 @@ const deckWith = (front) => [...front, ...FULL_DECK.filter((card) => !front.incl
 
 // Host, a guest (h1) and an AI (p1) with 500, 300 and 200 chips for 50/30/20. In hand 1 the
 // two behind the button fold to the big blind; in hand 2 everyone is all in and the guest wins.
-function playedGame() {
+// With `hostOut` the all-in comes first and the AI stays out of it: the host is out, and the
+// other two play the next hand.
+function playedGame(stacks = { user: 500, h1: 300, p1: 200 }, { hostOut = false } = {}) {
   const state = createGame({ aiCount: 1, participants: [{ playerId: 'h1', participantId: 'part-1', name: 'Guest' }], seatOrder: ['user', 'h1', 'p1'], startStack: 1000, levelEvery: 50,
     payouts: 'sng-50-30-20', ante: { format: 'bb', bbPercent: 100 } });
-  const stacks = { user: 500, h1: 300, p1: 200 };
   for (const seat of state.seats) seat.stack = stacks[seat.playerId];
   const hands = [];
   const run = (current, choose, deck) => {
@@ -36,14 +37,16 @@ function playedGame() {
     hands.push(next.lastHand);
     return next;
   };
-  const first = run(state, (legal) => [legal.canCheck ? 'check' : 'fold']);
+  const folds = (legal) => [legal.canCheck ? 'check' : 'fold'];
+  const shoves = (legal) => (legal.canRaise ? ['raise', legal.maxRaiseTo] : [legal.canCheck ? 'check' : 'call']);
+  const first = hostOut ? state : run(state, folds);
   // Cards go round from the small blind: give the guest's two turns the aces.
   const opened = startHand(first).state;
   const order = Object.keys(opened.hand.startStacks);
   const pairs = { user: ['Ks', 'Kd'], h1: ['As', 'Ah'], p1: ['7h', '2c'] };
   const deck = deckWith([...order.map((id) => pairs[id][0]), ...order.map((id) => pairs[id][1]), '3d', '8s', '9c', 'Jd', '4h']);
-  const last = run(first, (legal) => (legal.canRaise ? ['raise', legal.maxRaiseTo] : [legal.canCheck ? 'check' : 'call']), deck);
-  return { state: last, hands };
+  if (hostOut) return { state: run(run(first, (legal) => (legal.toAct === 'p1' ? folds(legal) : shoves(legal)), deck), folds), hands };
+  return { state: run(first, shoves, deck), hands };
 }
 function store(state, hands) {
   const root = createOwnedTempDir('tournament-equity');
@@ -91,16 +94,42 @@ test('A2: the host report gives the host\'s equity before and after each complet
   }));
   assert.equal(report.equity.length, 2);
   assert.ok(report.equity.every((row) => row.start > 0));
-  // The host busts first and the others play on (an engine game ends there; a record is read
-  // the same): a hand without the host has no host equity.
-  const without = structuredClone(hands);
-  for (const key of ['startStacks', 'endStacks']) delete without[1][key].user;
-  const rest = readReport(store(state, without));
-  assert.deepEqual(rest.equity.map((row) => row.handNo), [1]);
+  // The host is out in the first hand and the guest plays on: a hand without the host has no
+  // host equity.
+  const out = playedGame({ user: 200, h1: 500, p1: 300 }, { hostOut: true });
+  assert.deepEqual([out.state.seats.find((seat) => seat.playerId === 'user').out, out.hands.length, out.state.gameOver], [true, 2, false]);
+  const rest = readReport(store(out.state, out.hands));
+  assert.deepEqual([rest.hands, rest.equity], [2, [{ handNo: 1, start: handEquities(payouts, out.hands[0]).start.user, end: 2000 }]]);
   // No placements, no equity: cash games and older tournaments keep their report.
   const old = structuredClone(state);
   delete old.placements;
   assert.equal(Object.hasOwn(readReport(store(old, hands)), 'equity'), false);
+});
+
+test('A4: a hand\'s equity is read from the record its replay is made from, for every hand whose replay is kept', () => {
+  const { state, hands } = playedGame();
+  const payouts = payoutsOf(state.config);
+  const rowOf = (hand) => { const { start, end } = handEquities(payouts, hand); return { handNo: hand.handNo, start: start.user, end: end.user }; };
+  // The state's last hand is the one the table replays; another file under its name is not read.
+  const restored = structuredClone(hands[0]);
+  restored.handNo = 2;
+  assert.notDeepEqual(rowOf(restored), rowOf(hands[1]));
+  assert.deepEqual(readReport(store(state, [hands[0], restored])).equity, hands.map(rowOf));
+  // Without its file it is read from the state. A file that holds another hand's record is
+  // neither hand's.
+  assert.deepEqual(readReport(store(state, [hands[0]])).equity, hands.map(rowOf));
+  const root = store(state, hands);
+  fs.writeFileSync(path.join(root, 'hands', 'hand-0001.json'), JSON.stringify({ ...hands[0], handNo: 3 }));
+  assert.deepEqual(readReport(root).equity, [rowOf(hands[1])]);
+  // A record without a dealt seat's stack after the hand has no equity.
+  const torn = structuredClone(hands[0]);
+  delete torn.endStacks.user;
+  assert.deepEqual(readReport(store(state, [torn, hands[1]])).equity, [rowOf(hands[1])]);
+  // The table keeps the newest 200 replays, however many hands were played.
+  assert.match(fs.readFileSync(new URL('../server/server.js', import.meta.url), 'utf8'), /^const HAND_REPLAY_KEEP = 200;$/m);
+  const numbered = (handNo, hand = hands[0]) => ({ ...hand, handNo });
+  const long = { ...state, handNo: 1200, lastHand: numbered(1200, hands[1]) };
+  assert.deepEqual(readReport(store(long, [1, 1000, 1001, 1199].map((handNo) => numbered(handNo)))).equity.map((row) => row.handNo), [1001, 1199, 1200]);
 });
 
 test('A3: equities reach host routes only; both audiences read the same summary; the participant\'s final ranks by the places taken', async (t) => {
@@ -130,8 +159,8 @@ test('A3: equities reach host routes only; both audiences read the same summary;
     const text = await (await fetch(`${app.publicOrigin}/api/p/state`, { headers: as(member) })).text();
     assert.equal(/equity|chipShare/.test(text), false);
     // Two are left without a place; the third place is the busted seat's.
-    assert.deepEqual(JSON.parse(text).game.final.stacks.map((row) => [row.playerId, row.rank, row.rankTo]),
-      [['h1', null, null], ['user', null, null], ['p1', 3, 3]]);
+    assert.deepEqual(JSON.parse(text).game.final.stacks.map((row) => [row.playerId, row.rank, row.rankTo, row.prize]),
+      [['h1', null, null, null], ['user', null, null, null], ['p1', 3, 3, 2000]]);
   }
   assert.equal(/equity|chipShare/.test(guestSummary), false);
   for (const kind of ['hud', 'report']) {

@@ -142,8 +142,9 @@ async function poll() {
     repaintContext();
     $('final').hidden = !final;
     if (final) {
-      paintFinal(final,state);
+      // First: it drops the summary of a game this page showed before.
       void loadSummary(state,token);
+      paintFinal(final,state);
       $('final-reason').textContent = state.game.final.result === 'lose' ? '모든 인간 플레이어 탈락으로 종료되었습니다.'
         : state.game.final.result === 'abort' ? '게임이 중단되었습니다.' : '게임이 완료되었습니다.';
     }

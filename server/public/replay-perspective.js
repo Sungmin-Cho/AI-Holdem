@@ -93,7 +93,8 @@ function publicStep(step, own) {
 
 /** The big-blind ante this hand posted (rules v3, issue 406), or null for a hand without one. */
 export function anteOf(replay) {
-  return Array.isArray(replay?.antes) && replay.antes.length ? replay.antes[0].amount : null;
+  const amount = replay?.antes?.[0]?.amount;
+  return Number.isSafeInteger(amount) && amount > 0 ? amount : null;
 }
 
 /** The header lines of a perspective. The own header carries the hand number,

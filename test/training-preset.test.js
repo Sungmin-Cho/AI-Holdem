@@ -320,7 +320,7 @@ test('the setup summary repaints the preset, and the start or replace request is
   assert.equal($('training-preset').getAttribute('aria-pressed'), 'true', 'closing the room restores it');
   // paintShell repaints the summary when the room changes and watches the setup screen.
   const shell = between('function paintShell()', 'function paintBoot()');
-  assert.match(shell, /if \(roomIsLive\(\) !== roomShown\) \{ roomShown = roomIsLive\(\); updateSetupSummary\(\); \}/);
+  assert.match(shell, /if \(roomSeatsOf\(\) !== roomShown\) \{ roomShown = roomSeatsOf\(\); updateSetupSummary\(\); \}/);
   assert.match(shell, /watchTrainingProgress\(\);\n\}/);
   assert.match(source, /\$\("training-preset"\)\.onclick = applyTrainingPreset;/);
   assert.match(source, /form\.addEventListener\('input',updateSetupSummary\);/);

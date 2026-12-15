@@ -117,8 +117,9 @@ test('sanitizeContext rejects non-objects and requires identity and connection s
   assert.equal(sanitizeContext(context({ handNo: -1 })).handNo, null);
   assert.equal(sanitizeContext(context({ mode: 'weird' })).mode, null);
   // The big-blind ante (issue 406) is a positive chip amount or nothing.
-  for (const ante of [1, 50]) assert.equal(sanitizeContext(context({ ante })).ante, ante);
-  for (const ante of [undefined, null, 0, -50, 12.5, '50', ['As']]) assert.equal(sanitizeContext(context({ ante })).ante, null, String(ante));
+  // It follows its blind, which a long game can raise past the safe integers.
+  for (const ante of [1, 50, 2 ** 53]) assert.equal(sanitizeContext(context({ ante })).ante, ante);
+  for (const ante of [undefined, null, 0, -50, 12.5, Infinity, NaN, '50', ['As']]) assert.equal(sanitizeContext(context({ ante })).ante, null, String(ante));
 });
 
 test('dispose detaches listeners and the observer', () => {
