@@ -2,6 +2,7 @@
 // the production `createRelayAccess` factory with deterministic OS seams, and an app server
 // around them. The listener's raw `connections`/`requests` counters are the leak boundary:
 // a denied request must leave both at zero, whatever status the app answers with.
+import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,8 +25,8 @@ const relayAccessModule = await import('../../tools/relay-access.js').catch(() =
 export async function fakeRelay({ snapshotExtra = {} } = {}) {
   const seen = { connections: 0, requests: [], redirectTo: null };
   const streams = new Set();
-  // #397: an answer the relay writes in two chunks (`splitNext`): the next request on that path gets the
-  // first chunk at once and the second once the case lets it go.
+  // #397: an answer the relay writes in chunks (`splitNext`): the next request on that path gets the first
+  // chunk at once and each next one when the case lets it go, the last ending the answer.
   const splits = new Map();
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -51,8 +52,13 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
         splits.delete(url.pathname);
         res.on('error', () => {});
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.write(split.first);
-        split.released.then(() => { if (!res.destroyed) res.end(split.second); });
+        let at = 0;
+        split.write = () => {
+          if (res.destroyed || at >= split.chunks.length) return;
+          const chunk = split.chunks[at++];
+          if (at === split.chunks.length) res.end(chunk); else res.write(chunk);
+        };
+        split.write();
         res.on('close', () => split.closed.resolve(res.writableFinished));
         return;
       }
@@ -72,12 +78,16 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
     seen,
     port: server.address().port,
     openStreams: () => streams.size,
-    // The next answer on `pathname`, written as two chunks: `release()` writes the second and ends it.
-    // `closed` resolves once its connection closed: true when the relay had ended the answer itself.
-    splitNext: (pathname, first, second) => {
-      const gate = deferred(), closed = deferred();
-      splits.set(pathname, { first, second, released: gate.promise, closed });
-      return { release: () => gate.resolve(), closed: closed.promise };
+    // The next answer on `pathname`, written as `chunks`: the first once the request arrives, and each
+    // `release()` the next (the last ends the answer). `closed` resolves once its connection closed: true
+    // when the relay had ended the answer itself, false when the connection was cut before.
+    splitNext: (pathname, ...chunks) => {
+      const split = { chunks, write: null, closed: deferred() };
+      splits.set(pathname, split);
+      return {
+        release: () => { assert.ok(split.write, 'the answer was requested'); split.write(); },
+        closed: split.closed.promise,
+      };
     },
     push: (text) => { for (const res of streams) res.write(text); },
     // Abruptly closes every open event stream's socket (a relay crash seen from the proxy).

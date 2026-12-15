@@ -417,11 +417,12 @@ test('#270 SSE opens a verified fresh connection and ends when the binding is re
 });
 
 // #397: the app passes a game answer on chunk by chunk (tools/app-server.js, the forwarding loop), and ends
-// it, cleanly, before the first chunk it meets once the relay's binding has changed or the app holds
-// another game: the table gets the chunks forwarded before that, as the relay wrote them, and the end of
-// the body, with no error (test/host-fold-fault-resume.test.js leaves that order to this contract).
+// it, cleanly, at the first chunk it meets once the relay's binding has changed or the app holds another
+// game: the table gets the chunks forwarded before that, as the relay wrote them, and the end of the body,
+// with no error (test/host-fold-fault-resume.test.js leaves that order to this contract). It reads no
+// more of the relay's answer: the relay's connection is cut while its answer is still open.
 test('#397 an answer the app forwards in chunks ends cleanly after the chunks it passed on when the binding or the game changes', { timeout: TIMEOUT }, async (t) => {
-  const first = '{"ok":true,"decisionId":"d-1-preflop-0",', second = '"requestId":null,"phase":"unreceived"}';
+  const chunks = ['{"ok":true,"decisionId":"d-1-preflop-0",', '"requestId":null,', '"phase":"unreceived"}'];
   for (const [label, change] of [
     ['the relay\'s binding is replaced between the chunks', (h) => { h.loop.state.binding = { ...h.loop.state.binding }; }],
     ['the app holds another game between the chunks, its binding kept', (h) => { h.manager.current = { ...h.manager.current, gameId: randomUUID() }; }],
@@ -429,34 +430,44 @@ test('#397 an answer the app forwards in chunks ends cleanly after the chunks it
   ]) {
     await t.test(label, async (t) => {
       const h = await boot(t);
-      const split = h.relay.splitNext('/api/action-status', first, second);
+      const split = h.relay.splitNext('/api/action-status', ...chunks);
       const response = await fetch(h.hostUrl('action-status'), { headers: h.hostHeaders() });
       assert.equal(response.status, 200);
       const reader = response.body.getReader(), decoder = new TextDecoder();
       // The first chunk reaches the table before anything changes.
       let passed = '';
-      while (passed.length < first.length) {
+      while (passed.length < chunks[0].length) {
         const { value, done } = await reader.read();
         assert.equal(done, false, 'the first chunk reaches the table');
         passed += decoder.decode(value, { stream: true });
       }
-      assert.equal(passed, first, 'the first chunk, as the relay wrote it');
+      assert.equal(passed, chunks[0], 'the first chunk, as the relay wrote it');
       change?.(h);
+      // The relay writes its second chunk; with nothing changed, its last one too.
       split.release();
-      // The rest of the body, read to its end: a clean end (a cut connection would reject the read).
-      let rest = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        rest += decoder.decode(value, { stream: true });
-      }
+      if (!change) split.release();
+      // The rest of the body, read to its end within a bound: a clean end (a cut connection would reject
+      // the read), and an end that does not wait for the relay's answer to end.
+      let rest = '', timer;
+      const ended = (async () => {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return;
+          rest += decoder.decode(value, { stream: true });
+        }
+      })();
+      try {
+        await Promise.race([ended, new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('the table\'s answer did not end')), 10_000); })]);
+      } finally { clearTimeout(timer); }
       rest += decoder.decode();
       if (change) {
-        assert.equal(passed + rest, first, 'the table gets the chunk passed on before the change, and nothing after it');
+        assert.equal(passed + rest, chunks[0], 'the table gets the chunk passed on before the change, and nothing after it');
         assert.throws(() => JSON.parse(passed + rest), SyntaxError, 'a non-empty body that is not whole JSON');
-      } else assert.deepEqual(JSON.parse(passed + rest), { ok: true, decisionId: 'd-1-preflop-0', requestId: null, phase: 'unreceived' }, 'the whole answer');
-      // Either way the relay's answer ends: the app aborts its upstream request when it ends the body.
-      await split.closed;
+        assert.equal(await split.closed, false, 'the app cut the relay\'s connection while its answer was open');
+      } else {
+        assert.deepEqual(JSON.parse(passed + rest), { ok: true, decisionId: 'd-1-preflop-0', requestId: null, phase: 'unreceived' }, 'the whole answer');
+        assert.equal(await split.closed, true, 'the relay ended its answer');
+      }
       assert.deepEqual([h.relay.seen.requests.length, h.relay.seen.connections], [1, 1], 'one relay request, on one connection');
     });
   }

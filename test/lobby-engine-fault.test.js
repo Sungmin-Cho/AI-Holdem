@@ -1286,7 +1286,11 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const applied = viewFor(state, HOST_ID), appliedEvents = events;
-  while (state.hand && legalFor(state).toAct) ({ state } = policy ? policy(state) : aiActs(state));
+  // RESULT_VIEW (#397): the view once the fold's hand is over, before the next starts, with the public
+  // events of the steps after APPLIED_VIEW.
+  const resultEvents = [];
+  while (state.hand && legalFor(state).toAct) { ({ state, events } = policy ? policy(state) : aiActs(state)); resultEvents.push(...events); }
+  const result = viewFor(state, HOST_ID);
   let opensNext;
   if (policy) {
     ({ state, events } = untilHost(state, events));
@@ -1318,8 +1322,9 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   assert.ok(fold.legal.stateVersion >= 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
     `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
   if (opensNext) assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), `hand ${nextHand} starts with its events`);
-  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next, NEXT_APPLIED_VIEW: nextApplied,
-    EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents], [nextApplied, nextAppliedEvents]]) };
+  assert.deepEqual([result.handNo, result.handInProgress, result.legal], [foldHand, false, undefined], `hand ${foldHand} is over in RESULT_VIEW`);
+  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next, NEXT_APPLIED_VIEW: nextApplied, RESULT_VIEW: result,
+    EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents], [nextApplied, nextAppliedEvents], [result, resultEvents]]) };
 }
 const JOURNEY_VIEWS = journeyViews(1), FREE_CHECK_VIEWS = journeyViews(3), FREE_CHECK_NEXT_VIEWS = journeyViews(2);
 // A raise to face on both decisions (button on seat 4: AI seats act before the host in both hands), each
@@ -1333,7 +1338,7 @@ assert.deepEqual([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS].map(({
 assert.deepEqual(RAISE_SETS.map(([, { FOLD_VIEW, NEXT_VIEW }]) => [FOLD_VIEW, NEXT_VIEW].map((view) => view.legal.callAmount > view.blinds[1])),
   [[true, true], [true, true], [true, true]], 'a raise to face on both decisions');
 // The views the cases run on: the journey's (button on seat 1), or another set for the length of a case.
-let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
+let { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW, RESULT_VIEW } = JOURNEY_VIEWS, FOLD = FOLD_VIEW.legal, NEXT = NEXT_VIEW.legal;
 // Every first preflop decision the host can meet in the journey's game, the one it folds in hand 1 and the
 // one the table recovers in hand 2: the button on each seat (so the host in each position, the blinds
 // included, in each hand), and before the host either calls only or a raise of each shape (the raise as
@@ -1432,7 +1437,7 @@ const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEW
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
 const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
 async function withViews(views, run) {
-  const use = (set) => { ({ FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW } = set); FOLD = FOLD_VIEW.legal; NEXT = NEXT_VIEW.legal; };
+  const use = (set) => { ({ FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW, RESULT_VIEW } = set); FOLD = FOLD_VIEW.legal; NEXT = NEXT_VIEW.legal; };
   use(views);
   try { return await run(); } finally { use(JOURNEY_VIEWS); }
 }
@@ -1494,6 +1499,8 @@ function relayRecording() {
     issued: (envelope) => issued.get(envelope),
     // The relay's action status now, as the case reads it (no request of the table's).
     receipt: () => JSON.parse(oracle.read(node, { type: 'status' }).text),
+    // The relay's host snapshot now, as the case reads it.
+    current: () => JSON.parse(oracle.read(node, { type: 'snapshot' }).text),
     // Whether the loop took an action of `decisionId`.
     took: (decisionId) => taken.has(decisionId),
     // The loop publishes `next` (the engine's view, with the public events of the step that produced it;
@@ -3157,7 +3164,7 @@ async function recordedTable() {
   return { clock, relay, rec, app };
 }
 
-test('#397: the loop\'s turn deadline, level clock and narration reach the table in the relay\'s frame and snapshot, and a view without the clock clears it', POLL, async () => {
+test('#397: the loop\'s turn deadline, level clock, narration and result hold reach the table in the relay\'s frame and snapshot, and a view without the clock clears it', POLL, async () => {
   const { relay, rec, app } = await recordedTable();
   try {
     const at = '2026-12-15T00:00:30.000Z';
@@ -3186,6 +3193,15 @@ test('#397: the loop\'s turn deadline, level clock and narration reach the table
       'a view without the clock clears the one shown, and the frame carries no deadline and no acknowledgement');
     app.commit(applied); app.broadcast(); await app.settled();
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
+    // The hand ends: the loop publishes its result with the result hold (tools/publish.js:120, :259), which
+    // the relay's frame and snapshot carry (server/server.js :1511, :1018).
+    const resultHold = { handNo: RESULT_VIEW.handNo, startAt: at, until: '2026-12-15T00:00:34.000Z', runoutStepMs: 0, runoutStreets: 0 };
+    const held = rec.publish(RESULT_VIEW, { resultHold });
+    // No clock to clear any more: the frame carries none.
+    assert.deepEqual(pick(frameData(held.record), ['resultHold', 'levelClock', 'turnDeadline']), { resultHold });
+    assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 3, resultHold });
+    app.commit(held); app.broadcast(); await app.settled();
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 3, bar: false, posts: 1 });
   } finally { app.close(); }
 });
 
@@ -3266,6 +3282,16 @@ test('#397: a stream the relay ends cleanly after a frame: the transport attache
     assert.deepEqual(rec.attach(2).records, ['retry: 3000'], 'and the relay writes none: the table has them all');
     assert.deepEqual({ connected: app.connected(), revision: app.revision(), shown: shownDecision(app), dock: app.dock() },
       { connected: true, revision: 2, shown: NEXT.decisionId, dock: { bar: true, shown: true, fold: true } });
+    // A record with no id moves no cursor: the relay accepts the fold of the next decision, its 'hint-clear'
+    // (no id) is the last record on the stream when the stream ends, and the next attach still asks after
+    // revision 2 (app-transport.js keeps the highest id it met).
+    const clears = app.hintClears;
+    const { sent } = await app.pressFold(); await sent; await app.settled();
+    assert.equal(app.hintClears, clears + 1, 'the relay\'s hint-clear reached the stream');
+    app.end(); await app.settled();
+    assert.equal(await app.reconnect(), true); await app.settled();
+    assert.deepEqual({ attaches: relay.attaches, connected: app.connected(), revision: app.revision() }, { attaches: [0, 2, 2], connected: true, revision: 2 },
+      'the attach after a stream that ended on a hint-clear asks after the last frame');
   } finally { app.close(); }
 });
 
@@ -3447,6 +3473,8 @@ test('#397: the relay writes an accepted action\'s hint-clear to the host stream
     const clear = writes.findIndex(({ path: at, written }) => at === '/api/events' && written?.startsWith('event: hint-clear\n'));
     const answered = writes.findIndex(({ path: at, ended }) => at === '/api/action' && ended !== undefined);
     assert.ok(clear >= 0 && answered >= 0 && clear < answered, `the hint-clear before the answer: ${JSON.stringify(writes)}`);
+    // The record as the relay writes it (server/server.js clearHintClients): the game's epoch and the decision.
+    assert.equal(writes[clear].written, `event: hint-clear\ndata: ${JSON.stringify({ gameEpoch: GAME_EPOCH, decisionId: FOLD.decisionId })}\n\n`);
   } finally {
     Object.assign(http.ServerResponse.prototype, { write, end });
     stream.abort();
