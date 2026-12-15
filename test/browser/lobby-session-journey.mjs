@@ -375,6 +375,8 @@ export async function runLobbyJourney(outDir) {
     check("keyboard-mobile");
     await click("#resume");
     await state("playing");
+    // The server plays before the page hears of it: the menu closes with the page's next answer.
+    await wait(() => evaluate("!document.querySelector('#pause-dialog').open"));
     await click("#menu");
     await state("paused");
     check("pause-resume");

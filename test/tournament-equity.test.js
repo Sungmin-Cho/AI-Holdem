@@ -54,6 +54,9 @@ test('T1: a hand\'s equities are ICM before it and, after it, each place paid pl
   assert.deepEqual(shared.end, { user: 5000, p1: 2500, p2: 2500 });
   // A larger starting stack finishes higher.
   assert.deepEqual(handEquities(SNG, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 100, p1: 0, p2: 0 } }).end, { user: 5000, p1: 3000, p2: 2000 });
+  // One chip is a player's still in, before the hand and after it.
+  assert.deepEqual(handEquities(SNG, { startStacks: { user: 99, p1: 1 }, endStacks: { user: 98, p1: 2 } }).end, { user: 4960, p1: 3040 });
+  assert.deepEqual(handEquities(SNG, { startStacks: { user: 98, p1: 2 }, endStacks: { user: 99, p1: 1 } }).end, { user: 4980, p1: 3020 });
   // Winner-take-all equity is the chip share.
   assert.deepEqual(handEquities(WTA, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 80, p1: 20, p2: 0 } }),
     { start: { user: 5000, p1: 3000, p2: 2000 }, end: { user: 8000, p1: 2000, p2: 0 } });
@@ -97,6 +100,7 @@ test('T3: standings read the stacks a hand started with, the settled stacks betw
   assert.deepEqual(settled.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
   assert.deepEqual(settled.seats.map((row) => [row.playerId, row.stack, row.chipShare]), [['user', 500, 5000], ['p1', 300, 3000], ['p2', 200, 2000]]);
   near(settled.seats[0].equity, (25 + 375 / 28) * 100, 'equity');
+  assert.deepEqual(standingsOf(game([999, 1], { payouts: 'winner-take-all' })).seats.map((row) => row.equity), [9990, 10]);
   // In a hand the blinds are in the pot; the equity is still the one the hand began with.
   const live = startHand(state).state;
   assert.notEqual(live.seats.map((seat) => seat.stack).join(), '500,300,200');
