@@ -125,6 +125,10 @@ test('A4: a hand\'s equity is read from the record its replay is made from, for 
   const torn = structuredClone(hands[0]);
   delete torn.endStacks.user;
   assert.deepEqual(readReport(store(state, [torn, hands[1]])).equity, [rowOf(hands[1])]);
+  // Nor has a record under other rules than the game's (here without its ante).
+  const { antes, rulesVersion, ...foreign } = hands[0];
+  assert.deepEqual([antes.length, rulesVersion], [1, 3]);
+  assert.deepEqual(readReport(store(state, [foreign, hands[1]])).equity, [rowOf(hands[1])]);
   // The table keeps the newest 200 replays, however many hands were played.
   assert.match(fs.readFileSync(new URL('../server/server.js', import.meta.url), 'utf8'), /^const HAND_REPLAY_KEEP = 200;$/m);
   const numbered = (handNo, hand = hands[0]) => ({ ...hand, handNo });

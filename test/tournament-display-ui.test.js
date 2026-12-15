@@ -385,6 +385,9 @@ test('D2: prizes are asked for and shown only on the host\'s table of a tourname
   cash.context.answers = { report: { checks: [] } };
   await cash.load({ ...view, mode: 'cash-training' });
   assert.deepEqual(cash.context.requests, ['report']);
+  cash.run('insightRetryAt=0');
+  await cash.load({ ...view, mode: 'cash-training' });
+  assert.deepEqual(cash.context.requests, ['report'], 'and once a hand');
   // A tournament from before placements: the HUD names no prizes, so the table is the old one.
   const old = tableScreen();
   const { tournament, ...plainHud } = hud;
