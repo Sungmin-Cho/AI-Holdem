@@ -248,6 +248,7 @@ export function checkShard(bytes, { table, start, end }) {
  */
 export function mergeShards(shards, { table, parts }) {
   const spec = tableSpec(table);
+  if (!Number.isInteger(parts) || parts < 1) throw new TypeError(`merge: ${parts} parts is not a split`);
   if (shards.length !== parts) throw new Error(`merge: ${shards.length} shards do not cover ${parts} parts`);
   const byStart = new Map(shards.map((bytes) => [decodeShard(bytes).start, bytes]));
   const ordered = [];

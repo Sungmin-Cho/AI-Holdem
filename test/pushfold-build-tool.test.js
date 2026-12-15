@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { addTwoWay, checkAgainstPinned, checkBuild, main, twoWayPayload, twoWayTotals } from '../tools/build-allin-tables.js';
+import { EventEmitter } from 'node:events';
+import { addTwoWay, checkAgainstPinned, checkBuild, computePayload, main, twoWayPayload, twoWayTotals } from '../tools/build-allin-tables.js';
 import { solverCacheDir } from '../tools/solver-cache-dir.js';
 import { canonicalBoards, sampleCell, sweepBoards } from '../training/pushfold/allin-build.js';
 import {
@@ -207,6 +208,29 @@ test('two-way totals stay exact where single precision would round', () => {
   assert.equal(view.getUint32((PAIR_CELLS - 1) * 8 + 4, true), 16777217);
 });
 
+test('a two-way build adds the results of its workers exactly, past single precision', async () => {
+  // Fake workers answer each chunk with the next number of wins and ties; 107,886,780 is a committed win count.
+  const answers = [[107886779, 16777215], [1, 2]];
+  const made = [];
+  const spawn = () => {
+    const thread = new EventEmitter();
+    thread.postMessage = () => {
+      const [wins, ties] = answers.shift();
+      setImmediate(() => thread.emit('message', { wins: new Float64Array(PAIR_CELLS).fill(wins), ties: new Float64Array(PAIR_CELLS).fill(ties) }));
+    };
+    thread.terminate = async () => {};
+    made.push(thread);
+    return thread;
+  };
+  const payload = await computePayload(2, 0, 2, 1, spawn);
+  assert.equal(made.length, 1);
+  assert.equal(answers.length, 0);
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  assert.equal(view.getUint32(0, true), 107886780);
+  assert.equal(view.getUint32(4, true), 16777217);
+  assert.equal(view.getUint32((PAIR_CELLS - 1) * 8, true), 107886780);
+});
+
 test('the check command passes its arguments to the check and prints its result', async () => {
   const printed = [];
   const calls = [];
@@ -225,7 +249,23 @@ test('the check command passes its arguments to the check and prints its result'
 });
 
 test('the real check is what the command runs, and it refuses a split into more parts than units', async () => {
-  await assert.rejects(main(['--table', '2', '--check', '--parts', '134460'], { write: () => {} }), /cannot split/);
+  await assert.rejects(main(['--table', '2', '--check', '--parts', '900000'], { write: () => {} }), /cannot split/);
+});
+
+test('the real check runs through the command and reports the pinned digest', async () => {
+  const dir = createOwnedTempDir('pushfold-pins');
+  const zero = encodeAllin3(new Float64Array(TRIPLE_CELLS * 13), { samples: 10000 });
+  fs.writeFileSync(path.join(dir, 'allin3-v1.sha256'), `${sha256Hex(zero)}  allin3-v1.bin\n`);
+  const printed = [];
+  await main(['--table', '3', '--check', '--workers', '1'], { checkOptions: { dataDir: dir, build: zeroBuild() }, write: (text) => printed.push(text) });
+  assert.deepEqual(JSON.parse(printed.join('')), { table: 3, check: true, sha256: sha256Hex(zero) });
+});
+
+test('a check that is not given a pin folder compares with the pins in training/data', async () => {
+  for (const table of [2, 3]) {
+    const pinned = fs.readFileSync(new URL(`../training/data/allin${table}-v1.sha256`, import.meta.url), 'utf8').split(/\s+/)[0];
+    await assert.rejects(checkBuild({ table, build: zeroBuild() }), (error) => error.message.includes(`not the pinned ${pinned}`));
+  }
 });
 
 test('the three-way check uses five parts and compares with the pin only', async () => {

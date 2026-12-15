@@ -76,8 +76,8 @@ export function twoWayPayload(totals) {
   return payload;
 }
 
-// The records of the units [start, end), shared out over worker threads.
-async function computePayload(table, start, end, workers) {
+// The records of the units [start, end), shared out over worker threads. `spawn` is there for tests.
+export async function computePayload(table, start, end, workers, spawn = (workerData) => new Worker(SELF, { workerData })) {
   const chunks = [];
   const size = Math.max(1, Math.ceil((end - start) / (workers * CHUNKS_PER_WORKER)));
   for (let at = start; at < end; at += size) chunks.push([at, Math.min(at + size, end)]);
@@ -89,7 +89,7 @@ async function computePayload(table, start, end, workers) {
   let reported = Date.now();
   const threads = [];
   try {
-    for (let n = 0; n < Math.min(workers, chunks.length); n += 1) threads.push(new Worker(SELF, { workerData: { allin: true, table, ...shared } }));
+    for (let n = 0; n < Math.min(workers, chunks.length); n += 1) threads.push(spawn({ allin: true, table, ...shared }));
     await Promise.all(threads.map((thread) => new Promise((resolve, reject) => {
       const give = () => {
         if (next >= chunks.length) return resolve();
@@ -209,8 +209,8 @@ function parseArgs(argv) {
   return options;
 }
 
-// `check` and `write` are there for tests: the real check rebuilds a whole table.
-export async function main(argv, { check = checkBuild, write = (text) => process.stdout.write(text) } = {}) {
+// `check`, `checkOptions` and `write` are there for tests: the real check rebuilds a whole table.
+export async function main(argv, { check = checkBuild, checkOptions = {}, write = (text) => process.stdout.write(text) } = {}) {
   const options = parseArgs(argv);
   const { table, parts, workers } = options;
   const print = (report) => write(`${JSON.stringify(report)}\n`);
@@ -226,7 +226,7 @@ export async function main(argv, { check = checkBuild, write = (text) => process
     print({ table, parts, bytes: bytes.length, sha256: sha256Hex(bytes), out });
     return;
   }
-  print({ table, check: true, sha256: await check({ table, parts, workers }) });
+  print({ table, check: true, sha256: await check({ table, parts, workers, ...checkOptions }) });
 }
 
 if (!isMainThread) {

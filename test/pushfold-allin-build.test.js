@@ -245,6 +245,7 @@ test('file serialisation: little-endian header and records, release sample count
   const short = Float64Array.from(counts);
   short[12] -= 1; // a cell that does not add up to the samples
   assert.throws(() => encodeAllin3(short, { samples: RELEASE.samples }), /counts 9999 deals/);
+  for (const table of [2, 3]) assert.throws(() => mergeShards([], { table, parts: 0 }), /not a split/);
   const negative = new Float64Array(TRIPLE_CELLS * 13);
   negative[0] = RELEASE.samples + 1;
   negative[12] = -1; // adds up, but a count cannot be negative
