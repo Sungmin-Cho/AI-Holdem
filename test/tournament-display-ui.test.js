@@ -132,7 +132,7 @@ test('U3: a structure the game would refuse is refused in the form, at the field
     assert.deepEqual([plain(page.context.errors), page.context.focused], [['payouts'], 'payoutShares'], text);
   }
   page.form.onchange();
-  assert.match(page.$('setup-summary').textContent, /^설정 확인 필요 · 상금 구조를 확인하세요.* 합이 100%여야 /);
+  assert.match(page.$('setup-summary').textContent, /^설정 확인 필요 · 상금 구조를 확인하세요\. 직접 입력은 1위부터 적고 아래 순위가 위 순위보다 클 수 없으며 합이 100%여야 하고, 상금 자리는 총 인원보다 많을 수 없습니다\. 50 \/ 30 \/ 20%는 3명, 9자리는 9명부터 고를 수 있습니다\.$/);
   // A preset that needs more seats than the game has.
   page.fields.payouts.value = 'mtt-ft-9';
   assert.equal(page.submit(), null);
@@ -144,13 +144,13 @@ test('U3: a structure the game would refuse is refused in the form, at the field
     assert.equal(ante.submit(), null, percent);
     assert.equal(ante.context.focused, 'anteBbPercent', percent);
     ante.form.onchange();
-    assert.match(ante.$('setup-summary').textContent, /10~100% 정수/);
+    assert.match(ante.$('setup-summary').textContent, / · 앤티 크기는 BB의 10~100% 정수로 입력하세요\.$/);
   }
   const blinds = lobby({ over: { ante: 'bb', blinds: '40/50' } });
   assert.equal(blinds.submit(), null);
   assert.equal(blinds.context.focused, 'blinds');
   blinds.form.onchange();
-  assert.match(blinds.$('setup-summary').textContent, /BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하/);
+  assert.match(blinds.$('setup-summary').textContent, / · 블라인드는 "작은 블라인드\/큰 블라인드" 숫자로 입력하세요\. 예: 25\/50\. BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다\.$/);
 });
 
 test('U4: while a room is open the payouts are checked against the room\'s seats, not the form\'s', () => {
@@ -293,7 +293,7 @@ test('D1: the host\'s participants table names each seat\'s chips and prize equi
   assert.deepEqual(screen.context.requests, ['hud', 'report'], 'hiding the statistics does not hide a tournament\'s prizes');
   const before = screen.$('participants-list').querySelector('table');
   assert.deepEqual(cells(before)[0], ['이름', '상태', '스택', '상금']);
-  assert.equal(before.querySelectorAll('td.participant-prize').length, 3);
+  assert.equal(before.querySelectorAll('td.participant-prize.num').length, 3);
   assert.match(before.querySelector('caption').textContent, / · 상금 50% \/ 30% \/ 20% · 지분은 핸드 시작 스택 기준 ICM 추정$/);
   const row = (table, name) => cells(table).find((line) => line[0] === name).at(-1);
   // 500, 300 and 200 of 1,000 chips for 50/30/20 (Malmuth-Harville).
@@ -799,8 +799,11 @@ test('D11: a finished game\'s page, which nothing else paints, asks again by a t
     await new Promise((resolve) => { setImmediate(resolve); });
     assert.deepEqual(unanswered.context.requests, round <= 3 ? ['hud', 'report'] : [], `round ${round}`);
   }
+  // Another moment of the game has three of its own.
+  await unanswered.load({ ...now, handNo: now.handNo + 1 });
+  assert.equal(unanswered.context.timers.length, 1);
   // The answer that comes to a timer is painted, and ends it. One overtaken by the next hand's
-  // answers asks nothing, and the next hand's failures have their own three.
+  // answers asks nothing.
   const back = tableScreen({ hud: 'off' });
   await back.load(now);
   back.context.answers = { hud: hud, report: { checks: [], hands: 1 } };
