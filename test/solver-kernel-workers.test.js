@@ -20,6 +20,8 @@ const FLOP = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 
   ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
 const TURN = spec({ street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 6, stack: 9,
   ranges: [{ AA: 1, KQs: 1, T9s: 0.5 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1, '98s': 1, JTs: 1 }], tree: { bet: [0.75], raise: [], maxRaises: 0 } });
+// Nothing behind: cards to deal, no decision on any street.
+const ALL_IN = { ...TURN, stack: 0 };
 const FAST = { terminateMs: 300 };
 
 async function solveFor(kernelSpot, options, iterations) {
@@ -160,10 +162,11 @@ test('child values out of any traversal range fail the solve before the upper pa
   // The range is inclusive: its last value is taken, the next one is not.
   const kernelSpot = prepareKernelSpot(TURN);
   const bound = kernelSpot.pot + 2 * kernelSpot.stack;
-  for (const [factor, accepted] of [[1, true], [1 + Number.EPSILON, false]]) {
+  assert.notEqual(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
+  for (const [player, factor, accepted] of [0, 1].flatMap((p) => [[p, 1, true], [p, 1 + Number.EPSILON, false]])) {
     const { createWorker } = fakeWorkers({ tamper: onEval((message, worker) => {
       const { pl } = worker.log.findLast((entry) => entry.type === 'eval');
-      message.buffer[0] = factor * 2 * bound * kernelSpot.hands[1 - pl].c1.length;
+      if (pl === player) message.buffer[0] = factor * 2 * bound * kernelSpot.hands[1 - pl].c1.length;
       return message;
     }) });
     const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker, ...FAST });
@@ -318,6 +321,11 @@ test('a start that fails ends what it started and rejects; the rejection can ret
   });
   assert.equal(making.created.length, 2);
   assert.ok(making.created.every((worker) => worker.exited && worker.terminateCalls >= 1));
+  // A report that cannot be read is a failure with a code (a structured clone has no getter; a test's worker can).
+  for (const key of ['bytes', 'lanes']) {
+    const unread = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? Object.defineProperty(message, key, { get() { throw new Error('unreadable'); } }) : message) });
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: unread.createWorker, ...FAST }), { code: 'SOLVER_INTERNAL', message: 'unreadable' }, key);
+  }
   // A worker ignores the lanes it was given, or names them by something that only converts to them.
   for (const [given, forced] of [[0, null], [0, '0'], [0, false], [null, 0], [null, undefined], [LANES, String(LANES)], [LANES, 0]]) {
     const lanes = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: message.lanes.map((entry) => ({ ...entry, forced })) } : message) });
@@ -381,6 +389,10 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   for (const iteration of ['2', [2], { valueOf: () => 2 }, true, null, undefined, 2.5]) {
     await failing({ threads: 1, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'done' ? { ...message, iteration } : message) });
   }
+  for (const [threads, type, key, act] of [[1, 'done', 'iteration', 'iterate'], [2, 'outs', 'buffer', 'iterate'], [1, 'value', 'gap', 'exploitability'], [1, 'pages', 'regrets', 'exportFinal'], [2, 'pages', 'sums', 'exportFinal']]) {
+    await failing({ threads, act: (solver) => solver[act](), code: 'SOLVER_INTERNAL',
+      tamper: ({ message }) => (message.type === type ? Object.defineProperty(message, key, { get() { throw new Error('unreadable'); } }) : message) });
+  }
   // A vector whose own `length` hides its NaN from a loop over `length`.
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
     tamper: onEval((message) => { message.buffer[0] = NaN; Object.defineProperty(message.buffer, 'length', { value: 0 }); return message; }) });
@@ -426,10 +438,10 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
       tamper: ({ message }) => (message.type === 'value' ? { protocol: 1, seq: message.seq, type: 'value', gains } : message) });
   }
   const onValue = (change) => ({ message }) => (message.type === 'value' ? { ...message, ...change } : message);
-  for (const change of [{ gap: -0.5 }, { gap: Infinity }, { gap: '0.5' }, { gains: [0.25, 0.25] }]) {
+  for (const change of [{ gap: -0.5 }, { gap: Infinity }, { gap: '0.5' }, { gains: [0.25, 0.25] }, { gains: null }]) {
     await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: onValue(change) });
   }
-  for (const change of [{ gap: 0.5 }, { gains: { 0: 0.25, 1: 0.25, length: 2 } }, { gains: [0.25, 0.25, 0.25] }, { gains: undefined }]) {
+  for (const change of [{ gap: 0.5 }, { gap: null }, { gains: { 0: 0.25, 1: 0.25, length: 2 } }, { gains: [0.25, 0.25, 0.25] }, { gains: undefined }]) {
     await failing({ threads: 1, kernelSpot: general, options: { utility: utilityTable(general, CHIP) }, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: onValue(change) });
   }
   // A gap of exactly zero is one.
@@ -568,6 +580,8 @@ test('timeouts a Node timer cannot keep are refused: past 2^31 - 1 ms a timer fi
   for (const options of [{ roundTripMs: 2 ** 31 }, { terminateMs: 2 ** 31 }, { roundTripMs: Infinity }, { terminateMs: Infinity }, { roundTripMs: '1000' }, { terminateMs: 0 }]) {
     await assert.rejects(createWorkerSolver({ kernelSpot, threads: 1, createWorker: fakeWorkers().createWorker, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
   }
+  // Any time above none is one: less than a millisecond too (no worker, so nothing has to answer in it).
+  for (const ms of [0.5, 1]) assert.deepEqual(await (await createWorkerSolver({ kernelSpot, roundTripMs: ms, terminateMs: ms })).close(), { confirmed: true });
   // The longest a timer keeps is accepted, and a start then does not time out.
   const fakes = fakeWorkers();
   const solver = await createWorkerSolver({ kernelSpot, threads: 1, createWorker: fakes.createWorker, roundTripMs: 2 ** 31 - 1, terminateMs: 2 ** 31 - 1 });
@@ -806,8 +820,12 @@ test('a spot is taken when a solve is asked for: what is written into it while t
 test('options that are none are refused before any worker starts', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const fakes = fakeWorkers();
-  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 4 }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
+  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 4 }, { lanes: '8' }, { lanes: '0' }, { lanes: false }, { lanes: '' }, { lanes: [LANES] }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
     await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
+  }
+  // A pot and a stack that are numbers, whose sum is none a utility can be bounded by.
+  for (const threads of [0, 2]) {
+    await assert.rejects(createWorkerSolver({ kernelSpot: { ...kernelSpot, pot: 1.7e308, stack: 1.7e308 }, threads, createWorker: fakes.createWorker }), { code: 'SOLVER_SPEC_INVALID' });
   }
   assert.equal(fakes.created.length, 0);
 });
@@ -929,7 +947,7 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
     };
     const say = talk(role);
     refused(say(work[role]), /out of turn/);
-    refused(say({ ...init[role], protocol: 2 }), /protocol/);
+    for (const protocol of [2, '1', true, [1], undefined]) refused(say({ ...init[role], protocol }), /protocol/);
     assert.equal(say(init[role]).type, 'ready');
     refused(say(init[role]), /out of turn/);
     assert.notEqual(say(work[role]).type, 'error');
@@ -964,7 +982,7 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
     assert.equal(talk(role)({ ...init[role], spot: turning }).type, 'ready');
     assert.equal(reads, 1, role);
   }
-  for (const role of ['other', undefined]) assert.throws(() => createWorkerHandler(role, () => {}), { code: 'SOLVER_INTERNAL', message: 'worker role' });
+  for (const role of ['other', undefined, ['whole'], ['shard'], new String('whole')]) assert.throws(() => createWorkerHandler(role, () => {}), { code: 'SOLVER_INTERNAL', message: 'worker role' });
   // No message at all is answered too.
   const answers = [];
   for (const message of [null, Object.assign(() => {}, { protocol: 1, seq: 4, ...init.whole })]) {
@@ -1041,6 +1059,12 @@ test('a worker whose end is never seen stays owned: close() says so, and the nex
   assert.ok(fakes.created.every((worker) => worker.exited && worker.terminateCalls >= 2));
   assert.deepEqual(await solver.close(), { confirmed: true });
   // A terminate() that fails says nothing about the worker: only its end does.
+  // One that answers at once, with no promise, has answered.
+  for (const threads of [1, 2]) {
+    const prompt = fakeWorkers({ terminate: () => undefined });
+    const closing = await createWorkerSolver({ kernelSpot, threads, createWorker: prompt.createWorker, terminateMs: 20 });
+    assert.deepEqual(await closing.close(), { confirmed: true });
+  }
   for (const threads of [1, 2]) {
     for (const failed of [() => Promise.reject(new Error('still running')), () => { throw new Error('still running'); }]) {
       const running = fakeWorkers({ terminate: failed });
@@ -1154,18 +1178,21 @@ test('the spare child-vector buffer goes back to its own player when the two ran
 // ------------------------------------------------------------ memory
 test('the estimate covers the arenas every holder allocates, with the lanes chosen, off or forced', () => {
   const sizes = [];
-  for (const description of [FLOP, TURN, presetSpec('river', 'light'), presetSpec('turn', 'big')]) {
-    const kernelSpot = prepareKernelSpot(description);
+  // The last one starts after a check: its first decision has more actions than any other.
+  const started = { ...presetSpec('river', 'light'), tree: { bet: [0.33, 0.75, 1.5], raise: [], maxRaises: 0 } };
+  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [started, { rootState: { player: 1, checked: true } }]]) {
+    const kernelSpot = prepareKernelSpot(description, options);
     const utility = chipUtility(kernelSpot);
     const { templates } = kernelSpot.templateSet;
     // Besides the arenas, per part: two vectors and two strategies at every level a traversal can be at (no more than
     // the nodes there are, 64 a street), and four vectors.
     const maxN = Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
-    const actions = Math.max(...templates.map((T) => Math.max(...T.childCount)));
+    const actions = Math.max(1, ...templates.map((T) => Math.max(...T.childCount)));
     const nodes = templates.reduce((sum, T) => sum + T.size, 0);
+    const decisions = templates.reduce((sum, T) => sum + T.decisions, 0);
     sizes.push(nodes);
     const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * (2 + 2 * actions) + 4 * 8 * maxN;
-    // The templates and the layout as they are in memory: at least their typed arrays.
+    // The templates and the layout as they are in memory: their typed arrays, 52 bytes a node and 96 a decision for the rest.
     const typed = (value) => (ArrayBuffer.isView(value) ? value.byteLength : Array.isArray(value) || (value && typeof value === 'object') ? Object.values(value).reduce((sum, item) => sum + typed(item), 0) : 0);
     const held = typed(templates) + typed(kernelSpot.layout.templates);
     for (const lanes of [null, 0, LANES]) {
@@ -1180,20 +1207,26 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
         holders.forEach((parts, h) => {
           const arenas = parts.reduce((sum, part) => sum + part.scratchBytes, 0);
           const label = `${kernelSpot.street} lanes ${lanes} threads ${threads} holder ${h}`;
-          assert.equal(arenas > 0, lanes === LANES || (lanes === null && shares[h].scratch > parts.length * perPart), label);
+          assert.equal(arenas > 0, (lanes === LANES && decisions > 0) || (lanes === null && shares[h].scratch > parts.length * perPart), label);
           assert.equal(shares[h].scratch, arenas + parts.length * perPart, label);
-          assert.ok(shares[h].templates >= held && shares[h].templates < 4 * held, `${label}: templates ${shares[h].templates} for ${held}`);
+          assert.equal(shares[h].templates, held + 52 * nodes + 96 * decisions, `${label}: templates`);
         });
+        // A coordinator with one whole worker solves nothing itself.
+        if (threads === 1) assert.deepEqual([estimate.coordinator.storage, estimate.coordinator.tables, estimate.coordinator.scratch, estimate.coordinator.messages], [0, 0, 0, 0]);
+        assert.equal(estimate.storage, kernelSpot.layout.cells * 8);
       }
     }
   }
   assert.ok(sizes.some((nodes) => nodes < 192) && sizes.some((nodes) => nodes > 192), `nodes ${sizes}`);
 });
 
-for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['river', presetSpec('river', 'light')]]) test(`the estimate counts each holder storage and strength tables exactly, overlapping runouts included: ${street}`, () => {
+for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['turn, all in', ALL_IN], ['river', presetSpec('river', 'light')]]) test(`the estimate counts each holder storage and strength tables exactly, overlapping runouts included: ${street}`, () => {
   const kernelSpot = prepareKernelSpot(description);
   const utility = chipUtility(kernelSpot);
   const n = [kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length];
+  // A table holds, per hand, its place in the order and its strength (four bytes each) and its two cards (one each).
+  assert.equal(estimateKernelBytes(kernelSpot).coordinator.tables % ((n[0] + n[1]) * 10), 0);
+  if (street === 'river') assert.equal(estimateKernelBytes(kernelSpot).coordinator.tables, (n[0] + n[1]) * 10);
   // One traversal of each player through a holder's parts builds every strength table it can reach.
   const runUpper = (upper, slots) => {
     upper.begin(0);
@@ -1225,7 +1258,7 @@ for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['river', p
     const shareOf = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
     assert.equal(estimate.workers.length, threads === 0 ? 0 : plan.split ? plan.entries.length : 1);
     assert.equal(estimate.total, shareOf(estimate.coordinator) + estimate.workers.reduce((sum, share) => sum + shareOf(share), 0));
-    assert.ok(estimate.workers.every((share) => share.base > 0 && share.storage > 0));
+    assert.ok(estimate.workers.every((share) => share.base > 0 && share.storage > 0 === kernelSpot.layout.cells > 0));
     // Message buffers, from the plan alone: each holder's child vectors (both players) and the slot reach it reads;
     // the split order's slot reach and sums (both players); with shard workers, every child vector arriving at the
     // coordinator, held twice for a moment by the transfer.
@@ -1267,6 +1300,8 @@ test('a solve over the limit is refused before any worker starts; at the limit i
     const { total } = estimateKernelBytes(kernelSpot, { threads });
     const fakes = fakeWorkers();
     await assert.rejects(createWorkerSolver({ kernelSpot, threads, maxBytes: total - 1, createWorker: fakes.createWorker }), { code: 'SOLVER_TOO_LARGE' });
+    // A limit of a byte, or of less, is a limit.
+    for (const maxBytes of [1, 0.5]) await assert.rejects(createWorkerSolver({ kernelSpot, threads, maxBytes, createWorker: fakes.createWorker }), { code: 'SOLVER_TOO_LARGE' });
     assert.equal(fakes.created.length, 0);
     for (const maxBytes of [total, total + 1]) {
       const solver = await createWorkerSolver({ kernelSpot, threads, maxBytes, createWorker: fakes.createWorker, ...FAST });

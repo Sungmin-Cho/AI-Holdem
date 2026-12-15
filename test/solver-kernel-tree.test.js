@@ -9,8 +9,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildTree, normalizeTreeConfig } from '../training/solver/tree.js';
 import { TREE_PRESETS } from '../training/solver/presets.js';
-import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
+import { focusOf, normalizeSpec, prepareSpot } from '../training/solver/spot.js';
 import { buildTemplates, expandTemplates, layoutOf, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { NODE } from '../training/solver/kernel.js';
 import { scanModule } from './helpers/module-scan.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -226,6 +227,41 @@ test('prepareKernelSpot refuses what the lab refuses, with the same code', () =>
   }
 });
 
+test('the decision a spot is about: where its line leads, or the first one when only an action is observed', () => {
+  const check = { player: 0, kind: 'check' };
+  const bet = { player: 0, kind: 'bet', to: 5 };
+  for (const [label, line, observed, path, player] of [
+    ['neither', null, null, null],
+    ['an action only', null, bet, [], 0],
+    ['an empty line', [], null, [], 0],
+    ['a line', [check], null, [0], 1],
+    ['a line and an action', [check], { player: 1, kind: 'bet', to: 5 }, [0], 1],
+  ]) {
+    const spec = { ...SPEC, line, observed };
+    const lab = prepareSpot(normalizeSpec(spec));
+    if (path === null) assert.equal(lab.focus, null, label);
+    else {
+      assert.deepEqual([lab.focus.path, lab.focus.player], [path, player], label);
+      let node = lab.tree.root;
+      for (const step of path) node = node.children[step];
+      assert.equal(node.actions[lab.focus.observed]?.to ?? null, observed?.to ?? null, label);
+      if (observed === null) assert.equal(lab.focus.observed, -1, label);
+    }
+    assert.deepEqual(prepareKernelSpot(spec).focus, lab.focus, label);
+  }
+  // Asked about another tree: a line or an action it does not have is refused.
+  const { tree } = prepareSpot(normalizeSpec(SPEC));
+  const about = (line, observed) => focusOf(tree, { line, observed, stack: SPEC.stack });
+  assert.deepEqual(about(null, check), { path: [], player: 0, observed: 0 });
+  for (const [label, line, observed] of [
+    ['a size the tree does not have', [{ player: 0, kind: 'bet', to: 1.23 }], null],
+    ['an action out of turn', [{ player: 1, kind: 'check' }], null],
+    ['an observed size the tree does not have', null, { player: 0, kind: 'bet', to: 1.23 }],
+    ['an observed action of the other player', [check], check],
+    ['a line that closes the street', [check, { player: 1, kind: 'check' }], null],
+  ]) assert.equal(codeOf(() => about(line, observed)), 'SOLVER_LINE_INVALID', label);
+});
+
 test('prepareKernelSpot lists the hands as the lab and cfr.js do, and its root is the tree buildTree builds', () => {
   const spot = prepareKernelSpot(SPEC);
   const lab = prepareSpot(normalizeSpec(SPEC));
@@ -307,7 +343,8 @@ test('rootState starts the first street at another decision (an oracle game), an
   assert.equal(treeDigest(expandTemplates(prepareKernelSpot(river, { rootState: undefined }).templateSet)), treeDigest(lab.tree));
   assert.equal(treeDigest(expandTemplates(prepareKernelSpot(river, { rootState: { player: 0, checked: false } }).templateSet)), treeDigest(lab.tree));
   for (const rootState of [{ player: 0, checked: true }, { player: 1, checked: false }, { player: 0 }, { player: 1 }, { checked: true }, {}, [], 5, 'x', true,
-    { player: 1, checked: 1 }, { player: '1', checked: true }, { player: 1, checked: true, pot: 10 }, { player: 0, checked: false, line: [] }]) {
+    { player: 1, checked: 1 }, { player: '1', checked: true }, { player: [1], checked: true },
+    { player: '0', checked: false }, { player: false, checked: false }, { player: [0], checked: false }, { player: 0, checked: 0 }, { player: 0, checked: '' }, { player: 1, checked: true, pot: 10 }, { player: 0, checked: false, line: [] }]) {
     assert.equal(codeOf(() => prepareKernelSpot(river, { rootState })), 'SOLVER_SPEC_INVALID', JSON.stringify(rootState));
   }
   for (const [label, empty] of [['a list', []], ['a function', () => {}]]) {
@@ -315,5 +352,8 @@ test('rootState starts the first street at another decision (an oracle game), an
   }
   // With nothing behind nobody decides, so there is no other decision to start at.
   assert.equal(codeOf(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 1, checked: true } })), 'SOLVER_SPEC_INVALID');
-  assert.doesNotThrow(() => prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 0, checked: false } }));
+  const shown = prepareKernelSpot({ ...river, stack: 0 }, { rootState: { player: 0, checked: false } });
+  // A river with nothing behind is one showdown, for which nobody has put anything in.
+  const [only] = shown.templateSet.templates;
+  assert.deepEqual([only.size, only.commit, [...only.kind], [...only.terminalCommit]], [1, 0, [NODE.SHOWDOWN], [0, 0]]);
 });

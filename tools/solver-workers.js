@@ -138,9 +138,9 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
   // The signal's own state decides whether the solve was cancelled. The solver below asks (its `check`) before an
   // operation and again as the last thing before its result is taken: an accessor can abort on the way, and an earlier
   // listener of the signal can ask for something before this one has run.
-  const ended = () => { if (!failure && abortedNow(signal)) end(coded('SOLVER_CLOSED', 'cancelled')); return failure !== null; };
-  try { local = createLocalSolver({ spot, utility: internal, lanes, check: ended }); } catch (error) { throw asCoded(error); }
-  forget = onAbort(signal, ended);
+  const cancelled = () => { if (abortedNow(signal)) end(coded('SOLVER_CLOSED', 'cancelled')); };
+  try { local = createLocalSolver({ spot, utility: internal, lanes, check: cancelled }); } catch (error) { throw asCoded(error); }
+  forget = onAbort(signal, cancelled);
   const refused = () => (failure ? refusal() : state === 'ready' ? null : coded('SOLVER_BUSY', 'another operation is running'));
   const operate = (run) => {
     const reason = refused();
@@ -325,7 +325,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   const expected = estimate.workers.map((share) => share.storage);
   async function start() {
     if (shards) {
-      try { upper = createPart({ spot, utility: internal, lanes, role: 'upper' }); } catch (error) { throw asCoded(error); }
+      upper = createPart({ spot, utility: internal, lanes, role: 'upper' });
       lanesSeen.push(lanesOf(upper, 'upper'));
     }
     const roles = shards ? plan.entries.map(() => 'shard') : ['whole'];
