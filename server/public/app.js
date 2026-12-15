@@ -2299,6 +2299,7 @@ window.addEventListener('holdem:onboarding-reset', () => onboarding.reset());
 window.addEventListener('storage', (ev) => {
   if (ev.key === 'holdem.display-unit.v1') followUnit(readPreference());
   if (ev.key === DISPLAY_KEYS.onboarding && ev.newValue === null) onboarding.reset();
+  if (ev.key === DISPLAY_KEYS.hud || ev.key === DISPLAY_KEYS.aid) window.dispatchEvent(new CustomEvent('holdem:display-learning'));
 });
 $('replay-close')?.addEventListener('click', () => {
   closeReplay();

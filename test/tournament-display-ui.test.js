@@ -13,6 +13,7 @@ import { hudFromState } from '../tools/host-insights.js';
 import { formatAmount, formatSignedAmount } from '../server/public/chip-format.js';
 import { equityText, payoutText, rankLabel, shareText } from '../server/public/final-summary.js';
 import { paintFinalPanel } from '../server/public/final-panel.js';
+import { DISPLAY_KEYS, currentDisplaySettings, saveDisplaySetting } from '../server/public/display-settings.js';
 import { formatReplay } from '../server/public/replay-format.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
 import { anteOf, createProjector } from '../server/public/replay-perspective.js';
@@ -848,4 +849,45 @@ test('D11: a finished game\'s page, which nothing else paints, asks again by a t
   back.context.requests.length = 0;
   overtaken();
   assert.deepEqual([back.context.requests, back.context.timers.length], [[], 1]);
+});
+
+test('D12: the statistics turned off in the lobby leave a finished game\'s table at once, and the prizes stay', async () => {
+  const { state } = bustedGame();
+  const now = viewFor(state, 'user');
+  // The lobby and the table it embeds are two documents on one storage: saving in the first
+  // sends its own page an event, and the table a storage event.
+  const data = new Map();
+  const listeners = {};
+  const screen = tableScreen();
+  const { context } = screen;
+  const send = (event) => { for (const listener of listeners[event.type] ?? []) listener(event); };
+  const tell = (key, newValue) => send({ type: 'storage', key, newValue });
+  const storage = { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => { data.set(key, value); tell(key, value); }, removeItem: (key) => { data.delete(key); tell(key, null); } };
+  const lobbyPage = createMiniDocument();
+  lobbyPage.documentElement = lobbyPage.createElement('html');
+  lobbyPage.defaultView = { dispatchEvent() {} };
+  let paints = 0;
+  Object.assign(context, { DISPLAY_KEYS, CustomEvent, window: context, addEventListener: (type, listener) => { (listeners[type] ??= []).push(listener); }, dispatchEvent: send,
+    currentDisplaySettings: () => currentDisplaySettings({ doc: context.document, storage }), onboarding: { reset() {} }, followUnit() {}, readPreference() {},
+    paint: () => { paints += 1; void screen.run('loadInsights(ui.view)'); screen.paint(context.ui.view); } });
+  for (const [from, to] of [["globalThis.addEventListener?.('holdem:display-learning'", "$('btn-fold')"], ["window.addEventListener('storage'", "$('replay-close')"]]) screen.run(cut(app, from, to));
+  context.answers = { hud: JSON.parse(JSON.stringify(hudFromState(state))), report: { checks: [], hands: 1 } };
+  await screen.load(now);
+  const head = () => cells(screen.$('participants-list').querySelector('table'))[0];
+  const prizes = () => [...screen.$('participants-list').querySelectorAll('td.participant-prize')].map((cell) => cell.textContent);
+  assert.deepEqual(head(), ['이름', '상태', '스택', '상금', '통계']);
+  const shown = prizes();
+  assert.equal(shown.filter((text) => /지분/.test(text)).length, 2);
+  for (const [choice, columns] of [['off', ['이름', '상태', '스택', '상금']], ['on', ['이름', '상태', '스택', '상금', '통계']]]) {
+    saveDisplaySetting('hud', choice, { doc: lobbyPage, storage });
+    assert.deepEqual([head(), prizes()], [columns, shown], choice);
+    await new Promise((resolve) => { setImmediate(resolve); });
+    assert.deepEqual([head(), prizes()], [columns, shown], `${choice}, answered again`);
+  }
+  // The decision aid is the other choice the table paints; a key of neither paints nothing.
+  paints = 0;
+  saveDisplaySetting('aid', 'off', { doc: lobbyPage, storage });
+  assert.equal(paints, 1);
+  saveDisplaySetting('deck', '2', { doc: lobbyPage, storage });
+  assert.equal(paints, 1);
 });
