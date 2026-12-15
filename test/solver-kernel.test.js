@@ -547,23 +547,26 @@ test('a split solve broken while a traversal waits on its transport does not cou
   const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
   const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
   const closed = Object.assign(new Error('closed'), { code: 'SOLVER_CLOSED' });
-  let calls = 0;
-  let solver = null;
-  // The answer to the second traversal has arrived and been taken; a close lands before the traversal resumes.
-  const transport = {
-    sync: false,
-    eval(step) {
-      calls += 1;
-      const outs = inner.eval(step);
-      return Promise.resolve(outs).then((value) => { if (calls === 2) solver.breakWith(closed); return value; });
-    },
-  };
-  solver = createSplitSolver({ spot: kernelSpot, plan, upper, transport, utility });
-  await assert.rejects(solver.iterate(), (error) => error.code === 'SOLVER_CLOSED');
-  assert.equal(solver.iteration, 0);
-  assert.equal(solver.broken, closed, 'the first failure stays');
-  await assert.rejects(solver.exploitability(), (error) => error.code === 'SOLVER_CLOSED');
-  assert.equal(calls, 2, 'nothing ran after the failure');
+  // The answer to the first (second) traversal has arrived and been taken; a close lands before the traversal
+  // resumes. After the first, the second traversal must not even ask its transport.
+  for (const at of [1, 2]) {
+    let calls = 0;
+    let solver = null;
+    const transport = {
+      sync: false,
+      eval(step) {
+        calls += 1;
+        const outs = inner.eval(step);
+        return Promise.resolve(outs).then((value) => { if (calls === at) solver.breakWith(closed); return value; });
+      },
+    };
+    solver = createSplitSolver({ spot: kernelSpot, plan, upper: at === 1 ? upper : createPart({ spot: kernelSpot, utility, role: 'upper' }), transport, utility });
+    await assert.rejects(solver.iterate(), (error) => error.code === 'SOLVER_CLOSED');
+    assert.equal(solver.iteration, 0);
+    assert.equal(solver.broken, closed, 'the first failure stays');
+    await assert.rejects(solver.exploitability(), (error) => error.code === 'SOLVER_CLOSED');
+    assert.equal(calls, at, `broken at ${at}: nothing ran after the failure`);
+  }
   // Broken after the last wait, before the result is taken (here inside the upper part's last update): not counted.
   const lastUpper = createPart({ spot: kernelSpot, utility, role: 'upper' });
   const bottomUp = lastUpper.bottomUp.bind(lastUpper);
