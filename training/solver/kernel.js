@@ -93,7 +93,7 @@ const plainResizable = accessor(ArrayBuffer.prototype, 'resizable');
  * length, with the type's own prototype and no property in place of a member: { length, buffer } from its internal
  * slots, which is then also what its interface says. Otherwise null: a SharedArrayBuffer can share its bytes with
  * another buffer object (a structured clone of it), which no identity check sees, and a resizable one can change the
- * array's length after it was checked.
+ * array's length after it was checked. An array whose buffer was transferred elsewhere has no cells to hold.
  */
 export function plainTyped(x, name) {
   if (typedName.call(x) !== name) return null;
@@ -102,6 +102,7 @@ export function plainTyped(x, name) {
   const buffer = typedBuffer.call(x);
   try { plainByteLength.call(buffer); } catch { return null; } // shared
   if (plainResizable.call(buffer)) return null;
+  try { new Uint8Array(buffer, 0, 0); } catch { return null; } // detached (Node 20 has no accessor for it)
   return { length: typedLength.call(x), buffer };
 }
 
@@ -115,9 +116,6 @@ export const isObject = (x) => typeof x === 'object' && x !== null;
 export const entriesOf = (list, length) => Array.from({ length }, (_, k) => list[k]);
 
 // ------------------------------------------------------------ the spot
-// Every spot ownSpot made, with the one it was made from.
-const OWN = new WeakMap();
-
 /**
  * The spot a solve computes on: what was dealt and what is at stake, each read once from `given` into arrays of its own
  * and checked there, so what was checked is what is solved, whatever is done to `given` later. SOLVER_SPEC_INVALID
@@ -126,10 +124,10 @@ const OWN = new WeakMap();
  *   - the board and the deck are the 52 cards, each once;
  *   - each player has as many hands as the storage is laid out for, every one two different cards off the board, lower
  *     card first, listed once, with a weight in (0, 1] (SOLVER_RANGE_EMPTY for none).
- * The templates and their layout, the kernel's own product, are not copied. Given a spot it made, it returns that.
+ * The templates and their layout, the kernel's own product, are not copied. A spot it made is taken like any other: it
+ * has been in its caller's hands, so each part of a solve makes its own.
  */
 export function ownSpot(given) {
-  if (OWN.has(given)) return given;
   const bad = (what) => coded('SOLVER_SPEC_INVALID', what);
   if (!isObject(given)) throw bad('a spot');
   const { pot, stack, board: cards, hands: ranges, templateSet, layout } = given;
@@ -157,9 +155,14 @@ export function ownSpot(given) {
       seen.add(a * 64 + b);
     }
   });
-  const spot = { pot, stack, board, hands, templateSet, layout };
-  OWN.set(spot, given);
-  return spot;
+  return { pot, stack, board, hands, templateSet, layout };
+}
+
+/** Whether two spots ownSpot made are one: the same stakes, board and hands in the same order, on the same templates and layout. */
+function sameSpot(a, b) {
+  const same = (x, y) => x.length === y.length && x.every((value, i) => value === y[i]);
+  return a.pot === b.pot && a.stack === b.stack && a.templateSet === b.templateSet && a.layout === b.layout && same(a.board, b.board)
+    && a.hands.every((range, p) => ['c1', 'c2', 'weight'].every((key) => same(range[key], b.hands[p][key])));
 }
 
 /** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
@@ -181,7 +184,8 @@ export function decisionCells(spot) {
 }
 
 // ------------------------------------------------------------ shared storage
-// Every binding sealBinding made, with the spot it was made for and each array's cells: createPart takes no other.
+// Every binding sealBinding made, with its own copy of the spot it was made for (ownSpot) and each array's cells:
+// createPart takes no other binding, and no other spot for it.
 const SEALED = new WeakMap();
 
 /**
@@ -201,8 +205,9 @@ const SEALED = new WeakMap();
  * nodes fixed before it stay fixed. What cannot be prevented, the transfer of an array's buffer elsewhere, is checked
  * before every operation (assertBinding).
  */
-export function sealBinding(spot, nodes) {
+export function sealBinding(given, nodes) {
   const bad = () => coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
+  const spot = ownSpot(given);
   const cells = decisionCells(spot);
   if (!Array.isArray(nodes) || nodes.length !== cells.length) throw bad();
   const held = new Array(cells.length);
@@ -296,7 +301,10 @@ export function laneChoice(templates, lanes, general) {
  */
 export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null }) {
   const spot = ownSpot(given);
-  if (binding !== null && SEALED.get(binding)?.spot !== OWN.get(spot)) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
+  if (binding !== null) {
+    const sealed = SEALED.get(binding);
+    if (!sealed || !sameSpot(sealed.spot, spot)) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
+  }
   const { hands, board } = spot;
   const { templates, deck: deckBytes, root: rootTemplate } = spot.templateSet;
   const deck = Array.from(deckBytes);

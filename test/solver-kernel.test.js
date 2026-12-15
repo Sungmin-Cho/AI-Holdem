@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSolver } from '../training/solver/cfr.js';
-import { LANES, LANE_THRESHOLDS, NODE, asCoded, assertBinding, createPart, laneChoice, plainTyped, runoutKey, sealBinding, textOf } from '../training/solver/kernel.js';
+import { LANES, LANE_THRESHOLDS, NODE, asCoded, assertBinding, createPart, laneChoice, ownSpot, plainTyped, runoutKey, sealBinding, textOf } from '../training/solver/kernel.js';
 import { bindStorage, bindTree, layoutOf, prepareKernelSpot, terminalsOf } from '../training/solver/kernel-tree.js';
 import { createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit, sameThreadTransport, sumSlot } from '../training/solver/kernel-split.js';
 import { UTILITY_LIMIT, checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
@@ -12,6 +12,8 @@ import { createWorkerSolver } from '../tools/solver-workers.js';
 import { CHIP, enumerateValues, kernelBytes, presetSpec, referenceBytes, referenceFor, spec, strategyDifference, strategyFromPages,
   treeFor, utilityOfNode, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
 
+// A list of these adds up as text; as a number each is 1.
+const digits70 = `${'0'.repeat(70)}1`;
 const codeOf = (run) => { try { run(); } catch (error) { return error.code; } return null; };
 
 /**
@@ -178,10 +180,20 @@ test('shared storage is refused, before anything is solved, unless every array i
   for (const binding of [{}, { nodes: listed, regret: [], sum: [] }]) assert.equal(codeOf(() => assertBinding(binding)), 'SOLVER_INTERNAL');
   const sealed = sealBinding(kernelSpot, listed);
   assert.doesNotThrow(() => assertBinding(sealed));
-  // It is the storage of the spot it was made for, and of no other, though prepared alike.
+  // It is the storage of the spot it was made for, and of no other: what is solved must be what the tree was bound to,
+  // whichever object it comes in (the same one can be given other hands, or the layout of another spot).
   const take = (spot) => codeOf(() => createPart({ spot, utility: chipUtility(spot), role: 'upper', binding: sealed }));
-  assert.equal(take(kernelSpot), null);
-  for (const spot of [prepareKernelSpot(ONE_EACH), { ...kernelSpot }]) assert.equal(take(spot), 'SOLVER_INTERNAL');
+  for (const spot of [kernelSpot, { ...kernelSpot }, ownSpot(kernelSpot)]) assert.equal(take(spot), null);
+  const alike = prepareKernelSpot(ONE_EACH);
+  const weighed = (p) => kernelSpot.hands.map((hands, q) => (p === q ? { ...hands, weight: hands.weight.map(() => 0.5) } : hands));
+  // Player 1's one hand with another lowest or highest card, off the board and off the hand.
+  const free = kernelSpot.deck.filter((card) => kernelSpot.hands.every(({ c1, c2 }) => c1[0] !== card && c2[0] !== card));
+  const handOf = (change) => [kernelSpot.hands[0], { ...kernelSpot.hands[1], ...change }];
+  const others = { 'prepared alike': alike, 'the layout of one prepared alike': { layout: alike.layout }, 'the templates of one prepared alike': { templateSet: alike.templateSet },
+    'another weight of player 0': { hands: weighed(0) }, 'another weight of player 1': { hands: weighed(1) },
+    'the ranges exchanged': { hands: [...kernelSpot.hands].reverse() }, 'another first card': { hands: handOf({ c1: Uint8Array.of(free[0]) }) }, 'another second card': { hands: handOf({ c2: Uint8Array.of(free.at(-1)) }) },
+    'the board in another order': { board: [...kernelSpot.board].reverse() }, 'another pot': { pot: kernelSpot.pot + 1 }, 'another stack': { stack: kernelSpot.stack + 1 } };
+  for (const [label, change] of Object.entries(others)) assert.equal(take({ ...kernelSpot, ...change }), 'SOLVER_INTERNAL', label);
   // Two decisions of different lengths swap arrays.
   tree = fresh();
   const longer = tree.decisions.find((node) => node.regret.length !== tree.decisions[0].regret.length);
@@ -334,6 +346,19 @@ test('bound storage cannot be replaced: every bound property is fixed in place, 
   assert.equal(codeOf(() => createPart({ spot: kernelSpot, utility, role: 'upper', binding: copy })), 'SOLVER_INTERNAL');
   assert.equal(codeOf(() => createPart({ spot: prepareKernelSpot(ONE_EACH), utility, role: 'upper', binding })), 'SOLVER_INTERNAL');
   assert.doesNotThrow(() => createPart({ spot: kernelSpot, utility, role: 'upper', binding }));
+  // Nor the spot itself once its hands, or its hands and its layout, are another spot's of the same board and betting.
+  const riverOf = (ranges) => prepareKernelSpot({ ...SMALL_RIVER, ranges });
+  for (const [label, ranges] of [['as many hands', [{ JJ: 1 }, { QQ: 1 }]], ['more hands', [{ AKs: 1, JJ: 1 }, { QQ: 1 }]]]) {
+    const spot = riverOf([{ AA: 1 }, { QQ: 1 }]);
+    const bound = treeFor(spot, { ...SMALL_RIVER, ranges: [{ AA: 1 }, { QQ: 1 }] });
+    createSolver({ tree: bound, board: spot.board, hands: spot.hands });
+    const held = bindStorage(spot, bound);
+    const { hands, layout } = riverOf(ranges);
+    spot.hands = hands;
+    if (label === 'more hands') spot.layout = layout;
+    assert.equal(codeOf(() => createLocalSolver({ spot, binding: held })), 'SOLVER_INTERNAL', label);
+    assert.ok(bound.decisions.every((one) => one.regret.every((x) => x === 0)), 'nothing was written');
+  }
 });
 
 test('memory taken away from the storage breaks the solve: nothing is computed on an array that holds nothing', () => {
@@ -388,6 +413,28 @@ test('memory taken away from the storage breaks the solve: nothing is computed o
   }
 });
 
+test('a solver broken by the last check of its storage takes no result, whatever the transport', async () => {
+  const kernelSpot = prepareKernelSpot(ONE_EACH);
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot);
+  for (const sync of [true, false]) {
+    for (const at of [1, 2]) {
+      for (const operation of ['iterate', 'exploitability']) {
+        const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+        let checks = 0;
+        let calls = 0;
+        const solver = createSplitSolver({ spot: kernelSpot, plan, utility, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }),
+          transport: { sync, eval(step) { calls += 1; return inner.eval(step); } },
+          // The check returns as if all were well: the solve was ended through breakWith.
+          intact() { checks += 1; if (checks === at) solver.breakWith(Object.assign(new Error('ended'), { code: 'SOLVER_CLOSED' })); } });
+        const label = `${sync ? 'in this thread' : 'asynchronous'}, ${operation}, the check ${at}`;
+        await assert.rejects(async () => solver[operation](), { code: 'SOLVER_CLOSED', message: 'ended' }, label);
+        assert.deepEqual([checks, calls, solver.iteration], [at, at === 1 ? 0 : 2, 0], label);
+      }
+    }
+  }
+});
+
 test('the storage is checked before an operation and again before its result is taken, whatever the transport', async () => {
   const kernelSpot = prepareKernelSpot(ONE_EACH);
   const utility = chipUtility(kernelSpot);
@@ -421,6 +468,15 @@ test('a tree that differs from the spot in one field of one node is refused, whi
     ['decision', 'player', (node) => 1 - node.player],
     ['decision', 'street', (node) => (node.street === 'river' ? 'turn' : 'river')],
     ['decision', 'type', () => 'chance'],
+    ['decision', 'id', (node) => node.id + 1],
+    // What the solver that shares the storage reports a value from.
+    ['decision', 'pot', (node) => node.pot + 1],
+    ['decision', 'toCall', (node) => node.toCall + 1],
+    ['decision', 'base', (node) => node.base + 1],
+    ['decision', 'commit', (node) => [node.commit[0] + 1, node.commit[1]]],
+    ['decision', 'commit', (node) => [node.commit[0], node.commit[1] + 1]],
+    ['decision', 'commit', (node) => [...node.commit, 0]],
+    ['decision', 'commit', (node) => ({ ...node.commit, length: 2 })],
     ['chance', 'street', () => 'turn'],
     ['chance', 'cards', (node) => node.cards.slice(1)],
     ['chance', 'children', (node) => node.children.slice(1)],
@@ -437,6 +493,8 @@ test('a tree that differs from the spot in one field of one node is refused, whi
       .map(([type, key]) => [type, key, (node) => ({ ...node[key], length: node[key].length })]),
   ];
   assert.doesNotThrow(() => bindTree(kernelSpot, tree));
+  // Every field buildTree gives a node of each kind is among them.
+  for (const [type, [node]] of Object.entries(nodes)) assert.deepEqual(new Set(changes.filter(([of]) => of === type).map(([, key]) => key)), new Set(Object.keys(node)), type);
   const refused = (object, key, value, label) => {
     const before = object[key];
     assert.notDeepEqual(value, before, label);
@@ -448,9 +506,16 @@ test('a tree that differs from the spot in one field of one node is refused, whi
     // The first and the last node of the kind: the walk compares them on both streets.
     for (const node of [nodes[type][0], nodes[type][nodes[type].length - 1]]) refused(node, key, change(node), `${type} ${key}`);
   }
+  // A number as text, wherever a node holds one: what reads it would add it as text.
+  for (const [node] of Object.values(nodes)) {
+    for (const [key, value] of Object.entries(node)) if (typeof value === 'number') refused(node, key, String(value), `${node.type} ${key} as text`);
+  }
+  refused(nodes.chance[0].cards, 0, String(nodes.chance[0].cards[0]), 'a card as text');
+  for (const p of [0, 1]) refused(nodes.decision[0].commit, p, String(nodes.decision[0].commit[p]), 'a commitment as text');
   const deciding = nodes.decision[nodes.decision.length - 1];
   const bet = nodes.decision.flatMap((node) => node.actions).find((action) => action.kind === 'bet');
   refused(bet, 'to', bet.to + 1, 'an action amount');
+  refused(bet, 'to', String(bet.to), 'an action amount as text');
   refused(bet, 'kind', 'raise', 'an action kind');
   refused(deciding, 'actions', deciding.actions.slice(1), 'actions');
   refused(deciding, 'children', deciding.children.slice(1), 'children');
@@ -504,6 +569,34 @@ test('two decisions of the same length may swap arrays: the binding follows the 
 });
 
 // ------------------------------------------------------------ fail-closed
+test('a sum that starts below zero at nothing (-0) stays what cfr.js makes of it, bit for bit', () => {
+  // A regret of -0 is no positive one, so its action is played with +0 and -0 + +0 is +0; taken for a share of the others
+  // it would be 0 / total = -0 and leave the sum at -0. No solve leaves a -0 by itself, so the cells are written.
+  const negative = (array) => array.map((x, i) => (i % 2 === 0 ? -0 : 1));
+  for (const description of [ONE_RIVER, ONE_EACH, presetSpec('river', 'light')]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const reference = referenceFor(kernelSpot, description);
+    for (const node of reference.nodes) { node.regret.set(negative(node.regret)); node.sum.set(negative(node.sum)); }
+    const before = referenceBytes(reference.nodes);
+    reference.solver.iterate();
+    const expected = referenceBytes(reference.nodes);
+    for (const lanes of [null, 0, LANES]) {
+      const paged = createLocalSolver({ spot: kernelSpot, lanes });
+      const pages = paged.pages();
+      for (const key of ['regrets', 'sums']) { let at = 0; for (const page of pages[key]) { page.set(new Float32Array(Uint8Array.from(before[key].subarray(at, at + page.byteLength)).buffer)); at += page.byteLength; } }
+      const tree = treeFor(kernelSpot, description);
+      createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+      for (const node of tree.decisions) { node.regret.set(negative(node.regret)); node.sum.set(negative(node.sum)); }
+      const binding = bindStorage(kernelSpot, tree);
+      paged.solver.iterate();
+      createLocalSolver({ spot: kernelSpot, lanes, binding }).solver.iterate();
+      for (const [label, got] of [['pages', kernelBytes(paged.pages())], ['shared', referenceBytes(binding.nodes)]]) {
+        for (const key of ['regrets', 'sums']) assert.ok(got[key].equals(expected[key]), `${label}, lanes ${lanes}: ${key}`);
+      }
+    }
+  }
+});
+
 test('a traversal that throws leaves the iteration uncounted and the solver broken; later calls are refused', () => {
   const kernelSpot = prepareKernelSpot(presetSpec('turn', 'light'));
   const utility = chipUtility(kernelSpot);
@@ -669,8 +762,7 @@ test('a solve refuses ranges that cannot be dealt together and a showdown withou
   assert.equal(codeOf(() => createSolver({ tree: treeFor(kernelSpot, ONE_EACH), board: same.board, hands: same.hands })), 'SOLVER_RANGE_EMPTY');
   assert.equal(codeOf(() => createLocalSolver({ spot: same })), 'SOLVER_RANGE_EMPTY');
   // Weights whose sum is no number to divide by (a gap over it would read as 0, a solved spot), or that add up as text.
-  const digits = `${'0'.repeat(70)}1`;
-  for (const weightOf of [() => Infinity, () => NaN, (weight) => Array.from(weight, () => digits)]) {
+  for (const weightOf of [() => Infinity, () => NaN, (weight) => Array.from(weight, () => digits70)]) {
     const plan = planSplit(kernelSpot);
     const utility = chipUtility(kernelSpot);
     const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
@@ -795,7 +887,46 @@ test('a solve takes the board, the hands and the stakes of its spot once and che
     const own = fresh();
     own.board[Symbol.iterator] = function* four() { yield* base.board.slice(1); };
     assert.deepEqual(solved(own), want, 'a board that iterates over fewer cards');
+    // A spot taken before has been in its taker's hands: it is taken like any other, and copied again.
+    for (const p of [0, 1]) {
+      for (const weight of [Infinity, NaN, 0]) {
+        const taken = ownSpot(base);
+        taken.hands[p].weight[0] = weight;
+        for (const [name, take] of Object.entries({ part: entries.part, local: entries.local, estimate: entries.estimate, own: ownSpot })) {
+          if (name === 'part' && base === turn) continue; // its utility is the river's
+          assert.equal(codeOf(() => take(taken)), 'SOLVER_SPEC_INVALID', `${name}: a weight of ${weight} in a spot already taken`);
+        }
+        await assert.rejects(createWorkerSolver({ kernelSpot: taken, threads: 0 }), { code: 'SOLVER_SPEC_INVALID' });
+      }
+    }
+    const listed = ownSpot(base);
+    listed.hands[0] = { ...listed.hands[0], weight: Array.from(listed.hands[0].weight, () => digits70) };
+    assert.equal(codeOf(() => createLocalSolver({ spot: listed })), 'SOLVER_SPEC_INVALID');
+    assert.deepEqual(solved(ownSpot(base), (given) => { given.board[0] = base.deck[0]; given.hands[1].weight.fill(0.5); given.pot = 1; }), want, 'a taken spot, written into while it is solved');
   }
+  // A range, or the deck, whose memory was taken away before: refused, with a code.
+  for (const key of ['c1', 'c2', 'weight']) {
+    for (const p of [0, 1]) {
+      const given = { ...spot, hands: spot.hands.map(({ c1, c2, weight }) => ({ c1: c1.slice(), c2: c2.slice(), weight: weight.slice() })) };
+      const { buffer } = given.hands[p][key];
+      structuredClone(buffer, { transfer: [buffer] });
+      for (const [name, take] of Object.entries(entries)) assert.equal(codeOf(() => take(given)), 'SOLVER_SPEC_INVALID', `${name}: ${key} of player ${p} taken away`);
+    }
+  }
+  const deck = spot.templateSet.deck.slice();
+  structuredClone(deck.buffer, { transfer: [deck.buffer] });
+  for (const [name, take] of Object.entries(entries)) assert.equal(codeOf(() => take({ ...spot, templateSet: { ...spot.templateSet, deck } })), 'SOLVER_SPEC_INVALID', `${name}: the deck taken away`);
+});
+
+test('what a local solve shows of itself is a copy: writing into it changes no solve', () => {
+  const run = (change) => {
+    const local = createLocalSolver({ spot: prepareKernelSpot(ONE_EACH) });
+    change(local);
+    local.solver.iterate();
+    return [local.solver.exploitability(), local.solver.gameValue(0), kernelBytes(local.pages()).regrets.toString('hex')];
+  };
+  const want = run(() => {});
+  assert.deepEqual(run(({ plan }) => { plan.entryAt.fill(0); plan.cards.fill(0); plan.entries[0].length = 0; plan.slots = 0; plan.pageCells.slot.fill(0); }), want);
 });
 
 test('a river solve asks its transport nothing, and a best response below the strategy it answers is refused', () => {
@@ -1505,14 +1636,14 @@ test('a local solve that failed keeps its storage closed: pages() is refused wit
 test('threads 0: what is asked for while an operation runs is refused, and an abort inside one leaves it uncounted', async () => {
   const description = presetSpec('river', 'light');
   // The kernel reads the spot while it solves: an accessor there runs code in the middle of an operation.
-  const during = async (hook, { signal = null } = {}) => {
+  const during = async (hook, { signal = null, at = 2 } = {}) => {
     const kernelSpot = prepareKernelSpot(description);
     const solver = await createWorkerSolver({ kernelSpot, threads: 0, signal });
     const layout = kernelSpot.layout.templates[kernelSpot.templateSet.root];
     let reads = 0;
     layout.cellOffset = new Proxy(layout.cellOffset, { get(target, key) {
-      // The second traversal's first read: the first one has updated its half of the storage.
-      if (key === '0') { reads += 1; if (reads === 2) hook(solver); }
+      // An iteration's second traversal's first read: the first one has updated its half of the storage.
+      if (key === '0') { reads += 1; if (reads === at) hook(solver); }
       const value = Reflect.get(target, key);
       return typeof value === 'function' ? value.bind(target) : value;
     } });
@@ -1532,13 +1663,18 @@ test('threads 0: what is asked for while an operation runs is refused, and an ab
   assert.equal(solver.state, 'ready');
   assert.ok(kernelBytes(solver.peekStorage()).regrets.equals(kernelBytes(plain.peekStorage()).regrets), 'what was refused changed nothing');
   assert.ok(Object.is(await solver.exploitability(), await plain.exploitability()));
-  // An abort or a close() there: the operation is refused, its iteration not counted, the storage closed.
-  for (const way of ['abort', 'close']) {
-    const controller = new AbortController();
-    const ended = await during((busy) => { if (way === 'abort') controller.abort(); else void busy.close(); }, { signal: controller.signal });
-    await assert.rejects(ended.iterate(), { code: 'SOLVER_CLOSED' }, way);
-    assert.deepEqual([ended.iteration, ended.state], [0, 'closed']);
-    assert.equal(codeOf(() => ended.peekStorage()), 'SOLVER_CLOSED');
+  // An abort or a close() there, or an abort no listener hears of: the operation is refused, its iteration not counted,
+  // the storage closed.
+  for (const way of ['abort', 'close', 'unheard']) {
+    // (A best response reads each decision in one traversal only, its opponent's.)
+    for (const [operation, at] of [['iterate', 2], ['exploitability', 1]]) {
+      const controller = new AbortController();
+      if (way === 'unheard') controller.signal.addEventListener = () => {};
+      const ended = await during((busy) => { if (way === 'close') void busy.close(); else controller.abort(); }, { signal: controller.signal, at });
+      await assert.rejects(ended[operation](), { code: 'SOLVER_CLOSED' }, `${way}: ${operation}`);
+      assert.deepEqual([ended.iteration, ended.state], [0, 'closed']);
+      assert.equal(codeOf(() => ended.peekStorage()), 'SOLVER_CLOSED');
+    }
   }
   // The local solve below it gives no page while it runs, and none whose memory was taken away.
   const kernelSpot = prepareKernelSpot(description);
@@ -1557,6 +1693,12 @@ test('threads 0: what is asked for while an operation runs is refused, and an ab
   const { buffer } = local.pages().sums[0];
   structuredClone(buffer, { transfer: [buffer] });
   assert.equal(codeOf(() => local.pages()), 'SOLVER_INTERNAL');
+  // Nor one when the solve is ended by the check made for it.
+  let ending = false;
+  const ended = createLocalSolver({ spot: prepareKernelSpot(description), check() { if (ending) ended.solver.breakWith(Object.assign(new Error('ended'), { code: 'SOLVER_CLOSED' })); } });
+  assert.equal(codeOf(() => ended.pages()), null);
+  ending = true;
+  assert.equal(codeOf(() => ended.pages()), 'SOLVER_CLOSED');
 });
 
 test('whatever is thrown is described without converting it: a code of the kernel stays, the rest is internal', () => {

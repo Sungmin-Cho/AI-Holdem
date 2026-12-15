@@ -103,9 +103,9 @@ test('buildTree builds exactly the trees it built before the block builder was e
   }
 });
 
-test('decisions[k] is the k-th decision object of the tree itself, in traversal order', () => {
-  for (const [label, args] of fixtures()) {
-    const tree = buildTree({ ...args, config: normalizeTreeConfig({ ...args.config }) });
+test('decisions[k] is the k-th decision object of the tree itself, in traversal order, built or expanded', () => {
+  const built = fixtures().map(([label, args]) => [label, { ...args, config: normalizeTreeConfig({ ...args.config }) }]);
+  for (const [label, tree] of built.flatMap(([name, args]) => [[`${name} built`, buildTree(args)], [`${name} expanded`, expandTemplates(buildTemplates(args))]])) {
     const seen = [];
     (function visit(node) {
       if (node.type === 'decision') seen.push(node);
@@ -205,6 +205,10 @@ test('prepareKernelSpot refuses what the lab refuses, with the same code', () =>
     ['board of the wrong length', { board: ['Ks', '9d', '4c'] }],
     // A sparse array passes map, some and Set: every index is read.
     ['a hole in the board', { board: [, '9d', '4c', '7h'] }], // eslint-disable-line no-sparse-arrays
+    ['a hole for the first range', { ranges: [, SPEC.ranges[1]] }], // eslint-disable-line no-sparse-arrays
+    ['a hole for the second range', { ranges: [SPEC.ranges[0], , ] }], // eslint-disable-line no-sparse-arrays
+    ['a line of one hole', { line: Array(1) }],
+    ['a hole in the line', { line: [{ player: 0, kind: 'check' }, , ] }], // eslint-disable-line no-sparse-arrays
     ['ranges that cannot be dealt together', { ranges: [{ AA: 1 }, { AA: 1 }], board: ['As', 'Ah', '4c', '7h'] }],
     ['a range of which the board leaves no hand', { ranges: [{ KK: 1 }, { AA: 1 }], board: ['Ks', 'Kh', 'Kd', 'Kc'] }],
     ['a line that closes the street', { line: [{ player: 0, kind: 'check' }, { player: 1, kind: 'check' }] }],
@@ -217,6 +221,8 @@ test('prepareKernelSpot refuses what the lab refuses, with the same code', () =>
     const lab = codeOf(() => prepareSpot(normalizeSpec(spec)));
     assert.ok(lab, `${label}: the lab refuses it`);
     assert.equal(codeOf(() => prepareKernelSpot(spec)), lab, label);
+    // A hole is refused where it is read, not by what trips over it later.
+    if (label.startsWith('a hole') || label.startsWith('a line of one hole')) assert.equal(codeOf(() => normalizeSpec(spec)), 'SOLVER_SPEC_INVALID', label);
   }
 });
 
@@ -278,8 +284,10 @@ test('prepareKernelSpot refuses a spot over the byte limit before it allocates t
   }
   assert.doesNotThrow(() => layoutOf(leading(turns[1], river.id), [1, 1]));
   // A template that goes by another's number: the exits that lead to it lead to nothing.
-  for (const id of [undefined, turns[0].id]) {
-    assert.equal(codeOf(() => layoutOf({ ...flopSet, templates: flopSet.templates.map((T) => (T === river ? { ...T, id } : T)) }, [1, 1])), 'SOLVER_INTERNAL', `id ${id}`);
+  for (const renamed of [river, turns[0], flopSet.templates[flopSet.root]]) {
+    for (const id of [undefined, turns[1].id, 999, -1, String(renamed.id)]) {
+      assert.equal(codeOf(() => layoutOf({ ...flopSet, templates: flopSet.templates.map((T) => (T === renamed ? { ...T, id } : T)) }, [1, 1])), 'SOLVER_INTERNAL', `${renamed.id} as ${id}`);
+    }
   }
 });
 

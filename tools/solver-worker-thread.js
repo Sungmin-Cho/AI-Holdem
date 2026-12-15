@@ -8,7 +8,7 @@
 // as those thrown here, as SOLVER_INTERNAL). The handler is exported so that tests can run it in the main thread
 // behind a fake worker.
 import { parentPort, workerData } from 'node:worker_threads';
-import { asCoded, createPart, isObject, plainTyped, textOf } from '../training/solver/kernel.js';
+import { asCoded, createPart, isObject, ownSpot, plainTyped, textOf } from '../training/solver/kernel.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { checkUtility } from '../training/solver/kernel-utility.js';
 
@@ -36,7 +36,8 @@ export function createWorkerHandler(role, post) {
   };
   const shard = {
     __proto__: null,
-    init({ spot, utility, lanes, entries }) {
+    init({ spot: given, utility, lanes, entries }) {
+      const spot = ownSpot(given);
       const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries });
       held = { part, count: entries.length };
       return { type: 'ready', body: { bytes: part.storageBytes, cells: part.storageBytes / 8, lanes: [lanesOf(part)] } };
@@ -54,7 +55,8 @@ export function createWorkerHandler(role, post) {
   };
   const whole = {
     __proto__: null,
-    init({ spot, utility, lanes }) {
+    init({ spot: given, utility, lanes }) {
+      const spot = ownSpot(given);
       held = createLocalSolver({ spot, utility: checkUtility(spot, utility), lanes });
       const { upper, shard: below } = held.parts;
       const bytes = upper.storageBytes + below.storageBytes;

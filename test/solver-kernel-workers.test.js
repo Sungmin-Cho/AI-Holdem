@@ -11,7 +11,7 @@ import { LANES, createPart } from '../training/solver/kernel.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { BASE_BYTES, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
-import { createWorkerSolver } from '../tools/solver-workers.js';
+import { WORKER_LIMITS, createWorkerSolver, defaultCreateWorker, workerOptions } from '../tools/solver-workers.js';
 import { createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { CHIP, kernelBytes, presetSpec, referenceBytes, referenceFor, spec, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
@@ -293,6 +293,11 @@ test('a start that fails ends what it started and rejects; the rejection can ret
     await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: bytes.createWorker, ...FAST }), { code: 'SOLVER_INTERNAL' }, JSON.stringify(change));
     assert.ok(bytes.created.every((worker) => worker.exited));
   }
+  // The right numbers as text.
+  for (const key of ['bytes', 'cells']) {
+    const text = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, [key]: String(message[key]) } : message) });
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: text.createWorker, ...FAST }), { code: 'SOLVER_INTERNAL' }, key);
+  }
   // A lane report with a hole (the whole worker reports two parts).
   const holed = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: [, message.lanes[1]] } : message) }); // eslint-disable-line no-sparse-arrays
   await assert.rejects(createWorkerSolver({ kernelSpot, threads: 1, createWorker: holed.createWorker, ...FAST }), { code: 'SOLVER_WORKER_FAILED' });
@@ -313,9 +318,11 @@ test('a start that fails ends what it started and rejects; the rejection can ret
   });
   assert.equal(making.created.length, 2);
   assert.ok(making.created.every((worker) => worker.exited && worker.terminateCalls >= 1));
-  // A worker ignores the lanes it was given.
-  const lanes = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: message.lanes.map((entry) => ({ ...entry, forced: null })) } : message) });
-  await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, lanes: 0, createWorker: lanes.createWorker, ...FAST }), { code: 'SOLVER_WORKER_FAILED' });
+  // A worker ignores the lanes it was given, or names them by something that only converts to them.
+  for (const [given, forced] of [[0, null], [0, '0'], [0, false], [null, 0], [null, undefined], [LANES, String(LANES)], [LANES, 0]]) {
+    const lanes = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { ...message, lanes: message.lanes.map((entry) => ({ ...entry, forced })) } : message) });
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, lanes: given, createWorker: lanes.createWorker, ...FAST }), { code: 'SOLVER_WORKER_FAILED' }, `${given} as ${forced}`);
+  }
   // Aborted while starting.
   const controller = new AbortController();
   const slow = fakeWorkers({ tamper: ({ message }) => { if (message.type === 'ready') controller.abort(); return message; } });
@@ -361,13 +368,18 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, seq: message.seq - 1 })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, protocol: 2 })) });
   // No message at all, and a function that carries an answer's fields.
-  // An answer that is a promise of its own would never be taken (and its timer is gone by then).
-  for (const change of [() => 7, (message) => Object.assign(() => {}, message), (message) => ({ ...message, then() {} })]) {
-    const act = (solver) => {
-      let timer;
-      return Promise.race([solver.iterate(), new Promise((resolve) => { timer = setTimeout(resolve, 2000); })]).finally(() => clearTimeout(timer));
-    };
-    await failing({ threads: 2, act, code: 'SOLVER_WORKER_FAILED', tamper: onEval(change) });
+  for (const change of [() => 7, (message) => Object.assign(() => {}, message)]) {
+    await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval(change) });
+  }
+  // The right number as text, wherever a number is compared: an answer's sequence number and protocol, its iteration.
+  for (const key of ['seq', 'protocol']) {
+    for (const threads of [1, 2]) {
+      await failing({ threads, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
+        tamper: ({ message }) => (message.type === 'outs' || message.type === 'done' ? { ...message, [key]: String(message[key]) } : message) });
+    }
+  }
+  for (const iteration of ['2', [2], { valueOf: () => 2 }, true, null, undefined, 2.5]) {
+    await failing({ threads: 1, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'done' ? { ...message, iteration } : message) });
   }
   // A vector whose own `length` hides its NaN from a loop over `length`.
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
@@ -460,6 +472,45 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
     assert.equal(solver.state, 'broken', `threads ${threads}`);
     await assert.rejects(solver.iterate(), (error) => error.code === 'SOLVER_WORKER_FAILED' && reason.test(error.message));
     assert.deepEqual(await solver.close(), { confirmed: true });
+  }
+});
+
+test('an answer that has a `then` is an answer: nobody waits for it, whole or in one of its fields', async () => {
+  // Nothing that came from a worker is what a promise is resolved with: it would wait for a `then` that never calls back,
+  // past every timeout. A worker cannot send a function; what stands in for one here can.
+  const within = (running) => {
+    let timer;
+    return Promise.race([running, new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('still waiting')), 5000); })]).finally(() => clearTimeout(timer));
+  };
+  const kernelSpot = prepareKernelSpot(TURN);
+  const then = () => {};
+  const asked = { iterate: ['done', 'outs'], exploitability: ['value', 'outs'], exportFinal: ['pages'] };
+  const plain = {};
+  for (const threads of [1, 2]) {
+    for (const [operation, types] of Object.entries(asked)) {
+      // On the message itself, there from the start or put there while it is read: the same answer.
+      for (const late of [null, false, true]) {
+        const add = (message) => {
+          if (late === null || (!types.includes(message.type) && message.type !== 'ready')) return message;
+          if (message.buffer) message.buffer.then = then;
+          if (!late) return { ...message, then };
+          const { type } = message;
+          return Object.defineProperty(message, 'type', { get() { message.then = then; return type; } });
+        };
+        const { createWorker } = fakeWorkers({ tamper: ({ message }) => add(message) });
+        const solver = await within(createWorkerSolver({ kernelSpot, threads, createWorker, ...FAST }));
+        const got = await within(solver[operation]());
+        const value = operation === 'exportFinal' ? kernelBytes(got).regrets.toString('hex') : got;
+        if (late === null) plain[operation] ??= value;
+        assert.ok(Object.is(value, plain[operation]), `threads ${threads}: ${operation}`);
+        assert.deepEqual(await solver.close(), { confirmed: true });
+      }
+    }
+  }
+  // In a field: what was asked for is not there.
+  const fields = [[1, 'iterate', 'done', { iteration: { then } }], [1, 'exploitability', 'value', { gap: { then } }], [2, 'iterate', 'outs', { buffer: { then } }], [1, 'exportFinal', 'pages', { sums: { then } }]];
+  for (const [threads, operation, type, change] of fields) {
+    await failing({ threads, act: (solver) => within(solver[operation]()), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === type ? { ...message, ...change } : message) });
   }
 });
 
@@ -613,6 +664,62 @@ test('an abort is seen even when an earlier listener stops the event, and no lis
   }
 });
 
+test('only the signal itself says it is aborted: an event or a member that claims so ends nothing', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  for (const threads of [0, 1, 2]) {
+    const { createWorker } = fakeWorkers();
+    const controller = new AbortController();
+    Object.defineProperty(controller.signal, 'aborted', { value: true, configurable: true });
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker, signal: controller.signal, ...FAST });
+    await new Promise((resolve) => { setImmediate(resolve); });
+    assert.equal(await solver.iterate(), 1);
+    assert.equal(solver.state, 'ready');
+    controller.abort();
+    await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
+    assert.deepEqual([solver.iteration, await solver.close()], [1, { confirmed: true }]);
+    const other = new AbortController();
+    const heard = await createWorkerSolver({ kernelSpot, threads, createWorker, signal: other.signal, ...FAST });
+    other.signal.dispatchEvent(new Event('abort'));
+    assert.equal(await heard.iterate(), 1, 'an event that is no abort');
+    assert.deepEqual(await heard.close(), { confirmed: true });
+  }
+});
+
+test('a signal that cannot be listened to, or not be left, takes nothing from the end of a solve', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const throwing = () => { throw new Error('unlisten failed'); };
+  for (const threads of [0, 1, 2]) {
+    // It cannot be listened to: refused before any worker starts.
+    const deaf = new AbortController();
+    deaf.signal.addEventListener = throwing;
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: () => assert.fail('a worker was made'), signal: deaf.signal, ...FAST }), { code: 'SOLVER_SPEC_INVALID', message: 'signal' });
+    for (const end of ['close', 'exportFinal', 'abort', 'worker', 'request']) {
+      if (threads === 0 && (end === 'worker' || end === 'request')) continue;
+      const controller = new AbortController();
+      const fakes = fakeWorkers({ tamper: ({ message }) => (end === 'request' && message.type !== 'ready' ? null : message) });
+      const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
+      controller.signal.removeEventListener = throwing;
+      const label = `threads ${threads}: ${end}`;
+      let code = 'SOLVER_CLOSED';
+      if (end === 'close') assert.deepEqual(await solver.close(), { confirmed: true }, label);
+      else if (end === 'exportFinal') assert.equal((await solver.exportFinal()).sums.length > 0, true, label);
+      else if (end === 'abort') controller.abort();
+      else if (end === 'worker') { fakes.created[0].exit(1); code = 'SOLVER_WORKER_FAILED'; } else {
+        // A request is out: it is refused as ever, not left waiting.
+        const running = assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' }, label);
+        assert.deepEqual(await solver.close(), { confirmed: true }, label);
+        await running;
+      }
+      for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code }, label);
+      // The listener is still there, and an abort it hears of now ends nothing again.
+      const { state } = solver;
+      controller.abort();
+      assert.deepEqual([solver.state, await solver.close()], [state, { confirmed: true }], label);
+      assert.ok(fakes.created.every((worker) => worker.exited), label);
+    }
+  }
+});
+
 test('a solve whose signal is aborted does nothing more, whether or not its own listener has run', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const OPERATIONS = ['iterate', 'exploitability', 'exportFinal'];
@@ -734,6 +841,32 @@ test('an abort that lands as the start completes is a refusal or a closed solver
   }
 });
 
+test('the limits a solve runs under when none are given: two minutes an answer, five seconds an end, a worker heap of 512 MB', async (t) => {
+  assert.deepEqual(WORKER_LIMITS, { roundTripMs: 120_000, terminateMs: 5_000, maxOldGenerationSizeMb: 512 });
+  assert.ok(Object.isFrozen(WORKER_LIMITS));
+  for (const role of ['whole', 'shard']) assert.deepEqual(workerOptions(role), { execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 512 }, workerData: { role } });
+  // The worker made by default has that heap.
+  const worker = defaultCreateWorker('whole');
+  try {
+    await new Promise((resolve, reject) => { worker.once('online', resolve); worker.once('error', reject); });
+    assert.equal(worker.resourceLimits.maxOldGenerationSizeMb, 512);
+  } finally { await worker.terminate(); }
+  // Every delay asked of a timer, by the solver alone.
+  const kernelSpot = prepareKernelSpot(TURN);
+  const { setTimeout: real } = globalThis;
+  const delays = (until) => {
+    const seen = [];
+    t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { seen.push(ms); return real(run, ms, ...rest); });
+    return until().finally(() => t.mock.restoreAll()).then(() => seen);
+  };
+  for (const threads of [1, 2]) {
+    let solver = null;
+    const { createWorker } = fakeWorkers();
+    assert.deepEqual(new Set(await delays(async () => { solver = await createWorkerSolver({ kernelSpot, threads, createWorker }); await solver.iterate(); })), new Set([120_000]));
+    assert.deepEqual(await delays(() => solver.close()), [5_000]);
+  }
+});
+
 test('no timer outlives a solve, however it ended', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const timers = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
@@ -813,6 +946,23 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
       assert.equal(other({ type: 'close' }), null);
       for (const message of [init[role], work[role], { type: 'export' }]) refused(other(message), /out of turn/);
     }
+  }
+  // What an init carries is checked by either role: a utility that is none, or is another spot's, starts nothing, and the
+  // spot is read once, before the utility is compared with it.
+  const chips = chipUtility(prepareKernelSpot({ ...TURN, pot: 7 }));
+  for (const role of ['shard', 'whole']) {
+    for (const wrong of [undefined, null, {}, { ...utility, bound: utility.bound + 1 }, { ...utility, tables: utility.tables.slice(1) }, chips]) {
+      const say = talk(role);
+      const answer = say({ ...init[role], utility: wrong });
+      assert.deepEqual([answer.type, answer.code], ['error', 'SOLVER_SPEC_INVALID'], `${role}: ${wrong && Object.keys(wrong)}`);
+      assert.equal(say(work[role]).code, 'SOLVER_INTERNAL', 'nothing was started');
+    }
+    const without = talk(role)({ ...init[role], spot: undefined });
+    assert.deepEqual([without.type, without.code], ['error', 'SOLVER_SPEC_INVALID']);
+    let reads = 0;
+    const turning = Object.defineProperty({ ...kernelSpot }, 'pot', { get() { reads += 1; return kernelSpot.pot + reads - 1; } });
+    assert.equal(talk(role)({ ...init[role], spot: turning }).type, 'ready');
+    assert.equal(reads, 1, role);
   }
   for (const role of ['other', undefined]) assert.throws(() => createWorkerHandler(role, () => {}), { code: 'SOLVER_INTERNAL', message: 'worker role' });
   // No message at all is answered too.

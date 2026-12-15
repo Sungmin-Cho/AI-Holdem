@@ -222,6 +222,7 @@ export function expandTemplates(set) {
  */
 export function layoutOf(set, counts) {
   const { templates } = set;
+  if (templates.some((template, t) => template.id !== t)) throw coded('SOLVER_INTERNAL', 'a template is not at its own number');
   const out = new Array(templates.length);
   const order = templates.map((template) => template.id).sort((a, b) => templates[b].street - templates[a].street || a - b);
   for (const id of order) {
@@ -288,9 +289,9 @@ export function prepareKernelSpot(spec, { maxBytes = KERNEL_LIMITS.maxBytes, max
  * The decision nodes of `tree` (a JS tree of the same spot, as buildTree builds it) by kernel ordinal: nodes[k] is
  * the node the k-th decision instance stands for. The two are walked together by address (every (exit, card) step),
  * so a node is never matched by its place in a traversal (the kernel numbers a block's decisions before the blocks
- * below it; buildTree numbers them depth first). Every node is compared on the way: its kind, player, street,
- * actions and amounts, a chance node's cards; and the tree's own list of decisions must be the ones met, in that order.
- * Any difference is SOLVER_INTERNAL.
+ * below it; buildTree numbers them depth first). Every field buildTree gives a node is compared on the way (the solver
+ * that shares the storage answers from them: what is in the pot and who has put in what is part of every value it
+ * reports), and the tree's own list of decisions must be the ones met, in that order. Any difference is SOLVER_INTERNAL.
  */
 export function bindTree(spot, tree) {
   const { templateSet: set, layout } = spot;
@@ -336,7 +337,9 @@ export function bindTree(spot, tree) {
     for (let a = 0; a < count; a += 1) {
       if (js.actions[a]?.kind !== meta.actions[a].kind || js.actions[a]?.to !== meta.actions[a].to) fail();
     }
-    if (decisions[met] !== js) fail();
+    if (js.pot !== meta.pot || js.toCall !== meta.toCall || js.base !== meta.base || !Array.isArray(js.commit) || js.commit.length !== 2
+      || js.commit[0] !== meta.commit[0] || js.commit[1] !== meta.commit[1]) fail();
+    if (decisions[met] !== js || js.id !== met) fail();
     met += 1;
     nodes[ord + T.decisionIndex[node]] = js;
     for (let a = 0; a < count; a += 1) walk(t, T.kids[T.childStart[node] + a], js.children[a], ord, dealt);

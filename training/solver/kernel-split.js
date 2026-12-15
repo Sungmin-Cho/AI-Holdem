@@ -122,7 +122,9 @@ async function runAsync(steps, transport, stop) {
  * traversals at once would write each other's reach and sums). A traversal that fails leaves the solver broken: the
  * iteration is not counted and every later call is refused with the failure's code (fail-closed: half an iteration
  * is never read as a whole one). `intact`, if given, is called before every operation and again before its result is
- * taken, and breaks it by throwing (storage whose memory was taken away, between operations or during one).
+ * taken, and breaks it by throwing (storage whose memory was taken away, between operations or during one) or through
+ * breakWith (a solve cancelled meanwhile). Whether the solver is broken is asked last: from there to the result being
+ * taken nothing else runs. `plan`, `upper` and `transport` are its caller's own, who hands none of them out.
  */
 export function createSplitSolver({ spot, plan, upper, transport, utility, intact = null }) {
   const { hands } = ownSpot(spot);
@@ -209,16 +211,16 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
       try {
         let result;
         // Checked once more just before the result is taken, as below.
-        try { intact?.(); result = runSync(steps, transport, stop); stop(); intact?.(); } catch (error) { fail(error); }
+        try { intact?.(); stop(); result = runSync(steps, transport, stop); intact?.(); stop(); } catch (error) { fail(error); }
         return done(result);
       } finally { running = false; }
     }
     // An asynchronous solve answers with a promise, a refusal too.
     if (refused) return Promise.reject(refused);
     running = true;
-    const solve = async () => { intact?.(); return runAsync(steps, transport, stop); };
+    const solve = async () => { intact?.(); stop(); return runAsync(steps, transport, stop); };
     // Checked once more just before the result is taken: nothing is committed by a broken solver.
-    return solve().then((result) => { stop(); intact?.(); return done(result); }).catch(fail).finally(() => { running = false; });
+    return solve().then((result) => { intact?.(); stop(); return done(result); }).catch(fail).finally(() => { running = false; });
   }
 
   return {
@@ -266,9 +268,11 @@ export function canonicalPageCells(plan) {
 
 /**
  * A solve in this thread (threads: 0): the upper part, a shard of every entry, the split order. `binding` (shared
- * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages.
+ * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages. `check`, if
+ * given, is called wherever the storage is checked (before an operation, before its result is taken, before the pages
+ * are given out) and may end the solve through solver.breakWith.
  */
-export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null }) {
+export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null, check = null }) {
   const spot = ownSpot(given);
   const internal = checkUtility(spot, utility ?? chipUtility(spot));
   const plan = planSplit(spot, { threads: 0 });
@@ -280,6 +284,7 @@ export function createLocalSolver({ spot: given, utility = null, lanes = null, b
   const cells = canonicalPageCells(plan);
   const held = binding ? null : own();
   const intact = () => {
+    check?.();
     if (binding) { assertBinding(binding); return; }
     for (const pages of [held.regrets, held.sums]) {
       pages.forEach((page, k) => { if (plainTyped(page, 'Float32Array')?.length !== cells[k]) throw coded('SOLVER_INTERNAL', 'storage whose memory was taken away'); });
@@ -293,7 +298,8 @@ export function createLocalSolver({ spot: given, utility = null, lanes = null, b
   const parts = Object.freeze({ upper: describe(upper), shard: describe(transport.shard) });
   return {
     solver,
-    plan,
+    /** The plan of the solve (planSplit), another copy of it: the solve finds its storage by its own. */
+    plan: planSplit(spot, { threads: 0 }),
     parts,
     /**
      * Canonical pages (the arrays themselves), or null with shared storage. Refused while an operation runs and, with
@@ -301,9 +307,10 @@ export function createLocalSolver({ spot: given, utility = null, lanes = null, b
      * taken away from it.
      */
     pages() {
-      const { refusal } = solver;
-      if (refusal) throw refusal;
+      const refused = () => { const { refusal } = solver; if (refusal) throw refusal; };
+      refused();
       intact();
+      refused();
       return binding ? null : own();
     },
     lanes: parts.shard.lanes,
