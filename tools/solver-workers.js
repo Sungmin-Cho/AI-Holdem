@@ -240,7 +240,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     });
   }
 
-  function spawn(role, index) {
+  function startWorker(role, index) {
     let worker;
     try { worker = createWorker(role); } catch (error) { throw coded('SOLVER_WORKER_FAILED', `could not start a worker: ${error?.message ?? error}`); }
     const record = { role, index, worker, pending: null, exited: false };
@@ -271,7 +271,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       lanesSeen.push(lanesOf(upper, 'upper'));
     }
     const roles = shards ? plan.entries.map(() => 'shard') : ['whole'];
-    roles.forEach((role, index) => spawn(role, index));
+    roles.forEach((role, index) => startWorker(role, index));
     const shared = spotForWorker(spot);
     const answers = await Promise.all(records.map((record, h) => request(record, 'init', 'ready',
       shards ? { spot: shared, utility: internal, entries: plan.entries[h], lanes } : { spot: shared, utility: internal, lanes })));
