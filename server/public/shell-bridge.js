@@ -34,6 +34,7 @@ export function sanitizeContext(data) {
     handLimit: int(data.handLimit, 1),
     level: int(data.level, 1),
     blinds,
+    ante: int(data.ante, 1),
     levelLeft: int(data.levelLeft, 0),
     levelSecondsLeft: int(data.levelSecondsLeft, 0),
     sessionNet: Number.isSafeInteger(data.sessionNet) ? data.sessionNet : null,

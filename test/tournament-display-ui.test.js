@@ -1,0 +1,439 @@
+// Issue 406 (part B): the lobby's ante and payout controls, and what the table, the final
+// screen and the replays say about a tournament's ante, places and prizes.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { normalizeSetup } from '../shared/game-setup.js';
+import { createGame, legalFor, applyAction, startHand } from '../engine/hand.js';
+import { viewFor } from '../engine/views.js';
+import { replayRecord } from '../shared/hand-replay.js';
+import { placementsOf } from '../shared/tournament-equity.js';
+import { hudFromState } from '../tools/host-insights.js';
+import { formatAmount, formatSignedAmount } from '../server/public/chip-format.js';
+import { payoutText, rankLabel, shareText } from '../server/public/final-summary.js';
+import { paintFinalPanel } from '../server/public/final-panel.js';
+import { formatReplay } from '../server/public/replay-format.js';
+import { buildReplaySteps } from '../server/public/replay-model.js';
+import { anteOf, createProjector } from '../server/public/replay-perspective.js';
+import { mountReplayPlayer } from '../server/public/replay-player.js';
+import { participantSummary, seatPresentation, viewerId, isSpectating } from '../server/public/seat-format.js';
+import { createMiniDocument } from './helpers/mini-dom.js';
+
+const source = fs.readFileSync(new URL('../server/public/lobby.js', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../server/public/lobby.html', import.meta.url), 'utf8');
+const between = (from, to) => {
+  const start = source.indexOf(from);
+  const end = source.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `lobby.js has ${from} … ${to}`);
+  return source.slice(start, end);
+};
+
+// Every named control of the setup form, read from lobby.html itself: its default value is the
+// selected (or first) option, or the value attribute.
+function controls() {
+  const form = html.slice(html.indexOf('<form id="setup-form"'), html.indexOf('</form>'));
+  const fields = {};
+  for (const [tag, kind] of form.matchAll(/<(input|select)\b[^>]*>/g)) {
+    const attr = (name) => new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1];
+    const name = attr('name');
+    if (!name || name === 'mode') continue;
+    if (kind === 'input') { fields[name] = { name, type: attr('type') ?? 'text', value: attr('value') ?? 'on', checked: / checked\b/.test(tag) }; continue; }
+    const at = form.indexOf(tag);
+    const options = [...form.slice(at, form.indexOf('</select>', at)).matchAll(/<option([^>]*)>([^<]*)/g)]
+      .map(([, attrs, text]) => ({ value: /value="([^"]*)"/.exec(attrs)?.[1] ?? text.trim(), text: text.trim(), selected: / selected\b/.test(attrs) }));
+    fields[name] = { name, type: 'select-one', options, value: (options.find((option) => option.selected) ?? options[0]).value, checked: false };
+  }
+  return fields;
+}
+function lobby({ room = null, over = {}, mode = 'tournament' } = {}) {
+  const fields = controls();
+  for (const [name, value] of Object.entries(over)) { assert.ok(fields[name], name); fields[name].value = String(value); }
+  const nodes = new Map();
+  const $ = (id) => {
+    if (id === 'ai-count') return fields.aiCount;
+    if (!nodes.has(id)) nodes.set(id, { id, hidden: false, disabled: false, textContent: '', value: id === 'total-seats' ? '6' : '', dataset: {}, setAttribute() {} });
+    return nodes.get(id);
+  };
+  const radio = { value: mode };
+  const form = { elements: { ...fields, mode: [], namedItem: (name) => fields[name] ?? null } };
+  class FormData {
+    get(name) { return name === 'mode' ? radio.value : !fields[name] ? null : fields[name].type === 'checkbox' ? (fields[name].checked ? 'on' : null) : fields[name].value; }
+    has(name) { return this.get(name) !== null; }
+  }
+  const context = { $, form, FormData, snapshot: { state: 'lobby', room }, normalizeSetup, formatAmount, validationShown: false, commands: [], errors: [],
+    OPPONENT_HELP: {}, PACE_LABELS: { normal: '보통' }, paintSeatDots() {}, markFieldError(error) { return error ? context.fieldInputs(error.field)[0] : null; },
+    showError(error) { context.errors.push(error.field); }, confirm(run) { run(); }, command(kind, setup) { context.commands.push(setup); } };
+  vm.createContext(context);
+  vm.runInContext(source.match(/^const roomIsLive = .*$/m)[0].replace('const roomIsLive', 'var roomIsLive'), context);
+  vm.runInContext(between('form.onchange = () => {', 'const OPPONENT_HELP'), context);
+  vm.runInContext(between('function setupFromForm()', '/** Shows the failing field inline').replace('const FIELD_ERRORS', 'var FIELD_ERRORS'), context);
+  vm.runInContext(between('form.onsubmit = (e) => {', '$("review").onclick'), context);
+  for (const field of Object.values(fields)) Object.assign(field, { setAttribute() {}, closest: () => null, focus() { context.focused = field.name; } });
+  const submit = () => { context.commands.length = 0; context.errors.length = 0; context.focused = null; form.onsubmit({ preventDefault() {} }); return context.commands[0] ?? null; };
+  return { context, $, fields, form, radio, submit };
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test('U1: a lobby tournament asks for no ante and winner-take-all by default, with the setup it always sent', () => {
+  const page = lobby();
+  assert.deepEqual([page.fields.ante.value, page.fields.payouts.value, page.fields.anteBbPercent.value], ['off', 'winner-take-all', '100']);
+  const setup = page.submit();
+  for (const key of ['ante', 'anteBbPercent', 'payouts']) assert.equal(Object.hasOwn(setup, key), false, key);
+  page.form.onchange();
+  assert.deepEqual(['ante-percent-field', 'payout-shares-field', 'tournament-rules-help'].map((id) => page.$(id).hidden), [true, true, false]);
+  assert.doesNotMatch(page.$('setup-summary').textContent, /앤티|상금/);
+  // A cash game never sends them, whatever the hidden controls hold.
+  const cash = lobby({ mode: 'cash-training', over: { ante: 'bb', payouts: 'custom', payoutShares: 'x' } });
+  const sent = cash.submit();
+  for (const key of ['ante', 'anteBbPercent', 'payouts']) assert.equal(Object.hasOwn(sent, key), false, key);
+  cash.form.onchange();
+  assert.equal(cash.$('tournament-rules-help').hidden, true);
+});
+
+test('U2: the chosen ante and payouts are the ones the start command carries and the summary names', () => {
+  const page = lobby({ over: { ante: 'bb', anteBbPercent: 50, payouts: 'sng-50-30-20' } });
+  const setup = plain(page.submit());
+  assert.deepEqual([setup.ante, setup.anteBbPercent, setup.payouts], ['bb', 50, 'sng-50-30-20']);
+  page.form.onchange();
+  assert.deepEqual(['ante-percent-field', 'payout-shares-field'].map((id) => page.$(id).hidden), [false, true]);
+  for (const id of ['setup-summary', 'details-value']) assert.match(page.$(id).textContent, / · BB 앤티 50% · 상금 50 \/ 30 \/ 20%/, id);
+  // The whole big blind is the ante's usual size: it is not repeated.
+  page.fields.anteBbPercent.value = '100';
+  page.form.onchange();
+  assert.match(page.$('setup-summary').textContent, / · BB 앤티 · 상금/);
+  // A custom list in percent: parts of 10000, two decimals at most.
+  page.fields.payouts.value = 'custom';
+  for (const [text, shares] of [['50, 30, 20', [5000, 3000, 2000]], ['33.34 33.33 33.33', [3334, 3333, 3333]], ['65%/35%', [6500, 3500]], ['100', [10000]]]) {
+    page.fields.payoutShares.value = text;
+    assert.deepEqual(plain(page.submit()).payouts, shares, text);
+  }
+  page.form.onchange();
+  assert.equal(page.$('payout-shares-field').hidden, false);
+  page.fields.payoutShares.value = '65, 35';
+  page.form.onchange();
+  assert.match(page.$('setup-summary').textContent, / · 상금 65 \/ 35%$/);
+});
+
+test('U3: a structure the game would refuse is refused in the form, at the field that holds it', () => {
+  const page = lobby({ over: { payouts: 'custom' } });
+  for (const text of ['', '50, 30', '20, 30, 50', '50, 30, 20.001', '50, 50, 0', 'fifty', '-50, 150', '101, -1', '20,20,20,20,10,5,5']) {
+    page.fields.payoutShares.value = text;
+    assert.equal(page.submit(), null, text);
+    assert.deepEqual([plain(page.context.errors), page.context.focused], [['payouts'], 'payoutShares'], text);
+  }
+  page.form.onchange();
+  assert.match(page.$('setup-summary').textContent, /^설정 확인 필요 · 상금 구조를 확인하세요/);
+  // A preset that needs more seats than the game has.
+  page.fields.payouts.value = 'mtt-ft-9';
+  assert.equal(page.submit(), null);
+  assert.equal(page.context.focused, 'payouts');
+  page.fields.aiCount.value = '8';
+  assert.equal(page.submit().payouts, 'mtt-ft-9');
+  for (const percent of ['9', '101', '50.5', '']) {
+    const ante = lobby({ over: { ante: 'bb', anteBbPercent: percent } });
+    assert.equal(ante.submit(), null, percent);
+    assert.equal(ante.context.focused, 'anteBbPercent', percent);
+  }
+  const blinds = lobby({ over: { ante: 'bb', blinds: '40/50' } });
+  assert.equal(blinds.submit(), null);
+  assert.equal(blinds.context.focused, 'blinds');
+});
+
+test('U4: while a room is open the payouts are checked against the room\'s seats, not the form\'s', () => {
+  // A new host tab on an open nine-seat room: its form still says six.
+  const nine = lobby({ room: { status: 'open', totalSeats: 9 }, over: { payouts: 'mtt-ft-9' } });
+  assert.equal(nine.$('total-seats').value, '6');
+  const setup = nine.submit();
+  assert.deepEqual([setup.payouts, setup.totalSeats], ['mtt-ft-9', 9]);
+  nine.form.onchange();
+  assert.match(nine.$('setup-summary').textContent, /총 9명 .* · 상금 파이널 테이블 9자리/);
+  assert.equal(nine.$('seats').textContent, '호스트 포함 총 9명 · 빈 자리는 AI');
+  const two = lobby({ room: { status: 'open', totalSeats: 2 }, over: { payouts: 'sng-50-30-20' } });
+  assert.equal(two.submit(), null);
+  assert.deepEqual(plain(two.context.errors), ['payouts']);
+  // A closed room seats nobody: the AI count decides again.
+  const closed = lobby({ room: { status: 'closed', totalSeats: 9 }, over: { payouts: 'mtt-ft-9' } });
+  assert.equal(closed.submit(), null);
+});
+
+// ---- the table, the final screens and the replays ----
+
+const app = fs.readFileSync(new URL('../server/public/app.js', import.meta.url), 'utf8');
+const join = fs.readFileSync(new URL('../server/public/join.js', import.meta.url), 'utf8');
+const cut = (text, from, to) => {
+  const start = text.indexOf(from);
+  const end = text.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `${from} … ${to}`);
+  return text.slice(start, end);
+};
+const FULL_DECK = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A'].flatMap((rank) => ['c', 'd', 'h', 's'].map((suit) => rank + suit));
+
+// The host, p1 and p2 with 500, 300 and 200 chips at 25/50 with a 50-chip ante, paying
+// 50/30/20: p2 is all in against the host and out, p1 folded.
+function bustedGame({ payouts = 'sng-50-30-20' } = {}) {
+  const state = createGame({ aiCount: 2, startStack: 1000, levelEvery: 50, payouts, ante: { format: 'bb', bbPercent: 100 } });
+  const stacks = { user: 500, p1: 300, p2: 200 };
+  for (const seat of state.seats) { seat.stack = stacks[seat.playerId]; seat.name = { user: '호스트', p1: '철수', p2: '영희' }[seat.playerId]; }
+  const order = Object.keys(startHand(state).state.hand.startStacks);
+  const pairs = { user: ['As', 'Ah'], p1: ['7h', '2c'], p2: ['Ks', 'Kd'] };
+  const front = [...order.map((id) => pairs[id][0]), ...order.map((id) => pairs[id][1]), '3d', '8s', '9c', 'Jd', '4h'];
+  let next = startHand(state, { deck: [...front, ...FULL_DECK.filter((card) => !front.includes(card))] }).state;
+  const opening = next;
+  while (!legalFor(next).handOver) {
+    const legal = legalFor(next);
+    const act = legal.toAct === 'p1' ? ['fold'] : legal.canRaise && legal.toAct === 'p2' ? ['raise', legal.maxRaiseTo] : [legal.canCheck ? 'check' : 'call'];
+    next = applyAction(next, legal.toAct, ...act).state;
+  }
+  return { opening, state: next };
+}
+// The mini DOM with the table accessors the painters use.
+function page() {
+  const doc = createMiniDocument();
+  const create = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = create(tag);
+    if (tag === 'table') {
+      Object.defineProperty(node, 'tHead', { get: () => node.querySelector('thead') });
+      Object.defineProperty(node, 'tBodies', { get: () => [node.querySelector('tbody')] });
+    }
+    if (tag === 'tr') Object.defineProperty(node, 'firstChild', { get: () => node.children[0] });
+    return node;
+  };
+  return doc;
+}
+const cells = (table) => [...table.querySelectorAll('tr')].map((row) => row.children.map((cell) => cell.textContent));
+
+function tableScreen({ hud = 'on', participantMode = false } = {}) {
+  const doc = page();
+  const nodes = new Map();
+  const $ = (id) => { if (!nodes.has(id)) nodes.set(id, doc.createElement('div')); return nodes.get(id); };
+  const context = { $, document: doc, AbortSignal, Date, JSON, ui: { view: null, log: [], handReplays: {} }, participantMode, appGameId: 'game', displayUnit: 'chips',
+    setting: hud, currentDisplaySettings: () => ({ hud: context.setting }), requests: [], answers: {}, openReplayHandNo: null, painted: [],
+    appFetch: async (endpoint) => { context.requests.push(endpoint); const body = context.answers[endpoint]; return { ok: body !== undefined, json: async () => body }; },
+    paintReview() { context.painted.push('review'); }, paintReplay() { context.painted.push('replay'); }, paintSeatDetails() {},
+    hudLine: () => '통계 줄', formatAmount, formatSignedAmount, payoutText, rankLabel, shareText, participantSummary, seatPresentation, viewerId, isSpectating,
+    handsUntilLevel: () => 3, levelSecondsOf: () => null, shellConn: 'on', shellRetries: 0, playerName: (id) => id, ACTION: {}, formatReplay };
+  vm.createContext(context);
+  vm.runInContext(cut(app, 'function el(tag, className, text) {', 'function svgUse('), context);
+  vm.runInContext(cut(app, 'function formatChip(n) {', 'function formatCard(code)'), context);
+  vm.runInContext(cut(app, 'function shellContext(view) {', 'function showBootError('), context);
+  vm.runInContext(cut(app, 'let hud=null,hudKey=null', 'let coachToastTimer=null;'), context);
+  vm.runInContext(cut(app, 'const hudRow=', 'function paintSeatDetails() {'), context);
+  vm.runInContext(cut(app, 'function logNode(item, verb, bb) {', '\nfunction '), context);
+  const run = (code) => vm.runInContext(code, context);
+  return { context, $, doc, run,
+    async load(view) { context.ui.view = view; await run('loadInsights(ui.view)'); },
+    paint(view) { context.ui.view = view; run('paintParticipants(ui.view)'); return $('participants-list').querySelector('table'); } };
+}
+
+test('D1: the host\'s participants table names each seat\'s chips and prize equity, and a busted seat\'s place and prize', async () => {
+  const { opening, state } = bustedGame();
+  const screen = tableScreen({ hud: 'off' });
+  const view = viewFor(opening, 'user');
+  // Nothing about prizes before the host's HUD answered.
+  assert.deepEqual(cells(screen.paint(view))[0], ['이름', '상태', '스택']);
+  screen.context.answers = { hud: JSON.parse(JSON.stringify(hudFromState(opening))), report: { checks: [], hands: 0 } };
+  await screen.load(view);
+  assert.deepEqual(screen.context.requests, ['hud', 'report'], 'hiding the statistics does not hide a tournament\'s prizes');
+  const before = screen.$('participants-list').querySelector('table');
+  assert.deepEqual(cells(before)[0], ['이름', '상태', '스택', '상금']);
+  assert.match(before.querySelector('caption').textContent, / · 상금 50% \/ 30% \/ 20% · 지분은 핸드 시작 스택 기준 ICM 추정$/);
+  const row = (table, name) => cells(table).find((line) => line[0] === name).at(-1);
+  // 500, 300 and 200 of 1,000 chips for 50/30/20 (Malmuth-Harville).
+  assert.deepEqual(['나', '철수', '영희'].map((name) => row(before, name)), ['칩 50% · 지분 38.4%', '칩 30% · 지분 32.8%', '칩 20% · 지분 28.9%']);
+
+  // The hand over: the busted seat has its place and prize, the two others play for 50 and 30.
+  screen.context.answers.hud = JSON.parse(JSON.stringify(hudFromState(state)));
+  const after = viewFor(state, 'user');
+  await screen.load(after);
+  const settled = screen.paint(after);
+  assert.equal(row(settled, '영희'), '3위 · 20%');
+  const left = Object.fromEntries(state.seats.filter((seat) => !seat.out).map((seat) => [seat.playerId, seat.stack]));
+  for (const [name, id] of [['나', 'user'], ['철수', 'p1']]) {
+    const share = left[id] / 1000;
+    assert.equal(row(settled, name), `칩 ${shareText(share * 10000, 1)} · 지분 ${shareText(3000 + 2000 * share, 1)}`);
+  }
+  assert.match(settled.querySelector('caption').textContent, /지분은 현재 스택 기준 ICM 추정$/);
+
+  // With the statistics on both columns are there.
+  screen.context.setting = 'on';
+  assert.deepEqual(cells(screen.paint(after))[0], ['이름', '상태', '스택', '상금', '통계']);
+});
+
+test('D2: prizes are asked for and shown only on the host\'s table of a tournament', async () => {
+  const { state } = bustedGame();
+  const view = viewFor(state, 'user');
+  const hud = JSON.parse(JSON.stringify(hudFromState(state)));
+  // A participant's table asks no host route, and shows nothing even if it somehow held one.
+  const guest = tableScreen({ participantMode: true });
+  guest.context.answers = { hud, report: { checks: [] } };
+  await guest.load(view);
+  assert.deepEqual(guest.context.requests, []);
+  guest.context.forced = hud;
+  guest.run('hud=forced');
+  assert.deepEqual(cells(guest.paint(view))[0], ['이름', '상태', '스택']);
+  // A cash game with the statistics off asks for the report alone, as before.
+  const cash = tableScreen({ hud: 'off' });
+  cash.context.answers = { report: { checks: [] } };
+  await cash.load({ ...view, mode: 'cash-training' });
+  assert.deepEqual(cash.context.requests, ['report']);
+  // A tournament from before placements: the HUD names no prizes, so the table is the old one.
+  const old = tableScreen();
+  const { tournament, ...plainHud } = hud;
+  assert.ok(tournament);
+  old.context.answers = { hud: plainHud, report: { checks: [] } };
+  await old.load(view);
+  assert.deepEqual(cells(old.paint(view))[0], ['이름', '상태', '스택', '통계']);
+  assert.equal(old.$('participants-list').querySelector('caption').textContent, participantSummary(view));
+  // Placements that do not add up: the structure, no place and no equity.
+  const torn = tableScreen({ hud: 'off' });
+  const broken = structuredClone(state);
+  broken.placements = [];
+  torn.context.answers = { hud: JSON.parse(JSON.stringify(hudFromState(broken))), report: { checks: [] } };
+  await torn.load(view);
+  const table = torn.paint(view);
+  assert.match(table.querySelector('caption').textContent, / · 상금 50% \/ 30% \/ 20% · 탈락 순위 기록 없음( ·|$)/);
+  assert.equal(cells(table).find((line) => line[0] === '영희').at(-1), '—');
+  // Insights that arrive refresh the final screen and an open replay, but open none.
+  assert.equal(torn.context.painted.includes('replay'), false);
+  torn.context.openReplayHandNo = 1;
+  torn.run('insightLoaded=null');
+  await torn.load(view);
+  assert.equal(torn.context.painted.at(-1), 'replay');
+});
+
+test('D3: the blinds line, the shell header and the log name the ante, and nothing in a game without one', () => {
+  const { opening } = bustedGame();
+  const screen = tableScreen();
+  const view = viewFor(opening, 'user');
+  assert.equal(view.ante, 50);
+  screen.context.next = view;
+  assert.equal(screen.run('shellContext(next)').ante, 50);
+  const { ante, ...without } = view;
+  screen.context.next = without;
+  assert.equal(screen.run('shellContext(next)').ante, null);
+  const blinds = cut(app, "$('blinds').textContent", ';\n');
+  const line = (value) => { screen.context.view = value; screen.run(blinds); return screen.$('blinds').textContent; };
+  assert.equal(line(view), '25 / 50 칩 · 앤티 50 · 1 BB = 50 칩');
+  assert.equal(line(without), '25 / 50 칩 · 1 BB = 50 칩');
+  const posted = (item) => { screen.context.item = { type: 'blinds_posted', sb: 500, bb: 1000, ...item }; return screen.run('logNode(item)').textContent; };
+  assert.equal(posted({ antes: [{ playerId: 'p2', amount: 1000 }] }), '블라인드 게시500/1,000 · 앤티 1,000');
+  assert.equal(posted({}), '블라인드 게시500/1,000');
+});
+
+function finalPanel(options) {
+  const doc = page();
+  const container = doc.createElement('div');
+  const saved = globalThis.document;
+  globalThis.document = doc;
+  try { paintFinalPanel(container, options); } finally { globalThis.document = saved; }
+  return { table: container.querySelector('.final-ranking'), note: container.querySelector('.final-payouts')?.textContent ?? null, container };
+}
+
+test('D4: the final ranking shows the places taken and what they pay, and the equity left only to the host', () => {
+  const { state } = bustedGame();
+  const players = state.seats.map((seat) => ({ playerId: seat.playerId, name: seat.name, finalStack: seat.stack, out: seat.out }));
+  const summary = { schemaVersion: 1, handCount: 1, startStack: 1000, complete: true, players, hands: [], tournament: placementsOf(state) };
+  const view = { seats: [] };
+  // Stopped early, two still in play: no place yet. Their equity is the host's HUD's.
+  const open = finalPanel({ summary, view });
+  const lines = cells(open.table);
+  assert.equal(lines[0].at(-1), '상금');
+  const column = (rows, name) => rows.find((line) => line[1] === name);
+  assert.deepEqual(['호스트', '철수'].map((name) => [column(lines, name)[0], column(lines, name).at(-1)]), [['미확정', '—'], ['미확정', '—']]);
+  assert.deepEqual([column(lines, '영희')[0], column(lines, '영희').at(-1)], ['3', '20%']);
+  assert.equal(open.note, '상금 구조 50% / 30% / 20%');
+  const standings = JSON.parse(JSON.stringify(hudFromState(state).tournament));
+  const host = finalPanel({ summary, view, standings });
+  const equity = (id) => `지분 ${shareText(standings.seats.find((seat) => seat.playerId === id).equity, 1)}`;
+  assert.deepEqual(['호스트', '철수', '영희'].map((name) => column(cells(host.table), name).at(-1)), [equity('user'), equity('p1'), '20%']);
+  assert.equal(host.note, '상금 구조 50% / 30% / 20% · 지분은 남은 칩으로 계산한 ICM 추정입니다');
+
+  // Two out in the same hand with the same chips share a place, and its prizes.
+  const shared = { ...summary, tournament: { ...summary.tournament, placements: [
+    { playerId: 'p1', place: 2, placeTo: 3, prize: 2500 }, { playerId: 'p2', place: 2, placeTo: 3, prize: 2500 }, { playerId: 'user', place: 1, placeTo: 1, prize: 5000 }] } };
+  const done = finalPanel({ summary: shared, view, standings });
+  assert.deepEqual(cells(done.table).slice(1).map((line) => [line[0], line[1], line.at(-1)]), [['1', '호스트', '50%'], ['2–3', '철수', '25%'], ['2–3', '영희', '25%']]);
+  assert.doesNotMatch(done.note, /지분/);
+
+  // Winner-take-all is named; incomplete places fall back to the chips and say so.
+  const incomplete = finalPanel({ view, standings, summary: { ...summary, tournament: { payouts: { presetId: 'winner-take-all', shares: [10000] }, ranking: 'incomplete', placements: [] } } });
+  assert.equal(incomplete.note, '상금 구조 승자 독식 · 탈락 순위 기록이 빠져 있어 칩 순서로 보입니다');
+  assert.equal(cells(incomplete.table)[0].includes('상금'), false);
+  // A game without placements has the old table and no note.
+  const { tournament, ...before } = summary;
+  assert.ok(tournament);
+  const old = finalPanel({ summary: before, view, standings });
+  assert.equal(old.note, null);
+  assert.equal(cells(old.table)[0].includes('상금'), false);
+});
+
+test('D5: the participant\'s final table keeps the server\'s order, places and prizes', () => {
+  const doc = page();
+  const nodes = new Map();
+  const $ = (id) => { if (!nodes.has(id)) nodes.set(id, doc.createElement('div')); return nodes.get(id); };
+  const panels = [];
+  const context = { $, document: doc, finalSummary: null, finalPanelKey: null, formatAmount, formatSignedAmount, rankLabel, shareText, isSpectating: () => false, paintFinalPanel: (_node, options) => panels.push(options) };
+  vm.createContext(context);
+  vm.runInContext(cut(join, 'function paintFinal(final,state) {', 'let tableGame = null;'), context);
+  const paint = (stacks) => {
+    context.finalPanelKey = null;
+    context.paintFinal({ result: 'abort', stacks }, { me: { playerId: 'h1', roomRole: 'seated' }, game: { gameId: 'g' } });
+    return cells($('final-stacks'));
+  };
+  assert.deepEqual(paint([
+    { playerId: 'h1', name: 'Guest', stack: 700, rank: null, rankTo: null, prize: null },
+    { playerId: 'user', name: 'Host', stack: 300, rank: null, rankTo: null, prize: null },
+    { playerId: 'p1', name: '철수', stack: 0, rank: 3, rankTo: 4, prize: 1000 },
+  ]), [['순위', '이름', '최종 스택', '상금'], ['미확정', 'Guest', '700 칩', '—'], ['미확정', 'Host', '300 칩', '—'], ['3–4', '철수', '0 칩', '10%']]);
+  assert.deepEqual(paint([{ playerId: 'p1', name: '철수', stack: 0, rank: 2, rankTo: 2, prize: 0 }, { playerId: 'h1', name: 'Guest', stack: 1000, rank: 1, rankTo: 1, prize: 10000 }]).slice(1),
+    [['1', 'Guest', '1,000 칩', '100%'], ['2', '철수', '0 칩', '0%']]);
+  // Games without placements, as before: no rank without a net, ranks in order with one.
+  assert.deepEqual(paint([{ playerId: 'h1', name: 'Guest', stack: 700 }, { playerId: 'user', name: 'Host', stack: 300 }]),
+    [['순위', '이름', '최종 스택'], ['—', 'Guest', '700 칩'], ['—', 'Host', '300 칩']]);
+  assert.deepEqual(paint([{ playerId: 'h1', name: 'Guest', stack: 700, net: -300, rank: 2 }, { playerId: 'user', name: 'Host', stack: 1300, net: 300, rank: 1 }]).map((line) => line[0]), ['순위', '1', '2']);
+});
+
+test('D6: a replay names the ante that was posted, and the host\'s names the equity the hand cost or won', () => {
+  const { state } = bustedGame();
+  const replay = replayRecord(state.lastHand, { reveal: 'all' });
+  assert.equal(anteOf(replay), 50);
+  assert.equal(anteOf({ ...replay, antes: [] }), null);
+  assert.equal(anteOf(null), null);
+  const model = buildReplaySteps(replay);
+  const header = (value, perspective) => createProjector({ perspective, replay: value, model, view: formatReplay(value), viewer: 'user', name: (id) => id }).header;
+  for (const perspective of ['own', 'full']) {
+    assert.equal(header(replay, perspective).ante, 50, perspective);
+    const { antes, ...without } = replay;
+    assert.equal(Object.hasOwn(header(without, perspective), 'ante'), false, perspective);
+  }
+  // The shared player (the study room and the live replay library).
+  const doc = page();
+  const container = doc.createElement('div');
+  doc.body.append(container);
+  mountReplayPlayer(container, { replay, names: {} });
+  assert.equal(container.querySelector('.replay-ante').textContent, '앤티 50');
+
+  // The table's own replay: the host's report adds the equity before and after the hand.
+  const nodes = new Map();
+  const $ = (id) => { if (!nodes.has(id)) nodes.set(id, doc.createElement('div')); return nodes.get(id); };
+  const context = { $, document: doc, JSON, Object, openReplayHandNo: 1, participantMode: false, displayUnit: 'chips', replayMount: null, replayController: null,
+    replayUi: { speed: 1, listOpen: false }, ui: { view: { seats: [] }, handReplays: { 1: replay } }, report: { equity: [{ handNo: 2, start: 1, end: 2 }, { handNo: 1, start: 3839.2857, end: 4400 }] },
+    replayViewFor: () => formatReplay(replay), seatNames: () => ({}), disposeReplayController() {}, buildReplaySteps: () => ({ ok: false }), replaySeatOrder: () => [], replayList: () => doc.createElement('div'),
+    anteOf, shareText };
+  vm.createContext(context);
+  vm.runInContext(cut(app, 'function el(tag, className, text) {', 'function svgUse('), context);
+  vm.runInContext(cut(app, 'function formatChip(n) {', 'function amountText('), context);
+  vm.runInContext(cut(app, 'function paintReplay() {', 'function openReplay(handNo) {'), context);
+  const meta = (selector) => { context.paintReplay(); return $('replay-body').querySelector(selector)?.textContent ?? null; };
+  assert.equal(meta('.replay-ante'), '앤티 50');
+  assert.equal(meta('.replay-equity'), '내 상금 지분 38.4% → 44%');
+  // Equity that arrives after the replay opened is painted; a participant's replay has none.
+  context.report = null;
+  assert.equal(meta('.replay-equity'), null);
+  context.report = { equity: [{ handNo: 1, start: 5000, end: 0 }] };
+  assert.equal(meta('.replay-equity'), '내 상금 지분 50% → 0%');
+  context.participantMode = true;
+  assert.equal(meta('.replay-equity'), null);
+});

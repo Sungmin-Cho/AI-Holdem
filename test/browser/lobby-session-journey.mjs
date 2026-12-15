@@ -44,6 +44,9 @@ export const requiredJourneyChecks = [
   "skip-advances",
   "tournament-level-clock",
   "tournament-level-paused",
+  "tournament-ante-payouts-setup",
+  "tournament-hud-prizes",
+  "tournament-final-prizes",
 ];
 // One drive of the engine-fault fold, checked and pressed in the same evaluation so the decision
 // cannot close in between: press the action's retry if the table offers one (a transient refusal
@@ -398,6 +401,27 @@ export async function runLobbyJourney(outDir) {
     await click("#modes");
     await browser(["check", 'input[value="tournament"]']);
     await browser(["select", "#ai-count", "8"]);
+    // Issue 406: the ante and the payout structure are chosen in the tournament details. A list
+    // that does not add up is refused at its field, and nothing starts.
+    const detailsOpen = await evaluate("document.querySelector('.lobby-details').open");
+    await evaluate("document.querySelector('.lobby-details').open = true");
+    assert.deepEqual(JSON.parse(await evaluate("JSON.stringify(['ante','payouts'].map((name)=>document.querySelector('[name='+name+']').value))")), ["off", "winner-take-all"]);
+    await browser(["select", "[name=ante]", "bb"]);
+    await browser(["fill", "[name=anteBbPercent]", "50"]);
+    await browser(["select", "[name=payouts]", "custom"]);
+    await browser(["fill", "[name=payoutShares]", "50, 30"]);
+    await click("#start");
+    await wait(() => evaluate("document.activeElement?.name==='payoutShares' && document.activeElement.getAttribute('aria-invalid')==='true'"));
+    assert.equal(app.manager.snapshot().state, "paused");
+    await browser(["screenshot", path.join(outDir, "tournament-payouts-refused.png")]);
+    await browser(["select", "[name=payouts]", "mtt-ft-9"]);
+    await wait(() => evaluate("/ · BB 앤티 50% · 상금 파이널 테이블 9자리/.test(document.querySelector('#setup-summary').textContent)"));
+    await browser(["set", "viewport", "390", "844"]);
+    assert.deepEqual(JSON.parse(await evaluate("JSON.stringify([...document.querySelectorAll('#tournament-fields select, #tournament-fields input')].filter((n)=>n.getClientRects().length).map((n)=>({name:n.name,h:Math.round(n.getBoundingClientRect().height)})).filter((t)=>t.h<44))")), [], "the tournament controls are 44px targets on a phone");
+    await evaluate("document.querySelector('[name=payouts]').scrollIntoView({block:'center'})");
+    await browser(["screenshot", path.join(outDir, "tournament-setup-phone.png")]);
+    await browser(["set", "viewport", "1280", "900"]);
+    await evaluate(`document.querySelector('.lobby-details').open = ${JSON.stringify(detailsOpen)}`);
     // Interrupt a receipt read after mode replacement was submitted. The UI
     // must reconcile its persisted command and leave the setup screen.
     await evaluate(`(() => {
@@ -429,6 +453,20 @@ export async function runLobbyJourney(outDir) {
     assert.equal(readEngine().config.levelEvery, null);
     await wait(() => evaluate("/다음 레벨 \\d+:\\d{2}/.test(document.querySelector('#shell-context')?.textContent ?? '')"), 30000);
     check("tournament-level-clock");
+    const configured = readEngine().config;
+    assert.deepEqual(configured.ante, { format: "bb", bbPercent: 50 });
+    assert.equal(configured.payouts.presetId, "mtt-ft-9");
+    assert.deepEqual(readEngine().placements, []);
+    await wait(() => evaluate("/앤티 25/.test(document.querySelector('#shell-context')?.textContent ?? '')"));
+    check("tournament-ante-payouts-setup");
+    // Nine equal stacks before the first hand: each seat's chips and prize equity are a ninth.
+    const prizes = "JSON.stringify([...(document.querySelector('#table').contentDocument?.querySelectorAll('#participants-list .participant-prize') ?? [])].map((cell)=>cell.textContent))";
+    await wait(async () => JSON.parse(await evaluate(prizes)).length === 9, 30000);
+    assert.deepEqual(JSON.parse(await evaluate(prizes)), Array(9).fill("칩 11.1% · 지분 11.1%"));
+    assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('#participants-list caption').textContent"), /지분은 핸드 시작 스택 기준 ICM 추정/);
+    await evaluate("document.querySelector('#table').contentDocument.querySelector('#tab-participants').click()");
+    await browser(["screenshot", path.join(outDir, "tournament-participants.png")]);
+    check("tournament-hud-prizes");
     await click("#menu");
     await state("paused");
     await wait(() => evaluate("(document.querySelector('#shell-context')?.textContent ?? '').includes('다음 레벨 일시정지')"));
@@ -447,6 +485,13 @@ export async function runLobbyJourney(outDir) {
     await wait(()=>evaluate("document.querySelector('#table').contentDocument.querySelector('#review-overlay')?.hidden===false"));
     assert.equal(await evaluate("!document.querySelector('#game').hidden && document.querySelector('#table').contentDocument===window.__endingFrame"),true);
     check("final-overlay-ended");
+    // Stopped in the first hand: nobody has a place yet, and the host sees what each stack is worth.
+    const finalRows = "JSON.stringify([...document.querySelector('#table').contentDocument.querySelectorAll('.final-ranking tr')].map((row)=>[row.cells[0].textContent,row.cells[row.cells.length-1].textContent]))";
+    await wait(async () => JSON.parse(await evaluate(finalRows)).at(-1)?.[1] === "지분 11.1%", 30000);
+    assert.deepEqual(JSON.parse(await evaluate(finalRows)), [["순위", "상금"], ...Array(9).fill(["미확정", "지분 11.1%"])]);
+    assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('.final-payouts').textContent"), /^상금 구조 .*% · 지분은 남은 칩으로 계산한 ICM 추정입니다$/);
+    await browser(["screenshot", path.join(outDir, "tournament-final.png")]);
+    check("tournament-final-prizes");
     await click("#result-modes");
     await browser(["check", 'input[value="cash-training"]']);
     await browser(["select", "#ai-count", "1"]);

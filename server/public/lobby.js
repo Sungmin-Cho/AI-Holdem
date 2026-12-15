@@ -378,6 +378,11 @@ async function refresh() {
       form.elements.cashStackUnit.value = "chips";
       form.elements.cashStack.value = String(defaults.stack);
     }
+    // A custom payout list (parts of 10000) fills the percent field.
+    if (Array.isArray(defaults.payouts)) {
+      form.elements.payouts.value = "custom";
+      form.elements.payoutShares.value = defaults.payouts.map((share) => share / 100).join(", ");
+    }
     appliedDefaults = true;
     form.onchange();
   }
@@ -780,6 +785,9 @@ form.onchange = () => {
   $("level-minutes-field").hidden = byHands;
   $("level-every-field").hidden = !byHands;
   $("level-time-help").hidden = mode !== "tournament" || byHands;
+  $("ante-percent-field").hidden = form.elements.ante.value !== "bb";
+  $("payout-shares-field").hidden = form.elements.payouts.value !== "custom";
+  $("tournament-rules-help").hidden = mode !== "tournament";
   const count = Number($("ai-count").value);
   $("seats").textContent = `나 1명 + AI ${count}명 = 총 ${count + 1}명`;
   updateSetupSummary();
@@ -836,7 +844,7 @@ function setupFromForm() {
   ])
     setup[k] = Number(data.get(k));
   if (roomIsLive()) {
-    setup.totalSeats = Number($("total-seats")?.value || 6);
+    setup.totalSeats = roomSeatsOf();
     setup.hints = "off";
     setup.dealBias = "off";
   }
@@ -844,8 +852,27 @@ function setupFromForm() {
     delete setup.stackBb;
     setup.stack = Number(data.get("cashStack"));
   }
+  // Issue 406: a game without an ante, or winner-take-all, sends no key, so its setup is the
+  // one it always was.
+  if (setup.mode === "tournament") {
+    if (data.get("ante") === "bb") Object.assign(setup, { ante: "bb", anteBbPercent: Number(data.get("anteBbPercent")) });
+    const payouts = data.get("payouts");
+    if (payouts === "custom") setup.payouts = payoutSharesOf(data.get("payoutShares"));
+    else if (payouts && payouts !== "winner-take-all") setup.payouts = payouts;
+  }
   for (const k of ["mirrorSelf", "exploitSelf"]) setup[k] = data.has(k);
   return setup;
+}
+// The seats a game started now would have: an open room's own count (a new tab on an open room
+// still has its form's default, and the server seats the room's count), or the host and the AIs.
+function roomSeatsOf() {
+  return roomIsLive() ? snapshot.room.totalSeats ?? Number($("total-seats")?.value || 6) : null;
+}
+// "50, 30, 20" in percent, at most two decimals each, as parts of 10000. Anything else gives an
+// empty list, which the setup check refuses as payouts.
+function payoutSharesOf(text) {
+  const cells = String(text ?? "").replaceAll("%", "").split(/[\s,/]+/).filter(Boolean);
+  return cells.every((cell) => /^\d{1,3}(\.\d{1,2})?$/.test(cell)) ? cells.map((cell) => Math.round(Number(cell) * 100)) : [];
 }
 // Training preset (#351): one click fills existing fields so the game lands in the play report's
 // comparable population (training/play-report.js yardstickKey): solo cash training against the local
@@ -922,11 +949,17 @@ function paintTrainingProgress(progress) {
   $("training-progress").textContent = line;
   $("training-progress").hidden = !line;
 }
+const PAYOUT_LABELS = { "sng-50-30-20": "50 / 30 / 20%", "mtt-ft-9": "파이널 테이블 9자리" };
+function tournamentRulesText(setup) {
+  const ante = setup.ante === "bb" ? ` · BB 앤티${setup.anteBbPercent === 100 ? "" : ` ${setup.anteBbPercent}%`}` : "";
+  const payouts = Array.isArray(setup.payouts) ? `${setup.payouts.map((share) => share / 100).join(" / ")}%` : PAYOUT_LABELS[setup.payouts];
+  return `${ante}${payouts ? ` · 상금 ${payouts}` : ""}`;
+}
 function updateSetupSummary() {
   paintPreset();
   $('llm-settings').hidden=form.elements.opponentRuntime.value==='policy';
   $('opponent-help').textContent=OPPONENT_HELP[form.elements.opponentRuntime.value] ?? '';
-  const roomSeats=roomIsLive() ? Number($('total-seats')?.value || 6) : null;
+  const roomSeats=roomSeatsOf();
   if (roomSeats) $('seats').textContent=`호스트 포함 총 ${roomSeats}명 · 빈 자리는 AI`;
   paintSeatDots(roomSeats ?? Number($('ai-count').value)+1);
   $('llm-budget-help').textContent=`알림 ${Number(form.elements.playerSoftMs.value)/1000}초 · 호출 최대 ${Number(form.elements.playerHardMs.value)/60000}분`;
@@ -934,22 +967,25 @@ function updateSetupSummary() {
     const setup=normalizeSetup(setupFromForm());
     const bb=Number(setup.blinds.split('/')[1]);
     const amount=formatAmount(setup.stack??setup.stackBb*bb,bb);
-    $('setup-summary').textContent=`${setup.mode==='cash-training'?'캐시 트레이닝':'토너먼트'} · ${{policy:'로컬 정책',llm:'LLM',jev:'JEV'}[setup.opponentRuntime]} · 총 ${setup.aiCount+1}명 · ${amount.primary} / ${amount.secondary} · ${setup.blinds} 칩${setup.hands?` · ${setup.hands}핸드`:''}`;
+    const rules=tournamentRulesText(setup);
+    $('setup-summary').textContent=`${setup.mode==='cash-training'?'캐시 트레이닝':'토너먼트'} · ${{policy:'로컬 정책',llm:'LLM',jev:'JEV'}[setup.opponentRuntime]} · 총 ${setup.aiCount+1}명 · ${amount.primary} / ${amount.secondary} · ${setup.blinds} 칩${setup.hands?` · ${setup.hands}핸드`:''}${rules}`;
     $('setup-assistance').textContent=[setup.dealBias!=='off'?'유리한 딜 · 평가 제외':null,setup.hints==='on'?'행동 전 힌트 켬':null,setup.showdownPolicy==='open'?'쇼다운 모두 공개':null,setup.replayReveal==='all'?'복기 카드 모두 공개':null].filter(Boolean).join(' · ');
     const levels=setup.levelMinutes?` · 레벨당 ${setup.levelMinutes}분`:setup.levelEvery?` · ${setup.levelEvery}핸드마다 레벨업`:'';
-    $('details-value').textContent=`${setup.blinds} · ${amount.primary}${setup.hands?` · ${setup.hands}핸드`:''}${levels} · ${PACE_LABELS[setup.pace] ?? ''} · 결과 ${setup.resultHoldSec ? `${setup.resultHoldSec}초` : '대기 없음'}`;
+    $('details-value').textContent=`${setup.blinds} · ${amount.primary}${setup.hands?` · ${setup.hands}핸드`:''}${levels}${rules} · ${PACE_LABELS[setup.pace] ?? ''} · 결과 ${setup.resultHoldSec ? `${setup.resultHoldSec}초` : '대기 없음'}`;
     if (validationShown) markFieldError(null);
     if ($('error').dataset.kind === 'setup') { $('error').textContent=''; $('error').dataset.kind=''; }
   } catch(e) {if (validationShown) markFieldError(e);$('setup-summary').textContent=`설정 확인 필요 · ${FIELD_ERRORS[e.field] ?? '입력값을 확인하세요.'}`;$('setup-assistance').textContent='유효한 설정을 입력하면 시작 전 요약을 확인할 수 있습니다.';}
 }
 const FIELD_ERRORS = {
-  blinds: '블라인드는 "작은 블라인드/큰 블라인드" 숫자로 입력하세요. 예: 25/50',
+  blinds: '블라인드는 "작은 블라인드/큰 블라인드" 숫자로 입력하세요. 예: 25/50. BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다.',
   stackBb: '시작 스택(BB)을 확인하세요.',
   stack: '시작 스택(칩)을 확인하세요.',
   hands: '핸드 수를 확인하세요.',
   levelEvery: '블라인드 상승 주기를 확인하세요.',
   levelMinutes: '블라인드 상승 시간(1~60분)을 확인하세요.',
   resultHoldSec: '핸드 결과 표시 시간을 확인하세요.',
+  anteBbPercent: '앤티 크기는 BB의 10~100% 정수로 입력하세요.',
+  payouts: '상금 구조를 확인하세요. 직접 입력은 1위부터 줄지 않는 순서로 합이 100%여야 하고, 상금 자리는 총 인원보다 많을 수 없습니다. 50 / 30 / 20%는 3명, 9자리는 9명부터 고를 수 있습니다.',
   aiCount: 'AI 플레이어 수를 확인하세요.',
   totalSeats: '총 인원을 확인하세요.',
   mirrorSelf: '내 성향 상대 두 종류를 함께 쓰려면 AI가 2명 이상이어야 합니다.',
@@ -961,6 +997,7 @@ function fieldInputs(field) {
   if (field === 'stack' && new FormData(form).get('mode') === 'cash-training') {
     return [form.elements.cashStackUnit.value === 'chips' ? form.elements.cashStack : form.elements.stackBb];
   }
+  if (field === 'payouts' && form.elements.payouts.value === 'custom') return [form.elements.payoutShares];
   // A pair error ("playerSoftMs/playerHardMs") marks both inputs, focusing the first.
   return String(field).split('/').map((name) => form.elements.namedItem(name) ?? (name === 'totalSeats' ? $('total-seats') : null))
     .filter((input) => input && typeof input.setAttribute === 'function');

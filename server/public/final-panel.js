@@ -1,4 +1,4 @@
-import {rankPlayers,summarizeHands,graphPoints} from './final-summary.js';
+import {rankPlayers,rankLabel,shareText,payoutText,summarizeHands,graphPoints} from './final-summary.js';
 import {formatAmount,formatSignedAmount} from './chip-format.js';
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 const SVG='http://www.w3.org/2000/svg';
@@ -46,23 +46,34 @@ function paintChart(container,series,fmt,replay=null){
   figure.append(svg,tip,axis);
   container.append(figure);
 }
-/** Public fields only. Callers supply viewer authority and replay navigation. */
-export function paintFinalPanel(container,{summary,view,viewer=null,onReplay=null,canReplay=()=>true,includeRanking=true}) {
+/** Public fields only. Callers supply viewer authority and replay navigation; `standings` (the
+ * host's HUD) adds the prize equity of the players still in play, which no public field has. */
+export function paintFinalPanel(container,{summary,view,viewer=null,standings=null,onReplay=null,canReplay=()=>true,includeRanking=true}) {
   container.replaceChildren();
   const fmt=amountFormat(view),cash=view?.mode==='cash-training';
   const rows=rankPlayers({summary,view}),withNet=rows.some(row=>Object.hasOwn(row,'net'));
   // Cash stacks are restored every hand, so a final stack says nothing there.
   const withStack=!cash;
+  // Places and prizes (issue 406): what a place pays, or the equity of a player who has none yet.
+  const tournament=summary?.tournament,withPrize=rows.some(row=>Object.hasOwn(row,'prize'));
+  const equityOf=new Map((standings?.seats??[]).map(row=>[row.playerId,row.equity]));
+  const prizeText=row=>Number.isFinite(row.prize)?shareText(row.prize):equityOf.has(row.playerId)?`지분 ${shareText(equityOf.get(row.playerId),1)}`:'—';
   if(includeRanking)container.append(node('h2','순위'));
   const table=node('table',undefined,'final-ranking');const head=node('tr');
-  for(const label of ['순위','이름',...(withNet?['증감']:[]),...(withStack?['최종 스택']:[])])head.append(node('th',label));
+  for(const label of ['순위','이름',...(withNet?['증감']:[]),...(withStack?['최종 스택']:[]),...(withPrize?['상금']:[])])head.append(node('th',label));
   const thead=node('thead');thead.append(head);table.append(thead);const body=node('tbody');
   for(const row of rows){
     const tr=node('tr',undefined,row.playerId===viewer?'is-viewer':undefined);
-    for(const value of [row.rank,row.name??row.playerId,...(withNet?[fmt.signed(row.net)]:[]),...(withStack?[Number.isSafeInteger(row.finalStack)?fmt.plain(row.finalStack):'—']:[])])tr.append(node('td',String(value)));
+    for(const value of [rankLabel(row),row.name??row.playerId,...(withNet?[fmt.signed(row.net)]:[]),...(withStack?[Number.isSafeInteger(row.finalStack)?fmt.plain(row.finalStack):'—']:[]),...(withPrize?[prizeText(row)]:[])])tr.append(node('td',String(value)));
     body.append(tr);
   }
   table.append(body);if(includeRanking)container.append(table);
+  if(tournament){
+    const unplaced=withPrize&&rows.some(row=>row.prize===null&&equityOf.has(row.playerId));
+    container.append(node('p',[`상금 구조 ${payoutText(tournament.payouts)}`,
+      tournament.ranking==='incomplete'?'탈락 순위 기록이 빠져 있어 칩 순서로 보입니다':null,
+      unplaced?'지분은 남은 칩으로 계산한 ICM 추정입니다':null].filter(Boolean).join(' · '),'final-payouts'));
+  }
   const data=summarizeHands(summary,viewer);
   if(!data){if(summary?.complete===false)container.append(node('p','일부 핸드 기록을 읽지 못해 생략했습니다'));return;}
   const handLink=(hand,label)=>{

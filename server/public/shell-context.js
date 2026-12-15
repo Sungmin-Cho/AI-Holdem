@@ -22,6 +22,7 @@ export function paintShellContext(node, context, { doc = globalThis.document, pr
   };
   if (context.handNo !== null) add('핸드', context.handLimit ? `${context.handNo}/${context.handLimit}` : String(context.handNo));
   if (context.blinds) add(context.level ? `레벨 ${context.level} ·` : '블라인드', `${context.blinds[0].toLocaleString('ko-KR')}/${context.blinds[1].toLocaleString('ko-KR')}`);
+  if (context.ante != null) add('앤티', context.ante.toLocaleString('ko-KR'));
   if (context.levelSecondsLeft != null && !context.gameOver) add('다음 레벨', paused ? '일시정지' : formatLevelSeconds(context.levelSecondsLeft));
   else if (context.levelLeft != null && !context.gameOver) add('다음 레벨', `${context.levelLeft}핸드`);
   if (context.sessionNet !== null) {

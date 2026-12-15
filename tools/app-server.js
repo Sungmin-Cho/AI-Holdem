@@ -1133,7 +1133,7 @@ export async function startAppServer({
                   stack: seat.stack,
                   out: seat.out === true,
                   ...(Number.isSafeInteger(byId.get(seat.playerId)?.net)?{net:byId.get(seat.playerId).net,rank:byId.get(seat.playerId).rank}:{}),
-                  ...(placed?{rank:byId.get(seat.playerId).rank,rankTo:byId.get(seat.playerId).rankTo}:{}),
+                  ...(placed?{rank:byId.get(seat.playerId).rank,rankTo:byId.get(seat.playerId).rankTo,prize:byId.get(seat.playerId).prize}:{}),
                 })),
                 result: engine.result ?? null,
                 winnerId: engine.winnerId ?? null,

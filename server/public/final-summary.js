@@ -23,6 +23,10 @@ export function rankPlayers({summary,view,tournament=summary?.tournament}) {
   let rank=0,previous=null;
   return ordered.map((row,index)=>{const key=[!withNet&&row.out,score(row)].join(':');if(key!==previous)rank=index+1;previous=key;return {...row,rank};});
 }
+/** A share of the prize pool (parts of 10000) in percent, at most `digits` decimals. */
+export const shareText=(parts,digits=2)=>`${Number((parts/100).toFixed(digits))}%`;
+/** A payout structure by place, first place first. */
+export const payoutText=payouts=>payouts.shares.length===1?'승자 독식':payouts.shares.map(share=>shareText(share)).join(' / ');
 /** "3", "3–4" for a shared place, and no place yet for a player still in play. */
 export function rankLabel({rank,rankTo}) {
   if(rank===undefined)return '—';

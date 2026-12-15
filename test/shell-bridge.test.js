@@ -77,7 +77,7 @@ test('an accepted context keeps only allowlisted public fields', () => {
   win.dispatch('message', { origin: ORIGIN, source: frame.contentWindow,
     data: context({ holeCards: ['As', 'Kd'], token: 'secret', decisionId: 'd-1', blinds: [25, 'x'] }) });
   assert.equal(seen.length, 1);
-  assert.deepEqual(Object.keys(seen[0]).sort(), ['blinds', 'conn', 'gameEpoch', 'gameId', 'gameOver', 'handInProgress', 'handLimit',
+  assert.deepEqual(Object.keys(seen[0]).sort(), ['ante', 'blinds', 'conn', 'gameEpoch', 'gameId', 'gameOver', 'handInProgress', 'handLimit',
     'handNo', 'level', 'levelLeft', 'levelSecondsLeft', 'mode', 'retryCount', 'sessionNet'].sort());
   assert.equal(seen[0].blinds, null, 'malformed optional fields become null, not partial values');
   assert.equal(bridge.context.handNo, 7);
@@ -116,6 +116,9 @@ test('sanitizeContext rejects non-objects and requires identity and connection s
   }
   assert.equal(sanitizeContext(context({ handNo: -1 })).handNo, null);
   assert.equal(sanitizeContext(context({ mode: 'weird' })).mode, null);
+  // The big-blind ante (issue 406) is a positive chip amount or nothing.
+  assert.equal(sanitizeContext(context({ ante: 50 })).ante, 50);
+  for (const ante of [undefined, null, 0, -50, 12.5, '50', ['As']]) assert.equal(sanitizeContext(context({ ante })).ante, null, String(ante));
 });
 
 test('dispose detaches listeners and the observer', () => {
@@ -138,6 +141,9 @@ test('the header context shows hand, blinds, net and a lost connection, and clea
   assert.match(node.textContent, /손익 [−-]3 BB/);
   assert.match(node.textContent, /연결 재연결 중/);
   assert.ok(node.querySelector('.ui-neg'), 'a loss wears the negative colour');
+  assert.doesNotMatch(node.textContent, /앤티/);
+  paintShellContext(node, { handNo: 3, handLimit: null, level: 2, blinds: [500, 1000], ante: 1000, sessionNet: null, conn: 'on' }, { doc, preference: 'bb' });
+  assert.match(node.textContent, /레벨 2 · 500\/1,000앤티 1,000/);
   paintShellContext(node, null, { doc });
   assert.equal(node.hidden, true);
   assert.equal(node.textContent, '');
