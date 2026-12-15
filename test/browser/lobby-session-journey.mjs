@@ -476,9 +476,22 @@ export async function runLobbyJourney(outDir) {
     assert.match(await evaluate("document.querySelector('#table').contentDocument.querySelector('#participants-list caption').textContent"), /지분은 핸드 시작 스택 기준 ICM 추정/);
     await evaluate("document.querySelector('#table').contentDocument.querySelector('#tab-participants').click()");
     // The prize column leaves the stacks narrow, and a number is never cut in two.
+    assert.equal(Number(await evaluate("document.querySelector('#table').contentDocument.querySelectorAll('#participants-list .amount-pair').length")), 9);
     assert.deepEqual(JSON.parse(await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;return JSON.stringify([...d.querySelectorAll('#participants-list .amount-pair span')].filter((node)=>{const range=d.createRange();range.selectNodeContents(node);return new Set([...range.getClientRects()].map((rect)=>Math.round(rect.top))).size!==1;}).map((node)=>node.textContent));})()")), []);
     await browser(["screenshot", path.join(outDir, "tournament-participants.png")]);
     check("tournament-hud-prizes");
+    // On a phone the header shows every label with its value, also at a late level while the
+    // connection is lost. A copy of the header is painted, as this game stays at its first level.
+    await browser(["set", "viewport", "360", "800"]);
+    assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
+      const {paintShellContext}=await import('/shell-context.js');
+      const live=document.querySelector('#shell-context'),copy=live.cloneNode(false);copy.removeAttribute('id');live.after(copy);
+      paintShellContext(copy,{handNo:88,handLimit:null,blinds:[3200,6400],level:8,ante:6400,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,conn:'retry'});
+      const cut=[live,copy].flatMap((header)=>{const room=header.getBoundingClientRect();return [...header.children].filter((item)=>{const box=item.getBoundingClientRect();return !box.width||box.right>room.right+0.5||box.bottom>room.bottom+0.5;}).map((item)=>item.textContent);});
+      const shown=copy.children.length;copy.remove();return JSON.stringify({shown,cut});
+    })()`)), { shown: 5, cut: [] });
+    await browser(["screenshot", path.join(outDir, "tournament-header-phone.png")]);
+    await browser(["set", "viewport", "1280", "900"]);
     // Finish a hand: an aborted game's equities are the last finished hand's.
     await wait(async () => {
       await evaluate("(()=>{const b=document.querySelector('#table').contentDocument?.querySelector('#btn-fold');if(b&&!b.disabled&&!b.closest('[hidden]'))b.click();})()");

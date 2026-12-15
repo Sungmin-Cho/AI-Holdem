@@ -197,14 +197,16 @@ body.has-game .seat-management { order: 11; flex: none; max-width: none; max-hei
   body.has-game #notices-title,
   body.has-game .help-menu__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   body.has-game .app-header .ui-btn { padding: 0 var(--sp-2); }
-  /* The hand context gets its own line under the controls. */
-  body.has-game .shell-context { order: 10; flex: 1 0 100%; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  /* The hand context gets its own line under the controls, and a second one only when an ante,
+     large blinds or a lost connection need it: no label is parted from its value, and none is cut. */
+  body.has-game .shell-context { order: 10; flex: 1 0 100%; overflow: hidden; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
   body.has-game .label-long { display: none; }
   body.has-game #help-menu { width: var(--tap); padding: 0; }
   body.has-game #help-menu::before { content: "?" / ""; font-size: var(--fs-16); }
   /* Setup on a phone: what is about to start and the start button stay at the
-     bottom, in the thumb's reach, while the settings scroll above them. */
-  .lobby-setup { padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)); }
+     bottom, in the thumb's reach, while the settings scroll above them. The room below them
+     clears the summary at its tallest, when it explains the prizes. */
+  .lobby-setup { padding-bottom: calc(200px + env(safe-area-inset-bottom, 0px)); }
   .lobby-side .summary-card { position: fixed; z-index: var(--z-floating); left: 0; right: 0; bottom: 0; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: var(--r-sheet) var(--r-sheet) 0 0; box-shadow: var(--sh-3); }
   .lobby-side .summary-card .setup-summary { gap: 0; }
   #setup-summary { font-size: var(--fs-14); }
