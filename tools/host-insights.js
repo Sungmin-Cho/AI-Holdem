@@ -7,7 +7,7 @@
 // Participant and spectator routes never call these.
 import { aggressionFactor, preflopRates } from '../engine/views.js';
 import { isHumanSeat, seatLabel } from '../shared/seat-roles.js';
-import { replayRecord } from '../shared/hand-replay.js';
+import { recordOfGameHolds, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
 import { gameCheckLinesKo, mergeGameSummaries, summarizeGame } from '../training/play-report.js';
 import { toProcessReview } from '../training/process-review.js';
 import { decisionFacts, detectorLinesKo, processDetectors } from './review-facts.js';
@@ -55,17 +55,21 @@ export function gameChecksOf(records, { seats = [], reveal = 'showdown', key = '
   for (const record of records) {
     const handNo = record?.handNo;
     if (!Number.isSafeInteger(handNo)) continue;
+    // A hand's checks hold for the record they were made from: a restored record (another
+    // ante, another hand) under the same game is checked again.
+    let signature;
+    try { signature = JSON.stringify(record); } catch { continue; }
     let summary = handChecks.byHand.get(handNo);
-    if (!summary) {
+    if (summary?.signature !== signature) {
       try {
-        summary = summarizeGame({}, [{ replay: replayRecord(record, { reveal, humanIds }), decisions: toProcessReview(record).decisions }],
-          { dataset: null, factsOf: decisionFacts, checksOnly: true });
+        summary = { signature, checks: summarizeGame({}, [{ replay: replayRecord(record, { reveal, humanIds }), decisions: toProcessReview(record).decisions }],
+          { dataset: null, factsOf: decisionFacts, checksOnly: true }) };
       } catch {
         continue;
       }
       handChecks.byHand.set(handNo, summary);
     }
-    summaries.push(summary);
+    summaries.push(summary.checks);
   }
   return mergeGameSummaries(summaries);
 }
@@ -111,14 +115,26 @@ export function readReport(sessionDir) {
   const completed = state.lastHand?.handNo ?? Math.max(0, (state.handNo ?? 0) - 1);
   const records = [];
   let unreadable = 0;
+  // Issue 406: a hand is counted as one of this game's only through the record allow-list
+  // and under the game's rules (its ante, or none); any other is unreadable.
+  const ownHand = (record) => {
+    try {
+      rulesOfRecord(record);
+    } catch {
+      return false;
+    }
+    return recordOfGameHolds(state.config, record);
+  };
   for (let handNo = 1; handNo <= Math.min(completed, MAX_HANDS); handNo += 1) {
     const name = `hand-${String(handNo).padStart(4, '0')}.json`;
+    let record;
     try {
-      records.push(readJson(sessionDir, ['hands', name], HAND_MAX));
+      record = readJson(sessionDir, ['hands', name], HAND_MAX);
     } catch {
-      if (state.lastHand?.handNo === handNo) records.push(state.lastHand);
-      else unreadable += 1;
+      record = state.lastHand?.handNo === handNo ? state.lastHand : null;
     }
+    if (record && ownHand(record)) records.push(record);
+    else unreadable += 1;
   }
   return { ...reportFromRecords(records, {
     seats: Array.isArray(state?.seats) ? state.seats : [],

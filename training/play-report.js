@@ -602,7 +602,8 @@ const MODE_KO = { 'cash-training': '캐시 트레이닝', tournament: '토너먼
 const OPPONENT_KO = { policy: '로컬 정책', llm: 'LLM', jev: 'JEV', unknown: '상대 미기록' };
 const UNSUPPORTED_KO = { LIMP_OR_CALLER: '앞에 림프·콜이 있는 팟', MID_STACK_UNSUPPORTED: '15.5~25BB 스택', STACK_OUT_OF_RANGE: '스택 범위 밖',
   FOUR_BET_PLUS: '4벳 이상', FACING_ALLIN_UNMODELED: '깊은 스택 올인 직면', DATASET_SPOT_MISSING: '기준표에 없는 자리',
-  SEAT_COUNT_UNSUPPORTED: '좌석 수 미지원', FACING_SIZE_OUT_OF_RANGE: '상대 레이즈 크기 범위 밖', FORCED_STACK: '1BB 이하 스택' };
+  SEAT_COUNT_UNSUPPORTED: '좌석 수 미지원', FACING_SIZE_OUT_OF_RANGE: '상대 레이즈 크기 범위 밖', FORCED_STACK: '1BB 이하 스택',
+  ANTE_UNSUPPORTED: '앤티 핸드', PAYOUTS_UNSUPPORTED: '여러 순위 상금' };
 
 // "3.0.0" reads as v3, "2.2.0" as v2.2; anything else as written, bounded.
 function policyKo(policy) {

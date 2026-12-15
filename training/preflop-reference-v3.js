@@ -6,7 +6,7 @@ import { projectAssistance } from '../shared/assistance.js';
 import { dealSelectionFields } from '../shared/deal-selection.js';
 import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../shared/preflop-key.js';
 import { buildCoverageV3, gradeOfFrequencyV3, V3_BANDS } from '../shared/reference-coverage-v3.js';
-import { referenceQuality } from '../shared/reference.js';
+import { referenceQuality, tournamentScopeReason } from '../shared/reference.js';
 import { handClassOf } from './cards.js';
 import { coded, evaluationIdOf } from './contracts.js';
 import { lookup } from './providers/preflop-json.js';
@@ -115,6 +115,8 @@ export function evaluatePreflopReferenceV3(snapshot, dataset, { gameEpoch } = {}
   const unsupported = (code, coverage = null) => ({ ...base, status: 'unsupported', spotKey: coverage?.derived.spotKey ?? null,
     recommended: [], chosen, grade: null, code, reason: code, coverage });
   if (snapshot.street !== 'preflop') return unsupported('UNSUPPORTED_SPOT');
+  const outOfScope = tournamentScopeReason(snapshot);
+  if (outOfScope) return unsupported(outOfScope);
   const projected = coverageInputV3(snapshot);
   if (!projected.input) return unsupported(projected.code);
   const coverage = buildCoverageV3(projected.input);

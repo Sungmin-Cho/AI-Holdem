@@ -1,3 +1,5 @@
+import { validateCanonicalHand } from './contracts.js';
+
 function streetHeader(street) {
   if (street === 'flop') return '*** FLOP ***';
   if (street === 'turn') return '*** TURN ***';
@@ -83,15 +85,36 @@ function formatActionLine(hand, action, index) {
   return null;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function renderPokerStars(canonical, { gameId = '1', exportedAt = '2026/09/01 0:00:00 ET' } = {}) {
   const lines = [];
   const warnings = [];
-  for (const hand of canonical.hands) {
+  for (const given of canonical.hands) {
+    // Each hand is read once (issue 406): the copy is what is checked and what is printed, so
+    // a row that reads one way for the check cannot print another. A hand that cannot be
+    // copied, or whose copy lacks one of its fields, is not printed.
+    let hand;
+    try {
+      hand = structuredClone(given);
+      if (Reflect.ownKeys(given).some((key) => !Object.hasOwn(hand, key))) throw new Error('a field was lost');
+    } catch {
+      warnings.push({ handNo: null, exportStatus: 'unsupported', reason: 'hand is not readable' });
+      continue;
+    }
     const blinds = hand.blinds ?? [50, 100];
     const seats = hand.seats ?? [];
     if (seats.length < 2) {
       warnings.push({ handNo: hand.handNo, exportStatus: 'unsupported', reason: 'not enough seats' });
       continue;
+    }
+    // An ante hand (issue 406) is printed only as the exporter's own check reads it: its
+    // ante line and pots must agree, whoever built the canonical payload.
+    if (Object.hasOwn(hand, 'rulesVersion') || Object.hasOwn(hand, 'antes')) {
+      const verdict = validateCanonicalHand(hand);
+      if (verdict.exportStatus !== 'ok') {
+        warnings.push({ handNo: hand.handNo, exportStatus: 'unsupported', reason: verdict.reason });
+        continue;
+      }
     }
     lines.push(`PokerStars Hand #AIH${gameId}-${hand.handNo}: Hold'em No Limit (${blinds[0]}/${blinds[1]} PLAY) - ${exportedAt}`);
     // Real table seats when the record carries them; older records number by deal order.
@@ -104,12 +127,27 @@ export function renderPokerStars(canonical, { gameId = '1', exportedAt = '2026/0
       lines.push(`Seat ${seatNo(seat.playerId)}: ${seat.playerId} (${seat.stack} in chips)`);
     });
     const posts = hand.posts ?? [];
+    // Rules v3 big-blind ante (issue 406): its line comes first, as hand-history readers
+    // expect antes before the blinds. The engine takes the blind first, so the all-in
+    // mark follows the order printed here: a payment is all-in when it empties what is
+    // left of the starting stack. Without an ante the blinds keep their own flags.
+    const antes = hand.antes ?? [];
+    const left = antes.length ? Object.fromEntries(seats.map((seat) => [seat.playerId, seat.stack])) : null;
+    const allInAfter = (playerId, amount, flag) => {
+      if (!left) return flag;
+      left[playerId] -= amount;
+      return left[playerId] === 0;
+    };
+    for (const row of antes) {
+      const extra = allInAfter(row.playerId, row.amount, row.allIn) ? ' and is all-in' : '';
+      lines.push(`${row.playerId}: posts the ante ${row.amount}${extra}`);
+    }
     if (posts[0]) {
-      const extra = posts[0].allIn ? ' and is all-in' : '';
+      const extra = allInAfter(posts[0].playerId, posts[0].amount, posts[0].allIn) ? ' and is all-in' : '';
       lines.push(`${posts[0].playerId}: posts small blind ${posts[0].amount}${extra}`);
     }
     if (posts[1]) {
-      const extra = posts[1].allIn ? ' and is all-in' : '';
+      const extra = allInAfter(posts[1].playerId, posts[1].amount, posts[1].allIn) ? ' and is all-in' : '';
       lines.push(`${posts[1].playerId}: posts big blind ${posts[1].amount}${extra}`);
     }
     let street = 'preflop';

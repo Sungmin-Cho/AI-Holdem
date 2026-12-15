@@ -352,9 +352,40 @@ export function initGameDir(gameDir, flags, deps = {}) {
   const {
     aiCount, startStack, blinds0, levelEvery, levelMinutes, force, mode, startStackBb, handLimit,
     opponentRuntime = 'llm', jevConfig, showdownPolicy, replayReveal, hints, dealBias,
-    participants, hostName,
+    participants, hostName, ante, payouts,
   } = flags;
   validateOpponentRuntime(opponentRuntime);
+  const participantList = Array.isArray(participants) ? participants : [];
+  const resolvedHostName = hostName ?? (participantList.length ? '호스트' : '나');
+  const gameConfig = {
+    aiCount,
+    startStack,
+    blinds0,
+    levelEvery,
+    ...(levelMinutes != null ? { levelMinutes } : {}),
+    mode,
+    startStackBb,
+    handLimit,
+    showdownPolicy,
+    replayReveal,
+    hints,
+    dealBias,
+    participants: participantList.length ? participantList : undefined,
+    hostName: resolvedHostName,
+    ...(ante !== undefined ? { ante } : {}),
+    ...(payouts !== undefined ? { payouts } : {}),
+  };
+  // Issue 406: the new game is built - and every setting createGame refuses (the ante
+  // and payouts, the mode's own options, the starting blinds, stack and total) refused -
+  // before a running relay is stopped or the current game is archived. createGame is
+  // pure and is called once, so a one-shot input is read once.
+  // createGame's own count check, ahead of the persona draw that needs the count; a
+  // malformed participant row is left to createGame's roster check.
+  if (!Number.isInteger(aiCount) || aiCount < 0 || aiCount > 8) throwCoded('BAD_CONFIG', 'aiCount는 0에서 8 사이여야 합니다.');
+  const personas = generatePersonas(aiCount, {
+    excludeNames: [resolvedHostName, ...participantList.map((row) => row?.name)],
+  });
+  const state = createGame({ ...gameConfig, names: personas.map((persona) => persona.name) });
   const jev = opponentRuntime === 'jev' ? validateJevConfig(jevConfig ?? JEV_CONFIG) : undefined;
   if (jevConfig !== undefined && opponentRuntime !== 'jev') throwCoded('JEV_CONFIG_UNSUPPORTED', 'JEV config requires JEV runtime');
   if(dealBias!==undefined && !['off','light','strong'].includes(dealBias)) throwCoded('BAD_CONFIG','invalid deal bias');
@@ -397,28 +428,6 @@ export function initGameDir(gameDir, flags, deps = {}) {
     const vacated = vacateLive(gameDir, io);
     const archivedTo = closed ?? vacated ?? null;
 
-    const participantList = Array.isArray(participants) ? participants : [];
-    const resolvedHostName = hostName ?? (participantList.length ? '호스트' : '나');
-    const personas = generatePersonas(aiCount, {
-      excludeNames: [resolvedHostName, ...participantList.map((row) => row.name)],
-    });
-    const state = createGame({
-      aiCount,
-      startStack,
-      blinds0,
-      levelEvery,
-      ...(levelMinutes != null ? { levelMinutes } : {}),
-      names: personas.map((persona) => persona.name),
-      mode,
-      startStackBb,
-      handLimit,
-      showdownPolicy,
-      replayReveal,
-      hints,
-      dealBias,
-      participants: participantList.length ? participantList : undefined,
-      hostName: resolvedHostName,
-    });
     state.config.opponentRuntime = opponentRuntime;
     if (jev) state.config.jev = jev;
     if (opponentRuntime === 'policy') {

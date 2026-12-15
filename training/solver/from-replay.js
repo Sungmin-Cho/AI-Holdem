@@ -16,6 +16,7 @@
 // public-action likelihoods. The host's own range is estimated the same way,
 // because the solver needs the whole range a hand is played with; the host's
 // actual hand is not added to it.
+import { rulesOfRecord } from '../../shared/hand-replay.js';
 import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../../shared/preflop-key.js';
 import { V3_BANDS } from '../../shared/reference-coverage-v3.js';
 import { cardInt, classOfCards } from '../../shared/poker-eval.js';
@@ -36,7 +37,8 @@ export const HOST_ID = 'user';
 //   limit             the street's line is longer than the model takes (more raises than it follows)
 //   legacy            the hand was recorded under the engine's earlier rules (before rules v2), which this replay does not mirror
 //   evidence          the record is incomplete or does not add up
-export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence']);
+//   ante              the hand was played with a big-blind ante (rules v3, issue 406); its dead money is not modeled yet
+export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence', 'ante']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
 const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
 // What a rules-v2 action row always carries (engine/hand.js applyAction). A v2 row without one of them is damaged.
@@ -56,6 +58,9 @@ function refuse(reason) {
  */
 export function replayPrefix(replay, decisionId) {
   if (!isObject(replay) || !Array.isArray(replay.actions) || typeof decisionId !== 'string') return null;
+  // The record contract every reader shares (issue 406): an unknown rules version, an ante
+  // row on a hand of other rules or a malformed one leaves no prefix to read.
+  try { rulesOfRecord(replay); } catch { return null; }
   const matches = [];
   replay.actions.forEach((action, k) => { if (isObject(action) && action.decisionId === decisionId && action.playerId === HOST_ID) matches.push(k); });
   if (matches.length !== 1) return null;
@@ -70,7 +75,7 @@ export function replayPrefix(replay, decisionId) {
   const shown = { preflop: 0, flop: 3, turn: 4, river: 5 }[street];
   return {
     handNo: Number.isInteger(replay.handNo) ? replay.handNo : null,
-    rulesVersion: replay.rulesVersion === 2 ? 2 : null,
+    rulesVersion: replay.rulesVersion === 2 || replay.rulesVersion === 3 ? replay.rulesVersion : null,
     button: typeof replay.button === 'string' ? replay.button : null,
     blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null,
     startStacks: isObject(replay.startStacks) ? { ...replay.startStacks } : null,
@@ -132,6 +137,9 @@ function replayOf(prefix, trace) {
 function replayRows(prefix, trace = null) {
   if (trace) trace.replays = (trace.replays ?? 0) + 1;
   const wrong = (at, before = []) => ({ before, failedAt: at });
+  // The mirror has no dead money (issue 406): only a record of the rules before the ante
+  // (none named, or 2) with no ante rows is replayed; rules 3 and unknown versions are not.
+  if ((prefix.rulesVersion != null && prefix.rulesVersion !== 2) || Object.hasOwn(prefix, 'antes')) return wrong(-1);
   const strict = prefix.rulesVersion === 2;
   const pids = Object.keys(prefix.startStacks ?? {});
   const order = seatOrder(prefix.positions, pids);
@@ -304,6 +312,8 @@ function preflopLine(prefix, seated, bb) {
 
 // `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
 function analyze(prefix, chartOf, tree, memo = null, trace = null) {
+  // An ante hand is refused whatever the street: the whole hand is outside the model.
+  if (prefix.rulesVersion === 3) return refuse('ante');
   if (!SOLVED_STREETS.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');

@@ -219,7 +219,20 @@ const REASONS = Object.freeze({
   CHOICE_OUT_OF_TREE: '선택한 행동(림프·소액 레이즈 등)은 기준표 트리 밖이라 비교하지 않습니다.',
   DEEP_ALLIN_UNMODELED: '깊은 스택 올인 4벳은 기준표 모델 밖이라 비교하지 않습니다.',
   NOT_LEARNABLE: '현재 정량 학습 범위 밖의 상황입니다.',
+  ANTE_UNSUPPORTED: '앤티가 있는 핸드는 기준표가 가정하지 않는 구조라 비교하지 않습니다.',
+  PAYOUTS_UNSUPPORTED: '상금이 여러 순위에 나뉘는 토너먼트는 칩 기준인 기준표와 정답이 달라 비교하지 않습니다.',
 });
+
+// Tournament rules the reference charts do not model (issue 406). A decision from a
+// rules v3 (ante) hand carries `anteChips` - even 0 when a short big blind paid none -
+// and one from a tournament paying two or more places carries `paidPlaces`; the charts
+// are chip-EV, which matches only winner-take-all. Every chart resolver calls this
+// right after its street check, so such a decision is never graded.
+export function tournamentScopeReason(snapshot) {
+  if (snapshot && Object.hasOwn(snapshot, 'anteChips')) return 'ANTE_UNSUPPORTED';
+  if (Number.isInteger(snapshot?.paidPlaces) && snapshot.paidPlaces >= 2) return 'PAYOUTS_UNSUPPORTED';
+  return null;
+}
 
 export function formatReferenceReason(code, reason) {
   if (REASONS[code]) return REASONS[code];

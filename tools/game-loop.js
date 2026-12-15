@@ -17,11 +17,13 @@ import { createHintControl, checkHintResume } from './hint-control.js';
 import fs from 'node:fs';
 import {sealPreparation, readPreparation} from './session-preparation.js';
 import { cliModeDefaults } from '../shared/game-setup.js';
+import { snapshotShares } from '../shared/payouts.js';
+import { recordOfGameHolds, rulesOfRecord } from '../shared/hand-replay.js';
 import { paceFor, resultHoldMsFor, RESULT_HOLD_MAX_SEC } from '../shared/pace.js';
 import {checkDealBiasResume} from '../shared/deal-selection.js';
 import { playerBudget, playerFailureCategory } from '../shared/player-budget.js';
 import { createSessionControl, retryControlWrite } from './session-control.js';
-import { HOST_ID, aiRowsOf, isHumanSeat } from '../shared/seat-roles.js';
+import { HOST_ID, aiRowsOf, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -142,6 +144,7 @@ import { createProfileStore } from './training-stores.js';
 import { ensureStudyService } from './study-service.js';
 import { assertNotSessionCatalogTarget, relayMayBeAlive } from '../engine/game-archive.js';
 import { blindsForLevel } from '../engine/hand.js';
+import { parseAiFlag, resolveInitOptions } from '../engine/init-options.js';
 import {
   commitSession,
   ensureSessionStore,
@@ -685,25 +688,105 @@ export function trimReviewReplays(records, budget = REVIEW_REPLAY_BUDGET_BYTES) 
   return { records: clone, stage: 'actions' };
 }
 
+// The text of an init option as init reads it (engine/init-options.js): an integer, a blind
+// pair or a payout list loses its leading zeros. A padded number init would read the same
+// could otherwise make an argument too long to start init with, found only after a forced
+// start has stopped the running game. Any other text is left as it is, for init to refuse.
+export function initArgText(value) {
+  const text = String(value);
+  return /^-?\d+$|^\d+\/\d+$|^\d+(,\d+)*$/.test(text) ? text.replace(/\d+/g, (digits) => digits.replace(/^0+(?=\d)/, '')) : text;
+}
+
 export function engineInitFlags(args = {}) {
   const extra = [];
-  if (args.stack !== undefined) extra.push('--stack', String(args.stack));
-  if (args.levelEvery !== undefined) extra.push('--level-every', String(args.levelEvery));
-  if (args.levelMinutes !== undefined) extra.push('--level-minutes', String(args.levelMinutes));
-  if (args.blinds !== undefined) extra.push('--blinds', String(args.blinds));
+  if (args.stack !== undefined) extra.push('--stack', initArgText(args.stack));
+  if (args.levelEvery !== undefined) extra.push('--level-every', initArgText(args.levelEvery));
+  if (args.levelMinutes !== undefined) extra.push('--level-minutes', initArgText(args.levelMinutes));
+  if (args.blinds !== undefined) extra.push('--blinds', initArgText(args.blinds));
   if (args.mode !== undefined) extra.push('--mode', String(args.mode));
-  if (args.stackBb !== undefined) extra.push('--stack-bb', String(args.stackBb));
-  if (args.hands !== undefined) extra.push('--hands', String(args.hands));
+  if (args.stackBb !== undefined) extra.push('--stack-bb', initArgText(args.stackBb));
+  if (args.hands !== undefined) extra.push('--hands', initArgText(args.hands));
   if (args.opponentRuntime !== undefined) extra.push('--opponent-runtime', validateOpponentRuntime(args.opponentRuntime));
   if (args.jevConfigFile) extra.push('--jev-config-file', args.jevConfigFile);
   if (args.showdownPolicy !== undefined) extra.push('--showdown-policy', String(args.showdownPolicy));
   if (args.hints !== undefined) extra.push('--hints',String(args.hints));
   if (args.dealBias !== undefined) extra.push('--deal-bias',String(args.dealBias));
   if (args.replayReveal !== undefined) extra.push('--replay-reveal', String(args.replayReveal));
+  // Issue 406. 'off' (or nothing) leaves the engine default: no ante, winner-take-all.
+  if (args.ante === 'bb') extra.push('--ante', 'bb');
+  if (args.anteBbPercent !== undefined) extra.push('--ante-bb-percent', initArgText(args.anteBbPercent));
+  if (args.payouts !== undefined) extra.push('--payouts', initArgText(Array.isArray(args.payouts) ? args.payouts.join(',') : args.payouts));
   return extra;
 }
 
 export const applyModeDefaults = cliModeDefaults;
+
+// Issue 406: checks a new game's options - the tournament rules and the chip total over
+// every seat among them - before anything is locked, stopped or archived. The values are
+// serialized as the launcher writes them for `engine/cli.js init` and read with init's own
+// reading (engine/init-options.js), so what passes here is what init accepts.
+const INIT_FLAG_FIELDS = {
+  '--ai': 'aiCount', '--mode': 'mode', '--stack': 'stack', '--stack-bb': 'stack', '--hands': 'hands', '--blinds': 'blinds',
+  '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
+};
+// Issue 406: a launcher copies a payout list by index before anything reads it (never through
+// its iterator, which could give other shares than its elements), as the setup does; a list
+// that cannot be read so is refused as the check below refuses it. Any other value is given back.
+function copyPayoutList(payouts) {
+  try { return snapshotShares(payouts); } catch {
+    throw Object.assign(codedError('USAGE', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.'), { field: 'payouts' });
+  }
+}
+
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
+export function assertNewGameRules({
+  mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants, hostName,
+} = {}) {
+  // `field` names the setup key, for the app's INVALID_SETUP answer.
+  const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
+  // The roster counts seats for the payouts below: it is the one engine init takes, checked
+  // as init checks the participants file the launcher writes (engine/cli.js).
+  if (Array.isArray(participants) && participants.length >= 1) {
+    try {
+      validateParticipantList(participants, { hostName: hostName ?? '호스트' });
+    } catch {
+      refuse('participants', '참가자 목록이 올바르지 않습니다.');
+    }
+  }
+  // The launcher writes `--ante bb` for 'bb' and nothing for 'off': any other value would
+  // silently start a game without the ante asked for.
+  if (ante !== undefined && ante !== 'off' && ante !== 'bb') refuse('ante', '--ante는 off 또는 bb입니다.');
+  // The serialization below turns each value into text. Only a value whose text means the
+  // same thing is read through it: a single value is a string or a number (a list or an
+  // object would be flattened into another value), and a payout list holds whole shares
+  // (a nested list or a list naming a preset would read as another structure).
+  for (const [field, value] of Object.entries({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, anteBbPercent })) {
+    if (value !== undefined && typeof value !== 'string' && typeof value !== 'number') refuse(field === 'ai' ? 'aiCount' : field, `${field} 값의 형식이 올바르지 않습니다.`);
+  }
+  if (payouts !== undefined && typeof payouts !== 'string'
+    && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every((share) => Number.isSafeInteger(share)))) {
+    refuse('payouts', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.');
+  }
+  const argv = ['--ai', String(ai), ...engineInitFlags({ stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands, ante, anteBbPercent, payouts })];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 2) {
+    // engine/cli.js reads a value that starts with `--` as a missing value.
+    if (argv[i + 1].startsWith('--')) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 필요합니다.`);
+    flags[argv[i].slice(2)] = argv[i + 1];
+  }
+  try {
+    const aiCount = parseAiFlag(flags.ai);
+    // The launcher writes a participants file only for a non-empty roster.
+    const roster = Array.isArray(participants) && participants.length >= 1 ? participants : undefined;
+    resolveInitOptions(flags, { aiCount, participants: roster });
+    // The table size createGame takes, whatever the payout structure: init would refuse a
+    // larger table only after the launcher has locked and staged.
+    if (1 + (roster?.length ?? 0) + aiCount > 9) refuse('aiCount', '총 좌석은 2에서 9 사이여야 합니다.');
+  } catch (error) {
+    if (error.code !== 'USAGE' || error.field !== undefined) throw error;
+    refuse(INIT_FLAG_FIELDS[error.flag] ?? 'stack', error.message);
+  }
+}
 
 // New games use reference v3: 2–9 seats, deep stacks compared exactly at
 // 80–150BB (projected at 25–250BB), and push/fold at 15.5BB or less.
@@ -770,6 +853,9 @@ export function parseGameLoopArgs(argv) {
     ['--replay-reveal', 'replayReveal'],
     ['--hints','hints'],
     ['--deal-bias','dealBias'],
+    ['--ante', 'ante'],
+    ['--ante-bb-percent', 'anteBbPercent'],
+    ['--payouts', 'payouts'],
     ['--player-soft-ms', 'playerSoftMs'],
     ['--player-hard-ms', 'playerHardMs'],
     ['--retry-decision', 'retryDecisionId'],
@@ -792,10 +878,14 @@ export function parseGameLoopArgs(argv) {
     if (valueName === 'gameDir') sawGameDir = true;
     if (valueName === 'ai' || valueName === 'stack' || valueName === 'levelEvery' || valueName === 'levelMinutes'
       || valueName === 'stackBb' || valueName === 'hands' || valueName === 'port'
-      || valueName === 'playerSoftMs' || valueName === 'playerHardMs' || valueName === 'resultHoldSec') {
+      || valueName === 'playerSoftMs' || valueName === 'playerHardMs' || valueName === 'resultHoldSec'
+      || valueName === 'anteBbPercent') {
       parsed[valueName] = integerValue(value, arg, valueName === 'port' || valueName === 'resultHoldSec' ? 0 : 1);
     } else if (valueName === 'gameDir' || valueName === 'storeDir' || valueName === 'practiceFocusFile') {
       parsed[valueName] = path.resolve(value);
+    } else if (valueName === 'payouts') {
+      // A preset id, or the share list in parts of 10000 (`5000,3000,2000`).
+      parsed.payouts = /^\d+(,\d+)*$/.test(value) ? value.split(',').map((share) => integerValue(share, arg)) : value;
     } else {
       parsed[valueName] = value;
     }
@@ -829,6 +919,19 @@ export function parseGameLoopArgs(argv) {
     throw codedError('USAGE', '--replay-reveal는 all 또는 showdown입니다.');
   }
   if (parsed.hints !== undefined && !['on','off'].includes(parsed.hints)) throw codedError('USAGE','--hints는 on 또는 off입니다.');
+  // Issue 406: tournament rules of a new game. Resume keeps the stored config, and the
+  // engine (engine/cli.js init) checks the values against the mode and the seat count.
+  // The command line names an ante only as `--ante bb` (no ante is no flag); 'off' is a
+  // lobby setup value, and on the command line it would read as a cash game's option.
+  if (parsed.ante !== undefined && parsed.ante !== 'bb') throw codedError('USAGE', '--ante는 bb입니다.');
+  if (parsed.anteBbPercent !== undefined && parsed.ante !== 'bb') throw codedError('USAGE', '--ante-bb-percent는 --ante bb와 함께 씁니다.');
+  if (parsed.anteBbPercent !== undefined && parsed.anteBbPercent > 100) throw codedError('USAGE', '--ante-bb-percent는 10..100 정수입니다.');
+  if (parsed.resume && (parsed.ante !== undefined || parsed.anteBbPercent !== undefined || parsed.payouts !== undefined)) {
+    throw codedError('USAGE', '--ante·--ante-bb-percent·--payouts는 새 게임에서만 씁니다(재개는 저장된 설정을 씁니다).');
+  }
+  if (parsed.mode === 'cash-training' && (parsed.ante !== undefined || parsed.payouts !== undefined)) {
+    throw codedError('USAGE', 'cash-training은 --ante와 --payouts를 쓰지 않습니다.');
+  }
   if (parsed.dealBias !== undefined && !['off','light','strong'].includes(parsed.dealBias)) throw codedError('USAGE','--deal-bias는 off/light/strong입니다.');
   if (parsed.storeDir === undefined && parsed.hints === 'on') throw codedError('USAGE','--hints on은 --store-dir가 필요합니다.');
   if (parsed.retryDecisionId !== undefined && !parsed.resume) throw codedError('USAGE', '--retry-decision은 --resume과 함께 사용하세요.');
@@ -4972,6 +5075,16 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     const archivePath = path.join(root, 'hands', `hand-${String(handNo).padStart(4, '0')}.json`);
     return readJsonOptional(archivePath, 'HAND_RECORD');
   };
+  // Issue 406: a hand the final review reads as evidence (the machine review and the play
+  // report's checks) is this game's: through the record allow-list and under the game's
+  // rules (its ante, or none). Any other throws, and is left out as a missing archive is.
+  const gameHandRecord = (handNo, engine) => {
+    const record = fullHandRecord(handNo);
+    if (!record) return record;
+    rulesOfRecord(record);
+    if (!recordOfGameHolds(engine?.config, record)) throw codedError('HAND_RECORD_INVALID', `핸드 ${handNo} 기록이 이 게임의 규칙과 맞지 않습니다.`);
+    return record;
+  };
 
   // #288: the hands the host was dealt, counted the way engine stats count them (a
   // player is in a hand's sample when the hand dealt them holes). A host who busted
@@ -7459,7 +7572,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       const engine = readJsonOptional(engineStatePath, 'ENGINE_STATE');
       const records = [];
       for (let handNo = 1; handNo <= completed; handNo += 1) {
-        try { const record = fullHandRecord(handNo); if (record) records.push(record); } catch { /* shorter report */ }
+        try { const record = gameHandRecord(handNo, engine); if (record) records.push(record); } catch { /* shorter report */ }
       }
       out.gameLines = gameCheckLinesKo(gameChecksOf(records, {
         seats: Array.isArray(engine?.seats) ? engine.seats : [],
@@ -7529,9 +7642,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       const records = [];
       for (let handNo = 1; handNo <= completed; handNo += 1) {
         try {
-          const record = fullHandRecord(handNo);
+          const record = gameHandRecord(handNo, engine);
           if (record) records.push(record);
-        } catch { /* a missing archive only shortens the report */ }
+        } catch { /* a missing or foreign archive only shortens the report */ }
       }
       const review = validateReviewOutput(appendTrainingPendingToReview(machineReview({
         statsRaw, players, result: engine.result, evaluator: evaluatorText, records,
@@ -9085,7 +9198,14 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     replayReveal,
     hints,
     dealBias,
+    ante,
+    anteBbPercent,
+    payouts,
   } = {}) => {
+    // Issue 406: the payout list init receives is the one checked here - a copy taken by
+    // index before the first await, so a caller that keeps the array cannot change it.
+    payouts = copyPayoutList(payouts);
+    if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);
       if (opts.opponentRuntime !== undefined && opponentRuntime !== opts.opponentRuntime) throw jevError('OPPONENT_RUNTIME_MISMATCH');
@@ -9128,13 +9248,16 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         }
       }
       if (!preinitialized && (opponentRuntime ?? opponentRuntimeOf()) === 'jev' && ai !== 0) await (opts.jevPreflight ?? preflightJev)();
-      const initArgs = ['init', '--ai', String(ai), ...engineInitFlags({
+      const initArgs = ['init', '--ai', initArgText(ai), ...engineInitFlags({
         stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands,
         opponentRuntime: opponentRuntime ?? opponentRuntimeOf(),
         showdownPolicy,
         replayReveal,
         hints,
         dealBias,
+        ante,
+        anteBbPercent,
+        payouts,
       })];
       // Engine의 legacy --force는 PID-only server 정지를 포함한다. sidecar가
       // 안전하게 server lock을 없앤 후이므로 init에 force를 위임하지 않는다.
@@ -10129,6 +10252,33 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   };
 }
 
+// What the command line's new game hands to bootstrap (issue 406: exported so the
+// forwarding of every option is checked without starting a table).
+export function standaloneBootstrapArgs(args, preparedInitialization = null) {
+  return {
+    ai: args.ai,
+    stack: args.stack,
+    levelEvery: args.levelEvery,
+    levelMinutes: args.levelMinutes,
+    blinds: args.blinds,
+    mode: args.mode,
+    stackBb: args.stackBb,
+    hands: args.hands,
+    force: args.force,
+    practiceFocusFile: args.practiceFocusFile,
+    preinitialized: preparedInitialization,
+    skipLock: args.storeDir !== undefined,
+    opponentRuntime: args.opponentRuntime,
+    showdownPolicy: args.showdownPolicy,
+    replayReveal: args.replayReveal,
+    hints: args.hints,
+    dealBias: args.dealBias,
+    ante: args.ante,
+    anteBbPercent: args.anteBbPercent,
+    payouts: args.payouts,
+  };
+}
+
 export async function initializePreparedSession(gameDir, args) {
   if (args.hints !== undefined) {
     await new Promise((resolve,reject)=>execFile(process.execPath,[ENGINE_CLI,'capabilities'],childSpawnOptions({encoding:'utf8',timeout:5000,maxBuffer:4096}),(error,stdout)=>{
@@ -10141,7 +10291,7 @@ export async function initializePreparedSession(gameDir, args) {
     writeJsonAtomic(file, validateJevConfig(args.jevConfig ?? JEV_CONFIG));
     args = { ...args, jevConfigFile: file };
   }
-  const initArgs = ['init', '--ai', String(args.ai), '--game-dir', gameDir, ...engineInitFlags(args)];
+  const initArgs = ['init', '--ai', initArgText(args.ai), '--game-dir', gameDir, ...engineInitFlags(args)];
   if (Array.isArray(args.participants) && args.participants.length >= 1) {
     const file = path.join(gameDir, '.participants.json');
     writeJsonAtomic(file, {
@@ -10212,6 +10362,17 @@ async function attachStudyBeforeCommit(storeDir, lockHandle) {
 }
 
 export async function prepareGameSession(args, { resolver, loopOptions = {}, onReserve } = {}) {
+  // Issue 406: the settings are read from a copy taken before the first await, so a caller
+  // that reuses its object or its payout list cannot change what was checked. A store game
+  // is initialized here and is checked here; a game directory is initialized by bootstrap,
+  // which checks the settings it is given (they may arrive only there).
+  args = { ...args };
+  args.payouts = copyPayoutList(args.payouts);
+  // The roster counts the seats the payouts are checked on, and init seats it.
+  if (Array.isArray(args.participants)) {
+    args.participants = args.participants.map((row) => (row && typeof row === 'object' ? { ...row } : row));
+  }
+  if (!args.resume && args.storeDir !== undefined) assertNewGameRules(args);
   if (!args.resume && args.opponentRuntime === 'jev' && args.ai !== 0) await (loopOptions.jevPreflight ?? preflightJev)();
   loopOptions = { ...loopOptions, pace:args.pace ?? loopOptions.pace,
     ...((args.resultHoldSec ?? loopOptions.resultHoldSec) !== undefined ? { resultHoldSec: args.resultHoldSec ?? loopOptions.resultHoldSec } : {}),
@@ -10358,25 +10519,7 @@ async function main() {
     });
     let resumed;
     if (args.resume) {resumed = await loop.resume({ skipLock: args.storeDir !== undefined });if(resumed?.code==='GAME_ENDED')fs.writeSync(1,JSON.stringify(resumed)+'\n');}
-    else await loop.bootstrap({
-      ai: args.ai,
-      stack: args.stack,
-      levelEvery: args.levelEvery,
-      levelMinutes: args.levelMinutes,
-      blinds: args.blinds,
-      mode: args.mode,
-      stackBb: args.stackBb,
-      hands: args.hands,
-      force: args.force,
-      practiceFocusFile: args.practiceFocusFile,
-      preinitialized: preparedInitialization,
-      skipLock: args.storeDir !== undefined,
-      opponentRuntime: args.opponentRuntime,
-      showdownPolicy: args.showdownPolicy,
-      replayReveal: args.replayReveal,
-      hints: args.hints,
-      dealBias: args.dealBias,
-    });
+    else await loop.bootstrap(standaloneBootstrapArgs(args, preparedInitialization));
     if (resumed?.code!=='GAME_ENDED') await loop.run();
   } catch (error) {
     // 정상 SIGTERM 처리 중의 STOPPING은 실패가 아니다. 다른 runtime/cleanup
