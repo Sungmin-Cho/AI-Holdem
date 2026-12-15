@@ -151,7 +151,15 @@ test('a release cell of three different classes has pinned bytes, so the order o
   for (let o = 0; o < 12; o += 1) view.setUint16(o * 2, counts[o], true);
   assert.equal(hex(stored), '26004800000005008303051b0f000e00c0030300c5035f00');
   assert.equal(counts[12], 17);
-  assert.notDeepEqual([...sampleCell(0, 25, 1)], [...counts]); // another asking order is another cell
+  // The same three classes in the order AA, KK, AKs: the first hand has six combos and the last four, so each
+  // hand must be drawn from its own list (the 13th count, 96, was recomputed outside this code too).
+  const other = sampleCell(0, 25, 1);
+  assert.equal(other.reduce((sum, n) => sum + n, 0), RELEASE.samples);
+  const otherStored = new Uint8Array(24);
+  const otherView = new DataView(otherStored.buffer);
+  for (let o = 0; o < 12; o += 1) otherView.setUint16(o * 2, other[o], true);
+  assert.equal(hex(otherStored), '2500000034000500281ba00313000700d803050088030b00');
+  assert.equal(other[12], 96);
 });
 
 test('a clash redraws all three hands, not only the one that clashed', () => {
