@@ -487,16 +487,21 @@ export async function runLobbyJourney(outDir) {
     assert.deepEqual(JSON.parse(await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;return JSON.stringify([...d.querySelectorAll('#participants-list .amount-pair span')].filter((node)=>{const range=d.createRange();range.selectNodeContents(node);return new Set([...range.getClientRects()].map((rect)=>Math.round(rect.top))).size!==1;}).map((node)=>node.textContent));})()")), []);
     await browser(["screenshot", path.join(outDir, "tournament-participants.png")]);
     check("tournament-hud-prizes");
-    // On a phone the header shows every label with its value, also at a late level while the
-    // connection is lost. A copy of the header is painted, as this game stays at its first level.
+    // On a phone the header stays one line high, as the table takes the rest of the screen: at a
+    // late level it scrolls sideways to every label with its value, and a lost connection shows
+    // without scrolling. A copy of the header is painted, as this game stays at its first level.
     await browser(["set", "viewport", "360", "800"]);
     assert.deepEqual(JSON.parse(await evaluate(`(async()=>{
       const {paintShellContext}=await import('/shell-context.js');
       const live=document.querySelector('#shell-context'),copy=live.cloneNode(false);copy.removeAttribute('id');live.after(copy);
-      paintShellContext(copy,{handNo:88,handLimit:null,blinds:[3200,6400],level:8,ante:6400,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,conn:'retry'});
-      const cut=[live,copy].flatMap((header)=>{const room=header.getBoundingClientRect();return [...header.children].filter((item)=>{const box=item.getBoundingClientRect();return !box.width||box.right>room.right+0.5||box.bottom>room.bottom+0.5;}).map((item)=>item.textContent);});
-      const shown=copy.children.length;copy.remove();return JSON.stringify({shown,cut});
-    })()`)), { shown: 5, cut: [] });
+      const paint=(context)=>{paintShellContext(copy,{handNo:88,handLimit:null,levelSecondsLeft:95,levelLeft:null,sessionNet:null,gameOver:false,...context});return copy.getBoundingClientRect();};
+      const inside=(item)=>{const room=copy.getBoundingClientRect(),box=item.getBoundingClientRect();return box.width>0&&box.left>=room.left-0.5&&box.right<=room.right+0.5&&box.bottom<=room.bottom+0.5;};
+      const height=paint({blinds:[25,50],level:1,conn:'on'}).height;
+      const late=paint({blinds:[3200,6400],level:8,ante:6400,conn:'retry'}).height;
+      const first=[...copy.children].filter(inside).map((item)=>item.textContent);
+      const reached=[...copy.children].map((item)=>{copy.scrollLeft=item.offsetLeft-copy.offsetLeft;return inside(item)?item.textContent:null;});
+      copy.remove();return JSON.stringify({oneLine:late===height,connection:first.includes('연결 재연결 중'),reached});
+    })()`)), { oneLine: true, connection: true, reached: ['핸드 88', '레벨 8 · 3,200/6,400', '앤티 6,400', '다음 레벨 1:35', '연결 재연결 중'] });
     await browser(["screenshot", path.join(outDir, "tournament-header-phone.png")]);
     await browser(["set", "viewport", "1280", "900"]);
     // Finish a hand: an aborted game's equities are the last finished hand's.

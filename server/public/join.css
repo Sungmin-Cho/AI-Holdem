@@ -108,9 +108,11 @@ body.has-game #final { flex: none; max-height: 45vh; overflow: auto; margin: 0; 
   body.has-game .member-role,
   body.has-game .help-menu__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   body.has-game .app-header .ui-btn { padding: 0 var(--sp-2); }
-  /* The hand context gets its own line under the controls, and a second one only when an ante,
-     large blinds or a lost connection need it: no label is parted from its value, and none is cut. */
-  body.has-game .shell-context { order: 10; flex: 1 0 100%; overflow: hidden; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  /* The hand context gets its own line under the controls, always one line high, as the table below
+     takes the rest of the screen. A longer one (an ante, large blinds) scrolls sideways like the
+     table's own top bar; a lost connection comes first, where it shows without scrolling. */
+  body.has-game .shell-context { order: 10; flex: 1 0 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  body.has-game .shell-context > :has(.shell-conn) { order: -1; }
   body.has-game #help-menu { width: var(--tap); padding: 0; }
   body.has-game #help-menu::before { content: "?" / ""; font-size: var(--fs-16); }
   /* The table's HUD row holds its tools on the right: the pause note takes the

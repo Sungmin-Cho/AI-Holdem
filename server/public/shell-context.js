@@ -29,7 +29,7 @@ export function paintShellContext(node, context, { doc = globalThis.document, pr
     const net = formatAmount(context.sessionNet, context.blinds?.[1] ?? null, preference, true).primary;
     add('손익', net, context.sessionNet > 0 ? 'ui-pos' : context.sessionNet < 0 ? 'ui-neg' : '');
   }
-  if (context.conn !== 'on') add('연결', context.conn === 'retry' ? '재연결 중' : '종료');
+  if (context.conn !== 'on') add('연결', context.conn === 'retry' ? '재연결 중' : '종료', 'shell-conn');
   node.replaceChildren(...parts);
   node.hidden = parts.length === 0;
 }
