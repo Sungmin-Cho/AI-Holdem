@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {finalScreen,rankPlayers,summarizeHands,graphPoints} from '../server/public/final-summary.js';
+import {finalScreen,rankPlayers,rankLabel,summarizeHands,graphPoints} from '../server/public/final-summary.js';
 test('final screen opens before review and distinguishes final review absence',()=>{
  assert.deepEqual(finalScreen({view:{gameOver:true}}),{open:true,review:'pending'});
  assert.deepEqual(finalScreen({sessionEnded:true}),{open:true,review:'absent'});
@@ -79,4 +79,27 @@ test('cash results read in the fixed big blind without a meaningless final stack
   assert.equal(nodes.filter(node=>node.tag==='line'&&node.attrs.class==='final-chart-zero').length,1);
   assert.ok(nodes.some(node=>node.textContent==='핸드 1 · 팟 3 BB'),'pot sizes are formatted, never raw chips');
  } finally {if(prior===undefined)delete globalThis.document;else globalThis.document=prior;}
+});
+
+// Issue 406: a tournament that records its places is ranked by them, shared places together;
+// the players still in play have no place yet and stand above, by chips.
+test('recorded placements rank a tournament; without them, or with a gap, the ranking is by chips as before',()=>{
+ const players=[['a',0,true],['b',700,false],['c',0,true],['d',300,false],['e',0,true]]
+  .map(([playerId,finalStack,out])=>({playerId,name:playerId.toUpperCase(),kind:'ai',finalStack,out,net:finalStack-200}));
+ const placements=[{playerId:'e',place:5,placeTo:5,prize:0},{playerId:'c',place:3,placeTo:4,prize:1000},{playerId:'a',place:3,placeTo:4,prize:1000}];
+ const tournament={payouts:{presetId:'sng-50-30-20',shares:[5000,3000,2000]},ranking:'recorded',placements};
+ const summary={complete:true,players,tournament};
+ const rows=rankPlayers({summary,view:null});
+ assert.deepEqual(rows.map(row=>[row.playerId,row.rank,row.rankTo,row.prize]),
+  [['b',null,null,null],['d',null,null,null],['a',3,4,1000],['c',3,4,1000],['e',5,5,0]]);
+ assert.ok(rows.every(row=>Object.hasOwn(row,'net')));
+ assert.deepEqual(rows.map(rankLabel),['미확정','미확정','3–4','3–4','5']);
+ // Totals that could not be read lose the net, not the places.
+ const view={mode:'tournament',seats:players.map(({finalStack,net:_net,...row})=>({...row,stack:finalStack}))};
+ assert.deepEqual(rankPlayers({summary:{...summary,complete:false},view}).map(row=>[row.playerId,row.rank]),rows.map(row=>[row.playerId,row.rank]));
+ // A gap in the places falls back to the chips ranking, the one other games have.
+ const plain=rankPlayers({summary:{complete:true,players},view:null});
+ assert.deepEqual(rankPlayers({summary:{...summary,tournament:{...tournament,ranking:'incomplete',placements:[]}},view:null}),plain);
+ assert.deepEqual(plain.map(row=>row.rank),[1,2,3,3,3]);
+ assert.deepEqual([rankLabel({rank:1}),rankLabel({})],['1','—']);
 });

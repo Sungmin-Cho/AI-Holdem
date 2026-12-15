@@ -1,13 +1,17 @@
 // Host-only learning aids for the app server (learning calibration D13). Each
 // reads committed session files and projects a closed set of public fields:
 // - hud: the engine's cumulative public-observation counts, the same numbers
-//   the AI players receive, so the host plays with no less information;
-// - report: deterministic process checks over the host's completed hands;
+//   the AI players receive, so the host plays with no less information, and a
+//   tournament's placements, prizes and ICM equities (issue 406);
+// - report: deterministic process checks over the host's completed hands, and the
+//   host's ICM equity before and after each in a tournament with placements;
 // - reveal: each AI's configured style, only once the final review is out.
 // Participant and spectator routes never call these.
 import { aggressionFactor, preflopRates } from '../engine/views.js';
-import { isHumanSeat, seatLabel } from '../shared/seat-roles.js';
+import { HOST_ID, isHumanSeat, seatLabel } from '../shared/seat-roles.js';
 import { recordOfGameHolds, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
+import { payoutsOf } from '../shared/payouts.js';
+import { handEquities, standingsOf } from '../shared/tournament-equity.js';
 import { gameCheckLinesKo, mergeGameSummaries, summarizeGame } from '../training/play-report.js';
 import { toProcessReview } from '../training/process-review.js';
 import { decisionFacts, detectorLinesKo, processDetectors } from './review-facts.js';
@@ -23,6 +27,7 @@ const nameOf = (seat) => (isHumanSeat(seat) ? seatLabel(seat) : seat.name ?? sea
 
 export function hudFromState(state) {
   const seats = Array.isArray(state?.seats) ? state.seats : [];
+  const tournament = standingsOf(state);
   return {
     schemaVersion: 1,
     handNo: Number.isSafeInteger(state?.handNo) ? state.handNo : 0,
@@ -38,6 +43,7 @@ export function hudFromState(state) {
         af: finite(aggressionFactor(raw)),
       };
     }),
+    ...(tournament ? { tournament } : {}),
   };
 }
 
@@ -108,6 +114,21 @@ export function readHud(sessionDir) {
   return hudFromState(readJson(sessionDir, ['state.json'], STATE_MAX));
 }
 
+// The host's prize equity over each completed hand it was dealt in (issue 406): public stacks
+// and the payout structure alone. A hand whose stacks cannot be read has none.
+function hostEquities(state, records) {
+  if (!Array.isArray(state?.placements)) return {};
+  const payouts = payoutsOf(state.config);
+  const equity = [];
+  for (const record of records) {
+    try {
+      const { start, end } = handEquities(payouts, record);
+      if (Object.hasOwn(start, HOST_ID)) equity.push({ handNo: record.handNo, start: start[HOST_ID], end: end[HOST_ID] });
+    } catch { /* no equity for this hand */ }
+  }
+  return { equity };
+}
+
 // Completed hands only: the archive files, plus the last hand while its archive
 // is still pending. A missing or unreadable hand is skipped and counted.
 export function readReport(sessionDir) {
@@ -140,7 +161,7 @@ export function readReport(sessionDir) {
     seats: Array.isArray(state?.seats) ? state.seats : [],
     reveal: state?.config?.replayReveal === 'all' ? 'all' : 'showdown',
     key: `${sessionDir}\u0000${typeof state?.sessionToken === 'string' ? state.sessionToken : ''}`,
-  }), unreadable };
+  }), ...hostEquities(state, records), unreadable };
 }
 
 export function readReveal(sessionDir, phase) {

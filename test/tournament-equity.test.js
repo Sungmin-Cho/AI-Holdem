@@ -1,0 +1,158 @@
+// Issue 406 (part B): a tournament's placements, prizes and ICM equities as its displays
+// read them (shared/tournament-equity.js), and the responses that carry them.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { handEquities, placementsOf, standingsOf } from '../shared/tournament-equity.js';
+import { payoutsOf } from '../shared/payouts.js';
+import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
+import { hudFromState } from '../tools/host-insights.js';
+
+const SNG = payoutsOf({ payouts: { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] } });
+const WTA = payoutsOf({});
+const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 1e-6, `${label}: ${actual} is not ${expected}`);
+const total = (shares) => Object.values(shares).reduce((sum, share) => sum + share, 0);
+
+// A three-handed 50/30/20 game with these stacks, the hand not started.
+function game(stacks, { payouts = 'sng-50-30-20', ...options } = {}) {
+  const state = createGame({ aiCount: stacks.length - 1, startStack: 1000, levelEvery: 50, payouts, ...options });
+  state.button = 0;
+  state.seats.forEach((seat, index) => { seat.stack = stacks[index]; });
+  return state;
+}
+function playOut(state, choose, deck) {
+  let next = startHand(state, deck ? { deck } : {}).state;
+  while (!legalFor(next).handOver) {
+    const legal = legalFor(next);
+    const [action, amount] = choose(legal);
+    next = applyAction(next, legal.toAct, action, amount).state;
+  }
+  return next;
+}
+const foldRound = (legal) => [legal.canCheck ? 'check' : 'fold'];
+const shove = (legal) => (legal.canRaise ? ['raise', legal.maxRaiseTo] : [legal.canCheck ? 'check' : 'call']);
+// Three-handed with the button moving to p1: cards go round p2, user, p1, then the board.
+const FULL_DECK = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A'].flatMap((rank) => ['c', 'd', 'h', 's'].map((suit) => rank + suit));
+const deckWith = (front) => [...front, ...FULL_DECK.filter((card) => !front.includes(card))];
+const P1_WINS = deckWith(['7h', 'Ks', 'As', '2c', 'Kd', 'Ah', '3d', '8s', '9c', 'Jd', '4h']);
+const USER_WINS = deckWith(['7h', 'As', 'Ks', '2c', 'Ah', 'Kd', '3d', '8s', '9c', 'Jd', '4h']);
+
+test('T1: a hand\'s equities are ICM before it and, after it, each place paid plus ICM for the rest', () => {
+  // Hand-worked: stacks 50/30/20 for 50/30/20 (parts of 10000).
+  const { start } = handEquities(SNG, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 50, p1: 30, p2: 20 } });
+  near(start.user, (25 + 375 / 28) * 100, 'first');
+  near(start.p1, 3275, 'second');
+  near(start.p2, (10 + 132 / 7) * 100, 'third');
+  // p2 busts third and takes 20%; the two left play for 50% and 30%.
+  const bust = handEquities(SNG, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 75, p1: 25, p2: 0 } });
+  assert.deepEqual(bust.start, start);
+  near(bust.end.p2, 2000, 'third place');
+  near(bust.end.user, 3000 + 2000 * 0.75, 'three quarters of the chips');
+  near(bust.end.p1, 3000 + 2000 * 0.25, 'a quarter of the chips');
+  // Two bust with equal starting stacks: places 2 and 3 are shared, the survivor takes first.
+  const shared = handEquities(SNG, { startStacks: { user: 60, p1: 20, p2: 20 }, endStacks: { user: 100, p1: 0, p2: 0 } });
+  assert.deepEqual(shared.end, { user: 5000, p1: 2500, p2: 2500 });
+  // A larger starting stack finishes higher.
+  assert.deepEqual(handEquities(SNG, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 100, p1: 0, p2: 0 } }).end, { user: 5000, p1: 3000, p2: 2000 });
+  // Winner-take-all equity is the chip share.
+  assert.deepEqual(handEquities(WTA, { startStacks: { user: 50, p1: 30, p2: 20 }, endStacks: { user: 80, p1: 20, p2: 0 } }),
+    { start: { user: 5000, p1: 3000, p2: 2000 }, end: { user: 8000, p1: 2000, p2: 0 } });
+  for (const { start: before, end } of [bust, shared]) near(total(before), total(end), 'nothing is paid twice');
+});
+
+test('T2: seats out before the hand are not in it, and the prizes left are those of the seats that are', () => {
+  // Heads-up for 50% and 30%: third place is paid already. The engine lists an out seat's
+  // end stack (zero), never its start stack.
+  const { start, end } = handEquities(SNG, { startStacks: { user: 60, p1: 40 }, endStacks: { user: 100, p1: 0, p2: 0 } });
+  near(start.user, 3000 + 2000 * 0.6, 'the prizes of two places');
+  near(start.p1, 3000 + 2000 * 0.4, 'the prizes of two places');
+  assert.deepEqual(end, { user: 5000, p1: 3000 });
+  // A record that lists an out seat with no chips reads the same.
+  assert.deepEqual(handEquities(SNG, { startStacks: { user: 60, p1: 40, p2: 0 }, endStacks: { user: 100, p1: 0, p2: 0 } }), { start, end });
+});
+
+test('T3: standings read the stacks a hand started with, the settled stacks between hands, and the last finished hand of an aborted game', () => {
+  const state = game([500, 300, 200]);
+  const settled = standingsOf(state);
+  assert.equal(settled.basis, 'settled');
+  assert.deepEqual(settled.payouts, { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] });
+  assert.deepEqual(settled.seats.map((row) => [row.playerId, row.stack, row.chipShare]), [['user', 500, 5000], ['p1', 300, 3000], ['p2', 200, 2000]]);
+  near(settled.seats[0].equity, (25 + 375 / 28) * 100, 'equity');
+  // In a hand the blinds are in the pot; the equity is still the one the hand began with.
+  const live = startHand(state).state;
+  assert.notEqual(live.seats.map((seat) => seat.stack).join(), '500,300,200');
+  const during = standingsOf(live);
+  assert.equal(during.basis, 'hand-start');
+  assert.deepEqual(during.seats, settled.seats);
+  // An abort leaves the open hand's chips nowhere: before any finished hand there is nothing to say.
+  const abort = (current) => ({ ...current, gameOver: true, result: 'abort', hand: null, phase: 'idle' });
+  assert.deepEqual([standingsOf(abort(live)).basis, standingsOf(abort(live)).seats], [null, []]);
+  const played = playOut(state, foldRound);
+  const reopened = startHand(played).state;
+  const stopped = standingsOf(abort(reopened));
+  assert.equal(stopped.basis, 'last-hand');
+  assert.deepEqual(stopped.seats.map((row) => row.stack), Object.values(played.lastHand.endStacks));
+  near(stopped.seats.reduce((sum, row) => sum + row.equity, 0), 10000, 'the whole pool');
+});
+
+test('T4: placements are the engine\'s rows with their prizes; a missing or damaged row makes them incomplete, never a guess', () => {
+  // The short stack busts third; the two left play on.
+  const state = playOut(game([500, 300, 200]), shove, P1_WINS);
+  assert.deepEqual(state.seats.map((seat) => seat.stack), [200, 800, 0]);
+  const read = placementsOf(state);
+  assert.deepEqual(read, {
+    payouts: { presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] },
+    ranking: 'recorded',
+    placements: [{ playerId: 'p2', place: 3, placeTo: 3, prize: 2000 }],
+  });
+  const standings = standingsOf(state);
+  assert.deepEqual(standings.seats, [
+    { playerId: 'user', stack: 200, chipShare: 2000, equity: 3400 },
+    { playerId: 'p1', stack: 800, chipShare: 8000, equity: 4600 },
+  ]);
+  // One winner takes all the chips: every place is paid, the last one standing's too.
+  const won = playOut(game([500, 300, 200]), shove, USER_WINS);
+  assert.equal(won.result, 'win');
+  assert.deepEqual(placementsOf(won).placements.map((row) => [row.playerId, row.place, row.prize]), [['p2', 3, 2000], ['p1', 2, 3000], ['user', 1, 5000]]);
+  assert.deepEqual(standingsOf(won).seats, [{ playerId: 'user', stack: 1000, chipShare: 10000, equity: 5000 }]);
+  // Equal stacks out in one hand share the prizes of the places they cover.
+  const tied = playOut(game([600, 200, 200]), shove, USER_WINS);
+  assert.deepEqual(placementsOf(tied).placements.map((row) => [row.playerId, row.place, row.placeTo, row.prize]).sort(),
+    [['p1', 2, 3, 2500], ['p2', 2, 3, 2500], ['user', 1, 1, 5000]]);
+  const damages = {
+    'no row for a seat that is out': (rows) => { rows.shift(); },
+    'a seat not at the table': (rows) => { rows[0].playerId = 'p7'; },
+    'the same seat twice': (rows) => { rows.push({ ...rows[0] }); },
+    'a place past the table': (rows) => { rows[0].placeTo = 4; },
+    'a place that is no number': (rows) => { rows[0].place = '3'; },
+    'places the wrong way round': (rows) => { rows[0].place = rows[0].placeTo + 1; },
+    'no row at all': (rows) => { rows[0] = null; },
+  };
+  for (const [label, damage] of Object.entries(damages)) {
+    const changed = structuredClone(state);
+    damage(changed.placements);
+    assert.deepEqual([placementsOf(changed).ranking, placementsOf(changed).placements], ['incomplete', []], label);
+    assert.deepEqual(standingsOf(changed).seats, standings.seats, label);
+  }
+  // A seat still in play has no place while another one is too.
+  const alive = structuredClone(game([500, 300, 200]));
+  alive.placements.push({ playerId: 'p1', place: 1, placeTo: 1, handNo: 1, startStack: 300 });
+  assert.equal(placementsOf(alive).ranking, 'incomplete');
+});
+
+test('T5: a cash game and a tournament from before placements have no standings, and their HUD is as it was', () => {
+  const golden = JSON.parse(fs.readFileSync(new URL('./fixtures/rules-v2-golden/golden.json', import.meta.url), 'utf8'));
+  for (const { initial } of golden.games) {
+    assert.equal(standingsOf(initial), null);
+    assert.equal(placementsOf(initial), null);
+    assert.deepEqual(Object.keys(hudFromState(initial)), ['schemaVersion', 'handNo', 'players']);
+  }
+  const cash = createGame({ mode: 'cash-training', aiCount: 2, startStack: 1000, levelEvery: null, handLimit: 3 });
+  assert.equal(standingsOf(cash), null);
+  assert.deepEqual(Object.keys(hudFromState(cash)), ['schemaVersion', 'handNo', 'players']);
+  // A new tournament's HUD carries them beside the same counts.
+  const state = startHand(game([500, 300, 200])).state;
+  const { tournament, ...rest } = hudFromState(state);
+  assert.deepEqual(tournament, standingsOf(state));
+  assert.deepEqual(Object.keys(rest), ['schemaVersion', 'handNo', 'players']);
+});
