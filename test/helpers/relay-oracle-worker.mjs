@@ -14,23 +14,26 @@ import { createSessionControl } from '../../tools/session-control.js';
 // `node --test` with no file list runs every file under test/, this one too: run that way, outside the
 // oracle's worker, it patches nothing and does nothing.
 const inOracle = !isMainThread && workerData?.relayOracle === true;
-const { port, flag, root, token, parkedWaitMs, recordWaitMs } = inOracle ? workerData : {};
+const { port, flag, root, token, recordWaitMs, fault } = inOracle ? workerData : {};
 const epoch = inOracle ? gameEpochOf(token) : null;
 const CONTROL_FILE = '.session-control.json';
 
 // The relay's timers that the recording controls: each stream's 15 s heartbeat never fires on its own (its
-// callback is kept, and a 'heartbeat' read runs it), and the wait the loop parks is seen registered by its
-// timer, whose length no other timer of the relay has.
+// callback is kept, and a 'heartbeat' read runs it), and the long poll the loop parks is seen registered by
+// its timer (server/server.js attachWait, the one timer of that length the relay sets), which then never
+// fires: how long a case leaves the loop waiting is the case's to say, not this thread's clock's.
 const realSetInterval = globalThis.setInterval, realSetTimeout = globalThis.setTimeout;
-let lastHeartbeat = null, parkedRegistered = null;
+let lastHeartbeat = null, parking = null;
 if (inOracle) {
   globalThis.setInterval = function (fn, ms, ...rest) {
     if (ms === 15000) { lastHeartbeat = fn; const id = realSetInterval.call(this, fn, 2 ** 31 - 1, ...rest); id.unref?.(); return id; }
     return realSetInterval.call(this, fn, ms, ...rest);
   };
   globalThis.setTimeout = function (fn, ms, ...rest) {
-    const id = realSetTimeout.call(this, fn, ms, ...rest);
-    if (ms === parkedWaitMs && parkedRegistered) { const done = parkedRegistered; parkedRegistered = null; done(); }
+    if (!parking || ms !== parking.timeoutMs) return realSetTimeout.call(this, fn, ms, ...rest);
+    const { registered } = parking; parking = null;
+    const id = realSetTimeout.call(this, fn, 2 ** 31 - 1, ...rest); id.unref?.();
+    registered();
     return id;
   };
 }
@@ -103,7 +106,10 @@ async function attachStream(relay, after) {
         if (done) break;
         const parts = (rest + decoder.decode(value, { stream: true })).split('\n\n');
         rest = parts.pop();
-        stream.records.push(...parts);
+        for (const record of parts) {
+          if (fault?.loseFrame !== undefined && record.startsWith(`id: ${fault.loseFrame}\n`)) { delete fault.loseFrame; continue; }
+          stream.records.push(record);
+        }
         if (parts.length) wake();
       }
     } catch { /* aborted */ }
@@ -133,6 +139,9 @@ async function endOfAttach(stream) {
 
 async function startRelay(dir, after) {
   const relay = await startServer({ gameDir: dir, port: 0, token, controlProtocolVersion: 1 });
+  try { return { relay, stream: await openStream(relay, after) }; } catch (error) { await relay.close().catch(() => {}); throw error; }
+}
+async function openStream(relay, after) {
   // Ready once it answers a read.
   await http(relay, 'snapshot');
   const stream = await attachStream(relay, after);
@@ -140,7 +149,7 @@ async function startRelay(dir, after) {
   await endOfAttach(stream);
   if (stream.records.length !== 1) throw new Error(`relay recording: the host stream attached at its revision sent ${JSON.stringify(stream.records.slice(1))}`);
   stream.records.length = 0;
-  return { relay, stream };
+  return stream;
 }
 async function closeLive() {
   if (!live) return;
@@ -149,14 +158,19 @@ async function closeLive() {
   await closeStream(current.stream);
   await current.relay.close();
 }
+// An op or a read that failed leaves the relay where its history no longer says (a publication it committed,
+// its frame not seen, say): that relay and its store are let go, and the next call starts from a fresh store.
+async function discardLive() {
+  parking = null; replacing = false;
+  await closeLive().catch(() => {});
+}
 async function freshLive() {
   await closeLive();
   const dir = path.join(root, `store-${++stores}`);
   fs.mkdirSync(dir, { mode: 0o700 });
   createSessionControl(dir, epoch);
   replacing = false;
-  live = { dir, keys: [], revision: 0, parked: new Map() };
-  Object.assign(live, await startRelay(dir, 0));
+  live = { dir, keys: [], revision: 0, parked: new Map(), ...await startRelay(dir, 0) };
 }
 
 async function apply(op) {
@@ -178,7 +192,7 @@ async function apply(op) {
     // stream's own connection may deliver it after the answer's).
     if (answer.status === 200) await waitFor('the action\'s hint-clear', () => stream.records.slice(from).some((record) => record.startsWith('event: hint-clear\n')));
     if (parked) {
-      // A wait the loop parked on this decision: the acceptance answers it, and nothing else does.
+      // The long poll the loop parked on this decision: the acceptance answers it, and nothing else does.
       const result = await Promise.race([parked.answer, pause(answer.status === 200 ? recordWaitMs : 50).then(() => 'open')]);
       if (answer.status === 200) {
         if (result === 'open' || result === null) throw new Error('relay recording: an accepted action did not answer the parked wait');
@@ -186,19 +200,20 @@ async function apply(op) {
         output.waitAnswer = result;
       } else if (result !== 'open') throw new Error(`relay recording: a refused action ended the parked wait: ${JSON.stringify(result)}`);
     }
-  } else if (op.type === 'park') {
+  } else if (op.type === 'wait') {
+    // The loop's wait on a decision, with the time it gives it (tools/game-loop.js waitOnlyForUser :8359-8371).
+    // With none (a drain) the relay answers it: the receipt it holds, or the timeout. A long poll it answers
+    // when it holds a receipt; otherwise the poll parks (`answer` null), until an action arrives.
     if (live.parked.has(op.decisionId)) throw new Error('relay recording: a second wait parked on one decision');
     const abort = new AbortController();
-    const registered = new Promise((resolve) => { parkedRegistered = resolve; });
-    const waited = fetch(`http://127.0.0.1:${relay.port}/api/wait-action?expectDecisionId=${encodeURIComponent(op.decisionId)}&timeoutMs=${parkedWaitMs}&token=${encodeURIComponent(token)}`,
+    const registered = new Promise((resolve) => { if (op.timeoutMs > 0) parking = { timeoutMs: op.timeoutMs, registered: () => resolve('parked') }; });
+    const waited = fetch(`http://127.0.0.1:${relay.port}/api/wait-action?expectDecisionId=${encodeURIComponent(op.decisionId)}&timeoutMs=${op.timeoutMs}&token=${encodeURIComponent(token)}`,
       { signal: abort.signal }).then(async (response) => ({ status: response.status, text: await response.text() }), () => null);
-    // A wait the relay can answer at once (a receipt it holds for the decision) registers no timer.
-    const first = await Promise.race([registered.then(() => 'parked'), waited.then((result) => ({ result }))]);
-    parkedRegistered = null;
-    if (first !== 'parked') throw new Error(`relay recording: the wait was answered at once: ${JSON.stringify(first.result)}`);
-    live.parked.set(op.decisionId, { abort, answer: waited });
-  } else if (op.type === 'take') {
-    answer = await http(relay, `wait-action?expectDecisionId=${encodeURIComponent(op.decisionId)}&timeoutMs=0`);
+    const first = await Promise.race([registered, waited]);
+    parking = null;
+    if (first === null) throw new Error('relay recording: the loop\'s wait failed');
+    if (first === 'parked') live.parked.set(op.decisionId, { abort, answer: waited });
+    else answer = first;
   } else if (op.type === 'gate') {
     createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
   } else if (op.type === 'unreadable') {
@@ -206,12 +221,14 @@ async function apply(op) {
   } else if (op.type === 'readable') {
     replacing = false;
   } else if (op.type === 'restart') {
-    // The same store under a new relay: what it restores (receipt, revision, history) is recorded with the
-    // restart, beside what the old relay answered just before it stopped.
+    // The same store under the resumed session's relay: what it restores (receipt, revision, history) is
+    // recorded with the restart, beside what the old relay answered just before it stopped. The resumed loop
+    // closes the gate before it starts its relay (tools/game-loop.js ensureServer :2490, startPaused).
     const before = { status: await http(relay, 'action-status'), backlog: await attachRead(0) };
     if (live.parked.size) throw new Error('relay recording: a restart with a parked wait');
     await closeStream(stream);
     await relay.close();
+    createSessionControl(live.dir, epoch, { startPaused: true, mustExist: true });
     Object.assign(live, await startRelay(live.dir, live.revision));
     output.before = before;
     output.after = { status: await http(live.relay, 'action-status'), backlog: await attachRead(0) };
@@ -268,12 +285,15 @@ if (inOracle) {
   port.on('message', async (message) => {
     let reply;
     try {
-      reply = message.type === 'close' ? { result: await closeLive() ?? null } : { result: await handle(message) };
-    } catch (error) { reply = { error: String(error?.stack ?? error) }; }
+      if (fault?.stall === 'call') await new Promise(() => {});
+      reply = { result: await handle(message) };
+    } catch (error) { await discardLive(); reply = { error: String(error?.stack ?? error) }; }
     port.postMessage(reply);
     Atomics.store(flag, 0, 1);
     Atomics.notify(flag, 0);
   });
-  Atomics.store(flag, 0, 2);
-  Atomics.notify(flag, 0);
+  if (fault?.stall !== 'start') {
+    Atomics.store(flag, 0, 2);
+    Atomics.notify(flag, 0);
+  }
 }

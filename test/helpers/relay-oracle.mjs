@@ -1,8 +1,8 @@
 // #397: the relay's outputs, recorded from the real relay instead of built by hand.
 //
 // A relay output is a function of the state-changing inputs the relay received, in order: the loop's
-// publications, the actions that reached it, the loop's waits, the gate and the control file, a restart
-// on the same store. So the unit of recording is a node of a trie of those input histories (`op`s). Each
+// publications, the actions that reached it, the loop's waits (each with the time the loop gives it), the
+// gate and the control file, a restart on the same store. So the unit of recording is a node of a trie of those input histories (`op`s). Each
 // node records what its op produced (the op's HTTP answer, and the records the relay wrote meanwhile to a
 // host stream attached from the start) and the answers of reads made there (a snapshot, an action-status
 // read, a stream attached with a given cursor, a heartbeat), which change nothing. A node's outputs are
@@ -19,18 +19,21 @@
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads';
 import { createOwnedTempDir, registerOwnedServer } from './owned-fixtures.mjs';
 
-const PARKED_WAIT_MS = 600000;
 const RECORD_WAIT_MS = 20000;
 const CALL_TIMEOUT_MS = 120000;
 
 const keyOf = (value) => JSON.stringify(value);
 
-export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS, startTimeoutMs = CALL_TIMEOUT_MS }) {
+// `fault`: what the recording's own tests make go wrong, once: `{ stall: 'start' }`, the worker never says it
+// is ready; `{ stall: 'call' }`, it never answers; `{ loseFrame: n }`, the recording's stream loses the frame
+// of revision n after the relay committed it.
+export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS, startTimeoutMs = CALL_TIMEOUT_MS,
+  recordWaitMs = RECORD_WAIT_MS, fault = null }) {
   const root = createOwnedTempDir('relay-oracle');
   const flag = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL('./relay-oracle-worker.mjs', import.meta.url), {
-    workerData: { relayOracle: true, port: port2, flag, root, token, parkedWaitMs: PARKED_WAIT_MS, recordWaitMs: RECORD_WAIT_MS },
+    workerData: { relayOracle: true, port: port2, flag, root, token, recordWaitMs, fault },
     transferList: [port2],
   });
   worker.unref();
@@ -57,16 +60,25 @@ export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs
   let broken = null;
   const end = (message) => { broken = message; void worker.terminate().catch(() => {}); };
   const fail = (message) => { end(message); throw new Error(message); };
-  if (Atomics.wait(flag, 0, 0, startTimeoutMs) === 'timed-out' || Atomics.load(flag, 0) !== 2) {
-    end(`the recording worker did not start in ${startTimeoutMs} ms`);
-  }
+  // Until the worker sets the flag (2 once it is ready, 1 with each answer), or `ms` has passed. It is the
+  // flag's value that tells, not the wake: the worker sets the flag and then wakes this thread, so a wake can
+  // come late, into the next wait.
+  const flagged = (ms) => {
+    const deadline = performance.now() + ms;
+    for (let left = ms; Atomics.load(flag, 0) === 0; left = deadline - performance.now()) {
+      if (left <= 0) return false;
+      Atomics.wait(flag, 0, 0, left);
+    }
+    return true;
+  };
+  if (!flagged(startTimeoutMs)) end(`the recording worker did not start in ${startTimeoutMs} ms`);
   const call = (message) => {
     // The worker's own error arrives once this thread is back in its event loop: a later call names it.
     if (broken) throw new Error(`${label}: the recording oracle is broken: ${broken}${workerError ? ` (${workerError.message})` : ''}`);
     if (workerError) throw new Error(`${label}: the recording worker failed: ${workerError.message}`);
     Atomics.store(flag, 0, 0);
     port1.postMessage(message);
-    if (Atomics.wait(flag, 0, 0, callTimeoutMs) === 'timed-out') fail(`${label}: a recording took over ${callTimeoutMs} ms`);
+    if (!flagged(callTimeoutMs)) fail(`${label}: a recording took over ${callTimeoutMs} ms`);
     const received = receiveMessageOnPort(port1);
     if (!received) fail(`${label}: the recording worker answered nothing`);
     if (receiveMessageOnPort(port1)) fail(`${label}: the recording worker answered one call twice`);
