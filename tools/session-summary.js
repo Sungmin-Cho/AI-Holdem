@@ -68,14 +68,12 @@ const handCountOf=engine=>{
   return integer(completed)&&completed>=0?completed:0;
 };
 
-/** Cache only explicitly selected public fields; keep one game and one build. */
+/** Cache only explicitly selected public fields; keep one game, and one build for each state
+ * of it that is being asked about. */
 export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>new Promise(setImmediate)}={}) {
   let current=null;
   // What each built summary read: the rules key and, hand by hand, the source it projected.
   const built=new WeakMap();
-  // Each build's answers, by what a request's state gives the check below: requests that read
-  // the same rules, hand count and last hand wait on one answer.
-  const answersOf=new WeakMap();
   // A summary holds for a state while it was built under that state's rules, for its hand
   // count, and every hand it read is still what it read.
   const holds=(summary,sessionDir,state)=>{
@@ -96,84 +94,88 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       return true;
     } catch {return false;}
   };
-  const get=({gameId,sessionDir,state},retry=true)=>{
+  // One pass over the game's hands, for this state.
+  const build=async(entry,sessionDir,engine,rules)=>{
+    const seats=Array.isArray(engine.seats)?engine.seats:[];
+    const playerIds=new Set(seats.map(seat=>seat.playerId));
+    const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
+    const handCount=integer(completed)&&completed>=0?completed:0;
+    let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&seats.length>=2;
+    const hands=[];
+    const sources=[];
+    for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
+      if(handNo>1&&(handNo-1)%BATCH===0)await yieldTurn();
+      const name=nameOf(handNo);
+      // The source is taken where the record is chosen, from the same read.
+      let projected,source='unreadable';
+      try {
+        let identity;
+        try {identity=archiveIdentity(sessionDir,name)+'|'+rules;}
+        catch(error) {
+          if(error.code!=='ENOENT' || engine.lastHand?.handNo!==handNo)throw error;
+          source=lastSourceOf(engine.lastHand);
+          projected=projectHand(engine.lastHand,handNo,playerIds,engine.config);
+        }
+        if(identity) {
+          source=identity;
+          const cached=entry.records.get(handNo);
+          if(cached?.identity===identity)projected=cached.projected;
+          else {
+            projected=projectHand(JSON.parse(openFile(sessionDir,['hands',name],{maxBytes:MAX_BYTES})),handNo,playerIds,engine.config);
+            entry.records.set(handNo,{identity,projected});
+          }
+        }
+        hands.push(projected);
+      } catch {complete=false;entry.records.delete(handNo);}
+      sources.push(source);
+    }
+    if(hands.length!==handCount)complete=false;
+    const players=seats.map(seat=>{
+      let net=0;
+      if(complete)for(const hand of hands)net+=hand.net[seat.playerId]??0;
+      if(!integer(net))complete=false;
+      return {playerId:seat.playerId,name:seat.name,kind:isHumanSeat(seat)?'human':'ai',net,
+        finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true};
+    });
+    if(!complete)for(const player of players)player.net=null;
+    const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
+      startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
+    built.set(summary,{rules,sources});
+    return summary;
+  };
+  // The answer for one state. A build yields between batches, so a hand it read may have been
+  // replaced when it ends: it is then built once more, from what is there now, and a summary
+  // that still does not hold does not claim to be complete.
+  const answer=async(entry,sessionDir,engine,rules)=>{
+    let summary=await build(entry,sessionDir,engine,rules);
+    if(holds(summary,sessionDir,engine))return summary;
+    summary=await build(entry,sessionDir,engine,rules);
+    if(holds(summary,sessionDir,engine))return summary;
+    return {...summary,complete:false,players:summary.players.map(player=>({...player,net:null}))};
+  };
+  const get=({gameId,sessionDir,state})=>{
     const key=gameId+':'+path.resolve(sessionDir);
-    if(current?.key!==key)current={key,gameId,sessionDir,records:new Map(),summary:null,flight:null,flightRules:null,token:null};
+    if(current?.key!==key)current={key,gameId,sessionDir,records:new Map(),summary:null,flights:new Map(),token:null};
     const entry=current;
-    // A projection holds for the game's rules it was checked under (its ante, or none), so a
-    // build in flight answers only a request read under the same rules.
     let engine,rules,asked;
     try {
       engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
       rules=rulesKeyOf(engine.config);
-      asked=JSON.stringify([rules,handCountOf(engine),engine.lastHand?lastSourceOf(engine.lastHand):null]);
+      asked=createHash('sha256').update(JSON.stringify(engine)).digest('hex');
     } catch(error) {entry.summary=null;return Promise.reject(error);}
-    // A build, shared or this request's own, answers only while every hand it read is still
-    // what it read for this request's state; otherwise the request builds once more from what
-    // is there now.
-    const settle=flight=>{
-      if(!retry)return flight;
-      let answers=answersOf.get(flight);
-      if(!answers)answersOf.set(flight,answers=new Map());
-      if(!answers.has(asked))answers.set(asked,flight.then(summary=>holds(summary,sessionDir,engine)?summary:get({gameId,sessionDir,state},false)));
-      return answers.get(asked);
-    };
-    if(entry.flight&&entry.flightRules===rules)return settle(entry.flight);
-    // The latest build alone publishes its summary and clears the flight.
-    const token={};
+    // A build in flight answers only requests that read the very same state: its rules, seats,
+    // hand count and last hand are all in the answer.
+    const waiting=entry.flights.get(asked);
+    // The latest request's answer alone is kept, a request that joins a build included.
+    const token=waiting?.token??{};
     entry.token=token;
-    const flight=(async()=>{
-      const seats=Array.isArray(engine.seats)?engine.seats:[];
-      const playerIds=new Set(seats.map(seat=>seat.playerId));
-      const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
-      const handCount=integer(completed)&&completed>=0?completed:0;
-      let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&seats.length>=2;
-      const hands=[];
-      const sources=[];
-      for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
-        if(handNo>1&&(handNo-1)%BATCH===0)await yieldTurn();
-        const name=nameOf(handNo);
-        // The source is taken where the record is chosen, from the same read.
-        let projected,source='unreadable';
-        try {
-          let identity;
-          try {identity=archiveIdentity(sessionDir,name)+'|'+rules;}
-          catch(error) {
-            if(error.code!=='ENOENT' || engine.lastHand?.handNo!==handNo)throw error;
-            source=lastSourceOf(engine.lastHand);
-            projected=projectHand(engine.lastHand,handNo,playerIds,engine.config);
-          }
-          if(identity) {
-            source=identity;
-            const cached=entry.records.get(handNo);
-            if(cached?.identity===identity)projected=cached.projected;
-            else {
-              projected=projectHand(JSON.parse(openFile(sessionDir,['hands',name],{maxBytes:MAX_BYTES})),handNo,playerIds,engine.config);
-              entry.records.set(handNo,{identity,projected});
-            }
-          }
-          hands.push(projected);
-        } catch {complete=false;entry.records.delete(handNo);}
-        sources.push(source);
-      }
-      if(hands.length!==handCount)complete=false;
-      const players=seats.map(seat=>{
-        let net=0;
-        if(complete)for(const hand of hands)net+=hand.net[seat.playerId]??0;
-        if(!integer(net))complete=false;
-        return {playerId:seat.playerId,name:seat.name,kind:isHumanSeat(seat)?'human':'ai',net,
-          finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true};
-      });
-      if(!complete)for(const player of players)player.net=null;
-      const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
-        startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
-      built.set(summary,{rules,sources});
-      if(entry.token===token)entry.summary=summary;
-      return summary;
-    })().catch(error=>{if(entry.token===token)entry.summary=null;throw error;}).finally(()=>{if(entry.token===token){entry.flight=null;entry.flightRules=null;}});
-    entry.flight=flight;
-    entry.flightRules=rules;
-    return settle(flight);
+    if(waiting)return waiting.flight;
+    const flight=answer(entry,sessionDir,engine,rules)
+      .then(summary=>{if(entry.token===token)entry.summary=summary;return summary;},
+        error=>{if(entry.token===token)entry.summary=null;throw error;})
+      .finally(()=>entry.flights.delete(asked));
+    entry.flights.set(asked,{flight,token});
+    return flight;
   };
   // With the state it is read against, a finished summary is given only while it holds for
   // that state (its rules, its hands, every hand it read unchanged); a restored archive, or an

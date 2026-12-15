@@ -85,16 +85,18 @@ function formatActionLine(hand, action, index) {
   return null;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function renderPokerStars(canonical, { gameId = '1', exportedAt = '2026/09/01 0:00:00 ET' } = {}) {
   const lines = [];
   const warnings = [];
   for (const given of canonical.hands) {
     // Each hand is read once (issue 406): the copy is what is checked and what is printed, so
     // a row that reads one way for the check cannot print another. A hand that cannot be
-    // copied is not printed.
+    // copied, or whose copy lacks one of its fields, is not printed.
     let hand;
     try {
       hand = structuredClone(given);
+      if (Reflect.ownKeys(given).some((key) => !Object.hasOwn(hand, key))) throw new Error('a field was lost');
     } catch {
       warnings.push({ handNo: null, exportStatus: 'unsupported', reason: 'hand is not readable' });
       continue;

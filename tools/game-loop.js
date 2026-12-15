@@ -739,6 +739,7 @@ function copyPayoutList(payouts) {
   }
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function assertNewGameRules({
   mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants, hostName,
 } = {}) {
@@ -10366,13 +10367,12 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   // that reuses its object or its payout list cannot change what was checked. A store game
   // is initialized here and is checked here; a game directory is initialized by bootstrap,
   // which checks the settings it is given (they may arrive only there).
-  args = {
-    ...args,
-    ...(Array.isArray(args.payouts) ? { payouts: copyPayoutList(args.payouts) } : {}),
-    // The roster counts the seats the payouts are checked on, and init seats it.
-    ...(Array.isArray(args.participants)
-      ? { participants: args.participants.map((row) => (row && typeof row === 'object' ? { ...row } : row)) } : {}),
-  };
+  args = { ...args };
+  args.payouts = copyPayoutList(args.payouts);
+  // The roster counts the seats the payouts are checked on, and init seats it.
+  if (Array.isArray(args.participants)) {
+    args.participants = args.participants.map((row) => (row && typeof row === 'object' ? { ...row } : row));
+  }
   if (!args.resume && args.storeDir !== undefined) assertNewGameRules(args);
   if (!args.resume && args.opponentRuntime === 'jev' && args.ai !== 0) await (loopOptions.jevPreflight ?? preflightJev)();
   loopOptions = { ...loopOptions, pace:args.pace ?? loopOptions.pace,

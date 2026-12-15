@@ -2661,3 +2661,110 @@ test('R27: a shared summary build answers only while every hand it read is uncha
   assert.equal((rest.text.match(/PokerStars Hand #/g) ?? []).length, 1);
   assert.deepEqual(rest.warnings, [{ handNo: null, exportStatus: 'unsupported', reason: 'hand is not readable' }]);
 });
+
+// Issue 406 (round i24): a build answers one state, its retry included; an answer holds when it
+// is given, or says it is not complete.
+test('R28: each summary request is answered for its own state, however many wait, and never from archives that changed under its build', async () => {
+  const ante50 = { format: 'bb', bbPercent: 50 };
+  const hand = (script) => play(startHand(createGame({ aiCount: 1, button: 0, startStack: 1000, ante: ante50 })).state, script);
+  const net = (summary) => summary.players.find((player) => player.playerId === 'user').net;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r28-'));
+  const manyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r28-many-'));
+  try {
+    // Three states of one game and no archive: the last hand is read from each state.
+    const walked = hand([['p1', 'fold']]);
+    const lost = hand([['p1', 'raise', 150], ['user', 'fold']]);
+    const other = structuredClone(walked);
+    other.lastHand.actions[0].policyId = 'another record';
+    const changed = structuredClone(other);
+    changed.lastHand.antes[0].amount += 1;
+    const expected = (state) => createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir, state });
+    for (const third of [other, changed]) {
+      const cache = createSessionSummaryCache();
+      const answers = await Promise.all([walked, lost, third].map((state) => cache.get({ gameId: 'g', sessionDir: dir, state })));
+      assert.deepEqual(answers, await Promise.all([walked, lost, third].map(expected)));
+      assert.deepEqual(answers.map(net), [25, -75, third === other ? 25 : null]);
+    }
+
+    // The latest request's answer is the one kept, when it waits on an earlier build too.
+    const again = createSessionSummaryCache();
+    const asked = [walked, lost, walked].map((state) => again.get({ gameId: 'g', sessionDir: dir, state }));
+    assert.equal(asked[2], asked[0]);
+    const [kept] = await Promise.all(asked);
+    assert.equal(again.peek('g', walked), kept);
+
+    // A finished summary is not given for a state of more hands, or of fewer.
+    const fresh = createGame({ aiCount: 1, button: 0, startStack: 1000, ante: ante50 });
+    const counts = createSessionSummaryCache();
+    const none = await counts.get({ gameId: 'g', sessionDir: dir, state: fresh });
+    assert.deepEqual([none.handCount, counts.peek('g', fresh)], [0, none]);
+    assert.equal(counts.peek('g', walked), null);
+    assert.equal((await counts.get({ gameId: 'g', sessionDir: dir, state: walked })).handCount, 1);
+    assert.equal(counts.peek('g', fresh), null);
+
+    // 26 hands (a build yields once, before hand 26). Hand 1 replaced under the first build is
+    // read again; replaced under the second too, the answer does not claim to be complete.
+    let game = createGame({ aiCount: 1, button: 0, startStack: 100000, ante: ante50 });
+    for (let n = 0; n < 26; n += 1) {
+      const opened = startHand(game).state;
+      game = applyAction(opened, legalFor(opened).toAct, 'fold').state;
+      writeHandArchive(manyDir, game.lastHand);
+    }
+    const archive = path.join(manyDir, 'hands', 'hand-0001.json');
+    const genuine = fs.readFileSync(archive);
+    const replace = () => {
+      fs.writeFileSync(`${archive}.swap`, genuine);
+      fs.renameSync(`${archive}.swap`, archive);
+    };
+    for (const [replacements, builds, complete] of [[0, 1, true], [1, 2, true], [2, 2, false]]) {
+      let turns = 0;
+      const cache = createSessionSummaryCache({ yieldTurn: async () => { if (turns++ < replacements) replace(); } });
+      const summary = await cache.get({ gameId: 'many', sessionDir: manyDir, state: game });
+      assert.deepEqual([turns, summary.complete, summary.players.every((player) => (player.net === null) !== complete)], [builds, complete, true], String(replacements));
+      assert.equal(cache.peek('many', game), complete ? summary : null);
+    }
+
+    // A game left while its build waits builds again for its own request alone: the summary
+    // of the game now current stays.
+    let resume;
+    const paused = new Promise((resolve) => { resume = resolve; });
+    const games = createSessionSummaryCache({ yieldTurn: () => paused });
+    const left = games.get({ gameId: 'many', sessionDir: manyDir, state: game });
+    replace();
+    games.clear();
+    const now = await games.get({ gameId: 'g', sessionDir: dir, state: walked });
+    resume();
+    assert.equal((await left).complete, true);
+    assert.equal(games.peek('g', walked), now);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(manyDir, { recursive: true, force: true });
+  }
+});
+
+// Issue 406 (round i24): records, settings and canonical hands are plain JSON values. Where an
+// object built by another module is handed over as it is, it is still read once, as given.
+test('R29: an ante row list is read by index, an ante share once, and a canonical hand that its copy would change is not printed', () => {
+  const record = play(startHand(createGame({ aiCount: 1, button: 0, startStack: 1000, ante: { format: 'bb', bbPercent: 50 } })).state, [['p1', 'fold']]).lastHand;
+  const [row] = record.antes;
+  const iterated = structuredClone(record);
+  iterated.antes[Symbol.iterator] = function* iterate() { yield { ...row, amount: 10 }; yield { ...row, amount: 15 }; };
+  assert.deepEqual(rulesOfRecord(iterated).antes, [row]);
+
+  const share = (values) => ({ format: 'bb', get bbPercent() { return values.length > 1 ? values.shift() : values[0]; } });
+  assert.throws(() => createGame({ aiCount: 1, ante: share([null, 100]) }), { code: 'BAD_CONFIG', field: 'anteBbPercent' });
+  assert.deepEqual(createGame({ aiCount: 1, ante: share([10, 100]) }).config.ante, { format: 'bb', bbPercent: 10 });
+
+  const hidden = (fields) => {
+    const hand = normalizeHand(structuredClone(record));
+    for (const [key, value] of Object.entries(fields)) Object.defineProperty(hand, key, { value, enumerable: false });
+    return hand;
+  };
+  const printed = (hand) => buildText({ hands: [hand], warnings: [] }, { gameId: 'r29' });
+  const refused = [{ handNo: null, exportStatus: 'unsupported', reason: 'hand is not readable' }];
+  for (const fields of [{ rulesVersion: 3, antes: [row] }, { rulesVersion: 4 }]) {
+    const { text, warnings } = printed(hidden(fields));
+    assert.deepEqual([text.includes('PokerStars Hand #'), warnings], [false, refused], JSON.stringify(fields));
+  }
+  assert.deepEqual(printed(hidden({})).warnings, []);
+});

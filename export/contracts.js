@@ -75,6 +75,7 @@ function blindSeatsOfHand(hand) {
   return [order[small], order[(small + 1) % order.length]];
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function validateCanonicalHand(hand) {
   if (!hand || !Number.isInteger(hand.handNo)) {
     return { exportStatus: 'unsupported', reason: 'missing handNo' };

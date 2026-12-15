@@ -54,8 +54,6 @@ function custom(shares, seats) {
   return { presetId: 'custom', shares: [...shares] };
 }
 
-// Accepts a preset id, a custom share list, or a stored { presetId, shares } record
-// (whose shares must equal the preset's when the id names one).
 // Each value is read once and the copy is what is checked and stored, so a value that reads
 // differently a second time (a getter, an accessor element) cannot pass as one thing and be
 // stored as another.
@@ -74,6 +72,9 @@ export function snapshotShares(shares) {
   return copy;
 }
 
+// Accepts a preset id, a custom share list, or a stored { presetId, shares } record
+// (whose shares must equal the preset's when the id names one).
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function normalizePayouts(input, { seats } = {}) {
   checkSeats(seats);
   if (typeof input === 'string') return preset(input, seats);

@@ -52,7 +52,7 @@ function normalizeAnte(ante) {
     throwBadConfig('ante는 { format: "bb", bbPercent } 형식이어야 합니다.', 'ante');
   }
   // The default share applies to an omitted value only: an explicit null is refused.
-  const bbPercent = ante.bbPercent === undefined ? 100 : ante.bbPercent;
+  const { bbPercent = 100 } = ante;
   if (!Number.isInteger(bbPercent) || bbPercent < 10 || bbPercent > 100) {
     throwBadConfig('ante.bbPercent는 10~100 정수여야 합니다.', 'anteBbPercent');
   }
@@ -62,7 +62,8 @@ function normalizeAnte(ante) {
 /** The issue-406 rules of a new game, validated: `{ ante, payouts }`, each null when
  * the game has none (no ante; winner-take-all, which is not stored). Throws BAD_CONFIG
  * with the setting's `field`. createGame calls it; engine/init-options.js calls it while
- * it reads init's flags. */
+ * it reads init's flags. Input: plain JSON values (defined at rulesOfRecord,
+ * shared/hand-replay.js). */
 export function tournamentRulesOf({ mode = 'tournament', ante, payouts, seats } = {}) {
   // An unknown mode is refused rather than read as one without payout rules.
   if (mode !== 'tournament' && mode !== 'cash-training') throwBadConfig('mode는 tournament 또는 cash-training이어야 합니다.', 'mode');
@@ -114,6 +115,7 @@ function throwBadConfig(message, field) {
   throw error;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function createGame({
   aiCount,
   startStack = 5000,

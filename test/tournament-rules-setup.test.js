@@ -585,3 +585,24 @@ test('C16: setup and both launchers read a payout list by index, never through i
     }
   }
 });
+
+test('C17: the store launcher reads each setting it is given once, before anything is checked', async (t) => {
+  const { prepareGameSession } = await import('../tools/game-loop.js');
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-once-'));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  // Each case stops at the JEV check, which runs after the settings are checked and before the
+  // store is touched.
+  const launch = async (values) => {
+    let reads = 0;
+    const args = { storeDir: store, ai: 2, port: 0, opponentRuntime: 'jev', get payouts() { return values[Math.min(reads++, values.length - 1)]; } };
+    const error = await prepareGameSession(args, {
+      resolver: async () => ({ player: null, upper: null, notices: [] }),
+      loopOptions: { jevPreflight: async () => { throw Object.assign(new Error('stopped'), { code: 'TEST_STOP' }); } },
+    }).then(() => null, (failure) => failure);
+    return [reads, error?.code, error?.field];
+  };
+  assert.deepEqual(await launch([[4000, 6000], [4000, 6000], 'winner-take-all']), [1, 'USAGE', 'payouts']);
+  assert.deepEqual(await launch([[4000, 6000], [10000]]), [1, 'USAGE', 'payouts']);
+  assert.deepEqual(await launch([[6000, 4000], [4000, 6000]]), [1, 'TEST_STOP', undefined]);
+  assert.deepEqual(fs.readdirSync(store), []);
+});

@@ -145,4 +145,8 @@ test('a share list of nine places is a list; ten, or an object shaped as a list,
   const shaped = { length: 2, 0: 6000, 1: 4000 };
   assert.throws(() => normalizePayouts({ presetId: 'custom', shares: shaped }, { seats: 3 }), invalid);
   assert.throws(() => normalizePayouts({ presetId: 'sng-50-30-20', shares: { length: 3, 0: 5000, 1: 3000, 2: 2000 } }, { seats: 3 }), invalid);
+  // A share that cannot be read is not skipped, whatever the others add up to.
+  const unreadable = [6000, 0, 4000];
+  Object.defineProperty(unreadable, 1, { get() { throw new Error('unreadable share'); }, enumerable: true });
+  assert.throws(() => normalizePayouts(unreadable, { seats: 3 }), invalid);
 });

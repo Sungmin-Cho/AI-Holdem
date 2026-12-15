@@ -666,6 +666,7 @@ function storedTournamentRulesValid(config, seats) {
   return true;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function validatePrivateEngineState(engineState, { expectedSessionToken = null } = {}) {
   if (!plainObject(engineState)
     || ![1, 2, 3].includes(engineState.schemaVersion)

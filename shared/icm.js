@@ -37,6 +37,7 @@ function readList(list, max, countMessage, valueMessage) {
   return copy;
 }
 
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function icmEquities(stackList, prizeList) {
   const stacks = readList(stackList, MAX_SEATS, 'stacks must list 1 to 9 seats', 'stacks must be non-negative integer chips');
   // At most nine seats finish, so a tenth place is never paid.

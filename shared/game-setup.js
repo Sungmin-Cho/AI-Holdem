@@ -69,6 +69,7 @@ export function cliModeDefaults(args) {
   }
   return next;
 }
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function normalizeSetup(input = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw setupError("setup");

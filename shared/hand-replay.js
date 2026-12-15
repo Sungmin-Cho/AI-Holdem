@@ -31,7 +31,7 @@ function replayError(message) {
 export function publicAntes(rows, seatIds) {
   const seats = new Set(seatIds);
   if (!Array.isArray(rows) || rows.length > 1) throw replayError('antes must be a list of at most one row');
-  return Array.from(rows, (row) => {
+  return (rows.length === 0 ? [] : [rows[0]]).map((row) => {
     if (!row || typeof row !== 'object' || Array.isArray(row)) throw replayError('an ante row must be an object');
     const keys = Object.keys(row);
     if (keys.length !== 3 || !keys.includes('playerId') || !keys.includes('amount') || !keys.includes('allIn')
@@ -70,7 +70,8 @@ export function uncalledReturnsMatch(returns, contrib) {
 // is the engine's (live chips only: the ante is dead); every pot is shared out whole; and
 // each seat ends with what it brought, less what it paid, plus its return and its shares.
 // The exporter checks its canonical hand, which carries the same fields, with this too;
-// both callers check the blind and ante rows first.
+// both callers check the blind and ante rows first. Input: plain JSON values (defined at
+// rulesOfRecord).
 export function anteLedgerHolds(hand, antes) {
   // Every count read here is a positive chip count: a seat is dealt in only with chips, and
   // the engine records no payment of nothing (a call of nothing is a check).
@@ -280,7 +281,7 @@ export function anteRowsMatch(rows, blind, start, ante) {
 // exactly in a game with an ante (its row the configured share of the blind its big blind
 // posted), never in a game without. The record's own chips are checked by rulesOfRecord.
 // Every reader that pairs an archived hand with its game asks this (the relay, the study
-// library, the engine CLI, the exporter).
+// library, the engine CLI, the exporter). Input: plain JSON values (defined at rulesOfRecord).
 export function recordOfGameHolds(config, record) {
   const anteGame = Object.hasOwn(config ?? {}, 'ante');
   if ((record?.rulesVersion === 3) !== anteGame) return false;
@@ -323,6 +324,11 @@ function blindRowsOfRecord(record) {
 // ante rows. Any other value is refused rather than read as an older version. `live`
 // is the caller's word that this is the engine's hand in play (no pots yet): its rows
 // are still bound to its big blind, and its payments are not reconciled.
+//
+// Input: plain JSON values, here and wherever a comment points to this one. That is what
+// JSON.parse can make: null, booleans, finite numbers, strings, arrays, and objects whose
+// prototype is Object.prototype, with data properties only. The checks hold for those, not for a
+// getter, an array with an iterator of its own, or a property that is not enumerable.
 export function rulesOfRecord(record, { live = false } = {}) {
   const version = record?.rulesVersion;
   if (version === undefined) {

@@ -134,7 +134,7 @@ test('invalid input is refused with ICM_INVALID', () => {
   const bad = [
     [[], [100]], [[0, 0], [100]], [Array(10).fill(100), [100]], [[100, -1], [100]], [[100, 1.5], [100]],
     [[100, Number.NaN], [100]], [[100, '5'], [100]], [[100, 200], []], [[100, 200], [-1]], [[100, 200], [Number.POSITIVE_INFINITY]],
-    [null, [100]], [[100, 200], null], [[Number.MAX_SAFE_INTEGER + 1, 1], [100]],
+    [null, [100]], [[100, 200], null], [{ length: 2, 0: 70, 1: 30 }, [65, 35]], [[70, 30], { length: 2, 0: 65, 1: 35 }], [[Number.MAX_SAFE_INTEGER + 1, 1], [100]],
     [[Number.MAX_SAFE_INTEGER, 1], [100]], [[100, 200], [Number.MAX_SAFE_INTEGER, 1]],
     [[1, 1], [Number.MIN_VALUE, Number.MIN_VALUE]], [[100, 200], [0.5]],
     // The first seat's stack is checked as the others are.
