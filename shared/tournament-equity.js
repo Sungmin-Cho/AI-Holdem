@@ -16,11 +16,13 @@ const chips = (value) => Number.isSafeInteger(value) && value >= 0;
 
 /** Each dealt player's share before and after one hand. After it, a player it eliminated has
  * the prize of the place it took, and the others play for the places above. Throws for a hand
- * that does not give every dealt player's stack after it, or whose chips do not add up. */
+ * that does not give every dealt player's stack after it, that leaves chips with a player not
+ * dealt in, or whose chips do not add up. */
 export function handEquities(payouts, { startStacks, endStacks }) {
   const dealt = Object.entries(startStacks).filter(([, stack]) => stack !== 0).map(([playerId, stack]) => ({ playerId, stack }));
   const sum = (stackOf) => dealt.reduce((total, row) => total + stackOf(row), 0);
-  if (!dealt.every((row) => chips(row.stack) && Object.hasOwn(endStacks, row.playerId) && chips(endStacks[row.playerId]))
+  if (!dealt.every((row) => chips(row.stack) && Object.hasOwn(endStacks, row.playerId))
+    || !Object.entries(endStacks).every(([playerId, stack]) => chips(stack) && (stack === 0 || startStacks[playerId] > 0))
     || sum((row) => row.stack) !== sum((row) => endStacks[row.playerId])) throw new TypeError('the stacks of a whole hand');
   const left = dealt.filter((row) => endStacks[row.playerId] > 0);
   const asBust = (row) => ({ playerId: row.playerId, startStack: row.stack });
@@ -47,17 +49,12 @@ function placesHold(rows, seats) {
   const expected = alive.length === 1 ? seats : seats.filter((seat) => seat.out === true);
   const ids = rows.map((row) => row?.playerId);
   if (ids.length !== expected.length || !expected.every((seat) => ids.includes(seat.playerId))) return false;
-  if (alive.length === 1 && rows.find((row) => row.playerId === alive[0].playerId).place !== 1) return false;
-  const ordered = [...rows].sort((a, b) => a.place - b.place);
-  for (let at = 0, place = seats.length - rows.length + 1; at < ordered.length;) {
-    const { place: from, placeTo } = ordered[at];
-    const span = placeTo - from + 1;
-    const group = ordered.slice(at, at + span);
-    if (from !== place || !Number.isInteger(placeTo) || group.length !== span || !group.every((row) => row.place === from && row.placeTo === placeTo)) return false;
-    at += span;
-    place += span;
-  }
-  return true;
+  if (!rows.every((row) => Number.isInteger(row.place) && Number.isInteger(row.placeTo))) return false;
+  if (alive.length === 1 && rows.find((row) => row.playerId === alive[0].playerId).placeTo !== 1) return false;
+  const first = seats.length - rows.length + 1;
+  const count = (holds) => rows.filter(holds).length;
+  return rows.every(({ place, placeTo }) => place === first + count((row) => row.place < place)
+    && placeTo === place + count((row) => row.place === place) - 1);
 }
 
 /** The places taken and what they pay, public facts; null for a game that records none (cash,

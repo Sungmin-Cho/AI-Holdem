@@ -117,17 +117,20 @@ export function readHud(sessionDir) {
 
 // The host's prize equity over each hand it was dealt in whose replay the table keeps (issue
 // 406): public stacks and the payout structure alone, from the record the replay is made from
-// (`recordOf`). A hand whose stacks cannot be read has none.
+// (`recordOf`). Each row names its stacks, so that a reader can tell it is the replay it shows. A
+// hand whose stacks cannot be read has none.
 function hostEquities(state, completed, recordOf) {
   const tournament = placementsOf(state);
   if (!tournament) return {};
   const equity = [];
+  // Past the safe integers a hand number does not count on: no such game was played.
+  if (!Number.isSafeInteger(completed)) return { equity };
   for (let handNo = Math.max(1, completed - REPLAYED_HANDS + 1); handNo <= completed; handNo += 1) {
     const record = recordOf(handNo);
     if (record?.handNo !== handNo) continue;
     try {
       const { start, end } = handEquities(tournament.payouts, record);
-      if (Object.hasOwn(start, HOST_ID)) equity.push({ handNo, start: start[HOST_ID], end: end[HOST_ID] });
+      if (Object.hasOwn(start, HOST_ID)) equity.push({ handNo, start: start[HOST_ID], end: end[HOST_ID], startStacks: record.startStacks, endStacks: record.endStacks });
     } catch { /* no equity for this hand */ }
   }
   return { equity };
@@ -153,15 +156,17 @@ export function readReport(sessionDir) {
   const archived = new Map();
   const archiveOf = (handNo) => {
     if (!archived.has(handNo)) {
-      let record = null;
-      try { record = readJson(sessionDir, ['hands', `hand-${String(handNo).padStart(4, '0')}.json`], HAND_MAX); } catch { /* none */ }
+      let record;
+      try { record = readJson(sessionDir, ['hands', `hand-${String(handNo).padStart(4, '0')}.json`], HAND_MAX); } catch { /* undefined: no file to read */ }
       archived.set(handNo, record);
     }
     return archived.get(handNo);
   };
   const lastHandOf = (handNo) => (state.lastHand?.handNo === handNo ? state.lastHand : null);
   for (let handNo = 1; handNo <= Math.min(completed, MAX_HANDS); handNo += 1) {
-    const record = archiveOf(handNo) ?? lastHandOf(handNo);
+    // Only a file that cannot be read gives way to the state's last hand, not one that says null.
+    const filed = archiveOf(handNo);
+    const record = filed === undefined ? lastHandOf(handNo) : filed;
     if (record && ownHand(record)) records.push(record);
     else unreadable += 1;
   }

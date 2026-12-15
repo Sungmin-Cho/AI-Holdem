@@ -1121,11 +1121,12 @@ export async function startAppServer({
               const engine = JSON.parse(
                 fs.readFileSync(path.join(manager.current.sessionDir, "state.json")),
               );
-              // A tournament's recorded places are in its state, whether or not a summary is built.
+              // A tournament's recorded places are in its state, whether or not a summary is built;
+              // when they are incomplete its rows are ranked by chips, as on every final screen.
               const tournament=placementsOf(engine),placed=tournament?.ranking==='recorded';
               const ranking=rankPlayers({summary:summaries.peek(snap.gameId,engine),tournament,view:{seats:engine.seats,mode:engine.config?.mode,sessionNet:engine.sessionNet}});
               const byId=new Map(ranking.map(row=>[row.playerId,row]));
-              const rankedSeats=placed?ranking.map(row=>engine.seats.find(seat=>seat.playerId===row.playerId)):engine.seats ?? [];
+              const rankedSeats=tournament?ranking.map(row=>engine.seats.find(seat=>seat.playerId===row.playerId)):engine.seats ?? [];
               final = {
                 stacks: rankedSeats.map((seat) => ({
                   playerId: seat.playerId,
@@ -1133,7 +1134,8 @@ export async function startAppServer({
                   stack: seat.stack,
                   out: seat.out === true,
                   ...(Number.isSafeInteger(byId.get(seat.playerId)?.net)?{net:byId.get(seat.playerId).net,rank:byId.get(seat.playerId).rank}:{}),
-                  ...(placed?{rank:byId.get(seat.playerId).rank,rankTo:byId.get(seat.playerId).rankTo,prize:byId.get(seat.playerId).prize}:{}),
+                  ...(tournament?{rank:byId.get(seat.playerId).rank}:{}),
+                  ...(placed?{rankTo:byId.get(seat.playerId).rankTo,prize:byId.get(seat.playerId).prize}:{}),
                 })),
                 result: engine.result ?? null,
                 winnerId: engine.winnerId ?? null,

@@ -251,7 +251,7 @@ function tableScreen({ hud = 'on', participantMode = false } = {}) {
     setting: hud, currentDisplaySettings: () => ({ hud: context.setting }), requests: [], answers: {}, openReplayHandNo: null, painted: [],
     appFetch: async (endpoint) => { context.requests.push(endpoint); const body = context.answers[endpoint]; return { ok: body !== undefined, json: async () => body }; },
     paintReview() { context.painted.push('review'); }, paintReplay() { context.painted.push('replay'); }, paintSeatDetails() {},
-    hudLine: () => '통계 줄', formatAmount, formatSignedAmount, equityText, payoutText, rankLabel, shareText, participantSummary, seatPresentation, viewerId, isSpectating,
+    hudLine: () => '통계 줄', formatAmount, formatSignedAmount, equityText, payoutText, rankLabel, shareText, participantSummary, seatPresentation, viewerId, isSpectating, anteOf,
     handsUntilLevel: () => 3, levelSecondsOf: () => null, shellConn: 'on', shellRetries: 0, playerName: (id) => id, ACTION: {}, formatReplay };
   vm.createContext(context);
   vm.runInContext(cut(app, 'function el(tag, className, text) {', 'function svgUse('), context);
@@ -326,9 +326,9 @@ test('D8: the equities are those of the hand and the phase the table shows, or n
       const fits = shown === read || (bases[read] === null && game.handNo === other.handNo);
       assert.equal(equities, fits && bases[read] ? game.seats.filter((seat) => !seat.out).length : 0, `${shown} with the HUD of ${read}`);
       assert.equal(/ICM 추정/.test(table.querySelector('caption').textContent), equities > 0, `${shown} with the HUD of ${read}`);
-      // The structure and the places taken hold whatever the hand.
+      // The structure holds whatever the hand, a place once the table shows its seat out.
       assert.match(table.querySelector('caption').textContent, /상금 50% \/ 30% \/ 20%/);
-      assert.equal(cells(table).find((line) => line[0] === '영희').at(-1), other.seats[2].out ? '3위 · 20%' : equities ? '칩 20% · 지분 28.9%' : '—');
+      assert.equal(cells(table).find((line) => line[0] === '영희').at(-1), other.seats[2].out && game.seats[2].out ? '3위 · 20%' : equities ? '칩 20% · 지분 28.9%' : '—', `${shown} with the HUD of ${read}`);
       // A HUD of another moment is not the answer: it is asked for again, after a pause.
       screen.context.requests.length = 0;
       await screen.load(view);
@@ -433,6 +433,9 @@ test('D3: the blinds line, the shell header and the log name the ante, and nothi
   const posted = (item) => { screen.context.item = { type: 'blinds_posted', sb: 500, bb: 1000, ...item }; return screen.run('logNode(item)').textContent; };
   assert.equal(posted({ antes: [{ playerId: 'p2', amount: 1000 }] }), '블라인드 게시500/1,000 · 앤티 1,000');
   assert.equal(posted({}), '블라인드 게시500/1,000');
+  // The chips posted, not the level's ante: a big blind with less left posts less.
+  assert.equal(posted({ antes: [{ playerId: 'p2', amount: 400 }] }), '블라인드 게시500/1,000 · 앤티 400');
+  for (const antes of [[null], [{}], [{ playerId: 'p2', amount: '400' }], []]) assert.equal(posted({ antes }), '블라인드 게시500/1,000', JSON.stringify(antes));
 });
 
 function finalPanel(options) {
@@ -586,8 +589,9 @@ test('D6: a replay names the ante that was posted, and the host\'s names the equ
   // The table's own replay: the host's report adds the equity before and after the hand.
   const nodes = new Map();
   const $ = (id) => { if (!nodes.has(id)) nodes.set(id, doc.createElement('div')); return nodes.get(id); };
+  const row = (handNo, start, end, stacks = replay) => ({ handNo, start, end, startStacks: stacks.startStacks, endStacks: stacks.endStacks });
   const context = { $, document: doc, JSON, Object, openReplayHandNo: 1, participantMode: false, displayUnit: 'chips', replayMount: null, replayController: null,
-    replayUi: { speed: 1, listOpen: false }, ui: { view: { seats: [] }, handReplays: { 1: replay } }, report: { equity: [{ handNo: 2, start: 1, end: 2 }, { handNo: 1, start: 3839.2857, end: 4400 }] },
+    replayUi: { speed: 1, listOpen: false }, ui: { view: { seats: [] }, handReplays: { 1: replay } }, report: { equity: [row(2, 1, 2), row(1, 3839.2857, 4400)] },
     replayViewFor: () => formatReplay(replay), seatNames: () => ({}), disposeReplayController() {}, buildReplaySteps: () => ({ ok: false }), replaySeatOrder: () => [], replayList: () => doc.createElement('div'),
     anteOf, shareText };
   vm.createContext(context);
@@ -603,7 +607,14 @@ test('D6: a replay names the ante that was posted, and the host\'s names the equ
   // Equity that arrives after the replay opened is painted; a participant's replay has none.
   context.report = null;
   assert.equal(meta('span.replay-equity'), null);
-  context.report = { equity: [{ handNo: 1, start: 5000, end: 0 }] };
+  context.report = { equity: [row(1, 5000, 0)] };
+  assert.equal(meta('span.replay-equity'), '내 상금 지분 50% → 0%');
+  // One read from another record of the hand (a file put back) is not this replay's.
+  for (const key of ['startStacks', 'endStacks']) {
+    context.report = { equity: [row(1, 5000, 0, { ...replay, [key]: { ...replay[key], user: 1 } })] };
+    assert.equal(meta('span.replay-equity'), null, key);
+  }
+  context.report = { equity: [row(1, 5000, 0)] };
   assert.equal(meta('span.replay-equity'), '내 상금 지분 50% → 0%');
   context.participantMode = true;
   assert.equal(meta('span.replay-equity'), null);
@@ -621,12 +632,12 @@ test('D7: shares keep two decimals at most, and the final screen is painted agai
   context.paint();
   assert.equal(painted.length, 1, 'nothing new, nothing painted');
   // One read before the last hand ended is not this ranking's: its places may be short of one.
-  context.hud = { handNo: 3, tournament: { basis: 'hand-start', seats: [] } };
+  context.hud = { handNo: 3, tournament: { basis: 'hand-start', seats: [], placements: [] } };
   context.paint();
-  context.hud = { handNo: 2, tournament: { basis: 'settled', seats: [] } };
+  context.hud = { handNo: 2, tournament: { basis: 'settled', seats: [], placements: [] } };
   context.paint();
   assert.equal(painted.length, 1);
-  context.hud = { handNo: 3, tournament: { basis: 'settled', seats: [] } };
+  context.hud = { handNo: 3, tournament: { basis: 'settled', seats: [], placements: [] } };
   context.paint();
   assert.equal(painted.length, 2);
   assert.equal(painted[1][0], 'final-summary');

@@ -325,12 +325,15 @@ const hudShown=()=>!participantMode&&!!appGameId&&currentDisplaySettings().hud!=
 // opponents' statistics does not hide them. A tournament's view names no mode.
 const hudWanted=(view)=>hudShown()||(!participantMode&&!!appGameId&&view?.mode!=='cash-training');
 // A HUD is read at one moment of the game: its equities hold while the table shows that hand and
-// phase, and until the next one is read there are none (the payout structure and the places stay).
+// phase, and until the next one is read there are none. The payout structure stays, and so do the
+// places of the seats this view has out: a HUD read ahead of the view may know of more.
 const basisOf=(view)=>view.handInProgress?'hand-start':view.result==='abort'?'last-hand':'settled';
 const hudFits=(view)=>hud?.handNo===view?.handNo&&[null,basisOf(view)].includes(hud.tournament.basis);
 const standings=(view)=>{
   const prizes=participantMode?null:hud?.tournament??null;
-  return prizes&&!hudFits(view)?{...prizes,basis:null,seats:[]}:prizes;
+  if(!prizes||hudFits(view))return prizes;
+  const out=new Set((view?.seats??[]).filter(seat=>seat.out).map(seat=>seat.playerId));
+  return {...prizes,basis:null,seats:[],placements:prizes.placements.filter(row=>out.has(row.playerId))};
 };
 // HUD and the process report refresh once per hand boundary (host only). Only
 // the latest request may paint; a failed one is retried by a later paint.
@@ -1089,7 +1092,7 @@ function logNode(item, verb, bb) {
       const row = el('div', 'log-row');
       row.append(
         el('span', 'log-text', '블라인드 게시'),
-        el('span', 'log-amount num', `${formatChip(item.sb)}/${formatChip(item.bb)}${item.antes?.length ? ` · 앤티 ${formatChip(item.antes[0].amount)}` : ''}`),
+        el('span', 'log-amount num', `${formatChip(item.sb)}/${formatChip(item.bb)}${anteOf(item) ? ` · 앤티 ${formatChip(anteOf(item))}` : ''}`),
       );
       return row;
     }
@@ -1538,8 +1541,10 @@ function paintReplay() {
   const title = $('replay-title');
   const disclaimer = $('replay-disclaimer');
   const body = $('replay-body');
-  const equity=participantMode?null:report?.equity?.find((row)=>row.handNo===openReplayHandNo)??null;
   const replay = ui.handReplays?.[openReplayHandNo];
+  // The report reads the hand again: its equity is this replay's while the stacks are the same.
+  const stacksOf = (row) => JSON.stringify([row?.startStacks, row?.endStacks]);
+  const equity=participantMode?null:report?.equity?.find((row)=>row.handNo===openReplayHandNo&&stacksOf(row)===stacksOf(replay))??null;
   const ante = anteOf(replay);
   const signature=JSON.stringify([view,displayUnit,replayUi.listOpen,equity,ante]);
   if(body._signature===signature){replayMount?.paint();return;}

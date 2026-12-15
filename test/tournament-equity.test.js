@@ -67,6 +67,10 @@ test('T1: a hand\'s equities are ICM before it and, after it, each place paid pl
     'a fraction of a chip': (hand) => { hand.endStacks = { user: 75.5, p1: 24.5, p2: 0 }; },
     'a negative start stack': (hand) => { hand.startStacks = { user: 150, p1: 30, p2: -80 }; },
     'more chips than the hand began with': (hand) => { hand.endStacks.user = 76; },
+    'fewer chips than the hand began with': (hand) => { hand.endStacks.user = 74; },
+    // The two dealt in balance: 75 before, 75 after. The third still holds 25.
+    'chips after it with a player who had none before it': (hand) => { hand.startStacks = { user: 55, p1: 0, p2: 20 }; },
+    'chips after it with a player it did not deal in': (hand) => { hand.startStacks = { user: 55, p2: 20 }; },
   };
   for (const [label, damage] of Object.entries(torn)) {
     const hand = structuredClone(whole);
@@ -150,6 +154,9 @@ test('T4: placements are the engine\'s rows with their prizes; a missing or dama
     'a place past the table': (rows) => { rows[0].placeTo = 4; },
     'a place that is no number': (rows) => { rows[0].place = '3'; },
     'places the wrong way round': (rows) => { rows[0].place = rows[0].placeTo + 1; },
+    'a range that ends before it starts': (rows) => { rows[0].placeTo = rows[0].place - 1; },
+    'a place that does not compare': (rows) => { rows[0].place = { toString: 0 }; },
+    'an end that does not compare': (rows) => { rows[0].placeTo = { toString: 0 }; },
     'no row at all': (rows) => { rows[0] = null; },
     'first place with two still in play': (rows) => { Object.assign(rows[0], { place: 1, placeTo: 1 }); },
     'a shared place nobody shares': (rows) => { rows[0].place = 2; },
@@ -165,6 +172,7 @@ test('T4: placements are the engine\'s rows with their prizes; a missing or dama
     'no row for the winner': (rows) => { rows.splice(rows.findIndex((row) => row.playerId === 'user'), 1); },
     'a place taken twice': (rows) => { rows.find((row) => row.playerId === 'p2').place = 2; },
     'the winner second': (rows) => { for (const row of rows) if (row.place < 3) { row.place = 3 - row.place; row.placeTo = row.place; } },
+    'the winner sharing first place': (rows) => { for (const row of rows) if (row.place < 3) Object.assign(row, { place: 1, placeTo: 2 }); },
     'one end of a shared place': (rows) => { Object.assign(rows.find((row) => row.playerId === 'p1'), { place: 2, placeTo: 3 }); },
   };
   for (const [label, damage] of Object.entries(finished)) {

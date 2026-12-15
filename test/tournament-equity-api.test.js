@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { startAppServer } from '../tools/app-server.js';
 import { createRoomManager } from '../tools/room-manager.js';
@@ -90,7 +91,7 @@ test('A2: the host report gives the host\'s equity before and after each complet
   const report = readReport(store(state, hands));
   assert.deepEqual(report.equity, hands.map((hand) => {
     const { start, end } = handEquities(payouts, hand);
-    return { handNo: hand.handNo, start: start.user, end: end.user };
+    return { handNo: hand.handNo, start: start.user, end: end.user, startStacks: hand.startStacks, endStacks: hand.endStacks };
   }));
   assert.equal(report.equity.length, 2);
   assert.ok(report.equity.every((row) => row.start > 0));
@@ -99,7 +100,7 @@ test('A2: the host report gives the host\'s equity before and after each complet
   const out = playedGame({ user: 200, h1: 500, p1: 300 }, { hostOut: true });
   assert.deepEqual([out.state.seats.find((seat) => seat.playerId === 'user').out, out.hands.length, out.state.gameOver], [true, 2, false]);
   const rest = readReport(store(out.state, out.hands));
-  assert.deepEqual([rest.hands, rest.equity], [2, [{ handNo: 1, start: handEquities(payouts, out.hands[0]).start.user, end: 2000 }]]);
+  assert.deepEqual([rest.hands, rest.equity], [2, [{ handNo: 1, start: handEquities(payouts, out.hands[0]).start.user, end: 2000, startStacks: out.hands[0].startStacks, endStacks: out.hands[0].endStacks }]]);
   // No placements, no equity: cash games and older tournaments keep their report.
   const old = structuredClone(state);
   delete old.placements;
@@ -109,7 +110,7 @@ test('A2: the host report gives the host\'s equity before and after each complet
 test('A4: a hand\'s equity is read from the record its replay is made from, for every hand whose replay is kept', () => {
   const { state, hands } = playedGame();
   const payouts = payoutsOf(state.config);
-  const rowOf = (hand) => { const { start, end } = handEquities(payouts, hand); return { handNo: hand.handNo, start: start.user, end: end.user }; };
+  const rowOf = (hand) => { const { start, end } = handEquities(payouts, hand); return { handNo: hand.handNo, start: start.user, end: end.user, startStacks: hand.startStacks, endStacks: hand.endStacks }; };
   // The state's last hand is the one the table replays; another file under its name is not read.
   const restored = structuredClone(hands[0]);
   restored.handNo = 2;
@@ -134,6 +135,34 @@ test('A4: a hand\'s equity is read from the record its replay is made from, for 
   const numbered = (handNo, hand = hands[0]) => ({ ...hand, handNo });
   const long = { ...state, handNo: 1200, lastHand: numbered(1200, hands[1]) };
   assert.deepEqual(readReport(store(long, [1, 1000, 1001, 1199].map((handNo) => numbered(handNo)))).equity.map((row) => row.handNo), [1001, 1199, 1200]);
+});
+
+// In a child with a deadline: what it guards against is a loop that never ends.
+test('A5: a completed-hand count past the safe integers is answered, without equities', () => {
+  const { state, hands } = playedGame();
+  const root = store({ ...state, lastHand: { ...state.lastHand, handNo: 2 ** 53 } }, hands);
+  const script = `import { readReport } from ${JSON.stringify(new URL('../tools/host-insights.js', import.meta.url).href)};
+    const { hands, equity } = readReport(${JSON.stringify(root)});
+    console.log(JSON.stringify({ hands, equity }));`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL' });
+  assert.equal(child.signal, null, 'answered within its time');
+  assert.deepEqual(JSON.parse(child.stdout), { hands: 2, equity: [] });
+});
+
+test('A6: the process report falls back to the state\'s last hand only for a file that cannot be read, as before', () => {
+  const { state, hands } = playedGame();
+  const old = structuredClone(state);
+  delete old.placements;
+  for (const game of [old, state]) {
+    const counts = (text) => {
+      const root = store(game, hands);
+      const file = path.join(root, 'hands', 'hand-0002.json');
+      if (text === null) fs.unlinkSync(file); else fs.writeFileSync(file, text);
+      const report = readReport(root);
+      return [report.hands, report.unreadable];
+    };
+    assert.deepEqual([counts(null), counts('{'), counts('null'), counts('{}')], [[2, 0], [2, 0], [1, 1], [1, 1]]);
+  }
 });
 
 test('A3: equities reach host routes only; both audiences read the same summary; the participant\'s final ranks by the places taken', async (t) => {
@@ -167,6 +196,25 @@ test('A3: equities reach host routes only; both audiences read the same summary;
       [['h1', null, null, null], ['user', null, null, null], ['p1', 3, 3, 2000]]);
   }
   assert.equal(/equity|chipShare/.test(guestSummary), false);
+  // Places shared by two who went out together, and places that do not add up: ranked by the
+  // chips as on the host's screen. A game that records no places is sent as before.
+  const finalRows = async (change) => {
+    const next = structuredClone(state);
+    change(next);
+    fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify(next));
+    const body = await (await fetch(`${app.publicOrigin}/api/p/state`, { headers: as(guest) })).json();
+    return body.game.final.stacks.map(({ playerId, rank, rankTo, prize }) => [playerId, rank, rankTo, prize]);
+  };
+  const tie = (next) => {
+    for (const seat of next.seats) Object.assign(seat, seat.playerId === 'h1' ? { stack: 1000 } : { stack: 0, out: true });
+    next.placements = [['h1', 1, 1], ['user', 2, 3], ['p1', 2, 3]].map(([playerId, place, placeTo]) => ({ ...next.placements[0], playerId, place, placeTo }));
+  };
+  assert.deepEqual(await finalRows(tie), [['h1', 1, 1, 5000], ['p1', 2, 3, 2500], ['user', 2, 3, 2500]]);
+  const [first, second] = [...state.seats].sort((a, b) => b.stack - a.stack).map((seat) => seat.playerId);
+  fs.writeFileSync(path.join(root, 'hands', 'hand-0001.json'), '{');
+  assert.deepEqual(await finalRows((next) => { next.placements = []; }), [[first, 1, undefined, undefined], [second, 2, undefined, undefined], ['p1', 3, undefined, undefined]]);
+  assert.deepEqual(await finalRows((next) => { delete next.placements; }), state.seats.map((seat) => [seat.playerId, undefined, undefined, undefined]));
+  fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify(state));
   for (const kind of ['hud', 'report']) {
     assert.notEqual((await fetch(`${app.publicOrigin}/api/p/game/${gameId}/${kind}`, { headers: as(guest) })).status, 200);
     assert.notEqual((await fetch(`${app.publicOrigin}/api/game/${gameId}/${kind}`, { headers: as(guest) })).status, 200);
