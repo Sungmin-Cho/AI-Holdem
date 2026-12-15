@@ -133,3 +133,16 @@ test('busts are placed from their starting stacks; a player without a stack in c
     assert.throws(() => placeBusts({ busted, survivors }), invalid, JSON.stringify([busted, survivors]));
   }
 });
+
+// Issue 406 (round i23): a share list is copied by index, one to nine places; a stored
+// record's shares are a list too, never an object that only looks like one.
+test('a share list of nine places is a list; ten, or an object shaped as a list, is refused', () => {
+  const nine = [2000, 1500, 1200, 1000, 1000, 900, 900, 800, 700];
+  assert.deepEqual(normalizePayouts(nine, { seats: 9 }).shares, nine);
+  assert.deepEqual(normalizePayouts({ presetId: 'mtt-ft-9', shares: [...PAYOUT_PRESETS['mtt-ft-9']] }, { seats: 9 }),
+    { presetId: 'mtt-ft-9', shares: PAYOUT_PRESETS['mtt-ft-9'] });
+  assert.throws(() => normalizePayouts([...nine.slice(0, 8), 400, 300], { seats: 9 }), invalid);
+  const shaped = { length: 2, 0: 6000, 1: 4000 };
+  assert.throws(() => normalizePayouts({ presetId: 'custom', shares: shaped }, { seats: 3 }), invalid);
+  assert.throws(() => normalizePayouts({ presetId: 'sng-50-30-20', shares: { length: 3, 0: 5000, 1: 3000, 2: 2000 } }, { seats: 3 }), invalid);
+});

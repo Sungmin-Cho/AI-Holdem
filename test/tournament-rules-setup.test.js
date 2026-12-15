@@ -529,3 +529,59 @@ test('C15: a roster engine init would refuse does not count seats for the payout
     { code: 'USAGE', field: 'aiCount' });
   assert.deepEqual(fs.readdirSync(store), []);
 });
+
+// Issue 406 (round i23): a payout list is its elements, read by index, at every entry point
+// that keeps or forwards it: the setup, the store launcher and a loop bootstrap.
+test('C16: setup and both launchers read a payout list by index, never through its iterator', { timeout: process.platform === 'win32' ? 120000 : 30000 }, async (t) => {
+  const { prepareGameSession, createGameLoop } = await import('../tools/game-loop.js');
+  const listed = (shares, yields) => {
+    const list = [...shares];
+    list[Symbol.iterator] = function* iterate() { yield* yields; };
+    return list;
+  };
+  const unreadable = () => new Proxy([6000, 4000], { get: (target, key) => {
+    if (key === 'length') throw new Error('unreadable length');
+    return target[key];
+  } });
+  // 60/40 whose iterator gives one 10000 share keeps its two places; 40/60 whose iterator
+  // gives 60/40 pays a lower place more and is refused; a list that cannot be read is refused.
+  const tournament = (payouts) => normalizeSetup({ mode: 'tournament', payouts });
+  assert.deepEqual(tournament(listed([6000, 4000], [10000])).payouts, [6000, 4000]);
+  assert.equal(setupField(() => tournament(listed([4000, 6000], [6000, 4000]))), 'INVALID_SETUP:payouts');
+  assert.equal(setupField(() => tournament(unreadable())), 'INVALID_SETUP:payouts');
+
+  // The store launcher checks the caller's elements: 40/60 is refused before anything starts.
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-iter-'));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const resolver = async () => ({ player: null, upper: null, notices: [] });
+  const outcome = await prepareGameSession({ storeDir: store, ai: 2, port: 0, opponentRuntime: 'policy', payouts: listed([4000, 6000], [6000, 4000]) },
+    { resolver }).then((value) => value, (error) => error);
+  if (outcome?.loop) await outcome.loop.requestStop().catch(() => {});
+  assert.deepEqual([outcome?.code, outcome?.field], ['USAGE', 'payouts']);
+  assert.deepEqual(fs.readdirSync(store), []);
+
+  // A loop bootstrap hands init the elements (60/40, whatever the iterator gives) and refuses a
+  // list it cannot read before it locks or starts anything.
+  for (const [payouts, expected] of [[listed([6000, 4000], [10000]), '6000,4000'], [unreadable(), null]]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-iterboot-'));
+    let initArgs = null;
+    const loop = createGameLoop({ gameDir: root, resolver, opts: {
+      port: 0, waitMs: 0, opponentRuntime: 'policy', pace: 'instant', resultHoldSec: 0,
+      onEngineInvoke: (args) => {
+        if (args[0] !== 'init') return;
+        initArgs = args;
+        throw Object.assign(new Error('stopped at init'), { code: 'TEST_STOP' });
+      },
+    } });
+    t.after(async () => { await loop.requestStop().catch(() => {}); fs.rmSync(root, { recursive: true, force: true }); });
+    const started = loop.bootstrap({ ai: 2, payouts, opponentRuntime: 'policy' });
+    if (expected) {
+      await assert.rejects(started, { code: 'TEST_STOP' });
+      assert.equal(initArgs[initArgs.indexOf('--payouts') + 1], expected);
+    } else {
+      await assert.rejects(started, { code: 'USAGE', field: 'payouts' });
+      assert.equal(initArgs, null);
+      assert.deepEqual(fs.readdirSync(root), []);
+    }
+  }
+});

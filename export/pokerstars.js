@@ -88,7 +88,17 @@ function formatActionLine(hand, action, index) {
 export function renderPokerStars(canonical, { gameId = '1', exportedAt = '2026/09/01 0:00:00 ET' } = {}) {
   const lines = [];
   const warnings = [];
-  for (const hand of canonical.hands) {
+  for (const given of canonical.hands) {
+    // Each hand is read once (issue 406): the copy is what is checked and what is printed, so
+    // a row that reads one way for the check cannot print another. A hand that cannot be
+    // copied is not printed.
+    let hand;
+    try {
+      hand = structuredClone(given);
+    } catch {
+      warnings.push({ handNo: null, exportStatus: 'unsupported', reason: 'hand is not readable' });
+      continue;
+    }
     const blinds = hand.blinds ?? [50, 100];
     const seats = hand.seats ?? [];
     if (seats.length < 2) {

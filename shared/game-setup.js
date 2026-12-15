@@ -1,7 +1,7 @@
 // Browser-safe settings. CLI and lobby profiles deliberately differ for tournament.
 import { playerBudget } from './player-budget.js';
 import { PACE_PRESETS, validResultHoldSec } from './pace.js';
-import { normalizePayouts } from './payouts.js';
+import { normalizePayouts, snapshotShares } from './payouts.js';
 export const SETUP_KEYS = Object.freeze([
   "mode",
   "pace",
@@ -88,9 +88,12 @@ export function normalizeSetup(input = {}) {
     exploitSelf: false,
     ...input,
   };
-  // Issue 406: the setup holds its own copy of a payout list, so a caller that keeps the
-  // array it passed cannot change a setup after it was checked.
-  if (Array.isArray(value.payouts)) value.payouts = [...value.payouts];
+  // Issue 406: the setup holds its own copy of a payout list, read by index (not through its
+  // iterator), so what is checked is the caller's list and a caller that keeps the array it
+  // passed cannot change a setup after it was checked.
+  if (Array.isArray(value.payouts)) {
+    try { value.payouts = snapshotShares(value.payouts); } catch { throw setupError("payouts"); }
+  }
   let budget;
   try { budget = playerBudget({
     ...(value.playerSoftMs !== undefined ? { softMs: value.playerSoftMs } : {}),

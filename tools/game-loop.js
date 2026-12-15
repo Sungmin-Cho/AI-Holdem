@@ -17,6 +17,7 @@ import { createHintControl, checkHintResume } from './hint-control.js';
 import fs from 'node:fs';
 import {sealPreparation, readPreparation} from './session-preparation.js';
 import { cliModeDefaults } from '../shared/game-setup.js';
+import { snapshotShares } from '../shared/payouts.js';
 import { recordOfGameHolds, rulesOfRecord } from '../shared/hand-replay.js';
 import { paceFor, resultHoldMsFor, RESULT_HOLD_MAX_SEC } from '../shared/pace.js';
 import {checkDealBiasResume} from '../shared/deal-selection.js';
@@ -728,6 +729,16 @@ const INIT_FLAG_FIELDS = {
   '--ai': 'aiCount', '--mode': 'mode', '--stack': 'stack', '--stack-bb': 'stack', '--hands': 'hands', '--blinds': 'blinds',
   '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
 };
+// Issue 406: a launcher copies a payout list by index before anything reads it (never through
+// its iterator, which could give other shares than its elements), as the setup does; a list
+// that cannot be read so is refused as the check below refuses it.
+function copyPayoutList(payouts) {
+  if (!Array.isArray(payouts)) return payouts;
+  try { return snapshotShares(payouts); } catch {
+    throw Object.assign(codedError('USAGE', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.'), { field: 'payouts' });
+  }
+}
+
 export function assertNewGameRules({
   mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants, hostName,
 } = {}) {
@@ -9191,9 +9202,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     anteBbPercent,
     payouts,
   } = {}) => {
-    // Issue 406: the payout list init receives is the one checked here - a copy taken
-    // before the first await, so a caller that keeps the array cannot change it.
-    if (Array.isArray(payouts)) payouts = [...payouts];
+    // Issue 406: the payout list init receives is the one checked here - a copy taken by
+    // index before the first await, so a caller that keeps the array cannot change it.
+    payouts = copyPayoutList(payouts);
     if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);
@@ -10357,7 +10368,7 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   // which checks the settings it is given (they may arrive only there).
   args = {
     ...args,
-    ...(Array.isArray(args.payouts) ? { payouts: [...args.payouts] } : {}),
+    ...(Array.isArray(args.payouts) ? { payouts: copyPayoutList(args.payouts) } : {}),
     // The roster counts the seats the payouts are checked on, and init seats it.
     ...(Array.isArray(args.participants)
       ? { participants: args.participants.map((row) => (row && typeof row === 'object' ? { ...row } : row)) } : {}),

@@ -52,12 +52,14 @@ function archiveIdentity(sessionDir,name) {
   return [stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(':');
 }
 
+const nameOf=handNo=>'hand-'+String(handNo).padStart(4,'0')+'.json';
+const lastSourceOf=hand=>'last:'+createHash('sha256').update(JSON.stringify(hand)).digest('hex');
 // What a summary read for one hand: its archive (by exact identity, under the rules), the
 // state's last hand while that archive is not written yet, or nothing readable.
 function sourceOf(sessionDir,name,handNo,engine,rules) {
   try {return archiveIdentity(sessionDir,name)+'|'+rules;}
   catch(error) {
-    if(error.code==='ENOENT'&&engine.lastHand?.handNo===handNo)return 'last:'+createHash('sha256').update(JSON.stringify(engine.lastHand)).digest('hex');
+    if(error.code==='ENOENT'&&engine.lastHand?.handNo===handNo)return lastSourceOf(engine.lastHand);
     return 'unreadable';
   }
 }
@@ -69,18 +71,54 @@ const handCountOf=engine=>{
 /** Cache only explicitly selected public fields; keep one game and one build. */
 export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>new Promise(setImmediate)}={}) {
   let current=null;
-  const get=({gameId,sessionDir,state})=>{
+  // What each built summary read: the rules key and, hand by hand, the source it projected.
+  const built=new WeakMap();
+  // Each build's answers, by what a request's state gives the check below: requests that read
+  // the same rules, hand count and last hand wait on one answer.
+  const answersOf=new WeakMap();
+  // A summary holds for a state while it was built under that state's rules, for its hand
+  // count, and every hand it read is still what it read.
+  const holds=(summary,sessionDir,state)=>{
+    const read=built.get(summary);
+    if(!read)return false;
+    try {
+      const rules=rulesKeyOf(state?.config);
+      if(rules!==read.rules||handCountOf(state)!==summary.handCount)return false;
+      for(let handNo=1;handNo<=Math.min(summary.handCount,MAX_HANDS);handNo++) {
+        const name=nameOf(handNo),was=read.sources[handNo-1],now=sourceOf(sessionDir,name,handNo,state,rules);
+        if(now===was)continue;
+        // A hand read from the state's last hand whose archive is written since holds while
+        // that archive is the same record.
+        if(was.startsWith('last:')&&now!=='unreadable'&&!now.startsWith('last:')
+          &&lastSourceOf(JSON.parse(openFile(sessionDir,['hands',name],{maxBytes:MAX_BYTES})))===was)continue;
+        return false;
+      }
+      return true;
+    } catch {return false;}
+  };
+  const get=({gameId,sessionDir,state},retry=true)=>{
     const key=gameId+':'+path.resolve(sessionDir);
-    if(current?.key!==key)current={key,gameId,sessionDir,records:new Map(),summary:null,summaryRules:null,summarySources:null,flight:null,flightRules:null,token:null};
+    if(current?.key!==key)current={key,gameId,sessionDir,records:new Map(),summary:null,flight:null,flightRules:null,token:null};
     const entry=current;
     // A projection holds for the game's rules it was checked under (its ante, or none), so a
     // build in flight answers only a request read under the same rules.
-    let engine,rules;
+    let engine,rules,asked;
     try {
       engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
       rules=rulesKeyOf(engine.config);
+      asked=JSON.stringify([rules,handCountOf(engine),engine.lastHand?lastSourceOf(engine.lastHand):null]);
     } catch(error) {entry.summary=null;return Promise.reject(error);}
-    if(entry.flight&&entry.flightRules===rules)return entry.flight;
+    // A build, shared or this request's own, answers only while every hand it read is still
+    // what it read for this request's state; otherwise the request builds once more from what
+    // is there now.
+    const settle=flight=>{
+      if(!retry)return flight;
+      let answers=answersOf.get(flight);
+      if(!answers)answersOf.set(flight,answers=new Map());
+      if(!answers.has(asked))answers.set(asked,flight.then(summary=>holds(summary,sessionDir,engine)?summary:get({gameId,sessionDir,state},false)));
+      return answers.get(asked);
+    };
+    if(entry.flight&&entry.flightRules===rules)return settle(entry.flight);
     // The latest build alone publishes its summary and clears the flight.
     const token={};
     entry.token=token;
@@ -94,17 +132,19 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       const sources=[];
       for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
         if(handNo>1&&(handNo-1)%BATCH===0)await yieldTurn();
-        const name='hand-'+String(handNo).padStart(4,'0')+'.json';
-        sources.push(sourceOf(sessionDir,name,handNo,engine,rules));
-        let projected;
+        const name=nameOf(handNo);
+        // The source is taken where the record is chosen, from the same read.
+        let projected,source='unreadable';
         try {
           let identity;
           try {identity=archiveIdentity(sessionDir,name)+'|'+rules;}
           catch(error) {
             if(error.code!=='ENOENT' || engine.lastHand?.handNo!==handNo)throw error;
+            source=lastSourceOf(engine.lastHand);
             projected=projectHand(engine.lastHand,handNo,playerIds,engine.config);
           }
           if(identity) {
+            source=identity;
             const cached=entry.records.get(handNo);
             if(cached?.identity===identity)projected=cached.projected;
             else {
@@ -114,6 +154,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
           }
           hands.push(projected);
         } catch {complete=false;entry.records.delete(handNo);}
+        sources.push(source);
       }
       if(hands.length!==handCount)complete=false;
       const players=seats.map(seat=>{
@@ -126,33 +167,20 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       if(!complete)for(const player of players)player.net=null;
       const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
         startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
-      if(entry.token===token){entry.summary=summary;entry.summaryRules=rules;entry.summarySources=sources;}
+      built.set(summary,{rules,sources});
+      if(entry.token===token)entry.summary=summary;
       return summary;
     })().catch(error=>{if(entry.token===token)entry.summary=null;throw error;}).finally(()=>{if(entry.token===token){entry.flight=null;entry.flightRules=null;}});
     entry.flight=flight;
     entry.flightRules=rules;
-    return flight;
+    return settle(flight);
   };
-  // With the state it is read against, a finished summary is given only under the rules it
-  // was built under, for the same hands, while every hand it read is still what it read: a
-  // restored archive, or an archive written over the state's last hand, is for get to read.
+  // With the state it is read against, a finished summary is given only while it holds for
+  // that state (its rules, its hands, every hand it read unchanged); a restored archive, or an
+  // archive written over the state's last hand, is for get to read.
   const peek=(gameId,state)=>{
     if(current?.gameId!==gameId)return null;
-    if(state!==undefined){
-      const entry=current,summary=entry.summary;
-      if(!summary)return null;
-      try {
-        const rules=rulesKeyOf(state?.config);
-        if(rules!==entry.summaryRules)return null;
-        const handCount=handCountOf(state);
-        if(handCount!==summary.handCount)return null;
-        for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
-          const name='hand-'+String(handNo).padStart(4,'0')+'.json';
-          if(sourceOf(entry.sessionDir,name,handNo,state,rules)!==entry.summarySources?.[handNo-1])return null;
-        }
-      } catch {return null;}
-      return summary;
-    }
+    if(state!==undefined)return current.summary&&holds(current.summary,current.sessionDir,state)?current.summary:null;
     return current.summary;
   };
   return {get,peek,clear(){current=null;}};

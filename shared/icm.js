@@ -3,7 +3,7 @@
 //
 // icmEquities(stacks, prizes) gives each seat its expected prize. `stacks` are chip
 // counts for up to nine seats (zero = busted, no equity); `prizes[k]` is the prize for
-// place k + 1 among the players still in play (missing places pay nothing), in whole
+// place k + 1 among the players still in play (up to nine places; missing places pay nothing), in whole
 // units (the app's shares are parts of 10000): fractions as small as Number.MIN_VALUE
 // would underflow to zero in the products below.
 //
@@ -19,30 +19,28 @@ function invalid(message) {
   return error;
 }
 
-// Each list is read once, by index (its length too): what is checked is what is computed with.
-function copyOf(list) {
-  const length = list.length;
+// Each list is read once: its length once, then each element once by index, checked as it is
+// read. What is checked is what is computed with, a bad or missing value is refused before any
+// later one is read, and a read that throws is refused as invalid input.
+function readList(list, max, countMessage, valueMessage) {
+  if (!Array.isArray(list)) throw invalid(countMessage);
+  let length;
+  try { length = list.length; } catch { throw invalid(countMessage); }
+  if (!(Number.isSafeInteger(length) && length >= 1 && length <= max)) throw invalid(countMessage);
   const copy = [];
-  for (let i = 0; i < length; i += 1) copy.push(list[i]);
+  for (let i = 0; i < length; i += 1) {
+    let value;
+    try { value = list[i]; } catch { throw invalid(valueMessage); }
+    if (!Number.isSafeInteger(value) || value < 0) throw invalid(valueMessage);
+    copy.push(value);
+  }
   return copy;
 }
 
 export function icmEquities(stackList, prizeList) {
-  if (!Array.isArray(stackList)) throw invalid('stacks must list 1 to 9 seats');
-  const stackCount = stackList.length;
-  if (!(stackCount >= 1 && stackCount <= MAX_SEATS)) throw invalid('stacks must list 1 to 9 seats');
-  const stacks = copyOf(stackList);
-  // Indexed loops: `every` skips the holes of a sparse list, which would then come back
-  // as holes in the result.
-  for (let i = 0; i < stacks.length; i += 1) {
-    if (!Number.isSafeInteger(stacks[i]) || stacks[i] < 0) throw invalid('stacks must be non-negative integer chips');
-  }
-  if (!Array.isArray(prizeList)) throw invalid('prizes must list at least one place');
-  const prizes = copyOf(prizeList);
-  if (prizes.length < 1) throw invalid('prizes must list at least one place');
-  for (let k = 0; k < prizes.length; k += 1) {
-    if (!Number.isSafeInteger(prizes[k]) || prizes[k] < 0) throw invalid('prizes must be non-negative whole units');
-  }
+  const stacks = readList(stackList, MAX_SEATS, 'stacks must list 1 to 9 seats', 'stacks must be non-negative integer chips');
+  // At most nine seats finish, so a tenth place is never paid.
+  const prizes = readList(prizeList, MAX_SEATS, 'prizes must list 1 to 9 places', 'prizes must be non-negative whole units');
   // Bounding the whole prize pool keeps every partial equity finite (each is at most the
   // pool); the app's pools are 10000 parts.
   let pool = 0;

@@ -114,17 +114,35 @@ test('participant final net and rank follow the state rules and the archives the
  const winner=game.lastHand.pots[0].winners[0].playerId;
  const finalOf=async()=>(await (await fetch(f.app.publicOrigin+'/api/p/state',{headers:f.participant})).json()).game.final.stacks;
  const ranked=rows=>rows.map(row=>[row.playerId,row.net??null,row.rank??null]).sort((a,b)=>a[0].localeCompare(b[0]));
+ const absent=rows=>rows.every(row=>!Object.hasOwn(row,'net')&&!Object.hasOwn(row,'rank'));
  const expected=[['h1',winner==='h1'?75:-75,winner==='h1'?1:2],['user',winner==='user'?75:-75,winner==='user'?1:2]];
  assert.deepEqual(ranked(await finalOf()),expected);
  // The state restored under a 100% ante: the 50% summary is not this game's.
  const stateFile=path.join(f.root,'state.json'),saved=fs.readFileSync(stateFile);
  const restored=JSON.parse(saved);restored.config.ante={format:'bb',bbPercent:100};
  fs.writeFileSync(stateFile,JSON.stringify(restored));
- assert.ok((await finalOf()).every(row=>!Object.hasOwn(row,'net')&&!Object.hasOwn(row,'rank')));
+ assert.ok(absent(await finalOf()));
  fs.writeFileSync(stateFile,saved);
  assert.deepEqual(ranked(await finalOf()),expected);
  // The same state, hand 1's archive restored from a 100% ante game: not what the summary read.
  const archive=path.join(f.root,'hands','hand-0001.json'),swap=`${archive}.swap`;
+ const genuine=fs.readFileSync(archive);
  fs.writeFileSync(swap,JSON.stringify(handAt(100).lastHand));fs.renameSync(swap,archive);
- assert.ok((await finalOf()).every(row=>!Object.hasOwn(row,'net')&&!Object.hasOwn(row,'rank')));
+ assert.ok(absent(await finalOf()));
+ // The genuine hand restored (another file, the same record) is read by the next build; the
+ // participant's poll starts none and reads what the host's request built.
+ fs.writeFileSync(swap,genuine);fs.renameSync(swap,archive);
+ assert.ok(absent(await finalOf()));
+ assert.equal((await (await fetch(f.app.origin+`/api/game/${gameId}/summary`,{headers:f.headers})).json()).complete,true);
+ assert.deepEqual(ranked(await finalOf()),expected);
+ // The last hand read from the state while its archive was not written: the archive written
+ // since, the same record, holds; another record in its place does not.
+ fs.rmSync(archive);
+ assert.equal((await (await fetch(f.app.origin+`/api/game/${gameId}/summary`,{headers:f.headers})).json()).complete,true);
+ assert.deepEqual(ranked(await finalOf()),expected);
+ writeHandArchive(f.root,game.lastHand);
+ assert.deepEqual(ranked(await finalOf()),expected);
+ const other=handAt(50).lastHand;other.actions[0].policyId='another record';
+ fs.writeFileSync(swap,JSON.stringify(other));fs.renameSync(swap,archive);
+ assert.ok(absent(await finalOf()));
 });

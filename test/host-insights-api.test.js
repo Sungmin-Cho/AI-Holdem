@@ -1,4 +1,4 @@
-import {test} from 'node:test';
+import {test,mock} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -115,6 +115,8 @@ test('the host report is read again when a hand archive is restored under an unc
 test('the HUD and report answer while an archive vanishes or the archive folder cannot be listed',async t=>{
   const f=await fixture(t);
   const hands=path.join(f.root,'hands');
+  // Creating a symlink needs a privilege on Windows, and the mode bits below do not apply there.
+  if(process.platform==='win32')return;
   // An entry that names nothing by the time it is read (a restore in progress).
   fs.symlinkSync(path.join(f.root,'gone.json'),path.join(hands,'hand-0002.json'));
   for(const kind of ['hud','report']) {
@@ -122,7 +124,7 @@ test('the HUD and report answer while an archive vanishes or the archive folder 
     assert.equal(response.status,200,kind);
   }
   fs.unlinkSync(path.join(hands,'hand-0002.json'));
-  if(process.platform==='win32' || process.getuid?.()===0) return;
+  if(process.getuid?.()===0) return;
   // Searchable, not listable: the state and each named archive can still be read.
   fs.chmodSync(hands,0o300);
   t.after(()=>fs.chmodSync(hands,0o755));
@@ -137,4 +139,31 @@ test('the HUD and report answer while an archive vanishes or the archive folder 
   fs.renameSync(swap,path.join(hands,'hand-0001.json'));
   const after=await (await fetch(url,{headers:f.headers})).json();
   assert.deepEqual([after.hands,after.unreadable],[0,1]);
+});
+
+// Issue 406 (round i23): the report is built once while the state and every archive it reads
+// are unchanged. An entry gone since the listing is not one of them; one that cannot be
+// described (a link that loops) leaves the report uncached.
+test('the host report is reused while every archive it reads is unchanged, and read again while one cannot be described',async t=>{
+  const f=await fixture(t);
+  // Links need a privilege on Windows.
+  if(process.platform==='win32')return;
+  const hands=path.join(f.root,'hands'),url=f.app.origin+`/api/game/${gameId}/report`;
+  let opens=0;
+  const open=fs.openSync;
+  mock.method(fs,'openSync',(file,...rest)=>{if(String(file).endsWith('hand-0001.json'))opens+=1;return open(file,...rest);});
+  t.after(()=>mock.restoreAll());
+  const reads=async()=>{opens=0;const body=await (await fetch(url,{headers:f.headers})).json();assert.deepEqual([body.hands,body.unreadable],[1,0]);return opens;};
+  assert.ok(await reads()>0);
+  assert.equal(await reads(),0);
+  // A link to nothing (a restore in progress) is not an archive: the report is still reused.
+  fs.symlinkSync(path.join(f.root,'gone.json'),path.join(hands,'hand-0002.json'));
+  assert.equal(await reads(),0);
+  fs.unlinkSync(path.join(hands,'hand-0002.json'));
+  // A link that loops cannot be described: each request reads the archives again.
+  fs.symlinkSync(path.join(hands,'hand-0002.json'),path.join(hands,'hand-0002.json'));
+  assert.ok(await reads()>0);
+  assert.ok(await reads()>0);
+  fs.unlinkSync(path.join(hands,'hand-0002.json'));
+  assert.equal(await reads(),0);
 });

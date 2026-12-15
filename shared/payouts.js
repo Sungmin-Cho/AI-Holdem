@@ -60,15 +60,19 @@ function custom(shares, seats) {
 // differently a second time (a getter, an accessor element) cannot pass as one thing and be
 // stored as another.
 // A list is copied by index, its length read once (never through its own iterator, which could
-// give other values than its elements).
-const snapshotShares = (shares) => {
+// give other values than its elements); a read that throws is an invalid list. Every entry point
+// that keeps or forwards a share list (setup, the launchers, init) takes this copy first.
+export function snapshotShares(shares) {
   if (!Array.isArray(shares)) return shares;
-  const length = shares.length;
+  let length;
+  try { length = shares.length; } catch { throw invalid('a share list that cannot be read'); }
   if (!Number.isSafeInteger(length) || length < 1 || length > 9) throw invalid('one share per paid place, at most one per seat');
   const copy = [];
-  for (let i = 0; i < length; i += 1) copy.push(shares[i]);
+  for (let i = 0; i < length; i += 1) {
+    try { copy.push(shares[i]); } catch { throw invalid('a share list that cannot be read'); }
+  }
   return copy;
-};
+}
 
 export function normalizePayouts(input, { seats } = {}) {
   checkSeats(seats);

@@ -2539,3 +2539,125 @@ test('R26: payout lists and ICM inputs are read once by index, and a canonical a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Issue 406 (round i23): a build in flight answers only while what it read is still there; the
+// ledger's own guards each refuse their case; the exporter prints what it checked.
+test('R27: a shared summary build answers only while every hand it read is unchanged, and each ledger and export guard refuses its own case', async () => {
+  const ante50 = { format: 'bb', bbPercent: 50 };
+  // 26 hands at 50%, each folded to the big blind; the build reads 25, then yields.
+  const folds = (dir, count, archiveLast = true) => {
+    let game = createGame({ aiCount: 1, button: 0, startStack: 100000, ante: ante50 });
+    for (let n = 1; n <= count; n += 1) {
+      const start = startHand(game).state;
+      game = applyAction(start, legalFor(start).toAct, 'fold').state;
+      if (n < count || archiveLast) writeHandArchive(dir, game.lastHand);
+    }
+    saveState(dir, game);
+    return game;
+  };
+  const paused = () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let yields = 0;
+    const cache = createSessionSummaryCache({ yieldTurn: () => (yields++ === 0 ? gate : Promise.resolve()) });
+    return { cache, release: () => release(), yields: () => yields };
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r27-'));
+  const lastDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-r27-last-'));
+  try {
+    folds(dir, 26);
+    const { cache, release, yields } = paused();
+    const first = cache.get({ gameId: 'g', sessionDir: dir });
+    assert.equal(yields(), 1);
+    // Hand 1 restored from a 100% game while the build waits: neither request is answered with
+    // what the build read before.
+    const hundred = startHand(createGame({ aiCount: 1, button: 0, startStack: 100000, ante: { format: 'bb', bbPercent: 100 } })).state;
+    const swap = path.join(dir, 'hands', 'hand-0001.json.swap');
+    fs.writeFileSync(swap, JSON.stringify(applyAction(hundred, legalFor(hundred).toAct, 'fold').state.lastHand));
+    fs.renameSync(swap, path.join(dir, 'hands', 'hand-0001.json'));
+    const second = cache.get({ gameId: 'g', sessionDir: dir });
+    release();
+    const [owner, joiner] = await Promise.all([first, second]);
+    assert.deepEqual([owner.complete, joiner.complete], [false, false]);
+    assert.equal((await createSessionSummaryCache().get({ gameId: 'g', sessionDir: dir })).complete, false);
+
+    // The same with the last hand read from the state (its archive not written): the state's
+    // last hand replaced while the build waits is read again for the request that reads it.
+    const game = folds(lastDir, 26, false);
+    const last = paused();
+    const before = last.cache.get({ gameId: 'g2', sessionDir: lastDir });
+    assert.equal(last.yields(), 1);
+    const stateFile = path.join(lastDir, 'state.json');
+    const replaced = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    replaced.lastHand.antes[0].amount += 1;
+    fs.writeFileSync(stateFile, JSON.stringify(replaced));
+    const after = last.cache.get({ gameId: 'g2', sessionDir: lastDir });
+    // Requests that read the same state wait on one answer; another state waits on its own.
+    assert.equal(last.cache.get({ gameId: 'g2', sessionDir: lastDir }), after);
+    assert.notEqual(after, before);
+    last.release();
+    const [own, read] = await Promise.all([before, after]);
+    assert.deepEqual([own.complete, read.complete], [true, false]);
+    // A peek with the state the build read holds; with the replaced last hand it does not.
+    assert.equal(last.cache.peek('g2', game), null);
+    const rebuilt = await last.cache.get({ gameId: 'g2', sessionDir: lastDir, state: game });
+    assert.equal(rebuilt.complete, true);
+    assert.equal(last.cache.peek('g2', game), rebuilt);
+    assert.equal(last.cache.peek('g2', replaced), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(lastDir, { recursive: true, force: true });
+  }
+
+  // Each ledger guard refuses its own case, the chips otherwise in agreement.
+  const deep = (script) => play(startHand(createGame({ aiCount: 1, button: 0, startStack: 1000, ante: ante50 })).state, script);
+  const reraised = deep([['p1', 'raise', 150], ['user', 'raise', 250], ['p1', 'fold']]).lastHand;
+  // A verb that is none of the four, carrying a raise's amount.
+  const unknownVerb = structuredClone(reraised);
+  unknownVerb.actions[1].action = 'bet';
+  assert.equal(anteLedgerHolds(unknownVerb, unknownVerb.antes), false);
+  // A check by the one seat left after every other has folded.
+  const opened = deep([['p1', 'raise', 150], ['user', 'fold']]);
+  const lone = structuredClone(opened.lastHand);
+  lone.actions.push({ ...lone.actions[0], action: 'check', amount: 0 });
+  assert.equal(anteLedgerHolds(settleChips(lone, 'p1'), lone.antes), false);
+  // A fold moved to the flop while a raise is still owed preflop.
+  const moved = structuredClone(opened.lastHand);
+  moved.actions[1].street = 'flop';
+  assert.equal(anteLedgerHolds(settleChips(moved, 'p1'), moved.antes), false);
+  assert.equal(anteLedgerHolds(settleChips(structuredClone(opened.lastHand), 'p1'), opened.lastHand.antes), true);
+  // A short big blind all in on its post: the one seat left able to pay matches only that post.
+  const capped = createGame({ aiCount: 1, button: 1, ante: ante50 });
+  capped.seats.forEach((seat, i) => { seat.stack = [5000, 30][i]; });
+  const cappedHand = passive(startHand(capped).state).lastHand;
+  assert.deepEqual(cappedHand.actions.map((a) => [a.playerId, a.action, a.amount]), [['user', 'call', 5]]);
+  assert.equal(anteLedgerHolds(cappedHand, cappedHand.antes), true);
+  // An all-in call written as a raise to the bet it only matches.
+  const allInCall = passive(deep([['p1', 'raise', 975], ['user', 'call']])).lastHand;
+  assert.deepEqual(allInCall.actions.map((a) => [a.playerId, a.action, a.amount]), [['p1', 'raise', 975], ['user', 'call', 925]]);
+  assert.equal(anteLedgerHolds(allInCall, allInCall.antes), true);
+  const asRaise = structuredClone(allInCall);
+  Object.assign(asRaise.actions[1], { action: 'raise', amount: 975 });
+  assert.equal(anteLedgerHolds(asRaise, asRaise.antes), false);
+
+  // A canonical ante row whose amount throws when read is unsupported.
+  const walk = deep([['p1', 'fold']]).lastHand;
+  const throwing = normalizeHand(structuredClone(walk));
+  Object.defineProperty(throwing.antes[0], 'amount', { get() { throw new Error('unreadable amount'); }, enumerable: true });
+  assert.deepEqual(validateCanonicalHand(throwing), { exportStatus: 'unsupported', reason: 'ante hand is not readable' });
+  assert.deepEqual(validateCanonicalHand({ ...normalizeHand(structuredClone(walk)), antes: { 0: walk.antes[0] } }),
+    { exportStatus: 'unsupported', reason: 'ante rows are not a list' });
+  // A row read one way for the check and another after: the exporter prints what it checked.
+  const shifting = normalizeHand(structuredClone(walk));
+  const row = shifting.antes[0];
+  let reads = 0;
+  Object.defineProperty(shifting.antes, 0, { get: () => (reads++ < 4 ? row : { ...row, amount: 99 }), enumerable: true });
+  const text = buildText({ hands: [shifting], warnings: [] }, { gameId: 'r27' });
+  assert.match(text.text, new RegExp(`${row.playerId}: posts the ante ${row.amount}`));
+  assert.doesNotMatch(text.text, /posts the ante 99/);
+  // A hand that cannot be copied is not printed; the next one is.
+  const uncopyable = { ...normalizeHand(structuredClone(walk)), note: () => 'not data' };
+  const rest = buildText({ hands: [uncopyable, normalizeHand(structuredClone(walk))], warnings: [] }, { gameId: 'r27' });
+  assert.equal((rest.text.match(/PokerStars Hand #/g) ?? []).length, 1);
+  assert.deepEqual(rest.warnings, [{ handNo: null, exportStatus: 'unsupported', reason: 'hand is not readable' }]);
+});

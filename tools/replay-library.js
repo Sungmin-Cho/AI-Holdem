@@ -749,8 +749,8 @@ export function createReplayLibrary(storeDir, options = {}) {
       const stat = read.stat;
       // A summary built from this game holds for the state file and every hand archive it
       // read (a restored archive under the same state is read again). An archive that cannot
-      // be described leaves the game unreusable, and the hands below are read as before (an
-      // unreadable one is counted, not the whole game).
+      // be described leaves the game unreusable, whatever the others are, and the hands below
+      // are read as before (an unreadable one is counted, not the whole game).
       const archives = createHash('sha256');
       let reusable = true;
       for (let handNo = 1; handNo <= info.completed; handNo += 1) {
@@ -759,8 +759,7 @@ export function createReplayLibrary(storeDir, options = {}) {
           leaf = lstatOrNull(path.join(root, CATALOG, SESSIONS, gameId, 'hands', handFileName(handNo)));
         } catch {
           reusable = false;
-          archives.update(`${handNo}:?\n`);
-          continue;
+          break;
         }
         archives.update(leaf ? `${handNo}:${leaf.dev}:${leaf.ino}:${leaf.size}:${leaf.mtimeMs}:${leaf.ctimeMs}\n` : `${handNo}:-\n`);
       }

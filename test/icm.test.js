@@ -149,3 +149,38 @@ test('invalid input is refused with ICM_INVALID', () => {
     assert.throws(() => icmEquities(stacks, prizes), (error) => error.code === 'ICM_INVALID', JSON.stringify([stacks, prizes]));
   }
 });
+
+// Issue 406 (round i23): each list is read once - its length once, each element once by index,
+// checked as it is read - so what is checked is what is computed with.
+test('each list is read once: its length, then each element, checked as it is read', () => {
+  const firstLength = (values, length) => {
+    let reads = 0;
+    return new Proxy(values, { get: (target, key) => (key === 'length' ? (reads++ === 0 ? length : target.length) : target[key]) });
+  };
+  // Ten equal stacks whose length reads 2 first are two seats; 32 stacks whose length reads 1
+  // first are one seat, holding the first prize.
+  close(icmEquities(firstLength(Array(10).fill(10), 2), [100]), [50, 50]);
+  assert.deepEqual(icmEquities(firstLength(Array(32).fill(10), 1), [10, 5]), [10]);
+  close(icmEquities([1, 1], firstLength([6000, 4000, 7, 7, 7], 2)), [5000, 5000]);
+  // A read that throws is invalid input; a hole is refused before any later element is read;
+  // a tenth place, or a list as long as an array can be, is refused before its elements.
+  const noLength = new Proxy([1, 1], { get: (target, key) => {
+    if (key === 'length') throw new Error('unreadable length');
+    return target[key];
+  } });
+  const throwingFirst = [1, 1];
+  Object.defineProperty(throwingFirst, 0, { get() { throw new Error('unreadable element'); }, enumerable: true });
+  const holeThenThrow = [];
+  holeThenThrow.length = 2;
+  Object.defineProperty(holeThenThrow, 1, { get() { throw new Error('read past a hole'); }, enumerable: true });
+  const longest = [];
+  longest.length = 2 ** 32 - 1;
+  for (const [label, stacks, prizes] of [
+    ['stack length throws', noLength, [100]], ['prize length throws', [1, 1], noLength],
+    ['stack element throws', throwingFirst, [100]], ['prize element throws', [1, 1], throwingFirst],
+    ['stack hole first', holeThenThrow, [100]], ['prize hole first', [1, 1], holeThenThrow],
+    ['ten places', [1, 1], Array(10).fill(0)], ['longest prize list', [1, 1], longest],
+  ]) {
+    assert.throws(() => icmEquities(stacks, prizes), (error) => error.code === 'ICM_INVALID', label);
+  }
+});
