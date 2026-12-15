@@ -867,11 +867,11 @@ function setupFromForm() {
 function roomSeatsOf() {
   return roomIsLive() ? snapshot.room.totalSeats : null;
 }
-// "50, 30, 20" in percent, at most two decimals each, as parts of 10000. Anything else gives an
-// empty list, which the setup check refuses as payouts.
+// "50, 30, 20" in percent, at most two decimals each, "%" after a number or not, as parts of
+// 10000. Anything else gives an empty list, which the setup check refuses as payouts.
 function payoutSharesOf(text) {
-  const cells = String(text ?? "").replaceAll("%", "").split(/[\s,/]+/).filter(Boolean);
-  return cells.every((cell) => /^\d{1,3}(\.\d{1,2})?$/.test(cell)) ? cells.map((cell) => Math.round(Number(cell) * 100)) : [];
+  const cells = String(text ?? "").replaceAll(" %", "%").split(/[\s,/]+/).filter(Boolean);
+  return cells.every((cell) => /^\d{1,3}(\.\d{1,2})?%?$/.test(cell)) ? cells.map((cell) => Math.round(parseFloat(cell) * 100)) : [];
 }
 // Training preset (#351): one click fills existing fields so the game lands in the play report's
 // comparable population (training/play-report.js yardstickKey): solo cash training against the local

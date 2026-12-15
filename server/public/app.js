@@ -319,7 +319,7 @@ function setBtnLabel(btn, label, amount) {
 
 // Host HUD (D13): the engine's public-observation counts, the same the AI
 // players read, fetched from the host-only route once per completed hand.
-let hud=null,hudKey=null,report=null,insightGeneration=0,insightLoaded=null,insightRetryAt=0,insightRetryKey=null;
+let hud=null,hudKey=null,report=null,insightGeneration=0,insightLoaded=null,insightRetryAt=0,insightRetryKey=null,insightRetries=0;
 const hudShown=()=>!participantMode&&!!appGameId&&currentDisplaySettings().hud!=='off';
 // A tournament's places, prizes and equities come with the HUD (issue 406); hiding the
 // opponents' statistics does not hide them. A tournament's view names no mode.
@@ -336,7 +336,8 @@ const standings=(view)=>{
   return {...prizes,basis:null,seats:[],placements:prizes.placements.filter(row=>out.has(row.playerId))};
 };
 // HUD and the process report refresh once per hand boundary (host only). Only
-// the latest request may paint; a failed one is retried by a later paint.
+// the latest request may paint; a failed one is retried by a later paint, and by a timer a few
+// times, for a finished game whose page is not painted again.
 async function loadInsights(view) {
   if(participantMode||!appGameId||!view)return;
   const key=`${view.handNo}:${view.handInProgress}:${view.gameOver}:${hudShown()}`;
@@ -360,7 +361,11 @@ async function loadInsights(view) {
   hudKey=null;
   if(Array.isArray(reportBody?.checks)){report=reportBody;paintReport();paintReview(ui.view);if(openReplayHandNo!==null)paintReplay();}
   if(hudOk&&Array.isArray(reportBody?.checks))insightLoaded=key;
-  else {insightRetryKey=key;insightRetryAt=Date.now()+5000;}
+  else {
+    if(key!==insightRetryKey)insightRetries=0;
+    insightRetryKey=key;insightRetryAt=Date.now()+5000;
+    if(insightRetries++<3)setTimeout(()=>{if(insightRetryKey===key){insightRetryAt=0;void loadInsights(ui.view);}},5000);
+  }
 }
 function paintReport() {
   const box=$('process-report');
@@ -1719,7 +1724,8 @@ function paintReview(view) {
   const spectator=isSpectating(view),viewer=spectator?null:viewerId(view);
   // The final ranking takes the HUD's places only when they are this view's.
   const prizes=standings(view)&&hudFits(view)?standings(view):null;
-  const pending=summaryLoading&&!finalSummary;
+  // A HUD without a tournament's places says that this game records none: nothing to wait for.
+  const pending=summaryLoading&&!finalSummary&&!(hud&&!hud.tournament);
   const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit,prizes,pending]);
   if(key!==finalPanelKey){
     finalPanelKey=key;
