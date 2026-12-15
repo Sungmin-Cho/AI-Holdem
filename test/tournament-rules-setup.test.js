@@ -83,6 +83,10 @@ test('C6: a new game refuses a chip total past a safe integer over every resolve
 });
 
 test('C4: the game loop parses, forwards and checks the options before it starts anything', () => {
+  // A share is read as init reads it: a safe integer, never rounded and never infinite.
+  for (const shares of [`${'9'.repeat(309)},1`, '9007199254740993,1', '10000,0']) {
+    assert.throws(() => parseGameLoopArgs(['--ai', '2', '--payouts', shares]), { code: 'USAGE' }, shares.slice(0, 20));
+  }
   const parsed = parseGameLoopArgs(['--ai', '2', '--ante', 'bb', '--ante-bb-percent', '50', '--payouts', '5000,3000,2000']);
   assert.deepEqual([parsed.ante, parsed.anteBbPercent, parsed.payouts], ['bb', 50, [5000, 3000, 2000]]);
   const flags = engineInitFlags(parsed);
@@ -605,4 +609,37 @@ test('C17: the store launcher reads each setting it is given once, before anythi
   assert.deepEqual(await launch([[4000, 6000], [10000]]), [1, 'USAGE', 'payouts']);
   assert.deepEqual(await launch([[6000, 4000], [4000, 6000]]), [1, 'TEST_STOP', undefined]);
   assert.deepEqual(fs.readdirSync(store), []);
+});
+
+test('C18: the engine CLI refuses a saved game whose payouts were edited, writes nothing, and can still end it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-406-edited-'));
+  const file = path.join(dir, 'state.json');
+  const edit = (shares) => {
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    state.config.payouts.shares = shares;
+    fs.writeFileSync(file, JSON.stringify(state));
+    return state;
+  };
+  const refuses = (args) => {
+    const bytes = fs.readFileSync(file);
+    const files = tree(dir);
+    const out = run(ENGINE_CLI, [...args, '--game-dir', dir]);
+    assert.notEqual(out.status, 0, args[0]);
+    assert.equal(lastJson(out.stdout).code, 'STATE_INVALID', args[0]);
+    assert.deepEqual([fs.readFileSync(file), tree(dir)], [bytes, files], args[0]);
+  };
+  try {
+    assert.equal(run(ENGINE_CLI, ['init', '--ai', '2', '--payouts', 'sng-50-30-20', '--game-dir', dir]).status, 0);
+    edit([10000]);
+    refuses(['new-hand']);
+    edit([5000, 3000, 2000]);
+    assert.equal(run(ENGINE_CLI, ['new-hand', '--game-dir', dir]).status, 0);
+    edit([5000]);
+    const { hand, seats } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    refuses(['apply', seats[hand.toActIdx].playerId, 'fold']);
+    const ended = run(ENGINE_CLI, ['end', '--result', 'abort', '--game-dir', dir]);
+    assert.deepEqual([ended.status, lastJson(ended.stdout).result], [0, 'abort']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

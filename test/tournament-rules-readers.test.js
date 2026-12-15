@@ -2702,6 +2702,54 @@ test('R28: each summary request is answered for its own state, however many wait
     assert.equal((await counts.get({ gameId: 'g', sessionDir: dir, state: walked })).handCount, 1);
     assert.equal(counts.peek('g', fresh), null);
 
+    // A build whose hands were checked takes no more requests, and its answer is kept in the same
+    // step. A request made at any turn after the first reads what is there when it asks, and
+    // the latest one's answer is the one kept.
+    const ownArchive = path.join(dir, 'hands', 'hand-0001.json');
+    const richer = structuredClone(walked.lastHand);
+    richer.antes[0].amount += 1;
+    for (let wait = 0; wait <= 12; wait += 1) {
+      writeHandArchive(dir, walked.lastHand);
+      const late = createSessionSummaryCache();
+      const early = late.get({ gameId: 'g', sessionDir: dir, state: walked });
+      for (let n = 0; n < wait; n += 1) await null;
+      writeHandArchive(dir, richer);
+      const asking = await late.get({ gameId: 'g', sessionDir: dir, state: walked });
+      assert.deepEqual([asking.complete, late.peek('g', walked)], [false, asking], `replaced after ${wait} turns`);
+      await early;
+      fs.rmSync(ownArchive);
+      const mixed = createSessionSummaryCache();
+      const both = [walked, lost].map((state) => mixed.get({ gameId: 'g', sessionDir: dir, state }));
+      for (let n = 0; n < wait; n += 1) await null;
+      const latest = await mixed.get({ gameId: 'g', sessionDir: dir, state: walked });
+      assert.deepEqual([net(latest), (await Promise.all(both)).map(net)], [25, [25, -75]]);
+      assert.equal(mixed.peek('g', walked), latest, `asked again after ${wait} turns`);
+    }
+
+    // A summary takes its seats, mode and starting stack from the state too. With the archive
+    // written and unchanged, a state of another roster is read as a first request would read it.
+    writeHandArchive(dir, walked.lastHand);
+    const roster = createSessionSummaryCache();
+    const first = await roster.get({ gameId: 'g', sessionDir: dir, state: walked });
+    assert.deepEqual([first.complete, roster.peek('g', walked)], [true, first]);
+    for (const [label, complete, restore] of [
+      ['another seat', false, (state) => { state.seats[0].playerId = 'p2'; }],
+      ['one seat more', true, (state) => { state.seats.push({ ...state.seats[1], playerId: 'p2', name: 'P2', out: true, stack: 0 }); }],
+      ['another name', true, (state) => { state.seats[1].name = 'Other'; }],
+      ['another stack', true, (state) => { state.seats[1].stack += 1; }],
+      ['a seat out', true, (state) => { state.seats[1].out = true; }],
+      ['another seat kind', true, (state) => { state.seats[1].kind = 'human'; }],
+      ['another starting stack', true, (state) => { state.config.startStack += 1; }],
+    ]) {
+      const restored = structuredClone(walked);
+      restore(restored);
+      assert.equal(roster.peek('g', restored), null, label);
+      const warm = await roster.get({ gameId: 'g', sessionDir: dir, state: restored });
+      assert.deepEqual([warm, warm.complete], [await expected(restored), complete], label);
+      assert.equal(roster.peek('g', restored), warm, label);
+      assert.equal(roster.peek('g', walked), null, label);
+    }
+
     // 26 hands (a build yields once, before hand 26). Hand 1 replaced under the first build is
     // read again; replaced under the second too, the answer does not claim to be complete.
     let game = createGame({ aiCount: 1, button: 0, startStack: 100000, ante: ante50 });
@@ -2716,11 +2764,15 @@ test('R28: each summary request is answered for its own state, however many wait
       fs.writeFileSync(`${archive}.swap`, genuine);
       fs.renameSync(`${archive}.swap`, archive);
     };
+    let whole;
     for (const [replacements, builds, complete] of [[0, 1, true], [1, 2, true], [2, 2, false]]) {
       let turns = 0;
       const cache = createSessionSummaryCache({ yieldTurn: async () => { if (turns++ < replacements) replace(); } });
       const summary = await cache.get({ gameId: 'many', sessionDir: manyDir, state: game });
       assert.deepEqual([turns, summary.complete, summary.players.every((player) => (player.net === null) !== complete)], [builds, complete, true], String(replacements));
+      // An answer that does not claim to be complete still gives each seat, but for its net.
+      whole ??= summary;
+      assert.deepEqual(summary, complete ? whole : { ...whole, complete: false, players: whole.players.map((player) => ({ ...player, net: null })) });
       assert.equal(cache.peek('many', game), complete ? summary : null);
     }
 

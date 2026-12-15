@@ -380,6 +380,7 @@ function handLimitReached(state) {
 export function startHand(state, options = {}) {
   const cash = isCashTraining(state);
   if (state.gameOver) throwGameOver();
+  assertStoredTournamentRules(state);
   const liveHumans = state.seats.filter((seat) => isHumanSeat(seat) && isLive(seat));
   if (!cash && liveHumans.length === 0) throwGameOver();
   if (cash && handLimitReached(state)) {
@@ -967,6 +968,32 @@ export function assertLastHandRules(state) {
   if (state.lastHand) assertRecordOfGame(state.config, state.lastHand);
 }
 
+// Issue 406: the tournament rules a state stores are ones createGame stores. Schema 3 is
+// exactly a tournament with an ante, { format: 'bb', bbPercent 10..100 }, or with payouts, a
+// normalized structure paying two places or more. The chart exclusion marks of a decision come
+// from these settings, so any other state is refused before a hand is dealt and before a
+// decision is written; the relay refuses it too.
+// Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
+export function assertStoredTournamentRules(state) {
+  const config = state.config ?? {};
+  const hasAnte = Object.hasOwn(config, 'ante');
+  const hasPayouts = Object.hasOwn(config, 'payouts');
+  let valid = (state.schemaVersion === 3) === (hasAnte || hasPayouts)
+    && !((hasAnte || hasPayouts) && config.mode === 'cash-training');
+  if (valid && hasAnte) valid = anteConfigured(config.ante) && Object.keys(config.ante).length === 2;
+  if (valid && hasPayouts) {
+    try {
+      const normalized = normalizePayouts(config.payouts, { seats: state.seats.length });
+      valid = normalized.shares.length >= 2 && normalized.presetId === config.payouts.presetId;
+    } catch {
+      valid = false;
+    }
+  }
+  if (!valid) {
+    throw Object.assign(new Error('STATE_INVALID: the stored ante or payouts are not a tournament\'s'), { code: 'STATE_INVALID' });
+  }
+}
+
 // Issue 406: the live hand's rules, checked before any of its chips are read (every
 // view, legal-move list and action goes through legalSnapshot). The rules version is
 // the game's: 3 exactly in a game with an ante, else 2 or none (legacy). A v3 hand
@@ -1048,7 +1075,10 @@ export function assertLiveHandRules(state) {
 
 function legalSnapshot(state) {
   const hand = state.hand;
-  if (hand) assertLiveHandRules(state);
+  if (hand) {
+    assertStoredTournamentRules(state);
+    assertLiveHandRules(state);
+  }
   const idle = !hand || state.phase !== 'in_hand';
   const toActIdx = idle ? null : hand.toActIdx;
   const toAct = toActIdx != null && needsAction(state, toActIdx)

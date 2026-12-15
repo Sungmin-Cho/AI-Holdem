@@ -7,9 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   NOTE_MAX_BYTES, NOTE_MAX_CHARS, normalizeFreeText,
 } from './shared/free-text.js';
-import { assertLastHandRules, assertLiveHandRules, assertRecordOfGame } from './engine/hand.js';
+import { assertLastHandRules, assertLiveHandRules, assertRecordOfGame, assertStoredTournamentRules } from './engine/hand.js';
 import { replayRecord, rulesOfRecord } from './shared/hand-replay.js';
-import { normalizePayouts } from './shared/payouts.js';
 import { coachingClaimAllowed, isCoverageReferenceSource } from './shared/reference.js';
 import { HOST_ID, aiRowsOf, humanIdsOf, isHumanSeat } from './shared/seat-roles.js';
 
@@ -642,30 +641,6 @@ export function validatePrivateRecord(record, label, { allowedPlayerIds = null, 
   return record;
 }
 
-// Issue 406: what createGame stores — an ante exactly { format: 'bb', bbPercent 10..100 },
-// payouts only as a normalized structure paying two places or more, both tournament only.
-function storedTournamentRulesValid(config, seats) {
-  const hasAnte = Object.hasOwn(config, 'ante');
-  const hasPayouts = Object.hasOwn(config, 'payouts');
-  if (!hasAnte && !hasPayouts) return true;
-  if (config.mode === 'cash-training') return false;
-  if (hasAnte) {
-    const ante = config.ante;
-    if (!plainObject(ante) || Object.keys(ante).length !== 2 || ante.format !== 'bb'
-      || !Number.isInteger(ante.bbPercent) || ante.bbPercent < 10 || ante.bbPercent > 100) return false;
-  }
-  if (hasPayouts) {
-    let normalized;
-    try {
-      normalized = normalizePayouts(config.payouts, { seats });
-    } catch {
-      return false;
-    }
-    if (normalized.shares.length < 2 || normalized.presetId !== config.payouts.presetId) return false;
-  }
-  return true;
-}
-
 // Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function validatePrivateEngineState(engineState, { expectedSessionToken = null } = {}) {
   if (!plainObject(engineState)
@@ -681,13 +656,11 @@ export function validatePrivateEngineState(engineState, { expectedSessionToken =
     || !Object.hasOwn(engineState, 'lastHand')) {
     throw coded('PRIVATE_LITERAL_INVALID', 'engine state security schema is incomplete');
   }
-  // Schema 3 is exactly a game with an ante or a multi-place payout (issue 406): an
-  // older relay refuses it closed.
-  if ((engineState.schemaVersion === 3)
-    !== (Object.hasOwn(engineState.config, 'ante') || Object.hasOwn(engineState.config, 'payouts'))) {
-    throw coded('PRIVATE_LITERAL_INVALID', 'engine state schema does not match its tournament rules');
-  }
-  if (!storedTournamentRulesValid(engineState.config, engineState.seats.length)) {
+  // Schema 3 is exactly a game with an ante or a multi-place payout (issue 406), stored as
+  // createGame stores it: an older relay refuses it closed.
+  try {
+    assertStoredTournamentRules(engineState);
+  } catch {
     throw coded('PRIVATE_LITERAL_INVALID', 'engine state tournament rules are not a stored ante or multi-place payout');
   }
   const seatIds = new Set();

@@ -886,7 +886,7 @@ export function parseGameLoopArgs(argv) {
       parsed[valueName] = path.resolve(value);
     } else if (valueName === 'payouts') {
       // A preset id, or the share list in parts of 10000 (`5000,3000,2000`).
-      parsed.payouts = /^\d+(,\d+)*$/.test(value) ? value.split(',').map(Number) : value;
+      parsed.payouts = /^\d+(,\d+)*$/.test(value) ? value.split(',').map((share) => integerValue(share, arg)) : value;
     } else {
       parsed[valueName] = value;
     }

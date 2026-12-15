@@ -8,12 +8,12 @@ import {createHash} from 'node:crypto';
 
 const MAX_BYTES=256*1024,MAX_HANDS=1000,BATCH=25;
 const integer=value=>Number.isSafeInteger(value);
-// The rules a summary is built under: the game's ante (its format and share, read by field, so
-// the key order of a restored state does not matter), or none.
-const rulesKeyOf=config=>{
-  if(!Object.hasOwn(config??{},'ante'))return 'none';
-  const ante=config.ante;
-  return JSON.stringify([ante?.format??null,ante?.bbPercent??null]);
+const seatsOf=engine=>Array.isArray(engine?.seats)?engine.seats:[];
+// What a hand is projected under: the game's ante (its format and share, read by field, so the
+// key order of a restored state does not matter), or none, and the seats whose chips it counts.
+const rulesKeyOf=engine=>{
+  const ante=Object.hasOwn(engine?.config??{},'ante')?[engine.config.ante?.format??null,engine.config.ante?.bbPercent??null]:null;
+  return JSON.stringify([ante,seatsOf(engine).map(seat=>seat.playerId)]);
 };
 // Issue 406: a hand is summed as one of this game's only through the record allow-list
 // and under the game's rules (its ante, or none).
@@ -63,25 +63,32 @@ function sourceOf(sessionDir,name,handNo,engine,rules) {
     return 'unreadable';
   }
 }
+const completedOf=engine=>engine?.lastHand?.handNo ?? (engine?.result==='abort'?Math.max(0,engine.handNo-1):engine?.handNo);
 const handCountOf=engine=>{
-  const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
+  const completed=completedOf(engine);
   return integer(completed)&&completed>=0?completed:0;
 };
+// What a summary gives beside its hands, all of it read from the state.
+const headOf=engine=>({mode:engine?.config?.mode??'tournament',handCount:handCountOf(engine),
+  startStack:integer(engine?.config?.startStack)?engine.config.startStack:null,
+  players:seatsOf(engine).map(seat=>({playerId:seat.playerId,name:seat.name,kind:isHumanSeat(seat)?'human':'ai',net:null,
+    finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true}))});
 
 /** Cache only explicitly selected public fields; keep one game, and one build for each state
  * of it that is being asked about. */
 export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>new Promise(setImmediate)}={}) {
   let current=null;
-  // What each built summary read: the rules key and, hand by hand, the source it projected.
+  // What each built summary read: the rules key, what it took from the state and, hand by hand,
+  // the source it projected.
   const built=new WeakMap();
-  // A summary holds for a state while it was built under that state's rules, for its hand
-  // count, and every hand it read is still what it read.
+  // A summary holds for a state while it was built under that state's rules, gives that state's
+  // seats and hand count, and every hand it read is still what it read.
   const holds=(summary,sessionDir,state)=>{
     const read=built.get(summary);
     if(!read)return false;
     try {
-      const rules=rulesKeyOf(state?.config);
-      if(rules!==read.rules||handCountOf(state)!==summary.handCount)return false;
+      const rules=rulesKeyOf(state);
+      if(rules!==read.rules||JSON.stringify(headOf(state))!==read.head)return false;
       for(let handNo=1;handNo<=Math.min(summary.handCount,MAX_HANDS);handNo++) {
         const name=nameOf(handNo),was=read.sources[handNo-1],now=sourceOf(sessionDir,name,handNo,state,rules);
         if(now===was)continue;
@@ -96,11 +103,11 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
   };
   // One pass over the game's hands, for this state.
   const build=async(entry,sessionDir,engine,rules)=>{
-    const seats=Array.isArray(engine.seats)?engine.seats:[];
-    const playerIds=new Set(seats.map(seat=>seat.playerId));
-    const completed=engine.lastHand?.handNo ?? (engine.result==='abort'?Math.max(0,engine.handNo-1):engine.handNo);
-    const handCount=integer(completed)&&completed>=0?completed:0;
-    let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&seats.length>=2;
+    const head=headOf(engine);
+    const {mode,handCount,startStack,players}=head;
+    const playerIds=new Set(players.map(player=>player.playerId));
+    const completed=completedOf(engine);
+    let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&players.length>=2;
     const hands=[];
     const sources=[];
     for(let handNo=1;handNo<=Math.min(handCount,MAX_HANDS);handNo++) {
@@ -130,28 +137,36 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       sources.push(source);
     }
     if(hands.length!==handCount)complete=false;
-    const players=seats.map(seat=>{
-      let net=0;
-      if(complete)for(const hand of hands)net+=hand.net[seat.playerId]??0;
-      if(!integer(net))complete=false;
-      return {playerId:seat.playerId,name:seat.name,kind:isHumanSeat(seat)?'human':'ai',net,
-        finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true};
-    });
+    const read={rules,head:JSON.stringify(head),sources};
+    for(const player of players) {
+      player.net=0;
+      if(complete)for(const hand of hands)player.net+=hand.net[player.playerId]??0;
+      if(!integer(player.net))complete=false;
+    }
     if(!complete)for(const player of players)player.net=null;
-    const summary={schemaVersion:1,mode:engine.config?.mode??'tournament',handCount,
-      startStack:integer(engine.config?.startStack)?engine.config.startStack:null,complete,players,hands};
-    built.set(summary,{rules,sources});
+    const summary={schemaVersion:1,mode,handCount,startStack,complete,players,hands};
+    built.set(summary,read);
     return summary;
   };
   // The answer for one state. A build yields between batches, so a hand it read may have been
   // replaced when it ends: it is then built once more, from what is there now, and a summary
-  // that still does not hold does not claim to be complete.
-  const answer=async(entry,sessionDir,engine,rules)=>{
-    let summary=await build(entry,sessionDir,engine,rules);
-    if(holds(summary,sessionDir,engine))return summary;
-    summary=await build(entry,sessionDir,engine,rules);
-    if(holds(summary,sessionDir,engine))return summary;
-    return {...summary,complete:false,players:summary.players.map(player=>({...player,net:null}))};
+  // that still does not hold does not claim to be complete. The last check, the end of the
+  // flight and the keeping of its answer are one step with no turn between them, so no request
+  // joins a build that has read its hands for the last time.
+  const answer=async(entry,sessionDir,engine,rules,asked,token)=>{
+    let answered=null;
+    try {
+      let summary=await build(entry,sessionDir,engine,rules),fresh=holds(summary,sessionDir,engine);
+      if(!fresh) {
+        summary=await build(entry,sessionDir,engine,rules);
+        fresh=holds(summary,sessionDir,engine);
+      }
+      answered=fresh?summary:{...summary,complete:false,players:summary.players.map(player=>({...player,net:null}))};
+      return answered;
+    } finally {
+      entry.flights.delete(asked);
+      if(entry.token===token)entry.summary=answered;
+    }
   };
   const get=({gameId,sessionDir,state})=>{
     const key=gameId+':'+path.resolve(sessionDir);
@@ -160,7 +175,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
     let engine,rules,asked;
     try {
       engine=state??JSON.parse(openFile(sessionDir,['state.json'],{maxBytes:2*1024*1024}));
-      rules=rulesKeyOf(engine.config);
+      rules=rulesKeyOf(engine);
       asked=createHash('sha256').update(JSON.stringify(engine)).digest('hex');
     } catch(error) {entry.summary=null;return Promise.reject(error);}
     // A build in flight answers only requests that read the very same state: its rules, seats,
@@ -170,10 +185,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
     const token=waiting?.token??{};
     entry.token=token;
     if(waiting)return waiting.flight;
-    const flight=answer(entry,sessionDir,engine,rules)
-      .then(summary=>{if(entry.token===token)entry.summary=summary;return summary;},
-        error=>{if(entry.token===token)entry.summary=null;throw error;})
-      .finally(()=>entry.flights.delete(asked));
+    const flight=answer(entry,sessionDir,engine,rules,asked,token);
     entry.flights.set(asked,{flight,token});
     return flight;
   };

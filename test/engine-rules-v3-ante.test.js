@@ -7,6 +7,7 @@ import { mulberry32 } from './helpers/fixtures.js';
 import { normalizeHand } from '../export/hand-normalizer.js';
 import { validateCanonicalHand } from '../export/contracts.js';
 import { replayRecord } from '../shared/hand-replay.js';
+import { validatePrivateEngineState } from '../publish-contract.js';
 import { buildReplaySteps } from '../server/public/replay-model.js';
 
 // Issue 406: a big-blind ante (rules v3). Blinds are posted first, then the big blind
@@ -238,6 +239,45 @@ test('a live hand whose rules or ante rows disagree with the game is refused bef
   delete done.hand;
   done.lastHand = { handNo: 1, board: [], holes: {}, folded: [], allIn: [], pots: [{ potIndex: 0, amount: 125, eligible: ['p1'], winners: [] }], rulesVersion: 4 };
   assert.throws(() => viewFor(done, 'user'), { code: 'REPLAY_RECORD_INVALID' });
+});
+
+// The chart exclusion marks (anteChips, paidPlaces) come from the stored settings, so a state
+// edited or restored by hand with settings createGame never stores is refused before a hand is
+// dealt and before a decision is written, as the relay refuses it.
+test('a state whose stored ante, payouts or schema createGame never writes is refused before it deals or acts', () => {
+  const paid = () => createGame({ aiCount: 2, button: 0, payouts: 'sng-50-30-20' });
+  const anted = () => createGame({ aiCount: 2, button: 0, ante: ANTE });
+  const plain = () => createGame({ aiCount: 2, button: 0 });
+  const variants = [
+    ['one paid place under a three-place preset', paid, (state) => { state.config.payouts.shares = [10000]; }],
+    ['other shares under a preset', paid, (state) => { state.config.payouts.shares = [6000, 3000, 1000]; }],
+    ['a preset stored as custom', paid, (state) => { state.config.payouts.presetId = 'custom'; }],
+    ['winner-take-all stored', paid, (state) => { state.config.payouts = { presetId: 'winner-take-all', shares: [10000] }; }],
+    ['more paid places than seats', paid, (state) => { state.config.payouts = { presetId: 'custom', shares: [4000, 3000, 2000, 1000] }; }],
+    ['payouts without a list', paid, (state) => { state.config.payouts = null; }],
+    ['payouts under another schema', paid, (state) => { state.schemaVersion = 1; }],
+    ['payouts in a cash game', paid, (state) => { state.config.mode = 'cash-training'; }],
+    ['an ante in a cash game', anted, (state) => { state.config.mode = 'cash-training'; }],
+    ['an ante without its share', anted, (state) => { delete state.config.ante.bbPercent; }],
+    ['an ante with another key', anted, (state) => { state.config.ante.note = 'x'; }],
+    ['an ante under another schema', anted, (state) => { state.schemaVersion = 2; }],
+    ['schema 3 without either', plain, (state) => { state.schemaVersion = 3; }],
+  ];
+  const refused = { code: 'STATE_INVALID' };
+  for (const [label, game, damage] of variants) {
+    const idle = game();
+    const live = startHand(game()).state;
+    const actor = legalFor(live).toAct;
+    for (const state of [idle, live]) {
+      validatePrivateEngineState(state);
+      damage(state);
+      assert.throws(() => validatePrivateEngineState(state), { code: 'PRIVATE_LITERAL_INVALID' }, label);
+    }
+    assert.throws(() => startHand(idle), refused, label);
+    assert.throws(() => legalFor(live), refused, label);
+    assert.throws(() => viewFor(live, 'user'), refused, label);
+    assert.throws(() => applyAction(live, actor, 'fold'), refused, label);
+  }
 });
 
 test('ante and payout settings are validated; cash games take neither', () => {
