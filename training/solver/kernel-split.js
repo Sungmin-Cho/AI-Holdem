@@ -199,12 +199,14 @@ export function createSplitSolver({ spot, plan, upper, transport, utility }) {
   const guard = () => { if (broken) throw coded(broken.code, broken.message); };
   const stop = () => { if (broken) throw broken; };
   function run(steps, done) {
-    guard();
     if (transport.sync) {
+      guard();
       let result;
       try { result = runSync(steps, transport); } catch (error) { fail(error); }
       return done(result);
     }
+    // An asynchronous solve answers with a promise, a refusal too.
+    if (broken) return Promise.reject(coded(broken.code, broken.message));
     // Checked once more just before the result is taken: nothing is committed by a broken solver.
     return runAsync(steps, transport, stop).then((result) => { stop(); return done(result); }).catch(fail);
   }
