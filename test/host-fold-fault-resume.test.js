@@ -228,14 +228,18 @@ async function damagedHostTurn(t, room) {
   // #397: a game with no participants has no turn deadline (tools/session-manager.js actionTimeoutMsFor): the
   // relay's history, at rest on the host's open decision, holds that decision's frame and no frame with one.
   // The lobby engine-fault harness records the same solo store, and its frames carry none either.
-  const { history, turnDeadline } = JSON.parse(fs.readFileSync(path.join(sessionDir, 'ui-snapshot.json'), 'utf8'));
-  assert.ok(history.some(({ payload }) => payload.view?.legal?.decisionId === decisionId), 'the relay holds the frame of the host\'s decision');
-  assert.deepEqual({ held: turnDeadline, framed: history.filter(({ payload }) => Object.hasOwn(payload, 'turnDeadline')).length }, { held: null, framed: 0 },
-    'a solo game\'s loop publishes no turn deadline');
-  // #397 b2: and the host's snapshot of that open decision names none.
-  const open = await forwarded('the host\'s snapshot', () => api('snapshot'), { again: true });
-  assert.deepEqual({ decisionId: open.body.view.legal?.decisionId, turnDeadline: open.body.turnDeadline }, { decisionId, turnDeadline: null },
-    'the host\'s snapshot of the open decision has no turn deadline');
+  // #397 b2: and the host's snapshot of that open decision names none. #397 b5: nor does the resumed session, whose
+  // loop the manager gives the limit it works out again (tools/session-manager.js recoverPaused).
+  const noDeadline = async (open) => {
+    const { history, turnDeadline } = JSON.parse(fs.readFileSync(path.join(sessionDir, 'ui-snapshot.json'), 'utf8'));
+    assert.ok(history.some(({ payload }) => payload.view?.legal?.decisionId === open), 'the relay holds the frame of the host\'s decision');
+    assert.deepEqual({ held: turnDeadline, framed: history.filter(({ payload }) => Object.hasOwn(payload, 'turnDeadline')).length }, { held: null, framed: 0 },
+      'a solo game\'s loop publishes no turn deadline');
+    const { body } = await forwarded('the host\'s snapshot', () => api('snapshot'), { again: true });
+    assert.deepEqual({ decisionId: body.view.legal?.decisionId, turnDeadline: body.turnDeadline }, { decisionId: open, turnDeadline: null },
+      'the host\'s snapshot of the open decision has no turn deadline');
+  };
+  await noDeadline(decisionId);
   // An older poll is let run out; the loop then proves the relay again and starts a fresh one.
   const parked = await waitFor('the loop parked on its relay for the host\'s decision', async () => {
     const call = armablePoll(waits.calls, room);
@@ -259,7 +263,7 @@ async function damagedHostTurn(t, room) {
     await command('resume');
     await manager('playing');
   };
-  return { app, sessionDir, decisionId, api, fold, forwarded, sendFold, hostDecision, nextHostDecision, failed, restoreAndResume, receipt, archivedAction, waits, parked, damagedAt };
+  return { app, sessionDir, decisionId, api, fold, forwarded, sendFold, hostDecision, nextHostDecision, noDeadline, failed, restoreAndResume, receipt, archivedAction, waits, parked, damagedAt };
 }
 
 // Path 3: how the loop met the fold the relay admitted (`admitted`, its durable receipt), from the
@@ -422,6 +426,7 @@ test('#383 path 1: a fold refused while the loop fails is received after resume,
   await game.restoreAndResume();
   // The same decision is open again, and the relay never received the fold.
   assert.equal(await game.hostDecision(), game.decisionId);
+  await game.noDeadline(game.decisionId);
   const status = await game.forwarded('the action status', () => game.api('action-status'), { again: true });
   assert.equal(status.status, 200);
   assert.deepEqual({ decisionId: status.body.decisionId, requestId: status.body.requestId, phase: status.body.phase ?? null },
@@ -479,7 +484,9 @@ test('#383 path 3: a fold accepted before the loop failed is applied after resum
   assert.equal((await game.archivedAction(game.decisionId)).action, 'fold', 'the engine applied the host\'s fold');
   // The decision has closed: the loop moves on to the host's next open decision and parks there,
   // so the retry below meets the relay at rest, not the next hand's state writes.
-  assert.notEqual(await game.nextHostDecision(game.decisionId), game.decisionId);
+  const next = await game.nextHostDecision(game.decisionId);
+  assert.notEqual(next, game.decisionId);
+  await game.noDeadline(next);
   // The table's retry of that request now meets a closed decision.
   // (An answer whose body the app dropped is sent again: the relay answers a closed decision's request
   // the same way each time.)

@@ -198,8 +198,9 @@ async function apply(op) {
     answer = await http(relay, 'publish', { method: 'POST', body: op.body });
     // #397 b4: the loop goes on only from a publication the relay committed: one it refused, or failed to keep,
     // is no step of a history (the relay and its store are let go, discardLive).
-    const { applied = false, revision = null } = answer.status === 200 ? JSON.parse(answer.text) : {};
-    if (!applied || revision !== live.revision + 1) throw new Error(`relay recording: the relay did not commit the publication: ${answer.status} ${answer.text}`);
+    // (#397 b5: as the publisher takes it, tools/publish.js postPublish: `ok` first.)
+    const { ok = false, applied = false, revision = null } = answer.status === 200 ? JSON.parse(answer.text) : {};
+    if (!ok || !applied || revision !== live.revision + 1) throw new Error(`relay recording: the relay did not commit the publication: ${answer.status} ${answer.text}`);
     live.revision = revision;
     await waitFor(`the frame of revision ${revision}`, () => stream.records.slice(from).some((record) => record.startsWith(`id: ${revision}\n`)));
   } else if (op.type === 'action') {
@@ -247,8 +248,10 @@ async function apply(op) {
     if (live.parked.size) throw new Error('relay recording: a restart with a parked wait');
     await closeStream(stream);
     await relay.close();
-    createSessionControl(live.dir, epoch, { startPaused: true, mustExist: true });
+    const started = createSessionControl(live.dir, epoch, { startPaused: true, mustExist: true }).read();
     Object.assign(live, await startRelay(live.dir, live.revision));
+    // #397 b5: what that first write left, and what the new relay answers of it, before the manager's.
+    output.started = { control: started, status: await http(live.relay, 'action-status') };
     output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set('pausing', { pauseIntent: true });
     output.before = before;
     output.after = { status: await http(live.relay, 'action-status'), backlog: await attachRead(0) };
