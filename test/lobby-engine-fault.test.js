@@ -392,16 +392,16 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //     engine/cli.js:171-182), the button, the cards and the AI seats' names one of production's random
 //     draws; each new view with the public events of the engine step that produced it, a view published
 //     again view-only (tools/publish.js:263-268); APPLIED_VIEW with the fold's acknowledgement, consumed,
-//     when the loop applies the fold (tools/game-loop.js:8673; path 3 in the pause barrier, path 1 once its
+//     when the loop applies the fold (tools/game-loop.js:8675; path 3 in the pause barrier, path 1 once its
 //     wait has taken the retry), and NEXT_VIEW after it; coach notes of a finished hand with no view
 //     (sideNote below);
 //   - the loop's waits on the host's decision: parked at the relay (the action then delivered to it at
 //     once) or taken from the relay's receipt between two of its polls;
 //   - the gate (the loop's control writes): closed from resume until the loop resumes play, its control
-//     write 'playing' (tools/game-loop.js:8439), open from then. That comes after the pause barrier has
-//     applied a fold the loop had taken (path 3; tools/game-loop.js:8535-8546), before the manager reports
-//     playing (tools/session-manager.js:765-767), and before the loop publishes any new view (it unparks at
-//     tools/game-loop.js:8456). The journey starts its poll once playing is reported
+//     write 'playing' (tools/game-loop.js:8441), open from then. That comes after the pause barrier has
+//     applied a fold the loop had taken (path 3; tools/game-loop.js:8537-8548), before the manager reports
+//     playing (tools/session-manager.js:779-781), and before the loop publishes any new view (it unparks at
+//     tools/game-loop.js:8458). The journey starts its poll once playing is reported
 //     (test/browser/lobby-session-journey.mjs:302), so the poll's presses meet an open gate. The control
 //     file is unreadable across its replacement once (readActionGatePaused then answers null,
 //     tools/session-control.js:19-20, 40-46), in path 3's named order 'reconnect before the fold applied,
@@ -410,16 +410,16 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //   - the table's actions and reads that reach it (an action without `seat`, as the app server forwards it).
 // What stays a model is when these happen and when each output reaches the table (the loop's and the app
 // server's timing), and the app server's own refusals (APP_REFUSALS below), whose body is `{ code }` alone:
-// 409 GAME_PAUSED while the loop is down (tools/app-server.js:706-711), 503 SESSION_UNAVAILABLE while no
-// session runs (:734 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:745, :778 and
-// :810 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
+// 409 GAME_PAUSED while the loop is down (tools/app-server.js:717-722), 503 SESSION_UNAVAILABLE while no
+// session runs (:745 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:756, :789 and
+// :821 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
 // upstream connection is lost before the relay's headers.
 // Not recorded: a non-null `hint` and what a hint proof's mismatch writes (hints are off), `review`,
 // `training`, `trainingAnnotations` and `handReplays`, a `turnDeadline` (only a game with participants has
 // one: tools/session-manager.js actionTimeoutMsFor), the frames and snapshots of participants
 // and spectators (a solo store: #403's spectator cases build their own, and only those), the loop's views
 // between APPLIED_VIEW and NEXT_VIEW (the rest of hand 1 and its result), and the relay's 503s of a
-// recovery (:1264, :1797).
+// recovery (server/server.js:1264, :1797).
 // Nor is the browser's behaviour in general (CSS, hiding through the DOM, fetch), beyond what the fake
 // table and the page's fetch model: the dock's nesting and what hides its nodes (fakeTable), and a request
 // built as fetch builds it (a Request on the page's origin). A change that hides the retry or the notice,
@@ -454,10 +454,10 @@ const RELAY_KIND = { snapshot: 'snapshot', 'action-status': 'status', action: 'a
 // The app server's refusals (tools/app-server.js), each code with its status: proxyGame's method check
 // (405), its token and epoch checks (401, 409 STALE_GAME), its query check (400 BAD_QUERY), bodyOf's
 // size and JSON checks (413, 400 BAD_JSON) and the `token` field's refusal (400 BAD_COMMAND), the action
-// refused while the loop is down (409 GAME_PAUSED, :706-711), no session (503 SESSION_UNAVAILABLE,
-// :734), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :745, :778 and :810), and the
+// refused while the loop is down (409 GAME_PAUSED, :717-722), no session (503 SESSION_UNAVAILABLE,
+// :745), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :756, :789 and :821), and the
 // upstream connection lost before the relay's headers (409 APP_UNAVAILABLE, openUpstream :67 and
-// hostError :1003-1015).
+// hostError :1014-1026).
 const APP_REFUSALS = { METHOD_NOT_ALLOWED: 405, UNAUTHORIZED: 401, STALE_GAME: 409, BAD_QUERY: 400, PAYLOAD_TOO_LARGE: 413, BAD_JSON: 400,
   BAD_COMMAND: 400, GAME_PAUSED: 409, SESSION_UNAVAILABLE: 503, RELAY_UNAVAILABLE: 503, APP_UNAVAILABLE: 409 };
 const appRefusal = (code, exchange = null) => {
@@ -747,7 +747,7 @@ function appTable(network, clock, relay) {
     return serve(exchange, signal);
   };
   // The page's response to an envelope: its body (the text, or the stream's) read once, and its content type
-  // as the relay or the app server sent it (the app server passes the relay's on, tools/app-server.js:813).
+  // as the relay or the app server sent it (the app server passes the relay's on, tools/app-server.js:824).
   // #397 b1: as a browser's, a read of the body once the request's signal has aborted rejects with an
   // AbortError.
   const pageResponse = ({ status, text = null, body = null, contentType = null }, signal) => {
@@ -780,7 +780,7 @@ function appTable(network, clock, relay) {
   // just before it leaves; once the relay has received it its effect stays (a POST keeps its receipt) and
   // only the answer is lost; after the answer, a read of its body rejects. #397 b2: on its way between the
   // two (held before the relay), an abort ends it: the app server ends its own request to the relay when the
-  // page's connection closes (tools/app-server.js:752), and the relay never receives it (`admit`).
+  // page's connection closes (tools/app-server.js:763), and the relay never receives it (`admit`).
   // The code the controller gives a lost answer: the error's message. Only the controller aborts an action,
   // when its time runs out, and it then says so itself (action-controller.js bounded).
   const lostAs = (error) => (error?.name === 'AbortError' ? 'TIMEOUT' : String(error?.message));
@@ -1353,7 +1353,7 @@ const RAISE_SHAPES = {
 // hand it comes, and the recovered decision the host's next. `played`: that many hands before these, each
 // folded to its big blind; where that is the host, who would win it with no decision, the small blind calls
 // and the host folds its free check (#397 b3: the coach writes a note of its own only for a hand with a
-// decision of the host's, tools/game-loop.js:6274-6279).
+// decision of the host's, tools/game-loop.js:6276-6281).
 function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null, policySeed = null, played = 0 } = {}) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
@@ -1633,7 +1633,7 @@ function heldFrames(frames) {
   return { held: frames.slice(from), bytes: bytes(from), withOneMore: from > 0 ? bytes(from - 1) : null };
 }
 const relayOracle = () => (RELAY_ORACLE ??= createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault relay' }));
-// The loop's hold of a hand its step ended (tools/game-loop.js publishEnvelope :4737-4749), from `startAt`: the
+// The loop's hold of a hand its step ended (tools/game-loop.js publishEnvelope :4739-4751), from `startAt`: the
 // lobby's four seconds (shared/game-setup.js resultHoldSec), and a step for each street that step ran out.
 const RESULT_HOLD_MS = 4000;
 const resultHoldOf = (view, startAt) => {
@@ -1641,8 +1641,8 @@ const resultHoldOf = (view, startAt) => {
   const runoutStreets = events.some(({ type }) => type === 'showdown' || type === 'pot_award') ? events.filter(({ type }) => type === 'street').length : 0;
   return { handNo: view.handNo, startAt, until: new Date(Date.parse(startAt) + RESULT_HOLD_MS + runoutStreets * runoutStepMs).toISOString(), runoutStepMs, runoutStreets };
 };
-// The loop's long poll of the relay for the host's action (tools/game-loop.js waitMs :1099, waitOnlyForUser
-// :8393; with no turn deadline in a solo game it is always this long), and its drain's, which waits for nothing.
+// The loop's long poll of the relay for the host's action (tools/game-loop.js waitMs :1101, waitOnlyForUser
+// :8395; with no turn deadline in a solo game it is always this long), and its drain's, which waits for nothing.
 const LOOP_WAIT_MS = 60000, DRAIN_WAIT_MS = 0;
 function relayRecording(oracle = relayOracle()) {
   let node = oracle.root, publishId = 0, revision = 0, view;
@@ -1745,13 +1745,13 @@ function relayRecording(oracle = relayOracle()) {
     // or, when it is the view the loop published last, again with none: a view-only republication), or
     // with no view, a side publication, `coach` here: tools/publish.js buildBody). With `applied`, it has
     // applied the action of that decision it took: the publication carries its acknowledgement, consumed
-    // (tools/game-loop.js:8673, userActionAck). With `rejected` ({ decisionId, reason }), the engine
+    // (tools/game-loop.js:8675, userActionAck). With `rejected` ({ decisionId, reason }), the engine
     // refused the action of that decision it took, and the loop publishes the decision again, not view-only,
-    // with the acknowledgement rejected (republishAfterRejectedUserAction, :8590-8597). `levelClock` is the
-    // loop's own (buildBody), and `messages` its narrations, codes with their params (:8596, :8637, :10144;
+    // with the acknowledgement rejected (republishAfterRejectedUserAction, :8592-8599). `levelClock` is the
+    // loop's own (buildBody), and `messages` its narrations, codes with their params (:8598, :8639, :10146;
     // buildBody). #397 b2: a view whose step ended a hand (HAND_OVER) goes out with the hold of its result,
     // which starts `at` the publication (resultHoldOf).
-    // #397 b1: the body as the loop's publisher builds it (buildBody's fields, in its order; the engine's step names the view in `views` as well, engine/cli.js:345-354),
+    // #397 b1: the body as the loop's publisher builds it (buildBody's fields, in its order; the engine's step names the view in `views` as well, engine/cli.js:346-355),
     // and only what it sends: a publication with no view is a side one (`coach` here; checkEnvelope,
     // tools/publish.js:219-229), and a narration comes with a view. The frame the relay committed for it.
     publish(next, { messages, applied, rejected, levelClock, coach, at = '2026-12-15T00:00:42.000Z' } = {}) {
@@ -1760,7 +1760,7 @@ function relayRecording(oracle = relayOracle()) {
       const body = { publishId: publishId + 1 }, viewOnly = next !== undefined && next === view && rejected === undefined;
       // #397 b4: in a game with no turn deadline (tools/session-manager.js actionTimeoutMsFor) an open decision
       // of the host's ends only with the host's action, which the loop took and acknowledges: an empty wait is
-      // followed by the next (tools/game-loop.js handleUserTurn :8616-8627, userActionAck :8673).
+      // followed by the next (tools/game-loop.js handleUserTurn :8618-8629, userActionAck :8675).
       const open = rec.decisionId;
       if (next !== undefined && next !== view && open !== null) {
         assert.equal(applied ?? rejected?.decisionId, open, `the loop leaves the host's decision ${open} only with the host's action`);
@@ -1811,9 +1811,9 @@ function relayRecording(oracle = relayOracle()) {
       return frame;
     },
     // The loop's control writes, each with the loop's own patch and in the loop's own order. #397 b2: a pause
-    // closes the gate ('pausing', tools/game-loop.js pause :8420), then its barrier (pauseBarrier
-    // :8524-8576) drains the host's open decision (drain) and writes 'paused' (:8560); play resumes
-    // ('playing', resumePlay :8439). A resumed session starts in such a pause (restart).
+    // closes the gate ('pausing', tools/game-loop.js pause :8422), then its barrier (pauseBarrier
+    // :8526-8578) drains the host's open decision (drain) and writes 'paused' (:8562); play resumes
+    // ('playing', resumePlay :8441). A resumed session starts in such a pause (restart).
     get playState() { return gate; },
     pausing() {
       assert.equal(gate, 'playing', 'a pause closes the gate of a game in play');
@@ -1872,7 +1872,7 @@ function relayRecording(oracle = relayOracle()) {
     // session starts in a pause (tools/session-manager.js recoverPaused, startPaused): its gate is closed
     // ('pausing') before its relay starts, and once more by the manager's pause (#397 b4: two writes of the
     // control file), and its loop publishes the engine's view again, view-only
-    // (tools/game-loop.js:10023-10030), then drains (drain) and pauses (paused), until play resumes. The frame
+    // (tools/game-loop.js:10025-10032), then drains (drain) and pauses (paused), until play resumes. The frame
     // of that publication.
     restart() {
       assert.equal(parked.size, 0, 'no wait of the failed loop is parked');
@@ -1888,10 +1888,10 @@ function relayRecording(oracle = relayOracle()) {
       return republish();
     },
     // An action reaching the relay, as the app server forwards it (the table's object without `seat`,
-    // tools/app-server.js:758-764): the relay's answer, bound to the request, and what it wrote. #397 b2:
+    // tools/app-server.js:769-775): the relay's answer, bound to the request, and what it wrote. #397 b2:
     // the body is the request's own; and a request the page gave up on its way never reaches the relay. #397
     // b4: nor does one sent while a resumed session starts, until its pause holds: the app server answers it
-    // itself (its manager is 'starting', tools/session-manager.js:753-756; tools/app-server.js:706-712).
+    // itself (its manager is 'starting', tools/session-manager.js:767-770; tools/app-server.js:717-723).
     action(exchange) {
       exchange.admit();
       assert.ok(!(recovering && gate === 'pausing'), 'the app server refuses an action itself while a resumed session starts');
@@ -1910,7 +1910,7 @@ function relayRecording(oracle = relayOracle()) {
     // A read reaching the relay: its answer as the relay stood when it arrived (`at`, a node the case took
     // then, for a read held on its way back). #397 b3: one that arrives now, the page having given it up on
     // its way, never reaches the relay, as an action does not (the app server's request to the relay goes with
-    // the page's connection, whatever it asks, tools/app-server.js:752, :777).
+    // the page's connection, whatever it asks, tools/app-server.js:763, :788).
     read(type, exchange, at = node) {
       if (at === node) exchange.admit();
       return respond(exchange, oracle.read(at, { type }), type, at);
@@ -3600,7 +3600,7 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     other.drop(); await other.settled();
   };
   try {
-    // The loop's level clock (levelClockFlagFor, tools/game-loop.js:1775-1786): the level's length, what was
+    // The loop's level clock (levelClockFlagFor, tools/game-loop.js:1777-1788): the level's length, what was
     // left of it at `at`, whether play time runs, and the next level's blinds.
     const clockAt = (level, remainingMs, at) => ({ levelMs: TIMED_LEVEL_MINUTES * 60_000, remainingMs, at, running: true, nextBlinds: blindsForLevel(level + 1, [25, 50]) });
     const opening = clockAt(0, 90_000, '2026-12-15T00:00:30.000Z');
@@ -3631,7 +3631,7 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
     // The page loaded while the hold lasts has all three.
     await snapshotBrings(2, { resultHold, levelClock: ended, log: folded });
-    // Hand 2 starts a level up: the loop narrates it (tools/game-loop.js:10144), and the new level's clock runs.
+    // Hand 2 starts a level up: the loop narrates it (tools/game-loop.js:10146), and the new level's clock runs.
     const raised = EVENTS_OF.get(HAND2_VIEW).find(({ type }) => type === 'level_up');
     const messages = [{ type: 'narration', code: 'LEVEL_UP', params: { sb: raised.sb, bb: raised.bb } }];
     const started = clockAt(1, TIMED_LEVEL_MINUTES * 60_000, '2026-12-15T00:02:00.000Z');
@@ -3670,7 +3670,7 @@ test('#397: a fold the relay refuses while the loop closes the gate carries its 
     app.commit(rec.publish(FOLD_VIEW));
     await app.loading; await app.opened(); await app.settled();
     // The loop's pause closes the gate (tools/game-loop.js pause); the app server still passes the action
-    // on (its manager pausing, tools/app-server.js:706-710), and the relay refuses it with the proof of the
+    // on (its manager pausing, tools/app-server.js:717-721), and the relay refuses it with the proof of the
     // request's cancellation (server/server.js :1689-1701).
     rec.pausing();
     // Any read the table starts from here would be held on its way: what the table shows below comes from the
@@ -3725,9 +3725,9 @@ test('#397: a fold the engine rejects: the relay\'s status carries the reason, a
     rec.wait(FOLD.decisionId);
     const first = await app.pressFold(); await first.sent; await app.settled();
     // The engine refuses the fold the loop took, which names a state version the engine has left
-    // (VERSION_MISMATCH, engine/cli.js cmdStep :391, the one refusal a legal fold of the open decision can
+    // (VERSION_MISMATCH, engine/cli.js cmdStep :392, the one refusal a legal fold of the open decision can
     // meet): the loop reads the state again and publishes the decision again with the acknowledgement
-    // rejected and its narration code (tools/game-loop.js handleUserTurn :8677-8679, :8590-8597). #397 b3: the
+    // rejected and its narration code (tools/game-loop.js handleUserTurn :8679-8681, :8592-8599). #397 b3: the
     // state was saved since with the decision still open, so the view it reads is the same but for the saved
     // version in its `legal` (engine/hand.js legalFor).
     const resynced = { ...FOLD_VIEW, legal: { ...FOLD_VIEW.legal, stateVersion: FOLD_VIEW.legal.stateVersion + 1 } };
@@ -3959,7 +3959,7 @@ test('#397: an action whose time runs out after the relay received it is aborted
 });
 
 // #397 b2: the same time running out while the fold is still on its way to the relay: the app server ends its
-// own request when the page's connection closes (tools/app-server.js:752), and the relay never receives it.
+// own request when the page's connection closes (tools/app-server.js:763), and the relay never receives it.
 test('#397: an action whose time runs out on its way to the relay never reaches it, and the table offers the same request again', POLL, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { relay, rec, app } = recordedTable();
@@ -3984,7 +3984,7 @@ test('#397: an action whose time runs out on its way to the relay never reaches 
 
 // What a loop that failed with the host's fold in hand leaves the relay, and what the resumed session's relay
 // on the same store answers: the fold it had delivered is handed over again (tools/game-loop.js
-// pauseBarrier :8535-8545, server/action-receipts.js deliver). And a status read that meets the control
+// pauseBarrier :8537-8547, server/action-receipts.js deliver). And a status read that meets the control
 // file as the loop replaces it (tools/session-control.js:19-20, :40-46) does not know the gate: `paused` is null.
 test('#397: the relay hands a delivered fold to the resumed loop again, and does not know the gate while its file is replaced', POLL, async () => {
   const { rec, app } = recordedTable();

@@ -218,7 +218,7 @@ async function apply(op) {
       } else if (result !== 'open') throw new Error(`relay recording: a refused action ended the parked wait: ${JSON.stringify(result)}`);
     }
   } else if (op.type === 'wait') {
-    // The loop's wait on a decision, with the time it gives it (tools/game-loop.js waitOnlyForUser :8393-8405).
+    // The loop's wait on a decision, with the time it gives it (tools/game-loop.js waitOnlyForUser :8395-8407).
     // With none (a drain) the relay answers it: the receipt it holds, or the timeout. A long poll it answers
     // when it holds a receipt; otherwise the poll parks (`answer` null), until an action arrives.
     if (live.parked.has(op.decisionId)) throw new Error('relay recording: a second wait parked on one decision');
@@ -240,9 +240,9 @@ async function apply(op) {
   } else if (op.type === 'restart') {
     // The same store under the resumed session's relay: what it restores (receipt, revision, history) is
     // recorded with the restart, beside what the old relay answered just before it stopped. The resumed loop
-    // closes the gate before it starts its relay (tools/game-loop.js ensureServer :2521, startPaused), and the
+    // closes the gate before it starts its relay (tools/game-loop.js ensureServer :2523, startPaused), and the
     // manager's pause writes that once more before the loop publishes anything (tools/session-manager.js
-    // recoverPaused :618-625, tools/game-loop.js pause :8420).
+    // recoverPaused :632-639, tools/game-loop.js pause :8422).
     const before = { status: await http(relay, 'action-status'), backlog: await attachRead(0) };
     if (live.parked.size) throw new Error('relay recording: a restart with a parked wait');
     await closeStream(stream);
