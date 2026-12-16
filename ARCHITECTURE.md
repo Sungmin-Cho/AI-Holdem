@@ -54,6 +54,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `shared/hand-replay.js` | 완료 핸드 복기 투영(`replayRecord`). 엔진 CLI와 서버가 같은 함수를 부른다. 기록의 규칙 버전 판독(`rulesOfRecord`: 버전 없는 옛 기록과 v2·v3만 받고, v3는 닫힌 `antes` 행을 요구)도 여기 하나다. |
 | `shared/payouts.js` | 토너먼트 상금 구조(만분율 프리셋·사용자 목록 정규화 `normalizePayouts`, 승자 독식 기본)와 탈락 순위 배정(`placeBusts`). |
 | `shared/icm.js` | Malmuth-Harville ICM 기대 상금(부분집합 DP). 스택 합·상금 합은 안전 정수 안이어야 한다. |
+| `shared/final-stacks.js` | 최종 스택(`finalStackOf`·`shownStackOf`) — 핸드 도중 종료한(`result: abort`, 열린 핸드 없음) 게임은 저장된 좌석 스택 대신 그 핸드를 시작하기 직전의 스택(끝난 핸드의 끝 스택, 없으면 시작 스택, 캐시는 시작 스택, 탈락은 0)을 낸다. 요약·좌석 투영·참가자 최종 결과·ICM 기준이 이 함수 하나를 읽고, 저장 상태는 고치지 않는다. 읽을 수 없으면 요약은 null, 투영은 저장 값. |
 | `shared/tournament-equity.js` | 토너먼트 표시 값 — 공개 순위·상금(`placementsOf`: 요약·참가자 최종 상태)과 호스트 전용 ICM 지분(`standingsOf`: HUD, `handEquities`: 리포트). 서버에서만 계산한다. |
 | `tools/room-manager.js` | 로비 룸 상태(`open/locked/closed/error`), 참가 코드·토큰 세대, `lockForStart`/`bind`/`unlock`/`release`. |
 | `server/public/replay-format.js` | 복기 오버레이용 순수 행 모델(`formatReplay`). 표식 문구와 벳/레이즈 동사. |

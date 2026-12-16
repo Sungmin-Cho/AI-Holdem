@@ -1,0 +1,35 @@
+// The final stacks of a game (issue 426). `end` leaves a game's seats as the open hand left them:
+// the blinds, the ante and the bets are out of the stacks and in no seat's, so the stored stacks of
+// a game ended inside a hand do not add up to the chips dealt. What every reader of the final
+// stacks gives instead, for such a game and only for it, is the stack the open hand began with:
+// - a cash game: the starting stack (each hand restores it);
+// - a tournament: the last finished hand's end stacks, or the starting stack when none finished;
+// - a seat that is out: 0.
+// A game ended between hands already stores these, and any other game is read as stored. Public
+// stacks only; a pure read of the stored state, which is never rewritten.
+
+const chips = (value) => Number.isSafeInteger(value) && value >= 0;
+
+// A game `end` stopped, whose hand is gone: its seats' stored stacks are not its final stacks.
+const endedInsideAHand = (state) => state?.result === 'abort' && !state.hand;
+
+/** The final stack of one seat of the game, or null for a game that was ended inside a hand and
+ * whose record of the stacks before it cannot be read (a seat missing from the last finished
+ * hand, a value that is not a chip count, no starting stack): none is guessed. Any other game:
+ * the seat's stored stack, as it is. */
+export function finalStackOf(state, seat) {
+  if (!endedInsideAHand(state)) return seat.stack;
+  if (seat.out === true) return 0;
+  if (state.config?.mode === 'cash-training') return chips(state.config.startStack) ? state.config.startStack : null;
+  if (state.lastHand) {
+    const { endStacks } = state.lastHand;
+    return endStacks && Object.hasOwn(endStacks, seat.playerId) && chips(endStacks[seat.playerId]) ? endStacks[seat.playerId] : null;
+  }
+  return chips(state.config?.startStack) ? state.config.startStack : null;
+}
+
+/** What a seat shows: its final stack, and its stored stack where the final one cannot be read
+ * (a view must hold a chip count; the readers that can say "unknown" use finalStackOf). */
+export function shownStackOf(state, seat) {
+  return finalStackOf(state, seat) ?? seat.stack;
+}
