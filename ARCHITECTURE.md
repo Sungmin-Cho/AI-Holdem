@@ -54,6 +54,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `shared/hand-replay.js` | 완료 핸드 복기 투영(`replayRecord`). 엔진 CLI와 서버가 같은 함수를 부른다. 기록의 규칙 버전 판독(`rulesOfRecord`: 버전 없는 옛 기록과 v2·v3만 받고, v3는 닫힌 `antes` 행을 요구)도 여기 하나다. |
 | `shared/payouts.js` | 토너먼트 상금 구조(만분율 프리셋·사용자 목록 정규화 `normalizePayouts`, 승자 독식 기본)와 탈락 순위 배정(`placeBusts`). |
 | `shared/icm.js` | Malmuth-Harville ICM 기대 상금(부분집합 DP). 스택 합·상금 합은 안전 정수 안이어야 한다. |
+| `shared/tournament-equity.js` | 토너먼트 표시 값 — 공개 순위·상금(`placementsOf`: 요약·참가자 최종 상태)과 호스트 전용 ICM 지분(`standingsOf`: HUD, `handEquities`: 리포트). 서버에서만 계산한다. |
 | `tools/room-manager.js` | 로비 룸 상태(`open/locked/closed/error`), 참가 코드·토큰 세대, `lockForStart`/`bind`/`unlock`/`release`. |
 | `server/public/replay-format.js` | 복기 오버레이용 순수 행 모델(`formatReplay`). 표식 문구와 벳/레이즈 동사. |
 | `server/action-receipts.js` | 접수·전달·소비/거절을 원자적 영속 receipt로 기록한다. UI 커밋 뒤 ACK를 기록하고 재시작 시 정확한 identity로 복구한다. 일시정지 gate가 거부한 요청의 취소 원장(`ui-action-cancellations.json`, 현재 결정 한정)도 소유하며, 기록된 요청은 이후 `ACTION_CANCELLED`로만 거부된다. relay 파일 쓰기(`writeRelayJsonAtomic`, 루프의 relay 기동 `lock.json` 병합도 같은 함수)는 rename이 `EPERM`·`EBUSY`·`EACCES`로 거절되면 25ms 간격으로 최대 20번 다시 시도한다(Windows에서 다른 프로세스가 대상을 열고 있는 충돌, `engine/state.js` `commitTmp`와 같은 관례). 시도마다 root identity, 대상이 링크 아닌 단일 링크 일반 파일(또는 없음)인지, 임시 파일의 fd·이름 identity를 다시 확인한다. 실패한 rename 오류는 `renameAttempts`를 싣고, 충돌 끝에 성공한 쓰기는 owner의 관찰자(`observeRelayRenameRetries`)에 알린다. |
@@ -161,7 +162,7 @@ tools/game-loop.js  (사이드카, detached 프로세스)
 
 - **기준표 v3**: `training/preflop-reference-v3.js`가 결정 스냅샷을 닫힌 coverage 입력(`shared/reference-coverage-v3.js`, schema 2·`preflop-projection-v2`)으로 투영하고, 검증기는 입력에서 다시 유도한 결과와 바이트 단위로 같아야 받는다. 출처 버전과 coverage 스키마는 결박된다(v2=schema 1, v3=schema 2). 비교는 출처별 계약을 따른다(`matchReferenceActionFor`: v3는 행동 클래스, v1/v2는 크기 일치). v1/v2 바이트는 `test/compat-v2-baseline.test.js`가 main 기준선으로 고정한다.
 - **결정 사실**: `shared/poker-eval.js`(비트마스크 평가, 콤보 단위 카드 제거, 결합 분포 몬테카를로)와 `shared/decision-facts.js`(이길 수 있는 팟 기준 필요 승률, 분할 팟이면 단일 승률 없음)가 코치·리뷰·복기·판단 보조의 공통 숫자다. 판단 보조는 공개 산술만 보여 주며 사전 힌트(assisted)가 아니다.
-- **호스트 전용 학습 경로**: `/api/game/:id/hud`(AI가 받는 것과 같은 엔진 누적 통계), `/report`(완료 핸드의 결정론 점검), `/reveal`(loop phase `review_published`·`done` 이후에만 AI 성향). `tools/host-insights.js`가 닫힌 투영을 만들고 `app-server`는 인증·현재 게임·epoch만 검사한다. 참가자 리스너에는 없다.
+- **호스트 전용 학습 경로**: `/api/game/:id/hud`(AI가 받는 것과 같은 엔진 누적 통계, 순위를 기록하는 토너먼트는 순위·상금·ICM 지분), `/report`(완료 핸드의 결정론 점검, 같은 토너먼트는 핸드 전후 호스트 지분), `/reveal`(loop phase `review_published`·`done` 이후에만 AI 성향). `tools/host-insights.js`가 닫힌 투영을 만들고 `app-server`는 인증·현재 게임·epoch만 검사한다. 참가자 리스너에는 없다.
 - **코칭 문구**: 새 출력은 `sanitizeCoachingText`로 범위 밖 문장(솔버 권위 주장, 정량 EV)만 지우고 봉인한다. 저장본은 다시 쓰지 않고 검증만 한다. 종합 리뷰 합성이 실패하면 결과 공개 전 평가기 원문과 결정론 점검을 남긴다.
 - **정책 v3**: `training/policies/strategy-v3.js`가 기준표 v3와 같은 차트 생성기에 페르소나 폭 변형(`personas-v3.js`)을 얹고, 포스트플랍은 보드 기준으로 좁힌 추정 레인지 대비 에퀴티를 쓴다. 새 게임 배정만 v3이며 저장된 배정은 자기 identity를 유지한다. `tools/simulate-policies.js`가 성향(G5)과 퇴화 전략 내성(G6)을 잰다.
 - **학습실**: SR v2(`srsVersion: 2`, 졸업), 통합 목표(`training/goal.js`), v3 층화 평가(`training/drill-strata.js`), 일반화 연습, 차트 보기(`/api/spot`, 평가·재평가·일반화 중 차단, 노출 7일 반영), 추세, 팟 오즈 연습(브라우저 전용).

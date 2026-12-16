@@ -3,7 +3,10 @@ export function finalScreen({view,sessionEnded=false,terminal=false,review=null,
   // `holding`: the last hand's result is still on the table (finalResultHolding).
   return {open:!!(view?.gameOver||sessionEnded||terminal)&&!holding,review:review?'ready':sessionEnded||terminal?'absent':'pending'};
 }
-export function rankPlayers({summary,view}) {
+/** A tournament that recorded its places (issue 406) is ranked by them; its players still in
+ * play have none yet (rank null). One whose places are incomplete is ranked by its chips, any
+ * other game by its totals or its chips. */
+export function rankPlayers({summary,view,tournament=summary?.tournament}) {
   const complete=summary?.complete===true;
   const rows=complete?summary.players:(view?.seats??[]).map(seat=>({
     playerId:seat.playerId,name:seat.name,kind:seat.kind,finalStack:seat.stack,out:seat.out===true,
@@ -11,10 +14,29 @@ export function rankPlayers({summary,view}) {
   }));
   const withNet=rows.length>0&&rows.every(row=>Number.isSafeInteger(row.net));
   const ordered=rows.map(row=>({playerId:row.playerId,name:row.name,finalStack:row.finalStack,out:row.out===true,...(withNet?{net:row.net}:{})}));
-  const score=row=>withNet?row.net:row.finalStack??0;
-  ordered.sort((a,b)=>(!withNet?Number(a.out)-Number(b.out):0)||score(b)-score(a)||a.playerId.localeCompare(b.playerId));
+  if(tournament?.ranking==='recorded') {
+    const places=new Map(tournament.placements.map(row=>[row.playerId,row]));
+    const placed=ordered.map(row=>{const at=places.get(row.playerId);return {...row,rank:at?.place??null,rankTo:at?.placeTo??null,prize:at?.prize??null};});
+    return placed.sort((a,b)=>(a.rank??0)-(b.rank??0)||(b.finalStack??0)-(a.finalStack??0)||a.playerId.localeCompare(b.playerId));
+  }
+  const byNet=withNet&&tournament?.ranking!=='incomplete',score=row=>byNet?row.net:row.finalStack??0;
+  ordered.sort((a,b)=>(!byNet?Number(a.out)-Number(b.out):0)||score(b)-score(a)||a.playerId.localeCompare(b.playerId));
   let rank=0,previous=null;
-  return ordered.map((row,index)=>{const key=[!withNet&&row.out,score(row)].join(':');if(key!==previous)rank=index+1;previous=key;return {...row,rank};});
+  return ordered.map((row,index)=>{const key=[!byNet&&row.out,score(row)].join(':');if(key!==previous)rank=index+1;previous=key;return {...row,rank};});
+}
+/** A share of the prize pool (parts of 10000) in percent to two decimals, or one: half up, on
+ * the parts themselves (as a percentage, 50.05 is stored a little below its half). */
+export const shareText=(parts,digits=2)=>`${digits===1?Math.round(parts/10)/10:Math.round(parts)/100}%`;
+/** A payout structure by place, first place first. */
+export const payoutText=payouts=>payouts.shares.length===1?'승자 독식':payouts.shares.map(share=>shareText(share)).join(' / ');
+const EQUITY_BASIS={'hand-start':'핸드 시작 스택',settled:'현재 스택','last-hand':'마지막으로 끝난 핸드의 스택'};
+/** What the host's prize equities were computed from, or null when there are none. */
+export const equityText=standings=>standings?.basis?`지분은 ${EQUITY_BASIS[standings.basis]} 기준 ICM 추정`:null;
+/** "3", "3–4" for a shared place, and no place yet for a player still in play. */
+export function rankLabel({rank,rankTo}) {
+  if(rank===undefined)return '—';
+  if(rank===null)return '미확정';
+  return rankTo>rank?`${rank}–${rankTo}`:String(rank);
 }
 export function summarizeHands(summary,viewer) {
   if(summary?.complete!==true)return null;
