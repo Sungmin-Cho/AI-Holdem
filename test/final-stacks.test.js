@@ -401,9 +401,14 @@ test('a game that was not ended inside a hand keeps the view it saved, and a sta
     const between = { ...structuredClone(aborted), handNo: aborted.lastHand?.handNo ?? 0 };
     const playing = { ...structuredClone(aborted), result: null, gameOver: false, phase: 'play', hand: { street: 'preflop' } };
     for (const state of [between, playing]) {
-      const view = structuredClone(userView(state));
-      assert.equal(currentTerminalView(state, view), view, `${mode}/${finished}: ${state.result}`);
+      // The `playing` state has no real hand to build a view from: both read the view saved between hands.
+      const view = structuredClone(userView(between));
+      assert.deepStrictEqual(currentTerminalView(state, view), view, `${mode}/${finished}: ${state.result}`);
     }
+    // A game that did not end by abort is not compared or rebuilt at all: the very view that was saved comes back.
+    const completed = { ...structuredClone(aborted), result: 'completed', gameOver: true };
+    const savedView = structuredClone(userView(completed));
+    assert.equal(currentTerminalView(completed, savedView), savedView, `${mode}/${finished}: completed`);
     // A state whose own view cannot be built: the saved view is given back, not an error.
     const broken = { ...structuredClone(aborted) };
     Object.defineProperty(broken, 'config', { get() { throw new Error('unreadable'); } });
