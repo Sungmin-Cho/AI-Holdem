@@ -152,7 +152,7 @@ import {
   resolveCurrentSession,
 } from '../engine/session-catalog.js';
 import { projectNotices } from './notice-projection.js';
-import { SERVER_IDENTITY_CHANGE_TOKENS, failureDiagnostic, projectDiagnosticCode } from './diagnostic-codes.js';
+import { SERVER_IDENTITY_CHANGE_TOKENS, absorbedDiagnostic, failureDiagnostic, projectDiagnosticCode } from './diagnostic-codes.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -385,6 +385,20 @@ function serverIdentityChanged(site, message, compared = {}, pid = null) {
   const diagnostic = failureDiagnostic({ ...fields, code: 'SERVER_IDENTITY_CHANGED' }) ?? {};
   recordDiagnosticEvent('server-identity-changed', diagnostic);
   return codedError('SERVER_IDENTITY_CHANGED', message, diagnostic);
+}
+
+// #395: a re-check that could not read the start time of a relay already proved gone is absorbed (see `recheckGoneRelay`);
+// the transition is one closed event — the site, why the relay was gone, that the start time was unreadable and whether the
+// pid still answered just after (at best) — and never a pid, a start time or a token. It cannot change the verdict.
+function recordServerIdentityAbsorbed(site, goneBy, pid) {
+  const fields = { site, goneBy };
+  try { fields.pidAfter = processAlive(pid) ? 'alive' : 'gone'; } catch { /* best effort */ }
+  try {
+    const diagnostic = absorbedDiagnostic(fields);
+    // `pid: undefined` leaves the recorder's own pid out of the row (it spreads these fields last and JSON drops undefined):
+    // the row holds the four closed tokens and the time, and no number that names a process.
+    if (diagnostic) recordDiagnosticEvent('server-identity-absorbed', { ...diagnostic, pid: undefined });
+  } catch { /* a diagnostic never changes a verdict */ }
 }
 
 // #274: what the publisher said about a relay refusal, re-validated (a child's stdout is not
@@ -712,6 +726,8 @@ export function engineInitFlags(args = {}) {
   if (args.hints !== undefined) extra.push('--hints',String(args.hints));
   if (args.dealBias !== undefined) extra.push('--deal-bias',String(args.dealBias));
   if (args.replayReveal !== undefined) extra.push('--replay-reveal', String(args.replayReveal));
+  // Issue 430: the room's choice of what spectators are shown (only 'public' reaches here).
+  if (args.spectatorCards !== undefined) extra.push('--spectator-cards', String(args.spectatorCards));
   // Issue 406. 'off' (or nothing) leaves the engine default: no ante, winner-take-all.
   if (args.ante === 'bb') extra.push('--ante', 'bb');
   if (args.anteBbPercent !== undefined) extra.push('--ante-bb-percent', initArgText(args.anteBbPercent));
@@ -2397,6 +2413,21 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     return { mayBeAlive, ...seen };
   };
   const recordedRelayAlive = (lock) => recordedRelayCheck(lock).mayBeAlive;
+  // #395: the check before the lock of a relay already proved gone (`goneBy`, one of the four closed reasons — each a
+  // proof that the recorded relay ended: its pid did not answer, or answered as a process created at another time, or the
+  // relay's stop returned) is retired. The relay does not come back, and the lock is pinned to the bytes the first check
+  // judged, so this check cannot contradict that proof by failing to read: a pid that answers while its start time cannot
+  // be read (its new holder is exiting) no longer makes the relay "possibly alive". Only that: the recorded start time
+  // read again, a start time of another kind or one that is not an owned reading, a lock whose record is not an owned
+  // start time (nothing is read), and a check without a proof are judged as before. It only lets the lock be retired —
+  // it adopts nothing and signals nothing — and the absorbed transition is counted in one closed event.
+  const recheckGoneRelay = (lock, { site, goneBy }) => {
+    const check = recordedRelayCheck(lock);
+    if (!check.mayBeAlive || !goneBy || !check.alive || !validOwnedIdentity(lock.serverStartTime)
+      || !check.read || check.observed != null) return check;
+    recordServerIdentityAbsorbed(site, goneBy, lock.serverPid);
+    return { ...check, mayBeAlive: false };
+  };
   // The start time of a recorded relay, or null once the pid stops answering (it is gone). `unknown`
   // means it still answered with no readable start time when the re-check ran out.
   // A stop or an expired finalization deadline ends it before every read (a Windows read is a
@@ -2414,13 +2445,14 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       await sleep(recovery ? assertAndBoundFinalizationMs(pollMs) : pollMs);
     }
   };
-  const removeStoppedForceServerLock = (expected, pin) => {
+  // `goneBy`: why the relay is proved gone (the first check's `reused`/`not-alive`, or `stopped` once its stop was confirmed).
+  const removeStoppedForceServerLock = (expected, pin, goneBy) => {
     const current = assertPinnedServerLock(pin);
     const changed = serverLockChangeOf(expected, current);
     if (changed) {
       throw serverIdentityChanged('force-lock-after-stop-replaced', '종료 확인 후 server lock이 바뀌었습니다.', { changed });
     }
-    if (recordedRelayAlive(current)) {
+    if (recheckGoneRelay(current, { site: 'force-lock-after-stop', goneBy }).mayBeAlive) {
       if (expected.startTime !== undefined) {
         const currentStart = serverStartTimeOf(current.serverPid);
         if (currentStart === null) {
@@ -2442,9 +2474,10 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     if (!pin) return;
     try {
       const lock = pin.lock;
-      if (!recordedRelayAlive(lock)) {
+      const first = recordedRelayCheck(lock);
+      if (!first.mayBeAlive) {
         // 시그널 대상이 없는 stale lock도 처음 고정한 descriptor 자체만 retire한다.
-        removeStoppedForceServerLock(lock, pin);
+        removeStoppedForceServerLock(lock, pin, first.alive ? 'reused' : 'not-alive');
         return;
       }
       const startTime = serverStartTimeOf(lock.serverPid);
@@ -2460,7 +2493,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         mismatchCode: 'SERVER_IDENTITY_MISMATCH',
         label: 'server',
       })) {
-        removeStoppedForceServerLock(expected, pin);
+        removeStoppedForceServerLock(expected, pin, 'stopped');
         return;
       }
       await assertSameForceServer(expected);
@@ -2473,7 +2506,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       })) {
         throw codedError('SERVER_ALIVE', '기존 게임 서버 종료를 확인하지 못해 아카이브하지 않습니다.');
       }
-      removeStoppedForceServerLock(expected, pin);
+      removeStoppedForceServerLock(expected, pin, 'stopped');
     } finally {
       closeServerLockPin(pin);
     }
@@ -2559,7 +2592,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         }
 
         const confirmed = assertPinnedServerLock(pin);
-        const second = recordedRelayCheck(confirmed);
+        const second = recheckGoneRelay(confirmed, { site: 'retire-relay-alive', goneBy });
         if (second.mayBeAlive) {
           throw serverIdentityChanged('retire-relay-alive', '죽은 server pid가 확인 중 다시 살아났습니다.',
             { goneBy, start: { recorded: confirmed.serverStartTime, ...(second.read ? { observed: second.observed } : {}) } },
@@ -3805,7 +3838,10 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
           return port;
         }
 
-        if (recordedRelayAlive(expected)) {
+        const first = recordedRelayCheck(expected);
+        // A relay this check found gone is proved gone; one this loop stopped below is not taken as proof here.
+        const goneBy = first.mayBeAlive ? null : first.alive ? 'reused' : 'not-alive';
+        if (first.mayBeAlive) {
           if (expected.serverPid !== serverPid) {
             throw serverIdentityChanged('publish-recovery-owner', '게시 복구 중 검증하지 못한 server lock 소유자가 살아 있습니다.',
               { changed: serverPid === null || serverPid === undefined ? 'loop-none' : 'pid' });
@@ -3826,7 +3862,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         }
 
         const confirmed = assertPinnedServerLock(pin);
-        if (recordedRelayAlive(confirmed)) {
+        if (recheckGoneRelay(confirmed, { site: 'publish-recovery-retire', goneBy }).mayBeAlive) {
           throw codedError('SERVER_STOP_UNCONFIRMED', '기존 서버가 살아 있어 lock을 지울 수 없습니다.');
         }
         d9Checkpoint('before-retire');

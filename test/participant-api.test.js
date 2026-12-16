@@ -1334,3 +1334,236 @@ test('TLS requires both files; http when absent', async (t) => {
   });
   assert.equal(status, 200);
 });
+
+// Issue 430: the room's `spectatorCards` is the one value a game takes (a client's setup cannot
+// change it), through every start path, and the audience that joins late reads only what it names.
+const engineOf = (manager) => JSON.parse(fs.readFileSync(path.join(manager.current.sessionDir, 'state.json'), 'utf8'));
+const setupOf = (manager) => JSON.parse(fs.readFileSync(path.join(manager.current.sessionDir, '.app-setup.json'), 'utf8'));
+// The default is the absent key in every response; only a public room names its value.
+const expectedKey = (mode) => (mode === 'public' ? 'public' : undefined);
+const privateCards = (engine) => Object.values(engine.hand?.holes ?? {}).flat();
+
+for (const mode of ['public', 'all']) {
+  test(`#430 ${mode} room: the game takes the room's value, over a client's, through start, restart and the next game`, { timeout: TIMEOUT * 3 }, async (t) => {
+    const { manager, app } = await boot(t);
+    const opened = await jsonOf(await fetch(`${app.origin}/api/room`, {
+      method: 'POST', headers: auth(),
+      body: JSON.stringify({ op: 'open', hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, spectatorCards: mode }),
+    }));
+    assert.equal(opened.status, 200, JSON.stringify(opened.body));
+    assert.equal(manager.room.hostView().spectatorCards, expectedKey(mode));
+    const origin = `http://127.0.0.1:${app.publicPort}`;
+    const join = async (name) => (await jsonOf(await fetch(`${origin}/api/join`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: manager.room.load().joinCode, name }) }))).body;
+    const guest = await join('Guest');
+    // The setup a hostile client sends names the other value; the room's wins.
+    const contrary = mode === 'public' ? 'all' : 'public';
+    const start = { ...cas(manager), setup: { ...POLICY_ROOM, spectatorCards: contrary } };
+    manager.command(start);
+    assert.equal((await settle(manager, start.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    const expected = mode === 'public' ? 'public' : undefined;
+    assert.equal(engineOf(manager).config.spectatorCards, expected);
+    assert.equal(setupOf(manager).spectatorCards, expected);
+    assert.equal(Object.hasOwn(engineOf(manager).config, 'spectatorCards'), mode === 'public', 'an all game stores no key');
+    const first = manager.snapshot();
+    await pauseWhenPlaying(manager);
+    // A participant reads the value on the waiting screen; a late joiner reads only what it names.
+    const read = async (pathname, who, headers = {}) => {
+      const response = await fetch(`${origin}${pathname}`, { headers: { authorization: `Bearer ${who.participantToken}`, 'x-game-epoch': first.gameEpoch, ...headers } });
+      return { status: response.status, text: await response.text() };
+    };
+    assert.equal(JSON.parse((await read('/api/p/state', guest)).text).room.spectatorCards, expectedKey(mode));
+    const observer = await join('Observer');
+    assert.equal(observer.roomRole, 'spectator');
+    const seen = await read(`/api/p/game/${first.gameId}/snapshot`, observer);
+    assert.equal(seen.status, 200, seen.text);
+    const cards = privateCards(engineOf(manager));
+    assert.ok(cards.length >= 6);
+    const shown = cards.filter((card) => seen.text.includes(`"${card}"`));
+    if (mode === 'public') {
+      assert.deepEqual(shown, [], 'the late spectator reads no hole card');
+      assert.equal(JSON.parse(seen.text).view.spectatorCards, 'public');
+    } else assert.deepEqual(shown.sort(), [...cards].sort(), 'positive control: an all room shows them');
+    assert.equal(JSON.parse((await read('/api/p/state', observer)).text).room.spectatorCards, expectedKey(mode));
+    // The same game resumes with the config it was made with.
+    await resumeSucceeds(manager, first.gameId);
+    assert.equal(engineOf(manager).config.spectatorCards, expected);
+    await endGame(manager);
+    // The same room's next game, and a same-setup restart, take the room's value too.
+    const next = { ...cas(manager), setup: POLICY_ROOM };
+    manager.command(next);
+    assert.equal((await settle(manager, next.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    assert.notEqual(manager.snapshot().gameId, first.gameId);
+    assert.equal(engineOf(manager).config.spectatorCards, expected);
+    await endGame(manager);
+    const again = cas(manager, 'restart');
+    manager.command(again);
+    assert.equal((await settle(manager, again.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    assert.equal(engineOf(manager).config.spectatorCards, expected);
+    assert.equal(setupOf(manager).spectatorCards, expected);
+  });
+
+  test(`#430 ${mode} room: a table with no participant carries the value to its late spectators`, { timeout: TIMEOUT * 2 }, async (t) => {
+    const { manager, app } = await boot(t);
+    manager.room.open({ hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, ...(mode === 'public' ? { spectatorCards: 'public' } : {}) });
+    const start = { ...cas(manager), setup: POLICY_ROOM };
+    manager.command(start);
+    assert.equal((await settle(manager, start.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    assert.equal(fs.existsSync(path.join(manager.current.sessionDir, '.participants.json')), false, 'no participant was seated');
+    assert.equal(engineOf(manager).config.spectatorCards, mode === 'public' ? 'public' : undefined);
+    await pauseWhenPlaying(manager);
+    const snap = manager.snapshot();
+    const origin = `http://127.0.0.1:${app.publicPort}`;
+    const observer = (await jsonOf(await fetch(`${origin}/api/join`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: manager.room.load().joinCode, name: 'Observer' }) }))).body;
+    assert.equal(observer.roomRole, 'spectator');
+    const response = await fetch(`${origin}/api/p/game/${snap.gameId}/snapshot`, { headers: { authorization: `Bearer ${observer.participantToken}`, 'x-game-epoch': snap.gameEpoch } });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const cards = privateCards(engineOf(manager));
+    assert.ok(cards.length >= 4);
+    const shown = cards.filter((card) => text.includes(`"${card}"`));
+    if (mode === 'public') assert.deepEqual(shown, []);
+    else assert.deepEqual(shown.sort(), [...cards].sort());
+  });
+}
+
+for (const mode of ['public', 'all']) {
+  test(`#430 ${mode} then the other: a same-setup restart takes the value of the room open now, not the one stored`, { timeout: TIMEOUT * 3 }, async (t) => {
+    const { manager } = await boot(t);
+    const other = mode === 'public' ? 'all' : 'public';
+    manager.room.open({ hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, ...(mode === 'public' ? { spectatorCards: 'public' } : {}) });
+    const start = { ...cas(manager), setup: POLICY_ROOM };
+    manager.command(start);
+    assert.equal((await settle(manager, start.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    assert.equal(engineOf(manager).config.spectatorCards, expectedKey(mode));
+    await endGame(manager);
+    // The old game is over; the host closes the room and opens one that says the other thing.
+    manager.room.close();
+    manager.room.open({ hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, ...(other === 'public' ? { spectatorCards: 'public' } : {}) });
+    assert.equal(setupOf(manager).spectatorCards, expectedKey(mode), 'the stored setup still names the old value');
+    const again = cas(manager, 'restart');
+    manager.command(again);
+    assert.equal((await settle(manager, again.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    assert.equal(engineOf(manager).config.spectatorCards, expectedKey(other));
+    assert.equal(setupOf(manager).spectatorCards, expectedKey(other));
+  });
+}
+
+for (const mode of ['public', 'all']) {
+  test(`#430 ${mode} room: a restart that finds another game selected never binds the room to it, nor serves it to a spectator`, { timeout: TIMEOUT * 2 }, async (t) => {
+    const { prepareSession, commitSession } = await import('../engine/session-catalog.js');
+    const { initializePreparedSession } = await import('../tools/game-loop.js');
+    const { storeDir, manager } = await boot(t);
+    manager.room.open({ hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, ...(mode === 'public' ? { spectatorCards: 'public' } : {}) });
+    // Nobody is seated, so only the value can tell the games apart.
+    await manager.close();
+    // While the app is down, a standalone launcher commits a game that has no key (an all game), and the
+    // room is left locked as a start that crashed after its lock would leave it.
+    const prepared = prepareSession(storeDir);
+    await initializePreparedSession(prepared.stagingDir, { ai: 2, opponentRuntime: 'policy' });
+    const other = commitSession(storeDir, prepared);
+    const roomFile = path.join(storeDir, '.app', 'room.json');
+    const stored = JSON.parse(fs.readFileSync(roomFile, 'utf8'));
+    stored.status = 'locked';
+    stored.lock = { requestId: randomUUID(), boundGameId: null, previous: { status: 'open', boundGameId: null, requestId: null } };
+    fs.writeFileSync(roomFile, JSON.stringify(stored));
+    const restored = restartApp(t, storeDir, resolver);
+    await restored.initialize();
+    const room = restored.room.load();
+    if (mode === 'public') {
+      assert.equal(room.status, 'error', 'the public room is not taken for the keyless game');
+      assert.equal(room.errorCode, 'ROOM_MISMATCH');
+      assert.equal(room.lock.boundGameId ?? null, null);
+    } else {
+      assert.equal(room.status, 'locked', 'positive control: an all room binds to the all game');
+      assert.equal(room.lock.boundGameId, other.gameId);
+    }
+  });
+
+  test(`#430 ${mode} room: a spectator is not served a game whose value is not the room's`, { timeout: TIMEOUT * 2 }, async (t) => {
+    const { manager, app } = await boot(t);
+    manager.room.open({ hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, ...(mode === 'public' ? { spectatorCards: 'public' } : {}) });
+    const start = { ...cas(manager), setup: POLICY_ROOM };
+    manager.command(start);
+    assert.equal((await settle(manager, start.requestId)).status, 'succeeded');
+    await waitPlaying(manager);
+    await pauseWhenPlaying(manager);
+    const snap = manager.snapshot();
+    const origin = `http://127.0.0.1:${app.publicPort}`;
+    const observer = (await jsonOf(await fetch(`${origin}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: manager.room.load().joinCode, name: 'Observer' }) }))).body;
+    const read = async (endpoint) => {
+      const response = await fetch(`${origin}/api/p/game/${snap.gameId}/${endpoint}`, { signal: AbortSignal.timeout(8000), headers: { authorization: `Bearer ${observer.participantToken}`, 'x-game-epoch': snap.gameEpoch } });
+      return { status: response.status, text: await response.text() };
+    };
+    assert.equal((await read('snapshot')).status, 200, 'the matching game is served');
+    // The room and the game now say different things (the game's config is rewritten as another game's would be).
+    const file = path.join(manager.current.sessionDir, 'state.json');
+    const engine = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (mode === 'public') delete engine.config.spectatorCards; else engine.config.spectatorCards = 'public';
+    fs.writeFileSync(file, JSON.stringify(engine));
+    for (const endpoint of ['snapshot', 'events']) {
+      const refused = await read(endpoint);
+      assert.equal(refused.status, 409, endpoint);
+      assert.equal(JSON.parse(refused.text).code, 'ROOM_MISMATCH');
+      assert.deepEqual(privateCards(engine).filter((card) => refused.text.includes(`"${card}"`)), []);
+    }
+  });
+}
+
+test('#430 a seated player under a room/game mismatch is refused the table, and still gets the relay\'s own answer for an action', { timeout: TIMEOUT * 2 }, async (t) => {
+  const { manager, app } = await boot(t);
+  manager.room.open({ hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, spectatorCards: 'public' });
+  const origin = `http://127.0.0.1:${app.publicPort}`;
+  const guest = (await jsonOf(await fetch(`${origin}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code: manager.room.load().joinCode, name: 'Guest' }) }))).body;
+  const start = { ...cas(manager), setup: POLICY_ROOM };
+  manager.command(start);
+  assert.equal((await settle(manager, start.requestId)).status, 'succeeded');
+  await waitPlaying(manager);
+  await pauseWhenPlaying(manager);
+  const snap = manager.snapshot();
+  const call = async (endpoint, init = {}) => {
+    const response = await fetch(`${origin}/api/p/game/${snap.gameId}/${endpoint}`, { ...init, signal: AbortSignal.timeout(8000),
+      headers: { authorization: `Bearer ${guest.participantToken}`, 'x-game-epoch': snap.gameEpoch, 'content-type': 'application/json' } });
+    return { status: response.status, text: await response.text() };
+  };
+  const ok = await call('snapshot');
+  assert.equal(ok.status, 200, 'the matching game is served to the seated player');
+  const file = path.join(manager.current.sessionDir, 'state.json');
+  const engine = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete engine.config.spectatorCards;
+  fs.writeFileSync(file, JSON.stringify(engine));
+  for (const endpoint of ['snapshot', 'events']) {
+    const refused = await call(endpoint);
+    assert.equal(refused.status, 409, endpoint);
+    assert.equal(JSON.parse(refused.text).code, 'ROOM_MISMATCH');
+  }
+  const action = await call('action', { method: 'POST', body: JSON.stringify({}) });
+  assert.doesNotMatch(action.text, /ROOM_MISMATCH/, 'an action is the relay\'s to answer, not the guard\'s');
+  const status = await call('action-status');
+  assert.doesNotMatch(status.text, /ROOM_MISMATCH/, 'so is its status read');
+});
+
+test('#430 a room value the host cannot change after opening, and one the server does not know, are refused', { timeout: TIMEOUT }, async (t) => {
+  const { manager, app } = await boot(t);
+  const post = async (body) => jsonOf(await fetch(`${app.origin}/api/room`, { method: 'POST', headers: auth(), body: JSON.stringify(body) }));
+  for (const value of ['none', 'PUBLIC', 1, null]) {
+    const bad = await post({ op: 'open', hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, spectatorCards: value });
+    assert.notEqual(bad.status, 200, JSON.stringify(value));
+    assert.equal(manager.room.load(), null, 'no room was opened');
+  }
+  assert.equal((await post({ op: 'open', hostName: '호스트', totalSeats: 3, actionTimeoutSec: 60, spectatorCards: 'public' })).status, 200);
+  const changed = await post({ op: 'update', spectatorCards: 'all' });
+  assert.notEqual(changed.status, 200);
+  assert.equal(manager.room.load().spectatorCards, 'public');
+});

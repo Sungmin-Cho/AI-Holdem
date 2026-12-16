@@ -24,6 +24,9 @@ export const SETUP_KEYS = Object.freeze([
   "playerHardMs",
   "totalSeats",
   "actionTimeoutSec",
+  // Issue 430: the room's choice of what spectators are shown. Written only as 'public';
+  // 'all' is the absent key, so an older .app-setup.json gains none.
+  "spectatorCards",
   "hostName",
   "participants",
   // Issue 406, tournament only and never filled in: absent means no ante and
@@ -111,6 +114,10 @@ export function normalizeSetup(input = {}) {
     replayReveal: ["all", "showdown"],
   })) {
     if (!allowed.includes(value[key])) throw setupError(key);
+  }
+  if (value.spectatorCards !== undefined) {
+    if (value.spectatorCards !== "all" && value.spectatorCards !== "public") throw setupError("spectatorCards");
+    if (value.spectatorCards === "all") delete value.spectatorCards;
   }
   for (const key of ["mirrorSelf", "exploitSelf"])
     if (typeof value[key] !== "boolean") throw setupError(key);

@@ -128,6 +128,7 @@ export function createGame({
   handLimit,
   showdownPolicy,
   replayReveal,
+  spectatorCards,
   hints,
   dealBias,
   participants,
@@ -273,6 +274,12 @@ export function createGame({
     throwBadConfig('replayReveal는 all 또는 showdown이어야 합니다.');
   }
 
+  // Issue 430: what a spectating audience (an eliminated player, a late joiner) is shown.
+  // Only 'public' is written: a game without the key is 'all', which is also what every
+  // earlier game is, so an all game stores the bytes it always did.
+  if (spectatorCards !== undefined && spectatorCards !== 'all' && spectatorCards !== 'public') {
+    throwBadConfig('spectatorCards는 all 또는 public이어야 합니다.', 'spectatorCards');
+  }
   const config = {
     aiCount,
     startStack,
@@ -282,6 +289,7 @@ export function createGame({
     replayReveal: resolvedReplay,
   };
   if (timed) config.levelMinutes = levelMinutes;
+  if (spectatorCards === 'public') config.spectatorCards = 'public';
   if (K >= 1) config.humanCount = 1 + K;
   if (dealBias !== undefined) { config.dealBias=dealBias; config.dealSelectionContractVersion=1; }
   if (hints !== undefined) {
