@@ -1,4 +1,3 @@
-import { winnablePotAfterCall } from '../shared/decision-facts.js';
 import { JEV_CONFIG } from '../shared/opponent-runtime.js';
 import { sampleWeighted } from '../training/policies/rng.js';
 
@@ -147,13 +146,12 @@ export function projectJevState(snapshot, legal, archetype) {
   const actor = actorSeat(snapshot), toCall = integer(legal.callAmount);
   // Only the part of each opponent's contribution the actor can win back counts, plus the
   // big-blind ante of a rules v3 hand: dead money that every player still in can win, so it
-  // counts once (the same arithmetic as the policy and fact cards: winnablePotAfterCall).
-  // The shared function does not validate, so this projection checks what it feeds it: every
-  // contribution (a non-number would throw a native error inside Math.min), the ante (when the
-  // key is present, whatever its value) and the resulting pot, which also bounds the actor's total.
-  for (const s of snapshot.publicSeats) integer(s.contribution);
+  // counts once (the same value as winnablePotAfterCall; the sum keeps its actor-first order so
+  // a hand without an ante is priced bit for bit as before).
+  const matched = integer(integer(actor.contribution) + toCall);
   const ante = Object.hasOwn(snapshot, 'anteChips') ? integer(snapshot.anteChips) : 0;
-  const winnable = integer(winnablePotAfterCall({ ...snapshot, toCall, anteChips: ante }));
+  const winnable = snapshot.publicSeats.reduce((sum, s) => s.playerId === actor.playerId ? sum
+    : sum + Math.min(integer(s.contribution), matched), matched) + ante;
   const potOdds = toCall > 0 ? Math.round(toCall / winnable * 100) / 100 : 0;
   const state = {
     game: 'No-limit Texas Holdem', gameMode: enumeration(snapshot.gameMode, ['cash-training', 'tournament']),

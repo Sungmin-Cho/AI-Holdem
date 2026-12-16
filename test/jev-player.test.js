@@ -238,6 +238,8 @@ test('425: first-to-act call at 25/50, 4 seats: potOdds 0.40 without an ante, 0.
  assert.equal(withAnte.legal.callAmount,50);assert.equal(withAnte.snapshot.potBefore,125);assert.equal(withAnte.snapshot.anteChips,50);
  const state=projected(withAnte.snapshot,withAnte.legal);
  assert.equal(state.potOdds,0.29);assert.equal(state.potBefore,125);
+ // The same price the policy and the fact cards use for this call.
+ assert.equal(state.potOdds,Math.round(50/winnablePotAfterCall(withAnte.snapshot)*100)/100);
  // The ante is a price input only: the projection keeps its keys and carries no ante field.
  assert.deepEqual(Object.keys(state),Object.keys(projected(plain.snapshot,plain.legal)));
  // A big blind too short to pay any ante (anteChips 0) is the plain hand: 50 / 125 again.
@@ -274,6 +276,10 @@ test('425: a hand without an ante, or with anteChips 0, is projected as before (
  }
  // The actor's matched total (contribution + call) must stay a safe integer, as before.
  assert.throws(()=>projected({...s,publicSeats:[{...s.publicSeats[0],contribution:Number.MAX_SAFE_INTEGER},s.publicSeats[1]]},l),{code:'JEV_INPUT_INVALID'});
+ // Chip counts whose pot is beyond the safe integers (stores from before the table cap) keep their
+ // rounded, actor-first sum: 3B + (2B+1) + 1 + 3B with B = 2**50 priced 0.38 on origin/main.
+ const B=2**50,big={...s,publicSeats:[seat('a',{contribution:3*B,bet:3*B}),seat('b',{contribution:2*B+1,bet:2*B+1}),seat('c',{contribution:1,bet:1}),seat(s.actorId)]};
+ assert.equal(projected(big,{...l,callAmount:3*B}).potOdds,0.38);
  // A contribution that is not a number is refused by the projection, not by a native error.
  for(const [i,contribution] of [{toString:null},50n,'50',undefined].entries())assert.throws(()=>projected({...s,publicSeats:[s.publicSeats[0],{...s.publicSeats[1],contribution}]},l),{code:'JEV_INPUT_INVALID'},`contribution kind ${i}`);
 });
@@ -285,9 +291,5 @@ test('425: an anteChips that is not a chip count is refused, even when nothing i
  }
  // The key being present is what counts: an own property holding undefined is not "no ante".
  assert.throws(()=>projected({...s,anteChips:undefined},l),{code:'JEV_INPUT_INVALID'},'own undefined');
- // Each input and the actor's total are safe integers but the pot they make is not: refused rather
- // than priced from a rounded sum (the engine caps the table's chips, so a real snapshot never gets here).
- const B=2**50,big={...s,publicSeats:[seat('a',{contribution:3*B,bet:3*B}),seat('b',{contribution:2*B+1,bet:2*B+1}),seat('c',{contribution:1,bet:1}),seat(s.actorId)]};
- assert.throws(()=>projected(big,{...l,callAmount:3*B}),{code:'JEV_INPUT_INVALID'},'unsafe pot');
  assert.equal(projected({...s,anteChips:50},l).potOdds,Math.round(50/150*100)/100);
 });

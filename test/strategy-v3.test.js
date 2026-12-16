@@ -341,3 +341,38 @@ test('425: a hand without an ante, or with anteChips 0, decides exactly as befor
     assert.deepEqual(distributionV3({ ...snapshot, anteChips: 0 }, legal, config), distributionV3(snapshot, legal, config));
   }
 });
+
+// Issue 425, three layers: five seats [user, p1, p2, p3, p4], 25/50, ante 50 paid by p3. p4 (first to
+// act, 100 behind) jams for 100, the user raises to 600, p1 (175 behind) calls all-in, and hero p2
+// (small blind) faces 575. Hero total after the call = 600; the layers and who can win each:
+//   0..100    user 100 + p1 100 + p4 100 + hero 100 + p3 50 (+ ante 50) = 450 (+50) -> user, p1, p3, p4
+//   100..175  user 75 + p1 75 + hero 75                                  = 225       -> user, p1, p3
+//   175..600  user 425 + hero 425                                        = 850       -> user, p3
+//   price     575 / (600 + 175 + 50 + 100 + 600 + ante 50) = 575 / 1575 = 0.3651
+// Hero TsTh, Nit (call margin +0.01, so a call needs 0.3751). Layer shares: 0.3010 / 0.3916 / 0.4125.
+//   ante counted once, in the first layer: (500 * 0.3010 + 225 * 0.3916 + 850 * 0.4125) / 1575 = 0.3741 -> fold
+//   ante left out (old code):              (450 * 0.3010 + 225 * 0.3916 + 850 * 0.4125) / 1525 = 0.3765 -> call
+// The ante belongs to the first layer however many layers there are.
+test('425: with three pot layers the ante still counts once, in the first', () => {
+  const play = (ante) => {
+    const game = createGame({ aiCount: 4, button: 0, ...(ante ? { ante } : {}) });
+    [5000, 175, 5000, 5000, 100].forEach((stack, i) => { game.seats[i].stack = stack; });
+    let state = startHand(game, { deck: deckFor(game, { p2: ['Ts', 'Th'] }) }).state;
+    state = applyAction(state, 'p4', 'raise', 100).state;
+    state = applyAction(state, 'user', 'raise', 600).state;
+    state = applyAction(state, 'p1', 'call').state;
+    return snap(state);
+  };
+  const config = personaConfigV3('Nit');
+  const withAnte = play({ format: 'bb', bbPercent: 100 });
+  assert.equal(withAnte.legal.toAct, 'p2');
+  assert.equal(withAnte.legal.callAmount, 575);
+  assert.equal(withAnte.snapshot.anteChips, 50);
+  assert.equal(choice425(distributionV3(withAnte.snapshot, withAnte.legal, config)), 'fold:1');
+  // The same hand without an ante keeps its old decision (a fold at the price 575 / 1525 = 0.3770, a call needs 0.3870, the layers weigh 0.3765;
+  // anteChips 0 is the same hand).
+  const plain = play(null);
+  assert.equal(Object.hasOwn(plain.snapshot, 'anteChips'), false);
+  assert.equal(choice425(distributionV3(plain.snapshot, plain.legal, config)), 'fold:1');
+  assert.equal(choice425(distributionV3({ ...plain.snapshot, anteChips: 0 }, plain.legal, config)), 'fold:1');
+});
