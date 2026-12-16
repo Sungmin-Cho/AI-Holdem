@@ -937,8 +937,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const rootOut = [new Float64Array(size[0]), new Float64Array(size[1])];
   const upperR = external ? (binding ? null : regretPages[0]) : null;
   const upperS = external ? (binding ? null : sumPages[0]) : null;
-  // Everything made so far but the pages. The vectors of the levels come on top, as a traversal reaches them:
-  // estimateKernelBytes (kernel-split.js) counts both.
+  // The scratch arrays made so far: all there is but the pages and the spot this part made for itself. The vectors of the
+  // levels come on top, as a traversal reaches them: estimateKernelBytes (kernel-split.js) counts both.
   const scratchBytes = [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, laneR, laneF, laneCs,
     laneReach, laneOut, laneAmount, ...blocks.filter(Boolean).flatMap(({ slot, folds, shows }) => [slot, folds, shows]), ...rootReach, ...rootOut]
     .reduce((total, { byteLength }) => total + byteLength, 0);

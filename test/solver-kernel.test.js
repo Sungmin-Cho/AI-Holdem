@@ -3,6 +3,7 @@
 // view will use; fail-closed traversals; and the terminal utility it takes (chip EV by default, a general table).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { createSolver } from '../training/solver/cfr.js';
 import { NODE, asCoded, listOf, plainTyped, textOf } from '../training/solver/kernel-base.js';
 import { describeSpot, ownSpot, readSpot } from '../training/solver/kernel-spot.js';
@@ -131,13 +132,30 @@ test('a decision with seven actions is cfr.js bit for bit: more than any preset 
   const [{ childCount }] = prepareKernelSpot(seven).templateSet.templates;
   assert.equal(Math.max(...childCount), 7);
   sideBySide('seven actions', seven, [1, 5, 20]);
+  // On the turn the upper part goes down that decision once more, for the reaches at its exits.
+  const turn = { ...seven, street: 'turn', board: seven.board.slice(0, 4), stack: 40 };
+  const [first] = prepareKernelSpot(turn).templateSet.templates;
+  assert.deepEqual([Math.max(...first.childCount), first.exits > 0], [7, true]);
+  sideBySide('seven actions, turn', turn, [1, 3]);
+});
+
+test('a range of every hand is cfr.js bit for bit: more than a thousand hands behind another', () => {
+  // On a royal flush everybody ties; on the other board a set of kings has more than a thousand hands behind it.
+  const all = Object.fromEntries(HAND_CLASSES.map((name) => [name, 1]));
+  for (const board of [['Ts', 'Js', 'Qs', 'Ks', 'As'], ['Ks', '9d', '4c', '7h', '2s']]) {
+    const description = spec({ street: 'river', board, pot: 10, stack: 30, ranges: [{ 33: 1, KK: 1 }, all], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+    assert.deepEqual(prepareKernelSpot(description).hands.map(({ c1 }) => c1.length), [9, 1081]);
+    sideBySide(`all hands on ${board.join('')}`, description, [1, 4]);
+  }
 });
 
 test('blocks with more nodes than hands are solved the same in the lanes and out of them', () => {
   // What a spare lane reads and writes lies past every node's own cells, however many nodes there are for a hand.
   const sizes = [];
-  for (const tree of [{ bet: [0.5], raise: [], maxRaises: 0 }, { bet: [0.5], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75, 1.5], raise: [0.6], maxRaises: 2 }]) {
-    const description = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: 80, ranges: [{ KK: 1 }, { 77: 1 }], tree });
+  // The last has more than 256 of them.
+  const deep = { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 };
+  for (const tree of [{ bet: [0.5], raise: [], maxRaises: 0 }, { bet: [0.5], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75, 1.5], raise: [0.6], maxRaises: 2 }, deep]) {
+    const description = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: tree === deep ? 500 : 80, ranges: [{ KK: 1 }, { 77: 1 }], tree });
     const kernelSpot = prepareKernelSpot(description);
     const [{ size }] = kernelSpot.templateSet.templates;
     sizes.push(size);
@@ -155,7 +173,7 @@ test('blocks with more nodes than hands are solved the same in the lanes and out
     }
     assert.deepEqual(kernelSpot.hands.map(({ c1 }) => c1.length), [3, 3]);
   }
-  assert.ok(sizes[0] > 3 && sizes.every((size, k) => k === 0 || size > sizes[k - 1]), `nodes ${sizes}`);
+  assert.ok(sizes[0] > 3 && sizes.at(-1) > 512 && sizes.every((size, k) => k === 0 || size > sizes[k - 1]), `nodes ${sizes}`);
 });
 
 // River blocks after a check, by how many showdowns they have: every number from two to eight.
