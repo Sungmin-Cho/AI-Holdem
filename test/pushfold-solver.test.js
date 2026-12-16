@@ -318,3 +318,31 @@ test('a profile that does not fit the game is refused', () => {
   refuses({ '0:': [1, 1, Number.NaN], '1:1': [0, 0, 0] }, 'NaN');
   refuses(undefined, 'no profile');
 });
+
+test('regrets that fall below zero and come back are discounted by one half on both actions (eight classes, three seats)', () => {
+  const cases = [
+    [spec(), toySource(2, 8), [10, 40]],
+    [spec({ players: 3, stacks: [800, 1200, 500], ante: 20 }), toySource(3, 5, { noise: 0.4 }), [10, 120]],
+  ];
+  for (const [gameSpec, source, horizons] of cases) {
+    for (const n of horizons) {
+      const solver = createSolver({ ...gameSpec, maxIterations: 3000, gainTarget: 1e-12 }, source);
+      solver.step(n);
+      const expected = referenceDcfr(gameSpec, source, n);
+      for (const node of solver.result().nodes) {
+        node.act.forEach((p, c) => close(p, expected[node.key][c], `${gameSpec.players} seats after ${n}, node ${node.key} class ${c}`, 1e-9));
+      }
+    }
+  }
+});
+
+test('a source with a fractional class count, or with no rank vectors, is refused', () => {
+  const good = toySource(2, 3);
+  for (const bad of [{ classes: 2.5 }, { classes: 0 }, { rankVectors: [] }]) {
+    assert.throws(
+      () => createSolver(spec(), { ...good, ...bad }),
+      (e) => e instanceof PushFoldError && e.code === 'PF_SPEC_INVALID',
+      JSON.stringify(bad),
+    );
+  }
+});
