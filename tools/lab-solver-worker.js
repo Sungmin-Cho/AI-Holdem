@@ -25,28 +25,26 @@ function coded(code, message) {
 }
 
 /**
- * Everything one solve is made of. prepareSpot alone decides which spots are taken; a kernel that refuses one of them,
+ * Everything one solve is made of. prepareSpot alone decides which spots are taken: a kernel that refuses one of them,
  * or a tree it cannot write into, is a defect (SOLVER_INTERNAL), found before anything is solved.
- *   kernel     the solver that iterates ({ iteration, iterate() }); the only writer of the tree's arrays
- *   view       cfr.js's query methods over the same arrays, without its iterate()
- *   solution   the answers (solution.js), read through the view
- *   kernelSpot the kernel's own description of the spot (tests)
+ *   kernel   the solver that iterates, and the only writer of the tree's arrays
+ *   view     cfr.js's query methods over the same arrays, without its iterate()
+ *   solution the answers (solution.js), read through the view
  * `solverOver` makes the cfr.js solver (tests hand out a tampered tree here).
  */
 export function createLabSolve(spec, { solverOver = createSolver } = {}) {
   const { tree, hands, board, bytes } = prepareSpot(spec);
   const { size, averageStrategy, valuesAt, compatibleExact, exploitability } = solverOver({ tree, board, hands });
-  const view = Object.freeze({ size, averageStrategy, valuesAt, compatibleExact, exploitability });
+  const view = { size, averageStrategy, valuesAt, compatibleExact, exploitability };
   let kernel;
-  let kernelSpot;
   try {
-    kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
+    const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
     // From here the nodes' arrays cannot be replaced: what the view reads is what the kernel writes.
     kernel = createLocalSolver({ spot: kernelSpot, binding: bindStorage(kernelSpot, tree) }).solver;
   } catch {
     throw coded('SOLVER_INTERNAL', 'the kernel does not take the spot');
   }
-  return { tree, bytes, view, kernel, kernelSpot, solution: createSolution({ spec, tree, solver: view, hands }) };
+  return { tree, bytes, view, kernel, solution: createSolution({ spec, tree, solver: view, hands }) };
 }
 
 /**
@@ -54,7 +52,7 @@ export function createLabSolve(spec, { solverOver = createSolver } = {}) {
  * injected so it can be driven without a thread.
  *   post(message)   sends an event or a reply to the service
  *   pause()         resolves once queued messages have been handled
- *   makeSolve(spec) what createLabSolve returns
+ *   makeSolve(spec) makes the solve, as createLabSolve does
  */
 export function createLabWorker({ post, now = Date.now, pause = () => new Promise((resolve) => setImmediate(resolve)), makeSolve = createLabSolve }) {
   let job = null;

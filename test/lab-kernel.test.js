@@ -236,8 +236,10 @@ test('a tree the kernel cannot write into is refused at the start, before there 
     'arrays of two decisions of other lengths exchanged': (tree) => { const [a, b] = [tree.decisions[longer], tree.decisions[shorter]]; [a.sum, b.sum] = [b.sum, a.sum]; },
     'one array for two decisions': (tree) => { tree.decisions[shorter].regret = tree.decisions[shorter].sum; },
     'another order of the nodes': (tree) => { tree.root.children.reverse(); },
-    'a node that is frozen before it has its arrays fixed': (tree) => { const node = tree.decisions[1]; accessor(node, 'regret'); },
+    'a regret behind an accessor': (tree) => { accessor(tree.decisions[1], 'regret'); },
     'a strategy sum behind an accessor': (tree) => { accessor(tree.decisions.at(-1), 'sum'); },
+    // Whatever the kernel says it is, the lab's client is not told that its spot was at fault.
+    'an array that cannot be read': (tree) => { Object.defineProperty(tree.decisions[0], 'sum', { get() { throw Object.assign(new Error('injected'), { code: 'SOLVER_TOO_LARGE' }); } }); },
   };
   for (const [label, change] of Object.entries(cases)) {
     const lab = drive({ makeSolve: tampered(change) });
