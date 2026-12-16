@@ -105,7 +105,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 - `--resume`은 어떤 경로로도 `init`을 호출하면 안 된다.
 - 종료 phase 체크포인트는 역행하면 안 된다: `playing → finalizing → review_generated → review_published → done`. `review_generated` 이후 재개는 선택된 session의 `review.md`를 다시 만들지 않고, 먼저 기록해 둔 sha256으로 그 산출물을 재사용해야 한다.
 - 서버는 세션 디렉터리의 `players.json`·`.coach-authority.json`·`state.json`·`hands/hand-*.json`을 **읽기 전용**으로만 참조하며(보안 술어와 완료 핸드의 복기 재계산) 어느 것도 쓰지 않는다 — 게시자의 주장(`view`·machine item의 `handNo`·복기 트리거)은 exploit 게이트·deny 목록·복기 내용의 입력이 될 수 없다; 트리거의 `handNo`는 선택자다.
-- **핸드 진행 중** 상대 홀카드·결정 사유·정책 필드는 플레이어 채널로 나가지 않는다. 관전자 예외: `spectatorView`는 진행 중 전 좌석의 홀카드를 싣는다(`test/spectator-projection.test.js`). 결정 사유·비공개 정책 필드는 이 예외에 포함되지 않는다.
+- **핸드 진행 중** 상대 홀카드·결정 사유·정책 필드는 플레이어 채널로 나가지 않는다. 관전자 예외: `spectatorView`는 게임 config `spectatorCards`가 없거나 정확히 `all`일 때만 진행 중 전 좌석의 홀카드를 싣고, 그 밖의 값(방을 열 때 호스트가 고른 `public`)이면 하나도 싣지 않는다(`test/spectator-projection.test.js`). 결정 사유·비공개 정책 필드는 이 예외에 포함되지 않는다.
 - **상대 LLM 플레이어는 사용자 정보를 더 얻지 않는다.** `open`은 AI 좌석만 넓히고, 사용자가 진 쇼다운 패·폴드 카드·사유·메모는 상대 프롬프트에 들어가지 않는다.
 - **아키타입·정책 정체는 종합 리뷰까지 비공개.** 복기 투영은 `policyId`·`policyVersion`·`sampledProbability`·`reasonCode`를 싣지 않는다.
 - **핸드 종료 후** 공개 범위와 내용은 서버가 저장된 `state.json`·`hands/`에서 재계산한다 — 게시자는 트리거일 뿐이다.
@@ -114,7 +114,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 - 오래된 `gameEpoch`/`activeOwnerSessionId`의 코치 콜백이 새 게임의 상태를 오염시키면 안 된다.
 - decision snapshot은 `engine/` 소유이며, redacted 핸드·코치 입력은 viewer 자신의 스냅샷만 남기고 `decisions[].priorActions`를 최상위 액션과 같은 허용 키로 다시 걸러 상대 홀카드·비공개 정책 필드가 새면 안 된다.
 - **참가자 채널은 자기 좌석 view·공개 이벤트·나레이션·턴 마감만 싣는다.** 코치·학습·힌트·복기·종합 리뷰·study 링크는 호스트 채널(`'user'`) 전용이다.
-- **인간 좌석의 홀카드는 쇼다운 공개분 외에 진행 중·종료 후 다른 플레이어 채널로 나가지 않는다.** 관전자 `spectatorView`에는 위 예외가 적용된다. `showdownPolicy=open`·`replayReveal=all`은 AI 좌석에만 적용된다. 공개 채널은 닫힌 스키마와 엔진 결합으로, 호스트 텍스트는 그 핸드의 참가자 숨은 홀 집합으로 relay가 검사한다.
+- **인간 좌석의 홀카드는 쇼다운 공개분 외에 진행 중·종료 후 다른 플레이어 채널로 나가지 않는다.** 관전자 `spectatorView`에는 위 예외가 적용된다(`spectatorCards=public` 게임은 탈락한 참가자·탈락한 호스트·게임 시작 뒤 들어온 관전자 모두 살아 있는 플레이어가 볼 수 있는 공개분만 받는다. 키가 없으면 `all`이고 `all`은 키를 쓰지 않는다. 호스트 기기의 게임 파일 접근은 범위 밖). `showdownPolicy=open`·`replayReveal=all`은 AI 좌석에만 적용된다. 공개 채널은 닫힌 스키마와 엔진 결합으로, 호스트 텍스트는 그 핸드의 참가자 숨은 홀 집합으로 relay가 검사한다.
 - **relay는 loopback 전용이다.** 외부에 열리는 것은 앱 서버의 공개 리스너뿐이고, 그 리스너는 참가 라우트만 안다.
 - **좌석 집합은 시작 명령 접수 시점에 룸에서 고정된다.** 게임 중 좌석은 추가·삭제·교체되지 않는다. 참가자가 있는 게임은 새 게임마다 누가 어느 좌석에 앉는지(좌석 순서)를 무작위로 뽑고, 혼자 하는 게임은 호스트 먼저 순서를 유지한다.
 - **relay의 접수·전달·ACK는 좌석이 아니라 게시된 유일한 `legal`이 가리키는 결정 하나에 결합된다.**
