@@ -235,7 +235,7 @@ export const describeSpot = (normalized, rootState) => JSON.stringify({ ...norma
  */
 export function readSpot(description, maxTemplateNodes = Infinity) {
   let fields = null;
-  if (typeof description === 'string') try { fields = JSON.parse(description); } catch { /* not a description */ }
+  try { fields = JSON.parse(description); } catch { /* not a description */ } // (what only converts to one is refused below)
   if (!isObject(fields)) throw coded('SOLVER_SPEC_INVALID', 'a spot without its description');
   const { rootState, ...rest } = fields;
   const normalized = normalizeSpotFields(rest, STREETS);

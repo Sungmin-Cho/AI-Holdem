@@ -269,6 +269,14 @@ test('shared storage is refused, before anything is solved, unless every array i
   }
   assert.doesNotThrow(() => assertBinding(bindStorage(pair[0], boundTree)));
   assert.doesNotThrow(() => assertBinding(first));
+  // A spot that is one game the first time it is read (its layout comes last) and another one from then on: the tree is
+  // compared with the game it is bound to.
+  let now = 0;
+  const shifting = new Proxy({}, { get: (_, key) => { const own = pair[now][key]; if (key === 'layout') now = 1; return own; } });
+  const steady = solvedTree();
+  bindStorage(shifting, steady);
+  assert.equal(now, 1);
+  assert.deepEqual([codeOf(() => bindStorage(pair[1], steady)), codeOf(() => bindStorage(pair[0], steady))], ['SOLVER_INTERNAL', null]);
   // What the spot it was bound with turns into later does not move it to another game.
   const turned = { ...pair[0] };
   const kept = sealBinding(turned, bindTree(turned, boundTree));
@@ -776,7 +784,7 @@ test('child values out of any traversal range break the split solve before the u
     const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
     const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
     const solver = createSplitSolver({ spot: kernelSpot, plan, upper, utility, transport: { sync: true, eval: (step) => change(inner.eval(step)) } });
-    assert.equal(codeOf(() => solver.iterate()), 'SOLVER_INTERNAL', change.name);
+    assert.throws(() => solver.iterate(), { code: 'SOLVER_INTERNAL', message: 'child vectors' }, change.name);
     assert.equal(solver.iteration, 0);
   }
   // The range is what a traversal can give at most, twice: that value is taken, the next one above it is not.
@@ -896,11 +904,16 @@ test('a solve takes the board, the hands and the stakes of its spot once and che
   const utility = chipUtility(spot);
   const plan = planSplit(spot);
   const upper = createPart({ spot, utility, role: 'upper' });
+  const tree = treeFor(spot, description);
+  createSolver({ tree, board: spot.board, hands: spot.hands });
+  const nodes = bindTree(spot, tree);
   const entries = {
     part: (given) => createPart({ spot: given, utility, role: 'upper' }),
     split: (given) => createSplitSolver({ spot: given, plan, upper, transport: { sync: true }, utility }),
     local: (given) => createLocalSolver({ spot: given }),
     estimate: (given) => estimateKernelBytes(given),
+    bind: (given) => bindTree(given, tree),
+    seal: (given) => sealBinding(given, nodes),
   };
   for (const [name, take] of Object.entries(entries)) assert.doesNotThrow(() => take(spot), name);
   // Hands that are good ones, of another spot on the same board: the storage is laid out for other counts.
@@ -1167,6 +1180,7 @@ test('what a local solve shows of itself is a copy: writing into it changes no s
   };
   const want = run(() => {});
   assert.deepEqual(run(({ plan }) => { plan.entryAt.fill(0); plan.cards.fill(0); plan.entries[0].length = 0; plan.slots = 0; plan.pageCells.slot.fill(0); }), want);
+  assert.deepEqual(run(({ plan }) => ruin(plan)), want);
 });
 
 test('a river solve asks its transport nothing, and a best response below the strategy it answers is refused', () => {

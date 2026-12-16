@@ -19,7 +19,7 @@ import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf } from '../t
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createPart } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
-import { checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
+import { chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
 
 const WORKER_URL = new URL('./solver-worker-thread.js', import.meta.url);
@@ -121,7 +121,7 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, maxBytes = I
   let estimate;
   try {
     spot = ownSpot(kernelSpot);
-    internal = checkUtility(spot, utility === null ? chipUtility(spot) : generalUtility(spot, utility));
+    internal = utility === null ? chipUtility(spot) : generalUtility(spot, utility);
     plan = planSplit(spot, { threads });
     estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
   } catch (error) { throw asCoded(error); }

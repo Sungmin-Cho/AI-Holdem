@@ -1267,7 +1267,9 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
   assert.ok(sizes.some((nodes) => nodes < 192) && sizes.some((nodes) => nodes > 192), `nodes ${sizes}`);
 });
 
-for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['turn, all in', ALL_IN], ['river', presetSpec('river', 'light')]]) test(`the estimate counts each holder storage and strength tables exactly, overlapping runouts included: ${street}`, () => {
+// (All in on the flop: the turn below it has one way on, to the river.)
+const FLOP_ALL_IN = { ...ALL_IN, street: 'flop', board: ALL_IN.board.slice(0, 3) };
+for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['flop, all in', FLOP_ALL_IN], ['turn, all in', ALL_IN], ['river', presetSpec('river', 'light')]]) test(`the estimate counts each holder storage and strength tables exactly, overlapping runouts included: ${street}`, () => {
   const kernelSpot = prepareKernelSpot(description);
   const utility = chipUtility(kernelSpot);
   const n = [kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length];
