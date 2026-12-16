@@ -17,7 +17,8 @@ export class PushFoldError extends Error {
 const invalid = (message) => new PushFoldError('PF_SPEC_INVALID', message);
 export const MAX_STACK_SUM = 2 ** 40;
 // Push/fold is a short-stack game, and a bound on stack depth also bounds the floating-point cancellation in a
-// gain: with every stack at most 1000 big blinds, a chip amount is below 2^11 BB, so a rounding error is below 1e-12 BB.
+// gain: with every starting stack at most 1000 big blinds, one chip amount is below 2^11 BB, so one rounding error is
+// below 1e-12 BB. A gain adds up many such terms (one per cell), so it is exact to about 1e-10 BB, not 1e-12.
 export const MAX_STACK_BB = 1000;
 export const DEFAULT_MAX_ITERATIONS = 3000;
 export const DEFAULT_GAIN_TARGET = 0.009;
@@ -117,6 +118,9 @@ export function settle(game, bits, ranks) {
     if (eligible.length > 1) {
       if ((!Array.isArray(ranks) && !ArrayBuffer.isView(ranks)) || ranks.length !== n) {
         throw new TypeError(`a showdown needs ${n} ranks`);
+      }
+      for (let s = 0; s < n; s += 1) { // by index: a hole in a sparse array is not a rank
+        if (typeof ranks[s] !== 'number' || Number.isNaN(ranks[s])) throw new TypeError(`rank ${s} is not a number`);
       }
       const best = Math.min(...eligible.map((s) => ranks[s]));
       winners = eligible.filter((s) => ranks[s] === best);

@@ -388,7 +388,14 @@ test('a result belongs to the caller: changing it changes neither the solver nor
 test('a source with a rank vector of the wrong size, or outcomes that are not a distribution, is refused', () => {
   const good = toySource(2, 3);
   const one = () => [1];
+  const sparse = new Array(2); // a hole: `every` skips it, so it used to pass
+  sparse[0] = 0;
   const bad = [
+    { rankVectors: [sparse], outcomes: one },
+    { rankVectors: [['0', '1']], outcomes: one },
+    { outcomes: () => ['1.000000', '0', '0'] },
+    { outcomes: () => [true, false, false] },
+    { outcomes: () => [1, null, 0] },
     { rankVectors: [[0, 1, 2]], outcomes: one },
     { rankVectors: [[0, -1]], outcomes: one },
     { rankVectors: [[0.5, 1]], outcomes: one },

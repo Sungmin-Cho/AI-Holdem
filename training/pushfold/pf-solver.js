@@ -17,8 +17,9 @@ function checkSource(spec, source) {
   if (typeof source.weight !== 'function' || typeof source.outcomes !== 'function') throw refuse('the source needs weight and outcomes');
   if (!Array.isArray(source.rankVectors) || source.rankVectors.length === 0) throw refuse('the source needs rank vectors');
   for (const vector of source.rankVectors) {
-    if (!Array.isArray(vector) || vector.length !== spec.players || !vector.every((r) => Number.isInteger(r) && r >= 0)) {
-      throw refuse(`every rank vector needs ${spec.players} whole-number ranks`);
+    if (!Array.isArray(vector) || vector.length !== spec.players) throw refuse(`every rank vector needs ${spec.players} whole-number ranks`);
+    for (let seat = 0; seat < spec.players; seat += 1) { // by index: `every` skips the holes of a sparse array
+      if (!Number.isInteger(vector[seat]) || vector[seat] < 0) throw refuse(`every rank vector needs ${spec.players} whole-number ranks`);
     }
   }
 }
@@ -89,7 +90,7 @@ function prepare(rawSpec, source) {
     if (!probs || probs.length !== O) throw refuse(`outcomes of ${tuple} must list ${O} probabilities`);
     let mass = 0;
     for (let o = 0; o < O; o += 1) {
-      if (!(probs[o] >= 0)) throw refuse(`outcome ${o} of ${tuple} is ${probs[o]}`);
+      if (typeof probs[o] !== 'number' || !(probs[o] >= 0)) throw refuse(`outcome ${o} of ${tuple} is ${probs[o]}`);
       mass += probs[o];
     }
     if (!(Math.abs(mass - 1) <= 1e-6)) throw refuse(`the outcomes of ${tuple} add up to ${mass}, not 1`);

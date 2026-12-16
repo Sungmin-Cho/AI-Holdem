@@ -10,11 +10,17 @@ import { WEAK_ORDERINGS } from './allin-format.js';
 const PAIR_RANKS = Object.freeze([[0, 1], [0, 0], [1, 0]].map(Object.freeze));
 const CLASSES = HAND_CLASSES.length;
 
+// The cache key packs the classes into one number, so an out-of-range class would alias a valid cell: refuse it first.
+const checkClass = (c) => {
+  if (!Number.isInteger(c) || c < 0 || c >= CLASSES) throw new RangeError(`class ${c} is not a hand class (0..${CLASSES - 1})`);
+};
+
 /** Two seats from the exact table: outcomes are [first wins, tie, second wins]. */
 export function pairSource(table) {
   let key = -1;
   let cell = null;
   const read = (a, b) => {
+    checkClass(a); checkClass(b);
     if (key !== a * CLASSES + b) { cell = table.lookup(a, b); key = a * CLASSES + b; }
     return cell;
   };
@@ -38,6 +44,7 @@ export function tripleSource(table) {
   let key = -1;
   let cell = null;
   const read = (a, b, c) => {
+    checkClass(a); checkClass(b); checkClass(c);
     if (key !== (a * CLASSES + b) * CLASSES + c) { cell = table.lookup(a, b, c); key = (a * CLASSES + b) * CLASSES + c; }
     return cell;
   };

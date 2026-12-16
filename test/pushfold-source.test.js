@@ -98,6 +98,24 @@ test('what the sources hand out is theirs: changing it changes nothing later, an
   assert.equal(pair.weight(cls('KK'), cls('AA')), disjointPairCount(cls('KK'), cls('AA')));
 });
 
+test('a class that does not exist is refused, whatever the table read before', () => {
+  // Out-of-range indices used to share the cache key of a valid pair: weight(0, 169) answered like weight(1, 0).
+  const pair = pairSource(table2);
+  const bad = [[0, 169], [-1, 0], [0, -1], [169, 0], [0.5, 0], [0, Number.NaN], [0, '1'], [0, undefined]];
+  for (const [a, b] of bad) {
+    assert.equal(pair.weight(1, 0), disjointPairCount(1, 0), 'warm the cache with a valid pair');
+    assert.throws(() => pair.weight(a, b), RangeError, `weight(${a}, ${b})`);
+    assert.equal(pair.weight(1, 0), disjointPairCount(1, 0));
+    assert.throws(() => pair.outcomes(a, b), RangeError, `outcomes(${a}, ${b})`);
+  }
+  const table = { lookup: () => ({ possible: 1, combos: 1, samples: 1, prob: new Array(13).fill(1 / 13), equity: [1 / 3, 1 / 3, 1 / 3], se: 0 }) };
+  const triple = tripleSource(table);
+  for (const args of [[0, 0, 169], [0, 169, 0], [-1, 0, 0], [0, 0, 1.5], [0, 0, '2']]) {
+    assert.equal(triple.weight(0, 0, 1), triple.weight(0, 0, 1));
+    assert.throws(() => triple.weight(...args), RangeError, `weight(${args})`);
+  }
+});
+
 test('a cell with no deal gives no outcomes', () => {
   const empty = { lookup: () => ({ combos: 0, total: 0, win: 0, tie: 0, lose: 0 }) };
   assert.throws(() => pairSource(empty).outcomes(0, 0), RangeError);

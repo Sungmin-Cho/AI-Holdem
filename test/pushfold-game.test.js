@@ -172,4 +172,11 @@ test('a showdown needs one rank per seat', () => {
   assert.throws(() => settle(game, 0b11, [0]), TypeError);
   assert.throws(() => settle(game, 0b11, [0, 1, 2]), TypeError);
   assert.deepEqual(Array.from(settle(game, 0b11, [0, 1])), [1000, -1000]);
+  // A hole or a non-number is not a rank: it must not decide who wins (a hole used to pay -1000 to both seats).
+  const sparse = new Array(2);
+  sparse[0] = 0;
+  assert.throws(() => settle(game, 0b11, sparse), TypeError, 'a rank missing at one seat');
+  assert.throws(() => settle(game, 0b11, ['0', '1']), TypeError, 'text ranks');
+  assert.throws(() => settle(game, 0b11, [0, Number.NaN]), TypeError, 'a NaN rank');
+  assert.deepEqual(Array.from(settle(game, 0b11, new Uint8Array([1, 0]))), [-1000, 1000], 'a typed array is fine');
 });
