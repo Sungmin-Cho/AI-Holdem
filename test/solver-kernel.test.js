@@ -12,7 +12,7 @@ import { BASE_BYTES, createLocalSolver, createSplitSolver, estimateKernelBytes, 
 import { UTILITY_LIMIT, checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
 import { CHIP, enumerateValues, kernelBytes, presetSpec, referenceBytes, referenceFor, spec, strategyDifference, strategyFromPages,
-  treeFor, utilityOfNode, utilityTable, beforeCalls, copyOf, FILL, ruin } from './helpers/solver-kernel-fixtures.mjs';
+  treeFor, utilityOfNode, utilityTable, beforeCalls, copyOf, deafen, FILL, ruin } from './helpers/solver-kernel-fixtures.mjs';
 
 // A list of these adds up as text; as a number each is 1.
 const digits70 = `${'0'.repeat(70)}1`;
@@ -1904,10 +1904,12 @@ test('threads 0: what is asked for while an operation runs is refused, and an ab
   assert.ok(kernelBytes(solver.peekStorage()).regrets.equals(kernelBytes(plain.peekStorage()).regrets), 'what was refused changed nothing');
   assert.ok(Object.is(await solver.exploitability(), await plain.exploitability()));
   // An abort or a close() there: the operation is refused, its iteration not counted, the storage closed.
-  for (const way of ['abort', 'close']) {
+  // Also an abort the solve is not told of: its listener was taken off the signal.
+  for (const way of ['abort', 'untold', 'close']) {
     for (const operation of ['iterate', 'exploitability']) {
       const controller = new AbortController();
       const ended = await createWorkerSolver({ kernelSpot, threads: 0, signal: controller.signal });
+      if (way === 'untold') assert.equal(deafen(controller.signal), 1);
       await assert.rejects(during(ended, operation, (busy) => { if (way === 'close') void busy.close(); else controller.abort(); }), { code: 'SOLVER_CLOSED' }, `${way}: ${operation}`);
       assert.deepEqual([ended.iteration, ended.state], [0, 'closed']);
       assert.equal(codeOf(() => ended.peekStorage()), 'SOLVER_CLOSED');
@@ -2005,6 +2007,13 @@ test('plainTyped reads an ordinary typed array through its interface and its slo
   assert.equal(plainTyped(null, 'Float64Array'), null);
   // A property that is no member of the interface changes nothing about it.
   assert.equal(plainTyped(Object.assign(new Float64Array(3), { note: 1 }), 'Float64Array').length, 3);
+  // An array whose memory went elsewhere, one of no cells too: it is no empty array.
+  for (const length of [3, 0]) {
+    const gone = new Float64Array(length);
+    structuredClone(gone.buffer, { transfer: [gone.buffer] });
+    assert.equal(plainTyped(gone, 'Float64Array'), null);
+  }
+  assert.equal(plainTyped(new Float64Array(0), 'Float64Array').length, 0);
   // A buffer whose length can still change, or that other threads can hold.
   for (const buffer of [new ArrayBuffer(24, { maxByteLength: 48 }), new ArrayBuffer(24, { maxByteLength: 24 }), new SharedArrayBuffer(24)]) {
     for (const array of [new Float64Array(buffer), new Float64Array(buffer, 0, 3)]) assert.equal(plainTyped(array, 'Float64Array'), null);

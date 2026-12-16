@@ -14,7 +14,7 @@ import { chipUtility } from '../training/solver/kernel-utility.js';
 import { WORKER_LIMITS, createWorkerSolver, defaultCreateWorker, workerOptions } from '../tools/solver-workers.js';
 import { createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
-import { CHIP, FILL, beforeCalls, copyOf, kernelBytes, presetSpec, referenceBytes, referenceFor, ruin, spec, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
+import { CHIP, FILL, beforeCalls, copyOf, deafen, kernelBytes, presetSpec, referenceBytes, referenceFor, ruin, spec, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
 
 const FLOP = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 5,
   ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
@@ -799,14 +799,14 @@ test('a solve whose signal is aborted does nothing more, whether or not its own 
       assert.ok(later.every((type) => type === 'close'), `nothing was asked of a worker: ${later}`);
       assert.deepEqual(await solver.close(), { confirmed: true });
     }
-    // A signal whose listeners never hear of it (its own addEventListener does nothing): the signal's state decides,
-    // when an operation starts and again when its result is taken.
+    // A solve whose listener is gone (somebody took every listener off the signal): the signal's state decides, when an
+    // operation starts and again when its result is taken.
     for (const operation of OPERATIONS) {
       for (const when of threads === 0 ? ['before'] : ['before', 'during']) {
         const controller = new AbortController();
-        controller.signal.addEventListener = () => {};
         const fakes = fakeWorkers({ tamper: ({ message }) => { if (when === 'during' && ['done', 'value', 'outs', 'pages'].includes(message.type)) controller.abort(); return message; } });
         const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
+        assert.equal(deafen(controller.signal), 1);
         if (when === 'before') controller.abort();
         await assert.rejects(solver[operation](), { code: 'SOLVER_CLOSED' }, `threads ${threads}: ${operation}, aborted ${when}`);
         assert.deepEqual([solver.iteration, solver.state], [0, 'closed']);
@@ -817,8 +817,7 @@ test('a solve whose signal is aborted does nothing more, whether or not its own 
     if (threads === 0) continue;
     // The same while the workers start.
     const controller = new AbortController();
-    controller.signal.addEventListener = () => {};
-    const fakes = fakeWorkers({ tamper: ({ message }) => { controller.abort(); return message; } });
+    const fakes = fakeWorkers({ tamper: ({ message }) => { deafen(controller.signal); controller.abort(); return message; } });
     await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST }), { code: 'SOLVER_CLOSED' });
     assert.ok(fakes.created.length === threads && fakes.created.every((worker) => worker.exited));
     // A cancelled solve whose workers were not seen to end: a refused operation does not try to end them again.

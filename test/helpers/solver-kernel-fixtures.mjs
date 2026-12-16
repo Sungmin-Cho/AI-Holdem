@@ -1,6 +1,7 @@
 // Fixtures and slow independent calculations for the solver kernel's tests (training/solver/kernel*.js): the lab's
 // preset spots, the cfr.js reference of a kernel spot, storage flattened by kernel ordinal, and a hand-by-hand
 // enumeration of best-response and average-strategy values for any utility table (no vectors, no card-sum shortcut).
+import { getEventListeners } from 'node:events';
 import { cardInt, scoreCards } from '../../shared/poker-eval.js';
 import { parsePreflopKeyV3 } from '../../shared/preflop-key.js';
 import { chartForKey } from '../../training/ranges/charts-v3.js';
@@ -290,6 +291,14 @@ export function ruin(value) {
   for (const key of Object.keys(value)) ruin(value[key]);
   if (Array.isArray(value)) value.length = 0;
   else for (const key of Object.keys(value)) delete value[key];
+}
+
+/** Takes every abort listener off a signal, so that nobody is told of an abort any more; returns how many there were. */
+export function deafen(signal) {
+  const listeners = getEventListeners(signal, 'abort');
+  for (const listener of listeners) signal.removeEventListener('abort', listener);
+  if (getEventListeners(signal, 'abort').length) throw new Error('a listener stayed');
+  return listeners.length;
 }
 
 export { cardInt };
