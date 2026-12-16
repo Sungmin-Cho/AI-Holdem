@@ -1,6 +1,6 @@
 // The solver lab's worker on the solver kernel (tools/lab-solver-worker.js): the kernel iterates on the arrays a cfr.js
 // solver reads, and every answer is, to the byte, the answer of the loop that iterated cfr.js itself.
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -16,10 +16,6 @@ import { SPOT_LIMITS, normalizeSpec, prepareSpot } from '../training/solver/spot
 import { cardStr } from '../shared/poker-eval.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { FILL, RIVER, TURN, beforeCalls, presetSpec, spec as spotOf } from './helpers/solver-kernel-fixtures.mjs';
-
-// The service keeps nothing in the event loop (its worker and timers are unref'd): the test process holds it itself.
-const holdLoop = setInterval(() => {}, 1000);
-after(() => clearInterval(holdLoop));
 
 const preset = (street, tree) => normalizeSpec(presetSpec(street, tree));
 const SMALL = { AA: 1, KK: 0.5, QJs: 1, T9s: 0.75, '87s': 1, A5s: 0.25 };
@@ -96,8 +92,10 @@ function answers(lab, spec, tree, hands, revision) {
 const SPOTS = [
   ['river light', preset('river', 'light')],
   ['river standard', preset('river', 'standard')],
+  ['river big', preset('river', 'big')],
   ['turn light', preset('turn', 'light')],
   ['turn standard', preset('turn', 'standard'), [1, 3]],
+  ['turn big', preset('turn', 'big'), [1]],
   ['edited ranges, river', small({})],
   ['edited ranges, turn', small({ street: 'turn', board: TURN })],
 ];
@@ -107,7 +105,7 @@ for (const [label, spec, targets = [1, 20, 41]] of SPOTS) {
     const now = await solvedTo(spec, 1);
     const before = await solvedTo(spec, 1, { makeSolve: cfrSolve });
     assert.deepEqual(now.reply, before.reply);
-    let kinds = 0;
+    let kinds = null;
     for (const target of targets) {
       if (target > 1) {
         for (const { lab } of [now, before]) lab.ask('more', { target, deadlineMs: 1e9 });
@@ -116,9 +114,9 @@ for (const [label, spec, targets = [1, 20, 41]] of SPOTS) {
       const got = answers(now.lab, spec, tree, hands, target);
       const want = answers(before.lab, spec, tree, hands, target);
       assert.deepEqual(got, want, `the answers at ${target}`);
-      kinds = new Set(got.map((text) => { const [type, , reply] = JSON.parse(text); return `${type} ${reply.ok}`; })).size;
+      kinds = new Set(got.map((text) => { const [type, , reply] = JSON.parse(text); return `${type} ${reply.ok}`; }));
     }
-    assert.ok(kinds >= 3, 'nodes, grades and questions were answered');
+    for (const type of ['node', 'grade', 'deal']) assert.ok(kinds.has(`${type} true`), `${type} was answered`);
   });
 }
 
@@ -151,11 +149,32 @@ test('start and more advance the bound kernel: it makes every iteration reported
   assert.ok(held.some(([regret]) => regret.some((x) => x !== 0)), 'the kernel wrote into them');
 });
 
+test('a running solve names the iteration it has finished, and the one its gap was measured at', async () => {
+  // The clock goes on 405 ms each time it is read, so every iteration ends in a progress event.
+  const spec = small({});
+  let time = 0;
+  const lab = drive({ now: () => (time += 405) });
+  lab.ask('start', { spec, target: 22, goal: 0, deadlineMs: 1e9 });
+  const done = await lab.settled();
+  const named = ({ status }) => [status.iteration, status.revision, status.measuredAt, status.running];
+  const progress = lab.events.filter(({ event }) => event === 'progress').map(named);
+  assert.deepEqual(progress.slice(-5), [[18, 18, null, true], [19, 19, null, true], [20, 20, 20, true], [21, 21, 20, true], [22, 22, 22, true]]);
+  assert.deepEqual(named(done), [22, 22, 22, false]);
+});
+
 test('the worker uses the kernel unless told otherwise', async () => {
-  // The kernel leaves the tree's arrays fixed; the loop before did not. Seen from outside: what createLabSolve made.
-  const made = createLabSolve(small({}));
-  const { regret, sum } = Object.getOwnPropertyDescriptors(made.tree.decisions[0]);
-  assert.deepEqual([regret.writable, regret.configurable, sum.writable, sum.configurable], [false, false, false, false]);
+  // Seen from outside: the kernel keeps the strength table of a river in one buffer, cfr.js in arrays of their own.
+  const spec = small({});
+  const made = async (options) => {
+    let lab = null;
+    const making = await allocatedBy(async () => {
+      ({ lab } = await solvedTo(spec, 2, options));
+      lab.ask('more', { target: 4, deadlineMs: 1e9 });
+      assert.equal((await lab.settled()).status.iteration, 4);
+    });
+    return making.ArrayBuffer.length;
+  };
+  assert.deepEqual([await made({}), await made({ makeSolve: cfrSolve })], [1, 0]);
 });
 
 const codeOf = (run) => { try { run(); return null; } catch (error) { return error.code ?? String(error); } };
@@ -206,6 +225,7 @@ test('spots at the edges: the same refusal, or the same answers', async () => {
   const edges = {
     'a replayed line with an observed raise': { line: [check(0), bet(1, 5)], observed: { player: 0, kind: 'raise', to: 13 } },
     'an observed bet of another size than the tree has': { line: [check(0)], observed: bet(1, 7.25) },
+    'a first bet of another size than the tree has, nothing played before': { line: [], observed: bet(0, 3.75) },
     'a turn all-in that can be called': { street: 'turn', board: TURN, pot: 40, stack: 10 },
     'the smallest pot': { pot: SPOT_LIMITS.minPotBb },
     'the largest pot': { pot: SPOT_LIMITS.maxPotBb, stack: SPOT_LIMITS.maxStackBb },
@@ -230,6 +250,7 @@ test('spots at the edges: the same refusal, or the same answers', async () => {
     seen[label] = results[0].length === 1 ? results[0][0] : 'solved';
   }
   assert.equal(seen['a replayed line with an observed raise'], 'solved');
+  assert.equal(seen['a first bet of another size than the tree has, nothing played before'], 'solved');
   assert.equal(seen['a turn all-in that can be called'], 'solved');
   assert.equal(seen['a line that leads nowhere'], 'SOLVER_LINE_INVALID');
   assert.equal(seen['ranges that cannot be dealt together'], 'SOLVER_RANGE_EMPTY');
@@ -439,6 +460,12 @@ test('at the admission limit a whole solve keeps one copy of its storage: what t
 
 const PRESET = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'turn', flopLine: 'xx', board: TURN, tree: 'light' };
 
+/** The service keeps nothing in the event loop (its worker and timers are unref'd): a test that waits for it holds the loop. */
+function holdLoop(t) {
+  const timer = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(timer));
+}
+
 /** The service's end of a worker whose state machine runs in this thread (`options` as for createLabWorker). */
 function workerHere(options) {
   const worker = new EventEmitter();
@@ -458,6 +485,7 @@ const codeFrom = async (promise) => { try { await promise; return null; } catch 
 const comparable = (value) => JSON.parse(JSON.stringify(value, (key, inner) => (['solveId', 'spotId', 'questionId', 'elapsedMs'].includes(key) ? undefined : inner)));
 
 test('through the service and its worker thread, what leaves and what is recorded is what the cfr.js loop gave', async (t) => {
+  holdLoop(t);
   const sides = [];
   for (const createWorker of [undefined, () => workerHere({ makeSolve: cfrSolve })]) {
     const storeDir = createOwnedTempDir('lab-kernel');
@@ -484,6 +512,7 @@ test('through the service and its worker thread, what leaves and what is recorde
 });
 
 test('in the service a solve that cannot start leaves none, and one that fails gives nothing out any more: as before, in every code', async (t) => {
+  holdLoop(t);
   const outcomes = [];
   for (const makeSolve of [createLabSolve, cfrSolve]) {
     const workers = [];

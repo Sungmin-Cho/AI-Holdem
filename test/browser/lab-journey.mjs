@@ -57,7 +57,8 @@ export async function runLabJourney(outDir) {
   }
   const evaluate = async (expression) => { const data = await browser(['eval', expression]); return data?.result ?? data; };
   const ui = async () => JSON.parse(await evaluate(UI_EXPRESSION));
-  async function waitUi(accept, label, timeoutMs = 20_000) {
+  // The page waits 40 seconds for an answer, and a question can stand behind another: longer than both.
+  async function waitUi(accept, label, timeoutMs = 90_000) {
     const deadline = Date.now() + timeoutMs;
     let value;
     for (;;) {
@@ -108,7 +109,8 @@ export async function runLabJourney(outDir) {
     const picker = await waitUi((value) => value.cards > 0, 'the river cards');
     assert.equal(picker.cards, 48);
     check('river-card-dealt', { cards: picker.cards });
-    await browser(['click', '#lab-view .lab-picker button:first-child']);
+    // Found and pressed in one step: the page draws the picker anew while it checks that answers may be shown.
+    assert.equal(await evaluate(`(() => { const card = document.querySelector('#lab-view .lab-picker button'); card?.click(); return Boolean(card); })()`), true, 'a river card');
     const river = await waitUi((value) => value.crumbs.length === 4 && isStrategy(value), 'the river decision');
     check('river-decision-shown', { head: river.head, crumbs: river.crumbs, actions: river.actions });
     await browser(['screenshot', path.join(outDir, 'river-decision.png')]);
