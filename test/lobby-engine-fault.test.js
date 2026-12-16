@@ -3108,12 +3108,15 @@ async function runAppOrder(path, stretches) {
   } finally { app.close(); }
 }
 // Each path's orders run on each view set, so each of the two host decisions the table shows after resume
-// meets the orders with a call to face, with a free check, and with a raise to face (about 7.6 s for path
-// 1 and 2.2 s for path 3 per set, locally).
+// meets the orders with a call to face, with a free check, and with a raise to face (about 18 s for path
+// 1 and 6 s for path 3 per set, locally).
+// #397: the limit of one sweep is for a sweep that never ends, not for a slow runner: path 1's 2,272 orders
+// took up to 59 s on a Windows runner that finished them, and over the 60 s they had on another.
+const SWEEP = { timeout: 240000 };
 for (const [where, views] of [['', JOURNEY_VIEWS], [', a free check on the fold\'s decision', FREE_CHECK_VIEWS], [', a free check on the recovered next decision', FREE_CHECK_NEXT_VIEWS],
   ...RAISE_SETS.map(([where, views]) => [`, ${where}`, views])]) {
   for (const path of [1, 3]) {
-    test(`#383 app orders (path ${path}${where}): every order of the events after resume, through app.js and its event stream, opens the next decision and only it`, { timeout: 60000 }, (t) => withViews(views, async () => {
+    test(`#383 app orders (path ${path}${where}): every order of the events after resume, through app.js and its event stream, opens the next decision and only it`, SWEEP, (t) => withViews(views, async () => {
       let runs = 0;
       const failures = [];
       for (const stretches of appOrders(path)) {

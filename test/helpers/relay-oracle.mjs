@@ -43,10 +43,10 @@ export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs
   const handle = {
     listening: true,
     close(done) {
-      // RELAY_ORACLE_STATS: what the recording cost, for the file's timing (its calls, the replays from a
-      // fresh store, the ops and reads recorded, the answers given from the record, and the worker's time
-      // by kind).
-      if (process.env.RELAY_ORACLE_STATS) {
+      // RELAY_ORACLE_STATS, and in CI: what the recording cost, for the file's timing (its calls, the replays
+      // from a fresh store, the ops and reads recorded, the answers given from the record, and the worker's
+      // time by kind).
+      if (process.env.RELAY_ORACLE_STATS || process.env.CI) {
         try { console.log(`RELAY_ORACLE_STATS ${label} ${JSON.stringify(stats)} ${JSON.stringify(call({ ops: [], read: { type: 'timing' } }).answer)}`); } catch { /* the worker is gone */ }
       }
       worker.terminate().then(() => { handle.listening = false; done(); }, (error) => done(error));

@@ -4,7 +4,9 @@
 // request of the test's thread by reaching the asked history (going on from the relay it holds when that
 // relay's history is a prefix of the asked one, else replaying it from the root on a fresh store) and
 // recording what each op it applies produces, then the asked read.
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { startServer } from '../../server/server.js';
@@ -44,6 +46,20 @@ const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
 // relay's own tests keep the flush). A flush costs milliseconds per write, and the relay writes on every
 // publication, action, wait and gate change.
 if (inOracle) fs.fsyncSync = () => {};
+// The control file's lock reads this process's own start time with a `ps` of its own each time it is taken
+// (engine/state.js readOwnedProcessStartTime), except on Windows, where the product keeps the first answer
+// (engine/process-identity.js cacheSelfOnWin32). Here the first answer is kept on every platform: a process
+// starts once. A `ps` of another process runs each time.
+if (inOracle) {
+  const { execFileSync } = childProcess, own = new Map();
+  childProcess.execFileSync = function (file, args, options) {
+    if (file !== 'ps' || args[1] !== String(process.pid)) return execFileSync.call(this, file, args, options);
+    const key = JSON.stringify([args, options?.encoding, options?.env?.TZ, options?.env?.LC_ALL]);
+    if (!own.has(key)) own.set(key, execFileSync.call(this, file, args, options));
+    return own.get(key);
+  };
+  syncBuiltinESMExports();
+}
 // The control file as a reader of the relay's finds it when the loop replaces it (a rename over it,
 // tools/app-files.js writePrivateJson) between the reader's open and its stat: the descriptor holds the old
 // file, whose contents are whole and valid but which has no link left (tools/session-control.js:19-20).
