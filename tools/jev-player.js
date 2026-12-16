@@ -144,10 +144,14 @@ export function projectJevState(snapshot, legal, archetype) {
   if (bb === 0) bad();
   const inBB = chips => Math.round(integer(chips) / bb * 10) / 10;
   const actor = actorSeat(snapshot), toCall = integer(legal.callAmount);
-  // Only the part of each opponent's contribution the actor can win back counts.
+  // Only the part of each opponent's contribution the actor can win back counts, plus the
+  // big-blind ante of a rules v3 hand: dead money that every player still in can win, so it
+  // counts once (the same value as winnablePotAfterCall within the safe integers; the sum keeps its
+  // actor-first order so a hand without an ante is priced bit for bit as before).
   const matched = integer(integer(actor.contribution) + toCall);
+  const ante = Object.hasOwn(snapshot, 'anteChips') ? integer(snapshot.anteChips) : 0;
   const winnable = snapshot.publicSeats.reduce((sum, s) => s.playerId === actor.playerId ? sum
-    : sum + Math.min(integer(s.contribution), matched), matched);
+    : sum + Math.min(integer(s.contribution), matched), matched) + ante;
   const potOdds = toCall > 0 ? Math.round(toCall / winnable * 100) / 100 : 0;
   const state = {
     game: 'No-limit Texas Holdem', gameMode: enumeration(snapshot.gameMode, ['cash-training', 'tournament']),
