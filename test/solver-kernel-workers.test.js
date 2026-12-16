@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { LANES, createPart } from '../training/solver/kernel.js';
+import { ownSpot } from '../training/solver/kernel-spot.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { BASE_BYTES, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
@@ -1294,7 +1295,7 @@ test('the spare child-vector buffer goes back to its own player when the two ran
 });
 
 // ------------------------------------------------------------ memory
-test('the estimate covers the arenas every holder allocates, with the lanes chosen, off or forced', () => {
+test('the estimate counts what every holder has from the start to the byte, with the lanes chosen, off or forced', () => {
   const sizes = [];
   // The last one starts after a check: its first decision has more actions than any other.
   const started = { ...presetSpec('river', 'light'), tree: { bet: [0.33, 0.75, 1.5], raise: [], maxRaises: 0 } };
@@ -1302,14 +1303,14 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
     const kernelSpot = prepareKernelSpot(description, options);
     const utility = chipUtility(kernelSpot);
     const { templates } = kernelSpot.templateSet;
-    // Besides the arenas, per part: a reach and a value vector for every action at each level a traversal can be at (no
-    // more than the nodes there are, 64 a street), one strategy, and four vectors.
+    // Besides what it has from the start, per part: a reach and a value vector for every action at each level a traversal
+    // can be at (no more than the nodes there are, 64 a street).
     const maxN = Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
     const actions = Math.max(1, ...templates.map((T) => Math.max(...T.childCount)));
     const nodes = templates.reduce((sum, T) => sum + T.size, 0);
     const decisions = templates.reduce((sum, T) => sum + T.decisions, 0);
     sizes.push(nodes);
-    const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * 2 * actions + 8 * maxN * actions + 4 * 8 * maxN;
+    const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * 2 * actions;
     // The templates and the layout as they are in memory: their typed arrays, 52 bytes a node and 96 a decision for the rest.
     const typed = (value) => (ArrayBuffer.isView(value) ? value.byteLength : Array.isArray(value) || (value && typeof value === 'object') ? Object.values(value).reduce((sum, item) => sum + typed(item), 0) : 0);
     const held = typed(templates) + typed(kernelSpot.layout.templates);
@@ -1323,10 +1324,9 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
         const shares = threads === 0 ? [estimate.coordinator] : plan.split ? [estimate.coordinator, ...estimate.workers] : [estimate.workers[0]];
         assert.equal(holders.length, shares.length);
         holders.forEach((parts, h) => {
-          const arenas = parts.reduce((sum, part) => sum + part.scratchBytes, 0);
+          const fixed = parts.reduce((sum, part) => sum + part.scratchBytes, 0);
           const label = `${kernelSpot.street} lanes ${lanes} threads ${threads} holder ${h}`;
-          assert.equal(arenas > 0, (lanes === LANES && decisions > 0) || (lanes === null && shares[h].scratch > parts.length * perPart), label);
-          assert.equal(shares[h].scratch, arenas + parts.length * perPart, label);
+          assert.equal(shares[h].scratch, fixed + parts.length * perPart, label);
           // Each part makes them for itself, next to the holder's own and the ones it was given.
           assert.equal(shares[h].templates, (parts.length + 2) * (held + 52 * nodes + 96 * decisions), `${label}: templates`);
         });
@@ -1338,6 +1338,56 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
     }
   }
   assert.ok(sizes.some((nodes) => nodes < 192) && sizes.some((nodes) => nodes > 192), `nodes ${sizes}`);
+});
+
+test('a part makes no more scratch memory than its estimate says, however small the tree or the ranges', () => {
+  const KINDS = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint16Array', 'Uint8Array'];
+  // The bytes of every typed array of these kinds that `run` makes (a view of memory that was there already adds none).
+  const madeBy = (kinds, run) => {
+    const own = kinds.map((kind) => globalThis[kind]);
+    let bytes = 0;
+    kinds.forEach((kind, k) => {
+      globalThis[kind] = new Proxy(own[k], { construct(target, args) {
+        const array = new target(...args);
+        if (!(args[0] instanceof ArrayBuffer)) bytes += array.byteLength;
+        return array;
+      } });
+    });
+    try { run(); } finally { kinds.forEach((kind, k) => { globalThis[kind] = own[k]; }); }
+    return bytes;
+  };
+  // Nothing behind (a block of one node) and two hands a player: what every part has besides its levels weighs most.
+  const nothing = { ...presetSpec('river', 'light'), stack: 0, ranges: [{ KK: 1, QJs: 1 }, { 99: 1, '65s': 1 }] };
+  const tiny = { ...presetSpec('river', 'light'), ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } };
+  for (const description of [nothing, { ...nothing, street: 'turn', board: nothing.board.slice(0, 4) }, tiny, FLOP, TURN, ALL_IN, presetSpec('river', 'light')]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const utility = chipUtility(kernelSpot);
+    const n = kernelSpot.hands.map(({ c1 }) => c1.length);
+    const { slots, entries: [entries] } = planSplit(kernelSpot, { threads: 0 });
+    for (const lanes of [null, 0, LANES]) {
+      let upper;
+      let shard;
+      const made = madeBy(KINDS, () => {
+        upper = createPart({ spot: kernelSpot, utility, lanes, role: 'upper' });
+        shard = createPart({ spot: kernelSpot, utility, lanes, role: 'shard', entries });
+      });
+      // (Each part makes its spot again: the hands and the templates, counted elsewhere.)
+      let bytes = made - 2 * madeBy(KINDS, () => ownSpot(kernelSpot)) - upper.storageBytes - shard.storageBytes;
+      assert.equal(bytes, upper.scratchBytes + shard.scratchBytes, `${kernelSpot.street}, stack ${description.stack}, lanes ${lanes}: from the start`);
+      for (const part of [upper, shard]) part.begin(0);
+      for (const mode of [0, 1, 2]) {
+        for (const pl of [0, 1]) {
+          const reach = new Float64Array(slots * n[1 - pl]);
+          const outs = new Float64Array(entries.length * n[pl]);
+          const sums = new Float64Array(slots * n[pl]);
+          // (A traversal makes the vectors of its levels; the strength tables are counted elsewhere, and made of other kinds.)
+          bytes += madeBy(['Float64Array'], () => { upper.topDown(pl, mode, reach); shard.evaluate(pl, mode, reach, outs); upper.bottomUp(pl, mode, sums); });
+        }
+      }
+      const { scratch } = estimateKernelBytes(kernelSpot, { lanes }).coordinator;
+      assert.ok(bytes > 0 && bytes <= scratch, `${kernelSpot.street}, stack ${description.stack}, lanes ${lanes}: ${bytes} bytes made, ${scratch} estimated`);
+    }
+  }
 });
 
 // (All in on the flop: the turn below it has one way on, to the river.)

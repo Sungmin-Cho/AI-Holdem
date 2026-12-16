@@ -378,20 +378,24 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const templates = templateBytes(spot);
   const { templates: T } = spot.templateSet;
   let largest = 0;
+  let blockNodes = 0; // nodes of the blocks walked in three passes, and their terminals once more
   let maxActions = 1;
   let depth = 0;
   const choice = laneChoice(T, lanes, general);
   T.forEach((template, t) => {
-    if (choice[t] && template.size > largest) largest = template.size;
+    if (choice[t]) { largest = Math.max(largest, template.size); blockNodes += 2 * template.size - template.decisions; }
     for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
     depth += template.size;
   });
-  // Scratch of one part: arenas and lanes of the three-pass walk; per recursion level a reach and a value vector for
+  // Scratch of one part. What it has from the start (createPart's scratchBytes, to the byte): the arenas, lanes and node
+  // lists of the three-pass walk; a strategy, three sweep vectors and the card sums; the reach and the values at the root;
+  // each hand's twin, the hands by card and the lanes' places. And the vectors of its levels, a reach and a value for
   // every action (the levels are bounded by the template nodes on a path, at most the street count times the deepest
-  // block); one strategy buffer; four vectors.
+  // block).
   const levels = Math.min(depth, 3 * 64) + 2;
-  const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) : 0)
-    + levels * 8 * maxN * 2 * maxActions + 8 * maxActions * maxN + 8 * 4 * maxN;
+  const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) + 4 * (largest + blockNodes) : 0)
+    + 8 * ((maxActions + 3) * maxN + 52) + (2 * 8 + 3 * 4) * (n[0] + n[1]) + 16 * LANES
+    + levels * 8 * maxN * 2 * maxActions;
   const entryBytes = (list) => list.reduce((total, { slot }) => total + plan.pageCells.slot[slot] * 8, 0);
   // A holder of `parts` parts: the upper one, a shard, or both. Each makes the templates and the layout for itself, next
   // to the holder's own and the ones it was given.

@@ -123,6 +123,16 @@ test('the kernel is cfr.js bit for bit where it takes its other paths', () => {
   sideBySide('flop-minimal-5', flop, [1, 3]);
 });
 
+test('a decision with seven actions is cfr.js bit for bit: more than any preset has', () => {
+  // The answer to an observed raise: fold, call, the three raises of the tree, the one observed and the all-in.
+  const seven = { ...spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: 100, ranges: [{ KK: 1, AQs: 1, '87s': 0.5 }, { 99: 1, AJs: 1, T8s: 1 }],
+    tree: { bet: [0.5], raise: [0.25, 0.5, 1], maxRaises: 1, allInMaxSpr: 10 } }),
+  line: [{ player: 0, kind: 'bet', to: 5 }], observed: { player: 1, kind: 'raise', to: 21 } };
+  const [{ childCount }] = prepareKernelSpot(seven).templateSet.templates;
+  assert.equal(Math.max(...childCount), 7);
+  sideBySide('seven actions', seven, [1, 5, 20]);
+});
+
 test('blocks with more nodes than hands are solved the same in the lanes and out of them', () => {
   // What a spare lane reads and writes lies past every node's own cells, however many nodes there are for a hand.
   const sizes = [];

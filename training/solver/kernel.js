@@ -619,8 +619,6 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const laneReach = new Int32Array(LANES);
   const laneOut = new Int32Array(LANES);
   const laneAmount = new Float64Array(LANES);
-  // The arenas of the three-pass walk; what every part has besides is in estimateKernelBytes (kernel-split.js).
-  const scratchBytes = 8 * (reachArena.length + valArena.length + laneR.length + laneF.length + laneCs.length);
 
   // ------------------------------------------------------------ lane kernels (LANES lanes, unrolled by hand)
   // Lane k is foldValue() / showdownValue() of the k-th terminal of a group, term by term in the same order. A zero
@@ -939,6 +937,11 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const rootOut = [new Float64Array(size[0]), new Float64Array(size[1])];
   const upperR = external ? (binding ? null : regretPages[0]) : null;
   const upperS = external ? (binding ? null : sumPages[0]) : null;
+  // Everything made so far but the pages. The vectors of the levels come on top, as a traversal reaches them:
+  // estimateKernelBytes (kernel-split.js) counts both.
+  const scratchBytes = [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, laneR, laneF, laneCs,
+    laneReach, laneOut, laneAmount, ...blocks.filter(Boolean).flatMap(({ slot, folds, shows }) => [slot, folds, shows]), ...rootReach, ...rootOut]
+    .reduce((total, { byteLength }) => total + byteLength, 0);
   const checkMode = (mode) => { if (mode !== 0 && mode !== 1 && mode !== 2) throw coded('SOLVER_INTERNAL', 'traversal mode'); };
 
   return {
