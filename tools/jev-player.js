@@ -1,3 +1,4 @@
+import { winnablePotAfterCall } from '../shared/decision-facts.js';
 import { JEV_CONFIG } from '../shared/opponent-runtime.js';
 import { sampleWeighted } from '../training/policies/rng.js';
 
@@ -144,10 +145,14 @@ export function projectJevState(snapshot, legal, archetype) {
   if (bb === 0) bad();
   const inBB = chips => Math.round(integer(chips) / bb * 10) / 10;
   const actor = actorSeat(snapshot), toCall = integer(legal.callAmount);
-  // Only the part of each opponent's contribution the actor can win back counts.
-  const matched = integer(integer(actor.contribution) + toCall);
-  const winnable = snapshot.publicSeats.reduce((sum, s) => s.playerId === actor.playerId ? sum
-    : sum + Math.min(integer(s.contribution), matched), matched);
+  // Only the part of each opponent's contribution the actor can win back counts, plus the
+  // big-blind ante of a rules v3 hand: dead money that every player still in can win, so it
+  // counts once (the same arithmetic as the policy and fact cards: winnablePotAfterCall).
+  // The shared function does not validate: the ante and the actor's total are checked here, and
+  // every seat's contribution below, when the state is built.
+  integer(integer(actor.contribution) + toCall);
+  const ante = snapshot.anteChips === undefined ? 0 : integer(snapshot.anteChips);
+  const winnable = winnablePotAfterCall({ ...snapshot, toCall, anteChips: ante });
   const potOdds = toCall > 0 ? Math.round(toCall / winnable * 100) / 100 : 0;
   const state = {
     game: 'No-limit Texas Holdem', gameMode: enumeration(snapshot.gameMode, ['cash-training', 'tournament']),

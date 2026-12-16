@@ -276,3 +276,68 @@ test('river bets of the whole range share one size and keep the bluff share amon
   const expected = (RIVER_BET_FRACTION / (1 + RIVER_BET_FRACTION)) * (config.traits.bluff / BASE_BLUFF);
   assert.ok(Math.abs(bluff / value - expected) < 0.02, `bluff/value ${(bluff / value).toFixed(3)} vs ${expected.toFixed(3)}`);
 });
+
+// Issue 425: a big-blind ante is dead money in the FIRST (lowest) pot of a call that
+// contests side pots, so that pot's weight counts it once.
+//
+// Spot: four seats [user, p1, p2, p3], 25/50, ante 50 paid by p3 (the big blind). The user
+// raises to 600, p1 calls all-in for 100, and p2 (the small blind, 25 in) is the hero facing
+// 575 to call. Hero total after the call = 600.
+//   first pot  = user 100 + p1 100 + hero 100 + p3 50 (+ ante 50)   = 350 (+50) , everyone in it
+//   second pot = user 500 + hero 500 (p3's 50 is already inside)    = 1000      , user and p3 only
+//   price      = 575 / (600 + 100 + 600 + 50 + ante 50) = 575 / 1400 = 0.4107
+// The call is weighed by the share of each pot hero returns: (pot1 * s1 + pot2 * s2) / (pot1 + pot2),
+// s1 = equity against all three (seeded sample), s2 = equity against user and p3 only.
+//   KsQs, TAG (call margin -0.0004): s1 = 0.3221, s2 = 0.4417. A call needs 0.4103.
+//     ante counted once:          (400 * 0.3221 + 1000 * 0.4417) / 1400 = 0.4075  -> fold
+//     ante left out (old code):   (350 * 0.3221 + 1000 * 0.4417) / 1350 = 0.4107  -> call
+//     ante counted twice:         (450 * 0.3221 + 1000 * 0.4417) / 1450 = 0.4045  -> fold
+//     ante in the second pot:     (350 * 0.3221 + 1050 * 0.4417) / 1400 = 0.4118  -> call
+//   9s9h, Trickster (margin -0.0084): s1 = 0.3266, s2 = 0.4329. A call needs 0.4023.
+//     ante counted once:          (400 * 0.3266 + 1000 * 0.4329) / 1400 = 0.4025  -> call
+//     ante counted twice:         (450 * 0.3266 + 1000 * 0.4329) / 1450 = 0.3999  -> fold
+//   9s9h, LAG (margin -0.0076): the same s1 and s2. A call needs 0.4031.
+//     ante counted once:          0.4025                                          -> fold
+//     ante in every pot:          (400 * 0.3266 + 1050 * 0.4329) / 1450 = 0.4036  -> call
+// Without any ante both hands fold: the price is 575 / 1350 = 0.4259.
+function ante425Spot(cards, { ante = { format: 'bb', bbPercent: 100 } } = {}) {
+  const game = createGame({ aiCount: 3, button: 0, ...(ante ? { ante } : {}) });
+  [5000, 100, 5000, 5000].forEach((stack, i) => { game.seats[i].stack = stack; });
+  let state = startHand(game, { deck: deckFor(game, { p2: cards }) }).state;
+  state = applyAction(state, 'user', 'raise', 600).state;
+  state = applyAction(state, 'p1', 'call').state;
+  return snap(state);
+}
+const choice425 = (distribution) => distribution.map((item) => `${item.action}:${item.frequency}`).join(',');
+
+test('425: a side-pot call counts the big-blind ante once in the first pot', () => {
+  // The choices are the hand-solved ones above.
+  const cases = [
+    { cards: ['Ks', 'Qs'], persona: 'TAG', withAnte: 'fold:1' },
+    { cards: ['9s', '9h'], persona: 'Trickster', withAnte: 'call:1' },
+    { cards: ['9s', '9h'], persona: 'LAG', withAnte: 'fold:1' },
+  ];
+  for (const { cards, persona, withAnte } of cases) {
+    const { legal, snapshot } = ante425Spot(cards);
+    assert.equal(snapshot.anteChips, 50);
+    assert.equal(snapshot.potBefore, 825);
+    assert.equal(choice425(distributionV3(snapshot, legal, personaConfigV3(persona))), withAnte, `${cards.join('')} ${persona}`);
+  }
+});
+
+test('425: a hand without an ante, or with anteChips 0, decides exactly as before', () => {
+  const expected = [
+    { cards: ['Ks', 'Qs'], persona: 'TAG', choice: 'fold:1' },
+    { cards: ['9s', '9h'], persona: 'Trickster', choice: 'fold:1' },
+    { cards: ['As', 'Ah'], persona: 'TAG', choice: 'raise:0.6910000000000001,call:0.30899999999999994' },
+    { cards: ['7d', '2c'], persona: 'Nit', choice: 'fold:1' },
+  ];
+  for (const { cards, persona, choice } of expected) {
+    const config = personaConfigV3(persona);
+    const { legal, snapshot } = ante425Spot(cards, { ante: null });
+    assert.equal(Object.hasOwn(snapshot, 'anteChips'), false);
+    assert.equal(choice425(distributionV3(snapshot, legal, config)), choice, `${cards.join('')} ${persona} without ante`);
+    // A v3 hand whose big blind paid no ante carries anteChips 0: the same value as no ante.
+    assert.deepEqual(distributionV3({ ...snapshot, anteChips: 0 }, legal, config), distributionV3(snapshot, legal, config));
+  }
+});
