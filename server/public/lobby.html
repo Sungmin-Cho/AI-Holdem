@@ -263,7 +263,14 @@
                   <option value="120">120초</option>
                 </select></span>
               </label>
+              <label class="ui-field"><span class="ui-label">관전자에게 보일 카드</span>
+                <span class="ui-select-wrap"><select id="spectator-cards" class="ui-select" aria-describedby="spectator-cards-help">
+                  <option value="all" selected>모든 카드</option>
+                  <option value="public">공개된 카드만</option>
+                </select></span>
+              </label>
             </div>
+            <p id="spectator-cards-help" class="ui-help">탈락한 사람과 게임 시작 뒤 들어온 사람에게 적용되며, 세션을 열 때 한 번 정합니다. '모든 카드'를 고르고 한자리에서 같이 하면 탈락한 사람이 남은 사람에게 패를 알려 줄 수 있습니다.</p>
             <button type="button" id="room-open" class="ui-btn ui-btn--secondary ui-btn--block">세션 열기</button>
             <div id="room-panel" class="room-panel" hidden>
               <div class="invite">
@@ -282,6 +289,7 @@
                 <span id="join-copy-status" class="ui-caption" role="status"></span>
               </div>
               <input id="join-copy-fallback" class="ui-input" aria-label="참가 링크" readonly hidden />
+              <p class="ui-caption">관전자에게 보일 카드: <strong id="room-spectator-cards"></strong></p>
               <h3 class="ui-label">참가자</h3>
               <ul id="room-participants" class="people"></ul>
               <p class="ui-caption">관전자 <span id="spectator-count">0</span> / 20</p>
@@ -325,7 +333,7 @@
     <section id="game" hidden>
       <details id="live-observers" class="live-observers" hidden>
         <summary>관전자 관리 · <span id="live-spectator-count">0</span>명</summary>
-        <p class="ui-help">관전자에게 모든 카드가 실시간 공개됩니다.</p>
+        <p id="live-spectator-cards" class="ui-help"></p>
         <ul id="live-spectators" class="people"></ul>
         <button type="button" id="live-room-rotate" class="ui-btn ui-btn--ghost">참가 코드 재발급</button>
       </details>

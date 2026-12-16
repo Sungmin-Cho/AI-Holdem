@@ -627,7 +627,14 @@ function seatCards(seat, view, revealed, mucks) {
   if (isSpectating(view)) {
     // A finished game's spectator view carries no hole cards; the showdown's
     // public reveals still show what the last hand was won with.
-    for (const code of view.holeCardsByPlayerId?.[seat.playerId] ?? revealed[seat.playerId]?.cards ?? []) box.append(cardNode(code, {small:true}));
+    const shown = view.holeCardsByPlayerId?.[seat.playerId] ?? revealed[seat.playerId]?.cards ?? [];
+    for (const code of shown) box.append(cardNode(code, {small:true}));
+    // A public-cards game gives the audience what a player sees of the other seats: backs for a
+    // hand in play, the showdown's reveals above, the muck.
+    if (!shown.length && view.spectatorCards === 'public') {
+      if (mucks.has(seat.playerId)) box.append(el('div', 'plate-tag', '머크'));
+      else if (seatPresentation(view, seat).showBacks) box.append(cardNode(null, { faceDown: true, small: true }), cardNode(null, { faceDown: true, small: true }));
+    }
     return box;
   }
   if (seat.playerId === viewerId(view)) {
@@ -1843,7 +1850,8 @@ function paintFrame() {
   document.body.classList.toggle('spectator-mode', spectator);
   const banner = $('spectator-banner');
   banner.hidden = !spectator;
-  banner.textContent = view?.gameOver ? '게임이 종료되었습니다.' : '관전 중 · 모든 카드 실시간 공개';
+  // What the room chose to show spectators (issue 430): `public` only when the server says so.
+  banner.textContent = view?.gameOver ? '게임이 종료되었습니다.' : view?.spectatorCards === 'public' ? '관전 중 · 공개된 카드만 표시' : '관전 중 · 모든 카드 실시간 공개';
   for (const name of ['coach','training']) {
     $(`tab-${name}`).hidden = spectator || participantMode;
     $(`panel-${name}`).hidden = spectator || participantMode || selectedTab !== name;
