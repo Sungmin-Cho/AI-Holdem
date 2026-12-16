@@ -103,10 +103,9 @@ test('a solve says how many blocks each part takes in lanes, and which of their 
       for (const { role, forced, blocks, fold, showdown } of seen) {
         const at = `${label}, threads ${threads}, lanes ${lanes}, ${role}`;
         assert.equal(forced, lanes, at);
-        // Every part chooses for all the templates of the spot; the first block of a turn ends in no showdown.
-        if (lanes === null) assert.deepEqual([blocks > 0, fold, showdown], [true, 0, blocks], at);
-        else if (lanes === 0) assert.deepEqual([blocks, fold, showdown], [0, 0, 0], at);
-        else assert.deepEqual([blocks > 0, fold, showdown], [true, blocks, blocks], at);
+        // A part has the blocks it walks: the one of a river is the upper part's, those below a turn are the shards'.
+        const any = lanes !== 0 && role === (label === 'river' ? 'upper' : 'shard');
+        assert.deepEqual([blocks > 0, fold, showdown], [any, lanes === LANES ? blocks : 0, blocks], at);
       }
       await solver.close();
     }
@@ -1322,8 +1321,11 @@ function levelBytes(kernelSpot, slots, { upper, shards }, modes) {
       const sums = new Float64Array(slots * n[pl]);
       const outs = shards.map(({ entries }) => new Float64Array(entries.length * n[pl]));
       bytes += madeBy(['Float64Array'], () => {
-        upper?.topDown(pl, mode, reach);
-        shards.forEach(({ part }, k) => part.evaluate(pl, mode, reach, outs[k]));
+        // (As the split order does it: with no exit there is nothing to bring down, and nobody to ask.)
+        if (slots > 0) {
+          upper?.topDown(pl, mode, reach);
+          shards.forEach(({ part }, k) => part.evaluate(pl, mode, reach, outs[k]));
+        }
         upper?.bottomUp(pl, mode, sums);
       });
     }
@@ -1333,11 +1335,14 @@ function levelBytes(kernelSpot, slots, { upper, shards }, modes) {
 
 test('the estimate counts the scratch memory of every holder to the byte, with the lanes chosen, off or forced', () => {
   const depths = new Set();
-  // The same turn is come to at two depths, by a bet and a call and by a check, a bet and a call.
+  // Its turns come to the same river at two depths: after a bet and a call, and after a check, a bet and a call.
   const twice = { ...FLOP, pot: 10, stack: 80, ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0, allInMaxSpr: 3 } };
+  // An answer with seven actions: more than any other here.
+  const seven = { ...TURN, pot: 10, stack: 40, ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [0.25, 0.5, 1], maxRaises: 1, allInMaxSpr: 10 },
+    line: [{ player: 0, kind: 'bet', to: 5 }], observed: { player: 1, kind: 'raise', to: 21 } };
   // The last one starts after a check: its first decision has more actions than any other.
   const started = { ...presetSpec('river', 'light'), tree: { bet: [0.33, 0.75, 1.5], raise: [], maxRaises: 0 } };
-  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [twice], [started, { rootState: { player: 1, checked: true } }]]) {
+  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [twice], [seven], [started, { rootState: { player: 1, checked: true } }]]) {
     const kernelSpot = prepareKernelSpot(description, options);
     const utility = chipUtility(kernelSpot);
     const { templates } = kernelSpot.templateSet;
@@ -1404,11 +1409,13 @@ test('a part makes the scratch memory its estimate says, not a byte more or less
 test('near the default limit a spot is taken as long as what it holds fits', () => {
   const flop = { schemaVersion: 1, street: 'flop', line: null, observed: null };
   const classes = (...list) => Object.fromEntries(list.map((name) => [name, 1]));
-  // Few hands and deep trees: many nodes, whose lists are counted, and levels no traversal reaches, which are not.
+  // Few hands and deep trees: many nodes, whose lists are counted (once: by the part that walks them), and levels no
+  // traversal reaches, which are not.
+  const kings = { ...flop, board: ['Ks', 'Kd', '2c'], pot: 17, stack: 850.2667, ranges: [classes('AQs'), classes('KJs', 'J2s')],
+    tree: { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 } };
   const spots = [
     { ...flop, board: ['As', '9d', '4c'], pot: 12, stack: 205.2916, ranges: [classes('AKs', 'QJs', 'T8s'), classes('76s', 'JTs')], tree: { bet: [0.22, 0.42, 0.73], raise: [0.32, 0.61, 1.1], maxRaises: 3 } },
-    { ...flop, board: ['Ks', 'Kd', '2c'], pot: 17, stack: 850.2667, ranges: [classes('AQs'), classes('KJs', 'J2s')],
-      tree: { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 }, observed: { player: 0, kind: 'bet', to: 50 } },
+    ...[50, 50.05].map((to) => ({ ...kings, observed: { player: 0, kind: 'bet', to } })),
   ];
   for (const description of spots) {
     const { total, storage } = estimateKernelBytes(prepareKernelSpot(description));

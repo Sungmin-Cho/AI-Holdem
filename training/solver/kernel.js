@@ -583,7 +583,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const choice = laneChoice(templates, lanes, utility.general);
   let largest = 0;
   const blocks = templates.map((T, t) => {
-    if (!choice[t]) return null;
+    // Only those this part walks: the upper part the first street's, a shard the ones below it.
+    if (!choice[t] || (t === rootTemplate) !== external) return null;
     // Slot of each node in the arenas: the root 0, the children of a decision consecutive.
     const slot = new Int32Array(T.size);
     let next = 1;

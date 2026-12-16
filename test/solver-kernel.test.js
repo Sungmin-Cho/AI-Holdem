@@ -147,6 +147,28 @@ test('a range of every hand is cfr.js bit for bit: more than a thousand hands be
     assert.deepEqual(prepareKernelSpot(description).hands.map(({ c1 }) => c1.length), [9, 1081]);
     sideBySide(`all hands on ${board.join('')}`, description, [1, 4]);
   }
+  // All in on the turn: on every river some of the 1,128 hands hold its card, and nobody looks past them.
+  const allIn = spec({ street: 'turn', board: ['Ts', 'Js', 'Qs', 'Ks'], pot: 10, stack: 0, ranges: [{ 33: 1, KK: 1 }, all], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const { solver } = createLocalSolver({ spot: prepareKernelSpot(allIn) });
+  const reference = referenceFor(prepareKernelSpot(allIn), allIn).solver;
+  assert.equal(prepareKernelSpot(allIn).hands[1].c1.length, 1128);
+  for (const p of [0, 1]) assert.ok(Object.is(solver.gameValue(p), reference.gameValue(p)), `all in on the turn: game value ${p}`);
+  assert.ok(Object.is(solver.exploitability(), reference.exploitability()));
+});
+
+test('a value is added up from +0, as cfr.js does it: worth -0 whatever is done, a decision keeps the negative zeros it had', () => {
+  const description = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: 60, ranges: [{ KK: 1 }, { 77: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const kernelSpot = prepareKernelSpot(description);
+  const tree = treeFor(kernelSpot, description);
+  createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+  const nodes = bindTree(kernelSpot, tree);
+  for (const { regret } of nodes) regret.fill(-0);
+  const table = utilityTable(kernelSpot, { fold: () => -0, showdown: () => ({ win: -0, lose: -0, tie: -0 }) });
+  createLocalSolver({ spot: kernelSpot, utility: generalUtility(kernelSpot, table), binding: bindStorage(kernelSpot, tree) }).solver.iterate();
+  // Fold or call: -0 each, 0 + -0 + -0 = +0 for the decision, and a regret of -0 + -0 - +0 = -0.
+  const answers = nodes.filter(({ children }) => children.every(({ type }) => type !== 'decision'));
+  assert.deepEqual(answers.map(({ children }) => children.length), [2, 2]);
+  for (const { regret } of answers) assert.ok(regret.every((cell) => Object.is(cell, -0)), `${regret}`);
 });
 
 test('blocks with more nodes than hands are solved the same in the lanes and out of them', () => {

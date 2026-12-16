@@ -314,7 +314,9 @@ export function createLocalSolver({ spot: given, utility = null, lanes = null, b
       refused();
       return binding ? null : own();
     },
-    lanes: parts.shard.lanes,
+    // Of the solve: no block is in both parts.
+    lanes: Object.freeze({ forced: lanes, blocks: parts.upper.lanes.blocks + parts.shard.lanes.blocks, fold: parts.upper.lanes.fold + parts.shard.lanes.fold,
+      showdown: parts.upper.lanes.showdown + parts.shard.lanes.showdown }),
   };
 }
 
@@ -366,24 +368,22 @@ function runoutsOf(spot, entries) {
 // How many vectors a part makes for the levels of its traversals (kernel.js walk and collect), at the depths it reaches.
 // A decision takes a reach and a value for every action (the opponent's in the traversal of one player is the other's
 // own), an exit that is walked on the reach and the value of its child. A block in three passes has its arenas instead.
-// A shard has a card of every exit of the root (planSplit) and starts below them, one level under the pair its entries
-// share. The upper part goes no further than those exits, and once more down the root's block for the reaches there,
-// with a vector for every action.
+// The upper part goes no further than the exits of the root. A shard has a card of every one of them (planSplit) and
+// starts below, one level under the pair its entries share; it is asked for nothing where there is no exit.
 function levelVectors(spot, choice, shard) {
   const { root, templates } = spot.templateSet;
   const vectors = []; // of each depth
   const take = (depth, count) => { vectors[depth] = Math.max(vectors[depth] ?? 0, count); };
   const entered = templates.map(() => new Set()); // the depths a template is entered at
   const enter = (t, start) => {
-    if (entered[t].has(start)) return;
+    if (choice[t] || entered[t].has(start)) return;
     entered[t].add(start);
-    if (choice[t] && shard) return;
     const T = templates[t];
     const below = new Uint16Array(T.size); // a node comes after its parent
     for (let node = 0; node < T.size; node += 1) {
       const depth = start + below[node];
       if (T.kind[node] === NODE.DECISION) {
-        take(depth, choice[t] ? T.childCount[node] : 2 * T.childCount[node]);
+        take(depth, 2 * T.childCount[node]);
         for (let a = 0; a < T.childCount[node]; a += 1) below[T.kids[T.childStart[node] + a]] = below[node] + 1;
       } else if (T.kind[node] === NODE.EXIT && shard) {
         take(depth, 2);
@@ -391,7 +391,8 @@ function levelVectors(spot, choice, shard) {
       }
     }
   };
-  if (shard) { take(0, 2); for (const t of templates[root].exitTemplate) enter(t, 1); } else enter(root, 0);
+  if (!shard) enter(root, 0);
+  else for (const t of templates[root].exitTemplate) { take(0, 2); enter(t, 1); }
   return vectors.reduce((sum, count) => sum + count, 0);
 }
 
@@ -408,32 +409,37 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const maxN = Math.max(n[0], n[1]);
   const perTable = (n[0] + n[1]) * TABLE_BYTES_PER_HAND;
   const templates = templateBytes(spot);
-  const { templates: T } = spot.templateSet;
-  let largest = 0;
-  let blockNodes = 0; // nodes of the blocks walked in three passes, and their terminals once more
-  let maxActions = 1;
+  const { templates: T, root } = spot.templateSet;
   const choice = laneChoice(T, lanes, general);
-  T.forEach((template, t) => {
-    if (choice[t]) { largest = Math.max(largest, template.size); blockNodes += 2 * template.size - template.decisions; }
-    for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
-  });
-  // What a part has from the start (createPart's scratchBytes): the arenas, lanes and node lists of the three-pass walk; a
-  // strategy, three sweep vectors and the card sums; the reach and the values at the root; each hand's twin, the hands by
-  // card and the lanes' places. The vectors of its levels come on top (levelVectors).
-  const fixed = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) + 4 * (largest + blockNodes) : 0)
-    + 8 * ((maxActions + 3) * maxN + 52) + (2 * 8 + 3 * 4) * (n[0] + n[1]) + 16 * LANES;
-  const levels = { upper: levelVectors(spot, choice, false), shard: levelVectors(spot, choice, true) };
+  let maxActions = 1;
+  for (const template of T) for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
+  // What a part makes to work with. From the start (createPart's scratchBytes): the arenas, lanes and node lists of the
+  // blocks it walks in three passes, the upper part the root's, a shard the others'; a strategy, three sweep vectors and
+  // the card sums; the reach and the values at the root; each hand's twin, the hands by card and the lanes' places. Then
+  // the vectors of its levels.
+  const scratchOf = (shard) => {
+    let largest = 0;
+    let nodes = 0; // of those blocks, and their terminals once more
+    T.forEach((template, t) => {
+      if (!choice[t] || (t !== root) !== shard) return;
+      largest = Math.max(largest, template.size);
+      nodes += 2 * template.size - template.decisions;
+    });
+    return (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) + 4 * (largest + nodes) : 0)
+      + 8 * ((maxActions + 3) * maxN + 52) + (2 * 8 + 3 * 4) * (n[0] + n[1]) + 16 * LANES
+      + levelVectors(spot, choice, shard) * 8 * maxN;
+  };
+  const scratch = { upper: scratchOf(false), shard: scratchOf(true) };
   const entryBytes = (list) => list.reduce((total, { slot }) => total + plan.pageCells.slot[slot] * 8, 0);
   // A holder: of the upper part, of a shard (the entries of `list`), or of both. Each part makes the templates and the
   // layout for itself, next to the holder's own and the ones it was given.
   const holder = (list, upper, shard) => {
     const parts = upper + shard;
-    const vectors = (upper ? levels.upper : 0) + (shard ? levels.shard : 0);
     const storage = entryBytes(list) + (upper ? plan.pageCells.upper * 8 : 0);
     const tables = runoutsOf(spot, list) * perTable;
     // The child vectors of its entries (both players) and the slot reach it reads.
     const messages = list.length * 8 * (n[0] + n[1]) + plan.slots * 8 * maxN;
-    return { storage, tables, scratch: fixed * parts + vectors * 8 * maxN, messages, templates: templates * (parts + 2) };
+    return { storage, tables, scratch: (upper ? scratch.upper : 0) + (shard ? scratch.shard : 0), messages, templates: templates * (parts + 2) };
   };
   const total = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
   let coordinator;
