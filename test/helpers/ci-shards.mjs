@@ -39,7 +39,10 @@ export const NAMED = {
   // study-lock-followups (#388, #393): several study service starts; recovery had the lowest max in the #394 table
   // (27.1 / 27.2 min on Windows Node 20 / 22), and its Linux partition, loops, 21.9 / 20.1.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js'],
+  // solver-kernel, solver-kernel-workers (#412): the kernel against cfr.js on every turn and river preset (about 1.6
+  // min on a local M-series core) and split solves on up to four worker threads. Pinned in the same shard for the
+  // same reason; the lighter solver-kernel-* files spread by name.
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel.test.js', 'solver-kernel-workers.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
