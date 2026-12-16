@@ -1,0 +1,322 @@
+// The chip-EV push/fold solver of #413 PR-B1: discounted CFR over a showdown source, 2 or 3 seats.
+//
+// A decision node is (seat, who before it is in); each seat decides at most once on a path, so a seat's best
+// response is the sum over its nodes and own classes of the best action there. Every node of every seat is
+// updated from the same strategy at each iteration (simultaneous), with the DCFR discounts alpha 1.5, beta 0,
+// gamma 2 written out below; no randomness, no clock, no pow/log/exp, and one fixed order of summation, so
+// the same input gives the same bytes however the iterations are cut up.
+import { PushFoldError, buildGame, settle, validateSpec } from './pf-game.js';
+
+const CHECK_EVERY = 25;
+const refuse = (message) => new PushFoldError('PF_SPEC_INVALID', message);
+
+function checkSource(spec, source) {
+  if (source === null || typeof source !== 'object') throw refuse('a source is required');
+  if (source.players !== spec.players) throw refuse(`the source is for ${source.players} seats, the spec for ${spec.players}`);
+  if (!Number.isInteger(source.classes) || source.classes < 1 || source.classes > 255) throw refuse('the source needs 1 to 255 classes');
+  if (typeof source.weight !== 'function' || typeof source.outcomes !== 'function') throw refuse('the source needs weight and outcomes');
+  if (!Array.isArray(source.rankVectors) || source.rankVectors.length === 0) throw refuse('the source needs rank vectors');
+  for (const vector of source.rankVectors) {
+    if (!Array.isArray(vector) || vector.length !== spec.players) throw refuse(`every rank vector needs ${spec.players} whole-number ranks`);
+    for (let seat = 0; seat < spec.players; seat += 1) { // by index: `every` skips the holes of a sparse array
+      if (!Number.isInteger(vector[seat]) || vector[seat] < 0) throw refuse(`every rank vector needs ${spec.players} whole-number ranks`);
+    }
+  }
+}
+
+/** Everything that depends only on the spec and the source: end-state payoffs per cell, weights, node tables. */
+function prepare(rawSpec, source) {
+  const spec = validateSpec(rawSpec);
+  checkSource(spec, source);
+  const game = buildGame(spec);
+  const n = game.players;
+  const C = source.classes;
+  const { nodes, terminals } = game;
+  const m = nodes.length;
+  const T = terminals.length;
+  const O = source.rankVectors.length;
+  const nodeAt = new Map(nodes.map((node) => [`${node.seat}:${node.prefix}`, node.index]));
+
+  // Per end state and seat: the node the seat decided at (or -1) and the bit it chose.
+  const nodeOf = new Int32Array(T * n).fill(-1);
+  const bitOf = new Uint8Array(T * n);
+  // Payoffs: constants for end states with fewer than two seats in, otherwise stored per cell.
+  const constPay = new Float64Array(T * n);
+  const showdown = [];
+  let stride = 0;
+  terminals.forEach((terminal, ti) => {
+    for (let seat = 0; seat < n; seat += 1) {
+      const prefix = terminal.bits & ((1 << seat) - 1);
+      const index = nodeAt.get(`${seat}:${prefix}`);
+      nodeOf[ti * n + seat] = index === undefined ? -1 : index;
+      bitOf[ti * n + seat] = (terminal.bits >> seat) & 1;
+    }
+    if (terminal.ins.length < 2) {
+      const nets = settle(game, terminal.bits, new Array(n).fill(0));
+      for (let seat = 0; seat < n; seat += 1) constPay[ti * n + seat] = nets[seat];
+      return;
+    }
+    const byOutcome = source.rankVectors.map((ranks) => settle(game, terminal.bits, ranks));
+    const stored = terminal.ins.slice(0, -1);
+    const last = terminal.ins[terminal.ins.length - 1];
+    const folded = [...Array(n).keys()].filter((s) => !terminal.ins.includes(s));
+    const foldedSum = folded.reduce((sum, s) => sum + byOutcome[0][s], 0);
+    folded.forEach((s) => { constPay[ti * n + s] = byOutcome[0][s]; });
+    showdown.push({
+      ti, offset: stride, stored, last, folded, foldedSum, byOutcome,
+    });
+    stride += stored.length;
+  });
+  const showdownOf = new Array(T).fill(null);
+  showdown.forEach((sd) => { showdownOf[sd.ti] = sd; });
+
+  // Cells: every class tuple with weight, in lexicographic order of the tuple.
+  let capacity = 1;
+  for (let i = 0; i < n; i += 1) capacity *= C;
+  const cls = new Uint8Array(capacity * n);
+  const weight = new Float64Array(capacity);
+  const paid = new Float64Array(capacity * Math.max(stride, 1));
+  let count = 0;
+  const tuple = new Array(n).fill(0);
+  const visit = (depth) => {
+    if (depth < n) {
+      for (let c = 0; c < C; c += 1) { tuple[depth] = c; visit(depth + 1); }
+      return;
+    }
+    const w = source.weight(...tuple);
+    if (!(w >= 0) || !Number.isFinite(w)) throw refuse(`the weight of ${tuple} is ${w}`);
+    if (w === 0) return;
+    const probs = source.outcomes(...tuple);
+    if (!probs || probs.length !== O) throw refuse(`outcomes of ${tuple} must list ${O} probabilities`);
+    let mass = 0;
+    for (let o = 0; o < O; o += 1) {
+      if (typeof probs[o] !== 'number' || !(probs[o] >= 0)) throw refuse(`outcome ${o} of ${tuple} is ${probs[o]}`);
+      mass += probs[o];
+    }
+    if (!(Math.abs(mass - 1) <= 1e-6)) throw refuse(`the outcomes of ${tuple} add up to ${mass}, not 1`);
+    for (let seat = 0; seat < n; seat += 1) cls[count * n + seat] = tuple[seat];
+    weight[count] = w;
+    for (const sd of showdown) {
+      for (let k = 0; k < sd.stored.length; k += 1) {
+        let value = 0;
+        for (let o = 0; o < O; o += 1) if (probs[o] !== 0) value += probs[o] * sd.byOutcome[o][sd.stored[k]];
+        paid[count * stride + sd.offset + k] = value;
+      }
+    }
+    count += 1;
+  };
+  visit(0);
+  let totalWeight = 0;
+  for (let cell = 0; cell < count; cell += 1) totalWeight += weight[cell];
+  if (!(totalWeight > 0)) throw refuse('the source deals no hand at all');
+
+  const seatOfNode = Int32Array.from(nodes.map((node) => node.seat));
+  const pIn = new Float64Array(m);
+  const q = new Float64Array(n);
+  const pay = new Float64Array(n);
+
+  /** Counterfactual values U[(node * C + class) * 2 + action], weighted by deal weight and the others' reach. */
+  function values(sigma, U) {
+    U.fill(0);
+    for (let cell = 0; cell < count; cell += 1) {
+      const wc = weight[cell];
+      const base = cell * n;
+      for (let k = 0; k < m; k += 1) pIn[k] = sigma[k * C + cls[base + seatOfNode[k]]];
+      for (let ti = 0; ti < T; ti += 1) {
+        const at = ti * n;
+        for (let s = 0; s < n; s += 1) {
+          const k = nodeOf[at + s];
+          q[s] = k < 0 ? 1 : (bitOf[at + s] === 1 ? pIn[k] : 1 - pIn[k]);
+        }
+        const sd = showdownOf[ti];
+        if (sd === null) {
+          for (let s = 0; s < n; s += 1) pay[s] = constPay[at + s];
+        } else {
+          let sum = 0;
+          for (let k = 0; k < sd.stored.length; k += 1) {
+            const v = paid[cell * stride + sd.offset + k];
+            pay[sd.stored[k]] = v;
+            sum += v;
+          }
+          for (const s of sd.folded) pay[s] = constPay[at + s];
+          pay[sd.last] = -(sum + sd.foldedSum);
+        }
+        for (let s = 0; s < n; s += 1) {
+          const k = nodeOf[at + s];
+          if (k < 0) continue;
+          let others = wc;
+          for (let j = 0; j < n; j += 1) if (j !== s) others *= q[j];
+          if (others === 0) continue;
+          U[(k * C + cls[base + s]) * 2 + bitOf[at + s]] += others * pay[s];
+        }
+      }
+    }
+  }
+
+  /** Best-response gain of every seat, in BB per hand, against `sigma` (in-probability per node and class). */
+  function gainsOf(sigma, U) {
+    values(sigma, U);
+    const gains = new Array(n).fill(0);
+    for (let k = 0; k < m; k += 1) {
+      let sum = 0;
+      for (let c = 0; c < C; c += 1) {
+        const at = (k * C + c) * 2;
+        const s = sigma[k * C + c];
+        sum += Math.max(U[at], U[at + 1]) - (s * U[at + 1] + (1 - s) * U[at]);
+      }
+      gains[seatOfNode[k]] += sum;
+    }
+    return gains.map((g) => g / (totalWeight * game.bb));
+  }
+
+  // Earlier seats' actions on the way to each node: [node, bit] pairs.
+  const chain = nodes.map((node) => {
+    const links = [];
+    for (let j = 0; j < node.seat; j += 1) {
+      links.push([nodeAt.get(`${j}:${node.prefix & ((1 << j) - 1)}`), (node.prefix >> j) & 1]);
+    }
+    return links;
+  });
+
+  /** Probability, per node and own class, that the earlier seats' play brings the hand to the node. */
+  function reachOf(sigma) {
+    const num = new Float64Array(m * C);
+    const den = new Float64Array(n * C);
+    for (let cell = 0; cell < count; cell += 1) {
+      const wc = weight[cell];
+      const base = cell * n;
+      for (let s = 0; s < n; s += 1) den[s * C + cls[base + s]] += wc;
+      for (let k = 0; k < m; k += 1) pIn[k] = sigma[k * C + cls[base + seatOfNode[k]]];
+      for (let k = 0; k < m; k += 1) {
+        let p = wc;
+        for (const [node, bit] of chain[k]) p *= bit === 1 ? pIn[node] : 1 - pIn[node];
+        num[k * C + cls[base + seatOfNode[k]]] += p;
+      }
+    }
+    return nodes.map((node, k) => Float64Array.from({ length: C }, (_, c) => {
+      const d = den[node.seat * C + c];
+      return d > 0 ? num[k * C + c] / d : 0;
+    }));
+  }
+
+  return {
+    spec, game, source, C, m, n, nodes, totalWeight, values, gainsOf, reachOf,
+  };
+}
+
+function profileFrom(model, sigma, extra) {
+  const { game, nodes, C } = model;
+  const reach = model.reachOf(sigma);
+  return {
+    ...extra,
+    cardModel: model.source.cardModel,
+    tableStdErrBound: model.source.stdErrBound,
+    nodes: nodes.map((node, k) => ({
+      key: node.key, seat: node.seat, history: node.history,
+      reach: reach[k], act: Float64Array.from(sigma.subarray(k * C, (k + 1) * C)),
+    })),
+    bb: game.bb,
+  };
+}
+
+/** Gain and reach of a given profile `acts` (node key -> in-probability per class). */
+export function analyzeProfile(spec, source, acts) {
+  const model = prepare(spec, source);
+  const sigma = new Float64Array(model.m * model.C);
+  model.nodes.forEach((node, k) => {
+    const row = acts?.[node.key];
+    if (!row || row.length !== model.C) throw refuse(`the profile has no ${model.C} probabilities for node ${node.key}`);
+    for (let c = 0; c < model.C; c += 1) {
+      if (!(row[c] >= 0 && row[c] <= 1)) throw refuse(`node ${node.key} class ${c}: ${row[c]} is not a probability`);
+      sigma[k * model.C + c] = row[c];
+    }
+  });
+  const gains = model.gainsOf(sigma, new Float64Array(model.m * model.C * 2));
+  const reach = Object.fromEntries(model.reachOf(sigma).map((r, k) => [model.nodes[k].key, r]));
+  return { gains, reach };
+}
+
+export function createSolver(rawSpec, source) {
+  const model = prepare(rawSpec, source);
+  const {
+    spec, m, C,
+  } = model;
+  const size = m * C;
+  const sigma = new Float64Array(size).fill(0.5);
+  const R0 = new Float64Array(size);
+  const R1 = new Float64Array(size);
+  const S0 = new Float64Array(size);
+  const S1 = new Float64Array(size);
+  const U = new Float64Array(size * 2);
+  const average = new Float64Array(size).fill(0.5);
+  let t = 0;
+  let done = false;
+  let converged = false;
+  let finalGains = null;
+  let finalResult = null;
+
+  const refreshAverage = () => {
+    for (let i = 0; i < size; i += 1) {
+      const total = S0[i] + S1[i];
+      average[i] = total > 0 ? S1[i] / total : 0.5;
+    }
+  };
+
+  function iterate() {
+    t += 1;
+    model.values(sigma, U);
+    const weightPositive = (t * Math.sqrt(t)) / (t * Math.sqrt(t) + 1); // t^1.5 / (t^1.5 + 1)
+    const decay = ((t - 1) * (t - 1)) / (t * t); // ((t - 1) / t)^2
+    for (let i = 0; i < size; i += 1) {
+      const s = sigma[i];
+      const u0 = U[2 * i];
+      const u1 = U[2 * i + 1];
+      const v = s * u1 + (1 - s) * u0;
+      R0[i] = R0[i] * (R0[i] > 0 ? weightPositive : 0.5) + (u0 - v);
+      R1[i] = R1[i] * (R1[i] > 0 ? weightPositive : 0.5) + (u1 - v);
+      S0[i] = S0[i] * decay + (1 - s);
+      S1[i] = S1[i] * decay + s;
+      const p0 = R0[i] > 0 ? R0[i] : 0;
+      const p1 = R1[i] > 0 ? R1[i] : 0;
+      sigma[i] = p0 + p1 > 0 ? p1 / (p0 + p1) : 0.5;
+    }
+    if (t % CHECK_EVERY === 0 || t === spec.maxIterations) {
+      refreshAverage();
+      const gains = model.gainsOf(average, U);
+      const ok = gains.every((g) => g <= spec.gainTarget);
+      if (ok || t === spec.maxIterations) {
+        done = true;
+        converged = ok;
+        finalGains = gains;
+      }
+    }
+  }
+
+  // A result is a snapshot the caller owns: every call returns fresh arrays, never the solver's cached ones.
+  const copyOf = (out) => ({
+    ...out,
+    gains: out.gains.slice(),
+    nodes: out.nodes.map((node) => ({ ...node, act: node.act.slice(), reach: node.reach.slice() })),
+  });
+
+  function result() {
+    if (done && finalResult !== null) return copyOf(finalResult);
+    refreshAverage();
+    const gains = done ? finalGains : model.gainsOf(average, U);
+    const out = profileFrom(model, average, {
+      done, converged, iterations: t, gains,
+    });
+    if (done) finalResult = copyOf(out);
+    return out;
+  }
+
+  return {
+    step(k) {
+      if (!Number.isInteger(k) || k < 1) throw new RangeError('step needs a whole number of iterations of at least 1');
+      for (let left = k; left > 0 && !done; left -= 1) iterate();
+      return { iterations: t, done, converged };
+    },
+    progress: () => ({ iterations: t, done, converged }),
+    result,
+  };
+}
