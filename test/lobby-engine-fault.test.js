@@ -400,7 +400,7 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //     applied a fold the loop had taken (path 3; tools/game-loop.js:8501-8512), before the manager reports
 //     playing (tools/session-manager.js:765-767), and before the loop publishes any new view (it unparks at
 //     tools/game-loop.js:8422). The journey starts its poll once playing is reported
-//     (test/browser/lobby-session-journey.mjs:297), so the poll's presses meet an open gate. The control
+//     (test/browser/lobby-session-journey.mjs:302), so the poll's presses meet an open gate. The control
 //     file is unreadable across its replacement once (readActionGatePaused then answers null,
 //     tools/session-control.js:19-20, 40-46), in path 3's named order 'reconnect before the fold applied,
 //     the gate opening across its read';
@@ -408,9 +408,9 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //   - the table's actions and reads that reach it (an action without `seat`, as the app server forwards it).
 // What stays a model is when these happen and when each output reaches the table (the loop's and the app
 // server's timing), and the app server's own refusals (APP_REFUSALS below), whose body is `{ code }` alone:
-// 409 GAME_PAUSED while the loop is down (tools/app-server.js:705-710), 503 SESSION_UNAVAILABLE while no
-// session runs (:733 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:744, :777 and
-// :809 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
+// 409 GAME_PAUSED while the loop is down (tools/app-server.js:706-711), 503 SESSION_UNAVAILABLE while no
+// session runs (:734 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:745, :778 and
+// :810 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
 // upstream connection is lost before the relay's headers.
 // Not recorded: a non-null `hint` and what a hint proof's mismatch writes (hints are off), `review`,
 // `training`, `trainingAnnotations` and `handReplays`, a `turnDeadline` (only a game with participants has
@@ -450,10 +450,10 @@ const RELAY_KIND = { snapshot: 'snapshot', 'action-status': 'status', action: 'a
 // The app server's refusals (tools/app-server.js), each code with its status: proxyGame's method check
 // (405), its token and epoch checks (401, 409 STALE_GAME), its query check (400 BAD_QUERY), bodyOf's
 // size and JSON checks (413, 400 BAD_JSON) and the `token` field's refusal (400 BAD_COMMAND), the action
-// refused while the loop is down (409 GAME_PAUSED, :705-710), no session (503 SESSION_UNAVAILABLE,
-// :733), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :744, :777 and :809), and the
-// upstream connection lost before the relay's headers (409 APP_UNAVAILABLE, openUpstream :66 and
-// hostError :1002-1014).
+// refused while the loop is down (409 GAME_PAUSED, :706-711), no session (503 SESSION_UNAVAILABLE,
+// :734), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :745, :778 and :810), and the
+// upstream connection lost before the relay's headers (409 APP_UNAVAILABLE, openUpstream :67 and
+// hostError :1003-1015).
 const APP_REFUSALS = { METHOD_NOT_ALLOWED: 405, UNAUTHORIZED: 401, STALE_GAME: 409, BAD_QUERY: 400, PAYLOAD_TOO_LARGE: 413, BAD_JSON: 400,
   BAD_COMMAND: 400, GAME_PAUSED: 409, SESSION_UNAVAILABLE: 503, RELAY_UNAVAILABLE: 503, APP_UNAVAILABLE: 409 };
 const appRefusal = (code, exchange = null) => {
@@ -609,7 +609,7 @@ function appTable(network, clock, relay) {
     reported = provenance.length;
     assert.deepEqual(provenance, [], 'every answer and stream record the table got came from the recorded relay or the app server\'s own refusals');
   };
-  // #397 b1: a relay record app.js fails to apply (es.onmessage, app.js:2454: it says so on the console, and
+  // #397 b1: a relay record app.js fails to apply (es.onmessage, app.js:2501: it says so on the console, and
   // shuts the connection) is noted the same way: no case here means one, and what it would show is the
   // harness's missing part, not the table.
   const pageConsole = { ...console, error: (...args) => { violation(`the page reported an error: ${args.join(' ').slice(0, 300)}`); } };
@@ -741,7 +741,7 @@ function appTable(network, clock, relay) {
     return serve(exchange, signal);
   };
   // The page's response to an envelope: its body (the text, or the stream's) read once, and its content type
-  // as the relay or the app server sent it (the app server passes the relay's on, tools/app-server.js:812).
+  // as the relay or the app server sent it (the app server passes the relay's on, tools/app-server.js:813).
   // #397 b1: as a browser's, a read of the body once the request's signal has aborted rejects with an
   // AbortError.
   const pageResponse = ({ status, text = null, body = null, contentType = null }, signal) => {
@@ -774,7 +774,7 @@ function appTable(network, clock, relay) {
   // just before it leaves; once the relay has received it its effect stays (a POST keeps its receipt) and
   // only the answer is lost; after the answer, a read of its body rejects. #397 b2: on its way between the
   // two (held before the relay), an abort ends it: the app server ends its own request to the relay when the
-  // page's connection closes (tools/app-server.js:751), and the relay never receives it (`admit`).
+  // page's connection closes (tools/app-server.js:752), and the relay never receives it (`admit`).
   // The code the controller gives a lost answer: the error's message. Only the controller aborts an action,
   // when its time runs out, and it then says so itself (action-controller.js bounded).
   const lostAs = (error) => (error?.name === 'AbortError' ? 'TIMEOUT' : String(error?.message));
@@ -1303,7 +1303,7 @@ const HAND_OVER = new Set();
 const noteHandOver = (state, view) => { if (legalFor(state).handOver) HAND_OVER.add(view); return view; };
 // The host's views as the engine projects them (engine/views.js viewFor, as engine/cli.js:402-413 hands
 // them to the loop), in a game set up as the lobby journey's is: the settings the journey starts with
-// (test/browser/lobby-session-journey.mjs:185-215; the lobby's defaults, shared/game-setup.js, with the
+// (test/browser/lobby-session-journey.mjs:190-220; the lobby's defaults, shared/game-setup.js, with the
 // strong deal) passed as the loop passes them to the engine's init (tools/game-loop.js:8840-8847,
 // engineInitFlags) and as init builds the game (engine/cli.js cmdInit, engine/game-archive.js
 // initGameDir: cash training, the host '나' and five AI seats named from the personas, 100 BB, 20 hands,
@@ -1830,7 +1830,7 @@ function relayRecording(oracle = relayOracle()) {
       return republish();
     },
     // An action reaching the relay, as the app server forwards it (the table's object without `seat`,
-    // tools/app-server.js:757-763): the relay's answer, bound to the request, and what it wrote. #397 b2:
+    // tools/app-server.js:758-764): the relay's answer, bound to the request, and what it wrote. #397 b2:
     // the body is the request's own; and a request the page gave up on its way never reaches the relay.
     action(exchange) {
       exchange.admit();
@@ -2164,7 +2164,7 @@ async function refusedFold({ note = '', dropAt = null, outage = 1 } = {}) {
     }
     if (endpoint === 'action') {
       if (relay.gate) await relay.gate;
-      // app-server.js:705-710 refuses an action while the loop is down; the resumed relay answers it.
+      // app-server.js:706-711 refuses an action while the loop is down; the resumed relay answers it.
       // The app server's refusal while the loop is down: its body is the code alone (tools/app-server.js:689).
       if (!relay.up) return appRefusal('GAME_PAUSED', exchange);
       // The app server's pinned read meets the engine replacing state.json: 503, and the relay never sees it.
@@ -2622,7 +2622,7 @@ for (const order of PATH_ONE_ORDERS) {
 // In every case the loop applies the fold before the gate opens (tools/game-loop.js:8292-8299, the pause
 // barrier; :8193), and the gate opens before the poll starts: the manager reports playing after that
 // (tools/session-manager.js:738-743), and the journey starts its poll only then
-// (test/browser/lobby-session-journey.mjs:297). So the retry is pressed only once the fold is applied. `#383 app orders` below runs
+// (test/browser/lobby-session-journey.mjs:302). So the retry is pressed only once the fold is applied. `#383 app orders` below runs
 // every order of these events, these and more. Across the named cases of both paths, onopen starts
 // with the controller in each phase #383's paths reach when the stream reconnects: unknown, idle,
 // sending, reconciling, unreceived and accepted. The others are not reached there. A drop puts the
@@ -3260,7 +3260,7 @@ function displayRelay() {
     // A case that checks the harness answers the next request for `forge.endpoint` itself, once.
     if (relay.forge && (endpoint === relay.forge.endpoint || relay.forge.endpoint === 'events?' && endpoint.startsWith('events?'))) { const { answer } = relay.forge; relay.forge = null; return answer(exchange, serve, signal); }
     // A planned refusal of the next stream: the app server's own, before the relay's headers (#397:
-    // 409 APP_UNAVAILABLE, openUpstream's lost upstream socket, tools/app-server.js:66).
+    // 409 APP_UNAVAILABLE, openUpstream's lost upstream socket, tools/app-server.js:67).
     if (endpoint.startsWith('events?') && relay.streamRefusals.length) return appRefusal(relay.streamRefusals.shift(), exchange);
     if (endpoint.startsWith('events?')) { relay.attaches.push(Number(new URLSearchParams(endpoint.split('?')[1]).get('after'))); return serve(endpoint, signal); }
     // A planned refusal of the next snapshot read: the app server's 503 while the relay it would pin is
@@ -3797,7 +3797,7 @@ test('#397: an action whose time runs out after the relay received it is aborted
 });
 
 // #397 b2: the same time running out while the fold is still on its way to the relay: the app server ends its
-// own request when the page's connection closes (tools/app-server.js:751), and the relay never receives it.
+// own request when the page's connection closes (tools/app-server.js:752), and the relay never receives it.
 test('#397: an action whose time runs out on its way to the relay never reaches it, and the table offers the same request again', POLL, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { relay, rec, app } = recordedTable();

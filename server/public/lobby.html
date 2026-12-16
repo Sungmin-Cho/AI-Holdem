@@ -141,8 +141,31 @@
                   ><label class="ui-field" id="level-every-field" hidden
                     ><span class="ui-label">블라인드 상승 주기 (핸드)</span>
                     <input class="ui-input ui-num" name="levelEvery" type="number" value="8" min="1"
+                  /></label
+                  ><label class="ui-field"
+                    ><span class="ui-label">앤티</span>
+                    <span class="ui-select-wrap"><select name="ante" class="ui-select">
+                      <option value="off" selected>없음</option>
+                      <option value="bb">BB 앤티</option>
+                    </select></span></label
+                  ><label class="ui-field" id="ante-percent-field" hidden
+                    ><span class="ui-label">앤티 크기 (BB의 %)</span>
+                    <input class="ui-input ui-num" name="anteBbPercent" type="number" value="100" min="10" max="100"
+                  /></label
+                  ><label class="ui-field"
+                    ><span class="ui-label">상금 구조</span>
+                    <span class="ui-select-wrap"><select name="payouts" class="ui-select">
+                      <option value="winner-take-all" selected>승자 독식</option>
+                      <option value="sng-50-30-20">50 / 30 / 20% (3명부터)</option>
+                      <option value="mtt-ft-9">파이널 테이블 9자리 (9명)</option>
+                      <option value="custom">직접 입력</option>
+                    </select></span></label
+                  ><label class="ui-field" id="payout-shares-field" hidden
+                    ><span class="ui-label">순위별 상금 (%)</span>
+                    <input class="ui-input ui-num" name="payoutShares" value="50, 30, 20" inputmode="decimal" autocomplete="off"
                   /></label>
                 </div>
+                <p class="ui-help" id="tournament-rules-help">BB 앤티는 큰 블라인드 자리가 블라인드를 낸 뒤 한 번에 내는 죽은 돈입니다. 상금은 실제 돈이 아닌 비율이고, 테이블의 상금 지분은 칩 비율로 순위 확률을 잡은 ICM(Malmuth-Harville) 추정입니다. 앤티가 있거나 두 자리 이상에 상금을 주는 게임의 결정은 기준표 점수에 넣지 않습니다.</p>
                 <p class="ui-help" id="level-time-help">시간 방식은 레벨마다 플레이한 시간을 잽니다. 일시정지한 동안은 멈추고, 레벨 시간이 다 되면 다음 핸드부터 블라인드가 한 단계 오릅니다.</p>
               </section>
               <section class="detail-group" aria-labelledby="group-assist">

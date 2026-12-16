@@ -22,6 +22,12 @@
 .header-spacer { flex: 1; }
 .shell-context { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); color: var(--c-text-2); font-size: var(--fs-13); min-width: 0; }
 .shell-context .ui-num { color: var(--c-text); }
+/* An ante makes the line longer than a crowded header has room for. In a game with one, above phone
+   width, the header takes another row before it squeezes its buttons, so the line can show every label. */
+@media not all and (max-width: 767px) {
+  body.has-game:has(.shell-ante) > .app-header { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--sp-1); }
+  body.has-game .shell-context:has(.shell-ante) { flex: 1000 1 200px; overflow-wrap: anywhere; }
+}
 .app-header .ui-btn { min-height: 40px; }
 .member-controls { display: flex; align-items: center; gap: var(--sp-2); }
 .member-role { color: var(--c-text-2); font-size: var(--fs-13); font-weight: 600; white-space: nowrap; }
@@ -108,8 +114,12 @@ body.has-game #final { flex: none; max-height: 45vh; overflow: auto; margin: 0; 
   body.has-game .member-role,
   body.has-game .help-menu__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   body.has-game .app-header .ui-btn { padding: 0 var(--sp-2); }
-  /* The hand context gets its own line under the controls. */
-  body.has-game .shell-context { order: 10; flex: 1 0 100%; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  /* The hand context gets its own line under the controls, always one line high, as the table below
+     takes the rest of the screen. A longer one (an ante, large blinds) scrolls sideways like the
+     table's own top bar. */
+  body.has-game .shell-context { order: 10; flex: 1 0 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  /* A lost connection comes first in a game with an ante, and stays in view however far the line is scrolled. */
+  body.has-game .shell-context:has(.shell-ante) > :has(.shell-conn) { order: -1; position: sticky; left: 0; margin-right: calc(-1 * var(--sp-3)); padding-right: var(--sp-3); background: var(--c-bg); }
   body.has-game #help-menu { width: var(--tap); padding: 0; }
   body.has-game #help-menu::before { content: "?" / ""; font-size: var(--fs-16); }
   /* The table's HUD row holds its tools on the right: the pause note takes the
@@ -151,4 +161,5 @@ body.has-game #final { flex: none; max-height: 45vh; overflow: auto; margin: 0; 
 .final-highlight.is-neg .final-highlight-value {color:var(--c-neg);}
 .final-highlight .btn {justify-self:start;}
 .final-ranking tr.is-viewer td {color:var(--c-info-text);font-weight:700;}
+#final-stacks tr > :first-child, .final-ranking tr > :first-child {white-space:nowrap;}
 .final-pots {padding-left:1.2rem;}

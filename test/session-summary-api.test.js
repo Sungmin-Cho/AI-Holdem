@@ -91,7 +91,7 @@ test('participant final uses complete cached net and rank without triggering a b
 
 // Issue 406 (round i22): with the real summary cache, a participant's final net and rank come
 // only from a summary built under the state's rules and from the archives it read.
-test('participant final net and rank follow the state rules and the archives the cached summary read',async t=>{
+test('participant final net follows the state rules and the archives the cached summary read; a place comes from the state alone',async t=>{
  const f=await fixture(t,{initial:'completed',mode:'tournament'});
  // Heads-up host against the guest at 25/50: the small blind raises to 150, the big blind folds
  // its blind and its ante.
@@ -113,9 +113,10 @@ test('participant final net and rank follow the state rules and the archives the
  assert.equal(built.complete,true);
  const winner=game.lastHand.pots[0].winners[0].playerId;
  const finalOf=async()=>(await (await fetch(f.app.publicOrigin+'/api/p/state',{headers:f.participant})).json()).game.final.stacks;
- const ranked=rows=>rows.map(row=>[row.playerId,row.net??null,row.rank??null]).sort((a,b)=>a[0].localeCompare(b[0]));
- const absent=rows=>rows.every(row=>!Object.hasOwn(row,'net')&&!Object.hasOwn(row,'rank'));
- const expected=[['h1',winner==='h1'?75:-75,winner==='h1'?1:2],['user',winner==='user'?75:-75,winner==='user'?1:2]];
+ // Both are still in play, so neither has a place yet, whether or not a summary is kept.
+ const ranked=rows=>rows.map(row=>[row.playerId,row.net??null,row.rank]).sort((a,b)=>a[0].localeCompare(b[0]));
+ const absent=rows=>rows.every(row=>!Object.hasOwn(row,'net')&&row.rank===null);
+ const expected=[['h1',winner==='h1'?75:-75,null],['user',winner==='user'?75:-75,null]];
  assert.deepEqual(ranked(await finalOf()),expected);
  // The state restored under a 100% ante: the 50% summary is not this game's.
  const stateFile=path.join(f.root,'state.json'),saved=fs.readFileSync(stateFile);
