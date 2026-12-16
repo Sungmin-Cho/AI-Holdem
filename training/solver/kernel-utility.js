@@ -82,12 +82,12 @@ export function generalUtility(spot, table) {
 }
 
 /**
- * The kernel's own check of an internal utility (a worker receives it in a message, a local solve from its caller): shape, the bound its kind has (chip EV: the pot and both
- * stacks; a general table: UTILITY_LIMIT; a bound of its own would let a value past every range check), and every
- * value within it. Chip EV is the spot's own table and no other: the batched terminals compute a win, a loss and a tie
- * from the pot, so other values would give one answer in lanes and another without. Returns a new utility with tables
- * of its own: each table is read once, all before any is checked, and copied, and the copy is what is checked and
- * solved, whatever is written into the given one later.
+ * The kernel's own check of an internal utility (a worker receives it in a message, a local solve from its caller):
+ * shape, the bound its kind has (chip EV: the pot and both stacks; a general table: UTILITY_LIMIT; a bound of its own
+ * would let a value past every range check), and every value within it. Chip EV is the spot's own table and no other:
+ * the batched terminals compute a win, a loss and a tie from the pot, so other values would give one answer in lanes
+ * and another without. Returns a new utility with tables of its own: each table is read once, all before any is
+ * checked, and copied, and the copy is what is checked and solved, whatever is written into the given one later.
  */
 export function checkUtility(spot, utility) {
   const { templates } = spot.templateSet;
