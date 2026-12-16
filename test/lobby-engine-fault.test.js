@@ -17,7 +17,7 @@ import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtur
 import { createRelayOracle } from './helpers/relay-oracle.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
-import { publicSnapshot, startServer } from '../server/server.js';
+import { startServer } from '../server/server.js';
 import { createSessionControl } from '../tools/session-control.js';
 import { applyAction, blindsForLevel, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
@@ -384,7 +384,8 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // relay output a case hands the table (a frame, a 'hint-clear', a heartbeat, what a stream's attach writes,
 // a snapshot, an action status, an action's answer) is what server/server.js wrote for the inputs the case
 // gave it so far, in a solo lobby game's store with hints off and control protocol 1, as in the lobby
-// journey. The case gives the relay:
+// journey (#403's spectator cases: that of a tournament with a participant, SPECTATOR_VIEWS). The case gives
+// the relay:
 //   - the loop's publications, as tools/publish.js buildBody makes them: the engine's own projection of the
 //     host's seat (engine/views.js viewFor; FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW below) in a game with the
 //     journey's setup (its 20 hands and strong deal among them), with `legal.stateVersion` the saved
@@ -415,9 +416,7 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // :821 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
 // upstream connection is lost before the relay's headers.
 // Not recorded: a non-null `hint` and what a hint proof's mismatch writes (hints are off), `review`,
-// `training`, `trainingAnnotations` and `handReplays`, a `turnDeadline` (only a game with participants has
-// one: tools/session-manager.js actionTimeoutMsFor), the frames and snapshots of participants
-// and spectators (a solo store: #403's spectator cases build their own, and only those), the loop's views
+// `training`, `trainingAnnotations` and `handReplays`, the frames and snapshots of participants, the loop's views
 // between APPLIED_VIEW and NEXT_VIEW (the rest of hand 1 and its result), and the relay's 503s of a
 // recovery (server/server.js:1264, :1797).
 // Nor is the browser's behaviour in general (CSS, hiding through the DOM, fetch), beyond what the fake
@@ -507,6 +506,7 @@ function appSources() {
     part('async function sendAction(action, amount) {', '\n}'),
     part('let foldArmedFor = null;', '\n}'),
     part("$('btn-fold').addEventListener('click', () => {", '\n});'),
+    part("$('btn-call').addEventListener('click',", '\n'),
     stream.replace(uuidImport, "const { uuid } = await importModule('./uuid.js');"),
   ].join('\n');
   const transport = fs.readFileSync(new URL('../server/public/app-transport.js', import.meta.url), 'utf8').replace(/^export /gm, '');
@@ -584,9 +584,9 @@ function appTable(network, clock, relay) {
   const scripts = appSources();
   const table = fakeTable({ bar: false, connected: false });
   const tableNode = (id) => table.document.querySelector('#table').contentDocument.querySelector(`#${id}`);
-  // The fake retry and fold buttons dispatch a click to the listeners added to them, as a button does.
+  // The fake retry, fold and call buttons dispatch a click to the listeners added to them, as a button does.
   const listeners = {};
-  for (const id of ['action-retry', 'btn-fold']) {
+  for (const id of ['action-retry', 'btn-fold', 'btn-call']) {
     const button = tableNode(id), added = listeners[id] = [], press = button.click;
     button.addEventListener = (type, listener) => { if (type === 'click') added.push(listener); };
     button.click = function () { if (this.disabled) return; press.call(this); for (const listener of added) listener({ type: 'click' }); };
@@ -671,26 +671,30 @@ function appTable(network, clock, relay) {
   let answeredOn = null;
   // Each time app.js puts the connection mark on: whether a stream was attached, how many of the table's
   // reads were on their way, and whether a snapshot read started on that stream had been answered, at
-  // that instant.
+  // that instant. And what the table held then (`marked`): the transport reads the stream only after.
   const markings = [];
+  let marked = null;
   {
     const conn = tableNode('conn'), toggle = conn.classList.toggle;
     conn.classList.toggle = function (name, on) {
       const was = conn.classes.includes('on'), now = toggle.call(this, name, on);
-      if (name === 'on' && now && !was) markings.push({ attached: attached !== null, reading, answered: attached !== null && answeredOn === attached });
+      if (name === 'on' && now && !was) {
+        markings.push({ attached: attached !== null, reading, answered: attached !== null && answeredOn === attached });
+        marked = { role: context.heldView()?.viewerRole, notice: { hidden: tableNode('action-notice').hidden, text: tableNode('action-notice').textContent } };
+      }
       return now;
     };
   }
   // A record of the relay's on the attached stream (the blank line that ends it added): one the recorded
-  // relay wrote, or a spectator's frame the case builds itself (`exempt`: #403's spectator cases, below).
+  // relay wrote.
   // #397 b1: and in the order the relay wrote it on that connection (what its attach wrote, then each record
   // it wrote to its host streams since, relayRecording's `writes`): one connection delivers its records in
   // order, late or not at all, never one before another the relay wrote before it. The relay's heartbeat
   // is its own timer's, on each connection (server/server.js:1718-1722), and has no place in that order.
   const written = () => [...attached.opened, ...relay.writesSince(attached.writtenFrom)];
-  const send = (record, { exempt = false } = {}) => {
-    if (!exempt && !relay.wrote(record)) violation(`a stream record the relay did not write: ${record.slice(0, 120)}`);
-    else if (!exempt && !relay.isHeartbeat(record)) {
+  const send = (record) => {
+    if (!relay.wrote(record)) violation(`a stream record the relay did not write: ${record.slice(0, 120)}`);
+    else if (!relay.isHeartbeat(record)) {
       const order = written();
       const at = order.indexOf(record, attached.delivered);
       if (at === -1) violation(`a stream record the relay did not write on this connection: ${record.slice(0, 120)}`);
@@ -807,8 +811,7 @@ function appTable(network, clock, relay) {
           : source === 'relay' && response.kind !== RELAY_KIND[endpoint] ? `a relay ${response.kind} answer to a request for ${endpoint}`
             : source === 'app' && answers !== exchange ? 'an app server refusal made for another request'
               : source === 'app' && exchange.forwarded ? 'an app server refusal of a request the relay saw'
-                : source === 'case' && (!relay.spectating || answers !== exchange || endpoint !== 'snapshot') ? 'a snapshot of the case\'s own outside the spectator\'s cases'
-                  : source === 'stream' && (answers !== exchange || !endpoint.startsWith('events?')) ? 'a stream for a request that is not the stream\'s' : null;
+                : source === 'stream' && (answers !== exchange || !endpoint.startsWith('events?')) ? 'a stream for a request that is not the stream\'s' : null;
       if (broken) { violation(`${broken} (${endpoint})`); throw new TableTypeError('Failed to fetch'); }
       return response;
     })();
@@ -954,7 +957,7 @@ function appTable(network, clock, relay) {
   Object.assign(context, { transportFetch, appGameId, appEpoch, participantMode, authToken });
   scripts.app.runInContext(context);
   assert.ok(es, 'app.js opens the event stream');
-  assert.deepEqual({ retry: listeners['action-retry'].length, fold: listeners['btn-fold'].length }, { retry: 1, fold: 1 }, 'app.js adds one click listener to the retry button and one to fold');
+  assert.deepEqual({ retry: listeners['action-retry'].length, fold: listeners['btn-fold'].length, call: listeners['btn-call'].length }, { retry: 1, fold: 1, call: 1 }, 'app.js adds one click listener to the retry button, one to fold and one to call');
   return {
     table, posts, loading: context.loading,
     get controller() { return context.actionController; },
@@ -1100,6 +1103,14 @@ function appTable(network, clock, relay) {
       assert.ok(lastSend, 'the press sent an action');
       return { sent: lastSend };
     },
+    // #397 b6: the host's call of the open decision, from the bar's button: `{ sent }`, as pressFold's.
+    async pressCall() {
+      assert.equal(this.offered('btn-call'), true, 'the call is shown and enabled');
+      lastSend = null;
+      tableNode('btn-call').click();
+      assert.ok(lastSend, 'the press sent an action');
+      return { sent: lastSend };
+    },
     // A plain click on fold, or on the retry, as a player's: no checks of its own (a disabled button
     // ignores it).
     clickFold: () => tableNode('btn-fold').click(),
@@ -1114,20 +1125,6 @@ function appTable(network, clock, relay) {
       assert.ok(frame.revision > (history.at(-1)?.revision ?? 0) && relay.wrote(frame.record), 'a frame the recorded relay committed');
       history.push(frame);
     },
-    // #403 ②: once the host's seat is out of a tournament the relay sends the host's stream, instead of its
-    // frames, a snapshot of the spectator's view at each new revision (server/server.js sendCommitted
-    // :1273-1278, publicSnapshot :984-990): `{ snapshot }`, with no hint. The recorded relay is a solo
-    // lobby game's, with no tournament to leave: these frames are the case's own (#397's exception for
-    // the spectator's cases, recorded with the spectator's axis later), and only these.
-    spectate: ({ revision, snapshot }) => {
-      if (!attached) return;
-      assert.ok(relay.spectating, 'the case sends its own spectator\'s frame only once the host\'s seat is out');
-      assert.equal(snapshot.viewerRole, 'spectator', 'a spectator\'s frame');
-      // #397 b5: on one connection it comes after all the relay wrote there before it.
-      assert.deepEqual(written().slice(attached.delivered), [], 'the spectator\'s frame follows every record the relay wrote on this connection before it');
-      send(`id: ${revision}\ndata: ${JSON.stringify({ snapshot })}`, { exempt: true });
-      attached.lastRevision = revision;
-    },
     broadcast,
     // #397 b5: a stream that lagged catches up: each record the relay wrote on this connection that the table has
     // not had, in the relay's order, the 'hint-clear' of an action from another page among them.
@@ -1139,6 +1136,8 @@ function appTable(network, clock, relay) {
         else hintClears += 1;
       }
     },
+    // The records of the relay's the attached stream has brought the table (its heartbeats apart).
+    delivered: () => written().slice(0, attached.delivered),
     // Whether a committed frame is still on its way to the attached stream.
     get behind() { return attached !== null && history.some(({ revision }) => revision > attached.lastRevision); },
     // The relay accepted an action: the 'hint-clear' it wrote to every host stream (server/server.js
@@ -1290,6 +1289,8 @@ function appTable(network, clock, relay) {
         release: async () => { if (readHold === hold) readHold = null; hold.resolve(); await this.settled(); },
       };
     },
+    // What the table held as it last put its connection mark on.
+    get marked() { return marked; },
     // What the poll reads of the connection and the notice.
     connected: () => tableNode('conn').classList.contains('on'),
     // The words the connection mark shows beside it (#conn-text).
@@ -1481,7 +1482,11 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
 // fold ends that hand with (APPLIED_VIEW); the start of hand 2, whose level two minutes of play have raised
 // and whose big blind is the host's last chip (HAND2_VIEW); and the view after the AI seat calls it: the
 // board runs out, the host is out, and the game is over (OVER_VIEW).
-const TIMED_LEVEL_MINUTES = 2;
+// #397 b6: when the case has the loop do these (timedAt, in milliseconds from hand 1's start), and the time
+// played by then, which the level's clock goes by: the play clock stands still from a pause until play resumes
+// (tools/game-loop.js closePlayClock, openPlayClock), and hand 2 starts as it resumes, the level's minutes played.
+const TIMED_LEVEL_MINUTES = 2, TIMED_PAUSED_AT = 121_000, TIMED_RESUMED_AT = 125_000;
+const timedPlayMs = (ms) => (ms < TIMED_PAUSED_AT ? ms : ms < TIMED_RESUMED_AT ? TIMED_PAUSED_AT : ms - (TIMED_RESUMED_AT - TIMED_PAUSED_AT));
 const TIMED_VIEWS = (() => {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
@@ -1491,7 +1496,7 @@ const TIMED_VIEWS = (() => {
   const fold = viewFor(state, HOST_ID), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
   const applied = noteHandOver(state, viewFor(state, HOST_ID)), appliedEvents = events;
-  ({ state, events } = step(startHand(state, { rng, playMs: TIMED_LEVEL_MINUTES * 60_000 })));
+  ({ state, events } = step(startHand(state, { rng, playMs: timedPlayMs(TIMED_RESUMED_AT) })));
   const hand2 = viewFor(state, HOST_ID), hand2Events = events;
   ({ state, events } = step(applyAction(state, legalFor(state).toAct, 'call')));
   const over = noteHandOver(state, viewFor(state, HOST_ID)), overEvents = events;
@@ -1500,6 +1505,46 @@ const TIMED_VIEWS = (() => {
   assert.ok(hand2Events.some((event) => event.type === 'level_up'), 'hand 2\'s start raises the level');
   return { FOLD_VIEW: fold, APPLIED_VIEW: applied, HAND2_VIEW: hand2, OVER_VIEW: over, NEXT_VIEW: hand2, NEXT_APPLIED_VIEW: undefined,
     EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [hand2, hand2Events], [over, overEvents]]) };
+})();
+// #397 b6: the views of a tournament with a participant, as the engine plays it (levels by hands): the host's
+// decision that opens hand 1, which it folds (APPLIED_VIEW: the participant's turn); its decision in hand 2, on an
+// all-in that covers it (NEXT_VIEW); the view its call ends that hand with, the host out and the game going on
+// (OUT_VIEW); and the view the AI seat's call ends the game with in hand 3, the participant out (OVER_VIEW). The
+// loop's views between these are not recorded, as between APPLIED_VIEW and NEXT_VIEW of the journey's game.
+// SAVED: what the relay reads of the game as it takes each: the state the engine saved with it, the roster its init
+// wrote (engine/game-archive.js:437-454), and each human seat's view (engine/cli.js:346-355).
+const SAVED = new Map();
+const SPECTATOR_VIEWS = (() => {
+  const [persona] = generatePersonas(1, { excludeNames: ['나', '민준'] }), participant = { playerId: 'h1', name: '민준', participantId: 'part-1' };
+  const rng = mulberry32(406), EVENTS_OF = new Map();
+  let events = [], state = { ...createGame({ aiCount: 1, startStack: 5000, blinds0: [25, 50], names: [persona.name], mode: 'tournament', hostName: '나', button: 2,
+    participants: [participant], seatOrder: [HOST_ID, participant.playerId, persona.playerId] }), sessionToken: 'session-token-383', stateVersion: 1 };
+  const players = [{ playerId: HOST_ID, name: '나', kind: 'human' }, { ...participant, kind: 'human' }, { ...persona, kind: 'ai' }]
+    .map((row) => ({ ...row, seat: state.seats.findIndex(({ playerId }) => playerId === row.playerId) }));
+  const play = (result) => { state = { ...result.state, stateVersion: result.state.stateVersion + 1 }; events = result.events.filter((event) => event.visibility === 'public'); };
+  const act = (playerId, action, amount) => { assert.equal(legalFor(state).toAct, playerId, `the turn is ${playerId}'s`); play(applyAction(state, playerId, action, amount)); };
+  const allIn = (playerId) => act(playerId, 'raise', legalFor(state).maxRaiseTo);
+  const published = () => {
+    const view = noteHandOver(state, viewFor(state, HOST_ID));
+    SAVED.set(view, { state, players, views: { [HOST_ID]: view, [participant.playerId]: viewFor(state, participant.playerId) } });
+    EVENTS_OF.set(view, events);
+    return view;
+  };
+  play(startHand(state, { rng }));
+  const FOLD_VIEW = published();
+  act(HOST_ID, 'fold');
+  const APPLIED_VIEW = published();
+  act('h1', 'fold');
+  play(startHand(state, { rng })); act('h1', 'fold'); allIn(persona.playerId);
+  const NEXT_VIEW = published();
+  act(HOST_ID, 'call');
+  const OUT_VIEW = published();
+  play(startHand(state, { rng })); act(persona.playerId, 'call'); allIn('h1'); act(persona.playerId, 'call');
+  const OVER_VIEW = published();
+  assert.deepEqual([FOLD_VIEW.legal?.toAct, APPLIED_VIEW.toAct, NEXT_VIEW.legal?.toAct, NEXT_VIEW.legal?.canRaise, NEXT_VIEW.legal?.canCheck], [HOST_ID, 'h1', HOST_ID, false, false], 'whose turn each view shows');
+  assert.deepEqual([OUT_VIEW, OVER_VIEW].map(({ handNo, handInProgress, gameOver, seats }) => [handNo, handInProgress, gameOver, seats.filter(({ out }) => out).map(({ playerId }) => playerId)]),
+    [[2, false, false, [HOST_ID]], [3, false, true, [HOST_ID, 'h1']]], 'the host goes out of a game that goes on, and then the game ends');
+  return { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW: OUT_VIEW, OUT_VIEW, OVER_VIEW, EVENTS_OF };
 })();
 // Late in the session: the fold's decision in hand 19 and the recovered one in hand 20, its last.
 const LATE_VIEWS = journeyViews(1, { policySeed: 1, strictShapes: false, played: 18 });
@@ -1611,7 +1656,7 @@ assert.deepEqual(['f', 'n'].map((mark) => [...new Set(POLICY_SETS.map(([, views]
   ['f', 'n'].map((mark) => POLICY_SHAPES.filter(([marks]) => marks.includes(mark)).map(([, shape]) => shape)),
   'the policy runs meet each shape the sweep found, on the fold\'s decision and on the recovered one');
 const EVENTS_OF = new Map([JOURNEY_VIEWS, FREE_CHECK_VIEWS, FREE_CHECK_NEXT_VIEWS, ...RAISE_SETS.map(([, views]) => views), ...SHAPE_SETS.map(([, views]) => views),
-  ...POLICY_SETS.map(([, views]) => views), TIMED_VIEWS, LATE_VIEWS].flatMap((views) => [...views.EVENTS_OF]));
+  ...POLICY_SETS.map(([, views]) => views), TIMED_VIEWS, SPECTATOR_VIEWS, LATE_VIEWS].flatMap((views) => [...views.EVENTS_OF]));
 // The drive's clicks of fold on the fold's decision: two when the first arms it.
 const driveClicks = () => (FOLD.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold']);
 async function withViews(views, run) {
@@ -1623,7 +1668,7 @@ async function withViews(views, run) {
 // case hands the table (a frame, a 'hint-clear', a heartbeat, the records of an attach, the answer to a
 // snapshot or status read and to an action) is what server/server.js wrote for the history of inputs the
 // case has given it so far, in the solo lobby game's store (the journey's session token, hints off,
-// control protocol 1). The inputs are the loop's (its publications, its waits, the gate it opens) and the
+// control protocol 1), or in that of a game with a participant, whose saves are inputs too (SAVED). The inputs are the loop's (its publications, its waits, the gate it opens) and the
 // actions and reads that reach the relay; what stays a model is when they happen and when the outputs
 // reach the table, and the app server's own refusals (appRefusal). One recording oracle serves the file:
 // a history two cases share is recorded once.
@@ -1632,11 +1677,12 @@ let RELAY_ORACLE = null;
 // computed apart from the relay: it keeps the newest entries `{ revision, at, payload }` whose JSON fits
 // HISTORY_BUDGET_BYTES, 1 MiB, and always the newest (server/server.js:60, trimHistoryBudget :357-364,
 // :1617). `at` is an ISO time, 24 characters; the payload is the frame's data less the hint the relay adds
-// when it writes it (sendCommitted).
+// when it writes it (sendCommitted). (`kept`: the frame as the relay writes it to the host from that history. #397
+// b6: while the host watches as a spectator it wrote something else, the snapshot `record`: rec.publish.)
 const HISTORY_BUDGET_BYTES = 1024 * 1024;
 function heldFrames(frames) {
-  const sizes = frames.map(({ revision, record }) => {
-    const { hint, ...payload } = frameData(record);
+  const sizes = frames.map(({ revision, kept }) => {
+    const { hint, ...payload } = frameData(kept);
     assert.equal(hint, null, 'a frame of a game with hints off');
     return Buffer.byteLength(JSON.stringify({ revision, at: '2000-01-01T00:00:00.000Z', payload }));
   });
@@ -1658,6 +1704,11 @@ const resultHoldOf = (view, startAt) => {
 // The loop's long poll of the relay for the host's action (tools/game-loop.js waitMs :1101, waitOnlyForUser
 // :8395; with no turn deadline in a solo game it is always this long), and its drain's, which waits for nothing.
 const LOOP_WAIT_MS = 60000, DRAIN_WAIT_MS = 0;
+// #397 b6: a human's turn in a game with a participant has a limit (the room's, at most ten minutes:
+// shared/game-setup.js:180-184), and the loop sends its end with the view that opens the decision (tools/
+// game-loop.js humanDeadline, publishEnvelope :4759-4763). The limit here, so that each long poll of the loop's is
+// as long as a solo game's (waitOnlyForUser :8396-8399).
+const ACTION_TIMEOUT_MS = 600_000;
 function relayRecording(oracle = relayOracle()) {
   let node = oracle.root, publishId = 0, revision = 0, view;
   // The loop's control (tools/session-control.js): its play state, whether the pause it is in has drained
@@ -1679,13 +1730,14 @@ function relayRecording(oracle = relayOracle()) {
   let entropy = 0;
   // #397 b5: the control file's replacement the relay has met and the loop's write has not finished (`unreadable`).
   let replacing = false;
-  // What the relay holds of the last view it took beside it: the hold of its result, and the level's clock.
-  let hold = null, clock = null;
+  // What the relay holds of the last view it took beside it: the hold of its result, the level's clock, and the
+  // turn's end; what the engine saved with that view (SAVED), and the table's log, of every publication.
+  let hold = null, clock = null, deadline = null, saved, log = [];
   // #397 b3: an op the recording fails leaves the history, and what is kept of it here, where they were: each
   // method below asks for the op first and notes what it changes after. #397 b4: so does one whose output is
   // not what the loop goes on from: `check` sees it first.
   const step = (op, check = () => {}) => {
-    assert.ok(!replacing || op.type === 'readable', 'the loop\'s write of the control file that replaces it comes next');
+    assert.ok(!replacing || op.type === 'gate', 'the loop\'s write of the control file that replaces it comes next');
     const next = oracle.child(node, op), output = oracle.output(next);
     check(output);
     node = next;
@@ -1709,9 +1761,8 @@ function relayRecording(oracle = relayOracle()) {
   const controlled = ({ control }, playState, moves = 1) => assert.deepEqual(pick(control, ['playState', 'controlRevision']),
     { playState, controlRevision: controlRevision + moves }, 'the control file as the loop\'s writes leave it');
   const setGate = (state, patch) => {
-    if (replacing) { step({ type: 'readable' }); replacing = false; }
     step({ type: 'gate', state, ...(patch ? { patch } : {}) }, (output) => controlled(output, state));
-    gate = state; controlRevision += 1;
+    gate = state; controlRevision += 1; replacing = false;
   };
   // What a wait of the loop's on `decisionId` gave it: the action the relay holds for the decision, with what
   // the table sent in it (`request`; server/action-receipts.js deliver), or null with the timeout, exactly
@@ -1728,23 +1779,13 @@ function relayRecording(oracle = relayOracle()) {
   };
   // The loop publishes the view it holds again, with no event (tools/publish.js buildBody, --view-only).
   const republish = (levelClock) => rec.publish(view, { levelClock });
-  // #403's spectator cases: once the host's seat is out (`leaveSeat`), the spectator's frames and the
-  // snapshots of the spectator's and the finished table are the case's own (`caseSnapshot`), and only then:
-  // the solo store the recording runs has no engine state for the relay to project a spectator's view from.
-  let spectating = false;
+  // Whether the host watches `shown` as a spectator: its seat out of a game that goes on (shared/viewer-access.js
+  // viewerRole; `game`: what the engine saved with it, none in a solo game).
+  const watches = (shown, game) => game !== undefined && !shown.gameOver && shown.seats.find(({ playerId }) => playerId === HOST_ID).out;
   const rec = {
     get node() { return node; },
     // The next of the case's own random bytes' seeds: one counter for every page on this relay.
     nextEntropy: () => (entropy += 1),
-    get spectating() { return spectating; },
-    leaveSeat() { spectating = true; },
-    // A snapshot read answered with the case's own snapshot of the spectator's or the finished table.
-    caseSnapshot(exchange, snapshot) {
-      assert.ok(spectating, 'the case answers its own snapshot only once the host\'s seat is out');
-      assert.ok(snapshot.viewerRole === 'spectator' || snapshot.view?.gameOver === true, 'a spectator\'s or a finished table\'s snapshot');
-      exchange.forwarded = true;
-      return issue('case', exchange, { status: 200, text: JSON.stringify(snapshot) });
-    },
     get revision() { return revision; },
     // The view the relay holds (the last the loop published), and its decision.
     get view() { return view; },
@@ -1781,17 +1822,25 @@ function relayRecording(oracle = relayOracle()) {
     publish(next, { messages, applied, rejected, levelClock, coach, at = '2026-12-15T00:00:42.000Z' } = {}) {
       assert.ok(next !== undefined || coach !== undefined, 'a publication carries a view or a side publication');
       assert.ok(messages === undefined || next !== undefined, 'the loop narrates with a view');
-      // #397 b5: each view of a timed level goes out with its clock, until the game is over (levelClockFlagFor).
-      assert.ok(next === undefined || clock === null || levelClock !== undefined || next.gameOver === true, 'a timed level\'s view carries its clock');
+      // #397 b5: each view of a timed level (a tournament whose levels go by no count of hands: engine/hand.js:287)
+      // goes out with its clock, until the game is over (levelClockFlagFor).
+      assert.ok(next === undefined || next.mode === 'cash-training' || next.levelEvery !== null || levelClock !== undefined || next.gameOver === true, 'a timed level\'s view carries its clock');
       const body = { publishId: publishId + 1 }, viewOnly = next !== undefined && next === view && rejected === undefined;
       // #397 b4: in a game with no turn deadline (tools/session-manager.js actionTimeoutMsFor) an open decision
       // of the host's ends only with the host's action, which the loop took and acknowledges: an empty wait is
-      // followed by the next (tools/game-loop.js handleUserTurn :8618-8629, userActionAck :8675).
+      // followed by the next (tools/game-loop.js handleUserTurn :8618-8629, userActionAck :8675). (In a game with
+      // one, no case here lets the host's turn run out.)
       const open = rec.decisionId;
       if (next !== undefined && next !== view && open !== null) {
         assert.equal(applied ?? rejected?.decisionId, open, `the loop leaves the host's decision ${open} only with the host's action`);
       }
-      if (next !== undefined) { body.view = next; body.views = { [HOST_ID]: next }; }
+      // #397 b6: in a game with a participant, the engine's step has saved its state, and the publication has each
+      // human seat's view, and the end of the turn where it is a human's. No case publishes such a view twice.
+      const game = next === undefined ? saved : SAVED.get(next);
+      assert.ok(game === undefined || next === undefined || !viewOnly, 'each view of a game with a participant is published once');
+      if (next !== undefined) { body.view = next; body.views = game?.views ?? { [HOST_ID]: next }; }
+      const turn = next === undefined || game === undefined ? null : legalFor(game.state);
+      if (turn?.toAct && Object.hasOwn(game.views, turn.toAct)) body.turnDeadline = { decisionId: turn.decisionId, at: new Date(Date.parse(at) + ACTION_TIMEOUT_MS).toISOString() };
       if (HAND_OVER.has(next) && !viewOnly) body.resultHold = resultHoldOf(next, at);
       if (levelClock !== undefined) body.levelClock = levelClock;
       if (viewOnly) body.viewOnly = true;
@@ -1819,32 +1868,40 @@ function relayRecording(oracle = relayOracle()) {
         // generation (sideNote), which a resumed session's coach does not give a hand it reserves again.
         assert.equal(resumed, false, 'a first-generation note comes before the loop fails');
         for (const { handNo } of coach) {
-          assert.ok(handNo < view.handNo && !coached.has(handNo), `a finished hand's note, published once: hand ${handNo} in hand ${view.handNo}`);
+          assert.ok((handNo < view.handNo || handNo === view.handNo && !view.handInProgress) && !coached.has(handNo), `a finished hand's note, published once: hand ${handNo} in hand ${view.handNo}`);
         }
         body.coach = coach;
       }
       // #397 b5: the frame the relay makes of it for the host, each key of it and no other (server/server.js
       // :1496-1523 and sendCommitted): the view; the hold the publication brings, or the one the relay still
       // holds of the same ended hand; the clock with a view, or null where the last view had one and this has none,
-      // and no such key in a game with no timed level; what else the publication carries; and the hint, none here.
-      // Not among them: the acknowledgement, and a turn deadline, which the loop of a solo game never sends.
+      // and no such key in a game with no timed level; the end of a human's turn, in a game that has one; what else
+      // the publication carries; and the hint, none here. Not among them: the acknowledgement.
       const held = next === undefined ? hold : body.resultHold ?? (hold?.handNo === next.handNo && next.handInProgress === false ? hold : null);
       const ticking = next === undefined ? clock : levelClock ?? null;
-      const { events } = body, frameOfIt = { ...(next === undefined ? {} : { view: next }), ...(held === null ? {} : { resultHold: held }),
+      const ending = next === undefined ? deadline : body.turnDeadline ?? null;
+      const { events } = body, frameOfIt = { ...(next === undefined ? {} : { view: next }), ...(ending === null ? {} : { turnDeadline: ending }), ...(held === null ? {} : { resultHold: held }),
         ...(next !== undefined && (ticking !== null || clock !== null) ? { levelClock: ticking } : {}),
         ...(events ? { events } : {}), ...(messages?.length ? { messages } : {}), ...(coach ? { coach } : {}), hint: null };
+      if (game !== undefined && next !== undefined) step({ type: 'save', state: game.state, players: game.players }, ({ records: written }) => assert.deepEqual(written, [], 'the relay writes nothing of what the engine saves'));
+      // #397 b6: while the host watches as a spectator, the relay writes, in place of that frame (which it keeps in
+      // its history), the snapshot of what a spectator sees at each new revision (sendCommitted :1273-1278,
+      // publicSnapshot :984-990): the engine's own projection of it, the log, and the same times.
+      const logged = [...log, ...(events ?? []), ...(messages ?? [])], kept = `id: ${revision + 1}\ndata: ${JSON.stringify(frameOfIt)}`;
+      const wrote = !watches(next ?? view, game) ? kept : `id: ${revision + 1}\ndata: ${JSON.stringify({ snapshot: { revision: revision + 1, view: spectatorView(game.state),
+        viewerRole: 'spectator', log: logged, turnDeadline: ending, resultHold: held, ...(ticking === null ? {} : { levelClock: ticking }) } })}`;
       const { records: [record] } = step({ type: 'publish', body: JSON.stringify(body) }, ({ answer, records: written }) => {
         assert.deepEqual({ status: answer.status, body: JSON.parse(answer.text) }, { status: 200, body: { ok: true, revision: revision + 1, applied: true } }, 'the relay commits the loop\'s publication');
-        assert.deepEqual(written, [`id: ${revision + 1}\ndata: ${JSON.stringify(frameOfIt)}`], 'the relay wrote the publication\'s frame, and nothing else');
+        assert.deepEqual(written, [wrote], 'the relay wrote the publication\'s frame, and nothing else');
       });
-      hold = held; clock = ticking;
+      hold = held; clock = ticking; deadline = ending; log = logged;
       revision += 1; publishId = body.publishId;
-      if (next !== undefined) view = next;
+      if (next !== undefined) { view = next; saved = game; }
       // A rejected action leaves the decision open: the loop waits on it again.
       if (rejected !== undefined) taken.delete(rejected.decisionId);
       if (rejected?.reason === 'VERSION_MISMATCH') resynced.set(rejected.decisionId, { revision, view });
       for (const { handNo } of coach ?? []) coached.add(handNo);
-      const frame = { revision, record, viewOnly };
+      const frame = { revision, record, kept, viewOnly };
       frames.push(frame);
       return frame;
     },
@@ -1959,12 +2016,13 @@ function relayRecording(oracle = relayOracle()) {
     snapshot: (exchange, at) => rec.read('snapshot', exchange, at),
     status: (exchange, at) => rec.read('status', exchange, at),
     // A stream attaching with cursor `after`: what the relay writes on it. #397 b1: its backlog is every frame
-    // the relay's history keeps after the cursor (heldFrames, computed apart), no fewer and no more.
+    // the relay's history keeps after the cursor (heldFrames, computed apart), no fewer and no more. #397 b6: and
+    // while the host watches as a spectator, the snapshot of the relay's revision alone, whatever the cursor.
     attach(after) {
       const opened = oracle.read(node, { type: 'attach', after });
       for (const record of opened.records) records.add(record);
       const cursor = Math.min(Math.max(after, 0), revision);
-      assert.deepEqual(opened.records.slice(1), heldFrames(frames).held.filter((frame) => frame.revision > cursor).map(({ record }) => record),
+      assert.deepEqual(opened.records.slice(1), watches(view, saved) ? [frames.at(-1).record] : heldFrames(frames).held.filter((frame) => frame.revision > cursor).map(({ kept }) => kept),
         `the attach after ${after} replays every frame the relay's history keeps after it`);
       return opened;
     },
@@ -2157,7 +2215,7 @@ function assertFoldPosted(app, note) {
 const UNCONFIRMED = '요청 결과를 확인하지 못했습니다. 연결 상태를 확인해 주세요.';
 const NOTICE_WORDS = { GAME_PAUSED: PAUSED, STALE_DECISION: STALE, DECISION_CLOSED: CLOSED, ACTION_CANCELLED: CANCELLED,
   RELAY_UNAVAILABLE: '게임 연결을 복구하고 있습니다. 잠시 기다려 주세요.', 'Failed to fetch': UNCONFIRMED, TIMEOUT: UNCONFIRMED,
-  VERSION_MISMATCH: '상태가 바뀌어 다시 맞추고 있습니다.' };
+  VERSION_MISMATCH: '상태가 바뀌어 다시 맞추고 있습니다.', ACTION_ALREADY_RECEIVED: '이미 액션을 접수했습니다. 처리를 기다려 주세요.' };
 // An open dock's other buttons offer the decision's legal actions, and only those: check when a check is
 // free, call otherwise; when a raise is legal, the raise over its range, or the all-in alone when the stack
 // is too short for the minimum raise.
@@ -3373,7 +3431,7 @@ test('#383: an evaluation that fails after resume is recorded, and a later poll 
 // snapshot read (`snapshots`), and holds the answers to actions (`holdAnswers`).
 function displayRelay() {
   const rec = relayRecording();
-  const relay = { rec, snapshots: [], holdStatus: null, holdAnswers: false, answers: [], gate: null, forge: null, spectator: null, streamRefusals: [], attaches: [] };
+  const relay = { rec, snapshots: [], holdStatus: null, holdAnswers: false, answers: [], gate: null, forge: null, streamRefusals: [], attaches: [] };
   relay.network = (app) => async (endpoint, { signal, exchange } = {}, serve) => {
     // A case that checks the harness answers the next request for `forge.endpoint` itself, once.
     if (relay.forge && (endpoint === relay.forge.endpoint || relay.forge.endpoint === 'events?' && endpoint.startsWith('events?'))) { const { answer } = relay.forge; relay.forge = null; return answer(exchange, serve, signal); }
@@ -3385,7 +3443,7 @@ function displayRelay() {
     // replaced (tools/app-server.js:788).
     if (endpoint === 'snapshot') {
       if (relay.snapshots.shift() === 'refused') return appRefusal('RELAY_UNAVAILABLE', exchange);
-      return relay.spectator ? rec.caseSnapshot(exchange, relay.spectator) : rec.snapshot(exchange);
+      return rec.snapshot(exchange);
     }
     if (endpoint === 'action-status') {
       const hold = relay.holdStatus;
@@ -3410,18 +3468,22 @@ async function anotherPage(relay, clock) {
   await page.loading; await page.opened(); await page.settled();
   return page;
 }
-// The host's fold of the open decision, sent from another page while the case's own table does not know of it:
-// the relay accepts it, the loop takes it and publishes the view after it, whose frame this gives.
-async function foldElsewhere(relay, clock) {
-  const { rec } = relay, page = await anotherPage(relay, clock);
+// The host's action on the open decision, a fold or a call, sent from another page while the case's own table does
+// not know of it: the relay accepts it, and the loop takes it.
+async function actElsewhere(relay, clock, action) {
+  const { rec } = relay, { decisionId } = rec, page = await anotherPage(relay, clock);
   try {
-    rec.wait(FOLD.decisionId);
-    const { sent } = await page.pressFold(); await sent; await page.settled();
-    assert.deepEqual(page.posts.map(({ action, decisionId }) => ({ action, decisionId })), [{ action: 'fold', decisionId: FOLD.decisionId }], 'the other page folds the decision');
-    assert.equal(rec.took(FOLD.decisionId), true, 'and the loop takes it');
+    rec.wait(decisionId);
+    const { sent } = await (action === 'fold' ? page.pressFold() : page.pressCall()); await sent; await page.settled();
+    assert.deepEqual(page.posts.map((post) => pick(post, ['action', 'decisionId'])), [{ action, decisionId }], `the other page's ${action} of the decision`);
+    assert.equal(rec.took(decisionId), true, 'and the loop takes it');
     relay.elsewhere = page.posts[0].requestId;
   } finally { page.close(); }
-  return rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
+}
+// Its fold of the first decision, which the loop applies: it publishes the view after it, whose frame this gives.
+async function foldElsewhere(relay, clock) {
+  await actElsewhere(relay, clock, 'fold');
+  return relay.rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
 }
 // A side publication with no view (tools/publish.js checkEnvelope :219-229 takes one), as the loop sends one
 // while the game goes on: the coach note of hand `handNo`, finished, with its proof (publish-contract.js
@@ -3509,48 +3571,16 @@ test('#403: a read whose paint app.js skips leaves the dock the table shows shut
 // spectator's view (server/server.js sendCommitted :1273-1278), and renderSnapshot detaches the action
 // controller. The last decision's notice must not stay on the spectator's table (table.css hides the status
 // row in spectator mode, not the notice beside it), nor come back when a POST the detached controller still
-// had on its way ends.
-function hostOutState() {
-  const names = generatePersonas(4, { excludeNames: ['나', '민준'] }).map((persona) => persona.name);
-  // A tournament with a second human, so the host's elimination does not end it (engine/hand.js:771-777
-  // ends a game with no live human; the host would then be 'finished', not a spectator).
-  const { state } = startHand(createGame({ aiCount: 4, startStack: 5000, blinds0: [25, 50], names, mode: 'tournament', hostName: '나', button: 1,
-    participants: [{ playerId: 'h1', name: '민준', participantId: 'part-1' }] }), { rng: mulberry32(403) });
-  // The host's seat out, as the engine marks a seat with no chips at a hand's end (engine/hand.js:762-766)
-  // and as test/spectator-projection.test.js marks one; the relay's projections of that state.
-  const host = state.seats.find(({ playerId }) => playerId === HOST_ID);
-  host.stack = 0; host.out = true;
-  assert.equal(state.gameOver, false);
-  return state;
-}
-function spectatorSnapshotAt(revision) {
-  const state = hostOutState();
-  const snapshot = publicSnapshot({ revision, view: viewFor(state, HOST_ID), spectatorView: spectatorView(state), log: [] }, null, HOST_ID);
-  assert.equal(snapshot.viewerRole, 'spectator', 'the relay serves the host the spectator\'s snapshot');
-  return snapshot;
-}
-// The game over while the host watches: a finished view wins over the spectator's (shared/viewer-access.js
-// viewerRole), so the relay serves the host its own snapshot again, and app.js attaches a controller to it.
-// The tournament ends as the engine ends it (engine/hand.js:771-796): the other human holds every chip, the
-// game is over with that seat the winner, and no hand is in progress.
-function finishedSnapshotAt(revision) {
-  const state = hostOutState();
-  const total = state.seats.reduce((sum, seat) => sum + seat.stack, 0);
-  for (const seat of state.seats) {
-    if (seat.playerId === 'h1') { seat.stack = total; continue; }
-    seat.stack = 0; seat.out = true;
-  }
-  Object.assign(state, { gameOver: true, result: 'completed', winnerId: 'h1', phase: 'idle', hand: null });
-  const snapshot = publicSnapshot({ revision, view: viewFor(state, HOST_ID), spectatorView: spectatorView(state), log: [] }, null, HOST_ID);
-  assert.deepEqual({ gameOver: snapshot.view?.gameOver, handInProgress: snapshot.view?.handInProgress, toAct: snapshot.view?.toAct, legal: snapshot.view?.legal ?? null },
-    { gameOver: true, handInProgress: false, toAct: null, legal: null }, 'the host\'s finished view: no hand in progress');
-  return snapshot;
-}
-test('#403: entering spectator mode clears the last decision\'s notice, also when a POST of the detached controller ends after', POLL, async (t) => {
+// had on its way ends. #397 b6: the relay is the recorded relay here too, of a tournament with a participant
+// (SPECTATOR_VIEWS): the host goes all-in on another page, and is out when that hand ends.
+const watchedTable = (app) => ({ revision: app.revision(), role: JSON.parse(app.heldView()).viewerRole, controller: app.controller, bar: app.dock().bar, notice: app.notice() });
+const SPECTATORS_TABLE = { role: 'spectator', controller: null, bar: false, notice: { hidden: true, text: '' } };
+test('#403: entering spectator mode clears the last decision\'s notice, also when a POST of the detached controller ends after', POLL, (t) => withViews(SPECTATOR_VIEWS, async () => {
   // #397 b5: the fold meets the relay past its decision because what the relay wrote on the table's stream
-  // meanwhile (the other page's 'hint-clear', the two frames) has not reached the table. Either it never does:
-  // the connection is lost, and the spectator's snapshot is what the reconnect reads; or (`streamed`) it comes
+  // meanwhile (the 'hint-clear' of the other page's actions, the frames) has not reached the table. Either it never
+  // does: the connection is lost, and the spectator's snapshot is what the reconnect reads; or (`streamed`) it comes
   // late, in the relay's order, and the spectator's frame after it.
+  const { OUT_VIEW, OVER_VIEW } = SPECTATOR_VIEWS;
   for (const [label, pending, replaced, streamed] of [
     ['the fold\'s refusal on the table when the spectator\'s snapshot arrives', false, false, false],
     ['the fold\'s POST on its way when the spectator\'s snapshot arrives', true, false, false],
@@ -3558,13 +3588,7 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
     ['the fold\'s POST on its way when the late stream brings the spectator\'s frame after those before it', true, false, true],
   ]) {
     await t.test(label, async () => {
-      const clock = fakeClock();
-      const relay = displayRelay(), { rec } = relay;
-      // Each publication moves the relay's revision: the view after the fold 2, the next decision 3, the
-      // spectator's snapshot 4, the finished table 5.
-      const spectator = spectatorSnapshotAt(4);
-      let app = null;
-      app = appTable(relay.network(() => app), clock, rec);
+      const { clock, relay, rec, app } = recordedTable();
       try {
         app.commit(rec.publish(FOLD_VIEW));
         await app.loading; await app.opened(); await app.settled();
@@ -3577,37 +3601,45 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
         relay.holdAnswers = pending;
         const { sent } = await app.pressFold();
         await app.settled();
+        // (Only that answer is held.)
+        relay.holdAnswers = false;
         if (!pending) {
           await sent; await app.settled();
           assert.deepEqual(app.notice(), { hidden: false, text: STALE }, 'the refusal\'s notice is on the old decision');
         }
         assert.equal(app.posts.length, 1, 'the fold reached the relay before the seat was out');
         assert.notEqual(app.posts[0].requestId, relay.elsewhere, 'a request of its own, not the other page\'s');
-        rec.leaveSeat();
         const detached = app.controller;
         if (streamed) {
           app.catchUp(); await app.settled();
           assert.deepEqual({ shown: shownDecision(app), revision: app.revision(), same: app.controller === detached }, { shown: NEXT.decisionId, revision: 3, same: true }, 'the late records move the table to the next decision (the first, the other page\'s hint-clear, starts a read)');
-          relay.spectator = spectator;
-          app.spectate({ revision: 4, snapshot: spectator }); await app.settled();
-        } else {
-          relay.spectator = spectator;
+        }
+        await actElsewhere(relay, clock, 'call');
+        app.commit(rec.publish(OUT_VIEW, { applied: NEXT.decisionId }));
+        assert.deepEqual(rec.receipt(), { ok: false, code: 'SPECTATOR_READ_ONLY' }, 'the relay holds the host a spectator');
+        if (streamed) { app.catchUp(); await app.settled(); } else {
           app.drop(); await app.settled();
           assert.deepEqual({ shown: shownDecision(app), revision: app.revision(), notice: app.notice() },
             { shown: FOLD.decisionId, revision: 1, notice: pending ? { hidden: true, text: '' } : { hidden: false, text: STALE } }, 'the table still shows the old decision, with its notice');
           assert.equal(await app.reconnect(), true, 'the transport reconnects'); await app.settled();
+          assert.deepEqual(app.marked, { role: 'spectator', notice: { hidden: true, text: '' } }, 'the reconnect\'s read makes it the spectator\'s, before the stream brings a frame');
+          const [spectators] = rec.frames.slice(-1);
+          assert.deepEqual(app.delivered(), ['retry: 3000', spectators.record], 'the connection brings the spectator\'s frame, and no frame of the seat that is out');
+          assert.deepEqual(rec.attach(spectators.revision).records, ['retry: 3000', spectators.record], 'as it would a table that had it');
         }
-        assert.deepEqual({ controller: app.controller, bar: app.dock().bar, notice: app.notice() }, { controller: null, bar: false, notice: { hidden: true, text: '' } },
-          'the spectator\'s table has no dock and no notice');
+        assert.deepEqual(watchedTable(app), { revision: 4, ...SPECTATORS_TABLE }, 'the spectator\'s table has no dock and no notice');
         if (replaced) {
-          // The game ends while the host watches; the stream drops, and the reconnect attaches another
-          // controller to the finished host's table (app.js onopen).
-          relay.spectator = finishedSnapshotAt(5);
+          // The game ends while the host watches, the stream lost; the reconnect attaches another controller to
+          // the finished host's table (app.js onopen).
           app.drop(); await app.settled();
+          app.commit(rec.publish(OVER_VIEW));
           assert.equal(await app.reconnect(), true, 'the transport reconnects');
           await app.settled();
+          assert.deepEqual(relay.attaches.slice(-2), [1, 4], 'each attach asks for what comes after the last frame the table had');
           assert.ok(app.controller && app.controller !== detached, 'another controller is attached');
-          assert.deepEqual(app.notice(), { hidden: true, text: '' }, 'the finished table has no notice');
+          assert.deepEqual({ ...watchedTable(app), controller: pick(app.controller.state, ['phase', 'decisionId', 'disabled']), shown: app.heldView() },
+            { revision: 5, role: undefined, controller: { phase: 'idle', decisionId: null, disabled: true }, bar: false, notice: { hidden: true, text: '' }, shown: JSON.stringify(OVER_VIEW) },
+            'the finished table, as the host sees it, has no dock and no notice');
         }
         if (pending) {
           assert.equal(await releaseAnswers(app, relay), true, 'the fold\'s answer was held');
@@ -3618,7 +3650,29 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       } finally { app.close(); }
     });
   }
-});
+  // #397 b6: the notice on the table as the live stream brings the spectator's frame: no other record comes between.
+  await t.test('the fold\'s refusal on the table when the live stream brings the spectator\'s frame', async () => {
+    const { clock, relay, rec, app } = recordedTable();
+    try {
+      app.commit(rec.publish(FOLD_VIEW));
+      await app.loading; await app.opened(); await app.settled();
+      rec.wait(FOLD.decisionId);
+      const folded = await app.pressFold(); await folded.sent; await app.settled();
+      app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId })); app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); await app.settled();
+      // The host calls on another page; its own table, which does not have the call's hint-clear yet, folds, and
+      // the relay refuses it: it holds the call (server/action-receipts.js accept).
+      await actElsewhere(relay, clock, 'call');
+      const { sent } = await app.pressFold(); await sent; await app.settled();
+      const refused = { hidden: false, text: NOTICE_WORDS.ACTION_ALREADY_RECEIVED };
+      assert.deepEqual(app.notice(), refused, 'the refusal\'s notice');
+      app.catchUp(); await app.settled();
+      assert.deepEqual({ shown: shownDecision(app), revision: app.revision(), notice: app.notice() }, { shown: NEXT.decisionId, revision: 3, notice: refused }, 'the hint-clear leaves it there');
+      app.commit(rec.publish(OUT_VIEW, { applied: NEXT.decisionId })); app.broadcast(); await app.settled();
+      assert.deepEqual(watchedTable(app), { revision: 4, ...SPECTATORS_TABLE }, 'the spectator\'s frame clears it');
+      assert.equal(app.posts.length, 2);
+    } finally { app.close(); }
+  });
+}));
 
 // #397: what the relay writes that the earlier hand-made relay did not, and the browser's and the
 // transport's meanings the harness did not have, each through app.js's own code on the recorded relay.
@@ -3661,8 +3715,12 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
   try {
     // The loop's level clock (levelClockFlagFor, tools/game-loop.js:1777-1788): the level's length, what was
     // left of it at `at`, whether play time runs, and the next level's blinds.
-    const clockAt = (level, remainingMs, at) => ({ levelMs: TIMED_LEVEL_MINUTES * 60_000, remainingMs, at, running: true, nextBlinds: blindsForLevel(level + 1, [25, 50]) });
-    const opening = clockAt(0, 90_000, '2026-12-15T00:00:30.000Z');
+    // #397 b6: each at its time from hand 1's start (timedPlayMs): level 0 began with it, level 1 with hand 2.
+    const timedAt = (ms) => new Date(Date.parse('2026-12-15T00:00:00.000Z') + ms).toISOString(), levelMs = TIMED_LEVEL_MINUTES * 60_000;
+    const clockAt = (level, ms) => ({ levelMs, remainingMs: Math.max(0, (level === 0 ? 0 : timedPlayMs(TIMED_RESUMED_AT)) + levelMs - timedPlayMs(ms)), at: timedAt(ms),
+      running: ms < TIMED_PAUSED_AT || ms >= TIMED_RESUMED_AT, nextBlinds: blindsForLevel(level + 1, [25, 50]) });
+    const opening = clockAt(0, 0);
+    assert.throws(() => rec.publish(FOLD_VIEW), /a timed level's view carries its clock/, 'the recording takes no view of a timed level without it');
     const opened = rec.publish(FOLD_VIEW, { levelClock: opening });
     // The frame the relay wrote carries the clock as the loop sent it (server/server.js :1514).
     assert.ok(opened.record.startsWith('id: 1\n'), 'the frame of revision 1');
@@ -3680,8 +3738,8 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     // The host's fold ends the hand: the loop publishes its result with the hold, the clock going on.
     rec.wait(FOLD.decisionId);
     const { sent } = await app.pressFold(); await sent; await app.settled();
-    const startAt = '2026-12-15T00:00:42.000Z', resultHold = resultHoldOf(APPLIED_VIEW, startAt), ended = clockAt(0, 78_000, startAt);
-    assert.deepEqual(resultHold, { handNo: 1, startAt, until: '2026-12-15T00:00:46.000Z', runoutStepMs: PACE_PRESETS.normal.runoutStepMs, runoutStreets: 0 }, 'four seconds, no street run out');
+    const startAt = timedAt(118_000), resultHold = resultHoldOf(APPLIED_VIEW, startAt), ended = clockAt(0, 118_000);
+    assert.deepEqual(resultHold, { handNo: 1, startAt, until: '2026-12-15T00:02:02.000Z', runoutStepMs: PACE_PRESETS.normal.runoutStepMs, runoutStreets: 0 }, 'four seconds, no street run out');
     const result = rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId, levelClock: ended, at: startAt });
     assert.deepEqual(pick(frameData(result.record), ['resultHold', 'levelClock', 'messages', 'actionAck']), { resultHold, levelClock: ended }, 'the frame carries the hold and the clock, and no acknowledgement');
     assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 2, resultHold, levelClock: ended });
@@ -3690,48 +3748,60 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
     // The page loaded while the hold lasts has all three.
     await snapshotBrings(2, { resultHold, levelClock: ended, log: folded });
+    // #397 b6: the hand's coach note comes while its result is shown (the loop starts its coach, then holds the
+    // result: tools/game-loop.js:10125, :10136): a publication with no view. The relay holds what it held, and its
+    // frame says so of the hold, and nothing of the clock, which only a view brings or clears.
+    const noted = rec.publish(undefined, sideNote(APPLIED_VIEW.handNo, '핸드 1 코치 노트'));
+    assert.deepEqual(pick(frameData(noted.record), ['view', 'resultHold', 'levelClock']), { resultHold });
+    assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 3, resultHold, levelClock: ended });
+    await brings(noted, { resultHold, levelClock: ended, log: folded }, { reads: false });
+    await snapshotBrings(3, { resultHold, levelClock: ended, log: folded });
     // #397 b5: the host pauses while the result is shown, and goes on. No decision is open, so the pause holds at
     // once. The loop publishes the ended hand's view again, twice and view-only, which brings no hold (tools/
     // game-loop.js publishEnvelope :4741): with the level's clock still stopped (resumePlay :8444), and then
     // running (openPlayClock :8576). The relay keeps the hold it has of that hand, and the table with it.
     rec.pausing(); rec.paused();
-    const running = clockAt(0, 77_000, '2026-12-15T00:00:44.000Z'), stopped = { ...running, at: '2026-12-15T00:00:43.500Z', running: false };
+    const stopped = clockAt(0, TIMED_RESUMED_AT - 1), running = clockAt(0, TIMED_RESUMED_AT);
+    assert.deepEqual([ended, stopped, running].map((at) => pick(at, ['remainingMs', 'running'])), [{ remainingMs: 2000, running: true }, { remainingMs: 0, running: false }, { remainingMs: 0, running: true }],
+      'the level\'s minutes are played when the pause holds');
     for (const [i, frame] of rec.resumePlay([stopped, running]).entries()) {
       const levelClock = [stopped, running][i];
       assert.deepEqual(pick(frameData(frame.record), ['resultHold', 'levelClock', 'events']), { resultHold, levelClock }, 'the hold of the hand, and the clock the loop sends');
       await brings(frame, { resultHold, levelClock, log: folded }, { reads: false });
     }
-    await snapshotBrings(4, { resultHold, levelClock: running, log: folded });
-    // Hand 2 starts a level up: the loop narrates it (tools/game-loop.js:10146), and the new level's clock runs.
+    await snapshotBrings(5, { resultHold, levelClock: running, log: folded });
+    // The pause has ended the wait of the result (tools/game-loop.js pause :8426, :10136): hand 2 starts as play
+    // resumes, a level up: the loop narrates it (tools/game-loop.js:10146), and the new level's clock runs.
     const raised = EVENTS_OF.get(HAND2_VIEW).find(({ type }) => type === 'level_up');
     const messages = [{ type: 'narration', code: 'LEVEL_UP', params: { sb: raised.sb, bb: raised.bb } }];
-    const started = clockAt(1, TIMED_LEVEL_MINUTES * 60_000, '2026-12-15T00:02:00.000Z');
+    const started = clockAt(1, TIMED_RESUMED_AT);
+    assert.equal(started.remainingMs, levelMs, 'the whole of the new level');
     const next = rec.publish(HAND2_VIEW, { messages, levelClock: started });
     assert.deepEqual(pick(frameData(next.record), ['messages', 'levelClock', 'resultHold', 'events']), { messages, levelClock: started, events: EVENTS_OF.get(HAND2_VIEW) });
     const current = rec.current();
-    assert.deepEqual(pick(current, ['revision', 'levelClock', 'resultHold']), { revision: 5, levelClock: started, resultHold: null }, 'the next view has no hold');
+    assert.deepEqual(pick(current, ['revision', 'levelClock', 'resultHold']), { revision: 6, levelClock: started, resultHold: null }, 'the next view has no hold');
     assert.deepEqual(current.log.slice(-(EVENTS_OF.get(HAND2_VIEW).length + 1)), [...EVENTS_OF.get(HAND2_VIEW), ...messages], 'the log takes the step\'s events, then its narration');
     const leveled = [...folded, ...EVENTS_OF.get(HAND2_VIEW), ...messages];
     await brings(next, { resultHold: null, levelClock: started, log: leveled }, { reads: false });
-    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 5, bar: false, posts: 1 });
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 6, bar: false, posts: 1 });
     // Its snapshot has no hold: the page that held the last hand's lets it go.
-    await snapshotBrings(5, { resultHold: null, levelClock: started, log: leveled });
+    await snapshotBrings(6, { resultHold: null, levelClock: started, log: leveled });
     // The AI's call ends the hand and the game: the loop holds it as any other, three streets run out, but a
     // game that is over has no clock (levelClockFlagFor): the relay's frame clears the one shown.
-    const overAt = '2026-12-15T00:02:10.000Z', finalHold = resultHoldOf(OVER_VIEW, overAt);
+    const overAt = timedAt(TIMED_RESUMED_AT + 10_000), finalHold = resultHoldOf(OVER_VIEW, overAt);
     assert.equal(finalHold.runoutStreets, 3, 'the board ran out in the step that ended the game');
     const over = rec.publish(OVER_VIEW, { at: overAt });
     assert.deepEqual(pick(frameData(over.record), ['resultHold', 'levelClock', 'events']), { resultHold: finalHold, levelClock: null, events: EVENTS_OF.get(OVER_VIEW) }, 'the frame clears the clock');
-    assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 6, resultHold: finalHold }, 'a snapshot with no clock has no such key');
+    assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 7, resultHold: finalHold }, 'a snapshot with no clock has no such key');
     // No frame of the game named a turn deadline (the real loop's solo game is checked in
     // host-fold-fault-resume.test.js), and the snapshot holds none.
     assert.deepEqual({ frames: rec.frames.map(({ record }) => Object.hasOwn(frameData(record), 'turnDeadline')), snapshot: rec.current().turnDeadline },
-      { frames: Array(6).fill(false), snapshot: null });
+      { frames: Array(7).fill(false), snapshot: null });
     const finished = [...leveled, ...EVENTS_OF.get(OVER_VIEW)];
     await brings(over, { resultHold: finalHold, levelClock: null, log: finished }, { reads: false });
-    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 6, bar: false, posts: 1 });
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 7, bar: false, posts: 1 });
     // Its snapshot has no clock: the page that held the level's lets it go.
-    await snapshotBrings(6, { resultHold: finalHold, levelClock: null, log: finished });
+    await snapshotBrings(7, { resultHold: finalHold, levelClock: null, log: finished });
   } finally { other?.close(); app.close(); }
 }));
 
@@ -4269,7 +4339,7 @@ test('#397: a publication the relay refuses leaves nothing of it in what is reco
   rec.publish(FOLD_VIEW);
   assert.deepEqual({ op: JSON.parse(rec.node.op.body).publishId, parent: rec.node.parent === first, revision: rec.revision, relay: rec.current().revision }, { op: 2, parent: true, revision: 2, relay: 2 });
 });
-// #397 b4: the recording takes no input the loop or the app server does not give the relay in a solo game.
+// #397 b4: the recording takes no input the loop or the app server does not give the relay (here, in a solo game).
 test('#397: the recording refuses a decision left without the host\'s action, and an action while a resumed session starts', POLL, () => {
   const rec = relayRecording(), fold = () => ({ endpoint: 'action', forwarded: false, admit: () => {}, body: JSON.stringify({ decisionId: FOLD.decisionId, requestId: randomUUID(), action: 'fold', note: '' }) });
   rec.publish(FOLD_VIEW);
@@ -4304,7 +4374,9 @@ test('#397: the relay writes an accepted action\'s hint-clear to the host stream
     assert.equal((await fetch(url('publish'), { method: 'POST', signal: stream.signal, headers: { 'content-type': 'application/json' }, body: publicationOf(1, FOLD_VIEW) })).status, 200);
     const events = await fetch(url('events?after=1'), { signal: stream.signal });
     const reader = events.body.getReader();
-    assert.match(new TextDecoder().decode((await reader.read()).value), /^retry: 3000/);
+    let opened = '';
+    while (!opened.includes('\n\n')) { const { value, done } = await reader.read(); assert.equal(done, false, `the stream's first record whole: ${JSON.stringify(opened)}`); opened += Buffer.from(value).toString('latin1'); }
+    assert.match(opened, /^retry: 3000\n\n/);
     http.ServerResponse.prototype.write = function (chunk, ...rest) { writes.push({ path: new URL(this.req.url, 'http://relay').pathname, written: String(chunk) }); return write.call(this, chunk, ...rest); };
     http.ServerResponse.prototype.end = function (chunk, ...rest) { writes.push({ path: new URL(this.req.url, 'http://relay').pathname, ended: chunk === undefined ? '' : String(chunk) }); return end.call(this, chunk, ...rest); };
     const answer = await fetch(url('action'), { method: 'POST', signal: stream.signal, headers: { 'content-type': 'application/json' },

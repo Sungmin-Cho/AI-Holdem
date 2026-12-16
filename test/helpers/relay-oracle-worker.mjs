@@ -10,6 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { startServer } from '../../server/server.js';
+import { writeJsonAtomic } from '../../engine/state.js';
 import { gameEpochOf } from '../../publish-contract.js';
 import { createSessionControl } from '../../tools/session-control.js';
 
@@ -232,12 +233,20 @@ async function apply(op) {
     if (first === null) throw new Error('relay recording: the loop\'s wait failed');
     if (first === 'parked') live.parked.set(op.decisionId, { abort, answer: waited });
     else answer = first;
+  } else if (op.type === 'save') {
+    // #397 b6: what the engine keeps of a game with a participant, which the relay reads for itself as it takes a
+    // publication (server/server.js publishRoster, validateViewsAgainstEngine, prepareViewerProjection): the
+    // roster its init wrote, and its state as the step the loop then publishes saved it (engine/state.js saveState).
+    // No read of state.json is open here, which Windows would refuse to replace: the relay's own one as it starts
+    // is over (the snapshot openStream reads first waits for it), and the others, with hints off, are synchronous.
+    writeJsonAtomic(path.join(live.dir, 'players.json'), op.players);
+    writeJsonAtomic(path.join(live.dir, 'state.json'), op.state);
   } else if (op.type === 'gate') {
+    // (The write that puts the new file in place of one being replaced, if one was: 'unreadable'.)
+    replacing = false;
     output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
   } else if (op.type === 'unreadable') {
     replacing = true;
-  } else if (op.type === 'readable') {
-    replacing = false;
   } else if (op.type === 'restart') {
     // The same store under the resumed session's relay: what it restores (receipt, revision, history) is
     // recorded with the restart, beside what the old relay answered just before it stopped. The resumed loop

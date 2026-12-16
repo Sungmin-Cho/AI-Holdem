@@ -293,7 +293,8 @@ test('#397 an upstream relay lost before the stream\'s headers is answered 409 A
   const again = await fetch(h.hostUrl('events'), { headers: h.hostHeaders() });
   assert.equal(again.status, 200);
   const reader = again.body.getReader();
-  assert.match(Buffer.from((await reader.read()).value).toString(), /hello/, 'the next attach reaches the relay\'s stream');
+  let text = '';
+  while (!text.includes('hello')) { const { value, done } = await reader.read(); assert.equal(done, false, `the next attach reaches the relay's stream: ${JSON.stringify(text)}`); text += Buffer.from(value).toString('latin1'); }
   await reader.cancel();
   assert.deepEqual([h.relay.seen.requests.length, h.relay.seen.connections], [2, 2], 'a fresh connection for the next attach');
 });

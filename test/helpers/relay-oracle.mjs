@@ -2,7 +2,7 @@
 //
 // A relay output is a function of the state-changing inputs the relay received, in order: the loop's
 // publications, the actions that reached it, the loop's waits (each with the time the loop gives it), the
-// gate and the control file, a restart on the same store. So the unit of recording is a node of a trie of those input histories (`op`s). Each
+// gate and the control file, what the engine saves beside a publication, a restart on the same store. So the unit of recording is a node of a trie of those input histories (`op`s). Each
 // node records what its op produced (the op's HTTP answer, and the records the relay wrote meanwhile to a
 // host stream attached from the start) and the answers of reads made there (a snapshot, an action-status
 // read, a stream attached with a given cursor, a heartbeat), which change nothing. A node's outputs are
@@ -15,7 +15,8 @@
 // thread waits for each answer synchronously. So a case's own ordering of the table's microtasks is
 // untouched by the relay's I/O: every relay output a case asks for is there, recorded, when it asks.
 // The store is the solo lobby game's as the relay sees it: the given session token, control protocol 1,
-// hints off (no hint configuration), no players file, no engine state, no study link.
+// hints off (no hint configuration), no players file, no engine state, no study link. (#397 b6: a history whose
+// ops save them, 'save', has a roster and an engine state: a game with a participant.)
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads';
 import { createOwnedTempDir, registerOwnedServer } from './owned-fixtures.mjs';
 
