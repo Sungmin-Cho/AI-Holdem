@@ -19,6 +19,16 @@ const invalid = (over, what) => assert.throws(
   what,
 );
 
+test('a three-way tie of 1000 chip stacks with a 100 chip ante pays exact thirds', () => {
+  const game = buildGame({
+    players: 3, sb: 50, bb: 100, ante: 100, stacks: [1000, 1000, 1000],
+  });
+  const nets = settle(game, 0b111, [0, 0, 0]);
+  assert.equal(nets[0], 200 / 6);
+  assert.equal(nets[1], 200 / 6);
+  assert.equal(nets[2], -400 / 6);
+});
+
 test('spec validation: whole chips, sane blinds and caps (B2a lifted the live-stack and seat-count limits)', () => {
   assert.doesNotThrow(() => validateSpec(spec()));
   assert.doesNotThrow(() => validateSpec(spec({ ante: 0 })), 'ante 0 is a valid spec');

@@ -40,6 +40,7 @@ export function winnerTakeAll(prizes) {
  */
 function valuesOf(start, end, prizes) {
   if (start.length !== end.length) throw new TypeError('start and end need one entry per seat');
+  if (!Number.isSafeInteger(start.reduce((a, b) => a + b, 0))) throw invalid('the chips in play must add up to a safe integer');
   const n = start.length;
   const out = icmEquities(end, prizes); // refuses more than nine seats or places and non-integers
   const busted = [];
@@ -91,7 +92,8 @@ const RELATIVE_WIDTH = 1e-9;
 
 /**
  * How much more the hero loses than gains by risking the smaller of the two stacks against the villain:
- * (value now - value after a loss) / (value after a win - value now). Chip EV needs a win chance of bf/(bf + 1).
+ * (value now - value after a loss) / (value after a win - value now), for a wager that wins or loses the same number of
+ * chips. Under ICM the hero needs a win chance of bf/(bf + 1) to break even (chip EV needs one half).
  * `status` is 'ok', 'flat' (every paying place pays the same), 'no-contest' (same seat or no chips) or
  * 'numerical-limit' (the value differences are too small for the ICM arithmetic to tell the ratio to 1e-9).
  */

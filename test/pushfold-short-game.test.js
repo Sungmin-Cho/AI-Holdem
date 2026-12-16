@@ -209,8 +209,6 @@ test('two seats with the same stack are interchangeable: swapping their choices 
   assert.deepEqual(game.terminals.map((t) => swap(t.bits)).sort((x, y) => x - y), game.terminals.map((t) => t.bits).sort((x, y) => x - y));
   const rand = prng(11);
   for (const t of game.terminals) {
-    // only when both seats made the same choice is the order of the shove irrelevant
-    if (((t.bits & 1) !== ((t.bits >> 1) & 1))) continue;
     for (let k = 0; k < 6; k += 1) {
       const ranks = Array.from({ length: 4 }, () => Math.floor(rand() * 3));
       assert.deepEqual(swapped(scaled(game, t.bits, ranks)), scaled(game, swap(t.bits), swapped(ranks)), `bits ${t.bits} ranks ${ranks}`);

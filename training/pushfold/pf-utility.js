@@ -6,7 +6,7 @@ import { icmUtility, winnerTakeAll } from './icm-value.js';
 /** True when `utility` needs the ICM path (prizes below first place). */
 export const usesIcm = (utility) => utility !== undefined && utility.kind === 'icm' && !winnerTakeAll(utility.prizes);
 
-/** Net utility of every seat at end state `bits` with showdown ranks `ranks`. */
+/** Net utility of every seat at end state `bits` with showdown ranks `ranks`. `utility` must be a validated spec utility. */
 export function payoffOf(game, utility, bits, ranks) {
   if (!usesIcm(utility)) return settle(game, bits, ranks);
   const nets = settleScaled(game, bits, ranks);

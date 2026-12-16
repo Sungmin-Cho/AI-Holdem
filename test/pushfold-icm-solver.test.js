@@ -184,6 +184,7 @@ test('an ICM solve reaches an independent best-response gain below its target (t
   const cases = [
     { spec: { players: 2, sb: 50, bb: 100, ante: 0, stacks: [260, 140], utility: { kind: 'icm', prizes: [65, 35] } }, classes: 3 },
     { spec: { players: 2, sb: 50, bb: 100, ante: 20, stacks: [75, 400], utility: { kind: 'icm', prizes: [70, 30] } }, classes: 3 },
+    { spec: { players: 2, sb: 50, bb: 100, ante: 0, stacks: [1000, 75], utility: { kind: 'icm', prizes: [65, 35] } }, classes: 3 },
     { spec: { players: 3, sb: 50, bb: 100, ante: 0, stacks: [300, 500, 700], utility: { kind: 'icm', prizes: [50, 30, 20] } }, classes: 2 },
     { spec: { players: 3, sb: 50, bb: 100, ante: 10, stacks: [60, 1000, 25], utility: { kind: 'icm', prizes: [50, 30, 20] } }, classes: 2 },
   ];
@@ -237,6 +238,18 @@ test('reach through a seat that has no decision is finite and the solver stays d
   const b = createSolver(spec, source);
   for (let i = 0; i < 40; i += 1) b.step(1);
   assert.deepEqual(b.result(), ra);
+});
+
+test('an ICM solve is the same bytes however the iterations are cut up and however often the result is read', () => {
+  const spec = { players: 3, sb: 50, bb: 100, ante: 10, stacks: [600, 350, 900], utility: { kind: 'icm', prizes: [50, 30, 20] } };
+  const source = toySource(3, 2);
+  const whole = createSolver(spec, source);
+  whole.step(75);
+  const want = whole.result();
+  const cut = createSolver(spec, source);
+  for (const k of [1, 7, 1, 30, 36]) { cut.step(k); cut.result(); cut.progress(); }
+  assert.deepEqual(cut.result(), want);
+  assert.deepEqual(cut.result(), want);
 });
 
 test('reach through a seat with no decision is the product of the decisions only', () => {
