@@ -581,24 +581,31 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
 
   // ------------------------------------------------------------ blocks (three passes)
   const choice = laneChoice(templates, lanes, utility.general);
+  // Only those this part walks: the upper part the first street's, a shard the ones below it.
+  const blocks = choice.map((chosen, t) => ((t === rootTemplate) === external ? chosen : null));
   let largest = 0;
-  const blocks = templates.map((T, t) => {
-    // Only those this part walks: the upper part the first street's, a shard the ones below it.
-    if (!choice[t] || (t === rootTemplate) !== external) return null;
-    // Slot of each node in the arenas: the root 0, the children of a decision consecutive.
-    const slot = new Int32Array(T.size);
+  templates.forEach((T, t) => { if (blocks[t] && T.size > largest) largest = T.size; });
+  // The block being walked: the slot of each node in the arenas (the root 0, the children of a decision consecutive), and
+  // which nodes are folds and which showdowns. One set for all of them, as there can be hundreds of templates.
+  const slot = new Int32Array(largest);
+  const folds = new Int32Array(largest);
+  const shows = new Int32Array(largest);
+  let foldCount = 0;
+  let showCount = 0;
+  let placed = -1;
+  function place(t) {
+    if (t === placed) return;
+    const T = templates[t];
     let next = 1;
-    const folds = [];
-    const shows = [];
+    foldCount = 0;
+    showCount = 0;
     for (let node = 0; node < T.size; node += 1) {
       if (T.kind[node] === DECISION) {
         for (let a = 0; a < T.childCount[node]; a += 1) { slot[T.kids[T.childStart[node] + a]] = next; next += 1; }
-      } else if (T.kind[node] === FOLD) folds.push(node);
-      else shows.push(node);
+      } else if (T.kind[node] === FOLD) { folds[foldCount] = node; foldCount += 1; } else { shows[showCount] = node; showCount += 1; }
     }
-    if (T.size > largest) largest = T.size;
-    return { slot, folds: Int32Array.from(folds), shows: Int32Array.from(shows), fold: choice[t].fold, showdown: choice[t].showdown };
-  });
+    placed = t;
+  }
   // Arenas with stride maxN: slot `largest` of reach is all zeros (spare lanes), of values a sink.
   const blockOn = largest > 0;
   const reachArena = new Float64Array(blockOn ? (largest + 1) * maxN : 0);
@@ -766,26 +773,26 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
 
   // The terminals of one kind of a block, a group of lanes at a time, or one by one into the same slots: folds, and what
   // is left for a last group that would leave too many lanes empty. Forced lanes take every terminal.
-  function terminals(t, block, pl, list, isFold, table) {
+  function terminals(t, pl, list, count, isFold, table) {
     const zero = largest * maxN;
     const u = U[t];
-    const least = block.fold ? 1 : isFold ? Infinity : LANE_THRESHOLDS.showdown;
-    for (let start = 0; start < list.length; start += LANES) {
-      if (list.length - start < least) {
-        for (let x = start; x < list.length; x += 1) {
+    const least = blocks[t].fold ? 1 : isFold ? Infinity : LANE_THRESHOLDS.showdown;
+    for (let start = 0; start < count; start += LANES) {
+      if (count - start < least) {
+        for (let x = start; x < count; x += 1) {
           const node = list[x];
           const reach = reachViews[rp[node]];
-          const values = valViews[block.slot[node]];
+          const values = valViews[slot[node]];
           if (isFold) foldValue(t, node, pl, reach, values); else showdownValue(t, node, pl, reach, values, table);
         }
         return;
       }
       for (let k = 0; k < LANES; k += 1) {
         const at = start + k;
-        if (at < list.length) {
+        if (at < count) {
           const node = list[at];
           laneReach[k] = rp[node] * maxN;
-          laneOut[k] = block.slot[node] * maxN;
+          laneOut[k] = slot[node] * maxN;
           laneAmount[k] = u[6 * node + 3 * pl];
         } else { laneReach[k] = zero; laneOut[k] = zero; laneAmount[k] = 0; }
       }
@@ -796,8 +803,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   function walkBlock(t, R, S, off, ord, pl, opp, out, mode) {
     const T = templates[t];
     const L = Ls[t];
-    const block = blocks[t];
-    const { slot } = block;
+    place(t);
     const kids = T.kids;
     const n = size[pl];
     const m = size[1 - pl];
@@ -817,8 +823,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       split(regret, sum, base, actions, m, reachViews[here], reachViews, at, mode);
       for (let a = 0; a < actions; a += 1) rp[kids[first + a]] = at + a;
     }
-    terminals(t, block, pl, block.folds, true, null);
-    terminals(t, block, pl, block.shows, false, tableFor(dealt));
+    terminals(t, pl, folds, foldCount, true, null);
+    terminals(t, pl, shows, showCount, false, tableFor(dealt));
     for (let li = count - 1; li >= 0; li -= 1) {
       if (T.kind[li] !== DECISION) continue;
       const actions = T.childCount[li];
@@ -940,8 +946,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const upperS = external ? (binding ? null : sumPages[0]) : null;
   // The scratch arrays made so far: all there is but the pages and the spot this part made for itself. The vectors of the
   // levels come on top, as a traversal reaches them: estimateKernelBytes (kernel-split.js) counts both.
-  const scratchBytes = [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, laneR, laneF, laneCs,
-    laneReach, laneOut, laneAmount, ...blocks.filter(Boolean).flatMap(({ slot, folds, shows }) => [slot, folds, shows]), ...rootReach, ...rootOut]
+  const scratchBytes = [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, slot, folds, shows,
+    laneR, laneF, laneCs, laneReach, laneOut, laneAmount, ...rootReach, ...rootOut]
     .reduce((total, { byteLength }) => total + byteLength, 0);
   const checkMode = (mode) => { if (mode !== 0 && mode !== 1 && mode !== 2) throw coded('SOLVER_INTERNAL', 'traversal mode'); };
 

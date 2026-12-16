@@ -1409,20 +1409,26 @@ test('a part makes the scratch memory its estimate says, not a byte more or less
 test('near the default limit a spot is taken as long as what it holds fits', () => {
   const flop = { schemaVersion: 1, street: 'flop', line: null, observed: null };
   const classes = (...list) => Object.fromEntries(list.map((name) => [name, 1]));
-  // Few hands and deep trees: many nodes, whose lists are counted (once: by the part that walks them), and levels no
-  // traversal reaches, which are not.
-  const kings = { ...flop, board: ['Ks', 'Kd', '2c'], pot: 17, stack: 850.2667, ranges: [classes('AQs'), classes('KJs', 'J2s')],
-    tree: { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 } };
+  // Few hands and deep trees: hundreds of templates with thousands of nodes, and a part keeps the lists of one block; and
+  // levels that no traversal reaches.
+  const kings = { ...flop, board: ['Ks', 'Kd', '2c'], tree: { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 } };
+  const observed = { ...kings, pot: 17, stack: 850.2667, ranges: [classes('AQs'), classes('KJs', 'J2s')] };
+  const capped = { ...kings, tree: { bet: [0.24, 0.71, 1.16], raise: [0.31, 0.76, 1.28], maxRaises: 3, allInThreshold: 0.87, allInMaxSpr: 1.99 } };
+  const checked = { rootState: { player: 1, checked: true } };
   const spots = [
-    { ...flop, board: ['As', '9d', '4c'], pot: 12, stack: 205.2916, ranges: [classes('AKs', 'QJs', 'T8s'), classes('76s', 'JTs')], tree: { bet: [0.22, 0.42, 0.73], raise: [0.32, 0.61, 1.1], maxRaises: 3 } },
-    ...[50, 50.05].map((to) => ({ ...kings, observed: { player: 0, kind: 'bet', to } })),
+    [{ ...flop, board: ['As', '9d', '4c'], pot: 12, stack: 205.2916, ranges: [classes('AKs', 'QJs', 'T8s'), classes('76s', 'JTs')], tree: { bet: [0.22, 0.42, 0.73], raise: [0.32, 0.61, 1.1], maxRaises: 3 } }],
+    ...[50, 50.05].map((to) => [{ ...observed, observed: { player: 0, kind: 'bet', to } }]),
+    [{ ...kings, pot: 12.1586, stack: 861.2115, ranges: [classes('KQs', 'Q2s'), classes('KJs', 'J2s')] }, checked],
+    [{ ...kings, pot: 9.286, stack: 1315.6714, ranges: [classes('KQs'), classes('KJs')] }, checked],
+    [{ ...capped, pot: 14.6794, stack: 722.7009, ranges: [classes('KK'), classes('QJs', 'K2s')], observed: { player: 0, kind: 'bet', to: 44.2258 } }],
+    [{ ...capped, pot: 14.7877, stack: 1196.5342, ranges: [classes('K2s'), classes('KJs')], observed: { player: 0, kind: 'bet', to: 44.3737 } }],
   ];
-  for (const description of spots) {
-    const { total, storage } = estimateKernelBytes(prepareKernelSpot(description));
+  for (const [description, options] of spots) {
+    const { total, storage } = estimateKernelBytes(prepareKernelSpot(description, options));
     assert.ok(total <= KERNEL_LIMITS.maxBytes && total > KERNEL_LIMITS.maxBytes - 2 ** 20, `${total} bytes`);
     // One byte less, and it is refused.
-    assert.equal(prepareKernelSpot(description, { maxBytes: total }).layout.cells * 8, storage);
-    assert.throws(() => prepareKernelSpot(description, { maxBytes: total - 1 }), { code: 'SOLVER_TOO_LARGE' });
+    assert.equal(prepareKernelSpot(description, { ...options, maxBytes: total }).layout.cells * 8, storage);
+    assert.throws(() => prepareKernelSpot(description, { ...options, maxBytes: total - 1 }), { code: 'SOLVER_TOO_LARGE' });
   }
 });
 

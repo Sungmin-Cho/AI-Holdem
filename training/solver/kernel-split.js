@@ -413,19 +413,14 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const choice = laneChoice(T, lanes, general);
   let maxActions = 1;
   for (const template of T) for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
-  // What a part makes to work with. From the start (createPart's scratchBytes): the arenas, lanes and node lists of the
-  // blocks it walks in three passes, the upper part the root's, a shard the others'; a strategy, three sweep vectors and
-  // the card sums; the reach and the values at the root; each hand's twin, the hands by card and the lanes' places. Then
-  // the vectors of its levels.
+  // What a part makes to work with. From the start (createPart's scratchBytes): the arenas, lanes and node lists for the
+  // largest block it walks in three passes, the upper part the root's, a shard one of the others; a strategy, three sweep
+  // vectors and the card sums; the reach and the values at the root; each hand's twin, the hands by card and the lanes'
+  // places. Then the vectors of its levels.
   const scratchOf = (shard) => {
     let largest = 0;
-    let nodes = 0; // of those blocks, and their terminals once more
-    T.forEach((template, t) => {
-      if (!choice[t] || (t !== root) !== shard) return;
-      largest = Math.max(largest, template.size);
-      nodes += 2 * template.size - template.decisions;
-    });
-    return (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) + 4 * (largest + nodes) : 0)
+    T.forEach((template, t) => { if (choice[t] && (t !== root) === shard) largest = Math.max(largest, template.size); });
+    return (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) + 4 * 4 * largest : 0)
       + 8 * ((maxActions + 3) * maxN + 52) + (2 * 8 + 3 * 4) * (n[0] + n[1]) + 16 * LANES
       + levelVectors(spot, choice, shard) * 8 * maxN;
   };
