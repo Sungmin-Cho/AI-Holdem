@@ -142,7 +142,7 @@ export function buildGame(rawSpec) {
     const state = play(game, bits);
     if (state === null) continue;
     terminals.push({
-      bits, ins: seatsOf(bits, n), inMask: state.inMask, decided: state.decided,
+      bits, ins: seatsOf(bits, n), inMask: state.inMask, decided: state.decided, cont: state.cont,
     });
     for (const seat of seatsOf(state.decided, n)) {
       const prefix = bits & ((1 << seat) - 1);

@@ -15,7 +15,6 @@ const refuse = (message) => new PushFoldError('PF_SPEC_INVALID', message);
 function checkSource(spec, source) {
   if (source === null || typeof source !== 'object') throw refuse('a source is required');
   if (source.players !== spec.players) throw refuse(`the source is for ${source.players} seats, the spec for ${spec.players}`);
-  if (spec.players > 3) throw new PushFoldError('PF_UNSUPPORTED', 'the solver handles 2 and 3 seats; more seats are a later change');
   if (!Number.isInteger(source.classes) || source.classes < 1 || source.classes > 255) throw refuse('the source needs 1 to 255 classes');
   if (typeof source.weight !== 'function' || typeof source.outcomes !== 'function') throw refuse('the source needs weight and outcomes');
   if (!Array.isArray(source.rankVectors) || source.rankVectors.length === 0) throw refuse('the source needs rank vectors');
@@ -30,6 +29,7 @@ function checkSource(spec, source) {
 /** Everything that depends only on the spec and the source: end-state payoffs per cell, weights, node tables. */
 function prepare(rawSpec, source) {
   const spec = validateSpec(rawSpec);
+  if (spec.players > 3) throw new PushFoldError('PF_UNSUPPORTED', 'the solver handles 2 and 3 seats; more seats are a later change');
   checkSource(spec, source);
   const game = buildGame(spec);
   const n = game.players;

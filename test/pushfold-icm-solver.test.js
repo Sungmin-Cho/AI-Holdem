@@ -196,7 +196,9 @@ test('an ICM solve reaches an independent best-response gain below its target (t
     const acts = Object.fromEntries(out.nodes.map((node) => [node.key, Array.from(node.act)]));
     const want = bruteGains(spec, source, acts, spec.utility);
     out.gains.forEach((g, i) => close(g, want[i], 1e-9, `${JSON.stringify(spec.stacks)} seat ${i}`));
-    if (out.converged) assert.ok(out.gains.every((g) => g <= 0.009 + 1e-12));
+    assert.equal(out.converged, true, `${JSON.stringify(spec.stacks)} converged: ${out.gains}`);
+    assert.ok(out.gains.every((g) => g <= 0.009 + 1e-12), `${JSON.stringify(spec.stacks)} gains ${out.gains}`);
+    assert.ok(want.every((g) => g <= 0.009 + 1e-9), `independent gains ${want}`);
     assert.ok(out.gains.every((g) => Number.isFinite(g)), 'finite gains');
   }
 });
@@ -237,7 +239,33 @@ test('reach through a seat that has no decision is finite and the solver stays d
   assert.deepEqual(b.result(), ra);
 });
 
+test('reach through a seat with no decision is the product of the decisions only', () => {
+  const spec = { players: 3, sb: 50, bb: 100, ante: 0, stacks: [1000, 50, 1000] };
+  const source = toySource(3, 1, { weightOf: () => 1 });
+  const { reach } = analyzeProfile(spec, source, { '0:': [0.25], '2:10': [1] });
+  assert.deepEqual(Array.from(reach['0:']), [1]);
+  close(reach['2:10'][0], 0.25, 1e-15, 'the button shoves with 1/4; the forced small blind adds no factor');
+  const spec2 = { players: 3, sb: 50, bb: 100, ante: 0, stacks: [80, 1000, 1000] };
+  const r2 = analyzeProfile(spec2, source, Object.fromEntries(buildGame(spec2).nodes.map((n) => [n.key, [0.5]]))).reach;
+  close(r2['1:1'][0], 0.5, 1e-15, 'a small blind after a covered shove still sees the shove with 1/2');
+  close(r2['1:0'][0], 0.5, 1e-15, 'and the fold with 1/2');
+});
+
+test('fractional outcome distributions and weights: ICM gains match the independent oracle on a random profile', () => {
+  const rand = prng(21);
+  const spec = { players: 3, sb: 50, bb: 100, ante: 10, stacks: [600, 350, 900], utility: { kind: 'icm', prizes: [50, 30, 20] } };
+  const source = toySource(3, 2, { noise: 0.37, weightOf: (...c) => (c.every((x) => x === c[0]) ? 0 : 0.35 + 0.41 * c[0] + 0.23 * c[1] + 0.17 * c[2]) });
+  for (let round = 0; round < 3; round += 1) {
+    const acts = Object.fromEntries(buildGame(spec).nodes.map((node) => [node.key, [rand(), rand()]]));
+    const got = analyzeProfile(spec, source, acts).gains;
+    const want = bruteGains(spec, source, acts, spec.utility);
+    got.forEach((g, i) => close(g, want[i], 1e-9, `round ${round} seat ${i}`));
+  }
+});
+
 test('unsupported inputs are refused, never solved as something else', () => {
+  const fourSeatsHeadsUpSource = { ...specOf(), players: 4, stacks: [1000, 1000, 1000, 1000] };
+  assert.throws(() => createSolver(fourSeatsHeadsUpSource, toySource(2, 3)), (e) => codeOf(e) === 'PF_UNSUPPORTED', 'a four-seat spec is unsupported whatever the source');
   const four = {
     players: 4, sb: 50, bb: 100, ante: 0, stacks: [1000, 1000, 1000, 1000],
   };

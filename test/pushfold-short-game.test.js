@@ -34,6 +34,7 @@ test('a short stack, a forced all-in and a big blind that needs no decision: [80
   assert.deepEqual(scaled(game, 0b001, [1, 1, 0]), [-80, -50, 130].map((v) => v * SCALE));
   // The small blind calls: the call is 100 in all, 50 more.
   assert.deepEqual(contributions(game, 0b011), [80, 100, 100]);
+  assert.deepEqual(game.terminals.find((t) => t.bits === 0b011).cont, [80, 100, 100], 'the end state carries its contributions');
   assert.deepEqual(scaled(game, 0b011, [0, 1, 2]), [160, -60, -100].map((v) => v * SCALE));
 });
 
@@ -174,6 +175,8 @@ test('every decision node, end state, contribution and net matches the ledger on
       const bits = leafBits(leaf);
       assert.ok(mine.has(bits), `terminal ${bits} of ${JSON.stringify(s)}`);
       assert.deepEqual(contributions(game, bits), leaf.bets, `contributions ${bits} ${JSON.stringify(s)}`);
+      assert.deepEqual(mine.get(bits).cont, leaf.bets, `terminal cont ${bits} ${JSON.stringify(s)}`);
+      assert.equal(mine.get(bits).inMask, leaf.inSeats.reduce((m, seat) => m | (1 << seat), 0), `inMask ${bits} ${JSON.stringify(s)}`);
       for (let k = 0; k < 3; k += 1) {
         const ranks = Array.from({ length: s.players }, () => Math.floor(rand() * 3));
         const want = ledgerNetsScaled(setup, leaf, ranks);
@@ -186,6 +189,33 @@ test('every decision node, end state, contribution and net matches the ledger on
     assert.ok(game.nodes.length <= (2 ** s.players) - 2 && game.terminals.length <= (2 ** s.players) - 1);
   }
   assert.ok(leavesSeen > 5000, `${leavesSeen} leaves were checked`);
+});
+
+test('what a forced big blind cannot cover goes back: [1000, 1000, 25] with the button out', () => {
+  const game = buildGame(spec({ stacks: [1000, 1000, 25] }));
+  // the small blind posted 50 and has nothing to decide against a 25 chip big blind; its other 25 is not the BB's to win
+  assert.deepEqual(contributions(game, 0b000), [0, 50, 25]);
+  assert.deepEqual(scaled(game, 0b000, [0, 1, 0]), [0, -25, 25].map((v) => v * SCALE));
+  assert.deepEqual(scaled(game, 0b000, [0, 0, 1]), [0, 25, -25].map((v) => v * SCALE));
+  assert.deepEqual(scaled(game, 0b000, [0, 0, 0]), [0, 0, 0]);
+});
+
+test('two seats with the same stack are interchangeable: swapping their choices and ranks swaps their payoffs', () => {
+  const game = buildGame({
+    players: 4, sb: 50, bb: 100, ante: 10, stacks: [500, 500, 300, 700],
+  });
+  const swap = (bits) => (bits & 0b1100) | ((bits & 1) << 1) | ((bits >> 1) & 1);
+  const swapped = (v) => [v[1], v[0], v[2], v[3]];
+  assert.deepEqual(game.terminals.map((t) => swap(t.bits)).sort((x, y) => x - y), game.terminals.map((t) => t.bits).sort((x, y) => x - y));
+  const rand = prng(11);
+  for (const t of game.terminals) {
+    // only when both seats made the same choice is the order of the shove irrelevant
+    if (((t.bits & 1) !== ((t.bits >> 1) & 1))) continue;
+    for (let k = 0; k < 6; k += 1) {
+      const ranks = Array.from({ length: 4 }, () => Math.floor(rand() * 3));
+      assert.deepEqual(swapped(scaled(game, t.bits, ranks)), scaled(game, swap(t.bits), swapped(ranks)), `bits ${t.bits} ranks ${ranks}`);
+    }
+  }
 });
 
 test('node and terminal counts reach their maxima when every stack is deep: 2^n - 2 and 2^n - 1', () => {

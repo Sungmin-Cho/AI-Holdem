@@ -45,6 +45,11 @@ function valuesOf(start, end, prizes) {
   const busted = [];
   const survivors = [];
   for (let seat = 0; seat < n; seat += 1) {
+    if (start[seat] === 0) { // a seat without chips is not at the table: no place, no prize
+      if (end[seat] !== 0) throw invalid(`seat ${seat} has no chips to start with but ends with some`);
+      out[seat] = 0;
+      continue;
+    }
     (end[seat] === 0 ? busted : survivors).push({ playerId: String(seat), startStack: start[seat] });
   }
   if (busted.length > 0) {
@@ -70,7 +75,6 @@ export function icmUtility(start, end, prizes) {
   const after = wholeList(end, 'end stacks');
   const places = wholeList(prizes, 'prizes');
   if (stacks.length !== after.length) throw new TypeError('start and end need one entry per seat');
-  if (winnerTakeAll(places)) return after.map((e, seat) => e / SCALE - stacks[seat]);
   const pool = places.reduce((a, b) => a + b, 0);
   if (!(pool > 0)) throw invalid('the prizes must add up to a positive number');
   const chips = stacks.reduce((a, b) => a + b, 0);
@@ -97,6 +101,7 @@ export function bubbleFactor(stacks, prizes, hero, villain) {
   for (const seat of [hero, villain]) {
     if (!Number.isInteger(seat) || seat < 0 || seat >= all.length) throw new RangeError('hero and villain must be seat numbers');
   }
+  icmEquities(all, list); // the shared module's limits and validation apply before any shortcut below
   const none = (status) => ({ status, bf: null, interval: null });
   if (hero === villain || all[hero] === 0 || all[villain] === 0) return none('no-contest');
   const seats = all.map((s, i) => [s, i]).filter(([s]) => s > 0);

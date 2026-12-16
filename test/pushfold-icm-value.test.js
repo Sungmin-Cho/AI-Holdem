@@ -70,11 +70,28 @@ test('hand values and the chip-equivalent utility match an exact rational ICM on
   }
 });
 
+test('a seat that starts with no chips is not at the table', () => {
+  assert.deepEqual(handValues([100, 100, 0], [504000, 0, 0], [50, 30, 20]), [50, 30, 0]);
+  assert.deepEqual(handValues([100, 100, 0], scaledOf([100, 100, 0]), [50, 30, 20]).map((v) => Math.round(v * 1e9) / 1e9), [40, 40, 0]);
+  assert.throws(() => handValues([100, 0], [0, 252000], [60, 40]), /ICM_INVALID/, 'chips from nowhere');
+});
+
 test('the utility of an unchanged table is exactly zero and winner-take-all utility is the chip change', () => {
   assert.deepEqual(icmUtility([300, 500, 700], scaledOf([300, 500, 700]), [50, 30, 20]), [0, 0, 0]);
   const start = [300, 500, 700];
   const end = scaledOf([300, 500, 700]).map((v, i) => v + [-100, 40, 60][i] * SCALE);
   icmUtility(start, end, [100]).forEach((u, i) => close(u, [-100, 40, 60][i], 1e-9 * 1500, 'chip change'));
+  // winner-take-all through the ICM formula itself, not a shortcut: the scale-aware tolerance of the design
+  for (const [big, move] of [[[2 ** 38, 2 ** 38, 2 ** 38 + 1], [-5, 2, 3]], [[1, 2 ** 40 - 3, 1], [-1, 0, 1]]]) {
+    const chips = big.reduce((a, b) => a + b, 0);
+    const moved = scaledOf(big).map((v, i) => v + move[i] * SCALE);
+    icmUtility(big, moved, [100, 0, 0]).forEach((u, i) => close(u, move[i], 1e-9 + 64 * 2 ** -52 * chips, `large stacks ${big} seat ${i}`));
+  }
+  // nothing is validated away by a shortcut
+  assert.throws(() => icmUtility([100, 100], scaledOf([100, 100]), []), /ICM_INVALID/);
+  assert.throws(() => icmUtility([100, 100], scaledOf([100, 100]), [0, 0]), /ICM_INVALID/);
+  assert.throws(() => icmUtility([70, 30], [252000, 0], [0, 0]), /ICM_INVALID/);
+  assert.throws(() => icmUtility(new Array(10).fill(100), new Array(10).fill(SCALE * 100), [100]), /ICM_INVALID/);
   assert.equal(winnerTakeAll([100]), true);
   assert.equal(winnerTakeAll([100, 0, 0]), true);
   assert.equal(winnerTakeAll([65, 35]), false);
@@ -152,7 +169,9 @@ test('bubble factor: the numerical limit is reported, never a wrong number', () 
   for (const [stacks, prizes, status] of pairs) {
     const r = bubbleFactor(stacks, prizes, 0, 1);
     assert.equal(r.status, status, `${JSON.stringify(stacks)} ${JSON.stringify(prizes)}`);
-    if (status === 'ok') close(r.bf, exactBubble(stacks, prizes, 0, 1), 1e-9 * r.bf, 'an accepted value is accurate');
+    const exact = exactBubble(stacks, prizes, 0, 1);
+    if (r.interval !== null) assert.ok(r.interval[0] <= exact * (1 + 1e-12) && exact <= r.interval[1] * (1 + 1e-12), `interval holds ${exact}: ${r.interval}`);
+    if (status === 'ok') close(r.bf, exact, 1e-9 * r.bf, 'an accepted value is accurate');
   }
 });
 
@@ -162,5 +181,8 @@ test('bubble factor and values reject input the ICM module refuses', () => {
   assert.throws(() => handValues(new Array(10).fill(1), new Array(10).fill(SCALE), [100]), /ICM_INVALID|seats/);
   assert.throws(() => bubbleFactor([100, 100], [0.5, 1], 0, 1), /ICM_INVALID|integer/);
   assert.throws(() => bubbleFactor([100, 100], [100], 0, 5), RangeError);
+  assert.throws(() => bubbleFactor(new Array(10).fill(100), [100], 0, 1), /ICM_INVALID/, 'ten seats, winner-take-all');
+  assert.throws(() => bubbleFactor([100, 100, 100], [], 0, 1), /ICM_INVALID/, 'no prizes');
+  assert.throws(() => bubbleFactor([100, 100, 100], new Array(10).fill(1), 0, 1), /ICM_INVALID/, 'ten places');
   frac(1n); mul(frac(1n), frac(2n)); // keep the exact-rational helpers exercised by this file
 });

@@ -19,7 +19,7 @@ for (const [name, spec] of [
   ['three equal 15 BB stacks under ICM prizes 50/30/20', {
     players: 3, sb: 50, bb: 100, ante: 0, stacks: [1500, 1500, 1500], utility: { kind: 'icm', prizes: [50, 30, 20] },
   }],
-  ['a 60 chip short stack, a 100 chip ante and chip utility', { players: 3, sb: 50, bb: 100, ante: 100, stacks: [2000, 60, 1200] }],
+  ['a 60 chip short small blind, a 100 chip ante and chip utility', { players: 3, sb: 50, bb: 100, ante: 100, stacks: [2000, 60, 1200] }],
 ]) {
   test(`real three-way table: ${name} reaches 0.009 BB a hand for all three seats`, { skip, timeout: 1_200_000 }, () => {
     const source = tripleSource(openAllin3(fs.readFileSync(FILE), pinned));
