@@ -25,7 +25,7 @@ const VALUE_FLAGS = new Set([
   'operation-id', 'game-dir', 'lock-dir', 'ai', 'stack', 'blinds', 'level-every',
   'expect-version', 'for', 'result', 'deck', 'mode', 'stack-bb', 'hands',
   'opponent-runtime', 'policy-meta', 'jev-config-file',
-  'showdown-policy', 'replay-reveal', 'meta-file', 'hints', 'hint-meta-file', 'decision-id', 'deal-bias',
+  'showdown-policy', 'replay-reveal', 'spectator-cards', 'meta-file', 'hints', 'hint-meta-file', 'decision-id', 'deal-bias',
   'participants-file', 'level-minutes', 'play-ms', 'ante', 'ante-bb-percent', 'payouts',
 ]);
 
@@ -227,6 +227,7 @@ function cmdInit(gameDir, flags) {
     jevConfig: readJevConfig(flags),
     showdownPolicy: parseShowdownPolicy(flags['showdown-policy']),
     replayReveal: parseReplayReveal(flags['replay-reveal']),
+    spectatorCards: parseSpectatorCards(flags['spectator-cards']),
     participants,
     hostName,
     ...(ante !== undefined ? { ante } : {}),
@@ -508,6 +509,12 @@ function parseShowdownPolicy(value) {
 function parseReplayReveal(value) {
   if (value == null) return undefined;
   if (value !== 'all' && value !== 'showdown') usage('--replay-reveal는 all 또는 showdown이어야 합니다.');
+  return value;
+}
+
+function parseSpectatorCards(value) {
+  if (value == null) return undefined;
+  if (value !== 'all' && value !== 'public') usage('--spectator-cards는 all 또는 public이어야 합니다.');
   return value;
 }
 

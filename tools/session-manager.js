@@ -123,6 +123,10 @@ export function createSessionManager({
     delete base.aiCount;
     delete base.participants;
     delete base.hostName;
+    // Issue 430: the room owns what spectators are shown. Whatever a client's setup or a
+    // restarted game's stored setup says is replaced by the room's value (no key for 'all').
+    delete base.spectatorCards;
+    if (locked.spectatorCards === "public") base.spectatorCards = "public";
     const totalSeats = room.load().totalSeats;
     if (participants.length >= 1) {
       for (const row of participants) {
@@ -158,9 +162,19 @@ export function createSessionManager({
       /* no room */
     }
   };
+  // What the current game shows spectators: "all" for an absent key, "public", or the raw value
+  // (never equal to a room's); undefined when the engine state cannot be read.
+  const gameSpectatorCards = () => {
+    try {
+      const value = read(path.join(current.sessionDir, "state.json")).config?.spectatorCards;
+      return value === undefined ? "all" : value;
+    } catch {
+      return undefined;
+    }
+  };
   const safeBind = (gameId) => {
     try {
-      room.bind(gameId, readPlayers());
+      room.bind(gameId, readPlayers(), { spectatorCards: gameSpectatorCards() });
     } catch {
       /* bind is best-effort after a committed session */
     }
@@ -937,6 +951,7 @@ export function createSessionManager({
           players: readPlayers(),
           unfinishedRow: unfinished.length === 1 ? unfinished[0] : null,
           gameTerminal: currentIsTerminal(),
+          gameSpectatorCards: gameSpectatorCards(),
         });
       } catch {
         /* no room yet */

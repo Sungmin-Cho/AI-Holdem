@@ -8,6 +8,14 @@ const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const FILE = ['.app', 'room.json'];
 export const SPECTATOR_CAPACITY = 20;
 
+// Issue 430: what a spectating audience is shown. A room stores the key only for 'public'
+// (an absent key is 'all', as every room before it was), and cannot change it once open.
+const SPECTATOR_CARDS = ['all', 'public'];
+const spectatorCardsOf = (room) => (room?.spectatorCards === 'public' ? 'public' : 'all');
+// A game's value (all for an absent key) against the room's; undefined = the game's value is unknown,
+// which only an all room accepts.
+const valueMatches = (room, value) => (value === undefined ? spectatorCardsOf(room) === 'all' : value === spectatorCardsOf(room));
+
 function coded(code, message) {
   return Object.assign(new Error(message || code), { code });
 }
@@ -73,7 +81,8 @@ export function createRoomManager({
       memory = null;
     }
     if (memory) {
-      if (![1, 2].includes(memory.schemaVersion) || !Array.isArray(memory.participants)) {
+      if (![1, 2].includes(memory.schemaVersion) || !Array.isArray(memory.participants)
+        || (memory.spectatorCards !== undefined && memory.spectatorCards !== 'public')) {
         memory = null;
         throw coded('ROOM_SCHEMA_INVALID');
       }
@@ -140,6 +149,7 @@ export function createRoomManager({
       hostName: room.hostName,
       totalSeats: room.totalSeats,
       actionTimeoutSec: room.actionTimeoutSec,
+      ...(room.spectatorCards === 'public' ? { spectatorCards: 'public' } : {}),
       joinCode: displayCode(room.joinCode),
       tls: false,
       capacity,
@@ -167,6 +177,7 @@ export function createRoomManager({
       revision: room.revision,
       hostName: room.hostName,
       totalSeats: room.totalSeats,
+      ...(room.spectatorCards === 'public' ? { spectatorCards: 'public' } : {}),
       me: { participantId: me.participantId, name: me.name, playerId: me.playerId ?? null,
         roomRole:me.roomRole,viewerGeneration:me.viewerGeneration },
       canRequestSeat: room.status === 'open' && me.roomRole === 'spectator' && seatedParticipants(room).length < room.totalSeats - 1,
@@ -180,10 +191,11 @@ export function createRoomManager({
     };
   }
 
-  function open({ hostName = '호스트', totalSeats = 9, actionTimeoutSec = 60 } = {}) {
+  function open({ hostName = '호스트', totalSeats = 9, actionTimeoutSec = 60, spectatorCards } = {}) {
     if (load() && !['closed', 'error'].includes(load().status)) throw coded('ROOM_EXISTS');
     if (!Number.isInteger(totalSeats) || totalSeats < 2 || totalSeats > 9) throw coded('INVALID_SETUP');
     if (actionTimeoutSec !== 0 && (actionTimeoutSec < 10 || actionTimeoutSec > 600)) throw coded('INVALID_SETUP');
+    if (spectatorCards !== undefined && !SPECTATOR_CARDS.includes(spectatorCards)) throw coded('INVALID_SETUP');
     const room = {
       schemaVersion: 2,
       revision: 0,
@@ -195,6 +207,7 @@ export function createRoomManager({
       hostName,
       totalSeats,
       actionTimeoutSec,
+      ...(spectatorCards === 'public' ? { spectatorCards } : {}),
       joinCode: randomCode(random),
       codeRotatedAt: iso(),
       joinFailures: {},
@@ -327,9 +340,11 @@ export function createRoomManager({
     notifyRevoke({participantId,previousGeneration:previous});
   }
 
-  function update({ totalSeats, actionTimeoutSec } = {}) {
+  function update({ totalSeats, actionTimeoutSec, ...rest } = {}) {
     const room = requireRoom();
     if (room.status !== 'open') throw coded('ROOM_LOCKED');
+    // The value is chosen when the room opens; to change it the host closes the room and opens another.
+    if (Object.hasOwn(rest, 'spectatorCards')) throw coded('INVALID_SETUP');
     if (totalSeats !== undefined) {
       if (!Number.isInteger(totalSeats) || totalSeats < 2 || totalSeats > 9) throw coded('INVALID_SETUP');
       if (totalSeats < 1 + seatedParticipants(room).length) throw coded('INVALID_SETUP');
@@ -363,6 +378,7 @@ export function createRoomManager({
         roomId: room.roomId,
         hostName: room.hostName,
         actionTimeoutSec: room.actionTimeoutSec,
+        ...(room.spectatorCards === 'public' ? { spectatorCards: 'public' } : {}),
         participants: seatedParticipants(room)
           .slice()
           .sort((a, b) => Date.parse(a.joinedAt) - Date.parse(b.joinedAt))
@@ -381,6 +397,7 @@ export function createRoomManager({
       roomId: room.roomId,
       hostName: room.hostName,
       actionTimeoutSec: room.actionTimeoutSec,
+      ...(room.spectatorCards === 'public' ? { spectatorCards: 'public' } : {}),
       participants: seatedParticipants(room)
         .slice()
         .sort((a, b) => Date.parse(a.joinedAt) - Date.parse(b.joinedAt))
@@ -388,8 +405,11 @@ export function createRoomManager({
     };
   }
 
-  function bind(gameId, players) {
+  function bind(gameId, players, options = {}) {
     const room = requireRoom();
+    // A room never binds to a game that shows spectators something else than the room says.
+    // A game value that is not given or could not be read (undefined) verifies only an all room.
+    if (!valueMatches(room, options.spectatorCards)) throw coded('ROOM_MISMATCH');
     const list = Array.isArray(players) ? players : [];
     for (const row of seatedParticipants(room)) {
       const mapped = list.find((player) => player.participantId === row.participantId);
@@ -429,7 +449,8 @@ export function createRoomManager({
     return room;
   }
 
-  function recover({ current, players, unfinishedRow, gameTerminal } = {}) {
+  function recover(args = {}) {
+    const { current, players, unfinishedRow, gameTerminal, gameSpectatorCards } = args;
     const room = load();
     if (!room) return null;
     if (unfinishedRow) {
@@ -453,9 +474,10 @@ export function createRoomManager({
       }
       const roomIds = new Set(seatedParticipants(room).map((row) => row.participantId));
       const playerIds = new Set((players ?? []).map((row) => row.participantId).filter(Boolean));
-      const same = roomIds.size === playerIds.size && [...roomIds].every((id) => playerIds.has(id));
+      const same = roomIds.size === playerIds.size && [...roomIds].every((id) => playerIds.has(id))
+        && valueMatches(room, gameSpectatorCards);
       if (same) {
-        bind(current?.gameId ?? current, players ?? []);
+        bind(current?.gameId ?? current, players ?? [], { spectatorCards: gameSpectatorCards });
         return load();
       }
       room.status = 'error';
