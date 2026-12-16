@@ -148,11 +148,12 @@ export function projectJevState(snapshot, legal, archetype) {
   // Only the part of each opponent's contribution the actor can win back counts, plus the
   // big-blind ante of a rules v3 hand: dead money that every player still in can win, so it
   // counts once (the same arithmetic as the policy and fact cards: winnablePotAfterCall).
-  // The shared function does not validate: the ante and the actor's total are checked here, and
-  // every seat's contribution below, when the state is built.
-  integer(integer(actor.contribution) + toCall);
-  const ante = snapshot.anteChips === undefined ? 0 : integer(snapshot.anteChips);
-  const winnable = winnablePotAfterCall({ ...snapshot, toCall, anteChips: ante });
+  // The shared function does not validate, so this projection checks what it feeds it: every
+  // contribution (a non-number would throw a native error inside Math.min), the ante (when the
+  // key is present, whatever its value) and the resulting pot, which also bounds the actor's total.
+  for (const s of snapshot.publicSeats) integer(s.contribution);
+  const ante = Object.hasOwn(snapshot, 'anteChips') ? integer(snapshot.anteChips) : 0;
+  const winnable = integer(winnablePotAfterCall({ ...snapshot, toCall, anteChips: ante }));
   const potOdds = toCall > 0 ? Math.round(toCall / winnable * 100) / 100 : 0;
   const state = {
     game: 'No-limit Texas Holdem', gameMode: enumeration(snapshot.gameMode, ['cash-training', 'tournament']),

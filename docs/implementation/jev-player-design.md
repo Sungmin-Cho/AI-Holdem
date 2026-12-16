@@ -76,7 +76,7 @@
 - 행동자 holeCards, 현재 공개 board; `publicSeats`의 합성 playerId/position/stack/bet/contribution/folded/allIn/out.
 - 공개 priorActions의 playerId/action/amount/street/currentBet/potTotal만. 현재 핸드 내 최신 64개, `historyTruncated`와 전체 개수; 이전 핸드 대화/리뷰 없음.
 - 검증된 legal 범위와 후보들의 정확한 action/raise-to/추가 투입 칩 설명, 허용된 영어 archetype 설명.
-- 코드로 계산한 파생 숫자(projection v2): `bigBlind`, `actorStackBB`, `effectiveRemainingBB`, `seats[].stackBB`(소수 1자리)와 회수 가능 팟 기준 팟 오즈 `potOdds = toCall / (T + Σ_{상대} min(contribution, T))`(`T` = 행동자 기여 + toCall, 사이드팟 배제, toCall 0이면 0) 및 금액 단위 설명. equity·승률 추정은 범위 밖이다.
+- 코드로 계산한 파생 숫자(projection v2): `bigBlind`, `actorStackBB`, `effectiveRemainingBB`, `seats[].stackBB`(소수 1자리)와 회수 가능 팟 기준 팟 오즈 `potOdds = toCall / (T + Σ_{상대} min(contribution, T) + A)`(`T` = 행동자 기여 + toCall, 사이드팟 배제, `A` = 규칙 v3 핸드의 BB 앤티 `anteChips`로 죽은 돈이라 한 번만 더하고 앤티가 없으면 0, toCall 0이면 0; 앤티 값이 칩 수가 아니면 입력을 거절한다) 및 금액 단위 설명. equity·승률 추정은 범위 밖이다.
 
 나머지 필드는 금지: 다른 플레이어의 비공개 패, deck/seed, 미공개 미래 보드, 이름·채팅·note·reason·성향 원문, dealSelection, assistance, 경로, 세션 토큰, API 키. JSON 직렬화 후 24 KiB 상한(토큰 수 보장이 아닌 자체 보호 한도); 초과는 `JEV_INPUT_TOO_LARGE`로 재시도 불가 복구 대기(`retryable:false`)다. 동일 입력의 결정론적 실패는 반복 호출하지 않고 현재 게임 종료만 허용한다. 카드 표기는 코드에서 영문 rank/suit로 변환한다. `decisionId/gameEpoch/stateVersion/generation`은 로컬 적용용이며 전송할 필요가 없다.
 
