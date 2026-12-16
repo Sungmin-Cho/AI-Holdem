@@ -357,8 +357,10 @@ const stacksByView = (view) => Object.fromEntries(view.seats.map((seat) => [seat
 function writeLegacySnapshot(dir, aborted, change = (view) => view) {
   const legacy = structuredClone(userView(aborted));
   for (const seat of legacy.seats) seat.stack = aborted.seats.find((row) => row.playerId === seat.playerId).stack;
+  // The terminal publication is also the last frame of the history the host's event stream replays.
   fs.writeFileSync(path.join(dir, 'ui-snapshot.json'), JSON.stringify({
     revision: 1, publishId: 1, view: change(legacy), log: [], coach: [],
+    history: [{ revision: 1, at: '2026-12-01T00:00:00.000Z', payload: { view: change(structuredClone(legacy)) } }],
     projectionAnchor: { gameEpoch: gameEpochOf(RESTORE_TOKEN), stateVersion: aborted.stateVersion, handNo: aborted.handNo, publishId: 1, revision: 1 },
   }));
 }
@@ -378,6 +380,7 @@ test('a game ended inside a hand before this fix, opened again from its saved sn
     const restored = loadUiState(dir, RESTORE_TOKEN);
     // (a) the host's view, the spectator's view and the summary agree, add up to the chips dealt, and the spectators are served.
     assert.deepEqual(stacksByView(restored.view), expected, `${label}: host view`);
+    assert.deepEqual(stacksByView(restored.history[0].payload.view), expected, `${label}: the history frame the event stream replays`);
     const spectator = publicSnapshot(restored, null, SPECTATOR_ID);
     assert.notEqual(spectator.code, 'VIEW_NOT_READY', label);
     assert.deepEqual(stacksByView(spectator.view), expected, `${label}: spectator view`);
@@ -390,6 +393,7 @@ test('a game ended inside a hand before this fix, opened again from its saved sn
     writeLegacySnapshot(dir, aborted, (view) => ({ ...view, handNo: view.handNo + 5 }));
     const other = loadUiState(dir, RESTORE_TOKEN);
     assert.deepEqual(stacksByView(other.view), Object.fromEntries(aborted.seats.map((seat) => [seat.playerId, seat.stack])), `${label}: other view as saved`);
+    assert.deepEqual(stacksByView(other.history[0].payload.view), stacksByView(other.view), `${label}: other history frame as saved`);
     assert.equal(publicSnapshot(other, null, SPECTATOR_ID).code, 'VIEW_NOT_READY', label);
   }
 });
@@ -403,8 +407,12 @@ test('a game that was not ended inside a hand keeps the view it saved, and a sta
     for (const state of [between, playing]) {
       // The `playing` state has no real hand to build a view from: both read the view saved between hands.
       const view = structuredClone(userView(between));
-      assert.deepStrictEqual(currentTerminalView(state, view), view, `${mode}/${finished}: ${state.result}`);
+      assert.equal(currentTerminalView(state, view), view, `${mode}/${finished}: ${state.result}`);
     }
+    // Ended between hands, a saved view that differs only in a stack is as saved too: nothing is repaired there.
+    const stale = structuredClone(userView(between));
+    stale.seats[0].stack += 50;
+    assert.equal(currentTerminalView(between, stale), stale, `${mode}/${finished}: stale stack between hands`);
     // A game that did not end by abort is not compared or rebuilt at all: the very view that was saved comes back.
     const completed = { ...structuredClone(aborted), result: 'completed', gameOver: true };
     const savedView = structuredClone(userView(completed));
@@ -420,4 +428,43 @@ test('a game that was not ended inside a hand keeps the view it saved, and a sta
   assert.ok(never.seats.every((seat) => finalStackOf(never, seat) === seat.stack));
   const view = structuredClone(userView(never));
   assert.equal(currentTerminalView(never, view).seats.every((seat, i) => seat.stack === never.seats[i].stack), true);
+});
+
+test('hand numbers that are not counts, or a record that is not the hand before, never decide a final stack', async () => {
+  const dir = createOwnedTempDir('final-stacks-counters');
+  saveState(dir, abortedInsideHand({ mode: 'tournament', finished: 1 }));
+  const state = readState(dir);
+  const stored = Object.fromEntries(state.seats.map((seat) => [seat.playerId, seat.stack]));
+  // A counter that is an object (its conversion to a number throws) cannot say a hand was open: stored, no throw.
+  for (const [label, change] of [
+    ['lastHand.handNo is an object', (copy) => { copy.lastHand.handNo = { toString: null }; }],
+    ['handNo is an object', (copy) => { copy.handNo = { toString: null }; }],
+    ['handNo is missing', (copy) => { delete copy.handNo; }],
+    ['handNo is a fraction', (copy) => { copy.handNo = 1.5; }],
+  ]) {
+    const copy = structuredClone(state);
+    change(copy);
+    assert.ok(copy.seats.every((seat) => finalStackOf(copy, seat) === seat.stack), label);
+    const summary = await summaryOf(dir, copy);
+    assert.deepEqual(Object.fromEntries(summary.players.map((row) => [row.playerId, row.finalStack])), stored, label);
+    assert.ok(userView(copy).seats.every((seat) => Number.isSafeInteger(seat.stack)), label);
+  }
+  // Hand 3 was open and the record that is left is hand 1's: those are not the stacks hand 3 began with.
+  const gap = structuredClone(state);
+  gap.handNo = state.lastHand.handNo + 2;
+  assert.ok(gap.seats.every((seat) => finalStackOf(gap, seat) === null));
+  assert.ok(userView(gap).seats.every((seat) => Number.isSafeInteger(seat.stack)));
+});
+
+test('the HUD of a game ended between hands reads its last hand as it did, an unreadable record gives no basis', () => {
+  let state = createGame({ aiCount: 2, startStack: 1000, levelEvery: 50 });
+  state = startHand(state).state;
+  while (!legalFor(state).handOver) state = applyAction(state, legalFor(state).toAct, legalFor(state).canCheck ? 'check' : 'fold').state;
+  const between = { ...structuredClone(state), gameOver: true, result: 'abort', phase: 'idle', hand: null };
+  assert.equal(between.handNo, between.lastHand.handNo);
+  assert.equal(standingsOf(between).basis, 'last-hand');
+  // Ended between hands nothing is repaired from the stored stacks: a record without a seat gives no basis.
+  delete between.lastHand.endStacks.user;
+  assert.equal(standingsOf(between).basis, null);
+  assert.deepEqual(standingsOf(between).seats, []);
 });

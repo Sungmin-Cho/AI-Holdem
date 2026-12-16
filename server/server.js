@@ -669,6 +669,8 @@ function restoreHistory(rawHistory, context) {
       else delete payload.handReplays;
     }
     delete payload.views;
+    // The terminal frame of a game ended inside a hand before issue 426 holds the same short stacks.
+    if (payload.view) payload.view = currentTerminalView(context.engineState, payload.view);
     restored.push({ revision: Number(entry.revision) || 0, at: entry.at, payload });
   }
   return { history: restored, dropped };

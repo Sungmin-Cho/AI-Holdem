@@ -9,13 +9,17 @@
 // other game is read as stored. Public stacks only; a pure read of the stored state, which is
 // never rewritten.
 
-const chips = (value) => Number.isSafeInteger(value) && value >= 0;
+const count = (value) => Number.isSafeInteger(value) && value >= 0;
 
 // A game `end` stopped inside a hand: no hand is open, and a hand was dealt that no finished hand
 // covers (the dealt hand's number is past the last finished hand's). A game ended between hands,
 // or after its last hand settled (a cash game at its hand limit), has all it stored as final.
-const endedInsideAHand = (state) => state?.result === 'abort' && !state.hand
-  && !(state.handNo <= (state.lastHand?.handNo ?? 0));
+// Hand numbers that are not counts cannot say a hand was open: the game is read as stored.
+export function endedInsideAHand(state) {
+  if (state?.result !== 'abort' || state.hand) return false;
+  const finished = state.lastHand?.handNo ?? 0;
+  return count(state.handNo) && count(finished) && state.handNo > finished;
+}
 
 /** The final stack of one seat of the game, or null for a game that was ended inside a hand and
  * whose record of the stacks before it cannot be read (a seat missing from the last finished
@@ -24,14 +28,16 @@ const endedInsideAHand = (state) => state?.result === 'abort' && !state.hand
 export function finalStackOf(state, seat) {
   if (!endedInsideAHand(state)) return seat.stack;
   if (seat.out === true) return 0;
-  if (state.config?.mode === 'cash-training') return chips(state.config.startStack) ? state.config.startStack : null;
+  if (state.config?.mode === 'cash-training') return count(state.config.startStack) ? state.config.startStack : null;
   if (state.lastHand) {
+    // Only the hand just before the open one holds the stacks it began with.
+    if (state.lastHand.handNo !== state.handNo - 1) return null;
     const { endStacks } = state.lastHand;
-    return endStacks && Object.hasOwn(endStacks, seat.playerId) && chips(endStacks[seat.playerId]) ? endStacks[seat.playerId] : null;
+    return endStacks && Object.hasOwn(endStacks, seat.playerId) && count(endStacks[seat.playerId]) ? endStacks[seat.playerId] : null;
   }
   // No finished hand: the open hand was the first. A later hand whose predecessor's record
   // is gone is not guessed.
-  return state.handNo === 1 && chips(state.config?.startStack) ? state.config.startStack : null;
+  return state.handNo === 1 && count(state.config?.startStack) ? state.config.startStack : null;
 }
 
 /** What a seat shows: its final stack, and its stored stack where the final one cannot be read

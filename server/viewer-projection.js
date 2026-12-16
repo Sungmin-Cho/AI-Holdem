@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { viewFor, spectatorView } from '../engine/views.js';
 import { gameEpochOf, humanIdsOf } from '../publish-contract.js';
-import { shownStackOf } from '../shared/final-stacks.js';
+import { endedInsideAHand, shownStackOf } from '../shared/final-stacks.js';
 
 export function prepareViewerProjection(engine, view, {publishId, revision} = {}) {
   if (!engine || !isDeepStrictEqual(view, viewFor(engine, 'user'))) return null;
@@ -32,7 +32,7 @@ export function restoreViewerProjection(engine, raw) {
  * given instead, in memory only, and only when that is exactly the host's view of the game: any
  * other snapshot is as it was written. */
 export function currentTerminalView(engine, view) {
-  if (!engine || !view || !Array.isArray(view.seats) || engine.result !== 'abort' || engine.hand) return view;
+  if (!engine || !view || !Array.isArray(view.seats) || !endedInsideAHand(engine)) return view;
   // A snapshot that cannot be compared is opened as it was written, as before.
   try {
     const seats = view.seats.map((seat) => {
