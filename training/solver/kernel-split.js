@@ -386,11 +386,12 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
     for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
     depth += template.size;
   });
-  // Scratch of one part: arenas and lanes of the three-pass walk, two vectors per recursion level and the strategy
-  // buffers of each (bounded by the template nodes on a path, at most the street count times the deepest block).
+  // Scratch of one part: arenas and lanes of the three-pass walk; per recursion level a reach and a value vector for
+  // every action (the levels are bounded by the template nodes on a path, at most the street count times the deepest
+  // block); one strategy buffer; four vectors.
   const levels = Math.min(depth, 3 * 64) + 2;
-  const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + maxActions * maxN + 2 * LANES * maxN + LANES * 52) : 0)
-    + levels * 8 * maxN * (2 + 2 * maxActions) + 8 * 4 * maxN;
+  const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) : 0)
+    + levels * 8 * maxN * 2 * maxActions + 8 * maxActions * maxN + 8 * 4 * maxN;
   const entryBytes = (list) => list.reduce((total, { slot }) => total + plan.pageCells.slot[slot] * 8, 0);
   // A holder of `parts` parts: the upper one, a shard, or both. Each makes the templates and the layout for itself, next
   // to the holder's own and the ones it was given.

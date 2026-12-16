@@ -1302,14 +1302,14 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
     const kernelSpot = prepareKernelSpot(description, options);
     const utility = chipUtility(kernelSpot);
     const { templates } = kernelSpot.templateSet;
-    // Besides the arenas, per part: two vectors and two strategies at every level a traversal can be at (no more than
-    // the nodes there are, 64 a street), and four vectors.
+    // Besides the arenas, per part: a reach and a value vector for every action at each level a traversal can be at (no
+    // more than the nodes there are, 64 a street), one strategy, and four vectors.
     const maxN = Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
     const actions = Math.max(1, ...templates.map((T) => Math.max(...T.childCount)));
     const nodes = templates.reduce((sum, T) => sum + T.size, 0);
     const decisions = templates.reduce((sum, T) => sum + T.decisions, 0);
     sizes.push(nodes);
-    const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * (2 + 2 * actions) + 4 * 8 * maxN;
+    const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * 2 * actions + 8 * maxN * actions + 4 * 8 * maxN;
     // The templates and the layout as they are in memory: their typed arrays, 52 bytes a node and 96 a decision for the rest.
     const typed = (value) => (ArrayBuffer.isView(value) ? value.byteLength : Array.isArray(value) || (value && typeof value === 'object') ? Object.values(value).reduce((sum, item) => sum + typed(item), 0) : 0);
     const held = typed(templates) + typed(kernelSpot.layout.templates);
@@ -1346,7 +1346,7 @@ for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['flop, all
   const kernelSpot = prepareKernelSpot(description);
   const utility = chipUtility(kernelSpot);
   const n = [kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length];
-  // A table holds, per hand, its place in the order and its strength (four bytes each) and its two cards (one each).
+  // A table holds, per hand, its place in the order (four bytes), its two sweep bounds (two each) and its two cards (one each).
   assert.equal(estimateKernelBytes(kernelSpot).coordinator.tables % ((n[0] + n[1]) * 10), 0);
   if (street === 'river') assert.equal(estimateKernelBytes(kernelSpot).coordinator.tables, (n[0] + n[1]) * 10);
   // One traversal of each player through a holder's parts builds every strength table it can reach.
