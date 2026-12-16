@@ -532,7 +532,7 @@ export async function exploreFoldResume(path, { depth: wanted = {}, limit = 1500
       // pauseBarrier).
       if((w.path===1||depth.moreInPath3)&&gate==='playing'&&decision==='GAP'&&(w.disconnects2<1||depth.moreWithResumeD)&&(!w.timeouts||depth.timeoutWithMore))next.push('MORE');
       if(gate==='playing'&&(decision==='GAP'||decision==='GAP2'))next.push('TURN');
-      // The journey polls only once the game is playing again (lobby-session-journey.mjs:300,
+      // The journey polls only once the game is playing again (lobby-session-journey.mjs:302,
       // await state('playing')), and presses the retry each time the table offers it
       // (lobby-engine-fault.mjs resumePollScript).
       if(!retry&&relay==='up'&&gate==='playing'&&state.canRetry)next.push('P');

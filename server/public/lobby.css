@@ -22,6 +22,15 @@
 .header-spacer { flex: 1; }
 .shell-context { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); color: var(--c-text-2); font-size: var(--fs-13); min-width: 0; }
 .shell-context .ui-num { color: var(--c-text); }
+/* An ante makes the line longer than a low or crowded screen has room for. In a game with one the
+   page scrolls where it is higher than the screen, and above phone width the header takes another
+   row before it squeezes its buttons, so the line can show every label. */
+body.has-game:has(.shell-ante) { overflow: hidden auto; }
+body.has-game:has(.shell-ante) #game { min-height: auto; }
+@media not all and (max-width: 767px) {
+  body.has-game:has(.shell-ante) > .app-header { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--sp-1); }
+  body.has-game .shell-context:has(.shell-ante) { flex: 1000 1 200px; overflow-wrap: anywhere; }
+}
 .app-status { color: var(--c-text-2); font-size: var(--fs-13); font-weight: 600; white-space: nowrap; }
 .app-header .ui-btn { min-height: 40px; }
 
@@ -67,6 +76,8 @@
 .training-preset__text .ui-help, .training-preset > .ui-help { margin: 0; }
 .training-preset .ui-btn[aria-pressed="true"] { border-color: var(--c-action); }
 .training-progress { margin: 0; color: var(--c-text); font-weight: 600; }
+/* The value is one line that may be long (an ante and nine prizes): it is cut, and never widens the page. */
+.lobby-details { min-width: 0; }
 .lobby-details .ui-accordion__value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .detail-group { display: grid; gap: var(--sp-3); }
 /* The pace select keeps its bare markup (pinned by a contract test). */
@@ -195,17 +206,29 @@ body.has-game .seat-management { order: 11; flex: none; max-width: none; max-hei
   body.has-game #notices-title,
   body.has-game .help-menu__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   body.has-game .app-header .ui-btn { padding: 0 var(--sp-2); }
-  /* The hand context gets its own line under the controls. */
-  body.has-game .shell-context { order: 10; flex: 1 0 100%; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  /* The hand context gets its own line under the controls, always one line high, as the table below
+     takes the rest of the screen. A longer one (an ante, large blinds) scrolls sideways like the
+     table's own top bar. */
+  body.has-game .shell-context { order: 10; flex: 1 0 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; font-size: var(--fs-12); gap: 0 var(--sp-3); padding-bottom: var(--sp-1); }
+  /* A lost connection comes first in a game with an ante, and stays in view however far the line is scrolled. */
+  body.has-game .shell-context:has(.shell-ante) > :has(.shell-conn) { order: -1; position: sticky; left: 0; margin-right: calc(-1 * var(--sp-3)); padding-right: var(--sp-3); background: var(--c-bg); }
   body.has-game .label-long { display: none; }
   body.has-game #help-menu { width: var(--tap); padding: 0; }
   body.has-game #help-menu::before { content: "?" / ""; font-size: var(--fs-16); }
   /* Setup on a phone: what is about to start and the start button stay at the
-     bottom, in the thumb's reach, while the settings scroll above them. */
-  .lobby-setup { padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)); }
-  .lobby-side .summary-card { position: fixed; z-index: var(--z-floating); left: 0; right: 0; bottom: 0; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: var(--r-sheet) var(--r-sheet) 0 0; box-shadow: var(--sh-3); }
+     bottom, in the thumb's reach, while the settings scroll above them. The summary keeps its
+     own place at the end of the form, so however tall it is, it covers nothing once scrolled to. */
+  .lobby-setup { padding-bottom: 0; }
+  .lobby-grid { display: flex; flex-direction: column; align-items: stretch; }
+  .lobby-side { display: contents; }
+  .lobby-side .summary-card { order: 1; position: sticky; z-index: var(--z-floating); bottom: 0; margin: 0 calc(-1 * var(--sp-4)); gap: var(--sp-2); padding: var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: var(--r-sheet) var(--r-sheet) 0 0; box-shadow: var(--sh-3); }
   .lobby-side .summary-card .setup-summary { gap: 0; }
   #setup-summary { font-size: var(--fs-14); }
+}
+/* On a screen this low (a phone on its side) the header and the summary would leave the settings
+   no room between them: the summary waits at the end of the form. */
+@media (max-width: 767px) and (max-height: 500px) {
+  .lobby-side .summary-card { position: static; }
 }
 
 /* Help and display settings (design §3.4, §10.4). */

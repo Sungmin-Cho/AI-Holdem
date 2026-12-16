@@ -1,13 +1,16 @@
 // Host-only learning aids for the app server (learning calibration D13). Each
 // reads committed session files and projects a closed set of public fields:
 // - hud: the engine's cumulative public-observation counts, the same numbers
-//   the AI players receive, so the host plays with no less information;
-// - report: deterministic process checks over the host's completed hands;
+//   the AI players receive, so the host plays with no less information, and a
+//   tournament's placements, prizes and ICM equities (issue 406);
+// - report: deterministic process checks over the host's completed hands, and the
+//   host's ICM equity before and after each in a tournament with placements;
 // - reveal: each AI's configured style, only once the final review is out.
 // Participant and spectator routes never call these.
 import { aggressionFactor, preflopRates } from '../engine/views.js';
-import { isHumanSeat, seatLabel } from '../shared/seat-roles.js';
+import { HOST_ID, isHumanSeat, seatLabel } from '../shared/seat-roles.js';
 import { recordOfGameHolds, replayRecord, rulesOfRecord } from '../shared/hand-replay.js';
+import { handEquities, placementsOf, standingsOf } from '../shared/tournament-equity.js';
 import { gameCheckLinesKo, mergeGameSummaries, summarizeGame } from '../training/play-report.js';
 import { toProcessReview } from '../training/process-review.js';
 import { decisionFacts, detectorLinesKo, processDetectors } from './review-facts.js';
@@ -16,6 +19,8 @@ import { openContained } from './training-store.js';
 const STATE_MAX = 2 * 1024 * 1024;
 const HAND_MAX = 2 * 1024 * 1024;
 const MAX_HANDS = 1000;
+// The table keeps the replays of its newest 200 hands (HAND_REPLAY_KEEP, server/server.js).
+const REPLAYED_HANDS = 200;
 export const REVEAL_PHASES = Object.freeze(new Set(['review_published', 'done']));
 
 const finite = (value) => (Number.isFinite(value) ? value : 0);
@@ -23,6 +28,7 @@ const nameOf = (seat) => (isHumanSeat(seat) ? seatLabel(seat) : seat.name ?? sea
 
 export function hudFromState(state) {
   const seats = Array.isArray(state?.seats) ? state.seats : [];
+  const tournament = standingsOf(state);
   return {
     schemaVersion: 1,
     handNo: Number.isSafeInteger(state?.handNo) ? state.handNo : 0,
@@ -38,6 +44,7 @@ export function hudFromState(state) {
         af: finite(aggressionFactor(raw)),
       };
     }),
+    ...(tournament ? { tournament } : {}),
   };
 }
 
@@ -108,6 +115,27 @@ export function readHud(sessionDir) {
   return hudFromState(readJson(sessionDir, ['state.json'], STATE_MAX));
 }
 
+// The host's prize equity over each hand it was dealt in whose replay the table keeps (issue
+// 406): public stacks and the payout structure alone, from the record the replay is made from
+// (`recordOf`). Each row names its stacks, so that a reader can tell it is the replay it shows. A
+// hand whose stacks cannot be read has none.
+function hostEquities(state, completed, recordOf) {
+  const tournament = placementsOf(state);
+  if (!tournament) return {};
+  const equity = [];
+  // Past the safe integers a hand number does not count on: no such game was played.
+  if (!Number.isSafeInteger(completed)) return { equity };
+  for (let handNo = Math.max(1, completed - REPLAYED_HANDS + 1); handNo <= completed; handNo += 1) {
+    const record = recordOf(handNo);
+    if (record?.handNo !== handNo) continue;
+    try {
+      const { start, end } = handEquities(tournament.payouts, record);
+      if (Object.hasOwn(start, HOST_ID)) equity.push({ handNo, start: start[HOST_ID], end: end[HOST_ID], startStacks: record.startStacks, endStacks: record.endStacks });
+    } catch { /* no equity for this hand */ }
+  }
+  return { equity };
+}
+
 // Completed hands only: the archive files, plus the last hand while its archive
 // is still pending. A missing or unreadable hand is skipped and counted.
 export function readReport(sessionDir) {
@@ -125,14 +153,20 @@ export function readReport(sessionDir) {
     }
     return recordOfGameHolds(state.config, record);
   };
-  for (let handNo = 1; handNo <= Math.min(completed, MAX_HANDS); handNo += 1) {
-    const name = `hand-${String(handNo).padStart(4, '0')}.json`;
-    let record;
-    try {
-      record = readJson(sessionDir, ['hands', name], HAND_MAX);
-    } catch {
-      record = state.lastHand?.handNo === handNo ? state.lastHand : null;
+  const archived = new Map();
+  const archiveOf = (handNo) => {
+    if (!archived.has(handNo)) {
+      let record;
+      try { record = readJson(sessionDir, ['hands', `hand-${String(handNo).padStart(4, '0')}.json`], HAND_MAX); } catch { /* undefined: no file to read */ }
+      archived.set(handNo, record);
     }
+    return archived.get(handNo);
+  };
+  const lastHandOf = (handNo) => (state.lastHand?.handNo === handNo ? state.lastHand : null);
+  for (let handNo = 1; handNo <= Math.min(completed, MAX_HANDS); handNo += 1) {
+    // Only a file that cannot be read gives way to the state's last hand, not one that says null.
+    const filed = archiveOf(handNo);
+    const record = filed === undefined ? lastHandOf(handNo) : filed;
     if (record && ownHand(record)) records.push(record);
     else unreadable += 1;
   }
@@ -140,6 +174,9 @@ export function readReport(sessionDir) {
     seats: Array.isArray(state?.seats) ? state.seats : [],
     reveal: state?.config?.replayReveal === 'all' ? 'all' : 'showdown',
     key: `${sessionDir}\u0000${typeof state?.sessionToken === 'string' ? state.sessionToken : ''}`,
+  }), ...hostEquities(state, completed, (handNo) => {
+    const record = lastHandOf(handNo) ?? archiveOf(handNo);
+    return record && ownHand(record) ? record : null;
   }), unreadable };
 }
 

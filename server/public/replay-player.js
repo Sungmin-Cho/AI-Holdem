@@ -38,6 +38,7 @@ function renderHeader(doc, header) {
   node.append(el(doc, 'h3', 'replay-player-title', `핸드 ${header.handNo}`));
   const meta = el(doc, 'div', 'replay-meta');
   if (header.blinds) meta.append(el(doc, 'span', 'replay-blinds', `블라인드 ${chipNumber(header.blinds[0])}/${chipNumber(header.blinds[1])}`));
+  if (header.ante) meta.append(el(doc, 'span', 'replay-ante', `앤티 ${chipNumber(header.ante)}`));
   if (header.kind === 'full') {
     if (header.button) meta.append(el(doc, 'span', 'replay-button', `버튼 ${header.button}`));
     if (header.winners.length) meta.append(el(doc, 'span', 'replay-winners', `승자 ${header.winners.join(', ')}`));

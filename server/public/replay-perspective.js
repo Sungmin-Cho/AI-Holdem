@@ -91,21 +91,30 @@ function publicStep(step, own) {
   return out;
 }
 
+/** The big-blind ante this hand posted (rules v3, issue 406), or null for a hand without one. */
+export function anteOf(replay) {
+  const amount = replay?.antes?.[0]?.amount;
+  return Number.isSafeInteger(amount) && amount > 0 ? amount : null;
+}
+
 /** The header lines of a perspective. The own header carries the hand number,
  * the blinds and the own-view line only (plus whether the viewer sat the hand
  * out); winners and the disclosure belong to the full replay. It needs no
  * model, so a hand whose numbers cannot be rebuilt still gets its header. */
 export function buildHeader({ perspective, replay, view, name, viewer = 'user' }) {
   const absent = !Object.prototype.hasOwnProperty.call(replay.startStacks ?? {}, viewer);
+  const paid = anteOf(replay);
+  const ante = paid === null ? {} : { ante: paid };
   if (perspective !== 'full') {
     return {
-      kind: 'own', handNo: replay.handNo, blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null, banner: OWN_BANNER, absent,
+      kind: 'own', handNo: replay.handNo, blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null, ...ante, banner: OWN_BANNER, absent,
     };
   }
   return {
     kind: 'full',
     handNo: view.header.handNo,
     blinds: Array.isArray(view.header.blinds) ? [...view.header.blinds] : null,
+    ...ante,
     button: typeof replay.button === 'string' ? name(replay.button) : null,
     winners: [...view.header.winners],
     disclaimer: view.header.disclaimer,

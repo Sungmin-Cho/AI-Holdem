@@ -70,6 +70,14 @@ test('after the handshake context is sent to this origin, throttled and only whe
   assert.equal('token' in posted.at(-1).message, false);
 });
 
+test('a tournament\'s level, ante and clock are sent as they are', () => {
+  const { embed, posted, deliver } = setup();
+  const tournament = { ...context, level: 3, ante: 40, levelLeft: 2, levelSecondsLeft: 65 };
+  embed.send({ ...tournament, seats: ['not sent'] });
+  deliver({ type: 'holdem:shell-ready', v: 1, ...GAME });
+  assert.deepEqual(posted.at(-1).message, { type: 'holdem:context', v: 1, ...GAME, ...tournament });
+});
+
 test('a standalone table (no parent) never posts or hides its bar', () => {
   const { embed, posted, readyCalls } = setup({ embedded: false });
   embed.send(context);

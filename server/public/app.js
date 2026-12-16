@@ -1,4 +1,4 @@
-import {finalScreen} from './final-summary.js';
+import {equityText,finalScreen,payoutText,rankLabel,shareText} from './final-summary.js';
 import {paintFinalPanel} from './final-panel.js';
 import {appGameId, appEpoch, appFetch as transportFetch, eventStream, recoverFinalSnapshot, participantMode, authToken} from './app-transport.js';
 import { HOST_TOKEN_KEY, goToLogin, isRemoteHostPage, reloadWhenRestored } from './remote-host.js';
@@ -26,7 +26,7 @@ import { formatReplay, actionVerbs } from './replay-format.js';
 import { buildReplaySteps, replaySeatOrder } from './replay-model.js';
 import { mountReplayer } from './replayer.js';
 import { createReplayController } from './replay-controller.js';
-import { createProjector } from './replay-perspective.js';
+import { anteOf, createProjector } from './replay-perspective.js';
 import { helpButton } from './help-panel.js';
 import { createOnboarding, PARTICIPANT_ONBOARDING_STEPS } from './onboarding.js';
 import { DISPLAY_KEYS, currentDisplaySettings, saveDisplaySetting } from './display-settings.js';
@@ -282,6 +282,7 @@ function shellContext(view) {
     handLimit: Number.isSafeInteger(view?.handLimit) ? view.handLimit : null,
     level: view && !cash && Number.isSafeInteger(view.level) ? view.level + 1 : null,
     blinds: Array.isArray(view?.blinds) && view.blinds.length === 2 ? [view.blinds[0], view.blinds[1]] : null,
+    ante: view?.ante ?? null,
     levelLeft: view && !cash ? handsUntilLevel(view) : null,
     levelSecondsLeft: view && !cash ? levelSecondsOf(view) : null,
     sessionNet: cash && !isSpectating(view) && Number.isSafeInteger(net) ? net : null,
@@ -318,10 +319,25 @@ function setBtnLabel(btn, label, amount) {
 
 // Host HUD (D13): the engine's public-observation counts, the same the AI
 // players read, fetched from the host-only route once per completed hand.
-let hud=null,hudKey=null,report=null,insightGeneration=0,insightLoaded=null,insightRetryAt=0,insightRetryKey=null;
+let hud=null,hudKey=null,report=null,insightGeneration=0,insightLoaded=null,insightRetryAt=0,insightRetryKey=null,insightRetries=0;
 const hudShown=()=>!participantMode&&!!appGameId&&currentDisplaySettings().hud!=='off';
+// A tournament's places, prizes and equities come with the HUD (issue 406); hiding the
+// opponents' statistics does not hide them. A tournament's view names no mode.
+const hudWanted=(view)=>hudShown()||(!participantMode&&!!appGameId&&view?.mode!=='cash-training');
+// A HUD is read at one moment of the game: its equities hold while the table shows that hand and
+// phase, and until the next one is read there are none. The payout structure stays, and so do the
+// places of the seats this view has out: a HUD read ahead of the view may know of more.
+const basisOf=(view)=>view.handInProgress?'hand-start':view.result==='abort'?'last-hand':'settled';
+const hudFits=(view)=>hud?.handNo===view?.handNo&&[null,basisOf(view)].includes(hud.tournament.basis);
+const standings=(view)=>{
+  const prizes=participantMode?null:hud?.tournament??null;
+  if(!prizes||hudFits(view))return prizes;
+  const out=new Set((view?.seats??[]).filter(seat=>seat.out).map(seat=>seat.playerId));
+  return {...prizes,basis:null,seats:[],placements:prizes.placements.filter(row=>out.has(row.playerId))};
+};
 // HUD and the process report refresh once per hand boundary (host only). Only
-// the latest request may paint; a failed one is retried by a later paint.
+// the latest request may paint; a failed one is retried by a later paint, and by a timer a few
+// times, for a finished game whose page is not painted again.
 async function loadInsights(view) {
   if(participantMode||!appGameId||!view)return;
   const key=`${view.handNo}:${view.handInProgress}:${view.gameOver}:${hudShown()}`;
@@ -334,14 +350,22 @@ async function loadInsights(view) {
       return response.ok?await response.json():null;
     } catch {return null;}
   };
-  const [hudBody,reportBody]=await Promise.all([hudShown()?fetchJson('hud'):null,fetchJson('report')]);
+  // The HUD is painted when it arrives: the report reads every hand and may take longer.
+  const paintHud=(body)=>{
+    if(generation!==insightGeneration||!Array.isArray(body?.players))return false;
+    hud=body;paintParticipants(ui.view);paintReview(ui.view);
+    return !hud.tournament||hudFits(ui.view);
+  };
+  const [hudOk,reportBody]=await Promise.all([hudWanted(view)?fetchJson('hud').then(paintHud):true,fetchJson('report')]);
   if(generation!==insightGeneration)return;
   hudKey=null;
-  const hudOk=!hudShown()||Array.isArray(hudBody?.players);
-  if(Array.isArray(hudBody?.players)){hud=hudBody;paintParticipants(ui.view);}
-  if(Array.isArray(reportBody?.checks)){report=reportBody;paintReport();paintReview(ui.view);}
+  if(Array.isArray(reportBody?.checks)){report=reportBody;paintReport();paintReview(ui.view);if(openReplayHandNo!==null)paintReplay();}
   if(hudOk&&Array.isArray(reportBody?.checks))insightLoaded=key;
-  else {insightRetryKey=key;insightRetryAt=Date.now()+5000;}
+  else {
+    if(key!==insightRetryKey)insightRetries=0;
+    insightRetryKey=key;insightRetryAt=Date.now()+5000;
+    if(insightRetries++<3)setTimeout(()=>{if(insightRetryKey===key){insightRetryAt=0;void loadInsights(ui.view);}},5000);
+  }
 }
 function paintReport() {
   const box=$('process-report');
@@ -364,22 +388,32 @@ function showCoachToast(handNo) {
   coachToastTimer=setTimeout(()=>{toast.hidden=true;},8000);
 }
 const hudRow=(playerId)=>hudShown()?hud?.players?.find(row=>row.playerId===playerId)??null:null;
+const standingsCaption=(prizes)=>[`상금 ${payoutText(prizes.payouts)}`,
+  prizes.ranking==='incomplete'?'탈락 순위 기록 없음':null,equityText(prizes)].filter(Boolean).join(' · ');
+// A player in play: the share of the chips and what it is worth in prizes. Out: the place and its prize.
+function standingsCell(prizes,playerId) {
+  const seat=prizes.seats.find(row=>row.playerId===playerId);
+  const place=prizes.placements.find(row=>row.playerId===playerId);
+  if(place)return `${rankLabel({rank:place.place,rankTo:place.placeTo})}위 · ${shareText(place.prize)}`;
+  return seat?`칩 ${shareText(seat.chipShare,1)} · 지분 ${shareText(seat.equity,1)}`:'—';
+}
 function paintParticipants(view) {
   const list=$('participants-list');
-  const signature=JSON.stringify([view?.seats,view?.handInProgress,view?.toAct,displayUnit,view?.blinds,hudShown()?hud:null]);
+  const signature=JSON.stringify([view?.seats,view?.handInProgress,view?.toAct,displayUnit,view?.blinds,hudShown()?hud:null,standings(view)]);
   if(list._signature===signature)return;
   list._signature=signature;list.replaceChildren();
   if(view?.seats?.length) {
     const table=el('table','participants-table');
     const head=el('tr');
-    const showHud=hudShown()&&!!hud;
-    for(const label of ['이름','상태','스택',...(showHud?['통계']:[])])head.append(el('th','',label));
-    table.append(el('caption','',participantSummary(view)),el('thead'),el('tbody'));
+    const showHud=hudShown()&&!!hud,prizes=standings(view);
+    for(const label of ['이름','상태','스택',...(prizes?['상금']:[]),...(showHud?['통계']:[])])head.append(el('th','',label));
+    table.append(el('caption','',[participantSummary(view),prizes?standingsCaption(prizes):null].filter(Boolean).join(' · ')),el('thead'),el('tbody'));
     table.tHead.append(head);
     for(const seat of view.seats) {
       const row=el('tr',`participant-row${seat.playerId===viewerId(view)?' is-hero':''}`);
       const stack=el('td');stack.append(amountNode(seat.stack));
       row.append(el('th','',seat.playerId===viewerId(view)?'나':(seat.name??seat.playerId)),el('td','',seatPresentation(view,seat).status),stack);
+      if(prizes)row.append(el('td','participant-prize num',standingsCell(prizes,seat.playerId)));
       if(showHud)row.append(el('td','participant-hud num',hudLine(hudRow(seat.playerId))));
       row.firstChild.scope='row';
       table.tBodies[0].append(row);
@@ -505,7 +539,7 @@ function paintTop(view) {
     ? '새 세션은 프리플롭 기준표 v3(2~9인 오픈·오픈 대응·3벳 대응)를 참고합니다. 투영 참고와 트리 밖 선택은 점수에서 제외하며, 기존 세션은 기록된 출처를 유지합니다. 포스트플랍은 채점하지 않고 사실 카드로 복기합니다.'
     : '토너먼트는 15BB 이하 푸시/폴드와 80~150BB 깊이의 프리플랍을 기준표 v3와 비교합니다. 그 사이 깊이는 투영 참고(점수 제외)이고, 포스트플랍은 사실 카드로 복기하세요.';
   $('level').textContent = view == null ? '—' : String((view.level ?? 0) + 1);
-  $('blinds').textContent = view?.blinds ? `${formatChip(view.blinds[0])} / ${formatChip(view.blinds[1])} 칩 · 1 BB = ${formatChip(view.blinds[1])} 칩` : '—';
+  $('blinds').textContent = view?.blinds ? `${formatChip(view.blinds[0])} / ${formatChip(view.blinds[1])} 칩${view.ante ? ` · 앤티 ${formatChip(view.ante)}` : ''} · 1 BB = ${formatChip(view.blinds[1])} 칩` : '—';
   paintLevelLeft(view);
 }
 
@@ -1063,7 +1097,7 @@ function logNode(item, verb, bb) {
       const row = el('div', 'log-row');
       row.append(
         el('span', 'log-text', '블라인드 게시'),
-        el('span', 'log-amount num', `${formatChip(item.sb)}/${formatChip(item.bb)}`),
+        el('span', 'log-amount num', `${formatChip(item.sb)}/${formatChip(item.bb)}${anteOf(item) ? ` · 앤티 ${formatChip(anteOf(item))}` : ''}`),
       );
       return row;
     }
@@ -1512,7 +1546,12 @@ function paintReplay() {
   const title = $('replay-title');
   const disclaimer = $('replay-disclaimer');
   const body = $('replay-body');
-  const signature=JSON.stringify([view,displayUnit,replayUi.listOpen]);
+  const replay = ui.handReplays?.[openReplayHandNo];
+  // The report reads the hand again: its equity is this replay's while the stacks are the same.
+  const stacksOf = (row) => JSON.stringify([row?.startStacks, row?.endStacks].map((stacks) => Object.entries(stacks ?? {}).sort()));
+  const equity=participantMode?null:report?.equity?.find((row)=>row.handNo===openReplayHandNo&&stacksOf(row)===stacksOf(replay))??null;
+  const ante = anteOf(replay);
+  const signature=JSON.stringify([view,displayUnit,replayUi.listOpen,equity,ante]);
   if(body._signature===signature){replayMount?.paint();return;}
   body._signature=signature;
   const scroll=body.scrollTop;
@@ -1536,8 +1575,9 @@ function paintReplay() {
   if (view.header.blinds) {
     meta.append(el('span', 'replay-blinds', `블라인드 ${formatChip(view.header.blinds[0])}/${formatChip(view.header.blinds[1])}`));
   }
-  const replay = ui.handReplays?.[openReplayHandNo];
   const names = seatNames();
+  if (ante) meta.append(el('span', 'replay-ante', `앤티 ${formatChip(ante)}`));
+  if (equity) meta.append(el('span', 'replay-equity', `내 상금 지분 ${shareText(equity.start, 1)} → ${shareText(equity.end, 1)}`));
   if (typeof replay?.button === 'string') meta.append(el('span', 'replay-button', `버튼 ${names[replay.button] ?? replay.button}`));
   if (view.header.winners.length) {
     meta.append(el('span', 'replay-winners', `승자 ${view.header.winners.join(', ')}`));
@@ -1627,6 +1667,8 @@ async function loadFinalSummary() {
     summaryLoading=false;
     // Ending can open the state gate while the initial bounded series is in flight.
     if(!finalSummary && !!(ui.sessionEnded||terminalRecord)!==ended)void loadFinalSummary();
+    // No summary came: the ranking that waited for it falls back to the view's.
+    if(!finalSummary)paintReview(ui.view);
   }
 }
 // Each review heading becomes a section the reader can fold; the practice plan
@@ -1680,10 +1722,14 @@ function paintReview(view) {
   result.textContent=title+(Number.isSafeInteger(finalSummary?.handCount)?` · 완료 ${finalSummary.handCount}핸드`:'');
   result.classList.toggle('is-win',view?.result==='win');result.classList.toggle('is-lose',view?.result==='lose');
   const spectator=isSpectating(view),viewer=spectator?null:viewerId(view);
-  const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit]);
+  // The final ranking takes the HUD's places only when they are this view's.
+  const prizes=standings(view)&&hudFits(view)?standings(view):null;
+  // A HUD without a tournament's places says that this game records none: nothing to wait for.
+  const pending=summaryLoading&&!finalSummary&&!(hud&&!hud.tournament);
+  const key=JSON.stringify([summaryVersion,view?.handNo,view?.seats,view?.sessionNet,viewer,ui.log.length,Object.keys(ui.handReplays),ui.lastHandResult?.key,ui.lastHandResult?.myNet,displayUnit,prizes,pending]);
   if(key!==finalPanelKey){
     finalPanelKey=key;
-    paintFinalPanel($('final-summary'),{summary:finalSummary,view,viewer,
+    paintFinalPanel($('final-summary'),{summary:finalSummary,view,viewer,standings:prizes,pending,
       onReplay:participantMode||spectator?null:handNo=>{if(!ui.handReplays[handNo])return;overlay.dataset.dismissed='true';dialogs.close();openReplay(handNo);},
       canReplay:handNo=>!!ui.handReplays[handNo]});
     const last=$('final-last-hand');last.replaceChildren();
@@ -2253,6 +2299,7 @@ window.addEventListener('holdem:onboarding-reset', () => onboarding.reset());
 window.addEventListener('storage', (ev) => {
   if (ev.key === 'holdem.display-unit.v1') followUnit(readPreference());
   if (ev.key === DISPLAY_KEYS.onboarding && ev.newValue === null) onboarding.reset();
+  if (ev.key === DISPLAY_KEYS.hud || ev.key === DISPLAY_KEYS.aid) window.dispatchEvent(new CustomEvent('holdem:display-learning'));
 });
 $('replay-close')?.addEventListener('click', () => {
   closeReplay();
