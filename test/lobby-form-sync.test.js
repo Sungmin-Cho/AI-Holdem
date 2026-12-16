@@ -188,6 +188,9 @@ test('427-2: a room with a guest checks both "my tendency" opponents against the
   // A guest-full room has no AI seat left.
   const full = lobby({ room: room({ aiPreview: 0 }), over: { mirrorSelf: true } });
   assert.throws(() => full.context.checkSetup(full.context.setupFromForm()), { field: 'mirrorSelf' });
+  // The kind that is asked for is the one named.
+  const exploitOnly = lobby({ room: room({ aiPreview: 0 }), over: { exploitSelf: true } });
+  assert.throws(() => exploitOnly.context.checkSetup(exploitOnly.context.setupFromForm()), { field: 'exploitSelf' });
   // Submitting shows the refusal at the field and sends nothing.
   page.form.form.onsubmit({ preventDefault() {} });
   assert.equal(page.context.commands.length, 0);

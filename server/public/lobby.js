@@ -919,7 +919,7 @@ function checkSetup(setup) {
   const checked = normalizeSetup(setup);
   const ai = roomAiOf();
   if (ai !== null && Number(checked.mirrorSelf) + Number(checked.exploitSelf) > ai)
-    throw Object.assign(new Error("게임 설정을 확인하세요: mirrorSelf"), { code: "INVALID_SETUP", field: "mirrorSelf" });
+    throw Object.assign(new Error("게임 설정을 확인하세요: mirrorSelf"), { code: "INVALID_SETUP", field: checked.mirrorSelf ? "mirrorSelf" : "exploitSelf" });
   return checked;
 }
 // "50, 30, 20" in percent, at most two decimals each, "%" after a number or not, as parts of
