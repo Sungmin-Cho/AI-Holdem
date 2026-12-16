@@ -292,4 +292,12 @@ test('425: an anteChips that is not a chip count is refused, even when nothing i
  // The key being present is what counts: an own property holding undefined is not "no ante".
  assert.throws(()=>projected({...s,anteChips:undefined},l),{code:'JEV_INPUT_INVALID'},'own undefined');
  assert.equal(projected({...s,anteChips:50},l).potOdds,Math.round(50/150*100)/100);
+ // A short stack matches only part of the opener's bet: the cap on each opponent is the actor's own total,
+ // not that total plus the ante. Hero (small blind, 25 in, 75 behind) calls 75 into an opener at 600 and a
+ // folded big blind (50): matched 100 + opener min(600, 100) + big blind 50 + ante 50 = 300 -> 75 / 300 = 0.25.
+ const short={...s,position:'SB',potBefore:725,currentBet:600,actorBet:25,anteChips:50,
+  publicSeats:[seat(s.actorId,{position:'SB',stack:75,bet:25,contribution:25}),seat('open',{position:'BTN',stack:4400,bet:600,contribution:600}),seat('bb',{position:'BB',stack:4900,bet:50,contribution:50,folded:true})]};
+ const shortCall={...l,callAmount:75,canRaise:false};
+ assert.equal(projected(short,shortCall).potOdds,0.25);
+ assert.equal(projected(short,shortCall).potOdds,Math.round(75/winnablePotAfterCall({...short,toCall:75})*100)/100);
 });
