@@ -656,15 +656,6 @@ function showError(e) {
     errorText(e.code) ?? errorText(e.message) ??
     "요청을 완료하지 못했습니다. 연결과 현재 게임 상태를 확인해 주세요.";
 }
-// The server named the setup item it refused: show it in the form as a form check would. An item the
-// form has no input for keeps the general sentence.
-function showRefusedField(e) {
-  if (e?.message !== "INVALID_SETUP" || typeof e.field !== "string") return;
-  const input = markFieldError(e);
-  if (!input) return;
-  validationShown = true;
-  input.closest("details")?.setAttribute("open", "");
-}
 const commands = createLobbyCommandClient({
   request: api,
   storage: sessionStorage,
@@ -734,6 +725,15 @@ async function command(kind, setup, extra = {}) {
     if (refocusStart && !$("setup").hidden) $("start").focus();
     if (menuAfter && $("pause-dialog").open) openPauseMenu();
   }
+}
+// The server named the setup item it refused: show it in the form as a form check would. An item the
+// form has no input for keeps the general sentence.
+function showRefusedField(e) {
+  if (e?.message !== "INVALID_SETUP" || typeof e.field !== "string") return;
+  const input = markFieldError(e);
+  if (!input) return;
+  validationShown = true;
+  input.closest("details")?.setAttribute("open", "");
 }
 function confirm(fn) {
   confirmation = fn;

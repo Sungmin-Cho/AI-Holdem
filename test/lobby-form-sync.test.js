@@ -324,8 +324,7 @@ test('427-1: a refused start marks the named input, opens its section, and keeps
       uuid: () => 'id', render() {}, refresh: async () => {}, storedPause: () => false,
       commands: { send: async () => { throw error; } } });
     context.snapshot = { ...context.snapshot, instanceId: 'i', appRevision: 1, gameId: null, selectionVersion: 0 };
-    vm.runInContext(`${between('function showRefusedField(e) {', 'const commands = createLobbyCommandClient')}`, context);
-    vm.runInContext(between('async function command(kind, setup, extra = {}) {', 'function confirm(fn) {'), context);
+    vm.runInContext(between('function storedPause(', 'function confirm(fn) {'), context);
     await context.command('start', { aiCount: 5 });
     return context;
   };
