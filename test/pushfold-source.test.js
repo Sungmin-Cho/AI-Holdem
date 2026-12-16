@@ -103,3 +103,19 @@ test('a cell with no deal gives no outcomes', () => {
   assert.throws(() => pairSource(empty).outcomes(0, 0), RangeError);
   assert.equal(pairSource(empty).weight(0, 0), 0);
 });
+
+test('the three-seat source hands out the stored shares of each finish order as they are, in the requested seat order', () => {
+  const source = tripleSource(table3);
+  const share = (out, key) => out[ORDER.indexOf(key)];
+  const out = source.outcomes(AA, KK, QQ);
+  const expected = { '012': 0.3, 120: 0.1, '000': 0.1, '011': 0.05, '100': 0.2, '021': 0.15, 210: 0.1 };
+  for (const key of ORDER) close(share(out, key), expected[key] ?? 0, `AA, KK, QQ finishing ${key}`);
+  const aks = source.outcomes(cls('AKs'), cls('AKs'), cls('AKs'));
+  close(share(aks, '000'), 0.4, 'three suited AK split');
+  // Seats holding the same class are exchangeable: the stored 0.6 for one strict order is spread over all six.
+  for (const key of ['012', '021', '102', '120', '201', '210']) close(share(aks, key), 0.1, `three suited AK finishing ${key}`);
+  close(share(source.outcomes(cls('AKo'), cls('AKo'), cls('AKo')), '000'), 1, 'three offsuit AK always split');
+  // QQ first, AA second: the order of the finish vector follows the seats asked for, not the sorted classes.
+  const reordered = source.outcomes(QQ, AA, KK);
+  close(share(reordered, '201'), 0.3, 'AA first, KK second, QQ last, seen from seats (QQ, AA, KK)');
+});

@@ -16,6 +16,11 @@ function checkSource(spec, source) {
   if (!Number.isInteger(source.classes) || source.classes < 1 || source.classes > 255) throw refuse('the source needs 1 to 255 classes');
   if (typeof source.weight !== 'function' || typeof source.outcomes !== 'function') throw refuse('the source needs weight and outcomes');
   if (!Array.isArray(source.rankVectors) || source.rankVectors.length === 0) throw refuse('the source needs rank vectors');
+  for (const vector of source.rankVectors) {
+    if (!Array.isArray(vector) || vector.length !== spec.players || !vector.every((r) => Number.isInteger(r) && r >= 0)) {
+      throw refuse(`every rank vector needs ${spec.players} whole-number ranks`);
+    }
+  }
 }
 
 /** Everything that depends only on the spec and the source: end-state payoffs per cell, weights, node tables. */
@@ -82,6 +87,12 @@ function prepare(rawSpec, source) {
     if (w === 0) return;
     const probs = source.outcomes(...tuple);
     if (!probs || probs.length !== O) throw refuse(`outcomes of ${tuple} must list ${O} probabilities`);
+    let mass = 0;
+    for (let o = 0; o < O; o += 1) {
+      if (!(probs[o] >= 0)) throw refuse(`outcome ${o} of ${tuple} is ${probs[o]}`);
+      mass += probs[o];
+    }
+    if (!(Math.abs(mass - 1) <= 1e-6)) throw refuse(`the outcomes of ${tuple} add up to ${mass}, not 1`);
     for (let seat = 0; seat < n; seat += 1) cls[count * n + seat] = tuple[seat];
     weight[count] = w;
     for (const sd of showdown) {
@@ -280,14 +291,21 @@ export function createSolver(rawSpec, source) {
     }
   }
 
+  // A result is a snapshot the caller owns: every call returns fresh arrays, never the solver's cached ones.
+  const copyOf = (out) => ({
+    ...out,
+    gains: out.gains.slice(),
+    nodes: out.nodes.map((node) => ({ ...node, act: node.act.slice(), reach: node.reach.slice() })),
+  });
+
   function result() {
-    if (done && finalResult !== null) return finalResult;
+    if (done && finalResult !== null) return copyOf(finalResult);
     refreshAverage();
     const gains = done ? finalGains : model.gainsOf(average, U);
     const out = profileFrom(model, average, {
       done, converged, iterations: t, gains,
     });
-    if (done) finalResult = out;
+    if (done) finalResult = copyOf(out);
     return out;
   }
 

@@ -28,12 +28,18 @@ test('a spec is accepted only when every seat has live chips above the big blind
   invalid({ stacks: [1000, 200], ante: 100 }, 'the ante is not live: 200 − 100 is not above the blind');
   invalid({ stacks: [1000, 1000.5] }, 'fractional chips');
   invalid({ stacks: [1000] }, 'wrong stack count');
+  invalid({ stacks: [1000, 1000, 1000] }, 'a third stack for two players'); // not silently ignored
+  assert.equal(validateSpec(spec({ sb: 5e8, bb: 1e9, stacks: [2 ** 39, 2 ** 39] })).stacks.length, 2, 'a stack sum of exactly 2^40 is allowed');
+  invalid({ sb: 5e8, bb: 1e9, stacks: [2 ** 39 + 1, 2 ** 39] }, 'one chip above the 2^40 cap');
   invalid({ players: 4, stacks: [1000, 1000, 1000, 1000] }, 'four players are a later change');
   invalid({ players: 1, stacks: [1000] }, 'one player');
   invalid({ sb: 100 }, 'sb must be below bb');
   invalid({ sb: 0 }, 'sb must be positive');
   invalid({ ante: -1 }, 'negative ante');
-  invalid({ stacks: [2 ** 40, 2 ** 40] }, 'the stack sum is capped at 2^40');
+  invalid({ sb: 5e8, bb: 1e9, stacks: [2 ** 40, 2 ** 40] }, 'the stack sum is capped at 2^40');
+  invalid({ stacks: [100001, 1000] }, 'a stack above 1000 big blinds');
+  invalid({ stacks: [4000, , ] }, 'a sparse stack list is a spec error, not a TypeError'); // eslint-disable-line no-sparse-arrays
+  assert.equal(validateSpec(spec({ stacks: [100000, 100000] })).stacks[0], 100000, 'exactly 1000 big blinds is allowed');
   invalid({ maxIterations: 25.5 }, 'maxIterations must be an integer');
   invalid({ maxIterations: 0 }, 'maxIterations must be at least one');
   invalid({ gainTarget: 0.02 }, 'a gain target above 0.01 BB cannot certify the issue limit');
@@ -105,9 +111,8 @@ test('fractional shares are exact to rounding, at small and at large stacks', ()
   const tie = settle(small, 0b111, [0, 0, 0]);
   nearAll(tie, [1 / 3, 1 / 3, -2 / 3], 'three-way tie');
   assert.ok(Math.abs(tie[0] + tie[1] + tie[2]) <= 1e-9 * 304, 'the sum is zero up to the pot scale');
-  const big = 2 ** 38;
-  const large = buildGame(spec({ players: 3, sb: 50, bb: 100, ante: 1, stacks: [big, big, big + 1] }));
-  nearAll(settle(large, 0b111, [0, 0, 0]), [1 / 3, 1 / 3, -2 / 3], 'three-way tie at 2^38');
+  const large = buildGame(spec({ players: 3, sb: 50, bb: 100, ante: 1, stacks: [99999, 99999, 100000] }));
+  nearAll(settle(large, 0b111, [0, 0, 0]), [1 / 3, 1 / 3, -2 / 3], 'three-way tie at 1000 big blinds');
 });
 
 test('chips are conserved and every layer has someone to win it', () => {
@@ -160,4 +165,11 @@ test('nodes and end states are labelled by who is in, and a game that breaks the
   // A big blind that could not be matched would leave a pot layer nobody can win: refused, not settled.
   const broken = { ...buildGame(spec()), live: [40, 1000] };
   assert.throws(() => settle(broken, 0b01, [0, 0]), (e) => e instanceof PushFoldError && e.code === 'PF_INTERNAL');
+});
+
+test('a showdown needs one rank per seat', () => {
+  const game = buildGame(spec());
+  assert.throws(() => settle(game, 0b11, [0]), TypeError);
+  assert.throws(() => settle(game, 0b11, [0, 1, 2]), TypeError);
+  assert.deepEqual(Array.from(settle(game, 0b11, [0, 1])), [1000, -1000]);
 });

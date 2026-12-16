@@ -16,6 +16,9 @@ export class PushFoldError extends Error {
 
 const invalid = (message) => new PushFoldError('PF_SPEC_INVALID', message);
 export const MAX_STACK_SUM = 2 ** 40;
+// Push/fold is a short-stack game, and a bound on stack depth also bounds the floating-point cancellation in a
+// gain: with every stack at most 1000 big blinds, a chip amount is below 2^11 BB, so a rounding error is below 1e-12 BB.
+export const MAX_STACK_BB = 1000;
 export const DEFAULT_MAX_ITERATIONS = 3000;
 export const DEFAULT_GAIN_TARGET = 0.009;
 export const MAX_GAIN_TARGET = 0.01;
@@ -28,12 +31,15 @@ export function validateSpec(spec) {
   } = spec;
   if (players !== 2 && players !== 3) throw invalid('players must be 2 or 3');
   if (!Array.isArray(stacks) || stacks.length !== players) throw invalid(`stacks must list ${players} stacks`);
-  for (const [name, value] of [['sb', sb], ['bb', bb], ['ante', ante], ...stacks.map((s, i) => [`stacks[${i}]`, s])]) {
+  const named = [['sb', sb], ['bb', bb], ['ante', ante]];
+  for (let seat = 0; seat < players; seat += 1) named.push([`stacks[${seat}]`, stacks[seat]]); // by index: a sparse array has holes
+  for (const [name, value] of named) {
     if (!Number.isSafeInteger(value) || value < 0) throw invalid(`${name} must be a whole number of chips`);
   }
   if (!(sb > 0 && sb < bb)) throw invalid('the small blind must be positive and below the big blind');
   if (stacks.reduce((a, b) => a + b, 0) > MAX_STACK_SUM) throw invalid(`the stacks may add up to at most ${MAX_STACK_SUM} chips`);
   stacks.forEach((stack, seat) => {
+    if (stack > MAX_STACK_BB * bb) throw invalid(`seat ${seat} has more than ${MAX_STACK_BB} big blinds`);
     const live = stack - (seat === players - 1 ? ante : 0);
     if (!(live > bb)) throw invalid(`seat ${seat} has ${live} live chips; every seat needs more than the big blind (${bb})`);
   });
@@ -109,7 +115,9 @@ export function settle(game, bits, ranks) {
     if (eligible.length === 0) throw new PushFoldError('PF_INTERNAL', `no seat can win the layer at ${level}`);
     let winners = eligible;
     if (eligible.length > 1) {
-      if (!Array.isArray(ranks) && !ArrayBuffer.isView(ranks)) throw new TypeError('ranks are needed to settle a showdown');
+      if ((!Array.isArray(ranks) && !ArrayBuffer.isView(ranks)) || ranks.length !== n) {
+        throw new TypeError(`a showdown needs ${n} ranks`);
+      }
       const best = Math.min(...eligible.map((s) => ranks[s]));
       winners = eligible.filter((s) => ranks[s] === best);
     }

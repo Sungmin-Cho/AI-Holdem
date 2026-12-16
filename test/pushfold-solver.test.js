@@ -8,6 +8,7 @@ import { analyzeProfile, createSolver } from '../training/pushfold/pf-solver.js'
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
+import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
 import {
   bruteForceGains, bruteReach, guarded, randomActs, referenceDcfr, toySource,
 } from './helpers/pushfold-fixtures.mjs';
@@ -48,7 +49,7 @@ test('a node reached by half a percent of the hands counts for half a percent of
   assert.ok(gains[1] < 0.06, 'at most 0.5% of the hands times an 11 BB swing: the unreached part does not inflate the gain');
 });
 
-test('an exact difference of a chip stays exact next to stacks of 2^30', () => {
+test('an exact difference of a chip stays exact next to stacks of 1000 big blinds', () => {
   // blinds 1/2, no ante, stacks [2^30, 2^30, 3]; the button shoves and the big blind calls always;
   // the showdown ranks 001, 012, 210 come up 1/2, 1/4, 1/4: the small blind's call is worth −0.75, its fold −1.
   const toy = {
@@ -62,7 +63,7 @@ test('an exact difference of a chip stays exact next to stacks of 2^30', () => {
       return out;
     },
   };
-  const big = spec({ players: 3, sb: 1, bb: 2, stacks: [2 ** 30, 2 ** 30, 3] });
+  const big = spec({ players: 3, sb: 1, bb: 2, stacks: [2000, 2000, 3] });
   const acts = { '0:': [1], '1:0': [1], '1:1': [0], '2:01': [1], '2:10': [1], '2:11': [1] };
   const { gains } = analyzeProfile(big, toy, acts);
   close(gains[1], 0.125, 'small blind gives up 0.125 BB a hand by folding', 1e-12);
@@ -343,6 +344,68 @@ test('a source with a fractional class count, or with no rank vectors, is refuse
       () => createSolver(spec(), { ...good, ...bad }),
       (e) => e instanceof PushFoldError && e.code === 'PF_SPEC_INVALID',
       JSON.stringify(bad),
+    );
+  }
+});
+
+test('a gain is exact at the deepest stacks the spec allows: a short third stack, and a nearly pure profile with a large dead ante', () => {
+  // Three seats, one class: ordering probabilities fixed by hand; BB (5 chips) folds a profitable call.
+  const order = (key) => WEAK_ORDERINGS.findIndex((r) => r.join('') === key);
+  const toy = {
+    players: 3, classes: 1, cardModel: 'toy', stdErrBound: 0, rankVectors: WEAK_ORDERINGS, weight: () => 1,
+    outcomes: () => {
+      const out = new Array(13).fill(0);
+      out[order('012')] = 0.48; out[order('102')] = 0.3186665; out[order('120')] = 0.02; out[order('210')] = 0.1813335;
+      return out;
+    },
+  };
+  const three = spec({ players: 3, sb: 1, bb: 2, stacks: [2000, 2000, 5] });
+  const acts = { '0:': [1], '1:0': [1], '1:1': [1], '2:01': [0], '2:10': [0], '2:11': [0] };
+  close(analyzeProfile(three, toy, acts).gains[2], (15 * 0.2013335 - 5 + 2) / 2, 'the short big blind', 1e-12);
+  // Heads-up, the big blind's ante makes its call a gap of ante/2 + bb chips; both seats mix with p, both ways exact.
+  const one = { ...pairSource({ lookup: () => ({ combos: 1, total: 2, win: 1, tie: 0, lose: 1 }) }), classes: 1 };
+  const deep = spec({ sb: 1, bb: 3, ante: 2995, stacks: [4, 2999] });
+  const p = 1 - 2e-5;
+  const gains = analyzeProfile(deep, one, { '0:': [p], '1:1': [p] }).gains;
+  close(gains[1], (p * (1 - p) * (2995 / 2 + 3)) / 3, 'the big blind at the stopping boundary', 1e-12);
+});
+
+test('a result belongs to the caller: changing it changes neither the solver nor the next result', () => {
+  const solver = createSolver(spec({ maxIterations: 1000, gainTarget: 0.01 }), toySource(2, 3));
+  solver.step(100000);
+  const first = solver.result();
+  const kept = bytesOf(first);
+  first.nodes[0].act.fill(0);
+  first.nodes[0].reach.fill(7);
+  first.gains[0] = 99;
+  first.nodes.pop();
+  assert.deepEqual(bytesOf(solver.result()), kept, 'a done result is not shared');
+  const second = solver.result();
+  second.nodes[0].act.fill(1);
+  assert.deepEqual(bytesOf(solver.result()), kept);
+});
+
+test('a source with a rank vector of the wrong size, or outcomes that are not a distribution, is refused', () => {
+  const good = toySource(2, 3);
+  const one = () => [1];
+  const bad = [
+    { rankVectors: [[0, 1, 2]], outcomes: one },
+    { rankVectors: [[0, -1]], outcomes: one },
+    { rankVectors: [[0.5, 1]], outcomes: one },
+    { rankVectors: [{ length: 2, every: () => true }], outcomes: one },
+    { outcomes: () => [0, 0, 0] },
+    { outcomes: () => [0.5, 0.4, 0.2] },
+    { outcomes: () => [1.5, -0.5, 0] },
+    { outcomes: () => [-0.5, 0.75, 0.75] },
+    { outcomes: () => [0.5, 0.3, 0.2, 0] },
+    { outcomes: () => [Number.NaN, 0.5, 0.5] },
+    { players: 3 },
+  ];
+  for (const change of bad) {
+    assert.throws(
+      () => createSolver(spec(), { ...good, ...change }),
+      (e) => e instanceof PushFoldError && e.code === 'PF_SPEC_INVALID',
+      Object.keys(change).join(),
     );
   }
 });
