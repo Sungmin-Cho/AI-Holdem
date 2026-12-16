@@ -12,8 +12,8 @@
 // no table of instances is built, and no tree object either.
 //
 // A spot is its description: one string, the normal form of what was asked for. The hands, the templates and the layout
-// follow from it, in a millisecond or so, so whoever solves a spot makes them again for itself (ownSpot): no array
-// of a solve is ever in other hands, and no two parts of a spot can come from different games.
+// follow from it, in under a millisecond for a preset of the lab, so whoever solves a spot makes them again for itself
+// (ownSpot): no array of a solve is ever in other hands, and no two parts of a spot can come from different games.
 import { cardInt } from '../../shared/poker-eval.js';
 import { pairMass } from './cfr.js';
 import { NODE, isObject, listOf, plainTyped } from './kernel-base.js';
@@ -223,14 +223,15 @@ export function layoutOf(set, counts) {
 }
 
 // ------------------------------------------------------------ the description
-/** The description of a normalized spot (spot.js normalizeSpotFields) that starts at `rootState`: one string for one game. */
+/** The description of a normalized spot (spot.js normalizeSpotFields) that starts at `rootState`: one string for one spot. */
 export const describeSpot = (normalized, rootState) => JSON.stringify({ ...normalized, rootState: rootStateOf(rootState) });
 
 /**
  * What a description says: { normalized, rootBlock, spot }, everything made here. `spot` is { description, street, pot,
  * stack, board (ints), deck, hands, templateSet, layout }. Refuses what normalizeSpotFields, the ranges' hands and
- * buildTemplates refuse, with the same codes, and any string but the one describeSpot gives for that game: two
- * descriptions are the same game exactly when they are the same string.
+ * buildTemplates refuse, with the same codes, and any string but the one describeSpot gives for that spot: each spot has
+ * one description, so spots are compared by it (the same cards in another board order are another spot). The limits of
+ * normalizeSpotFields bound the templates of any description; `maxTemplateNodes` is for a caller who wants fewer.
  */
 export function readSpot(description, maxTemplateNodes = Infinity) {
   let fields = null;
