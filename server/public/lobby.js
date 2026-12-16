@@ -36,6 +36,9 @@ let snapshot = null,
 let preparing = null;
 let qrFor = null;
 let roomShown;
+let aiShown;
+// The total-seats choice made before a room opened; a live room shows its own count in its place.
+let seatsHeld = null;
 let startingSeen = null;
 let bootShown = false;
 let validationShown = false;
@@ -83,6 +86,8 @@ async function api(url, options = {}) {
   if (!response.ok)
     throw Object.assign(new Error(data.code ?? "연결 실패"), {
       status: response.status,
+      // Only an INVALID_SETUP answer names the setup item the server refused.
+      ...(data.code === "INVALID_SETUP" && typeof data.field === "string" ? { field: data.field } : {}),
     });
   return data;
 }
@@ -386,6 +391,9 @@ async function refresh() {
       form.elements.payouts.value = "custom";
       form.elements.payoutShares.value = defaults.payouts.map((share) => share / 100).join(", ");
     }
+    // Seats a roster fills are not AI seats: the table the prefill names has totalSeats, host included.
+    if (Array.isArray(defaults.participants) && defaults.participants.length >= 1 && Number.isInteger(defaults.totalSeats))
+      form.elements.aiCount.value = String(defaults.totalSeats - 1);
     appliedDefaults = true;
     form.onchange();
   }
@@ -414,6 +422,22 @@ function paintShell() {
   $("coach-chip").hidden = snapshot.upperStatus !== "probing" || !document.body.classList.contains("has-game");
   // A room opened, closed or resized changes the seats the setup is checked against.
   if (roomSeatsOf() !== roomShown) { roomShown = roomSeatsOf(); updateSetupSummary(); }
+  // Guests sitting down or leaving change the AI seats the "my tendency" opponents are checked against.
+  if (roomAiOf() !== aiShown) { aiShown = roomAiOf(); updateSetupSummary(); }
+  // A live room fixes its seat count: the selector shows it and stays still; closing the room gives back
+  // the choice that was made before it opened.
+  const seatsSelect = $("total-seats");
+  if (seatsSelect) {
+    if (roomIsLive()) {
+      seatsHeld ??= { value: seatsSelect.value };
+      seatsSelect.disabled = true;
+      seatsSelect.value = String(snapshot.room.totalSeats);
+    } else if (seatsHeld) {
+      seatsSelect.value = seatsHeld.value;
+      seatsSelect.disabled = false;
+      seatsHeld = null;
+    }
+  }
   $("room-open").hidden = roomIsLive();
   // The choice is fixed when the room opens: a live room shows its own value and the selector stays still.
   if ($("spectator-cards")) {
@@ -632,6 +656,15 @@ function showError(e) {
     errorText(e.code) ?? errorText(e.message) ??
     "요청을 완료하지 못했습니다. 연결과 현재 게임 상태를 확인해 주세요.";
 }
+// The server named the setup item it refused: show it in the form as a form check would. An item the
+// form has no input for keeps the general sentence.
+function showRefusedField(e) {
+  if (e?.message !== "INVALID_SETUP" || typeof e.field !== "string") return;
+  const input = markFieldError(e);
+  if (!input) return;
+  validationShown = true;
+  input.closest("details")?.setAttribute("open", "");
+}
 const commands = createLobbyCommandClient({
   request: api,
   storage: sessionStorage,
@@ -689,6 +722,7 @@ async function command(kind, setup, extra = {}) {
     // from the refreshed snapshot; a failed refresh leaves the same words.
     await refresh().catch(() => {});
     showError(e);
+    showRefusedField(e);
   } finally {
     preparing = null;
     busy = false;
@@ -875,6 +909,19 @@ function setupFromForm() {
 function roomSeatsOf() {
   return roomIsLive() ? snapshot.room.totalSeats : null;
 }
+// The AI seats an open room has left once its guests sit (null without a live room or a count).
+function roomAiOf() {
+  return roomIsLive() && Number.isInteger(snapshot.room.aiPreview) ? snapshot.room.aiPreview : null;
+}
+// The setup check the form shows: the shared one, plus the guests of a live room. The request carries
+// the room's seat count and the server fills the guests in, so only here do they lower the AI seats.
+function checkSetup(setup) {
+  const checked = normalizeSetup(setup);
+  const ai = roomAiOf();
+  if (ai !== null && Number(checked.mirrorSelf) + Number(checked.exploitSelf) > ai)
+    throw Object.assign(new Error("게임 설정을 확인하세요: mirrorSelf"), { code: "INVALID_SETUP", field: "mirrorSelf" });
+  return checked;
+}
 // "50, 30, 20" in percent, at most two decimals each, "%" after a number or not, as parts of
 // 10000. Anything else gives an empty list, which the setup check refuses as payouts.
 function payoutSharesOf(text) {
@@ -971,7 +1018,7 @@ function updateSetupSummary() {
   paintSeatDots(roomSeats ?? aiCount+1);
   $('llm-budget-help').textContent=`알림 ${Number(form.elements.playerSoftMs.value)/1000}초 · 호출 최대 ${Number(form.elements.playerHardMs.value)/60000}분`;
   try {
-    const setup=normalizeSetup(setupFromForm());
+    const setup=checkSetup(setupFromForm());
     const bb=Number(setup.blinds.split('/')[1]);
     const amount=formatAmount(setup.stack??setup.stackBb*bb,bb);
     const rules=tournamentRulesText(setup);
@@ -1035,7 +1082,7 @@ $("training-preset").onclick = applyTrainingPreset;
 form.onsubmit = (e) => {
   e.preventDefault();
   const setup=setupFromForm();
-  try{normalizeSetup(setup);}catch(error){
+  try{checkSetup(setup);}catch(error){
     validationShown=true;showError(error);
     const input=markFieldError(error);
     if(input){input.closest('details')?.setAttribute('open','');input.focus();}
