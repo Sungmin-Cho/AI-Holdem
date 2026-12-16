@@ -50,16 +50,24 @@ function normalizeStep(step, sizedOnly) {
 function normalizeLine(line) {
   if (line === null || line === undefined) return null;
   if (!Array.isArray(line) || line.length > SPOT_LIMITS.maxLineSteps) throw coded('SOLVER_SPEC_INVALID', 'line');
-  return line.map((step) => normalizeStep(step, false));
+  return everyIndex(line).map((step) => normalizeStep(step, false));
 }
 
-/** The normal form of a spot, or SOLVER_SPEC_INVALID. */
-export function normalizeSpec(spec) {
+// The elements of an array read index by index: map, some and Set skip or pass over the holes of a sparse array, so
+// a hole would otherwise go through every check as if it were not there.
+const everyIndex = (array) => Array.from({ length: array.length }, (_, i) => array[i]);
+
+/**
+ * The normal form of a spot whose street is one of `streets`, or SOLVER_SPEC_INVALID. The lab passes the streets it
+ * solves (normalizeSpec); the solver kernel (kernel-tree.js) passes every postflop street and so shares every other
+ * check: the board, the pot and stack limits, the two ranges, the tree config and the line.
+ */
+export function normalizeSpotFields(spec, streets) {
   closed(spec, ['schemaVersion', 'street', 'board', 'pot', 'stack', 'ranges', 'tree', 'line', 'observed'], 'spot');
   if (spec.schemaVersion !== SPOT_SCHEMA_VERSION) throw coded('SOLVER_SPEC_INVALID', 'schemaVersion');
-  if (!SOLVED_STREETS.includes(spec.street)) throw coded('SOLVER_SPEC_INVALID', 'street');
+  if (!streets.includes(spec.street)) throw coded('SOLVER_SPEC_INVALID', 'street');
   if (!Array.isArray(spec.board) || spec.board.length !== BOARD_CARDS[spec.street]) throw coded('SOLVER_SPEC_INVALID', 'board');
-  const board = spec.board.map((card) => cardInt(card));
+  const board = everyIndex(spec.board).map((card) => cardInt(card));
   if (board.some((card) => card < 0) || new Set(board).size !== board.length) throw coded('SOLVER_SPEC_INVALID', 'board');
   const number = (key) => (typeof spec[key] === 'number' && Number.isFinite(spec[key]) ? round4(spec[key]) : NaN);
   const pot = number('pot');
@@ -73,11 +81,16 @@ export function normalizeSpec(spec) {
     board: board.map((card) => cardStr(card)),
     pot,
     stack,
-    ranges: spec.ranges.map((range) => normalizeRange(range)),
+    ranges: everyIndex(spec.ranges).map((range) => normalizeRange(range)),
     tree: normalizeTreeConfig(spec.tree ?? {}),
     line: normalizeLine(spec.line),
     observed: spec.observed === null || spec.observed === undefined ? null : normalizeStep(spec.observed, true),
   };
+}
+
+/** The normal form of a spot the lab solves, or SOLVER_SPEC_INVALID. */
+export function normalizeSpec(spec) {
+  return normalizeSpotFields(spec, SOLVED_STREETS);
 }
 
 /** SHA-256 of the normal form: the same spot has the same digest. */
@@ -96,9 +109,7 @@ function runoutsFrom(street) {
  * SOLVER_LINE_INVALID.
  *
  * A spot with a line is about one decision: `focus` is the path to it and the
- * player who makes it. The line must end at a decision (a check or call that
- * closes the street leads nowhere to decide), and an observed action must be
- * one of that decision's actions.
+ * player who makes it (see focusOf).
  */
 export function prepareSpot(normalized) {
   const board = normalized.board.map((card) => cardInt(card));
@@ -111,17 +122,25 @@ export function prepareSpot(normalized) {
     deck, line: normalized.line, observed: normalized.observed, maxDecisions: SPOT_LIMITS.maxDecisions });
   const bytes = estimateBytes({ decisions: tree.decisions, hands: [hands[0].c1.length, hands[1].c1.length], runouts: runoutsFrom(normalized.street) });
   if (bytes > SPOT_LIMITS.maxBytes) throw coded('SOLVER_TOO_LARGE', 'the spot needs more memory than the limit');
-  let focus = null;
-  if (normalized.line !== null || normalized.observed !== null) {
-    const path = pathOfLine(tree, normalized.line ?? [], normalized.stack);
-    let node = tree.root;
-    for (const step of path ?? []) node = node.children[step];
-    if (!path || node.type !== 'decision') throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
-    const observed = normalized.observed;
-    if (observed && (observed.player !== node.player || actionIndex(node, observed, normalized.stack) < 0)) {
-      throw coded('SOLVER_LINE_INVALID', 'the observed action is not an action of the decision');
-    }
-    focus = { path, player: node.player, observed: observed ? actionIndex(node, observed, normalized.stack) : -1 };
+  return { board, hands, tree, bytes, focus: focusOf(tree, normalized) };
+}
+
+/**
+ * The decision a spot with a line is about, or null for a spot without one: `path` from the root to it, the player
+ * who makes it and the index of the observed action (-1 without one). The line must end at a decision (a check or
+ * call that closes the street leads nowhere to decide), and an observed action must be one of that decision's
+ * actions; otherwise SOLVER_LINE_INVALID. `tree.root` needs only the first street: the lab passes its whole tree,
+ * the solver kernel the first street's block.
+ */
+export function focusOf(tree, normalized) {
+  if (normalized.line === null && normalized.observed === null) return null;
+  const path = pathOfLine(tree, normalized.line ?? [], normalized.stack);
+  let node = tree.root;
+  for (const step of path ?? []) node = node.children[step];
+  if (!path || node.type !== 'decision') throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
+  const observed = normalized.observed;
+  if (observed && (observed.player !== node.player || actionIndex(node, observed, normalized.stack) < 0)) {
+    throw coded('SOLVER_LINE_INVALID', 'the observed action is not an action of the decision');
   }
-  return { board, hands, tree, bytes, focus };
+  return { path, player: node.player, observed: observed ? actionIndex(node, observed, normalized.stack) : -1 };
 }

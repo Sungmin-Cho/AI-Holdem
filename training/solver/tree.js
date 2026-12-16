@@ -77,40 +77,20 @@ export function normalizeTreeConfig(config = {}) {
 }
 
 /**
- * Builds the tree.
- *   street   first street of the subgame
- *   pot      chips in the middle at the start (bb)
- *   stack    effective stack behind at the start (bb)
- *   config   normalizeTreeConfig() result
- *   deck     the cards that may be dealt on later streets (ints 0..51, board removed)
- *   line     observed actions on the first street, in order: { player, kind, to }
- *            where kind is check|call|bet|raise|allin and `to` is the player's
- *            commitment after a bet, raise or all-in
- *   observed one more observed sized action at the node the line leads to; it
- *            is added to the tree but is not part of the path
- *   maxDecisions  building stops with SOLVER_TOO_LARGE beyond this many decision nodes
+ * The rules of one subgame, as a builder of street blocks shared by buildTree and the solver kernel's templates
+ * (training/solver/kernel-tree.js). It keeps the decision list, the terminal and chance counts, the `base` of the
+ * street being built and whether the observed line has been placed.
  *
- * A node on the line offers the size that was played and no other sized
- * action: the line is what happened, and next to preset sizes the solution
- * might hardly ever take it, leaving everything below unsolved. The node the
- * line leads to keeps its whole preset menu and gets the observed action as
- * one more choice (in place of a preset size it nearly equals), so that what
- * the player did is compared with the same alternatives whatever they did.
- * Every observed step must be a legal action of the player to act or the
- * build fails with SOLVER_LINE_INVALID.
- *
- * Returns { root, decisions, terminals, chances }.
+ * `exit(nextStreetIndex, commit, dealt)`, when given, ends a street that both players saw through: the builder
+ * returns what it returns instead of dealing the next street (a template's deal exit). Without it the builder deals
+ * every card of `deck` not yet dealt, in the order given, as buildTree always has.
  */
-export function buildTree({ street, pot, stack, config, deck, line = null, observed = null, maxDecisions = Infinity }) {
-  if (!STREETS.includes(street)) throw coded('SOLVER_SPEC_INVALID', 'street');
-  if (!(pot > 0) || !(stack >= 0) || !Number.isFinite(pot) || !Number.isFinite(stack)) throw coded('SOLVER_SPEC_INVALID', 'pot/stack');
-  const steps = [...(line ?? []).map((step) => ({ ...step, choice: false })), ...(observed ? [{ ...observed, choice: true }] : [])];
-  if (steps.length > TREE_LIMITS.maxLineSteps + 1) throw coded('SOLVER_LINE_INVALID', 'the observed line is too long');
+export function createBlockBuilder({ pot, stack, config, deck, maxDecisions = Infinity, steps = [], base: startBase = 0, exit = null }) {
   const decisions = [];
   const counts = { terminals: 0, chances: 0 };
   // What each player had in when the street being built began (`base` of its decision nodes): an amount on screen
   // is read from there, a commitment in the tree from the root.
-  let base = 0;
+  let base = startBase;
   // Set when the last observed step has been placed in the tree.
   let resolved = steps.length === 0;
   const afterStep = (forced) => {
@@ -133,6 +113,7 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
     if (forced.length) throw coded('SOLVER_LINE_INVALID', 'the observed line continues past the end of the street');
     if (streetIndex === STREETS.length - 1) return showdown(commit);
     const next = streetIndex + 1;
+    if (exit) return exit(next, commit, dealt);
     const allIn = commit[0] >= stack;
     counts.chances += 1;
     const node = { type: 'chance', street: STREETS[next], cards: [], children: [] };
@@ -247,15 +228,49 @@ export function buildTree({ street, pot, stack, config, deck, line = null, obser
     return node;
   }
 
+  return { decide, closeStreet, decisions, counts, get resolved() { return resolved; } };
+}
+
+/**
+ * Builds the tree.
+ *   street   first street of the subgame
+ *   pot      chips in the middle at the start (bb)
+ *   stack    effective stack behind at the start (bb)
+ *   config   normalizeTreeConfig() result
+ *   deck     the cards that may be dealt on later streets (ints 0..51, board removed)
+ *   line     observed actions on the first street, in order: { player, kind, to }
+ *            where kind is check|call|bet|raise|allin and `to` is the player's
+ *            commitment after a bet, raise or all-in
+ *   observed one more observed sized action at the node the line leads to; it
+ *            is added to the tree but is not part of the path
+ *   maxDecisions  building stops with SOLVER_TOO_LARGE beyond this many decision nodes
+ *
+ * A node on the line offers the size that was played and no other sized
+ * action: the line is what happened, and next to preset sizes the solution
+ * might hardly ever take it, leaving everything below unsolved. The node the
+ * line leads to keeps its whole preset menu and gets the observed action as
+ * one more choice (in place of a preset size it nearly equals), so that what
+ * the player did is compared with the same alternatives whatever they did.
+ * Every observed step must be a legal action of the player to act or the
+ * build fails with SOLVER_LINE_INVALID.
+ *
+ * Returns { root, decisions, terminals, chances }.
+ */
+export function buildTree({ street, pot, stack, config, deck, line = null, observed = null, maxDecisions = Infinity }) {
+  if (!STREETS.includes(street)) throw coded('SOLVER_SPEC_INVALID', 'street');
+  if (!(pot > 0) || !(stack >= 0) || !Number.isFinite(pot) || !Number.isFinite(stack)) throw coded('SOLVER_SPEC_INVALID', 'pot/stack');
+  const steps = [...(line ?? []).map((step) => ({ ...step, choice: false })), ...(observed ? [{ ...observed, choice: true }] : [])];
+  if (steps.length > TREE_LIMITS.maxLineSteps + 1) throw coded('SOLVER_LINE_INVALID', 'the observed line is too long');
+  const builder = createBlockBuilder({ pot, stack, config, deck, maxDecisions, steps });
   const first = STREETS.indexOf(street);
   let root;
-  if (stack > 0) root = decide(first, 0, [0, 0], 0, 0, false, [], steps);
+  if (stack > 0) root = builder.decide(first, 0, [0, 0], 0, 0, false, [], steps);
   else {
     if (steps.length) throw coded('SOLVER_LINE_INVALID', 'nobody can act with nothing behind');
-    root = closeStreet(first, [0, 0], [], []);
+    root = builder.closeStreet(first, [0, 0], [], []);
   }
-  if (!resolved) throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
-  return { root, decisions, terminals: counts.terminals, chances: counts.chances };
+  if (!builder.resolved) throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
+  return { root, decisions: builder.decisions, terminals: builder.counts.terminals, chances: builder.counts.chances };
 }
 
 /**

@@ -348,6 +348,20 @@ function changedDiagnostic(error) {
   return out;
 }
 
+// #395: before the lock of a relay already proved gone is retired, the check may find the pid answering with a start time it
+// cannot read; that is absorbed, not a failure, and counted in one event of closed tokens: the check's site, why the relay was
+// gone (`goneBy`), that the start time was `unreadable` and, at best, whether the pid still answered just after. Never a pid,
+// a start time or a token. A field outside its closed set, or an unnamed site or reason, gives no event at all.
+export const SERVER_IDENTITY_ABSORBED_SITES = Object.freeze(['retire-relay-alive', 'force-lock-after-stop', 'publish-recovery-retire']);
+export function absorbedDiagnostic(fields) {
+  if (fields === null || fields === undefined) return null;
+  const site = fieldOf(fields, 'site');
+  const goneBy = fieldOf(fields, 'goneBy');
+  if (!SERVER_IDENTITY_ABSORBED_SITES.includes(site) || !GONE_BY.has(goneBy)) return null;
+  const pidAfter = fieldOf(fields, 'pidAfter');
+  return { site, goneBy, observedStart: 'unreadable', ...(PID_AFTER.has(pidAfter) ? { pidAfter } : {}) };
+}
+
 // `failureDiagnostic(error, code)`: `code` is the error's code as the caller already read it for its own headline
 // (a journal row's `error`, a re-wrap's code), so the diagnostic is of that code whatever the error answers when
 // read again. Without it, the error's code is read once here.
