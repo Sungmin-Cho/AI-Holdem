@@ -16,9 +16,12 @@ const count = (value) => Number.isSafeInteger(value) && value >= 0;
 // or after its last hand settled (a cash game at its hand limit), has all it stored as final.
 // Hand numbers that are not counts cannot say a hand was open: the game is read as stored.
 export function endedInsideAHand(state) {
-  if (state?.result !== 'abort' || state.hand) return false;
-  const finished = state.lastHand?.handNo ?? 0;
-  return count(state.handNo) && count(finished) && state.handNo > finished;
+  try {
+    if (state?.result !== 'abort' || state.hand) return false;
+    // Zero stands for "no finished hand" only where there is no record of one at all.
+    const finished = state.lastHand == null ? 0 : state.lastHand.handNo;
+    return count(state.handNo) && count(finished) && state.handNo > finished;
+  } catch { return false; }
 }
 
 /** The final stack of one seat of the game, or null for a game that was ended inside a hand and
@@ -27,6 +30,12 @@ export function endedInsideAHand(state) {
  * the seat's stored stack, as it is. */
 export function finalStackOf(state, seat) {
   if (!endedInsideAHand(state)) return seat.stack;
+  // A record whose values cannot even be read (a key that is not a string, a getter that throws)
+  // is unreadable, not an error: the summary says null and the views keep the stored stack.
+  try { return insideStackOf(state, seat); } catch { return null; }
+}
+
+function insideStackOf(state, seat) {
   if (seat.out === true) return 0;
   if (state.config?.mode === 'cash-training') return count(state.config.startStack) ? state.config.startStack : null;
   if (state.lastHand) {

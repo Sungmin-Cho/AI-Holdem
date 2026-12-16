@@ -18,7 +18,7 @@ import { currentTerminalView } from '../server/viewer-projection.js';
 import { SPECTATOR_ID } from '../shared/viewer-access.js';
 import { spectatorView, userView, viewFor } from '../engine/views.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
-import { finalStackOf } from '../shared/final-stacks.js';
+import { finalStackOf, shownStackOf } from '../shared/final-stacks.js';
 import { validateViewsAgainstEngine } from '../shared/multiplayer-publish.js';
 import { standingsOf } from '../shared/tournament-equity.js';
 import { createSessionSummaryCache } from '../tools/session-summary.js';
@@ -438,6 +438,8 @@ test('hand numbers that are not counts, or a record that is not the hand before,
   // A counter that is an object (its conversion to a number throws) cannot say a hand was open: stored, no throw.
   for (const [label, change] of [
     ['lastHand.handNo is an object', (copy) => { copy.lastHand.handNo = { toString: null }; }],
+    ['lastHand.handNo is null', (copy) => { copy.lastHand.handNo = null; }],
+    ['lastHand.handNo is missing', (copy) => { delete copy.lastHand.handNo; }],
     ['handNo is an object', (copy) => { copy.handNo = { toString: null }; }],
     ['handNo is missing', (copy) => { delete copy.handNo; }],
     ['handNo is a fraction', (copy) => { copy.handNo = 1.5; }],
@@ -448,6 +450,26 @@ test('hand numbers that are not counts, or a record that is not the hand before,
     const summary = await summaryOf(dir, copy);
     assert.deepEqual(Object.fromEntries(summary.players.map((row) => [row.playerId, row.finalStack])), stored, label);
     assert.ok(userView(copy).seats.every((seat) => Number.isSafeInteger(seat.stack)), label);
+  }
+  // A seat whose id cannot be a key, a record that cannot be read at all: unreadable, never an error.
+  const badSeat = structuredClone(state);
+  badSeat.seats[1].playerId = { toString: null };
+  assert.equal(finalStackOf(badSeat, badSeat.seats[1]), null);
+  const getter = structuredClone(state);
+  Object.defineProperty(getter.lastHand, 'endStacks', { get() { throw new Error('unreadable'); } });
+  assert.equal(finalStackOf(getter, getter.seats[0]), null);
+  assert.equal(shownStackOf(getter, getter.seats[0]), getter.seats[0].stack);
+  const throwing = { result: 'abort', hand: null, get handNo() { throw new Error('unreadable'); } };
+  assert.equal(finalStackOf(throwing, { playerId: 'a', stack: 5 }), 5);
+  assert.ok((await summaryOf(dir, badSeat)).players.length > 0);
+  // A settled cash game and a tournament ended between hands whose last record lost only its number
+  // are what they were: the record is there, so zero does not stand in for it.
+  for (const mode of ['cash-training', 'tournament']) {
+    const settled = abortedInsideHand({ mode, finished: 1 });
+    const done = { ...structuredClone(settled), handNo: settled.lastHand.handNo, lastHand: { ...settled.lastHand, handNo: null } };
+    done.seats[0].stack += 25; // settled stacks that are not the starting ones (a cash game's last hand at its limit)
+    done.seats[1].stack -= 25;
+    assert.ok(done.seats.every((seat) => finalStackOf(done, seat) === seat.stack), mode);
   }
   // Hand 3 was open and the record that is left is hand 1's: those are not the stacks hand 3 began with.
   const gap = structuredClone(state);
