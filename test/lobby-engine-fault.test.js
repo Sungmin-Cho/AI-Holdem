@@ -1727,7 +1727,7 @@ function relayRecording(oracle = relayOracle()) {
     return answer;
   };
   // The loop publishes the view it holds again, with no event (tools/publish.js buildBody, --view-only).
-  const republish = () => rec.publish(view);
+  const republish = (levelClock) => rec.publish(view, { levelClock });
   // #403's spectator cases: once the host's seat is out (`leaveSeat`), the spectator's frames and the
   // snapshots of the spectator's and the finished table are the case's own (`caseSnapshot`), and only then:
   // the solo store the recording runs has no engine state for the relay to project a spectator's view from.
@@ -1781,6 +1781,8 @@ function relayRecording(oracle = relayOracle()) {
     publish(next, { messages, applied, rejected, levelClock, coach, at = '2026-12-15T00:00:42.000Z' } = {}) {
       assert.ok(next !== undefined || coach !== undefined, 'a publication carries a view or a side publication');
       assert.ok(messages === undefined || next !== undefined, 'the loop narrates with a view');
+      // #397 b5: each view of a timed level goes out with its clock, until the game is over (levelClockFlagFor).
+      assert.ok(next === undefined || clock === null || levelClock !== undefined || next.gameOver === true, 'a timed level\'s view carries its clock');
       const body = { publishId: publishId + 1 }, viewOnly = next !== undefined && next === view && rejected === undefined;
       // #397 b4: in a game with no turn deadline (tools/session-manager.js actionTimeoutMsFor) an open decision
       // of the host's ends only with the host's action, which the loop took and acknowledges: an empty wait is
@@ -1874,11 +1876,11 @@ function relayRecording(oracle = relayOracle()) {
     // (:8444), then the barrier it lets go (:8575), and in a resumed session its run's entry (:10054), which
     // then goes on to the loop's long poll. The entry does so also when the barrier drained a fold that ended
     // the hand: the engine state it looks at for a hand in play is the one it read before the barrier (:10011,
-    // :10053). The frames of those publications.
-    resumePlay() {
+    // :10053). The frames of those publications. In a timed game each brings the level's clock (`levelClocks`).
+    resumePlay(levelClocks = []) {
       assert.equal(gate, 'paused', 'play resumes from a pause');
       setGate('playing', { pauseIntent: false, closedDecisionId: null });
-      return Array.from({ length: recovering ? 3 : 2 }, republish);
+      return Array.from({ length: recovering ? 3 : 2 }, (_, i) => republish(levelClocks[i]));
     },
     // The control file as readActionGatePaused finds it while the loop replaces it (the descriptor the
     // relay opened has no link left, its contents valid: tools/session-control.js:19-20, so the read is
@@ -3688,6 +3690,18 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
     // The page loaded while the hold lasts has all three.
     await snapshotBrings(2, { resultHold, levelClock: ended, log: folded });
+    // #397 b5: the host pauses while the result is shown, and goes on. No decision is open, so the pause holds at
+    // once. The loop publishes the ended hand's view again, twice and view-only, which brings no hold (tools/
+    // game-loop.js publishEnvelope :4741): with the level's clock still stopped (resumePlay :8444), and then
+    // running (openPlayClock :8576). The relay keeps the hold it has of that hand, and the table with it.
+    rec.pausing(); rec.paused();
+    const running = clockAt(0, 77_000, '2026-12-15T00:00:44.000Z'), stopped = { ...running, at: '2026-12-15T00:00:43.500Z', running: false };
+    for (const [i, frame] of rec.resumePlay([stopped, running]).entries()) {
+      const levelClock = [stopped, running][i];
+      assert.deepEqual(pick(frameData(frame.record), ['resultHold', 'levelClock', 'events']), { resultHold, levelClock }, 'the hold of the hand, and the clock the loop sends');
+      await brings(frame, { resultHold, levelClock, log: folded }, { reads: false });
+    }
+    await snapshotBrings(4, { resultHold, levelClock: running, log: folded });
     // Hand 2 starts a level up: the loop narrates it (tools/game-loop.js:10146), and the new level's clock runs.
     const raised = EVENTS_OF.get(HAND2_VIEW).find(({ type }) => type === 'level_up');
     const messages = [{ type: 'narration', code: 'LEVEL_UP', params: { sb: raised.sb, bb: raised.bb } }];
@@ -3695,29 +3709,29 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     const next = rec.publish(HAND2_VIEW, { messages, levelClock: started });
     assert.deepEqual(pick(frameData(next.record), ['messages', 'levelClock', 'resultHold', 'events']), { messages, levelClock: started, events: EVENTS_OF.get(HAND2_VIEW) });
     const current = rec.current();
-    assert.deepEqual(pick(current, ['revision', 'levelClock', 'resultHold']), { revision: 3, levelClock: started, resultHold: null }, 'the next view has no hold');
+    assert.deepEqual(pick(current, ['revision', 'levelClock', 'resultHold']), { revision: 5, levelClock: started, resultHold: null }, 'the next view has no hold');
     assert.deepEqual(current.log.slice(-(EVENTS_OF.get(HAND2_VIEW).length + 1)), [...EVENTS_OF.get(HAND2_VIEW), ...messages], 'the log takes the step\'s events, then its narration');
     const leveled = [...folded, ...EVENTS_OF.get(HAND2_VIEW), ...messages];
     await brings(next, { resultHold: null, levelClock: started, log: leveled }, { reads: false });
-    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 3, bar: false, posts: 1 });
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 5, bar: false, posts: 1 });
     // Its snapshot has no hold: the page that held the last hand's lets it go.
-    await snapshotBrings(3, { resultHold: null, levelClock: started, log: leveled });
+    await snapshotBrings(5, { resultHold: null, levelClock: started, log: leveled });
     // The AI's call ends the hand and the game: the loop holds it as any other, three streets run out, but a
     // game that is over has no clock (levelClockFlagFor): the relay's frame clears the one shown.
     const overAt = '2026-12-15T00:02:10.000Z', finalHold = resultHoldOf(OVER_VIEW, overAt);
     assert.equal(finalHold.runoutStreets, 3, 'the board ran out in the step that ended the game');
     const over = rec.publish(OVER_VIEW, { at: overAt });
     assert.deepEqual(pick(frameData(over.record), ['resultHold', 'levelClock', 'events']), { resultHold: finalHold, levelClock: null, events: EVENTS_OF.get(OVER_VIEW) }, 'the frame clears the clock');
-    assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 4, resultHold: finalHold }, 'a snapshot with no clock has no such key');
+    assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 6, resultHold: finalHold }, 'a snapshot with no clock has no such key');
     // No frame of the game named a turn deadline (the real loop's solo game is checked in
     // host-fold-fault-resume.test.js), and the snapshot holds none.
     assert.deepEqual({ frames: rec.frames.map(({ record }) => Object.hasOwn(frameData(record), 'turnDeadline')), snapshot: rec.current().turnDeadline },
-      { frames: [false, false, false, false], snapshot: null });
+      { frames: Array(6).fill(false), snapshot: null });
     const finished = [...leveled, ...EVENTS_OF.get(OVER_VIEW)];
     await brings(over, { resultHold: finalHold, levelClock: null, log: finished }, { reads: false });
-    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 4, bar: false, posts: 1 });
+    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 6, bar: false, posts: 1 });
     // Its snapshot has no clock: the page that held the level's lets it go.
-    await snapshotBrings(4, { resultHold: finalHold, levelClock: null, log: finished });
+    await snapshotBrings(6, { resultHold: finalHold, levelClock: null, log: finished });
   } finally { other?.close(); app.close(); }
 }));
 
