@@ -269,6 +269,12 @@ test('shared storage is refused, before anything is solved, unless every array i
   }
   assert.doesNotThrow(() => assertBinding(bindStorage(pair[0], boundTree)));
   assert.doesNotThrow(() => assertBinding(first));
+  // What the spot it was bound with turns into later does not move it to another game.
+  const turned = { ...pair[0] };
+  const kept = sealBinding(turned, bindTree(turned, boundTree));
+  Object.assign(turned, pair[1]);
+  const partOn = (spot) => codeOf(() => createPart({ spot, utility: chipUtility(spot), role: 'upper', binding: kept }));
+  assert.deepEqual([pair[0], turned, pair[1]].map(partOn), [null, 'SOLVER_INTERNAL', 'SOLVER_INTERNAL']);
   // A binding that was refused has claimed nothing.
   tree = solvedTree();
   const short = tree.decisions.at(-1).sum;
