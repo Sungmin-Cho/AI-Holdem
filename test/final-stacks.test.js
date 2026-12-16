@@ -461,7 +461,9 @@ test('hand numbers that are not counts, or a record that is not the hand before,
   assert.equal(shownStackOf(getter, getter.seats[0]), getter.seats[0].stack);
   const throwing = { result: 'abort', hand: null, get handNo() { throw new Error('unreadable'); } };
   assert.equal(finalStackOf(throwing, { playerId: 'a', stack: 5 }), 5);
-  assert.ok((await summaryOf(dir, badSeat)).players.length > 0);
+  // The summary is still built: the unreadable seat is null, the others keep the stacks the hand began with.
+  assert.deepEqual((await summaryOf(dir, badSeat)).players.map((row) => row.finalStack),
+    [state.lastHand.endStacks.user, null, state.lastHand.endStacks.p2]);
   // A settled cash game and a tournament ended between hands whose last record lost only its number
   // are what they were: the record is there, so zero does not stand in for it.
   for (const mode of ['cash-training', 'tournament']) {
