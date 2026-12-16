@@ -7,7 +7,9 @@
 //   - A river block may be walked in three passes (the opponent's reach top-down, the terminals a group of lanes at a
 //     time, values bottom-up): every node gets the same inputs and does the same arithmetic, only the order of the
 //     nodes changes (walkBlock).
-//   - Showdown strengths are kept per runout in strength order, so a sweep reads them in sequence.
+//   - A decision is one pass over its hands: strategy, value and update of a hand together, with no strategy buffer.
+//   - The order of a runout's hands is kept in strength order with how many opponent hands each beats and loses to, so a
+//     sweep compares no strengths.
 //
 // A part is what one thread solves: the upper part (the first street's block, whose deal exits are external: the
 // shards evaluate what lies below them, kernel-split.js sums it), or a shard (entries: one child block of an exit for
@@ -22,18 +24,22 @@ const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 const ALPHA = 1.5;
 const GAMMA = 2;
 const NEGATIVE_DISCOUNT = 0.5;
-// Terminal batching: a block's showdowns are swept LANES at a time when it has at least this many of them (fewer leave
-// lanes empty, and an empty lane costs as much as a full one); its folds only when lanes are forced.
-// Measured (Node 26, shared lock, a new process per configuration, median of 3 interleaved rounds, ms per iteration):
-//   - Batched folds never paid: flop light 40BB with folds only 8,264 against 7,866 unbatched; turn standard late
-//     iterations 188.0 with folds from 8 against 183.2 without. A fold sweep is one pass already.
-//   - Batched showdowns from 5 paid everywhere they were chosen: flop light 40BB 6,890 against 7,866, 100BB 8,559
-//     against 9,937, turn standard 184 against 227. From 3 they lost on flop minimal 100BB (1,922 against 1,711),
-//     whose river blocks have 3 or 4 showdowns; from 5 that spot batches none.
-export const LANES = 8;
-export const LANE_THRESHOLDS = Object.freeze({ showdown: 5 });
-// Bytes of one runout's strength table per hand: the order (Int32), the strengths in that order (Int32) and the two
-// cards in that order (Uint8 each).
+// Terminal batching: a block's showdowns are swept LANES at a time when it has at least LANE_THRESHOLDS.showdown of them.
+// A last group of fewer is swept one by one, since an empty lane costs as much as a full one. Folds are batched only when
+// lanes are forced.
+// Measured (shared lock, a new process per configuration, one worker, ms per iteration; turn: median of 3 interleaved
+// rounds, flop: one round), showdowns one by one / in eights (blocks of 5 or more) / in fours:
+//     turn standard, Node 22 (V8 12.4)       152 / 164 / 157
+//     turn standard, Node 26 (V8 14.6)       147 / 110 / 113
+//     flop light 40BB, Node 26             4,788 / 3,845 / 3,865
+//     flop minimal 20BB, Node 26           1,463 / 1,366 / 1,217
+//     flop minimal 100BB, Node 26          1,028 / 1,021 / 908
+//   Fours are never the slowest and close to the best in both versions, with half the code of eights. A fold sweep is one
+//   pass already: batched folds did not pay when they were measured in eights (flop light 40BB 8,264 against 7,866).
+export const LANES = 4;
+export const LANE_THRESHOLDS = Object.freeze({ showdown: 3 });
+// Bytes of one runout's strength table per hand: the order (Int32), the two bounds of its sweeps in that order (Uint16
+// each: a range has 1,326 hands at most) and its two cards in that order (Uint8 each).
 export const TABLE_BYTES_PER_HAND = 10;
 
 function coded(code, message) {
@@ -232,12 +238,17 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const n1 = size[1];
     const buffer = new ArrayBuffer((n0 + n1) * TABLE_BYTES_PER_HAND);
     const words = n0 + n1;
+    // Per player p, in strength order k: below[k] opponent hands are weaker, above[k] weaker or equal (counts into the
+    // opponent's order). Its first `first` hands share a card with the board: no reach, so no sweep of p adds them.
     const table = {
       order: [new Int32Array(buffer, 0, n0), new Int32Array(buffer, 4 * n0, n1)],
-      strength: [new Int32Array(buffer, 4 * words, n0), new Int32Array(buffer, 4 * words + 4 * n0, n1)],
+      below: [new Uint16Array(buffer, 4 * words, n0), new Uint16Array(buffer, 4 * words + 2 * n0, n1)],
+      above: [new Uint16Array(buffer, 6 * words, n0), new Uint16Array(buffer, 6 * words + 2 * n0, n1)],
+      first: [0, 0],
       c1: [new Uint8Array(buffer, 8 * words, n0), new Uint8Array(buffer, 8 * words + n0, n1)],
       c2: [new Uint8Array(buffer, 9 * words, n0), new Uint8Array(buffer, 9 * words + n0, n1)],
     };
+    const strengths = []; // in strength order
     for (let p = 0; p < 2; p += 1) {
       // The strengths and the order cfr.js computes (the same comparison, the same sort): hands of equal strength keep
       // its order, and so do the sums of a sweep.
@@ -253,10 +264,23 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       for (let k = 0; k < size[p]; k += 1) {
         const i = order[k];
         table.order[p][k] = i;
-        table.strength[p][k] = strength[i];
         table.c1[p][k] = hands[p].c1[i];
         table.c2[p][k] = hands[p].c2[i];
       }
+      strengths.push(Array.from(order, (i) => strength[i]));
+    }
+    for (let p = 0; p < 2; p += 1) {
+      const mine = strengths[p];
+      const other = strengths[1 - p];
+      let weaker = 0;
+      let notStronger = 0;
+      for (let k = 0; k < mine.length; k += 1) {
+        while (weaker < other.length && other[weaker] < mine[k]) weaker += 1;
+        while (notStronger < other.length && other[notStronger] <= mine[k]) notStronger += 1;
+        table.below[p][k] = weaker;
+        table.above[p][k] = notStronger;
+      }
+      while (table.first[p] < other.length && other[table.first[p]] < 0) table.first[p] += 1;
     }
     tables[key] = table;
     tableBytes += buffer.byteLength;
@@ -269,12 +293,11 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const level = pool[depth] ?? (pool[depth] = []);
     return level[slot] ?? (level[slot] = new Float64Array(maxN));
   }
-  const sigmaPool = [];
-  const valuesPool = [];
-  function sized(store, depth, length) {
-    const have = store[depth];
-    if (have && have.length >= length) return have;
-    return (store[depth] = new Float64Array(length));
+  // The first `count` vectors of a level.
+  function levelOf(depth, count) {
+    const level = pool[depth] ?? (pool[depth] = []);
+    while (level.length < count) level.push(new Float64Array(maxN));
+    return level;
   }
   const cardSum = new Float64Array(52);
   const sweepW = new Float64Array(maxN);
@@ -286,31 +309,44 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   let sumDiscount = 0;
 
   // ------------------------------------------------------------ the arithmetic of cfr.js
-  // out[i] = sum of the opponent's reach over hands that share no card with i.
-  function compatible(pl, opp, out) {
-    const other = hands[1 - pl];
-    const n = size[1 - pl];
+  // The reach `opp` of player p's hands: their sum (returned), and per card the sum of those that hold it (cardSum).
+  function cardSums(p, opp) {
+    const { c1, c2 } = hands[p];
+    const n = size[p];
     cardSum.fill(0);
     let total = 0;
     for (let j = 0; j < n; j += 1) {
       const reach = opp[j];
       if (reach === 0) continue;
       total += reach;
-      cardSum[other.c1[j]] += reach;
-      cardSum[other.c2[j]] += reach;
+      cardSum[c1[j]] += reach;
+      cardSum[c2[j]] += reach;
     }
-    const mine = hands[pl];
+    return total;
+  }
+  // out[i] = sum of the opponent's reach over hands that share no card with i.
+  function compatible(pl, opp, out) {
+    const total = cardSums(1 - pl, opp);
+    const { c1, c2 } = hands[pl];
     const twin = same[pl];
-    for (let i = 0; i < size[pl]; i += 1) {
+    const n = size[pl];
+    for (let i = 0; i < n; i += 1) {
       const t = twin[i];
-      out[i] = total - cardSum[mine.c1[i]] - cardSum[mine.c2[i]] + (t >= 0 ? opp[t] : 0);
+      out[i] = total - cardSum[c1[i]] - cardSum[c2[i]] + (t >= 0 ? opp[t] : 0);
     }
   }
 
+  // The same times the amount of the fold, in one pass.
   function foldValue(t, node, pl, opp, out) {
-    compatible(pl, opp, out);
+    const total = cardSums(1 - pl, opp);
+    const { c1, c2 } = hands[pl];
+    const twin = same[pl];
+    const n = size[pl];
     const amount = U[t][6 * node + 3 * pl];
-    for (let i = 0; i < size[pl]; i += 1) out[i] *= amount;
+    for (let i = 0; i < n; i += 1) {
+      const j = twin[i];
+      out[i] = (total - cardSum[c1[i]] - cardSum[c2[i]] + (j >= 0 ? opp[j] : 0)) * amount;
+    }
   }
 
   // Two merge sweeps in strength order: the reach of the hands each hand beats, then of those it loses to. With chip
@@ -320,11 +356,11 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const n = size[pl];
     const m = size[1 - pl];
     const oM = table.order[pl];
-    const sM = table.strength[pl];
+    const below = table.below[pl];
+    const above = table.above[pl];
     const c1M = table.c1[pl];
     const c2M = table.c2[pl];
     const oO = table.order[1 - pl];
-    const sO = table.strength[1 - pl];
     const c1O = table.c1[1 - pl];
     const c2O = table.c2[1 - pl];
     const u = U[t];
@@ -335,13 +371,11 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const W = tie === 0 ? out : sweepW;
     cardSum.fill(0);
     let sum = 0;
-    let j = 0;
+    let j = table.first[pl];
     for (let k = 0; k < n; k += 1) {
-      const s = sM[k];
-      while (j < m && sO[j] < s) {
+      for (const end = below[k]; j < end; j += 1) {
         const reach = opp[oO[j]];
         if (reach !== 0) { sum += reach; cardSum[c1O[j]] += reach; cardSum[c2O[j]] += reach; }
-        j += 1;
       }
       const beaten = sum - cardSum[c1M[k]] - cardSum[c2M[k]];
       W[oM[k]] = tie === 0 ? win * beaten : beaten;
@@ -350,11 +384,9 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     sum = 0;
     j = m - 1;
     for (let k = n - 1; k >= 0; k -= 1) {
-      const s = sM[k];
-      while (j >= 0 && sO[j] > s) {
+      for (const end = above[k]; j >= end; j -= 1) {
         const reach = opp[oO[j]];
         if (reach !== 0) { sum += reach; cardSum[c1O[j]] += reach; cardSum[c2O[j]] += reach; }
-        j -= 1;
       }
       const beating = sum - cardSum[c1M[k]] - cardSum[c2M[k]];
       if (tie === 0) out[oM[k]] += lose * beating;
@@ -399,25 +431,181 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     return out;
   }
 
+  // ------------------------------------------------------------ decisions
+  // One iteration at a decision (mode 0), a hand at a time: each line is an expression of cfr.js, and what cfr.js keeps
+  // in a strategy buffer between two loops is a local here. Written out for two and three actions, nearly every node.
+  //
+  // learn: the acting player's. Its strategy from the regrets, the node's values (`out`) from the children's
+  // (views[at + a]), and the new regrets. The regrets are read after the children were walked, which do not touch them.
+  function learn2(regret, base, n, v0, v1, out) {
+    const discount = positiveDiscount;
+    for (let i = 0, x = base, y = base + n; i < n; i += 1, x += 1, y += 1) {
+      const r0 = regret[x];
+      const r1 = regret[y];
+      const p0 = r0 > 0 ? r0 : 0;
+      const p1 = r1 > 0 ? r1 : 0;
+      const positive = p0 + p1;
+      let s0 = 1 / 2;
+      let s1 = 1 / 2;
+      if (positive > 0) { s0 = p0 / positive; s1 = p1 / positive; }
+      const a0 = v0[i];
+      const a1 = v1[i];
+      const value = 0 + s0 * a0 + s1 * a1;
+      out[i] = value;
+      regret[x] = r0 * (r0 > 0 ? discount : NEGATIVE_DISCOUNT) + a0 - value;
+      regret[y] = r1 * (r1 > 0 ? discount : NEGATIVE_DISCOUNT) + a1 - value;
+    }
+  }
+  function learn3(regret, base, n, v0, v1, v2, out) {
+    const discount = positiveDiscount;
+    for (let i = 0, x = base, y = base + n, z = base + 2 * n; i < n; i += 1, x += 1, y += 1, z += 1) {
+      const r0 = regret[x];
+      const r1 = regret[y];
+      const r2 = regret[z];
+      const p0 = r0 > 0 ? r0 : 0;
+      const p1 = r1 > 0 ? r1 : 0;
+      const p2 = r2 > 0 ? r2 : 0;
+      const positive = p0 + p1 + p2;
+      let s0 = 1 / 3;
+      let s1 = 1 / 3;
+      let s2 = 1 / 3;
+      if (positive > 0) { s0 = p0 / positive; s1 = p1 / positive; s2 = p2 / positive; }
+      const a0 = v0[i];
+      const a1 = v1[i];
+      const a2 = v2[i];
+      const value = 0 + s0 * a0 + s1 * a1 + s2 * a2;
+      out[i] = value;
+      regret[x] = r0 * (r0 > 0 ? discount : NEGATIVE_DISCOUNT) + a0 - value;
+      regret[y] = r1 * (r1 > 0 ? discount : NEGATIVE_DISCOUNT) + a1 - value;
+      regret[z] = r2 * (r2 > 0 ? discount : NEGATIVE_DISCOUNT) + a2 - value;
+    }
+  }
+  function learn(regret, base, actions, n, views, at, out) {
+    if (actions === 2) { learn2(regret, base, n, views[at], views[at + 1], out); return; }
+    if (actions === 3) { learn3(regret, base, n, views[at], views[at + 1], views[at + 2], out); return; }
+    matchRegrets(regret, base, actions, n, sigma);
+    weigh(actions, n, views, at, out);
+    for (let a = 0; a < actions; a += 1) {
+      const values = views[at + a];
+      for (let i = 0, x = base + a * n; i < n; i += 1, x += 1) {
+        const before = regret[x];
+        regret[x] = before * (before > 0 ? positiveDiscount : NEGATIVE_DISCOUNT) + values[i] - out[i];
+      }
+    }
+  }
+  // out = the children's values under `sigma`.
+  function weigh(actions, n, views, at, out) {
+    for (let i = 0; i < n; i += 1) out[i] = 0;
+    for (let a = 0; a < actions; a += 1) {
+      const values = views[at + a];
+      for (let i = 0, x = a * n; i < n; i += 1, x += 1) out[i] += sigma[x] * values[i];
+    }
+  }
+  // The best action of each hand.
+  function best(actions, n, views, at, out) {
+    for (let i = 0; i < n; i += 1) out[i] = -Infinity;
+    for (let a = 0; a < actions; a += 1) {
+      const values = views[at + a];
+      for (let i = 0; i < n; i += 1) { const v = values[i]; if (v > out[i]) out[i] = v; }
+    }
+  }
+  // split: the opponent's. Its strategy splits its reach between the children (views[at + a]), and what each gets is
+  // added to the strategy sums.
+  function split2(regret, sum, base, m, opp, t0, t1) {
+    const discount = sumDiscount;
+    for (let j = 0, x = base, y = base + m; j < m; j += 1, x += 1, y += 1) {
+      const r0 = regret[x];
+      const r1 = regret[y];
+      const p0 = r0 > 0 ? r0 : 0;
+      const p1 = r1 > 0 ? r1 : 0;
+      const positive = p0 + p1;
+      let s0 = 1 / 2;
+      let s1 = 1 / 2;
+      if (positive > 0) { s0 = p0 / positive; s1 = p1 / positive; }
+      const reach = opp[j];
+      const w0 = reach * s0;
+      const w1 = reach * s1;
+      t0[j] = w0;
+      t1[j] = w1;
+      sum[x] = sum[x] * discount + w0;
+      sum[y] = sum[y] * discount + w1;
+    }
+  }
+  function split3(regret, sum, base, m, opp, t0, t1, t2) {
+    const discount = sumDiscount;
+    for (let j = 0, x = base, y = base + m, z = base + 2 * m; j < m; j += 1, x += 1, y += 1, z += 1) {
+      const r0 = regret[x];
+      const r1 = regret[y];
+      const r2 = regret[z];
+      const p0 = r0 > 0 ? r0 : 0;
+      const p1 = r1 > 0 ? r1 : 0;
+      const p2 = r2 > 0 ? r2 : 0;
+      const positive = p0 + p1 + p2;
+      let s0 = 1 / 3;
+      let s1 = 1 / 3;
+      let s2 = 1 / 3;
+      if (positive > 0) { s0 = p0 / positive; s1 = p1 / positive; s2 = p2 / positive; }
+      const reach = opp[j];
+      const w0 = reach * s0;
+      const w1 = reach * s1;
+      const w2 = reach * s2;
+      t0[j] = w0;
+      t1[j] = w1;
+      t2[j] = w2;
+      sum[x] = sum[x] * discount + w0;
+      sum[y] = sum[y] * discount + w1;
+      sum[z] = sum[z] * discount + w2;
+    }
+  }
+  function split(regret, sum, base, actions, m, opp, views, at, mode) {
+    if (mode === 0) {
+      if (actions === 2) { split2(regret, sum, base, m, opp, views[at], views[at + 1]); return; }
+      if (actions === 3) { split3(regret, sum, base, m, opp, views[at], views[at + 1], views[at + 2]); return; }
+      matchRegrets(regret, base, actions, m, sigma);
+    } else averageStrategy(regret, sum, base, actions, m, sigma);
+    for (let a = 0; a < actions; a += 1) {
+      const reach = views[at + a];
+      for (let j = 0, x = a * m; j < m; j += 1, x += 1) reach[j] = opp[j] * sigma[x];
+      if (mode === 0) for (let j = 0, x = base + a * m; j < m; j += 1, x += 1) sum[x] = sum[x] * sumDiscount + reach[j];
+    }
+  }
+  // out = the sum of the children's values: the opponent acts.
+  function add(actions, n, views, at, out) {
+    const v0 = views[at];
+    const v1 = views[at + 1];
+    if (actions === 2) { for (let i = 0; i < n; i += 1) out[i] = 0 + v0[i] + v1[i]; return; }
+    if (actions === 3) { const v2 = views[at + 2]; for (let i = 0; i < n; i += 1) out[i] = 0 + v0[i] + v1[i] + v2[i]; return; }
+    for (let i = 0; i < n; i += 1) out[i] = 0;
+    for (let a = 0; a < actions; a += 1) { const values = views[at + a]; for (let i = 0; i < n; i += 1) out[i] += values[i]; }
+  }
+
   // ------------------------------------------------------------ blocks (three passes)
   const choice = laneChoice(templates, lanes, utility.general);
+  // Only those this part walks: the upper part the first street's, a shard the ones below it.
+  const blocks = choice.map((chosen, t) => ((t === rootTemplate) === external ? chosen : null));
   let largest = 0;
-  const blocks = templates.map((T, t) => {
-    if (!choice[t]) return null;
-    // Slot of each node in the arenas: the root 0, the children of a decision consecutive.
-    const slot = new Int32Array(T.size);
+  templates.forEach((T, t) => { if (blocks[t] && T.size > largest) largest = T.size; });
+  // The block being walked: the slot of each node in the arenas (the root 0, the children of a decision consecutive), and
+  // which nodes are folds and which showdowns. One set for all of them, as there can be hundreds of templates.
+  const slot = new Int32Array(largest);
+  const folds = new Int32Array(largest);
+  const shows = new Int32Array(largest);
+  let foldCount = 0;
+  let showCount = 0;
+  let placed = -1;
+  function place(t) {
+    if (t === placed) return;
+    const T = templates[t];
     let next = 1;
-    const folds = [];
-    const shows = [];
+    foldCount = 0;
+    showCount = 0;
     for (let node = 0; node < T.size; node += 1) {
       if (T.kind[node] === DECISION) {
         for (let a = 0; a < T.childCount[node]; a += 1) { slot[T.kids[T.childStart[node] + a]] = next; next += 1; }
-      } else if (T.kind[node] === FOLD) folds.push(node);
-      else shows.push(node);
+      } else if (T.kind[node] === FOLD) { folds[foldCount] = node; foldCount += 1; } else { shows[showCount] = node; showCount += 1; }
     }
-    if (T.size > largest) largest = T.size;
-    return { slot, folds: Int32Array.from(folds), shows: Int32Array.from(shows), fold: choice[t].fold, showdown: choice[t].showdown };
-  });
+    placed = t;
+  }
   // Arenas with stride maxN: slot `largest` of reach is all zeros (spare lanes), of values a sink.
   const blockOn = largest > 0;
   const reachArena = new Float64Array(blockOn ? (largest + 1) * maxN : 0);
@@ -428,19 +616,19 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     reachViews.push(reachArena.subarray(s * maxN, (s + 1) * maxN));
     valViews.push(valArena.subarray(s * maxN, (s + 1) * maxN));
   }
-  const rp = new Int32Array(largest); // where each node's opponent reach is: the root's stays at 0
+  const rp = new Int32Array(largest); // the slot of each node's opponent reach: the root's stays at 0
   let maxActions = 1;
   for (const T of templates) for (let node = 0; node < T.size; node += 1) if (T.childCount[node] > maxActions) maxActions = T.childCount[node];
-  const blockSigma = new Float64Array(blockOn ? maxActions * maxN : 0);
+  // A strategy between two loops of one decision: more than three actions, or the average strategy.
+  const sigma = new Float64Array(maxActions * maxN);
   const laneR = new Float64Array(blockOn ? LANES * maxN : 0);
   const laneF = new Float64Array(blockOn ? LANES * maxN : 0);
   const laneCs = new Float64Array(blockOn ? LANES * 52 : 0);
   const laneReach = new Int32Array(LANES);
   const laneOut = new Int32Array(LANES);
   const laneAmount = new Float64Array(LANES);
-  const scratchBytes = 8 * (reachArena.length + valArena.length + blockSigma.length + laneR.length + laneF.length + laneCs.length);
 
-  // ------------------------------------------------------------ lane kernels (8 lanes, unrolled by hand)
+  // ------------------------------------------------------------ lane kernels (LANES lanes, unrolled by hand)
   // Lane k is foldValue() / showdownValue() of the k-th terminal of a group, term by term in the same order. A zero
   // reach is added where cfr.js skips it: every reach is >= +0 and every sum starts at +0, so adding +0 changes no
   // bit. Spare lanes read the all-zero reach slot and write the sink slot.
@@ -458,71 +646,43 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const r1 = laneReach[1];
     const r2 = laneReach[2];
     const r3 = laneReach[3];
-    const r4 = laneReach[4];
-    const r5 = laneReach[5];
-    const r6 = laneReach[6];
-    const r7 = laneReach[7];
-    for (let j = 0, b = 0; j < m; j += 1, b += 8) {
+    for (let j = 0, b = 0; j < m; j += 1, b += 4) {
       laneR[b] = reachArena[r0 + j];
       laneR[b + 1] = reachArena[r1 + j];
       laneR[b + 2] = reachArena[r2 + j];
       laneR[b + 3] = reachArena[r3 + j];
-      laneR[b + 4] = reachArena[r4 + j];
-      laneR[b + 5] = reachArena[r5 + j];
-      laneR[b + 6] = reachArena[r6 + j];
-      laneR[b + 7] = reachArena[r7 + j];
     }
     laneCs.fill(0);
     let t0 = 0;
     let t1 = 0;
     let t2 = 0;
     let t3 = 0;
-    let t4 = 0;
-    let t5 = 0;
-    let t6 = 0;
-    let t7 = 0;
-    for (let j = 0, q = 0; j < m; j += 1, q += 8) {
-      const a = oc1[j] * 8;
-      const b = oc2[j] * 8;
+    for (let j = 0, q = 0; j < m; j += 1, q += 4) {
+      const a = oc1[j] * 4;
+      const b = oc2[j] * 4;
       let x;
       x = laneR[q]; t0 += x; laneCs[a] += x; laneCs[b] += x;
       x = laneR[q + 1]; t1 += x; laneCs[a + 1] += x; laneCs[b + 1] += x;
       x = laneR[q + 2]; t2 += x; laneCs[a + 2] += x; laneCs[b + 2] += x;
       x = laneR[q + 3]; t3 += x; laneCs[a + 3] += x; laneCs[b + 3] += x;
-      x = laneR[q + 4]; t4 += x; laneCs[a + 4] += x; laneCs[b + 4] += x;
-      x = laneR[q + 5]; t5 += x; laneCs[a + 5] += x; laneCs[b + 5] += x;
-      x = laneR[q + 6]; t6 += x; laneCs[a + 6] += x; laneCs[b + 6] += x;
-      x = laneR[q + 7]; t7 += x; laneCs[a + 7] += x; laneCs[b + 7] += x;
     }
     const A0 = laneAmount[0];
     const A1 = laneAmount[1];
     const A2 = laneAmount[2];
     const A3 = laneAmount[3];
-    const A4 = laneAmount[4];
-    const A5 = laneAmount[5];
-    const A6 = laneAmount[6];
-    const A7 = laneAmount[7];
     const o0 = laneOut[0];
     const o1 = laneOut[1];
     const o2 = laneOut[2];
     const o3 = laneOut[3];
-    const o4 = laneOut[4];
-    const o5 = laneOut[5];
-    const o6 = laneOut[6];
-    const o7 = laneOut[7];
     for (let i = 0; i < n; i += 1) {
-      const a = mc1[i] * 8;
-      const b = mc2[i] * 8;
+      const a = mc1[i] * 4;
+      const b = mc2[i] * 4;
       const t = twin[i];
-      const w = t * 8;
+      const w = t * 4;
       valArena[o0 + i] = (t0 - laneCs[a] - laneCs[b] + (t >= 0 ? laneR[w] : 0)) * A0;
       valArena[o1 + i] = (t1 - laneCs[a + 1] - laneCs[b + 1] + (t >= 0 ? laneR[w + 1] : 0)) * A1;
       valArena[o2 + i] = (t2 - laneCs[a + 2] - laneCs[b + 2] + (t >= 0 ? laneR[w + 2] : 0)) * A2;
       valArena[o3 + i] = (t3 - laneCs[a + 3] - laneCs[b + 3] + (t >= 0 ? laneR[w + 3] : 0)) * A3;
-      valArena[o4 + i] = (t4 - laneCs[a + 4] - laneCs[b + 4] + (t >= 0 ? laneR[w + 4] : 0)) * A4;
-      valArena[o5 + i] = (t5 - laneCs[a + 5] - laneCs[b + 5] + (t >= 0 ? laneR[w + 5] : 0)) * A5;
-      valArena[o6 + i] = (t6 - laneCs[a + 6] - laneCs[b + 6] + (t >= 0 ? laneR[w + 6] : 0)) * A6;
-      valArena[o7 + i] = (t7 - laneCs[a + 7] - laneCs[b + 7] + (t >= 0 ? laneR[w + 7] : 0)) * A7;
     }
   }
 
@@ -531,144 +691,108 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const n = size[pl];
     const m = size[1 - pl];
     const oM = table.order[pl];
-    const sM = table.strength[pl];
+    const below = table.below[pl];
+    const above = table.above[pl];
+    const first = table.first[pl];
     const c1M = table.c1[pl];
     const c2M = table.c2[pl];
     const oO = table.order[1 - pl];
-    const sO = table.strength[1 - pl];
     const c1O = table.c1[1 - pl];
     const c2O = table.c2[1 - pl];
     const r0 = laneReach[0];
     const r1 = laneReach[1];
     const r2 = laneReach[2];
     const r3 = laneReach[3];
-    const r4 = laneReach[4];
-    const r5 = laneReach[5];
-    const r6 = laneReach[6];
-    const r7 = laneReach[7];
-    for (let j = 0, b = 0; j < m; j += 1, b += 8) {
+    for (let j = first, b = first * 4; j < m; j += 1, b += 4) {
       const o = oO[j];
       laneR[b] = reachArena[r0 + o];
       laneR[b + 1] = reachArena[r1 + o];
       laneR[b + 2] = reachArena[r2 + o];
       laneR[b + 3] = reachArena[r3 + o];
-      laneR[b + 4] = reachArena[r4 + o];
-      laneR[b + 5] = reachArena[r5 + o];
-      laneR[b + 6] = reachArena[r6 + o];
-      laneR[b + 7] = reachArena[r7 + o];
     }
     const A0 = laneAmount[0];
     const A1 = laneAmount[1];
     const A2 = laneAmount[2];
     const A3 = laneAmount[3];
-    const A4 = laneAmount[4];
-    const A5 = laneAmount[5];
-    const A6 = laneAmount[6];
-    const A7 = laneAmount[7];
     const o0 = laneOut[0];
     const o1 = laneOut[1];
     const o2 = laneOut[2];
     const o3 = laneOut[3];
-    const o4 = laneOut[4];
-    const o5 = laneOut[5];
-    const o6 = laneOut[6];
-    const o7 = laneOut[7];
     laneCs.fill(0);
     let s0 = 0;
     let s1 = 0;
     let s2 = 0;
     let s3 = 0;
-    let s4 = 0;
-    let s5 = 0;
-    let s6 = 0;
-    let s7 = 0;
-    let j = 0;
+    let j = first;
     for (let k = 0; k < n; k += 1) {
-      const s = sM[k];
-      while (j < m && sO[j] < s) {
-        const q = j * 8;
-        const a = c1O[j] * 8;
-        const b = c2O[j] * 8;
+      for (const end = below[k]; j < end; j += 1) {
+        const q = j * 4;
+        const a = c1O[j] * 4;
+        const b = c2O[j] * 4;
         let x;
         x = laneR[q]; s0 += x; laneCs[a] += x; laneCs[b] += x;
         x = laneR[q + 1]; s1 += x; laneCs[a + 1] += x; laneCs[b + 1] += x;
         x = laneR[q + 2]; s2 += x; laneCs[a + 2] += x; laneCs[b + 2] += x;
         x = laneR[q + 3]; s3 += x; laneCs[a + 3] += x; laneCs[b + 3] += x;
-        x = laneR[q + 4]; s4 += x; laneCs[a + 4] += x; laneCs[b + 4] += x;
-        x = laneR[q + 5]; s5 += x; laneCs[a + 5] += x; laneCs[b + 5] += x;
-        x = laneR[q + 6]; s6 += x; laneCs[a + 6] += x; laneCs[b + 6] += x;
-        x = laneR[q + 7]; s7 += x; laneCs[a + 7] += x; laneCs[b + 7] += x;
-        j += 1;
       }
-      const a = c1M[k] * 8;
-      const b = c2M[k] * 8;
-      const f = k * 8;
+      const a = c1M[k] * 4;
+      const b = c2M[k] * 4;
+      const f = k * 4;
       laneF[f] = A0 * (s0 - laneCs[a] - laneCs[b]);
       laneF[f + 1] = A1 * (s1 - laneCs[a + 1] - laneCs[b + 1]);
       laneF[f + 2] = A2 * (s2 - laneCs[a + 2] - laneCs[b + 2]);
       laneF[f + 3] = A3 * (s3 - laneCs[a + 3] - laneCs[b + 3]);
-      laneF[f + 4] = A4 * (s4 - laneCs[a + 4] - laneCs[b + 4]);
-      laneF[f + 5] = A5 * (s5 - laneCs[a + 5] - laneCs[b + 5]);
-      laneF[f + 6] = A6 * (s6 - laneCs[a + 6] - laneCs[b + 6]);
-      laneF[f + 7] = A7 * (s7 - laneCs[a + 7] - laneCs[b + 7]);
     }
     laneCs.fill(0);
     s0 = 0;
     s1 = 0;
     s2 = 0;
     s3 = 0;
-    s4 = 0;
-    s5 = 0;
-    s6 = 0;
-    s7 = 0;
     j = m - 1;
     for (let k = n - 1; k >= 0; k -= 1) {
-      const s = sM[k];
-      while (j >= 0 && sO[j] > s) {
-        const q = j * 8;
-        const a = c1O[j] * 8;
-        const b = c2O[j] * 8;
+      for (const end = above[k]; j >= end; j -= 1) {
+        const q = j * 4;
+        const a = c1O[j] * 4;
+        const b = c2O[j] * 4;
         let x;
         x = laneR[q]; s0 += x; laneCs[a] += x; laneCs[b] += x;
         x = laneR[q + 1]; s1 += x; laneCs[a + 1] += x; laneCs[b + 1] += x;
         x = laneR[q + 2]; s2 += x; laneCs[a + 2] += x; laneCs[b + 2] += x;
         x = laneR[q + 3]; s3 += x; laneCs[a + 3] += x; laneCs[b + 3] += x;
-        x = laneR[q + 4]; s4 += x; laneCs[a + 4] += x; laneCs[b + 4] += x;
-        x = laneR[q + 5]; s5 += x; laneCs[a + 5] += x; laneCs[b + 5] += x;
-        x = laneR[q + 6]; s6 += x; laneCs[a + 6] += x; laneCs[b + 6] += x;
-        x = laneR[q + 7]; s7 += x; laneCs[a + 7] += x; laneCs[b + 7] += x;
-        j -= 1;
       }
       const i = oM[k];
-      const a = c1M[k] * 8;
-      const b = c2M[k] * 8;
-      const f = k * 8;
+      const a = c1M[k] * 4;
+      const b = c2M[k] * 4;
+      const f = k * 4;
       valArena[o0 + i] = laneF[f] - A0 * (s0 - laneCs[a] - laneCs[b]);
       valArena[o1 + i] = laneF[f + 1] - A1 * (s1 - laneCs[a + 1] - laneCs[b + 1]);
       valArena[o2 + i] = laneF[f + 2] - A2 * (s2 - laneCs[a + 2] - laneCs[b + 2]);
       valArena[o3 + i] = laneF[f + 3] - A3 * (s3 - laneCs[a + 3] - laneCs[b + 3]);
-      valArena[o4 + i] = laneF[f + 4] - A4 * (s4 - laneCs[a + 4] - laneCs[b + 4]);
-      valArena[o5 + i] = laneF[f + 5] - A5 * (s5 - laneCs[a + 5] - laneCs[b + 5]);
-      valArena[o6 + i] = laneF[f + 6] - A6 * (s6 - laneCs[a + 6] - laneCs[b + 6]);
-      valArena[o7 + i] = laneF[f + 7] - A7 * (s7 - laneCs[a + 7] - laneCs[b + 7]);
     }
   }
-  // The terminals of one kind of a block, a group of lanes at a time; folds that are not batched are swept node by node
-  // into the same slots.
-  function terminals(t, block, pl, list, isFold, table) {
+
+  // The terminals of one kind of a block, a group of lanes at a time, or one by one into the same slots: folds, and what
+  // is left for a last group that would leave too many lanes empty. Forced lanes take every terminal.
+  function terminals(t, pl, list, count, isFold, table) {
     const zero = largest * maxN;
     const u = U[t];
-    if (isFold && !block.fold) {
-      for (let x = 0; x < list.length; x += 1) foldValue(t, list[x], pl, reachViews[rp[list[x]] / maxN], valViews[block.slot[list[x]]]);
-      return;
-    }
-    for (let start = 0; start < list.length; start += LANES) {
+    const least = blocks[t].fold ? 1 : isFold ? Infinity : LANE_THRESHOLDS.showdown;
+    for (let start = 0; start < count; start += LANES) {
+      if (count - start < least) {
+        for (let x = start; x < count; x += 1) {
+          const node = list[x];
+          const reach = reachViews[rp[node]];
+          const values = valViews[slot[node]];
+          if (isFold) foldValue(t, node, pl, reach, values); else showdownValue(t, node, pl, reach, values, table);
+        }
+        return;
+      }
       for (let k = 0; k < LANES; k += 1) {
         const at = start + k;
-        if (at < list.length) {
+        if (at < count) {
           const node = list[at];
-          laneReach[k] = rp[node];
-          laneOut[k] = block.slot[node] * maxN;
+          laneReach[k] = rp[node] * maxN;
+          laneOut[k] = slot[node] * maxN;
           laneAmount[k] = u[6 * node + 3 * pl];
         } else { laneReach[k] = zero; laneOut[k] = zero; laneAmount[k] = 0; }
       }
@@ -679,14 +803,12 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   function walkBlock(t, R, S, off, ord, pl, opp, out, mode) {
     const T = templates[t];
     const L = Ls[t];
-    const block = blocks[t];
-    const { slot } = block;
+    place(t);
     const kids = T.kids;
     const n = size[pl];
     const m = size[1 - pl];
     const count = T.size;
     for (let j = 0; j < m; j += 1) reachArena[j] = opp[j];
-    const sigma = blockSigma;
     for (let li = 0; li < count; li += 1) {
       if (T.kind[li] !== DECISION) continue;
       const first = T.childStart[li];
@@ -697,65 +819,26 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       let sum = S;
       let base = off + L.cellOffset[li];
       if (binding) { const k = ord + T.decisionIndex[li]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
-      if (mode === 0) matchRegrets(regret, base, actions, m, sigma); else averageStrategy(regret, sum, base, actions, m, sigma);
-      for (let a = 0; a < actions; a += 1) {
-        const at = slot[kids[first + a]] * maxN;
-        for (let j = 0; j < m; j += 1) reachArena[at + j] = reachArena[here + j] * sigma[a * m + j];
-        rp[kids[first + a]] = at;
-      }
-      if (mode === 0) {
-        for (let a = 0; a < actions; a += 1) {
-          for (let j = 0; j < m; j += 1) {
-            const at = a * m + j;
-            sum[base + at] = sum[base + at] * sumDiscount + reachArena[here + j] * sigma[at];
-          }
-        }
-      }
+      const at = slot[kids[first]];
+      split(regret, sum, base, actions, m, reachViews[here], reachViews, at, mode);
+      for (let a = 0; a < actions; a += 1) rp[kids[first + a]] = at + a;
     }
-    terminals(t, block, pl, block.folds, true, null);
-    terminals(t, block, pl, block.shows, false, tableFor(dealt));
+    terminals(t, pl, folds, foldCount, true, null);
+    terminals(t, pl, shows, showCount, false, tableFor(dealt));
     for (let li = count - 1; li >= 0; li -= 1) {
       if (T.kind[li] !== DECISION) continue;
-      const first = T.childStart[li];
       const actions = T.childCount[li];
-      const dst = li === 0 ? out : valArena;
-      const o = slot[li] * maxN; // 0 for the root
-      const v0 = slot[kids[first]] * maxN;
-      if (T.player[li] !== pl) {
-        for (let i = 0; i < n; i += 1) {
-          let x = 0;
-          for (let a = 0; a < actions; a += 1) x += valArena[v0 + a * maxN + i];
-          dst[o + i] = x;
-        }
-        continue;
-      }
-      if (mode === 1) {
-        for (let i = 0; i < n; i += 1) {
-          let best = -Infinity;
-          for (let a = 0; a < actions; a += 1) { const v = valArena[v0 + a * maxN + i]; if (v > best) best = v; }
-          dst[o + i] = best;
-        }
-        continue;
-      }
+      const at = slot[kids[T.childStart[li]]];
+      const to = li === 0 ? out : valViews[slot[li]];
+      if (T.player[li] !== pl) { add(actions, n, valViews, at, to); continue; }
+      if (mode === 1) { best(actions, n, valViews, at, to); continue; }
       let regret = R;
       let sum = S;
       let base = off + L.cellOffset[li];
       if (binding) { const k = ord + T.decisionIndex[li]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
-      if (mode === 0) matchRegrets(regret, base, actions, n, sigma); else averageStrategy(regret, sum, base, actions, n, sigma);
-      for (let i = 0; i < n; i += 1) {
-        let value = 0;
-        for (let a = 0; a < actions; a += 1) value += sigma[a * n + i] * valArena[v0 + a * maxN + i];
-        dst[o + i] = value;
-      }
-      if (mode === 0) {
-        for (let a = 0; a < actions; a += 1) {
-          for (let i = 0; i < n; i += 1) {
-            const at = a * n + i;
-            const before = regret[base + at];
-            regret[base + at] = before * (before > 0 ? positiveDiscount : NEGATIVE_DISCOUNT) + valArena[v0 + a * maxN + i] - dst[o + i];
-          }
-        }
-      }
+      if (mode === 0) { learn(regret, base, actions, n, valViews, at, to); continue; }
+      averageStrategy(regret, sum, base, actions, n, sigma);
+      weigh(actions, n, valViews, at, to);
     }
   }
 
@@ -814,57 +897,19 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     let base = off + Ls[t].cellOffset[node];
     if (binding) { const k = ord + T.decisionIndex[node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
     if (T.player[node] === pl) {
-      const values = sized(valuesPool, depth, actions * n);
-      const sigma = sized(sigmaPool, depth, actions * n);
-      if (mode === 0) matchRegrets(regret, base, actions, n, sigma); else if (mode === 2) averageStrategy(regret, sum, base, actions, n, sigma);
-      const child = scratch(depth, 0);
-      for (let a = 0; a < actions; a += 1) {
-        walk(t, T.kids[first + a], R, S, off, ord, pl, opp, child, depth + 1, mode);
-        for (let i = 0; i < n; i += 1) values[a * n + i] = child[i];
-      }
-      if (mode === 1) {
-        for (let i = 0; i < n; i += 1) {
-          let best = -Infinity;
-          for (let a = 0; a < actions; a += 1) { const v = values[a * n + i]; if (v > best) best = v; }
-          out[i] = best;
-        }
-        return;
-      }
-      for (let i = 0; i < n; i += 1) {
-        let value = 0;
-        for (let a = 0; a < actions; a += 1) value += sigma[a * n + i] * values[a * n + i];
-        out[i] = value;
-      }
-      if (mode === 0) {
-        for (let a = 0; a < actions; a += 1) {
-          for (let i = 0; i < n; i += 1) {
-            const at = a * n + i;
-            const before = regret[base + at];
-            regret[base + at] = before * (before > 0 ? positiveDiscount : NEGATIVE_DISCOUNT) + values[at] - out[i];
-          }
-        }
-      }
+      const values = levelOf(depth, actions);
+      for (let a = 0; a < actions; a += 1) walk(t, T.kids[first + a], R, S, off, ord, pl, opp, values[a], depth + 1, mode);
+      if (mode === 0) { learn(regret, base, actions, n, values, 0, out); return; }
+      if (mode === 1) { best(actions, n, values, 0, out); return; }
+      averageStrategy(regret, sum, base, actions, n, sigma);
+      weigh(actions, n, values, 0, out);
       return;
     }
-    // The opponent acts: its strategy splits its reach between the children.
-    const sigma = sized(sigmaPool, depth, actions * m);
-    if (mode === 0) matchRegrets(regret, base, actions, m, sigma); else averageStrategy(regret, sum, base, actions, m, sigma);
-    const reach = scratch(depth, 1);
-    const child = scratch(depth, 0);
-    out.fill(0, 0, n);
-    for (let a = 0; a < actions; a += 1) {
-      for (let j = 0; j < m; j += 1) reach[j] = opp[j] * sigma[a * m + j];
-      walk(t, T.kids[first + a], R, S, off, ord, pl, reach, child, depth + 1, mode);
-      for (let i = 0; i < n; i += 1) out[i] += child[i];
-    }
-    if (mode === 0) {
-      for (let a = 0; a < actions; a += 1) {
-        for (let j = 0; j < m; j += 1) {
-          const at = a * m + j;
-          sum[base + at] = sum[base + at] * sumDiscount + opp[j] * sigma[at];
-        }
-      }
-    }
+    // The opponent acts: the children's reaches, then their values.
+    const level = levelOf(depth, 2 * actions);
+    split(regret, sum, base, actions, m, opp, level, 0, mode);
+    for (let a = 0; a < actions; a += 1) walk(t, T.kids[first + a], R, S, off, ord, pl, level[a], level[actions + a], depth + 1, mode);
+    add(actions, n, level, actions, out);
   }
 
   // The upper part's top-down pass: the opponent's reach at every exit, nothing updated, no value computed.
@@ -889,19 +934,21 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     let sum = S;
     let base = Ls[rootTemplate].cellOffset[node];
     if (binding) { const k = T.decisionIndex[node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
-    const sigma = sized(sigmaPool, depth, actions * m);
     if (mode === 0) matchRegrets(regret, base, actions, m, sigma); else averageStrategy(regret, sum, base, actions, m, sigma);
-    const reach = scratch(depth, 1);
-    for (let a = 0; a < actions; a += 1) {
-      for (let j = 0; j < m; j += 1) reach[j] = opp[j] * sigma[a * m + j];
-      collect(T.kids[first + a], R, S, pl, reach, depth + 1, mode);
-    }
+    const reaches = levelOf(depth, actions);
+    for (let a = 0; a < actions; a += 1) { const reach = reaches[a]; for (let j = 0, x = a * m; j < m; j += 1, x += 1) reach[j] = opp[j] * sigma[x]; }
+    for (let a = 0; a < actions; a += 1) collect(T.kids[first + a], R, S, pl, reaches[a], depth + 1, mode);
   }
 
   const rootReach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
   const rootOut = [new Float64Array(size[0]), new Float64Array(size[1])];
   const upperR = external ? (binding ? null : regretPages[0]) : null;
   const upperS = external ? (binding ? null : sumPages[0]) : null;
+  // The scratch arrays made so far: all there is but the pages and the spot this part made for itself. The vectors of the
+  // levels come on top, as a traversal reaches them: estimateKernelBytes (kernel-split.js) counts both.
+  const scratchBytes = [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, slot, folds, shows,
+    laneR, laneF, laneCs, laneReach, laneOut, laneAmount, ...rootReach, ...rootOut]
+    .reduce((total, { byteLength }) => total + byteLength, 0);
   const checkMode = (mode) => { if (mode !== 0 && mode !== 1 && mode !== 2) throw coded('SOLVER_INTERNAL', 'traversal mode'); };
 
   return {
