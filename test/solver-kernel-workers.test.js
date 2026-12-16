@@ -914,7 +914,7 @@ test('a spot is taken when a solve is asked for: what is written into it while t
 test('options that are none are refused before any worker starts', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const fakes = fakeWorkers();
-  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 4 }, { lanes: '8' }, { lanes: '0' }, { lanes: false }, { lanes: '' }, { lanes: [LANES] }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
+  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 8 }, { lanes: '4' }, { lanes: '0' }, { lanes: false }, { lanes: '' }, { lanes: [LANES] }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
     await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
   }
   // A pot and a stack that are numbers, whose sum is none a utility can be bounded by.

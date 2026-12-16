@@ -19,7 +19,7 @@ const digits70 = `${'0'.repeat(70)}1`;
 const codeOf = (run) => { try { run(); } catch (error) { return error.code; } return null; };
 
 /**
- * Runs cfr.js and the kernel side by side: lanes chosen per block (null), off (0), forced (8), and shared storage
+ * Runs cfr.js and the kernel side by side: lanes chosen per block (null), off (0), forced (LANES), and shared storage
  * (the kernel writing into a second cfr.js solver's arrays, that solver then queried). At every checkpoint every
  * regret and strategy-sum cell, and the exploitability, must be the same bits; the shared view's queries too.
  */
@@ -80,7 +80,7 @@ for (const street of ['river', 'turn']) {
   }
 }
 
-test('lanes forced on blocks whose terminals do not fill the last group of eight', () => {
+test('lanes forced on blocks whose terminals do not fill the last group', () => {
   const description = presetSpec('river', 'standard');
   const kernelSpot = prepareKernelSpot(description);
   const counts = kernelSpot.templateSet.templates.map((T) => {
@@ -146,6 +146,37 @@ test('blocks with more nodes than hands are solved the same in the lanes and out
     assert.deepEqual(kernelSpot.hands.map(({ c1 }) => c1.length), [3, 3]);
   }
   assert.ok(sizes[0] > 3 && sizes.every((size, k) => k === 0 || size > sizes[k - 1]), `nodes ${sizes}`);
+});
+
+// River blocks after a check, by how many showdowns they have: every number from two to eight.
+const SHOWDOWNS = new Map([[2, [1, 0, 50]], [3, [2, 0, 50]], [4, [3, 0, 50]], [5, [1, 2, 50]], [6, [2, 1, 30]], [7, [2, 2, 30]], [8, [3, 1, 50]]]
+  .map(([count, [bets, maxRaises, stack]]) => {
+    const description = spec({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack,
+      ranges: [{ KK: 1, QQ: 0.5, '87s': 1 }, { AA: 1, QQ: 1, JTs: 0.5, '65s': 1 }],
+      tree: { bet: [[0.5], [0.5, 1], [0.33, 0.75, 1.5]][bets - 1], raise: maxRaises ? [0.6] : [], maxRaises } });
+    const kernelSpot = prepareKernelSpot(description, { rootState: { player: 1, checked: true } });
+    const [{ kind }] = kernelSpot.templateSet.templates;
+    assert.equal(kind.filter((k) => k === NODE.SHOWDOWN).length, count);
+    return [count, kernelSpot];
+  }));
+
+test('however many showdowns the last group is left with, a block is solved the same in the lanes and out of them', () => {
+  for (const [count, kernelSpot] of SHOWDOWNS) {
+    const tree = expandTemplates(kernelSpot.templateSet);
+    const reference = createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+    const nodes = bindTree(kernelSpot, tree);
+    const runs = [null, 0, LANES].map((lanes) => [lanes, createLocalSolver({ spot: kernelSpot, lanes })]);
+    for (let it = 0; it < 5; it += 1) {
+      reference.iterate();
+      const want = referenceBytes(nodes);
+      for (const [lanes, { solver, pages }] of runs) {
+        solver.iterate();
+        const got = kernelBytes(pages());
+        assert.ok(got.regrets.equals(want.regrets) && got.sums.equals(want.sums), `${count} showdowns, lanes ${lanes} after ${it + 1}`);
+        assert.ok(Object.is(solver.exploitability(), reference.exploitability()), `${count} showdowns, lanes ${lanes}: exploitability`);
+      }
+    }
+  }
 });
 
 test('a first decision with more actions than any other is solved the same in the lanes and out of them', () => {
@@ -1605,7 +1636,7 @@ test('a part refuses a spot whose hands are malformed, a role that is none, a ut
   refused({ role: undefined }, 'SOLVER_INTERNAL');
   refused({ utility: { ...utility, tables: [] } }, 'SOLVER_INTERNAL');
   refused({ utility: { ...utility, tables: [...utility.tables, utility.tables[0]] } }, 'SOLVER_INTERNAL');
-  for (const lanes of [4, '8', [LANES], true, '0', false, '', [0]]) refused({ lanes }, 'SOLVER_SPEC_INVALID');
+  for (const lanes of [8, '4', [LANES], true, '0', false, '', [0]]) refused({ lanes }, 'SOLVER_SPEC_INVALID');
   assert.equal(codeOf(() => laneChoice(kernelSpot.templateSet.templates, undefined, false)), 'SOLVER_SPEC_INVALID');
   for (const role of [['upper'], ['shard'], new String('upper')]) refused({ role }, 'SOLVER_INTERNAL');
   refused({ utility: generalUtility(kernelSpot, utilityTable(kernelSpot, CHIP)), lanes: LANES }, 'SOLVER_SPEC_INVALID');
@@ -1729,8 +1760,8 @@ test('a runout carries the all-in both players called, on the street it runs out
   assert.deepEqual(lists[at].map(({ type, commit }) => `${type} ${commit.join('/')} ${runout.amount[lists[at][0].node]}`), ['showdown 6/6 11']);
 });
 
-test('automatic lanes: showdowns are batched in a block with five or more of them, folds never', () => {
-  assert.deepEqual(LANE_THRESHOLDS, { showdown: 5 });
+test('automatic lanes: showdowns are batched in a block with three or more of them, folds never', () => {
+  assert.deepEqual([LANES, LANE_THRESHOLDS], [4, { showdown: 3 }]);
   // Templates as laneChoice reads them: a river block (no exit) of one decision and the given terminals.
   const block = (folds, showdowns) => {
     const kind = new Uint8Array(1 + folds + showdowns);
@@ -1738,20 +1769,21 @@ test('automatic lanes: showdowns are batched in a block with five or more of the
     kind.fill(NODE.SHOWDOWN, 1 + folds);
     return { exits: 0, decisions: 1, size: kind.length, kind };
   };
-  const templates = [block(0, 5), block(0, 4), block(400, 0), block(400, 4), block(3, 6)];
+  const templates = [block(0, 3), block(0, 2), block(400, 0), block(400, 2), block(3, 6)];
   assert.deepEqual(laneChoice(templates, null, false), [{ fold: false, showdown: true }, null, null, null, { fold: false, showdown: true }]);
   assert.deepEqual(laneChoice(templates, LANES, false), templates.map(() => ({ fold: true, showdown: true })));
   assert.deepEqual(laneChoice(templates, 0, false), templates.map(() => null));
-  // The river light preset's block has exactly five showdowns (and four folds): chosen automatically, showdowns only.
+  // The river light preset's block has five showdowns (and four folds): chosen automatically, showdowns only.
   const local = createLocalSolver({ spot: prepareKernelSpot(presetSpec('river', 'light')) });
   assert.deepEqual(local.lanes, { forced: null, blocks: 1, fold: 0, showdown: 1 });
 });
 
 test('the lanes chosen are the lanes used: terminals swept in groups where they are batched, one by one where not', () => {
-  const kernelSpot = prepareKernelSpot(presetSpec('river', 'light'));
-  const [T] = kernelSpot.templateSet.templates;
-  const chips = chipUtility(kernelSpot);
-  for (const [lanes, fold, showdown] of [[0, false, false], [null, false, true], [LANES, true, true]]) {
+  // Showdowns swept one by one when lanes are chosen per block: what is left for a last group of fewer than three.
+  const alone = new Map([[2, 2], [3, 0], [4, 0], [5, 1], [6, 2], [7, 0], [8, 0]]);
+  for (const [count, kernelSpot] of SHOWDOWNS) for (const [lanes, fold, single] of [[0, false, count], [null, false, alone.get(count)], [LANES, true, 0]]) {
+    const [T] = kernelSpot.templateSet.templates;
+    const chips = chipUtility(kernelSpot);
     // What a traversal does in turn: a utility value it reads, by index; a card sum it starts (a fill), as null.
     const reads = [];
     const watched = (array, note) => new Proxy(array, { get(target, key) {
@@ -1773,10 +1805,10 @@ test('the lanes chosen are the lanes used: terminals swept in groups where they 
       if (!run.includes(node)) run.push(node);
       most = Math.max(most, run.length);
     }
-    assert.equal(most > 1, fold, `lanes ${lanes}: ${most} folds together`);
+    if (T.kind.filter((k) => k === NODE.FOLD).length > 1) assert.equal(most > 1, fold, `lanes ${lanes}: ${most} folds together`);
     // A showdown alone reads what a loss and a tie are worth; a group needs what a win is worth only.
     const losses = reads.filter((index) => index !== null && T.kind[Math.floor(index / 6)] === NODE.SHOWDOWN && index % 3 !== 0);
-    assert.equal(losses.length === 0, showdown, `lanes ${lanes}: showdowns`);
+    assert.equal(new Set(losses.map((index) => Math.floor(index / 6))).size, single, `${count} showdowns, lanes ${lanes}: swept one by one`);
   }
 });
 

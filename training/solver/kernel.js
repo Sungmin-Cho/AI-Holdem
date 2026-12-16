@@ -24,16 +24,20 @@ const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 const ALPHA = 1.5;
 const GAMMA = 2;
 const NEGATIVE_DISCOUNT = 0.5;
-// Terminal batching: a block's showdowns are swept LANES at a time when it has at least this many of them (fewer leave
-// lanes empty, and an empty lane costs as much as a full one); its folds only when lanes are forced.
-// Measured (Node 26, shared lock, a new process per configuration, median of 3 interleaved rounds, ms per iteration):
-//   - Batched folds never paid: flop light 40BB with folds only 8,264 against 7,866 unbatched; turn standard late
-//     iterations 188.0 with folds from 8 against 183.2 without. A fold sweep is one pass already.
-//   - Batched showdowns from 5 paid everywhere they were chosen: flop light 40BB 6,890 against 7,866, 100BB 8,559
-//     against 9,937, turn standard 184 against 227. From 3 they lost on flop minimal 100BB (1,922 against 1,711),
-//     whose river blocks have 3 or 4 showdowns; from 5 that spot batches none.
-export const LANES = 8;
-export const LANE_THRESHOLDS = Object.freeze({ showdown: 5 });
+// Terminal batching: a block's showdowns are swept LANES at a time when it has at least LANE_THRESHOLDS.showdown of them.
+// A last group of fewer is swept one by one, since an empty lane costs as much as a full one. Folds are batched only when
+// lanes are forced.
+// Measured (shared lock, a new process per configuration, one worker, ms per iteration; turn: median of 3 interleaved
+// rounds, flop: one round), showdowns one by one / in eights (blocks of 5 or more) / in fours:
+//     turn standard, Node 22 (V8 12.4)       152 / 164 / 157
+//     turn standard, Node 26 (V8 14.6)       147 / 110 / 113
+//     flop light 40BB, Node 26             4,788 / 3,845 / 3,865
+//     flop minimal 20BB, Node 26           1,463 / 1,366 / 1,217
+//     flop minimal 100BB, Node 26          1,028 / 1,021 / 908
+//   Fours are never the slowest and close to the best in both versions, with half the code of eights. A fold sweep is one
+//   pass already: batched folds did not pay when they were measured in eights (flop light 40BB 8,264 against 7,866).
+export const LANES = 4;
+export const LANE_THRESHOLDS = Object.freeze({ showdown: 3 });
 // Bytes of one runout's strength table per hand: the order (Int32), the two bounds of its sweeps in that order (Uint16
 // each: a range has 1,326 hands at most) and its two cards in that order (Uint8 each).
 export const TABLE_BYTES_PER_HAND = 10;
@@ -618,7 +622,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   // The arenas of the three-pass walk; what every part has besides is in estimateKernelBytes (kernel-split.js).
   const scratchBytes = 8 * (reachArena.length + valArena.length + laneR.length + laneF.length + laneCs.length);
 
-  // ------------------------------------------------------------ lane kernels (8 lanes, unrolled by hand)
+  // ------------------------------------------------------------ lane kernels (LANES lanes, unrolled by hand)
   // Lane k is foldValue() / showdownValue() of the k-th terminal of a group, term by term in the same order. A zero
   // reach is added where cfr.js skips it: every reach is >= +0 and every sum starts at +0, so adding +0 changes no
   // bit. Spare lanes read the all-zero reach slot and write the sink slot.
@@ -636,71 +640,43 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const r1 = laneReach[1];
     const r2 = laneReach[2];
     const r3 = laneReach[3];
-    const r4 = laneReach[4];
-    const r5 = laneReach[5];
-    const r6 = laneReach[6];
-    const r7 = laneReach[7];
-    for (let j = 0, b = 0; j < m; j += 1, b += 8) {
+    for (let j = 0, b = 0; j < m; j += 1, b += 4) {
       laneR[b] = reachArena[r0 + j];
       laneR[b + 1] = reachArena[r1 + j];
       laneR[b + 2] = reachArena[r2 + j];
       laneR[b + 3] = reachArena[r3 + j];
-      laneR[b + 4] = reachArena[r4 + j];
-      laneR[b + 5] = reachArena[r5 + j];
-      laneR[b + 6] = reachArena[r6 + j];
-      laneR[b + 7] = reachArena[r7 + j];
     }
     laneCs.fill(0);
     let t0 = 0;
     let t1 = 0;
     let t2 = 0;
     let t3 = 0;
-    let t4 = 0;
-    let t5 = 0;
-    let t6 = 0;
-    let t7 = 0;
-    for (let j = 0, q = 0; j < m; j += 1, q += 8) {
-      const a = oc1[j] * 8;
-      const b = oc2[j] * 8;
+    for (let j = 0, q = 0; j < m; j += 1, q += 4) {
+      const a = oc1[j] * 4;
+      const b = oc2[j] * 4;
       let x;
       x = laneR[q]; t0 += x; laneCs[a] += x; laneCs[b] += x;
       x = laneR[q + 1]; t1 += x; laneCs[a + 1] += x; laneCs[b + 1] += x;
       x = laneR[q + 2]; t2 += x; laneCs[a + 2] += x; laneCs[b + 2] += x;
       x = laneR[q + 3]; t3 += x; laneCs[a + 3] += x; laneCs[b + 3] += x;
-      x = laneR[q + 4]; t4 += x; laneCs[a + 4] += x; laneCs[b + 4] += x;
-      x = laneR[q + 5]; t5 += x; laneCs[a + 5] += x; laneCs[b + 5] += x;
-      x = laneR[q + 6]; t6 += x; laneCs[a + 6] += x; laneCs[b + 6] += x;
-      x = laneR[q + 7]; t7 += x; laneCs[a + 7] += x; laneCs[b + 7] += x;
     }
     const A0 = laneAmount[0];
     const A1 = laneAmount[1];
     const A2 = laneAmount[2];
     const A3 = laneAmount[3];
-    const A4 = laneAmount[4];
-    const A5 = laneAmount[5];
-    const A6 = laneAmount[6];
-    const A7 = laneAmount[7];
     const o0 = laneOut[0];
     const o1 = laneOut[1];
     const o2 = laneOut[2];
     const o3 = laneOut[3];
-    const o4 = laneOut[4];
-    const o5 = laneOut[5];
-    const o6 = laneOut[6];
-    const o7 = laneOut[7];
     for (let i = 0; i < n; i += 1) {
-      const a = mc1[i] * 8;
-      const b = mc2[i] * 8;
+      const a = mc1[i] * 4;
+      const b = mc2[i] * 4;
       const t = twin[i];
-      const w = t * 8;
+      const w = t * 4;
       valArena[o0 + i] = (t0 - laneCs[a] - laneCs[b] + (t >= 0 ? laneR[w] : 0)) * A0;
       valArena[o1 + i] = (t1 - laneCs[a + 1] - laneCs[b + 1] + (t >= 0 ? laneR[w + 1] : 0)) * A1;
       valArena[o2 + i] = (t2 - laneCs[a + 2] - laneCs[b + 2] + (t >= 0 ? laneR[w + 2] : 0)) * A2;
       valArena[o3 + i] = (t3 - laneCs[a + 3] - laneCs[b + 3] + (t >= 0 ? laneR[w + 3] : 0)) * A3;
-      valArena[o4 + i] = (t4 - laneCs[a + 4] - laneCs[b + 4] + (t >= 0 ? laneR[w + 4] : 0)) * A4;
-      valArena[o5 + i] = (t5 - laneCs[a + 5] - laneCs[b + 5] + (t >= 0 ? laneR[w + 5] : 0)) * A5;
-      valArena[o6 + i] = (t6 - laneCs[a + 6] - laneCs[b + 6] + (t >= 0 ? laneR[w + 6] : 0)) * A6;
-      valArena[o7 + i] = (t7 - laneCs[a + 7] - laneCs[b + 7] + (t >= 0 ? laneR[w + 7] : 0)) * A7;
     }
   }
 
@@ -721,123 +697,90 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     const r1 = laneReach[1];
     const r2 = laneReach[2];
     const r3 = laneReach[3];
-    const r4 = laneReach[4];
-    const r5 = laneReach[5];
-    const r6 = laneReach[6];
-    const r7 = laneReach[7];
-    for (let j = first, b = first * 8; j < m; j += 1, b += 8) {
+    for (let j = first, b = first * 4; j < m; j += 1, b += 4) {
       const o = oO[j];
       laneR[b] = reachArena[r0 + o];
       laneR[b + 1] = reachArena[r1 + o];
       laneR[b + 2] = reachArena[r2 + o];
       laneR[b + 3] = reachArena[r3 + o];
-      laneR[b + 4] = reachArena[r4 + o];
-      laneR[b + 5] = reachArena[r5 + o];
-      laneR[b + 6] = reachArena[r6 + o];
-      laneR[b + 7] = reachArena[r7 + o];
     }
     const A0 = laneAmount[0];
     const A1 = laneAmount[1];
     const A2 = laneAmount[2];
     const A3 = laneAmount[3];
-    const A4 = laneAmount[4];
-    const A5 = laneAmount[5];
-    const A6 = laneAmount[6];
-    const A7 = laneAmount[7];
     const o0 = laneOut[0];
     const o1 = laneOut[1];
     const o2 = laneOut[2];
     const o3 = laneOut[3];
-    const o4 = laneOut[4];
-    const o5 = laneOut[5];
-    const o6 = laneOut[6];
-    const o7 = laneOut[7];
     laneCs.fill(0);
     let s0 = 0;
     let s1 = 0;
     let s2 = 0;
     let s3 = 0;
-    let s4 = 0;
-    let s5 = 0;
-    let s6 = 0;
-    let s7 = 0;
     let j = first;
     for (let k = 0; k < n; k += 1) {
       for (const end = below[k]; j < end; j += 1) {
-        const q = j * 8;
-        const a = c1O[j] * 8;
-        const b = c2O[j] * 8;
+        const q = j * 4;
+        const a = c1O[j] * 4;
+        const b = c2O[j] * 4;
         let x;
         x = laneR[q]; s0 += x; laneCs[a] += x; laneCs[b] += x;
         x = laneR[q + 1]; s1 += x; laneCs[a + 1] += x; laneCs[b + 1] += x;
         x = laneR[q + 2]; s2 += x; laneCs[a + 2] += x; laneCs[b + 2] += x;
         x = laneR[q + 3]; s3 += x; laneCs[a + 3] += x; laneCs[b + 3] += x;
-        x = laneR[q + 4]; s4 += x; laneCs[a + 4] += x; laneCs[b + 4] += x;
-        x = laneR[q + 5]; s5 += x; laneCs[a + 5] += x; laneCs[b + 5] += x;
-        x = laneR[q + 6]; s6 += x; laneCs[a + 6] += x; laneCs[b + 6] += x;
-        x = laneR[q + 7]; s7 += x; laneCs[a + 7] += x; laneCs[b + 7] += x;
       }
-      const a = c1M[k] * 8;
-      const b = c2M[k] * 8;
-      const f = k * 8;
+      const a = c1M[k] * 4;
+      const b = c2M[k] * 4;
+      const f = k * 4;
       laneF[f] = A0 * (s0 - laneCs[a] - laneCs[b]);
       laneF[f + 1] = A1 * (s1 - laneCs[a + 1] - laneCs[b + 1]);
       laneF[f + 2] = A2 * (s2 - laneCs[a + 2] - laneCs[b + 2]);
       laneF[f + 3] = A3 * (s3 - laneCs[a + 3] - laneCs[b + 3]);
-      laneF[f + 4] = A4 * (s4 - laneCs[a + 4] - laneCs[b + 4]);
-      laneF[f + 5] = A5 * (s5 - laneCs[a + 5] - laneCs[b + 5]);
-      laneF[f + 6] = A6 * (s6 - laneCs[a + 6] - laneCs[b + 6]);
-      laneF[f + 7] = A7 * (s7 - laneCs[a + 7] - laneCs[b + 7]);
     }
     laneCs.fill(0);
     s0 = 0;
     s1 = 0;
     s2 = 0;
     s3 = 0;
-    s4 = 0;
-    s5 = 0;
-    s6 = 0;
-    s7 = 0;
     j = m - 1;
     for (let k = n - 1; k >= 0; k -= 1) {
       for (const end = above[k]; j >= end; j -= 1) {
-        const q = j * 8;
-        const a = c1O[j] * 8;
-        const b = c2O[j] * 8;
+        const q = j * 4;
+        const a = c1O[j] * 4;
+        const b = c2O[j] * 4;
         let x;
         x = laneR[q]; s0 += x; laneCs[a] += x; laneCs[b] += x;
         x = laneR[q + 1]; s1 += x; laneCs[a + 1] += x; laneCs[b + 1] += x;
         x = laneR[q + 2]; s2 += x; laneCs[a + 2] += x; laneCs[b + 2] += x;
         x = laneR[q + 3]; s3 += x; laneCs[a + 3] += x; laneCs[b + 3] += x;
-        x = laneR[q + 4]; s4 += x; laneCs[a + 4] += x; laneCs[b + 4] += x;
-        x = laneR[q + 5]; s5 += x; laneCs[a + 5] += x; laneCs[b + 5] += x;
-        x = laneR[q + 6]; s6 += x; laneCs[a + 6] += x; laneCs[b + 6] += x;
-        x = laneR[q + 7]; s7 += x; laneCs[a + 7] += x; laneCs[b + 7] += x;
       }
       const i = oM[k];
-      const a = c1M[k] * 8;
-      const b = c2M[k] * 8;
-      const f = k * 8;
+      const a = c1M[k] * 4;
+      const b = c2M[k] * 4;
+      const f = k * 4;
       valArena[o0 + i] = laneF[f] - A0 * (s0 - laneCs[a] - laneCs[b]);
       valArena[o1 + i] = laneF[f + 1] - A1 * (s1 - laneCs[a + 1] - laneCs[b + 1]);
       valArena[o2 + i] = laneF[f + 2] - A2 * (s2 - laneCs[a + 2] - laneCs[b + 2]);
       valArena[o3 + i] = laneF[f + 3] - A3 * (s3 - laneCs[a + 3] - laneCs[b + 3]);
-      valArena[o4 + i] = laneF[f + 4] - A4 * (s4 - laneCs[a + 4] - laneCs[b + 4]);
-      valArena[o5 + i] = laneF[f + 5] - A5 * (s5 - laneCs[a + 5] - laneCs[b + 5]);
-      valArena[o6 + i] = laneF[f + 6] - A6 * (s6 - laneCs[a + 6] - laneCs[b + 6]);
-      valArena[o7 + i] = laneF[f + 7] - A7 * (s7 - laneCs[a + 7] - laneCs[b + 7]);
     }
   }
-  // The terminals of one kind of a block, a group of lanes at a time; folds that are not batched are swept node by node
-  // into the same slots.
+
+  // The terminals of one kind of a block, a group of lanes at a time, or one by one into the same slots: folds, and what
+  // is left for a last group that would leave too many lanes empty. Forced lanes take every terminal.
   function terminals(t, block, pl, list, isFold, table) {
     const zero = largest * maxN;
     const u = U[t];
-    if (isFold && !block.fold) {
-      for (let x = 0; x < list.length; x += 1) foldValue(t, list[x], pl, reachViews[rp[list[x]]], valViews[block.slot[list[x]]]);
-      return;
-    }
+    const least = block.fold ? 1 : isFold ? Infinity : LANE_THRESHOLDS.showdown;
     for (let start = 0; start < list.length; start += LANES) {
+      if (list.length - start < least) {
+        for (let x = start; x < list.length; x += 1) {
+          const node = list[x];
+          const reach = reachViews[rp[node]];
+          const values = valViews[block.slot[node]];
+          if (isFold) foldValue(t, node, pl, reach, values); else showdownValue(t, node, pl, reach, values, table);
+        }
+        return;
+      }
       for (let k = 0; k < LANES; k += 1) {
         const at = start + k;
         if (at < list.length) {
