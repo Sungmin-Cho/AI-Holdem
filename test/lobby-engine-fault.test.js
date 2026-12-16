@@ -3521,7 +3521,7 @@ function recordedTable() {
 
 test('#397: a timed tournament\'s level clock, the result hold and the level-up narration reach the table in the relay\'s frames and snapshots', POLL, () => withViews(TIMED_VIEWS, async () => {
   const { HAND2_VIEW, OVER_VIEW } = TIMED_VIEWS;
-  const { rec, app } = recordedTable();
+  const { clock, relay, rec, app } = recordedTable();
   // #397 b3: what the table holds of them once a frame has come, the read it starts held on its way so that
   // only the frame can have brought it, and once that read is answered.
   const held = () => ({ ...app.times(), log: app.log() });
@@ -3562,6 +3562,16 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     const folded = [...EVENTS_OF.get(FOLD_VIEW), ...EVENTS_OF.get(APPLIED_VIEW)];
     await brings(result, { resultHold, levelClock: ended, log: folded });
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
+    // The page loaded again while the hold lasts: the relay replays both frames to it, which app.js keeps until
+    // its opening is done and then skips, having painted the snapshot of their revision. So what this table
+    // holds is what the snapshot brought it.
+    let loaded = null;
+    loaded = appTable(relay.network(() => loaded), clock, rec);
+    try {
+      await loaded.loading; await loaded.opened(); await loaded.settled();
+      assert.deepEqual({ revision: loaded.revision(), ...loaded.times(), log: loaded.log() }, { revision: 2, resultHold, levelClock: ended, log: folded },
+        'a page loaded during the hold has the hold, the clock and the log from the snapshot');
+    } finally { loaded.close(); }
     // Hand 2 starts a level up: the loop narrates it (tools/game-loop.js:10110), and the new level's clock runs.
     const raised = EVENTS_OF.get(HAND2_VIEW).find(({ type }) => type === 'level_up');
     const messages = [{ type: 'narration', code: 'LEVEL_UP', params: { sb: raised.sb, bb: raised.bb } }];
