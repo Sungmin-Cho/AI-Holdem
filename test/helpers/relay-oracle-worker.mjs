@@ -196,11 +196,12 @@ async function apply(op) {
   const output = {};
   if (op.type === 'publish') {
     answer = await http(relay, 'publish', { method: 'POST', body: op.body });
-    const revision = answer.status === 200 ? JSON.parse(answer.text).revision : null;
-    if (revision !== null && revision !== live.revision) {
-      live.revision = revision;
-      await waitFor(`the frame of revision ${revision}`, () => stream.records.slice(from).some((record) => record.startsWith(`id: ${revision}\n`)));
-    }
+    // #397 b4: the loop goes on only from a publication the relay committed: one it refused, or failed to keep,
+    // is no step of a history (the relay and its store are let go, discardLive).
+    const { applied = false, revision = null } = answer.status === 200 ? JSON.parse(answer.text) : {};
+    if (!applied || revision !== live.revision + 1) throw new Error(`relay recording: the relay did not commit the publication: ${answer.status} ${answer.text}`);
+    live.revision = revision;
+    await waitFor(`the frame of revision ${revision}`, () => stream.records.slice(from).some((record) => record.startsWith(`id: ${revision}\n`)));
   } else if (op.type === 'action') {
     const parked = live.parked.get(op.decisionId);
     answer = await http(relay, 'action', { method: 'POST', body: op.body });
@@ -217,7 +218,7 @@ async function apply(op) {
       } else if (result !== 'open') throw new Error(`relay recording: a refused action ended the parked wait: ${JSON.stringify(result)}`);
     }
   } else if (op.type === 'wait') {
-    // The loop's wait on a decision, with the time it gives it (tools/game-loop.js waitOnlyForUser :8359-8371).
+    // The loop's wait on a decision, with the time it gives it (tools/game-loop.js waitOnlyForUser :8393-8405).
     // With none (a drain) the relay answers it: the receipt it holds, or the timeout. A long poll it answers
     // when it holds a receipt; otherwise the poll parks (`answer` null), until an action arrives.
     if (live.parked.has(op.decisionId)) throw new Error('relay recording: a second wait parked on one decision');
@@ -231,7 +232,7 @@ async function apply(op) {
     if (first === 'parked') live.parked.set(op.decisionId, { abort, answer: waited });
     else answer = first;
   } else if (op.type === 'gate') {
-    createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
+    output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
   } else if (op.type === 'unreadable') {
     replacing = true;
   } else if (op.type === 'readable') {
@@ -239,13 +240,16 @@ async function apply(op) {
   } else if (op.type === 'restart') {
     // The same store under the resumed session's relay: what it restores (receipt, revision, history) is
     // recorded with the restart, beside what the old relay answered just before it stopped. The resumed loop
-    // closes the gate before it starts its relay (tools/game-loop.js ensureServer :2490, startPaused).
+    // closes the gate before it starts its relay (tools/game-loop.js ensureServer :2521, startPaused), and the
+    // manager's pause writes that once more before the loop publishes anything (tools/session-manager.js
+    // recoverPaused :618-625, tools/game-loop.js pause :8420).
     const before = { status: await http(relay, 'action-status'), backlog: await attachRead(0) };
     if (live.parked.size) throw new Error('relay recording: a restart with a parked wait');
     await closeStream(stream);
     await relay.close();
     createSessionControl(live.dir, epoch, { startPaused: true, mustExist: true });
     Object.assign(live, await startRelay(live.dir, live.revision));
+    output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set('pausing', { pauseIntent: true });
     output.before = before;
     output.after = { status: await http(live.relay, 'action-status'), backlog: await attachRead(0) };
   } else {
