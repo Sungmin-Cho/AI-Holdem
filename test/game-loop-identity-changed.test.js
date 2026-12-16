@@ -12,11 +12,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { serverProcessStartTime } from '../engine/state.js';
 import { createGameLoop, serverIdentityChangeFields, serverLockChangeOf } from '../tools/game-loop.js';
-import { failureDiagnostic, SERVER_IDENTITY_CHANGED_SITES, SERVER_IDENTITY_SITES } from '../tools/diagnostic-codes.js';
+import {
+  absorbedDiagnostic, failureDiagnostic, SERVER_IDENTITY_ABSORBED_SITES, SERVER_IDENTITY_CHANGED_SITES, SERVER_IDENTITY_SITES,
+} from '../tools/diagnostic-codes.js';
 import { gameEpochOf } from '../publish-contract.js';
 import {
   REAL_LSOF, SERVER, WIN32_SCALE, TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
-  finalizingLoop, initGame, makeAdapter, makeCoachAdapter, readJson, resolverFor, seedFinishedGame, startExternalServer, terminateIfAlive, tmpGame,
+  finalizingLoop, initGame, makeAdapter, makeCoachAdapter, readJson, readLoopLog, resolverFor, seedFinishedGame, startExternalServer, terminateIfAlive, tmpGame,
   waitFor, waitUntilDead, writeLoopStateFixture,
 } from './helpers/game-loop-fixtures.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -222,12 +224,17 @@ test('#395 the closed re-check of a SERVER_IDENTITY_CHANGED diagnostic', () => {
     { site: 'reuse-start-time', pidAfter: 'gone' });
 });
 
-// The order C1 of the design: a lock left by a relay that is gone, whose pid another short-lived process
-// now holds. The first check reads that process's (different) start time, so the relay is proved gone;
-// the re-check before the lock is retired finds the pid still answering, but its start time can no
-// longer be read (that process exiting during a Windows read), and "may be alive" stands. Driven on any
-// platform: a win32-v1 record is compared the same way everywhere. The failure says what each check saw.
-test('#395 a resume names the re-check before a dead relay\'s lock is retired, and what the two checks saw', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
+// ---- #395: what the re-check before a dead relay's lock is retired may and may not do -------------------------------
+//
+// A lock left by a relay that is gone names a pid that another short-lived process now holds. The first check reads that
+// process's (different, canonical) start time, so the relay is proved gone (`goneBy`); a proved-gone relay does not come
+// back, so the re-check before the lock is retired fails only when it contradicts that — the start time it reads is the
+// recorded one, or of another kind, or not an owned reading — and no longer when it cannot read the start time at all (a
+// holder that is exiting during a Windows read). That absorbed transition is counted in one closed event. Driven on any
+// platform: a win32-v1 record is compared the same way everywhere.
+
+// A game whose loop-state says bootstrap and whose lock.json names `holder` (a live process of this test) with `recorded`.
+async function deadRelayFixture(t, { recorded = W1 } = {}) {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   fs.writeFileSync(path.join(gameDir, 'loop-state.json'), JSON.stringify({
@@ -238,52 +245,96 @@ test('#395 a resume names the re-check before a dead relay\'s lock is retired, a
   t.after(() => terminateIfAlive(holder));
   const lockPath = path.join(gameDir, 'lock.json');
   fs.writeFileSync(lockPath, JSON.stringify({
-    serverPid: holder.pid, port: 1, sessionToken: init.sessionToken, startedAt: '2026-01-01T00:00:00.000Z', serverStartTime: W1,
+    serverPid: holder.pid, port: 1, sessionToken: init.sessionToken, startedAt: '2026-01-01T00:00:00.000Z', serverStartTime: recorded,
   }));
-  const bytes = fs.readFileSync(lockPath);
-  const answers = [win32At('05.0000000'), null];
-  let reads = 0;
-  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
-    port: 0, waitMs: 0, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
-    processStartTime: (pid) => {
-      if (pid !== holder.pid) return serverProcessStartTime(pid);
-      reads += 1;
-      return answers.length ? answers.shift() : null;
-    },
-  } });
-  t.after(() => loop.requestStop().catch(() => {}));
-  // The diagnostic event goes to a directory of this test's own (CI points the variable at the job's).
-  const events = fs.mkdtempSync(path.join(gameDir, 'events-'));
+  return { gameDir, init, holder, lockPath, bytes: fs.readFileSync(lockPath) };
+}
+
+// Every signal (not a signal-0 probe) this process sends to `pid`, seen as it is sent; and, when `probes` is given, the
+// answer of each signal-0 probe of `pid` in order (true: it answers, false: ESRCH), the real answer after the last.
+function watchProcessSignals(t, pid, probes = []) {
+  const sent = [];
+  const realKill = process.kill;
+  const script = [...probes];
+  process.kill = function kill(target, signal, ...rest) {
+    if (target === pid && signal === 0) {
+      if (script.length) {
+        const answers = script.shift();
+        if (answers === false) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill', errno: -3 });
+        return true;
+      }
+    } else if (target === pid) sent.push(signal ?? 'SIGTERM');
+    return realKill.call(this, target, signal, ...rest);
+  };
+  t.after(() => { process.kill = realKill; });
+  return sent;
+}
+
+// The diagnostic events of this test only (CI points the variable at the job's directory). The directory lives outside the
+// game directory: a forced start clears that one, and the events must outlive it.
+function ownDiagnosticEvents(t, _gameDir) {
+  const dir = createOwnedTempDir('holdem-395-events');
   const before = process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS;
-  process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = events;
-  let thrown = null;
-  try {
-    await assert.rejects(loop.resume(), (error) => { thrown = error; return error.code === CHANGED; });
-  } finally {
+  process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = dir;
+  t.after(() => {
     if (before === undefined) delete process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS;
     else process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = before;
-  }
-  const expected = { site: 'retire-relay-alive', goneBy: 'reused', recordedStart: 'win32-v1', observedStart: 'unreadable', pidAfter: 'alive' };
-  assert.deepEqual(failureDiagnostic(thrown), expected);
-  assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, thrown[key]])), expected, 'the thrown error carries the fields');
-  const recorded = fs.readFileSync(path.join(events, 'events.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line))
-    .filter((row) => row.kind === 'server-identity-changed');
-  assert.equal(recorded.length, 1);
-  const { t: _t, pid: _pid, kind: _kind, phase: _phase, ...eventFields } = recorded[0];
-  assert.deepEqual(eventFields, expected, 'the event carries the same checked fields');
-  assert.equal(reads, 2, 'each check read the start time once; nothing was read again to build the diagnostic');
-  assert.deepEqual(fs.readFileSync(lockPath), bytes, 'the lock was not retired');
-  assert.doesNotThrow(() => process.kill(holder.pid, 0), 'the process holding the pid was not signalled');
-  assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false, 'the failed resume released the loop lock');
+  });
+  const file = path.join(dir, 'events.jsonl');
+  const rows = (kind) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [])
+    .filter((row) => row.kind === kind);
+  // The fields of the events of `kind` (what the caller put in), and with `.rows` the rows as written.
+  const fieldsOf = (kind) => rows(kind).map(({ t: _t, pid: _pid, kind: _kind, phase: _phase, ...fields }) => fields);
+  fieldsOf.rows = rows;
+  return fieldsOf;
+}
+
+// What `processStartTime` answers for `pid`: each of `answers` once, then null; every other pid is read for real.
+function scriptedStartTimes(pid, answers) {
+  const queue = [...answers];
+  const state = { reads: 0 };
+  const read = (other) => {
+    if (other !== pid) return serverProcessStartTime(other);
+    state.reads += 1;
+    return queue.length ? queue.shift() : null;
+  };
+  return { read, state };
+}
+
+const RETIRE_OPTS = { port: 0, waitMs: 0, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES };
+
+// The order that failed on Windows CI: the first check read the holder's different start time (the relay is gone, `reused`),
+// and the re-check finds the pid still answering but cannot read its start time. The lock is retired, a new relay starts,
+// the other process is not signalled, and the absorbed transition is one closed event (no pid, start time or token).
+test('#395 a resume does not fail on a start time the re-check cannot read once the relay was proved gone: it retires the lock and counts it', { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+  const { gameDir, init, holder, lockPath } = await deadRelayFixture(t);
+  const events = ownDiagnosticEvents(t, gameDir);
+  const sent = watchProcessSignals(t, holder.pid);
+  const { read, state } = scriptedStartTimes(holder.pid, [win32At('05.0000000'), null]);
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await loop.resume();
+  assert.equal(state.reads, 2, 'each check read the start time once; nothing was read again');
+  const lock = readJson(lockPath);
+  assert.notEqual(lock.serverPid, holder.pid, 'the old lock was retired and a new relay wrote its own');
+  assert.equal(loop.serverPid, lock.serverPid);
+  assert.deepEqual(events('server-identity-absorbed'), [{ site: 'retire-relay-alive', goneBy: 'reused', observedStart: 'unreadable', pidAfter: 'alive' }]);
+  assert.deepEqual(events('server-identity-changed'), [], 'it did not fail');
+  // The row as written: the time, the kind, the phase and the four closed fields — no pid at all (not the recorded relay's, not
+  // the process now holding its pid, not even the recorder's own), start time or token.
+  const [row] = events.rows('server-identity-absorbed');
+  assert.deepEqual(Object.keys(row).sort(), ['goneBy', 'kind', 'observedStart', 'phase', 'pidAfter', 'site', 't']);
+  assert.ok(![init.sessionToken, W1, 'win32-v1'].some((value) => JSON.stringify(row).includes(value)), JSON.stringify(row));
+  assert.deepEqual(sent, [], 'the process holding the pid was not signalled');
+  assert.equal(holder.exitCode, null);
+  assert.equal(holder.signalCode, null);
 });
 
-// The same order where the process holding the reused pid has exited by the time the re-check's read returns null:
-// the probe just after the failure is of that pid (not of any other process), so it says the pid is gone. The holder
-// is the child of a helper process that reaps it at once (this process is blocked in the reader meanwhile, so a
-// child of its own would stay unreaped and answer signal 0); the reader ends it and waits until the pid no longer
-// answers. POSIX only.
-test('#395 the re-check before a dead relay\'s lock is retired probes the pid it read: gone once its holder has exited', {
-  timeout: 20_000 * WIN32_SCALE, skip: process.platform === 'win32' && 'a POSIX process reaped by its own parent holds the pid',
+// The holder has exited by the time the re-check's read returns null: the probe after the failure is of that pid, so the event
+// says `gone`. The holder is the child of a helper that reaps it at once (this process is blocked in the reader meanwhile,
+// so a child of its own would stay unreaped and answer signal 0). POSIX only.
+test('#395 the absorbed re-check says whether the pid still answered just after: gone once its holder has exited', {
+  timeout: 40_000 * WIN32_SCALE, skip: process.platform === 'win32' && 'a POSIX process reaped by its own parent holds the pid',
 }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
@@ -312,13 +363,15 @@ test('#395 the re-check before a dead relay\'s lock is retired probes the pid it
   fs.writeFileSync(lockPath, JSON.stringify({
     serverPid: holderPid, port: 1, sessionToken: init.sessionToken, startedAt: '2026-01-01T00:00:00.000Z', serverStartTime: W1,
   }));
+  const events = ownDiagnosticEvents(t, gameDir);
   let reads = 0;
-  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
-    port: 0, waitMs: 0, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS,
     processStartTime: (pid) => {
       if (pid !== holderPid) return serverProcessStartTime(pid);
       reads += 1;
       if (reads === 1) return win32At('05.0000000');
+      // Only the second read ends the holder: a later read of this number may be of another process.
+      if (reads > 2) return serverProcessStartTime(pid);
       // The second read: the holder exits during it.
       process.kill(holderPid, 'SIGKILL');
       const until = Date.now() + 5_000;
@@ -328,13 +381,219 @@ test('#395 the re-check before a dead relay\'s lock is retired probes the pid it
     },
   } });
   t.after(() => loop.requestStop().catch(() => {}));
-  let thrown = null;
-  await assert.rejects(loop.resume(), (error) => { thrown = error; return error.code === CHANGED; });
+  await loop.resume();
   assert.ok(goneBeforeProbe, 'the holder no longer answered when the read returned');
   assert.equal(reads, 2);
-  assert.deepEqual(failureDiagnostic(thrown),
-    { site: 'retire-relay-alive', goneBy: 'reused', recordedStart: 'win32-v1', observedStart: 'unreadable', pidAfter: 'gone' });
-  assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false, 'the failed resume released the loop lock');
+  assert.deepEqual(events('server-identity-absorbed'), [{ site: 'retire-relay-alive', goneBy: 'reused', observedStart: 'unreadable', pidAfter: 'gone' }]);
+  assert.notEqual(readJson(lockPath).serverPid, holderPid, 'the old lock was retired');
+});
+
+// The other proofs of "the relay is gone" are absorbed the same way: the pid did not answer at all (`not-alive`), and the pid
+// stopped answering while its start time was being read (`unreadable-then-gone`); each time it answers again, unreadable,
+// at the re-check.
+for (const [goneBy, probes, startAnswers, reads] of [
+  ['not-alive', [false], [null], 1],
+  ['unreadable-then-gone', [true, false], [null, null, null], 3],
+]) {
+  test(`#395 a resume absorbs the unreadable re-check for a relay found gone by ${goneBy}`, { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+    const { gameDir, holder, lockPath } = await deadRelayFixture(t);
+    const events = ownDiagnosticEvents(t, gameDir);
+    const sent = watchProcessSignals(t, holder.pid, probes);
+    const { read, state } = scriptedStartTimes(holder.pid, startAnswers);
+    const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+    t.after(() => loop.requestStop().catch(() => {}));
+    await loop.resume();
+    assert.equal(state.reads, reads);
+    assert.deepEqual(events('server-identity-absorbed'), [{ site: 'retire-relay-alive', goneBy, observedStart: 'unreadable', pidAfter: 'alive' }]);
+    assert.notEqual(readJson(lockPath).serverPid, holder.pid, 'the old lock was retired');
+    assert.deepEqual(sent, []);
+    assert.equal(holder.exitCode, null);
+  });
+}
+
+// What the relaxation is not: a re-check that reads the recorded start time again (a contradiction), one of another kind, or
+// a value that is not an owned reading is still a relay that may be alive. The lock stays, no relay starts, nothing is
+// absorbed, and the failure names the re-check and what it saw as before.
+for (const [name, second, observedStart] of [
+  ['the recorded start time again', W1, 'same'],
+  ['a start time of another kind', 'utc-v1:Thu Jan  1 00:00:00 2026', 'other-kind'],
+  ['a reading that is not an owned start time', 'Thu Jan  1 00:00:00 2026', 'invalid'],
+]) {
+  test(`#395 a resume still fails when the re-check before a dead relay's lock is retired reads ${name}`, { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+    const { gameDir, holder, lockPath, bytes } = await deadRelayFixture(t);
+    const events = ownDiagnosticEvents(t, gameDir);
+    const sent = watchProcessSignals(t, holder.pid);
+    const { read, state } = scriptedStartTimes(holder.pid, [win32At('05.0000000'), second]);
+    const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+    t.after(() => loop.requestStop().catch(() => {}));
+    let thrown = null;
+    await assert.rejects(loop.resume(), (error) => { thrown = error; return error.code === CHANGED; });
+    assert.deepEqual(failureDiagnostic(thrown), { site: 'retire-relay-alive', goneBy: 'reused', recordedStart: 'win32-v1', observedStart });
+    assert.equal(state.reads, 2);
+    assert.deepEqual(fs.readFileSync(lockPath), bytes, 'the lock was not retired');
+    assert.deepEqual(events('server-identity-absorbed'), []);
+    assert.equal(events('server-identity-changed').length, 1);
+    assert.deepEqual(sent, []);
+    assert.equal(loop.serverPid ?? null, null, 'no relay was started');
+  });
+}
+
+// The first check itself is not relaxed: a pid that answers while its start time cannot be read is a relay that may be alive,
+// and the resume says the start time cannot be confirmed (as before).
+test('#395 a pid that keeps answering with an unreadable start time at the first check is not a dead relay', { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+  const { gameDir, holder, lockPath, bytes } = await deadRelayFixture(t);
+  const events = ownDiagnosticEvents(t, gameDir);
+  const sent = watchProcessSignals(t, holder.pid);
+  const { read } = scriptedStartTimes(holder.pid, []);
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, serverExitTransitionMs: 150, processStartTime: read } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  let thrown = null;
+  await assert.rejects(loop.resume(), (error) => { thrown = error; return error.code === 'SERVER_IDENTITY_UNAVAILABLE'; });
+  assert.equal(failureDiagnostic(thrown)?.site, 'reuse-start-time');
+  assert.deepEqual(fs.readFileSync(lockPath), bytes, 'the lock was not retired');
+  assert.deepEqual(events('server-identity-absorbed'), []);
+  assert.deepEqual(sent, []);
+});
+
+// A lock whose record is not an owned start time never reads one at the re-check: unchanged, it may be alive.
+test('#395 a lock without an owned start time record is not relaxed (the re-check may not read at all)', { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+  const { gameDir, holder, lockPath, bytes } = await deadRelayFixture(t, { recorded: 'Thu Jan  1 00:00:00 2026' });
+  const events = ownDiagnosticEvents(t, gameDir);
+  watchProcessSignals(t, holder.pid, [false, true]);
+  const { read } = scriptedStartTimes(holder.pid, []);
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  let thrown = null;
+  await assert.rejects(loop.resume(), (error) => { thrown = error; return error.code === CHANGED; });
+  assert.equal(failureDiagnostic(thrown)?.site, 'retire-relay-alive');
+  assert.equal(failureDiagnostic(thrown)?.goneBy, 'not-alive');
+  assert.deepEqual(fs.readFileSync(lockPath), bytes);
+  assert.deepEqual(events('server-identity-absorbed'), []);
+});
+
+// The same rule where a forced start retires the lock of a relay it has proved gone (`removeStoppedForceServerLock`): the
+// first check read a different start time (`reused`), and the check before the lock is retired cannot read one.
+test('#395 a forced start absorbs an unreadable start time at the check before it retires a dead relay\'s lock', { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+  const { gameDir, holder, lockPath } = await deadRelayFixture(t);
+  const events = ownDiagnosticEvents(t, gameDir);
+  const sent = watchProcessSignals(t, holder.pid);
+  const { read, state } = scriptedStartTimes(holder.pid, [win32At('05.0000000'), null]);
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await loop.bootstrap({ ai: 1, stack: 100, force: true });
+  assert.equal(state.reads, 2);
+  assert.deepEqual(events('server-identity-absorbed'), [{ site: 'force-lock-after-stop', goneBy: 'reused', observedStart: 'unreadable', pidAfter: 'alive' }]);
+  assert.notEqual(readJson(lockPath).serverPid, holder.pid, 'the old lock was retired');
+  assert.deepEqual(sent, []);
+  assert.equal(holder.exitCode, null);
+});
+
+for (const [name, second, code] of [
+  ['the recorded start time again', W1, 'SERVER_ALIVE'],
+  ['a start time of another kind', 'utc-v1:Thu Jan  1 00:00:00 2026', 'SERVER_ALIVE'],
+]) {
+  test(`#395 a forced start still refuses to retire the lock when the check reads ${name}`, { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+    const { gameDir, holder, lockPath, bytes } = await deadRelayFixture(t);
+    const events = ownDiagnosticEvents(t, gameDir);
+    const sent = watchProcessSignals(t, holder.pid);
+    const { read } = scriptedStartTimes(holder.pid, [win32At('05.0000000'), second]);
+    const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+    t.after(() => loop.requestStop().catch(() => {}));
+    await assert.rejects(loop.bootstrap({ ai: 1, stack: 100, force: true }), (error) => error.code === code);
+    assert.deepEqual(fs.readFileSync(lockPath), bytes, 'the lock was not retired');
+    assert.deepEqual(events('server-identity-absorbed'), []);
+    assert.deepEqual(sent, []);
+  });
+}
+
+// The same rule where a publish recovery retires the lock of a relay its first check found gone: the lock now names another
+// live process whose start time reads differently (`reused`), and the check before the lock is retired cannot read it. The
+// lock is retired, a new relay starts, the other process is not signalled, and the absorbed transition is one closed event.
+test('#395 a publish recovery absorbs an unreadable start time at the check before it retires a dead relay\'s lock', { timeout: 60_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const init = await seedFinishedGame(gameDir);
+  const events = ownDiagnosticEvents(t, gameDir);
+  const dir = createOwnedTempDir('holdem-395-publish-retire');
+  const shim = path.join(dir, 'publish-shim.cjs');
+  fs.writeFileSync(shim, "process.stdout.write(JSON.stringify({ ok: false, code: 'PUBLISH_FAILED', message: 'relay unreachable' }) + '\\n');\nprocess.exitCode = 1;\n");
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30);'], { stdio: 'ignore' });
+  t.after(() => terminateIfAlive(other));
+  const sent = watchProcessSignals(t, other.pid);
+  const { read, state } = scriptedStartTimes(other.pid, [win32At('05.0000000'), null]);
+  const lockPath = path.join(gameDir, 'lock.json');
+  let publishes = 0;
+  // The first relay is this test's own child. It is ended where the lock is rewritten (and only there: ending it again by a
+  // number that may be another process's by then is not done); the hook below ends it if the test fails before that.
+  let relayToEnd = null;
+  t.after(() => { if (relayToEnd !== null) { try { process.kill(relayToEnd, 'SIGKILL'); } catch { /* gone */ } } });
+  const { loop } = finalizingLoop(t, gameDir, init.sessionToken, { upper: makeCoachAdapter(), loopOpts: {
+    publishCliPath: shim,
+    processStartTime: read,
+    onPublishInvoke: () => {
+      publishes += 1;
+      if (publishes === 1) {
+        fs.writeFileSync(lockPath, JSON.stringify({ ...readJson(lockPath), serverPid: other.pid, serverStartTime: W1 }));
+        // The relay is gone and its pid is another process's now: what a reused pid looks like.
+        const ended = relayToEnd;
+        relayToEnd = null;
+        process.kill(ended, 'SIGKILL');
+      }
+    },
+  } });
+  await loop.resume();
+  const firstRelayPid = loop.serverPid;
+  assert.ok(Number.isInteger(firstRelayPid) && firstRelayPid !== other.pid, 'the loop started its own relay');
+  relayToEnd = firstRelayPid;
+  const running = loop.run().then(() => null, (error) => error);
+  await waitFor(() => events('server-identity-absorbed').length > 0 || null, 'the absorbed event', 30_000 * WIN32_SCALE);
+  // The recovery went on to start a new relay and the loop took it: its lock, read before the stop removes it.
+  const retired = await waitFor(() => {
+    try { const lock = readJson(lockPath); return lock.serverPid !== other.pid && loop.serverPid === lock.serverPid ? lock : null; } catch { return null; }
+  }, 'the lock of the new relay, taken by the loop', 30_000 * WIN32_SCALE);
+  // The recovery finished: the new relay was verified and the loop logged it, with the pid the new lock names.
+  await waitFor(() => readLoopLog(gameDir).some((row) => row.event === 'server-recovered' && row.serverPid === retired.serverPid) || null,
+    'the recovery logged the new relay', 30_000 * WIN32_SCALE);
+  await loop.requestStop().catch(() => {});
+  await running;
+  assert.deepEqual(events('server-identity-absorbed'), [{ site: 'publish-recovery-retire', goneBy: 'reused', observedStart: 'unreadable', pidAfter: 'alive' }]);
+  assert.equal(state.reads, 2);
+  assert.deepEqual(events('server-identity-changed'), []);
+  assert.notEqual(retired.serverPid, other.pid, 'the lock of the gone relay was retired');
+  assert.notEqual(retired.serverPid, firstRelayPid, 'a new relay');
+  assert.deepEqual(sent, []);
+  assert.equal(other.exitCode, null);
+  assert.equal(other.signalCode, null);
+});
+
+// What the absorbed event carries is closed: tokens of the three closed sets and nothing a reading holds.
+test('#395 the absorbed event projects closed tokens only', () => {
+  const full = absorbedDiagnostic({
+    site: 'retire-relay-alive', goneBy: 'reused', pidAfter: 'gone',
+    pid: 4242, serverPid: 4242, serverStartTime: W1, startTime: W1, sessionToken: 'secret-token', message: 'x',
+  });
+  assert.deepEqual(full, { site: 'retire-relay-alive', goneBy: 'reused', observedStart: 'unreadable', pidAfter: 'gone' });
+  assert.deepEqual(Object.keys(full).sort(), ['goneBy', 'observedStart', 'pidAfter', 'site']);
+  for (const site of SERVER_IDENTITY_ABSORBED_SITES) {
+    for (const goneBy of ['reused', 'not-alive', 'unreadable-then-gone', 'stopped']) {
+      assert.deepEqual(absorbedDiagnostic({ site, goneBy }), { site, goneBy, observedStart: 'unreadable' });
+    }
+  }
+  assert.equal(absorbedDiagnostic({ site: 'adopt-lock-confirm', goneBy: 'reused' }), null, 'a site that is not an absorbing one');
+  assert.equal(absorbedDiagnostic({ site: 'retire-relay-alive', goneBy: 'maybe' }), null, 'a goneBy that is no proof');
+  assert.equal(absorbedDiagnostic({ site: 'retire-relay-alive' }), null);
+  assert.equal(absorbedDiagnostic({ goneBy: 'reused' }), null);
+  assert.equal(absorbedDiagnostic(null), null);
+  assert.equal(absorbedDiagnostic(undefined), null);
+  assert.deepEqual(absorbedDiagnostic({ site: 'retire-relay-alive', goneBy: 'reused', pidAfter: 'pid 4242' }),
+    { site: 'retire-relay-alive', goneBy: 'reused', observedStart: 'unreadable' }, 'a pidAfter outside its set is dropped');
+});
+
+// Every site the loop passes to the re-check is in the closed set the event projects (and every one of the set is passed).
+test('#395 the sites the loop absorbs at are the sites the event names', () => {
+  const source = fs.readFileSync(new URL('../tools/game-loop.js', import.meta.url), 'utf8');
+  const used = [...source.matchAll(/recheckGoneRelay\([^()]*\{\s*site:\s*'([a-z-]+)'/g)].map((match) => match[1]);
+  assert.ok(used.length >= 3, 'the loop passes its sites to the re-check');
+  assert.deepEqual([...new Set(used)].sort(), [...SERVER_IDENTITY_ABSORBED_SITES].sort());
 });
 
 // Another valid start time of the same kind as `value`: for win32-v1, 100 ns away.
