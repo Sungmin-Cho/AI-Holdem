@@ -16,6 +16,8 @@ const EPOCH = /^[0-9a-f]{1,128}$/;
 const CONN = new Set(['on', 'retry', 'ended']);
 const MODES = new Set(['cash-training', 'tournament']);
 const int = (value, min) => (Number.isSafeInteger(value) && value >= min ? value : null);
+// A level's blinds and ante keep doubling, past the safe integers in a long game.
+const nominal = (value, min) => (Number.isInteger(value) && value >= min ? value : null);
 
 /** Returns a clean copy of a `holdem:context` message, or null. Unknown fields
  * are dropped; malformed optional fields become null. */
@@ -26,7 +28,7 @@ export function sanitizeContext(data) {
   if (typeof data.gameEpoch !== 'string' || !EPOCH.test(data.gameEpoch)) return null;
   if (!CONN.has(data.conn)) return null;
   const blinds = Array.isArray(data.blinds) && data.blinds.length === 2
-    && data.blinds.every((value) => int(value, 0) !== null) ? [data.blinds[0], data.blinds[1]] : null;
+    && data.blinds.every((value) => nominal(value, 0) !== null) ? [data.blinds[0], data.blinds[1]] : null;
   return {
     gameId: data.gameId,
     gameEpoch: data.gameEpoch,
@@ -34,6 +36,7 @@ export function sanitizeContext(data) {
     handLimit: int(data.handLimit, 1),
     level: int(data.level, 1),
     blinds,
+    ante: nominal(data.ante, 1),
     levelLeft: int(data.levelLeft, 0),
     levelSecondsLeft: int(data.levelSecondsLeft, 0),
     sessionNet: Number.isSafeInteger(data.sessionNet) ? data.sessionNet : null,

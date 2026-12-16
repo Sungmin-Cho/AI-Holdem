@@ -1,4 +1,5 @@
 import {paintFinalPanel} from './final-panel.js';
+import {rankLabel,shareText} from './final-summary.js';
 import {formatAmount,formatSignedAmount} from './chip-format.js';
 import {createShellBridge} from './shell-bridge.js';
 import {paintShellContext} from './shell-context.js';
@@ -52,12 +53,15 @@ function paintFinal(final,state) {
   const cash=final.mode==='cash-training'&&Number.isSafeInteger(final.bigBlind);
   const bb=cash?final.bigBlind:null,plain=value=>formatAmount(value,bb,'bb').primary,signed=value=>formatSignedAmount(value,bb,'bb').primary;
   const hasNet=final.stacks.every(row=>Number.isSafeInteger(row.net));
+  // A tournament that recorded its places sends them in order, a player still in play (no place
+  // yet) first, and what each place pays.
+  const hasPrize=final.stacks.some(row=>Object.hasOwn(row,'prize'));
   const head=document.createElement('tr');
-  for(const label of ['순위','이름',...(hasNet?['증감']:[]),...(cash?[]:['최종 스택'])]){const th=document.createElement('th');th.textContent=label;head.append(th);}
+  for(const label of ['순위','이름',...(hasNet?['증감']:[]),...(cash?[]:['최종 스택']),...(hasPrize?['상금']:[])]){const th=document.createElement('th');th.textContent=label;head.append(th);}
   const thead=document.createElement('thead');thead.append(head);table.append(thead);
-  for(const row of [...final.stacks].sort((a,b)=>(a.rank??Infinity)-(b.rank??Infinity))) {
+  for(const row of [...final.stacks].sort((a,b)=>(a.rank??0)-(b.rank??0))) {
     const tr=document.createElement('tr');if(row.playerId===state.me.playerId)tr.className='is-viewer';
-    for(const value of [row.rank??'—',row.name??row.playerId,...(hasNet?[signed(row.net)]:[]),...(cash?[]:[Number.isSafeInteger(row.stack)?plain(row.stack):''])]){const td=document.createElement('td');td.textContent=String(value);tr.append(td);}table.append(tr);
+    for(const value of [rankLabel(row),row.name??row.playerId,...(hasNet?[signed(row.net)]:[]),...(cash?[]:[Number.isSafeInteger(row.stack)?plain(row.stack):'']),...(hasPrize?[Number.isFinite(row.prize)?shareText(row.prize):'—']:[])]){const td=document.createElement('td');td.textContent=String(value);tr.append(td);}table.append(tr);
   }
   paintFinalPanel($('final-details'),{summary:finalSummary,viewer:spectator?null:state.me.playerId,
     view:{seats:[],mode:cash?'cash-training':'tournament',blinds:cash?[null,final.bigBlind]:undefined},includeRanking:false});
@@ -138,8 +142,9 @@ async function poll() {
     repaintContext();
     $('final').hidden = !final;
     if (final) {
-      paintFinal(final,state);
+      // First: it drops the summary of a game this page showed before.
       void loadSummary(state,token);
+      paintFinal(final,state);
       $('final-reason').textContent = state.game.final.result === 'lose' ? '모든 인간 플레이어 탈락으로 종료되었습니다.'
         : state.game.final.result === 'abort' ? '게임이 중단되었습니다.' : '게임이 완료되었습니다.';
     }

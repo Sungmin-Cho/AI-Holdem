@@ -4,6 +4,7 @@ import {openContained} from './training-store.js';
 import {isHumanSeat} from '../shared/seat-roles.js';
 import {lstatExact} from '../shared/exact-stat.js';
 import {recordOfGameHolds,rulesOfRecord} from '../shared/hand-replay.js';
+import {placementsOf} from '../shared/tournament-equity.js';
 import {createHash} from 'node:crypto';
 
 const MAX_BYTES=256*1024,MAX_HANDS=1000,BATCH=25;
@@ -68,11 +69,13 @@ const handCountOf=engine=>{
   const completed=completedOf(engine);
   return integer(completed)&&completed>=0?completed:0;
 };
-// What a summary gives beside its hands, all of it read from the state.
+// What a summary gives beside its hands, all of it read from the state. A tournament's places
+// and prizes are public; ICM equities are the host's own displays' (tools/host-insights.js).
 const headOf=engine=>({mode:engine?.config?.mode??'tournament',handCount:handCountOf(engine),
   startStack:integer(engine?.config?.startStack)?engine.config.startStack:null,
   players:seatsOf(engine).map(seat=>({playerId:seat.playerId,name:seat.name,kind:isHumanSeat(seat)?'human':'ai',net:null,
-    finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true}))});
+    finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true})),
+  tournament:placementsOf(engine)});
 
 /** Cache only explicitly selected public fields; keep one game, and one build for each state
  * of it that is being asked about. */
@@ -104,7 +107,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
   // One pass over the game's hands, for this state.
   const build=async(entry,sessionDir,engine,rules)=>{
     const head=headOf(engine);
-    const {mode,handCount,startStack,players}=head;
+    const {mode,handCount,startStack,players,tournament}=head;
     const playerIds=new Set(players.map(player=>player.playerId));
     const completed=completedOf(engine);
     let complete=integer(completed)&&completed>=0&&completed<=MAX_HANDS&&players.length>=2;
@@ -145,7 +148,7 @@ export function createSessionSummaryCache({openFile=openContained,yieldTurn=()=>
       if(!integer(player.net))complete=false;
     }
     if(!complete)for(const player of players)player.net=null;
-    const summary={schemaVersion:1,mode,handCount,startStack,complete,players,hands};
+    const summary={schemaVersion:1,mode,handCount,startStack,complete,players,hands,...(tournament?{tournament}:{})};
     built.set(summary,read);
     return summary;
   };
