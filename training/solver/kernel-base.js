@@ -1,5 +1,16 @@
 // What the files of the solver kernel share (pure): the kinds of a template's nodes, thrown values made into errors
 // with a code, and values of unknown origin read so that what was checked is what is used.
+//
+// What a solve promises (the numbers of cfr.js bit for bit, or a refusal with a SOLVER_ code; every worker ended and
+// every request answered) it promises for what the modules of this repository hand it:
+//   spot     what prepareKernelSpot (kernel-tree.js) returned, or a structured clone of it
+//   signal   the platform's AbortSignal, with no property of its own
+//   tree     one that createSolver (cfr.js) holds, its nodes plain objects: no proxy, no accessor
+//   worker   a Worker of node:worker_threads, or one that, like it, does not touch the memory of a message it has sent
+//   others   (utility tables, numbers, options) plain values
+// Anything else may be refused, and much of it is, but that is not promised: a proxy whose traps run code, a signal
+// with a constructor or an internal symbol of its own, a description written by hand, a worker that takes back a buffer
+// it has sent.
 export const NODE = Object.freeze({ DECISION: 0, FOLD: 1, SHOWDOWN: 2, EXIT: 3 });
 
 function coded(code, message) {

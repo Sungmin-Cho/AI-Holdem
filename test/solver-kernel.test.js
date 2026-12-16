@@ -457,6 +457,33 @@ test('bound storage cannot be replaced: every bound property is fixed in place, 
   }
 });
 
+test('storage is one game\'s from the moment it is checked: no other game can be bound to it while it is fixed in place', () => {
+  const one = { ...SMALL_RIVER, ranges: [{ AA: 1 }, { QQ: 1 }] };
+  const other = prepareKernelSpot({ ...one, ranges: [{ JJ: 1 }, { QQ: 1 }] });
+  for (const passed of [true, false]) {
+    const spot = prepareKernelSpot(one);
+    const { tree, solver, nodes } = referenceFor(spot, one);
+    solver.iterate();
+    const before = nodes.map((node) => node.regret.slice());
+    const codes = [];
+    const real = nodes[0];
+    // A node that binds its tree to the other game as its first property is fixed, and passes the refusal on or not.
+    nodes[0] = new Proxy(real, { defineProperty(target, key, descriptor) {
+      if (codes.length === 0) {
+        try { sealBinding(other, nodes); codes.push(null); } catch (error) { codes.push(error.code); if (passed) throw error; }
+      }
+      return Reflect.defineProperty(target, key, descriptor);
+    } });
+    assert.equal(codeOf(() => sealBinding(spot, nodes)), passed ? 'SOLVER_INTERNAL' : null);
+    assert.deepEqual(codes, ['SOLVER_INTERNAL']);
+    nodes[0] = real;
+    // Refused or not, the memory is the first game's from then on.
+    assert.equal(codeOf(() => bindStorage(other, tree)), 'SOLVER_INTERNAL');
+    assert.equal(codeOf(() => bindStorage(spot, tree)), null);
+    assert.deepEqual(nodes.map((node) => node.regret), before);
+  }
+});
+
 test('memory taken away from the storage breaks the solve: nothing is computed on an array that holds nothing', () => {
   const kernelSpot = prepareKernelSpot(ONE_EACH);
   for (const key of ['regret', 'sum']) {
@@ -1063,6 +1090,8 @@ test('a spot is its description: one string for one game, from which every solve
     // The same game in other words: not its description.
     [`${spot.description} `, 'SOLVER_SPEC_INVALID'], [JSON.stringify({ ...said, pot: undefined, stack: undefined }).replace(/}$/, `,"stack":${said.stack},"pot":${said.pot}}`), 'SOLVER_SPEC_INVALID'],
     [JSON.stringify({ ...said, pot: said.pot + 1e-6 }), 'SOLVER_SPEC_INVALID'], [JSON.stringify({ ...said, rootState: null }), 'SOLVER_SPEC_INVALID'], [JSON.stringify({ ...said, ranges: [{}, { AA: 1 }] }), 'SOLVER_RANGE_EMPTY'], [JSON.stringify({ ...said, line: [{ player: 1, kind: 'check' }] }), 'SOLVER_LINE_INVALID'],
+    // A line the betting allows that leads to no decision, or a line where there is none to make.
+    [JSON.stringify({ ...said, line: [check, { player: 1, kind: 'check' }] }), 'SOLVER_LINE_INVALID'], [JSON.stringify({ ...said, stack: 0, line: [] }), 'SOLVER_LINE_INVALID'],
     [prepareKernelSpot({ ...SMALL_RIVER, pot: 11 }).description, 'SOLVER_SPEC_INVALID'], [prepareKernelSpot(SMALL_TURN).description, 'SOLVER_SPEC_INVALID']]) {
     for (const take of entries) assert.equal(codeOf(() => take({ ...spot, description })), code, String(description));
   }
@@ -1523,6 +1552,14 @@ test('a general table is checked: its shape, finite values, at most UTILITY_LIMI
     const spot = { ...kernelSpot, stack };
     assert.equal(codeOf(() => checkUtility(spot, chipUtility(spot))), 'SOLVER_SPEC_INVALID', `a stack of ${stack}`);
   }
+  // A bound that is the spot's only once it is converted (a pot given as text makes one), and a zero of the other sign.
+  const worded = { ...kernelSpot, pot: String(kernelSpot.pot) };
+  const { bound } = chipUtility(worded);
+  assert.equal(typeof bound, 'string');
+  for (const given of [bound, Number(bound)]) assert.equal(codeOf(() => checkUtility(worded, { ...chipUtility(worded), bound: given })), 'SOLVER_SPEC_INVALID', typeof given);
+  const unsigned = { ...chips, tables: chips.tables.map((values) => values.map((value) => value + 0)) };
+  assert.ok(chips.tables[0].some((value, i) => Object.is(value, -0) && Object.is(unsigned.tables[0][i], 0)));
+  assert.equal(codeOf(() => checkUtility(kernelSpot, unsigned)), 'SOLVER_SPEC_INVALID', 'a zero of the other sign');
   // Nor is a bound of 0, though every amount of such a spot is within it.
   const { templateSet } = kernelSpot;
   const nothing = { ...kernelSpot, pot: 0, stack: 0, templateSet: { ...templateSet, templates: templateSet.templates.map((T) => ({ ...T, amount: T.amount.map(() => 0) })) } };
@@ -1958,6 +1995,15 @@ test('an allocation that fails while a solve is made is refused as too large, be
     await assert.rejects(start, { code: 'SOLVER_TOO_LARGE', message: 'Array buffer allocation failed' }, `threads ${threads}`);
     assert.equal(made, parts);
   }
+  // Nor one that fails as the storage is put together to be given out: the solve ends with it.
+  const solver = await createWorkerSolver({ kernelSpot, threads: 0 });
+  await solver.iterate();
+  const stop = beforeCalls(Array.prototype, 'push', () => { throw new RangeError('Array buffer allocation failed'); });
+  let given;
+  try { given = solver.exportFinal(); } finally { stop(); }
+  await assert.rejects(given, { code: 'SOLVER_TOO_LARGE', message: 'Array buffer allocation failed' });
+  assert.equal(solver.state, 'broken');
+  for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code: 'SOLVER_TOO_LARGE' }, operation);
   // Nor is what comes before the storage told otherwise: the spot made again, its utility, the estimate.
   const { Float64Array: wide } = globalThis;
   for (const threads of [0, 1, 2]) {

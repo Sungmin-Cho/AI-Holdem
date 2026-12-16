@@ -90,6 +90,28 @@ test('a river spot has nothing to split: any thread count runs one whole worker'
   assert.ok(whole.bytes.regrets.equals(local.bytes.regrets) && whole.bytes.sums.equals(local.bytes.sums));
 });
 
+test('a solve says how many blocks each part takes in lanes, and which of their terminals', async () => {
+  // A river block with five showdowns: those are batched when nothing is forced, its folds never are.
+  const river = prepareKernelSpot(presetSpec('river', 'light'));
+  const turn = prepareKernelSpot({ ...presetSpec('turn', 'light'), ranges: TURN.ranges });
+  for (const [label, kernelSpot, threads, parts] of [['river', river, 0, 2], ['river', river, 1, 2], ['turn', turn, 0, 2], ['turn', turn, 1, 2], ['turn', turn, 2, 3]]) {
+    for (const lanes of [null, 0, LANES]) {
+      const solver = await createWorkerSolver({ kernelSpot, threads, lanes, createWorker: fakeWorkers().createWorker, ...FAST });
+      const seen = solver.diagnostics.lanes;
+      assert.equal(seen.length, parts);
+      for (const { role, forced, blocks, fold, showdown } of seen) {
+        const at = `${label}, threads ${threads}, lanes ${lanes}, ${role}`;
+        assert.equal(forced, lanes, at);
+        // Every part chooses for all the templates of the spot; the first block of a turn ends in no showdown.
+        if (lanes === null) assert.deepEqual([blocks > 0, fold, showdown], [true, 0, blocks], at);
+        else if (lanes === 0) assert.deepEqual([blocks, fold, showdown], [0, 0, 0], at);
+        else assert.deepEqual([blocks > 0, fold, showdown], [true, blocks, blocks], at);
+      }
+      await solver.close();
+    }
+  }
+});
+
 test('a first street that decides nothing (both all in) runs one whole worker whatever the thread count', async () => {
   const description = { ...TURN, stack: 0 };
   const kernelSpot = prepareKernelSpot(description);
@@ -471,8 +493,14 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
     await failing({ threads, code: 'SOLVER_WORKER_FAILED',
       act: (solver, fakes) => { fakes.created[threads - 1].postMessage = () => { throw new Error('could not be cloned'); }; return solver.iterate(); } });
   }
-  // A worker error with a kernel code passes that code on.
-  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_TOO_LARGE', tamper: onEval((message) => ({ protocol: 1, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no' })) });
+  // A worker error with a kernel code passes that code on, and only such a one: another code, or a list that reads as one,
+  // is no reason of ours.
+  for (const threads of [1, 2]) {
+    for (const [given, code] of [['SOLVER_TOO_LARGE', 'SOLVER_TOO_LARGE'], ['ERR_OTHER', 'SOLVER_WORKER_FAILED'], [['SOLVER_TOO_LARGE'], 'SOLVER_WORKER_FAILED'], [undefined, 'SOLVER_WORKER_FAILED']]) {
+      await failing({ threads, act: (solver) => solver.iterate(), code,
+        tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? { protocol: 1, seq: message.seq, type: 'error', code: given, message: 'no' } : message) });
+    }
+  }
   // Silence past the round trip.
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval(() => null), options: { roundTripMs: 200 } });
   // A second copy of an answer: one nobody asked for (the solve idle), or not the answer to the request now pending.
@@ -644,7 +672,9 @@ test('an already aborted signal starts nothing; a signal that is none is refused
     const fakes = fakeWorkers();
     await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: AbortSignal.abort(), ...FAST }), { code: 'SOLVER_CLOSED' });
     const claims = Object.assign(Object.create(AbortSignal.prototype, { aborted: { value: false } }), { addEventListener() {}, removeEventListener() {} });
-    for (const signal of [{ aborted: false }, new EventTarget(), 1, Object.create(AbortSignal.prototype), claims]) {
+    // It can be listened to, but nothing can be told of it being aborted.
+    const poses = Object.setPrototypeOf(new EventTarget(), AbortSignal.prototype);
+    for (const signal of [{ aborted: false }, new EventTarget(), 1, Object.create(AbortSignal.prototype), claims, poses]) {
       await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal, ...FAST }), { code: 'SOLVER_SPEC_INVALID' });
     }
     // A signal that says of itself it is not aborted, while it is.
@@ -744,14 +774,18 @@ test('an abort ends an idle solve at once, whatever its signal was made to say b
 test('what a signal carries of its own takes nothing from the end of a solve, however it ends', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const throwing = () => { throw new Error('unlisten failed'); };
-  for (const threads of [0, 1, 2]) {
+  const leave = (signal) => EventTarget.prototype.removeEventListener.call(signal, 'abort', () => {});
+  // A method of its own is not called; without a constructor not even the platform's method takes the signal.
+  for (const threads of [0, 1, 2]) for (const own of ['removeEventListener', 'constructor']) {
     for (const end of ['close', 'exportFinal', 'abort', 'worker', 'request']) {
       if (threads === 0 && (end === 'worker' || end === 'request')) continue;
+      if (own === 'constructor' && end === 'abort') continue; // nor can it be aborted then
       const controller = new AbortController();
       const fakes = fakeWorkers({ tamper: ({ message }) => (end === 'request' && message.type !== 'ready' ? null : message) });
       const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
-      controller.signal.removeEventListener = throwing;
-      const label = `threads ${threads}: ${end}`;
+      controller.signal[own] = own === 'constructor' ? null : throwing;
+      if (own === 'constructor') assert.throws(() => leave(controller.signal));
+      const label = `threads ${threads}, ${own}: ${end}`;
       let code = 'SOLVER_CLOSED';
       if (end === 'close') assert.deepEqual(await solver.close(), { confirmed: true }, label);
       else if (end === 'exportFinal') assert.equal((await solver.exportFinal()).sums.length > 0, true, label);
@@ -763,13 +797,35 @@ test('what a signal carries of its own takes nothing from the end of a solve, ho
         await running;
       }
       for (const operation of ['iterate', 'exploitability', 'exportFinal']) await assert.rejects(solver[operation](), { code }, label);
-      // It listens no more, and an abort now ends nothing again.
-      assert.equal(getEventListeners(controller.signal, 'abort').length, 0, label);
+      // It listens no more (or could not be left), and an abort now ends nothing again.
+      delete controller.signal.constructor;
+      assert.equal(getEventListeners(controller.signal, 'abort').length, own === 'constructor' ? 1 : 0, label);
       const { state } = solver;
       controller.abort();
       assert.deepEqual([solver.state, await solver.close()], [state, { confirmed: true }], label);
       assert.ok(fakes.created.every((worker) => worker.exited), label);
     }
+  }
+  for (const threads of [0, 1, 2]) {
+    // One that cannot be listened to is refused, before any worker is made.
+    const { signal } = new AbortController();
+    signal.constructor = null;
+    const none = fakeWorkers();
+    await assert.rejects(createWorkerSolver({ kernelSpot, threads, createWorker: none.createWorker, signal, ...FAST }), { code: 'SOLVER_SPEC_INVALID', message: 'signal' }, `threads ${threads}`);
+    assert.equal(none.created.length, 0);
+    // And it is left last: every worker has been asked to end by then.
+    if (threads === 0) continue;
+    const controller = new AbortController();
+    const fakes = fakeWorkers();
+    const asked = [];
+    const stop = beforeCalls(EventTarget.prototype, 'removeEventListener', () => { asked.push(fakes.created.map((worker) => worker.terminateCalls)); });
+    try {
+      const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, signal: controller.signal, ...FAST });
+      asked.length = 0;
+      const closing = solver.close();
+      assert.deepEqual(asked, [Array(threads).fill(1)]);
+      assert.deepEqual(await closing, { confirmed: true });
+    } finally { stop(); }
   }
 });
 
@@ -1218,6 +1274,23 @@ test('the spare child-vector buffer goes back to its own player when the two ran
   for (let it = 0; it < 3; it += 1) reference.solver.iterate();
   const bytes = kernelBytes(await solver.exportFinal());
   assert.ok(bytes.regrets.equals(referenceBytes(reference.nodes).regrets));
+  // One that is not of exactly the answer's length is left alone, and the answer made anew.
+  const entries = planSplit(kernelSpot, { threads: 2 }).entries[0];
+  const n = kernelSpot.hands.map((hands) => hands.c1.length);
+  const reach = new Float64Array(planSplit(kernelSpot).slots * n[1]).fill(1);
+  let first = null;
+  for (const [more, kept] of [[null, false], [0, true], [1, false], [-1, false]]) {
+    const answers = [];
+    const handle = createWorkerHandler('shard', (message) => answers.push(message));
+    handle({ protocol: 1, seq: 1, type: 'init', spot: kernelSpot, utility: chipUtility(kernelSpot), lanes: null, entries });
+    const spare = more === null ? undefined : new Float64Array(entries.length * n[0] + more).fill(7);
+    handle({ protocol: 1, seq: 2, type: 'eval', previous: 0, pl: 0, mode: 0, reach, spare });
+    const { type, buffer } = answers[1];
+    assert.deepEqual([type, buffer.length, buffer === spare], ['outs', entries.length * n[0], kept], `${more} cells more`);
+    first ??= buffer;
+    assert.deepEqual(buffer, first);
+    if (spare && !kept) assert.ok(spare.every((value) => value === 7));
+  }
 });
 
 // ------------------------------------------------------------ memory
@@ -1341,6 +1414,25 @@ test('the estimate carries the measured base of the process and of each worker',
     const { total } = estimateKernelBytes(kernelSpot, { threads });
     assert.ok(total > bytes * 1024 ** 2 && total < (bytes + 8) * 1024 ** 2, `threads ${threads}: ${total}`);
   }
+});
+
+test('the coordinator of one whole worker makes nothing to solve with, as its estimate says', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const { Float64Array: wide } = globalThis;
+  // From the last worker's answer to its start until the solver is there, only the coordinator runs.
+  const madeBy = async (threads) => {
+    let made = 0;
+    let answers = 0;
+    const { createWorker } = fakeWorkers({ tamper: ({ message }) => {
+      answers += 1;
+      if (answers === threads) globalThis.Float64Array = new Proxy(wide, { construct(target, args) { made += 1; return new target(...args); } });
+      return message;
+    } });
+    try { await (await createWorkerSolver({ kernelSpot, threads, createWorker, ...FAST })).close(); } finally { globalThis.Float64Array = wide; }
+    return made;
+  };
+  assert.equal(await madeBy(1), 0);
+  assert.ok(await madeBy(2) > 0, 'the vectors of the split, where there is one');
 });
 
 test('a solve over the limit is refused before any worker starts; at the limit it starts', async () => {

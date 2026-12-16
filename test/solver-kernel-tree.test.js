@@ -203,6 +203,23 @@ test('prepareKernelSpot takes a flop spot, which the lab still refuses', () => {
     treeDigest(buildTree({ street: 'flop', pot: 10, stack: 5, config, deck: spot.deck })));
 });
 
+test('a template says -1 where a node has nothing to say: no player, no decision, no exit, no cells', () => {
+  const { DECISION, FOLD, EXIT } = NODE;
+  const kinds = new Set();
+  for (const change of [{}, { stack: 0 }]) {
+    const { templateSet, layout } = prepareKernelSpot({ ...SPEC, ...change });
+    templateSet.templates.forEach((T, t) => T.kind.forEach((kind, node) => {
+      kinds.add(kind);
+      const at = `template ${t}, node ${node} of kind ${kind}`;
+      for (const [array, said] of [[T.player, kind === DECISION || kind === FOLD], [T.decisionIndex, kind === DECISION], [T.exitIndex, kind === EXIT], [layout.templates[t].cellOffset, kind === DECISION]]) {
+        if (said) assert.ok(array[node] >= 0, at);
+        else assert.equal(array[node], -1, at);
+      }
+    }));
+  }
+  assert.equal(kinds.size, Object.keys(NODE).length);
+});
+
 test('prepareKernelSpot refuses what the lab refuses, with the same code', () => {
   const cases = [
     ['duplicate board card', { board: ['Ks', 'Ks', '4c', '7h'] }],
@@ -227,6 +244,11 @@ test('prepareKernelSpot refuses what the lab refuses, with the same code', () =>
     assert.equal(codeOf(() => prepareKernelSpot(spec)), lab, label);
     // A hole is refused where it is read, not by what trips over it later.
     if (label.startsWith('a hole') || label.startsWith('a line of one hole')) assert.equal(codeOf(() => normalizeSpec(spec)), 'SOLVER_SPEC_INVALID', label);
+  }
+  // With one exception: an amount that rounds to 0. The lab finds no such action; here it has no description already.
+  for (const change of [{ observed: { player: 0, kind: 'bet', to: 0.00001 } }, { line: [{ player: 0, kind: 'bet', to: 0.00001 }] }]) {
+    assert.equal(codeOf(() => prepareSpot(normalizeSpec({ ...SPEC, ...change }))), 'SOLVER_LINE_INVALID');
+    assert.equal(codeOf(() => prepareKernelSpot({ ...SPEC, ...change })), 'SOLVER_SPEC_INVALID');
   }
 });
 

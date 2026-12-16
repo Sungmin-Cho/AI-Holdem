@@ -18,7 +18,7 @@ import { cardInt } from '../../shared/poker-eval.js';
 import { pairMass } from './cfr.js';
 import { NODE, isObject, listOf, plainTyped } from './kernel-base.js';
 import { rangeHands } from './ranges.js';
-import { normalizeSpotFields } from './spot.js';
+import { focusOf, normalizeSpotFields } from './spot.js';
 import { STREETS, TREE_LIMITS, createBlockBuilder } from './tree.js';
 
 export const KERNEL_LIMITS = Object.freeze({
@@ -227,11 +227,12 @@ export function layoutOf(set, counts) {
 export const describeSpot = (normalized, rootState) => JSON.stringify({ ...normalized, rootState: rootStateOf(rootState) });
 
 /**
- * What a description says: { normalized, rootBlock, spot }, everything made here. `spot` is { description, street, pot,
- * stack, board (ints), deck, hands, templateSet, layout }. Refuses what normalizeSpotFields, the ranges' hands and
- * buildTemplates refuse, with the same codes, and any string but the one describeSpot gives for that spot: each spot has
- * one description, so spots are compared by it (the same cards in another board order are another spot). The limits of
- * normalizeSpotFields bound the templates of any description; `maxTemplateNodes` is for a caller who wants fewer.
+ * What a description says: { normalized, focus, spot }, everything made here. `spot` is { description, street, pot,
+ * stack, board (ints), deck, hands, templateSet, layout }, `focus` the decision its line is about (spot.js focusOf).
+ * Refuses what normalizeSpotFields, the ranges' hands, buildTemplates and focusOf refuse, with the same codes, and any
+ * string but the one describeSpot gives for that spot: each spot has one description, so spots are compared by it (the
+ * same cards in another board order are another spot). The limits of normalizeSpotFields bound the templates of any
+ * description; `maxTemplateNodes` is for a caller who wants fewer.
  */
 export function readSpot(description, maxTemplateNodes = Infinity) {
   let fields = null;
@@ -248,8 +249,9 @@ export function readSpot(description, maxTemplateNodes = Infinity) {
   for (let card = 0; card < 52; card += 1) if (!board.includes(card)) deck.push(card);
   const { rootBlock, ...templateSet } = buildTemplates({ street, pot, stack, config: normalized.tree, deck, line: normalized.line,
     observed: normalized.observed, rootState, maxTemplateNodes });
+  const focus = focusOf({ root: rootBlock }, normalized);
   const layout = layoutOf(templateSet, [hands[0].c1.length, hands[1].c1.length]);
-  return { normalized, rootBlock, spot: { description, street, pot, stack, board, deck, hands, templateSet, layout } };
+  return { normalized, focus, spot: { description, street, pot, stack, board, deck, hands, templateSet, layout } };
 }
 
 /**

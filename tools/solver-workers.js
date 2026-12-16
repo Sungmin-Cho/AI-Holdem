@@ -48,17 +48,22 @@ function abortedNow(signal) {
  * than a hint: `run` asks the signal itself (abortedNow), as every operation does, since anybody can send the event.
  * So the listener stays after a false one. addAbortListener gives it what only Node can (an earlier listener that stops
  * the event does not hide it); it is handed not the signal but its two methods, as the signal was born with them and
- * without `once`, so nothing the signal carries of its own is read, and neither listening nor stopping can throw.
+ * without `once`, so no method the signal carries of its own is called. Node's own methods still read things of the
+ * signal and can throw: one that cannot be listened to is refused, and one that cannot be left keeps a listener that
+ * finds the solve ended.
  */
 function onAbort(signal, run) {
   if (signal === null) return () => {};
   const { addEventListener, removeEventListener } = EventTarget.prototype;
-  const listening = addAbortListener({
-    aborted: false,
-    addEventListener: (type, listener, options) => addEventListener.call(signal, type, listener, { ...options, once: false }),
-    removeEventListener: (type, listener) => removeEventListener.call(signal, type, listener),
-  }, run);
-  return () => listening[Symbol.dispose]();
+  let listening;
+  try {
+    listening = addAbortListener({
+      aborted: false,
+      addEventListener: (type, listener, options) => addEventListener.call(signal, type, listener, { ...options, once: false }),
+      removeEventListener: (type, listener) => removeEventListener.call(signal, type, listener),
+    }, run);
+  } catch { throw coded('SOLVER_SPEC_INVALID', 'signal'); }
+  return () => { try { listening[Symbol.dispose](); } catch { /* it stays on the signal */ } };
 }
 
 /** The options of a worker of `role` ('whole' or 'shard'): its own heap limit, none of the parent's flags. */
@@ -105,10 +110,11 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
  *   roundTripMs   how long a worker may take to answer one request
  *   terminateMs   how long to wait for every worker's end when closing
- *   createWorker  (role) => a Worker (tests inject faults here)
+ *   createWorker  (role) => a Worker, or what behaves as one: it does not touch the memory of a message it has sent
+ *                 (tests inject faults here)
  *   lanes         0 or 8 forces the kernel's terminal lanes in every part (tests); null chooses per block
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
- * not confirmed.
+ * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
 export async function createWorkerSolver({ kernelSpot, threads = 0, maxBytes = Infinity, utility = null, signal = null,
   roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null } = {}) {
@@ -249,19 +255,22 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     return run;
   }
 
+  // The requests still out are refused and the workers asked to end first; the signal is left last, since that runs code
+  // that is not ours.
   function fail(error) {
     if (!failure) {
       failure = error;
       state = error.code === 'SOLVER_CLOSED' ? 'closed' : 'broken';
       split?.breakWith(error);
-      forget();
       for (const { pending } of records) {
         if (!pending) continue;
         clearTimeout(pending.timer);
         pending.reject(error);
       }
     }
-    return endAll();
+    const ending = endAll();
+    forget();
+    return ending;
   }
   // As in localSolver: asked when an operation starts, and again just before its result is taken. Once the solve has
   // failed nothing is done again here (fail() would end its workers once more).

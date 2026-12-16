@@ -5,7 +5,7 @@ import { NODE, isObject, listOf } from './kernel-base.js';
 import { estimateKernelBytes } from './kernel-split.js';
 import { KERNEL_LIMITS, buildTemplates, describeSpot, layoutOf, ownSpot, readSpot } from './kernel-spot.js';
 import { decisionCells, sealBinding } from './kernel.js';
-import { focusOf, normalizeSpotFields } from './spot.js';
+import { normalizeSpotFields } from './spot.js';
 import { STREETS } from './tree.js';
 
 export { KERNEL_LIMITS, NODE, buildTemplates, decisionCells, layoutOf };
@@ -57,7 +57,8 @@ export function expandTemplates(set) {
 /**
  * Everything the kernel needs to solve a spot, from a spot description (the lab's format, any postflop street).
  * Checks it with the lab's own checks (spot.js normalizeSpotFields and focusOf), so a spot the lab refuses is refused
- * here with the same code; the lab itself still solves only the turn and the river. Builds no tree: the templates and
+ * here with the same code (except an action whose amount rounds to 0: SOLVER_SPEC_INVALID here, SOLVER_LINE_INVALID in
+ * the lab); the lab itself still solves only the turn and the river. Builds no tree: the templates and
  * the layout are computed, the memory a solve needs is estimated (estimateKernelBytes, no worker), and a spot over
  * `maxBytes` is refused with SOLVER_TOO_LARGE before anything large is allocated. `maxTemplateNodes` and `rootState`
  * are buildTemplates'.
@@ -67,10 +68,10 @@ export function expandTemplates(set) {
  * the spot in one string: every solve makes the rest from it again, and refuses a spot that says anything else.
  */
 export function prepareKernelSpot(spec, { maxBytes = KERNEL_LIMITS.maxBytes, maxTemplateNodes = KERNEL_LIMITS.maxTemplateNodes, rootState = null } = {}) {
-  const { normalized, rootBlock, spot } = readSpot(describeSpot(normalizeSpotFields(spec, STREETS), rootState), maxTemplateNodes);
+  const { focus, spot } = readSpot(describeSpot(normalizeSpotFields(spec, STREETS), rootState), maxTemplateNodes);
   const bytes = estimateKernelBytes(spot, { threads: 0 }).total;
   if (!(bytes <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the spot needs more memory than the limit');
-  return { ...spot, focus: focusOf({ root: rootBlock }, normalized), bytes };
+  return { ...spot, focus, bytes };
 }
 
 /**

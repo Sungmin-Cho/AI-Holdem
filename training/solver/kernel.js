@@ -74,7 +74,8 @@ const BOUND = new WeakMap();
  * be a Float32Array of exactly the node's cells on an ordinary ArrayBuffer of its own (plainTyped), since two
  * decisions on one buffer would pass every length check and still write into each other, and one that was bound before
  * must have been bound to this spot (another game's solve would be written over it). SOLVER_INTERNAL otherwise, before
- * anything is written.
+ * anything is written. From there on the memory is this spot's, even if the binding is refused below: what follows can
+ * run code of the nodes, which must not bind it to another game meanwhile.
  *
  * Then what was checked is fixed: no property can be added to the arrays, nor their prototype changed (first, since
  * fixing a node can run code of its own); each node's `regret` and `sum` become data properties holding the checked
@@ -102,6 +103,7 @@ export function sealBinding(given, nodes) {
       buffers.add(typed.buffer);
     }
   }
+  for (const buffer of buffers) BOUND.set(buffer, spot.description);
   for (const arrays of [regret, sum]) arrays.forEach((array) => Object.preventExtensions(array));
   for (let k = 0; k < cells.length; k += 1) {
     try {
@@ -112,7 +114,6 @@ export function sealBinding(given, nodes) {
     }
   }
   const binding = Object.freeze({ nodes: Object.freeze(held), regret: Object.freeze(regret), sum: Object.freeze(sum) });
-  for (const buffer of buffers) BOUND.set(buffer, spot.description);
   SEALED.set(binding, { description: spot.description, cells });
   return binding;
 }
