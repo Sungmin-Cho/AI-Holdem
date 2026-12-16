@@ -1393,7 +1393,11 @@ test('a general utility with ties: gains and values as an enumeration says, ever
     fold: (amount, folder, p) => (folder === p ? -amount / 2 - p : amount + 2 * p),
     showdown: (amount, p) => ({ win: amount + 3 * p, lose: -amount + p, tie: 0.4 * amount - p }),
   };
-  for (const [description, utility] of [[ties, odd], [SMALL_TURN, odd], [ties, skewed], [SMALL_TURN, skewed]]) {
+  // The first hand of both players is the same two cards: a hand's own copy is left out of its ties from index 0 on.
+  const twins = { ...ties, ranges: [{ KK: 1, 77: 1, 66: 0.3 }, { KK: 1, 88: 1, 66: 0.5 }] };
+  const first = prepareKernelSpot(twins).hands.map(({ c1, c2 }) => [c1[0], c2[0]]);
+  assert.deepEqual(first[0], first[1]);
+  for (const [description, utility] of [[ties, odd], [SMALL_TURN, odd], [ties, skewed], [SMALL_TURN, skewed], [twins, odd], [twins, skewed]]) {
     const { kernelSpot, local } = solveWith(description, (spot) => utilityTable(spot, utility), 9);
     const { gains } = local.solver.exploitability();
     const tree = treeFor(kernelSpot, description);
