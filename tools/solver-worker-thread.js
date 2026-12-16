@@ -1,0 +1,105 @@
+// A worker thread of the solver kernel (tools/solver-workers.js is the coordinator). Two roles:
+//   whole  the whole split solver of training/solver/kernel-split.js in this thread (one worker, threads: 1, or a
+//          spot with no street to split at): iterate, exploitability and export, one message pair per operation
+//   shard  the entries the coordinator gives it (one child block per (slot, card)): evaluated on request, for the
+//          coordinator's upper part
+// Every message carries `protocol` and the coordinator's `seq`; a failure inside is answered as { type: 'error',
+// code } (kernel-base.js asCoded: a RangeError, a failed allocation, as SOLVER_TOO_LARGE; an error without a kernel code,
+// as those thrown here, as SOLVER_INTERNAL). The handler is exported so that tests can run it in the main thread
+// behind a fake worker.
+import { parentPort, workerData } from 'node:worker_threads';
+import { asCoded, isObject, plainTyped } from '../training/solver/kernel-base.js';
+import { createPart } from '../training/solver/kernel.js';
+import { ownSpot } from '../training/solver/kernel-spot.js';
+import { createLocalSolver } from '../training/solver/kernel-split.js';
+import { checkUtility } from '../training/solver/kernel-utility.js';
+
+export const PROTOCOL = 1;
+
+const lanesOf = (part) => ({ forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown });
+
+/**
+ * The message handler of one worker of `role`. `post(message, transfer)` answers the coordinator. Returns
+ * `handle(message)`: `init` once, then the requests of the role, then nothing after an export or `close`.
+ */
+export function createWorkerHandler(role, post) {
+  if (!['whole', 'shard'].includes(role)) throw asCoded(new Error('worker role'));
+  // What the worker solves with: a shard part, or the whole local solve. null before `init` and once it is given up.
+  let held = null;
+  let done = false;
+  const reply = (seq, type, body = {}, transfer = []) => post({ protocol: PROTOCOL, seq, type, ...body }, transfer);
+
+  const exported = (pages) => {
+    // The storage leaves with the message (transfer, not a copy): nothing of it stays here.
+    held = null;
+    done = true;
+    return { type: 'pages', body: { regrets: pages.regrets, sums: pages.sums },
+      transfer: [...pages.regrets, ...pages.sums].map((array) => array.buffer) };
+  };
+  const shard = {
+    __proto__: null,
+    init({ spot: given, utility, lanes, entries }) {
+      const spot = ownSpot(given);
+      const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries });
+      held = { part, count: entries.length };
+      return { type: 'ready', body: { bytes: part.storageBytes, cells: part.storageBytes / 8, lanes: [lanesOf(part)] } };
+    },
+    eval({ previous, pl, mode, reach, spare }) {
+      const { part, count } = held;
+      const length = count * part.size[pl];
+      // The vector the coordinator has finished with comes back and is written again (no allocation per traversal).
+      const outs = plainTyped(spare, 'Float64Array')?.length === length ? spare : new Float64Array(length);
+      part.begin(previous);
+      part.evaluate(pl, mode, reach, outs);
+      return { type: 'outs', body: { buffer: outs }, transfer: [outs.buffer] };
+    },
+    export: () => exported(held.part.pages()),
+  };
+  const whole = {
+    __proto__: null,
+    init({ spot: given, utility, lanes }) {
+      const spot = ownSpot(given);
+      held = createLocalSolver({ spot, utility: checkUtility(spot, utility), lanes });
+      const { upper, shard: below } = held.parts;
+      const bytes = upper.storageBytes + below.storageBytes;
+      return { type: 'ready', body: { bytes, cells: bytes / 8, lanes: [lanesOf(upper), lanesOf(below)] } };
+    },
+    iterate: () => ({ type: 'done', body: { iteration: held.solver.iterate() } }),
+    exploitability() {
+      const value = held.solver.exploitability();
+      return { type: 'value', body: typeof value === 'number' ? { gap: value } : { gains: value.gains } };
+    },
+    export: () => exported(held.pages()),
+  };
+  const handlers = role === 'shard' ? shard : whole;
+
+  return function handle(message) {
+    let seq;
+    try {
+      seq = message?.seq;
+      if (!isObject(message) || message.protocol !== PROTOCOL) throw new Error('protocol');
+      const { type } = message;
+      // By a string only: anything else is turned into one when it is compared or looked up (['init'] would set it up
+      // again).
+      if (typeof type !== 'string') throw new Error('a message of no type');
+      if (type === 'close') { held = null; done = true; return; }
+      if (type === 'init' ? held !== null || done : held === null) throw new Error(`${type} out of turn`);
+      const handler = handlers[type];
+      if (!handler) throw new Error('unknown message');
+      const answer = handler(message);
+      reply(seq, answer.type, answer.body, answer.transfer ?? []);
+    } catch (error) {
+      // Whatever was thrown: an allocation that failed is SOLVER_TOO_LARGE, and a value that cannot be converted to
+      // text is still answered.
+      const failure = asCoded(error);
+      reply(seq, 'error', { code: failure.code, message: failure.message });
+    }
+  };
+}
+
+// Started as a worker of ours (another thread that only imports this module has no such role, the main thread no
+// workerData).
+if (['whole', 'shard'].includes(workerData?.role)) {
+  const handle = createWorkerHandler(workerData.role, (message, transfer) => parentPort.postMessage(message, transfer));
+  parentPort.on('message', handle);
+}
