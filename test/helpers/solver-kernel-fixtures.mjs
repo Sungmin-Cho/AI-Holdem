@@ -257,4 +257,39 @@ export function strategyDifference(tree, hands, first, second) {
   return mass > 0 ? weighted / mass : 0;
 }
 
+/**
+ * Calls `hook(n)` before the n-th call of `object[key]` from now on, until the returned function is called. A solve reads
+ * nothing of its caller's while it runs, so a test that has to act (or to fail something) in the middle of an operation
+ * does it in a built-in the kernel calls there: FILL in every traversal of any part, Math.abs where the split order
+ * checks child vectors (in the coordinator's thread only).
+ */
+export function beforeCalls(object, key, hook) {
+  const own = object[key];
+  let calls = 0;
+  object[key] = function called(...args) {
+    calls += 1;
+    hook(calls);
+    return own.apply(this, args);
+  };
+  return () => { object[key] = own; };
+}
+export const FILL = [Object.getPrototypeOf(Float64Array.prototype), 'fill'];
+
+/** A spot (or any plain data) with every list and typed array of it copied: nothing in it is the original's. */
+export const copyOf = (value) => structuredClone(value);
+
+/** Empties everything `value` is made of: typed arrays zeroed and their memory taken away, lists cleared, fields gone. */
+export function ruin(value) {
+  if (ArrayBuffer.isView(value)) {
+    if (value.length === 0) return; // gone already
+    value.fill(0);
+    structuredClone(value.buffer, { transfer: [value.buffer] });
+    return;
+  }
+  if (typeof value !== 'object' || value === null) return;
+  for (const key of Object.keys(value)) ruin(value[key]);
+  if (Array.isArray(value)) value.length = 0;
+  else for (const key of Object.keys(value)) delete value[key];
+}
+
 export { cardInt };

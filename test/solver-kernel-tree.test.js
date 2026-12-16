@@ -11,7 +11,7 @@ import { buildTree, normalizeTreeConfig } from '../training/solver/tree.js';
 import { TREE_PRESETS } from '../training/solver/presets.js';
 import { focusOf, normalizeSpec, prepareSpot } from '../training/solver/spot.js';
 import { buildTemplates, expandTemplates, layoutOf, prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { NODE } from '../training/solver/kernel.js';
+import { NODE } from '../training/solver/kernel-base.js';
 import { scanModule } from './helpers/module-scan.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -148,7 +148,10 @@ test('buildTemplates refuses what buildTree refuses, with the same code, and tak
   const raises = (count) => Array.from({ length: count }, (_, i) => ({ player: i % 2, kind: i ? 'raise' : 'bet', to: i + 1 }));
   const refused = [{ street: 'preflop' }, { street: undefined }, { pot: 0 }, { pot: -1 }, { pot: NaN }, { pot: Infinity }, { pot: '10' },
     { stack: -1 }, { stack: NaN }, { stack: Infinity }, { stack: '100' }, { line: raises(10) }, { line: raises(9), observed: raises(10)[9] },
-    { stack: 0, line: [{ player: 0, kind: 'check' }] }, { stack: 0, observed: { player: 0, kind: 'bet', to: 5 } }, { line: [{ player: 1, kind: 'check' }] }];
+    { stack: 0, line: [{ player: 0, kind: 'check' }] }, { stack: 0, observed: { player: 0, kind: 'bet', to: 5 } }, { line: [{ player: 1, kind: 'check' }] },
+    // A step that is none (the lab's own check of a line refuses a hole before any tree is built).
+    { line: Array(1) }];
+  assert.equal(codeOf(() => buildTree({ ...args, line: Array(1) })), 'SOLVER_LINE_INVALID');
   for (const change of refused) {
     const code = codeOf(() => buildTree({ ...args, ...change }));
     assert.match(String(code), /^SOLVER_/, JSON.stringify(change));
@@ -172,7 +175,7 @@ test('the templates of one street are shared: a template stands for every block 
 test('the kernel files import nothing from node: or tools/ (pure, like the rest of training/)', () => {
   const dir = path.join(ROOT, 'training/solver');
   const files = fs.readdirSync(dir).filter((name) => /^kernel.*\.js$/.test(name));
-  assert.deepEqual(files.sort(), ['kernel-split.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel.js']);
+  assert.deepEqual(files.sort(), ['kernel-base.js', 'kernel-split.js', 'kernel-spot.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel.js']);
   for (const name of files) {
     const scan = scanModule(fs.readFileSync(path.join(dir, name), 'utf8'));
     assert.deepEqual(scan.unresolved, [], `${name}: every load is a literal`);
@@ -319,6 +322,8 @@ test('prepareKernelSpot refuses a spot over the byte limit before it allocates t
     assert.equal(codeOf(() => layoutOf(leading(from, to), [1, 1])), 'SOLVER_INTERNAL', `${from.id} to ${to}`);
   }
   assert.doesNotThrow(() => layoutOf(leading(turns[1], river.id), [1, 1]));
+  // The street after by its number, not by what reads as it.
+  assert.equal(codeOf(() => layoutOf({ ...flopSet, templates: flopSet.templates.map((T) => (T.street === 2 ? { ...T, street: '2' } : T)) }, [1, 1])), 'SOLVER_INTERNAL');
   // A template that goes by another's number: the exits that lead to it lead to nothing.
   for (const renamed of [river, turns[0], flopSet.templates[flopSet.root]]) {
     for (const id of [undefined, turns[1].id, 999, -1, String(renamed.id)]) {

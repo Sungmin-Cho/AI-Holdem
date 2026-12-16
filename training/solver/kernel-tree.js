@@ -1,176 +1,20 @@
-// Templates and storage layout of the solver kernel (pure: no I/O, no clock, no randomness).
-//
-// The betting tree below a chance node does not depend on the card dealt: it depends only on the street and on what
-// each player has in (the same for both once a street closes). A template is one such street block, built once per
-// (street, commitment) by the rules of tree.js (createBlockBuilder). The first street's block carries the observed
-// line and the starting state, so it is a template of its own. A deal exit of a template points at a template of the
-// next street; the cards it deals are those of the deck not dealt yet, in deck order, as in buildTree. After an
-// all-in the exit points at a runout template: no decision, only the cards left to deal and the showdown.
-//
-// An instance of a template is one block of the whole tree, addressed by the (exit, card) path from the root. Every
-// instance of a template has the same size, so where an instance's cells sit in the storage is arithmetic (layoutOf):
-// no table of instances is built, and no tree object either.
-import { cardInt } from '../../shared/poker-eval.js';
-import { STREETS, TREE_LIMITS, createBlockBuilder } from './tree.js';
-import { rangeHands } from './ranges.js';
-import { pairMass } from './cfr.js';
-import { focusOf, normalizeSpotFields } from './spot.js';
+// Kernel spots from the outside (pure: no I/O, no clock, no randomness): preparing one from a description in the lab's
+// format, the tree its templates stand for, and pairing it with a tree buildTree built, whose storage the kernel then
+// shares. What a spot is made of is in kernel-spot.js.
+import { NODE, isObject, listOf } from './kernel-base.js';
 import { estimateKernelBytes } from './kernel-split.js';
-import { NODE, decisionCells, isObject, sealBinding } from './kernel.js';
+import { KERNEL_LIMITS, buildTemplates, describeSpot, layoutOf, ownSpot, readSpot } from './kernel-spot.js';
+import { decisionCells, sealBinding } from './kernel.js';
+import { focusOf, normalizeSpotFields } from './spot.js';
+import { STREETS } from './tree.js';
 
-export { NODE, decisionCells };
-export const KERNEL_LIMITS = Object.freeze({
-  // Nodes of all templates together: a bound on the structure, whatever the hands (a flop light tree has a few
-  // thousand).
-  maxTemplateNodes: 1_000_000,
-  // What one solve may hold at once (estimateKernelBytes) when the caller names no budget.
-  maxBytes: 16 * 1024 ** 3,
-});
-const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
+export { KERNEL_LIMITS, NODE, buildTemplates, decisionCells, layoutOf };
+const { FOLD, SHOWDOWN, EXIT } = NODE;
 
 function coded(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
-}
-
-const DEFAULT_ROOT = Object.freeze({ player: 0, checked: false });
-// The first decision of the subgame: the player out of position (the default), or the player in position after a
-// check (an oracle game that starts there). Nothing else is a state a street can start in.
-function rootStateOf(value) {
-  if (value === null) return DEFAULT_ROOT;
-  if (isObject(value) && !Array.isArray(value) && Object.keys(value).every((key) => key === 'player' || key === 'checked')) {
-    if (value.player === 0 && value.checked === false) return DEFAULT_ROOT;
-    if (value.player === 1 && value.checked === true) return { player: 1, checked: true };
-  }
-  throw coded('SOLVER_SPEC_INVALID', 'rootState');
-}
-
-/**
- * One street block (the JS nodes the builder made, exits as leaves) as a template of typed arrays, nodes in preorder,
- * and the exits it ends in, whose templates are not made yet: [template, exits].
- */
-function flatten(block, street, commit) {
-  const order = [];
-  const parentOf = [];
-  (function visit(node, parent) {
-    const at = order.length;
-    order.push(node);
-    parentOf.push(parent);
-    if (node.type === 'decision') for (const child of node.children) visit(child, at);
-  })(block, -1);
-  const size = order.length;
-  const index = new Map(order.map((node, i) => [node, i]));
-  const kind = new Uint8Array(size);
-  const player = new Int8Array(size).fill(-1);
-  const amount = new Float64Array(size);
-  const childStart = new Int32Array(size);
-  const childCount = new Int32Array(size);
-  const decisionIndex = new Int32Array(size).fill(-1);
-  const exitIndex = new Int32Array(size).fill(-1);
-  // What each player has in at a terminal (the stacks a utility table is computed from).
-  const terminalCommit = new Float64Array(2 * size);
-  const kids = [];
-  const meta = [];
-  const exits = [];
-  order.forEach((node, i) => {
-    const parent = order[parentOf[i]]; // none for the block itself
-    if (node.type === 'decision') {
-      kind[i] = DECISION;
-      player[i] = node.player;
-      decisionIndex[i] = meta.length;
-      meta.push({ actions: node.actions.map((action) => ({ kind: action.kind, to: action.to })), pot: node.pot, toCall: node.toCall,
-        commit: [node.commit[0], node.commit[1]], base: node.base });
-      childStart[i] = kids.length;
-      childCount[i] = node.children.length;
-      for (const child of node.children) kids.push(index.get(child));
-    } else if (node.type === 'fold') {
-      kind[i] = FOLD;
-      player[i] = node.folder;
-      amount[i] = node.amount;
-      terminalCommit[2 * i] = parent.commit[0];
-      terminalCommit[2 * i + 1] = parent.commit[1];
-    } else if (node.type === 'showdown') {
-      kind[i] = SHOWDOWN;
-      amount[i] = node.amount;
-      const both = parent ? Math.max(parent.commit[0], parent.commit[1]) : commit;
-      terminalCommit[2 * i] = both;
-      terminalCommit[2 * i + 1] = both;
-    } else {
-      kind[i] = EXIT;
-      exitIndex[i] = exits.length;
-      exits.push(node);
-    }
-  });
-  return [{ id: -1, street, commit, size, kind, player, amount, childStart, childCount, kids: Int32Array.from(kids),
-    decisionIndex, decisions: meta.length, exitIndex, exits: exits.length, exitTemplate: new Int32Array(exits.length),
-    meta, terminalCommit }, exits];
-}
-
-/**
- * The templates of a subgame. Takes what buildTree takes (and refuses what it refuses, with the same codes), plus
- *   rootState        the first decision: { player: 0, checked: false } (default) or { player: 1, checked: true }
- *   maxTemplateNodes SOLVER_TOO_LARGE beyond this many template nodes
- *
- * Returns { street (index of the first street), pot, stack, deck, root (template id), templates, rootBlock }.
- * `rootBlock` is the first street's block as JS nodes (exits are { type: 'exit' } leaves): the line is checked on it.
- */
-export function buildTemplates({ street, pot, stack, config, deck, line = null, observed = null, rootState = null,
-  maxTemplateNodes = KERNEL_LIMITS.maxTemplateNodes }) {
-  if (!STREETS.includes(street)) throw coded('SOLVER_SPEC_INVALID', 'street');
-  if (!(pot > 0) || !(stack >= 0) || !Number.isFinite(pot) || !Number.isFinite(stack)) throw coded('SOLVER_SPEC_INVALID', 'pot/stack');
-  const start = rootStateOf(rootState);
-  const steps = [...(line ?? []).map((step) => ({ ...step, choice: false })), ...(observed ? [{ ...observed, choice: true }] : [])];
-  if (steps.length > TREE_LIMITS.maxLineSteps + 1) throw coded('SOLVER_LINE_INVALID', 'the observed line is too long');
-  const first = STREETS.indexOf(street);
-
-  // A street both players saw through ends at an exit. Their commitments are equal there (a call matches, a check
-  // adds nothing), so one number keys the next street's template.
-  const exit = (next, commit) => ({ type: 'exit', next, commit: commit[0], allIn: commit[0] >= stack });
-  const builder = (steps0, base) => createBlockBuilder({ pot, stack, config, deck: [], steps: steps0, base, exit });
-
-  const templates = [];
-  const exitsOf = [];
-  let nodes = 0;
-  const add = (block, streetIndex, commit) => {
-    const [template, exits] = flatten(block, streetIndex, commit);
-    nodes += template.size;
-    if (nodes > maxTemplateNodes) throw coded('SOLVER_TOO_LARGE', 'the tree has too many template nodes');
-    template.id = templates.length;
-    templates.push(template);
-    exitsOf.push(exits);
-    return template.id;
-  };
-
-  const rootBuilder = builder(steps, 0);
-  let rootBlock;
-  if (stack > 0) {
-    rootBlock = rootBuilder.decide(first, start.player, [0, 0], 0, 0, start.checked, [], steps);
-  } else {
-    // Nobody acts: a line leads nowhere (unresolved below).
-    if (start !== DEFAULT_ROOT) throw coded('SOLVER_SPEC_INVALID', 'rootState');
-    rootBlock = rootBuilder.closeStreet(first, [0, 0], [], []);
-  }
-  if (!rootBuilder.resolved) throw coded('SOLVER_LINE_INVALID', 'the observed line does not lead to a decision');
-  add(rootBlock, first, 0);
-
-  // The next streets, breadth first: a template's exits point at templates made after it.
-  const byKey = new Map();
-  for (let at = 0; at < templates.length; at += 1) {
-    exitsOf[at].forEach(({ next, commit, allIn }, e) => {
-      const key = `${allIn ? 'runout' : 'street'} ${next} ${commit}`;
-      let child = byKey.get(key);
-      if (child === undefined) {
-        // After an all-in, what closeStreet does once the next card is out: another card, or the showdown.
-        const block = allIn ? builder([], commit).closeStreet(next, [commit, commit], [], [])
-          : builder([], commit).decide(next, 0, [commit, commit], 0, 0, false, [], []);
-        child = add(block, next, commit);
-        byKey.set(key, child);
-      }
-      templates[at].exitTemplate[e] = child;
-    });
-  }
-  return { street: first, pot, stack, deck: Uint8Array.from(deck), root: 0, templates, rootBlock };
 }
 
 /**
@@ -211,96 +55,41 @@ export function expandTemplates(set) {
 }
 
 /**
- * Where everything sits in the storage, for hand counts `counts` = [n0, n1].
- *
- * Per template: `cellOffset[node]` of each decision node (actions x the acting player's hands, in preorder), `cells`,
- * the cards each exit deals (`cardCount`), and the size of one instance with everything below it:
- * size(T) = cells(T) + sum over exits e of cardCount x size(child of e), and the same count of decision instances
- * (`dsize`). The k-th card's child of exit e starts at offset + exitBase[e] + k x size(child); its decisions are
- * numbered from ordinal + exitDBase[e] + k x dsize(child). The storage of the whole tree is that order: the root
- * instance's cells, then each exit's children card by card, depth first (the canonical order).
- */
-export function layoutOf(set, counts) {
-  const { templates } = set;
-  if (templates.some((template, t) => template.id !== t)) throw coded('SOLVER_INTERNAL', 'a template is not at its own number');
-  const out = new Array(templates.length);
-  const order = templates.map((template) => template.id).sort((a, b) => templates[b].street - templates[a].street || a - b);
-  for (const id of order) {
-    const T = templates[id];
-    const cellOffset = new Int32Array(T.size).fill(-1);
-    let cells = 0;
-    for (let node = 0; node < T.size; node += 1) {
-      if (T.kind[node] !== DECISION) continue;
-      cellOffset[node] = cells;
-      cells += T.childCount[node] * counts[T.player[node]];
-    }
-    // cellOffset holds 32-bit integers: a block past them would be addressed at the wrong cells.
-    if (cells > 0x7fffffff) throw coded('SOLVER_TOO_LARGE', 'a street block is too large to address');
-    const cardCount = set.deck.length - (T.street - set.street);
-    const exitBase = new Float64Array(T.exits);
-    const exitDBase = new Float64Array(T.exits);
-    let size = cells;
-    let dsize = T.decisions;
-    for (let e = 0; e < T.exits; e += 1) {
-      const below = T.exitTemplate[e];
-      const child = out[below]; // of the next street: laid out before this one
-      if (!child || templates[below].street !== T.street + 1) throw coded('SOLVER_INTERNAL', 'an exit does not lead to the next street');
-      exitBase[e] = size;
-      exitDBase[e] = dsize;
-      size += cardCount * child.size;
-      dsize += cardCount * child.dsize;
-    }
-    if (!Number.isSafeInteger(size)) throw coded('SOLVER_TOO_LARGE', 'the storage is too large to address');
-    out[id] = { cells, cellOffset, cardCount, size, dsize, exitBase, exitDBase };
-  }
-  const root = out[set.root];
-  return { counts: [counts[0], counts[1]], templates: out, cells: root.size, decisionInstances: root.dsize };
-}
-
-/**
  * Everything the kernel needs to solve a spot, from a spot description (the lab's format, any postflop street).
  * Checks it with the lab's own checks (spot.js normalizeSpotFields and focusOf), so a spot the lab refuses is refused
  * here with the same code; the lab itself still solves only the turn and the river. Builds no tree: the templates and
  * the layout are computed, the memory a solve needs is estimated (estimateKernelBytes, no worker), and a spot over
- * `maxBytes` is refused with SOLVER_TOO_LARGE before anything large is allocated.
+ * `maxBytes` is refused with SOLVER_TOO_LARGE before anything large is allocated. `maxTemplateNodes` and `rootState`
+ * are buildTemplates'.
  *
- * Returns { street, pot, stack, board (ints), deck, hands, templateSet, layout, focus, bytes }. The hands are the lab's
- * (rangeHands): the same hands in the same order as cfr.js solves them.
+ * Returns { description, street, pot, stack, board (ints), deck, hands, templateSet, layout, focus, bytes }. The hands
+ * are the lab's (rangeHands): the same hands in the same order as cfr.js solves them. `description` (kernel-spot.js) is
+ * the spot in one string: every solve makes the rest from it again, and refuses a spot that says anything else.
  */
 export function prepareKernelSpot(spec, { maxBytes = KERNEL_LIMITS.maxBytes, maxTemplateNodes = KERNEL_LIMITS.maxTemplateNodes, rootState = null } = {}) {
-  const normalized = normalizeSpotFields(spec, STREETS);
-  const board = normalized.board.map((card) => cardInt(card));
-  const hands = normalized.ranges.map((range) => rangeHands(range, board));
-  if (!(pairMass(hands) > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together on this board');
-  const deck = [];
-  for (let card = 0; card < 52; card += 1) if (!board.includes(card)) deck.push(card);
-  const { rootBlock, ...templateSet } = buildTemplates({ street: normalized.street, pot: normalized.pot, stack: normalized.stack,
-    config: normalized.tree, deck, line: normalized.line, observed: normalized.observed, rootState, maxTemplateNodes });
-  const layout = layoutOf(templateSet, [hands[0].c1.length, hands[1].c1.length]);
-  const spot = { street: normalized.street, pot: normalized.pot, stack: normalized.stack, board, deck, hands, templateSet, layout,
-    focus: null, bytes: 0 };
-  spot.bytes = estimateKernelBytes(spot, { threads: 0 }).total;
-  if (!(spot.bytes <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the spot needs more memory than the limit');
-  spot.focus = focusOf({ root: rootBlock }, normalized);
-  return spot;
+  const { normalized, rootBlock, spot } = readSpot(describeSpot(normalizeSpotFields(spec, STREETS), rootState), maxTemplateNodes);
+  const bytes = estimateKernelBytes(spot, { threads: 0 }).total;
+  if (!(bytes <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the spot needs more memory than the limit');
+  return { ...spot, focus: focusOf({ root: rootBlock }, normalized), bytes };
 }
 
 /**
  * The decision nodes of `tree` (a JS tree of the same spot, as buildTree builds it) by kernel ordinal: nodes[k] is
  * the node the k-th decision instance stands for. The two are walked together by address (every (exit, card) step),
  * so a node is never matched by its place in a traversal (the kernel numbers a block's decisions before the blocks
- * below it; buildTree numbers them depth first). Every field buildTree gives a node is compared on the way (the solver
- * that shares the storage answers from them: what is in the pot and who has put in what is part of every value it
- * reports), and the tree's own list of decisions must be the ones met, in that order. Any difference is SOLVER_INTERNAL.
+ * below it; buildTree numbers them depth first). Every field buildTree gives a node is read once and compared on the
+ * way (the solver that shares the storage answers from them: what is in the pot and who has put in what is part of
+ * every value it reports), and the tree's own list of decisions must be the ones met, in that order. Any difference is
+ * SOLVER_INTERNAL. Whose hands the tree is solved with is not in it: that the two are solved as one game is up to
+ * whoever pairs them.
  */
-export function bindTree(spot, tree) {
-  const { templateSet: set, layout } = spot;
+export function bindTree(given, tree) {
+  const { templateSet: set, layout } = ownSpot(given);
   const { templates, deck } = set;
   const fail = () => { throw coded('SOLVER_INTERNAL', 'the tree does not match the spot'); };
   if (!isObject(tree)) fail();
-  const { decisions } = tree;
-  if (!Array.isArray(decisions) || decisions.length !== layout.decisionInstances) fail();
-  const nodes = new Array(layout.decisionInstances).fill(null);
+  const decisions = listOf(tree.decisions, layout.decisionInstances) ?? fail();
+  const nodes = new Array(layout.decisionInstances);
   let met = 0;
   function walk(t, node, js, ord, dealt) {
     const T = templates[t];
@@ -319,33 +108,35 @@ export function bindTree(spot, tree) {
       const e = T.exitIndex[node];
       const child = T.exitTemplate[e];
       const C = layout.templates[child];
-      if (js.type !== 'chance' || js.street !== STREETS[T.street + 1] || !Array.isArray(js.cards) || !Array.isArray(js.children)
-        || js.cards.length !== L.cardCount || js.children.length !== L.cardCount) fail();
+      if (js.type !== 'chance' || js.street !== STREETS[T.street + 1]) fail();
+      const cards = listOf(js.cards, L.cardCount) ?? fail();
+      const children = listOf(js.children, L.cardCount) ?? fail();
       let k = 0;
       for (const card of deck) {
         if (dealt.includes(card)) continue;
-        if (js.cards[k] !== card) fail();
-        walk(child, 0, js.children[k], ord + L.exitDBase[e] + k * C.dsize, [...dealt, card]);
+        if (cards[k] !== card) fail();
+        walk(child, 0, children[k], ord + L.exitDBase[e] + k * C.dsize, [...dealt, card]);
         k += 1;
       }
       return;
     }
     const meta = T.meta[T.decisionIndex[node]];
     const count = T.childCount[node];
-    if (js.type !== 'decision' || js.player !== T.player[node] || js.street !== STREETS[T.street] || !Array.isArray(js.actions)
-      || !Array.isArray(js.children) || js.actions.length !== count || js.children.length !== count) fail();
+    if (js.type !== 'decision' || js.player !== T.player[node] || js.street !== STREETS[T.street]) fail();
+    const actions = listOf(js.actions, count) ?? fail();
+    const children = listOf(js.children, count) ?? fail();
     for (let a = 0; a < count; a += 1) {
-      if (js.actions[a]?.kind !== meta.actions[a].kind || js.actions[a]?.to !== meta.actions[a].to) fail();
+      const { kind: does, to } = actions[a] ?? {};
+      if (does !== meta.actions[a].kind || to !== meta.actions[a].to) fail();
     }
-    if (js.pot !== meta.pot || js.toCall !== meta.toCall || js.base !== meta.base || !Array.isArray(js.commit) || js.commit.length !== 2
-      || js.commit[0] !== meta.commit[0] || js.commit[1] !== meta.commit[1]) fail();
+    const commit = listOf(js.commit, 2) ?? fail();
+    if (js.pot !== meta.pot || js.toCall !== meta.toCall || js.base !== meta.base || commit[0] !== meta.commit[0] || commit[1] !== meta.commit[1]) fail();
     if (decisions[met] !== js || js.id !== met) fail();
     met += 1;
     nodes[ord + T.decisionIndex[node]] = js;
-    for (let a = 0; a < count; a += 1) walk(t, T.kids[T.childStart[node] + a], js.children[a], ord, dealt);
+    for (let a = 0; a < count; a += 1) walk(t, T.kids[T.childStart[node] + a], children[a], ord, dealt);
   }
   walk(set.root, 0, tree.root, 0, []);
-  if (nodes.includes(null)) fail();
   return nodes;
 }
 
@@ -356,7 +147,8 @@ export function bindTree(spot, tree) {
  * anything is solved, unless the tree matches the spot (bindTree) and every array is a Float32Array of exactly the
  * node's cells on an ordinary ArrayBuffer of its own. Once bound, the nodes' arrays and the binding are fixed.
  */
-export function bindStorage(spot, tree) {
+export function bindStorage(given, tree) {
+  const spot = ownSpot(given); // once: the spot the tree is compared with is the spot the storage is bound to
   return sealBinding(spot, bindTree(spot, tree));
 }
 

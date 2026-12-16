@@ -8,7 +8,7 @@
 //
 // Inside the kernel a utility is { general, bound, tables }: per template a Float64Array of 6 per node, player p's
 // values of node i at 6i + 3p (a fold uses the first of its three).
-import { NODE, entriesOf, isObject, plainTyped } from './kernel.js';
+import { NODE, isObject, listOf, plainTyped } from './kernel-base.js';
 
 const { FOLD, SHOWDOWN } = NODE;
 // No utility value may exceed this in magnitude: a finite value can still overflow the f32 storage (1e39 turns a
@@ -40,55 +40,42 @@ export function chipUtility(spot) {
   return { general: false, bound: spot.pot + 2 * spot.stack, tables };
 }
 
-// A pair is read once, both values by index (a pair with a hole keeps its length, and every() would skip the hole):
-// the values checked are the values compiled. null unless both are finite numbers of magnitude at most UTILITY_LIMIT.
-const valueOk = (x) => typeof x === 'number' && Math.abs(x) <= UTILITY_LIMIT;
+// Both values of a pair, or null unless both are finite numbers of magnitude at most UTILITY_LIMIT.
 const pairOf = (value) => {
-  if (!Array.isArray(value) || value.length !== 2) return null;
-  const a = value[0];
-  const b = value[1];
-  return valueOk(a) && valueOk(b) ? [a, b] : null;
+  const pair = listOf(value, 2);
+  return pair?.every((x) => typeof x === 'number' && Math.abs(x) <= UTILITY_LIMIT) ? pair : null;
 };
 
 /**
  * A general utility from a table: `templates[t]` lists the terminals of template t in preorder, a fold as
  * { u: [u0, u1] } and a showdown as { win: [w0, w1], lose: [l0, l1], tie: [t0, t1] }. SOLVER_SPEC_INVALID unless the
- * table has exactly the spot's terminals and every value is a finite number of magnitude at most UTILITY_LIMIT.
+ * table has exactly the spot's terminals and every value is a finite number of magnitude at most UTILITY_LIMIT. Every
+ * part of the table is read once: what was checked is what is compiled.
  */
 export function generalUtility(spot, table) {
   const { templates } = spot.templateSet;
-  if (!isObject(table) || !Array.isArray(table.templates) || table.templates.length !== templates.length) {
-    throw coded('SOLVER_SPEC_INVALID', 'utility table');
-  }
+  const bad = (what) => coded('SOLVER_SPEC_INVALID', what);
+  const lists = isObject(table) ? listOf(table.templates, templates.length) : null;
+  if (lists === null) throw bad('utility table');
   const tables = templates.map((T, t) => {
-    const rows = table.templates[t];
-    if (!Array.isArray(rows)) throw coded('SOLVER_SPEC_INVALID', 'utility table');
+    const ends = [...T.kind.keys()].filter((node) => T.kind[node] === FOLD || T.kind[node] === SHOWDOWN);
+    const rows = listOf(lists[t], ends.length);
+    if (rows === null) throw bad('utility table');
     const out = new Float64Array(6 * T.size);
-    let row = 0;
-    for (let node = 0; node < T.size; node += 1) {
-      const kind = T.kind[node];
-      if (kind !== FOLD && kind !== SHOWDOWN) continue;
+    ends.forEach((node, row) => {
       const entry = rows[row];
-      row += 1;
       const keys = isObject(entry) ? Object.keys(entry).sort().join(',') : '';
-      if (kind === FOLD) {
+      if (T.kind[node] === FOLD) {
         const u = keys === 'u' ? pairOf(entry.u) : null;
-        if (!u) throw coded('SOLVER_SPEC_INVALID', 'utility of a fold');
+        if (!u) throw bad('utility of a fold');
         out[6 * node] = u[0];
         out[6 * node + 3] = u[1];
-      } else {
-        const win = keys === 'lose,tie,win' ? pairOf(entry.win) : null;
-        const lose = win ? pairOf(entry.lose) : null;
-        const tie = lose ? pairOf(entry.tie) : null;
-        if (!tie) throw coded('SOLVER_SPEC_INVALID', 'utility of a showdown');
-        for (let p = 0; p < 2; p += 1) {
-          out[6 * node + 3 * p] = win[p];
-          out[6 * node + 3 * p + 1] = lose[p];
-          out[6 * node + 3 * p + 2] = tie[p];
-        }
+        return;
       }
-    }
-    if (row !== rows.length) throw coded('SOLVER_SPEC_INVALID', 'utility table');
+      const values = keys === 'lose,tie,win' ? [pairOf(entry.win), pairOf(entry.lose), pairOf(entry.tie)] : [null];
+      if (values.includes(null)) throw bad('utility of a showdown');
+      values.forEach((pair, k) => { out[6 * node + k] = pair[0]; out[6 * node + 3 + k] = pair[1]; });
+    });
     return out;
   });
   return { general: true, bound: UTILITY_LIMIT, tables };
@@ -109,11 +96,10 @@ export function checkUtility(spot, utility) {
   if (!isObject(utility)) throw bad();
   const general = utility.general;
   const bound = utility.bound;
-  const list = utility.tables;
-  if (typeof general !== 'boolean' || !Array.isArray(list) || list.length !== templates.length) throw bad();
+  const held = listOf(utility.tables, templates.length);
+  if (typeof general !== 'boolean' || held === null) throw bad();
   const chips = general ? null : chipUtility(spot);
   if (typeof bound !== 'number' || bound !== (general ? UTILITY_LIMIT : chips.bound) || !(bound > 0 && bound < Infinity)) throw bad();
-  const held = entriesOf(list, templates.length);
   const tables = templates.map((T, t) => {
     const typed = plainTyped(held[t], 'Float64Array');
     if (!typed || typed.length !== 6 * T.size) throw bad();

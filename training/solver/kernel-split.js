@@ -12,7 +12,9 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { asCoded, assertBinding, createPart, entriesOf, runoutKey, TABLE_BYTES_PER_HAND, NODE, LANES, laneChoice, ownSpot, plainTyped } from './kernel.js';
+import { NODE, asCoded, listOf, plainTyped } from './kernel-base.js';
+import { ownSpot } from './kernel-spot.js';
+import { assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, LANES, laneChoice } from './kernel.js';
 import { pairMass } from './cfr.js';
 import { checkUtility, chipUtility } from './kernel-utility.js';
 
@@ -133,7 +135,6 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   const reach = [new Float64Array(slots * size[1]), new Float64Array(slots * size[0])];
   const sums = [new Float64Array(slots * size[0]), new Float64Array(slots * size[1])];
   const pairs = pairMass(hands);
-  if (!(pairs > 0)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
   // A child vector is a sum over the opponent's hands of reach (at most 1 each) times a utility (at most `bound`).
   const limit = [2 * utility.bound * size[1], 2 * utility.bound * size[0]];
   const counts = plan.entries.map((list) => list.length);
@@ -144,9 +145,9 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   // The child vectors of one traversal, in a new list: all of them read, then each checked over the length it has
   // (plainTyped: an ordinary buffer, no member of its own). What is checked here is what is summed.
   function checkOuts(outs, pl) {
-    if (!Array.isArray(outs) || outs.length !== counts.length) throw coded('SOLVER_INTERNAL', 'child vectors');
+    const checked = listOf(outs, counts.length);
+    if (checked === null) throw coded('SOLVER_INTERNAL', 'child vectors');
     const n = size[pl];
-    const checked = entriesOf(outs, counts.length);
     for (let h = 0; h < counts.length; h += 1) {
       const out = checked[h];
       const typed = plainTyped(out, 'Float64Array');
@@ -356,8 +357,7 @@ function runoutsOf(spot, entries) {
     for (const d of depths[templates[set.root].exitTemplate[slot]]) {
       if (d === 0) keys.add(runoutKey([card]));
       // From the flop: the turn card of the entry and any river card.
-      else if (d === 1) for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
-      else throw coded('SOLVER_INTERNAL', 'a runout deeper than the river');
+      else for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
     }
   }
   return keys.size;
@@ -392,13 +392,14 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const partScratch = (largest > 0 ? 8 * (2 * (largest + 1) * maxN + maxActions * maxN + 2 * LANES * maxN + LANES * 52) : 0)
     + levels * 8 * maxN * (2 + 2 * maxActions) + 8 * 4 * maxN;
   const entryBytes = (list) => list.reduce((total, { slot }) => total + plan.pageCells.slot[slot] * 8, 0);
-  // A holder of `parts` parts: the upper one, a shard, or both.
+  // A holder of `parts` parts: the upper one, a shard, or both. Each makes the templates and the layout for itself, next
+  // to the holder's own and the ones it was given.
   const holder = (list, upper, parts) => {
     const storage = entryBytes(list) + (upper ? plan.pageCells.upper * 8 : 0);
     const tables = runoutsOf(spot, list) * perTable;
     // The child vectors of its entries (both players) and the slot reach it reads.
     const messages = list.length * 8 * (n[0] + n[1]) + plan.slots * 8 * maxN;
-    return { storage, tables, scratch: partScratch * parts, messages, templates };
+    return { storage, tables, scratch: partScratch * parts, messages, templates: templates * (parts + 2) };
   };
   const total = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
   let coordinator;
@@ -409,7 +410,7 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
     coordinator = { ...holder(plan.entries[0], true, 2), base: BASE_BYTES.process };
     coordinator.messages += order;
   } else if (!plan.split) {
-    coordinator = { storage: 0, tables: 0, scratch: 0, messages: 0, templates, base: BASE_BYTES.process };
+    coordinator = { storage: 0, tables: 0, scratch: 0, messages: 0, templates: templates * 2, base: BASE_BYTES.process };
     const share = { ...holder(plan.entries[0], true, 2), base: BASE_BYTES.worker };
     share.messages += order;
     workers.push(share);

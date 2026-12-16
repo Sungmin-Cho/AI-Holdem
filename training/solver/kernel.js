@@ -14,9 +14,9 @@
 // one card each). Storage is either pages (Float32Array pairs, one per part root) or shared: the arrays of another
 // solver's decision nodes, by kernel ordinal (kernel-tree.js bindStorage), written in place.
 import { scoreCards } from '../../shared/poker-eval.js';
-import { BOARD_CARDS } from './tree.js';
+import { NODE, isObject, listOf, plainTyped, textOf, typedLengthOf } from './kernel-base.js';
+import { ownSpot } from './kernel-spot.js';
 
-export const NODE = Object.freeze({ DECISION: 0, FOLD: 1, SHOWDOWN: 2, EXIT: 3 });
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 
 const ALPHA = 1.5;
@@ -42,129 +42,6 @@ function coded(code, message) {
   return error;
 }
 
-// ------------------------------------------------------------ thrown values
-// Anything can be thrown, and converting it to text can throw as well (a symbol, an object without toString, a
-// proxy): only a string is ever put into a message, so describing a failure never replaces it.
-export const SOLVER_CODE = /^SOLVER_[A-Z_]+$/;
-
-/** Text of a thrown value: a string as it is, an object's string message, otherwise a fixed text. Never throws. */
-export function textOf(thrown) {
-  try {
-    if (typeof thrown === 'string') return thrown;
-    const message = thrown?.message;
-    if (typeof message === 'string') return message;
-  } catch { /* a getter or a proxy trap that throws */ }
-  return '(no message)';
-}
-
-/**
- * `thrown` as a new error with a SOLVER_ code and a string message: the code of an Error that has one, otherwise
- * SOLVER_TOO_LARGE for a RangeError (an allocation that failed) and SOLVER_INTERNAL for the rest. Always a new one:
- * what was thrown may be a proxy that looks like an error of ours and throws when it is read later.
- */
-export function asCoded(thrown) {
-  let code = 'SOLVER_INTERNAL';
-  try {
-    if (thrown instanceof RangeError) code = 'SOLVER_TOO_LARGE';
-    // Its own data property: an accessor is not run, and what only converts to a code is none.
-    const own = thrown instanceof Error ? Object.getOwnPropertyDescriptor(thrown, 'code')?.value : null;
-    if (typeof own === 'string' && SOLVER_CODE.test(own)) code = own;
-  } catch { /* a proxy whose traps throw */ }
-  return coded(code, textOf(thrown));
-}
-
-// ------------------------------------------------------------ typed arrays
-// Read through the intrinsic accessors: an object can take a typed array's prototype or own a `length` or `buffer`
-// of its own, and a SharedArrayBuffer can be given ArrayBuffer's prototype; the internal slots cannot be changed.
-const TYPED = Object.getPrototypeOf(Float32Array.prototype);
-const TYPES = { Uint8Array, Float32Array, Float64Array };
-// The public members of a typed array (accessors, methods, the iterator): an own property of one of these names
-// would answer in its place to whoever reads the array through its interface (cfr.js reads `length`).
-const MEMBERS = [...new Set([...Reflect.ownKeys(TYPED), ...Reflect.ownKeys(Float32Array.prototype), ...Reflect.ownKeys(Float64Array.prototype)])];
-const accessor = (object, key) => Object.getOwnPropertyDescriptor(object, key)?.get ?? null;
-const typedName = accessor(TYPED, Symbol.toStringTag);
-const typedLength = accessor(TYPED, 'length');
-const typedBuffer = accessor(TYPED, 'buffer');
-const plainByteLength = accessor(ArrayBuffer.prototype, 'byteLength');
-const plainResizable = accessor(ArrayBuffer.prototype, 'resizable');
-
-/**
- * `x` if it is a typed array of type `name` (one of TYPES) on an ordinary ArrayBuffer of fixed
- * length, with the type's own prototype and no property in place of a member: { length, buffer } from its internal
- * slots, which is then also what its interface says. Otherwise null: a SharedArrayBuffer can share its bytes with
- * another buffer object (a structured clone of it), which no identity check sees, and a resizable one can change the
- * array's length after it was checked. An array whose buffer was transferred elsewhere has no cells to hold.
- */
-export function plainTyped(x, name) {
-  if (typedName.call(x) !== name) return null;
-  if (Object.getPrototypeOf(x) !== TYPES[name].prototype) return null;
-  for (const member of MEMBERS) if (Object.hasOwn(x, member)) return null;
-  const buffer = typedBuffer.call(x);
-  try { plainByteLength.call(buffer); } catch { return null; } // shared
-  if (plainResizable.call(buffer)) return null;
-  try { new Uint8Array(buffer, 0, 0); } catch { return null; } // detached (Node 20 has no accessor for it)
-  return { length: typedLength.call(x), buffer };
-}
-
-/** Whether `x` is an object. A function that carries the right fields is none. */
-export const isObject = (x) => typeof x === 'object' && x !== null;
-
-/**
- * The first `length` entries of `list`, each read once (by index: a list with a hole keeps its length). A list is read
- * whole before any entry is checked: an accessor runs code, which could change an entry that was already checked.
- */
-export const entriesOf = (list, length) => Array.from({ length }, (_, k) => list[k]);
-
-// ------------------------------------------------------------ the spot
-/**
- * The spot a solve computes on: what was dealt and what is at stake, each read once from `given` into arrays of its own
- * and checked there, so what was checked is what is solved, whatever is done to `given` later. SOLVER_SPEC_INVALID
- * unless
- *   - pot and stack are numbers a street can be built for;
- *   - the board and the deck are the 52 cards, each once;
- *   - each player has as many hands as the storage is laid out for, every one two different cards off the board, lower
- *     card first, listed once, with a weight in (0, 1] (SOLVER_RANGE_EMPTY for none).
- * The templates and their layout, the kernel's own product, are not copied. A spot it made is taken like any other: it
- * has been in its caller's hands, so each part of a solve makes its own.
- */
-export function ownSpot(given) {
-  const bad = (what) => coded('SOLVER_SPEC_INVALID', what);
-  if (!isObject(given)) throw bad('a spot');
-  const { pot, stack, board: cards, hands: ranges, templateSet, layout } = given;
-  if (typeof pot !== 'number' || typeof stack !== 'number' || !(pot > 0 && pot < Infinity && stack >= 0 && stack < Infinity)) throw bad('pot/stack');
-  const deck = plainTyped(templateSet?.deck, 'Uint8Array');
-  if (!deck || !Array.isArray(layout?.counts) || !Array.isArray(cards) || !Array.isArray(ranges) || ranges.length !== 2) throw bad('a spot');
-  const board = entriesOf(cards, cards.length);
-  const dealt = new Set([...board, ...templateSet.deck]);
-  for (let card = 0; card < 52; card += 1) if (!dealt.has(card)) throw bad('the board and the deck are not the 52 cards');
-  if (board.length + deck.length !== 52) throw bad('the board and the deck are not the 52 cards');
-  const copyOf = (array, name) => (plainTyped(array, name) ? new TYPES[name](array) : null);
-  const hands = entriesOf(ranges, 2).map((range) => (isObject(range)
-    ? { c1: copyOf(range.c1, 'Uint8Array'), c2: copyOf(range.c2, 'Uint8Array'), weight: copyOf(range.weight, 'Float64Array') } : {}));
-  hands.forEach(({ c1, c2, weight }, p) => {
-    const count = layout.counts[p];
-    if (!c1 || !c2 || !weight) throw bad('a range is malformed');
-    if (c1.length === 0) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
-    if (c1.length !== count || c2.length !== count || weight.length !== count) throw bad('a range of another size than the storage is laid out for');
-    const seen = new Set();
-    for (let i = 0; i < count; i += 1) {
-      const a = c1[i];
-      const b = c2[i];
-      if (!(a < b) || b > 51 || board.includes(a) || board.includes(b) || seen.has(a * 64 + b)
-        || !(weight[i] > 0) || !(weight[i] <= 1)) throw bad('a range holds a malformed hand');
-      seen.add(a * 64 + b);
-    }
-  });
-  return { pot, stack, board, hands, templateSet, layout };
-}
-
-/** Whether two spots ownSpot made are one: the same stakes, board and hands in the same order, on the same templates and layout. */
-function sameSpot(a, b) {
-  const same = (x, y) => x.length === y.length && x.every((value, i) => value === y[i]);
-  return a.pot === b.pot && a.stack === b.stack && a.templateSet === b.templateSet && a.layout === b.layout && same(a.board, b.board)
-    && a.hands.every((range, p) => ['c1', 'c2', 'weight'].every((key) => same(range[key], b.hands[p][key])));
-}
-
 /** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
 export function decisionCells(spot) {
   const { templateSet: set, layout } = spot;
@@ -184,17 +61,20 @@ export function decisionCells(spot) {
 }
 
 // ------------------------------------------------------------ shared storage
-// Every binding sealBinding made, with its own copy of the spot it was made for (ownSpot) and each array's cells:
-// createPart takes no other binding, and no other spot for it.
+// Every binding sealBinding made, with the description of the spot it was made for and each array's cells: createPart
+// takes no other binding, and no other spot for it.
 const SEALED = new WeakMap();
+// The memory of every array bound so far, with the description of its spot: it holds that game's solve from then on.
+const BOUND = new WeakMap();
 
 /**
  * Shared storage over `nodes` (the decision nodes of another solver's tree by kernel ordinal: kernel-tree.js
  * bindTree pairs them with the spot), for createPart. Each node's `regret` and `sum` are read once, all of them before
  * any is checked (an accessor runs code, and nothing may run between a check and what it protects). Every one must
  * be a Float32Array of exactly the node's cells on an ordinary ArrayBuffer of its own (plainTyped), since two
- * decisions on one buffer would pass every length check and still write into each other. SOLVER_INTERNAL otherwise,
- * before anything is written.
+ * decisions on one buffer would pass every length check and still write into each other, and one that was bound before
+ * must have been bound to this spot (another game's solve would be written over it). SOLVER_INTERNAL otherwise, before
+ * anything is written.
  *
  * Then what was checked is fixed: no property can be added to the arrays, nor their prototype changed (first, since
  * fixing a node can run code of its own); each node's `regret` and `sum` become data properties holding the checked
@@ -209,22 +89,16 @@ export function sealBinding(given, nodes) {
   const bad = () => coded('SOLVER_INTERNAL', 'the storage of the tree does not match the spot');
   const spot = ownSpot(given);
   const cells = decisionCells(spot);
-  if (!Array.isArray(nodes) || nodes.length !== cells.length) throw bad();
-  const held = new Array(cells.length);
-  const regret = new Array(cells.length);
-  const sum = new Array(cells.length);
-  for (let k = 0; k < cells.length; k += 1) {
-    const node = nodes[k];
-    if (!isObject(node)) throw bad();
-    held[k] = node;
-    regret[k] = node.regret;
-    sum[k] = node.sum;
-  }
+  const held = listOf(nodes, cells.length);
+  if (held === null || !held.every(isObject)) throw bad();
+  const regret = held.map((node) => node.regret);
+  const sum = held.map((node) => node.sum);
   const buffers = new Set();
   for (const arrays of [regret, sum]) {
     for (let k = 0; k < cells.length; k += 1) {
       const typed = plainTyped(arrays[k], 'Float32Array');
       if (!typed || typed.length !== cells[k] || buffers.has(typed.buffer)) throw bad();
+      if ((BOUND.get(typed.buffer) ?? spot.description) !== spot.description) throw bad();
       buffers.add(typed.buffer);
     }
   }
@@ -238,7 +112,8 @@ export function sealBinding(given, nodes) {
     }
   }
   const binding = Object.freeze({ nodes: Object.freeze(held), regret: Object.freeze(regret), sum: Object.freeze(sum) });
-  SEALED.set(binding, { spot, cells });
+  for (const buffer of buffers) BOUND.set(buffer, spot.description);
+  SEALED.set(binding, { description: spot.description, cells });
   return binding;
 }
 
@@ -251,7 +126,7 @@ export function assertBinding(binding) {
   if (!sealed) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound');
   for (const arrays of [binding.regret, binding.sum]) {
     for (let k = 0; k < arrays.length; k += 1) {
-      if (typedLength.call(arrays[k]) !== sealed.cells[k]) throw coded('SOLVER_INTERNAL', 'shared storage whose memory was taken away');
+      if (typedLengthOf(arrays[k]) !== sealed.cells[k]) throw coded('SOLVER_INTERNAL', 'shared storage whose memory was taken away');
     }
   }
 }
@@ -292,7 +167,7 @@ export function laneChoice(templates, lanes, general) {
 /**
  * One part of a solve. Arguments:
  *   spot     a kernel spot (kernel-tree.js prepareKernelSpot), taken as ownSpot takes it
- *   utility  the internal utility (kernel-utility.js): { general, bound, tables }
+ *   utility  the internal utility, as checkUtility (kernel-utility.js) returns it: { general, bound, tables }
  *   lanes    0, LANES or null (see laneChoice)
  *   role     'upper' (the root block; its exits are external) or 'shard'
  *   entries  a shard's roots: [{ slot, card, ord }] (the child block of root exit `slot` for `card`; its first
@@ -303,17 +178,16 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const spot = ownSpot(given);
   if (binding !== null) {
     const sealed = SEALED.get(binding);
-    if (!sealed || !sameSpot(sealed.spot, spot)) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
+    if (sealed?.description !== spot.description) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
   }
   const { hands, board } = spot;
-  const { templates, deck: deckBytes, root: rootTemplate } = spot.templateSet;
-  const deck = Array.from(deckBytes);
+  const { templates, root: rootTemplate } = spot.templateSet;
+  const { deck } = spot;
   const Ls = spot.layout.templates;
-  const U = utility.tables;
+  const U = listOf(utility.tables, templates.length);
   const size = [hands[0].c1.length, hands[1].c1.length];
   if (role !== 'upper' && role !== 'shard') throw coded('SOLVER_INTERNAL', 'part role');
-  if (U.length !== templates.length) throw coded('SOLVER_INTERNAL', 'the utility does not fit the templates');
-  const boardSize = board.length;
+  if (U === null) throw coded('SOLVER_INTERNAL', 'the utility does not fit the templates');
   const maxN = Math.max(size[0], size[1]);
   const external = role === 'upper';
 
@@ -348,9 +222,6 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   let tableBytes = 0;
   const seven = new Array(7);
   function tableFor(dealt) {
-    // Before the lookup: a key names two cards at most, so a longer runout would find the table of its first two. Also
-    // what ends a walk over templates that lead back to their own street.
-    if (boardSize + dealt.length !== BOARD_CARDS.river) throw coded('SOLVER_INTERNAL', 'a showdown without five board cards');
     const key = runoutKey(dealt);
     const have = tables[key];
     if (have) return have;
@@ -902,7 +773,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     if (kind === EXIT) {
       const e = T.exitIndex[node];
       // Cards left for the dealer once both players hold two.
-      const scale = 1 / (52 - boardSize - dealt.length - 4);
+      const scale = 1 / (52 - board.length - dealt.length - 4);
       if (external) {
         // The chance node of cfr.js, its children summed by the shards in card order (kernel-split.js sumSlot).
         const at = e * n;

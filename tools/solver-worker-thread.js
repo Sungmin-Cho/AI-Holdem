@@ -4,11 +4,13 @@
 //   shard  the entries the coordinator gives it (one child block per (slot, card)): evaluated on request, for the
 //          coordinator's upper part
 // Every message carries `protocol` and the coordinator's `seq`; a failure inside is answered as { type: 'error',
-// code } (kernel.js asCoded: a RangeError, a failed allocation, as SOLVER_TOO_LARGE; an error without a kernel code,
+// code } (kernel-base.js asCoded: a RangeError, a failed allocation, as SOLVER_TOO_LARGE; an error without a kernel code,
 // as those thrown here, as SOLVER_INTERNAL). The handler is exported so that tests can run it in the main thread
 // behind a fake worker.
 import { parentPort, workerData } from 'node:worker_threads';
-import { asCoded, createPart, isObject, ownSpot, plainTyped, textOf } from '../training/solver/kernel.js';
+import { asCoded, isObject, plainTyped } from '../training/solver/kernel-base.js';
+import { createPart } from '../training/solver/kernel.js';
+import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { checkUtility } from '../training/solver/kernel-utility.js';
 
@@ -21,7 +23,7 @@ const lanesOf = (part) => ({ forced: part.lanes.forced, blocks: part.lanes.block
  * `handle(message)`: `init` once, then the requests of the role, then nothing after an export or `close`.
  */
 export function createWorkerHandler(role, post) {
-  if (role !== 'whole' && role !== 'shard') throw asCoded(new Error('worker role'));
+  if (!['whole', 'shard'].includes(role)) throw asCoded(new Error('worker role'));
   // What the worker solves with: a shard part, or the whole local solve. null before `init` and once it is given up.
   let held = null;
   let done = false;
@@ -77,10 +79,12 @@ export function createWorkerHandler(role, post) {
       seq = message?.seq;
       if (!isObject(message) || message.protocol !== PROTOCOL) throw new Error('protocol');
       const { type } = message;
+      // By a string only: anything else is turned into one when it is compared or looked up (['init'] would set it up
+      // again).
+      if (typeof type !== 'string') throw new Error('a message of no type');
       if (type === 'close') { held = null; done = true; return; }
-      if (type === 'init' ? held !== null || done : held === null) throw new Error(`${textOf(type)} out of turn`);
-      // By a string only: anything else is turned into one to look a property up (['init'] would set it up again).
-      const handler = typeof type === 'string' ? handlers[type] : null;
+      if (type === 'init' ? held !== null || done : held === null) throw new Error(`${type} out of turn`);
+      const handler = handlers[type];
       if (!handler) throw new Error('unknown message');
       const answer = handler(message);
       reply(seq, answer.type, answer.body, answer.transfer ?? []);
@@ -95,7 +99,7 @@ export function createWorkerHandler(role, post) {
 
 // Started as a worker of ours (another thread that only imports this module has no such role, the main thread no
 // workerData).
-if (workerData?.role === 'whole' || workerData?.role === 'shard') {
+if (['whole', 'shard'].includes(workerData?.role)) {
   const handle = createWorkerHandler(workerData.role, (message, transfer) => parentPort.postMessage(message, transfer));
   parentPort.on('message', handle);
 }

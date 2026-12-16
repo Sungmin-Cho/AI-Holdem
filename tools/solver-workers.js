@@ -15,7 +15,9 @@
 // worker whose end is not seen within `terminateMs` stays owned, and close() tries again. Nothing half done leaves.
 import { addAbortListener } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { SOLVER_CODE, asCoded, createPart, entriesOf, isObject, ownSpot, plainTyped, textOf } from '../training/solver/kernel.js';
+import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf } from '../training/solver/kernel-base.js';
+import { ownSpot } from '../training/solver/kernel-spot.js';
+import { createPart } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { checkUtility, chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
@@ -42,16 +44,21 @@ function abortedNow(signal) {
 }
 
 /**
- * Calls `run` when `signal` says it aborts; the returned function stops listening. An earlier listener that stops the
- * event cannot hide it (addAbortListener). Being called is no more than a hint: `run` asks the signal itself
- * (abortedNow), as every operation does, since the signal may carry members of its own that call it too early or never.
- * For the same reason stopping never throws: what cannot be taken off is called later and finds the solve ended.
+ * Calls `run` every time `signal` announces an abort, until the returned function is called. Being called is no more
+ * than a hint: `run` asks the signal itself (abortedNow), as every operation does, since anybody can send the event.
+ * So the listener stays after a false one. addAbortListener gives it what only Node can (an earlier listener that stops
+ * the event does not hide it); it is handed not the signal but its two methods, as the signal was born with them and
+ * without `once`, so nothing the signal carries of its own is read, and neither listening nor stopping can throw.
  */
 function onAbort(signal, run) {
   if (signal === null) return () => {};
-  let listening;
-  try { listening = addAbortListener(signal, run); } catch { throw coded('SOLVER_SPEC_INVALID', 'signal'); }
-  return () => { try { listening[Symbol.dispose](); } catch { /* it stays on the signal */ } };
+  const { addEventListener, removeEventListener } = EventTarget.prototype;
+  const listening = addAbortListener({
+    aborted: false,
+    addEventListener: (type, listener, options) => addEventListener.call(signal, type, listener, { ...options, once: false }),
+    removeEventListener: (type, listener) => removeEventListener.call(signal, type, listener),
+  }, run);
+  return () => listening[Symbol.dispose]();
 }
 
 /** The options of a worker of `role` ('whole' or 'shard'): its own heap limit, none of the parent's flags. */
@@ -65,16 +72,16 @@ const lanesOf = (part, role) => ({ role, forced: part.lanes.forced, blocks: part
 
 /**
  * The storage of a solve from its holders, [{ pages, cells }]: SOLVER_WORKER_FAILED unless each one's `pages` holds
- * Float32Array pages of exactly `cells` lengths, finite, each on an ordinary ArrayBuffer of its own (kernel.js
+ * Float32Array pages of exactly `cells` lengths, finite, each on an ordinary ArrayBuffer of its own (kernel-base.js
  * plainTyped: shared memory could still be written by another thread). Every page of every holder is read once, all of
  * them before any is checked: the lists returned are new ones holding the pages checked.
  */
 function checkPages(holders) {
   const bad = () => coded('SOLVER_WORKER_FAILED', 'the storage a worker sent is malformed');
   const taken = holders.map(({ pages, cells }) => {
-    const lists = [pages.regrets, pages.sums];
-    if (!lists.every((list) => Array.isArray(list) && list.length === cells.length)) throw bad();
-    return lists.map((list) => entriesOf(list, cells.length));
+    const lists = [listOf(pages.regrets, cells.length), listOf(pages.sums, cells.length)];
+    if (lists.includes(null)) throw bad();
+    return lists;
   });
   const buffers = new Set();
   taken.forEach((lists, h) => lists.forEach((list) => list.forEach((page, k) => {
@@ -108,19 +115,25 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, maxBytes = I
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
   if (!timerOk(roundTripMs) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
   if (signal !== null && abortedNow(signal) === null) throw coded('SOLVER_SPEC_INVALID', 'signal');
-  const spot = ownSpot(kernelSpot);
-  const internal = checkUtility(spot, utility === null ? chipUtility(spot) : generalUtility(spot, utility));
-  const plan = planSplit(spot, { threads });
-  const estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
+  let spot;
+  let internal;
+  let plan;
+  let estimate;
+  try {
+    spot = ownSpot(kernelSpot);
+    internal = checkUtility(spot, utility === null ? chipUtility(spot) : generalUtility(spot, utility));
+    plan = planSplit(spot, { threads });
+    estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
+  } catch (error) { throw asCoded(error); }
   if (!(estimate.total <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
   if (abortedNow(signal)) throw coded('SOLVER_CLOSED', 'cancelled before the start');
   if (threads === 0) return localSolver({ spot, internal, lanes, estimate, signal });
   return workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker });
 }
 
-// threads: 0. An operation runs to its end in the call (the kernel is synchronous). Code the kernel runs on the way (an
-// accessor of the spot's layout) can still ask for another one, or end the solve: the first is refused with SOLVER_BUSY, and
-// after the second the operation is refused and its iteration not counted. A failure leaves the solver broken.
+// threads: 0. An operation runs to its end in the call: the kernel is synchronous and reads nothing of its caller's on
+// the way. Whatever still gets in between and asks for another one is refused with SOLVER_BUSY, and once it has ended the
+// solve the operation is refused and its iteration not counted. A failure leaves the solver broken.
 function localSolver({ spot, internal, lanes, estimate, signal }) {
   let local;
   let state = 'ready';
@@ -136,8 +149,8 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
     forget();
   };
   // The signal's own state decides whether the solve was cancelled. The solver below asks (its `check`) before an
-  // operation and again as the last thing before its result is taken: an accessor can abort on the way, and an earlier
-  // listener of the signal can ask for something before this one has run.
+  // operation and again as the last thing before its result is taken: an earlier listener of the signal can ask for
+  // something before this one has run.
   const cancelled = () => { if (abortedNow(signal)) end(coded('SOLVER_CLOSED', 'cancelled')); };
   try { local = createLocalSolver({ spot, utility: internal, lanes, check: cancelled }); } catch (error) { throw asCoded(error); }
   forget = onAbort(signal, cancelled);
@@ -272,7 +285,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
         return void fail(coded(typeof code === 'string' && SOLVER_CODE.test(code) ? code : 'SOLVER_WORKER_FAILED',
           `a worker failed: ${textOf(text)}`));
       }
-      if (type !== pending.expect) return wrong(`${typeof type === 'string' ? type : 'an answer of no type'} for ${pending.type}`);
+      if (type !== pending.expect) return wrong(`${type} for ${pending.type}`);
       record.pending = null;
       clearTimeout(pending.timer);
       // Inside an object of ours: a promise resolved with something that has a `then` would wait for it.
@@ -335,15 +348,10 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       shards ? { spot, utility: internal, entries: plan.entries[h], lanes } : { spot, utility: internal, lanes })));
     answers.forEach(({ answer }, h) => {
       if (answer.bytes !== expected[h] || answer.cells !== expected[h] / 8) throw coded('SOLVER_INTERNAL', 'a worker holds other storage than the estimate');
-      const reported = Array.isArray(answer.lanes) ? answer.lanes : [];
       const names = shards ? ['shard'] : ['upper', 'shard'];
-      // By index: a report with a hole keeps its length.
-      if (reported.length !== names.length) throw coded('SOLVER_WORKER_FAILED', 'a worker did not take the lanes it was given');
-      for (let k = 0; k < names.length; k += 1) {
-        const entry = reported[k];
-        if (!entry || entry.forced !== lanes) throw coded('SOLVER_WORKER_FAILED', 'a worker did not take the lanes it was given');
-        lanesSeen.push({ role: names[k], worker: h, forced: entry.forced, blocks: entry.blocks, fold: entry.fold, showdown: entry.showdown });
-      }
+      const reported = listOf(answer.lanes, names.length);
+      if (!reported?.every((entry) => entry?.forced === lanes)) throw coded('SOLVER_WORKER_FAILED', 'a worker did not take the lanes it was given');
+      reported.forEach(({ blocks, fold, showdown }, k) => lanesSeen.push({ role: names[k], worker: h, forced: lanes, blocks, fold, showdown }));
     });
     if (shards) {
       const spares = records.map(() => [null, null]);
@@ -416,12 +424,9 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       if (!ok(gap) || gains !== undefined) throw coded('SOLVER_WORKER_FAILED', 'not an exploitability');
       return gap;
     }
-    // Both by index: a list with a hole keeps its length.
-    if (gap !== undefined || !Array.isArray(gains) || gains.length !== 2) throw coded('SOLVER_WORKER_FAILED', 'not two gains');
-    const first = gains[0];
-    const second = gains[1];
-    if (!ok(first) || !ok(second)) throw coded('SOLVER_WORKER_FAILED', 'not two gains');
-    return { gains: [first, second] };
+    const both = listOf(gains, 2);
+    if (gap !== undefined || !both?.every(ok)) throw coded('SOLVER_WORKER_FAILED', 'not two gains');
+    return { gains: both };
   }
 
   const [whole] = records;
