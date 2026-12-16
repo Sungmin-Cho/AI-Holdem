@@ -25,8 +25,9 @@ const CALL_TIMEOUT_MS = 120000;
 const keyOf = (value) => JSON.stringify(value);
 
 // `fault`: what the recording's own tests make go wrong, once: `{ stall: 'start' }`, the worker never says it
-// is ready; `{ stall: 'call' }`, it never answers; `{ loseFrame: n }`, the recording's stream loses the frame
-// of revision n after the relay committed it.
+// is ready; `{ stall: 'call', after: n }`, it answers the first n calls (none by default), however long they
+// take, and none after; `{ loseFrame: n }`, the recording's stream loses the frame of revision n after the
+// relay committed it.
 export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS, startTimeoutMs = CALL_TIMEOUT_MS,
   recordWaitMs = RECORD_WAIT_MS, fault = null }) {
   const root = createOwnedTempDir('relay-oracle');
@@ -72,13 +73,17 @@ export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs
     return true;
   };
   if (!flagged(startTimeoutMs)) end(`the recording worker did not start in ${startTimeoutMs} ms`);
-  const call = (message) => {
+  // An ended oracle answers nothing more, what it has recorded included.
+  const alive = () => {
     // The worker's own error arrives once this thread is back in its event loop: a later call names it.
     if (broken) throw new Error(`${label}: the recording oracle is broken: ${broken}${workerError ? ` (${workerError.message})` : ''}`);
     if (workerError) throw new Error(`${label}: the recording worker failed: ${workerError.message}`);
+  };
+  const call = (message) => {
+    alive();
     Atomics.store(flag, 0, 0);
     port1.postMessage(message);
-    if (!flagged(callTimeoutMs)) fail(`${label}: a recording took over ${callTimeoutMs} ms`);
+    if (!flagged(stats.calls <= (fault?.after ?? 0) ? CALL_TIMEOUT_MS : callTimeoutMs)) fail(`${label}: a recording took over ${callTimeoutMs} ms`);
     const received = receiveMessageOnPort(port1);
     if (!received) fail(`${label}: the recording worker answered nothing`);
     if (receiveMessageOnPort(port1)) fail(`${label}: the recording worker answered one call twice`);
@@ -118,12 +123,14 @@ export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs
     },
     // What the op of `node` produced.
     output(node) {
+      alive();
       if (node.output !== undefined) { stats.memoHits += 1; return node.output; }
       run(node, null);
       return node.output;
     },
     // The relay's answer to a read at `node`.
     read(node, request) {
+      alive();
       const key = keyOf(request);
       if (node.reads.has(key)) { stats.memoHits += 1; return node.reads.get(key); }
       stats.reads += 1;

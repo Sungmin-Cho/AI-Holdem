@@ -29,6 +29,8 @@ import { spectatorView, viewFor } from '../engine/views.js';
 import { gameEpochOf, payloadSha256, proofBearingCoachNote, publicProofId } from '../publish-contract.js';
 import { PACE_PRESETS } from '../shared/pace.js';
 import { HOST_ID } from '../shared/seat-roles.js';
+import { selectCoachTarget } from '../tools/coach-prompt.js';
+import { buildProcessInput } from '../training/process-review.js';
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../engine/cli.js');
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
@@ -444,6 +446,8 @@ const ISSUED = new WeakMap();
 const issue = (source, exchange, fields) => { const envelope = Object.freeze({ ...fields }); ISSUED.set(envelope, { source, exchange }); return envelope; };
 // #397 b2: a violation that comes once its table has gone (close, below): the file's last case reports them.
 const STRAY = [];
+// #397 b3: the answers on their way to the tables of this file, each until its source has been checked.
+const ON_THEIR_WAY = new Set();
 // Which of the recorded relay's answers each endpoint gets.
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8';
 const RELAY_KIND = { snapshot: 'snapshot', 'action-status': 'status', action: 'action' };
@@ -493,6 +497,8 @@ function appSources() {
     'globalThis.heldView = () => ui.view;',
     // The table's log (ui.log), as the case reads it.
     'globalThis.tableLog = () => ui.log;',
+    // The result hold and the level clock the table holds, as the case reads them.
+    'globalThis.tableTimes = () => ({ resultHold: ui.resultHold ?? null, levelClock: ui.levelClock ?? null });',
     part('function paint({ keepMotion = false } = {}) {', '\nfunction upsertHandReplays(', { through: false }),
     part('function renderSnapshot(snap) {', '\nasync function sendAction(', { through: false }),
     part("$('action-retry').addEventListener('click',", '\n'),
@@ -805,7 +811,9 @@ function appTable(network, clock, relay) {
       if (broken) { violation(`${broken} (${endpoint})`); throw new TableTypeError('Failed to fetch'); }
       return response;
     })();
-    answering.catch(noteUnmeant);
+    const checked = () => { ON_THEIR_WAY.delete(answering); };
+    ON_THEIR_WAY.add(answering);
+    answering.catch(noteUnmeant).then(checked);
     return answering;
   };
   const pageFetch = async (url, init = {}) => {
@@ -1137,6 +1145,8 @@ function appTable(network, clock, relay) {
     end: () => { if (!attached) return; const { controller } = attached; attached = null; try { controller.close(); } catch { /* already gone */ } },
     // A network failure as the page's fetch rejects with it.
     networkError: () => new TableTypeError('Failed to fetch'),
+    // The view the loop published again for `decisionId` at a newer saved version, once the table has it.
+    resyncedView: (decisionId) => relay.resyncedView(decisionId, context.appliedRevision()),
     // The provenance violations noted so far (each settle reports them).
     get provenance() { return provenance.slice(); },
     // The answers the table's fetch got (other than a stream's), in order.
@@ -1286,6 +1296,7 @@ function appTable(network, clock, relay) {
     heldView: () => JSON.stringify(context.heldView() ?? null),
     // The table's log, its objects copied into the test's realm.
     log: () => JSON.parse(JSON.stringify(context.tableLog())),
+    times: () => JSON.parse(JSON.stringify(context.tableTimes())),
     // What the controller keeps in the page's session storage, beside the host's token: the request it holds.
     stored: () => Object.fromEntries([...values].filter(([key]) => key !== 'holdem-app-token')),
     holdsDecision: () => { const view = context.heldView(); return Boolean(view?.legal) && !view?.gameOver; },
@@ -1340,7 +1351,9 @@ const RAISE_SHAPES = {
 // rotated by the seed), each action sampled from the persona's distribution by a stream seeded by the
 // seed and the button, the deck dealt by the seed; the fold's decision is the host's first, in whatever
 // hand it comes, and the recovered decision the host's next. `played`: that many hands before these, each
-// folded to its big blind.
+// folded to its big blind; where that is the host, who would win it with no decision, the small blind calls
+// and the host folds its free check (#397 b3: the coach writes a note of its own only for a hand with a
+// decision of the host's, tools/game-loop.js:6240-6245).
 function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null, policySeed = null, played = 0 } = {}) {
   const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
@@ -1399,8 +1412,12 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
     dealBias: 'strong', hostName: '나', button })), { rng }));
   for (let hand = 1; hand <= played; hand += 1) {
-    while (state.hand && legalFor(state).toAct) ({ state } = step(applyAction(state, legalFor(state).toAct, 'fold')));
+    while (state.hand && legalFor(state).toAct) {
+      const { toAct } = legalFor(state), { bets } = state.hand;
+      ({ state } = step(applyAction(state, toAct, bets[HOST_ID] === 50 && bets[toAct] === 25 ? 'call' : 'fold')));
+    }
     assert.deepEqual([state.handNo, state.hand], [hand, null], `hand ${hand} is over`);
+    assert.ok(selectCoachTarget(buildProcessInput([state.lastHand]), hand), `the coach has a decision of the host's to write on in hand ${hand}`);
     ({ state, events } = step(startHand(state, { rng })));
   }
   if (walkIn === 1) ({ state, events } = walkOver(state, 1));
@@ -1635,6 +1652,8 @@ function relayRecording(oracle = relayOracle()) {
   // The actions the loop took (its wait's answers), by decision; the decisions it waits on with no action
   // yet (a long poll parked at the relay); and the request the relay last accepted for each decision.
   const taken = new Map(), parked = new Set(), accepted = new Map();
+  // #397 b3: each decision the loop published again at a newer saved version: from which revision, its view.
+  const resynced = new Map();
   // The finished hands whose coach note the loop has published.
   const coached = new Set();
   // Every record the case has met the recorded relay write.
@@ -1642,9 +1661,11 @@ function relayRecording(oracle = relayOracle()) {
   // #397 b1: the frames the relay committed, and every record it wrote to its host streams, in the order it
   // wrote them (a frame, a 'hint-clear').
   const frames = [], writes = [];
+  // #397 b3: an op the recording fails leaves the history, and what is kept of it here, where they were: each
+  // method below asks for the op first and notes what it changes after.
   const step = (op) => {
-    node = oracle.child(node, op);
-    const output = oracle.output(node);
+    const next = oracle.child(node, op), output = oracle.output(next);
+    node = next;
     for (const record of output.records) { records.add(record); writes.push(record); }
     return output;
   };
@@ -1695,6 +1716,8 @@ function relayRecording(oracle = relayOracle()) {
     // The view the relay holds (the last the loop published), and its decision.
     get view() { return view; },
     get decisionId() { return view?.legal?.decisionId ?? null; },
+    // The view of `decisionId` the loop published again at a newer saved version, at revision `at` or later.
+    resyncedView(decisionId, at) { const again = resynced.get(decisionId); return again && at >= again.revision ? again.view : null; },
     wrote: (record) => records.has(record),
     // The records the relay wrote to its host streams after the first `count` (`writeCount` of them so far).
     get writeCount() { return writes.length; },
@@ -1725,7 +1748,7 @@ function relayRecording(oracle = relayOracle()) {
     publish(next, { messages, applied, rejected, levelClock, coach, at = '2026-12-15T00:00:42.000Z' } = {}) {
       assert.ok(next !== undefined || coach !== undefined, 'a publication carries a view or a side publication');
       assert.ok(messages === undefined || next !== undefined, 'the loop narrates with a view');
-      const body = { publishId: ++publishId }, viewOnly = next !== undefined && next === view && rejected === undefined;
+      const body = { publishId: publishId + 1 }, viewOnly = next !== undefined && next === view && rejected === undefined;
       if (next !== undefined) { body.view = next; body.views = { [HOST_ID]: next }; }
       if (HAND_OVER.has(next) && !viewOnly) body.resultHold = resultHoldOf(next, at);
       if (levelClock !== undefined) body.levelClock = levelClock;
@@ -1735,8 +1758,12 @@ function relayRecording(oracle = relayOracle()) {
         assert.ok(taken.has(decided), `the loop took the action of ${decided} it acknowledges`);
         const { gameEpoch, decisionId, requestId, digest } = taken.get(decided);
         body.actionAck = { gameEpoch, decisionId, requestId, digest, phase, reason };
-        // A rejected action leaves the decision open: the loop waits on it again.
-        if (phase === 'rejected') taken.delete(decided);
+      }
+      // #397 b3: a VERSION_MISMATCH is the engine's state saved since the view the host acted on: what the loop
+      // reads and publishes again is the same decision at another saved version.
+      if (rejected?.reason === 'VERSION_MISMATCH') {
+        assert.equal(next.legal.decisionId, rejected.decisionId, 'the refused action\'s decision is still open');
+        assert.notEqual(next.legal.stateVersion, view.legal.stateVersion, 'and its state was saved since');
       }
       if (next !== undefined && next !== view && EVENTS_OF.get(next)?.length) body.events = EVENTS_OF.get(next);
       if (messages !== undefined) {
@@ -1749,7 +1776,6 @@ function relayRecording(oracle = relayOracle()) {
         // reserve :1059-1060, the hand's seal).
         for (const { handNo } of coach) {
           assert.ok(handNo < view.handNo && !coached.has(handNo), `a finished hand's note, published once: hand ${handNo} in hand ${view.handNo}`);
-          coached.add(handNo);
         }
         body.coach = coach;
       }
@@ -1757,8 +1783,12 @@ function relayRecording(oracle = relayOracle()) {
       assert.equal(answer.status, 200, `the relay commits the loop's publication: ${answer.text}`);
       const committed = JSON.parse(answer.text);
       assert.deepEqual({ applied: committed.applied, revision: committed.revision }, { applied: true, revision: revision + 1 });
-      revision = committed.revision;
+      revision = committed.revision; publishId = body.publishId;
       if (next !== undefined) view = next;
+      // A rejected action leaves the decision open: the loop waits on it again.
+      if (rejected !== undefined) taken.delete(rejected.decisionId);
+      if (rejected?.reason === 'VERSION_MISMATCH') resynced.set(rejected.decisionId, { revision, view });
+      for (const { handNo } of coach ?? []) coached.add(handNo);
       assert.ok(written.length === 1 && written[0].startsWith(`id: ${revision}\n`), `the relay wrote the publication's frame: ${written}`);
       const frame = { revision, record: written[0], viewOnly };
       frames.push(frame);
@@ -1771,28 +1801,31 @@ function relayRecording(oracle = relayOracle()) {
     get playState() { return gate; },
     pausing() {
       assert.equal(gate, 'playing', 'a pause closes the gate of a game in play');
-      gate = 'pausing'; drained = false; recovering = false;
       step({ type: 'gate', state: 'pausing', patch: { pauseIntent: true } });
+      gate = 'pausing'; drained = false; recovering = false;
     },
     // The barrier's wait on the host's open decision, which gives it no time: whether it took an action.
     drain() {
       assert.ok(gate === 'pausing' && !drained, 'the barrier drains the decision once, the gate closed');
       const { decisionId } = rec;
+      const answer = decisionId === null ? null : step({ type: 'wait', decisionId, timeoutMs: DRAIN_WAIT_MS }).answer;
       drained = true;
-      return decisionId === null ? false : receive(decisionId, step({ type: 'wait', decisionId, timeoutMs: DRAIN_WAIT_MS }).answer);
+      return answer !== null && receive(decisionId, answer);
     },
     paused() {
       assert.ok(gate === 'pausing' && (drained || rec.decisionId === null), 'the barrier writes paused once it has drained the decision');
-      gate = 'paused';
       step({ type: 'gate', state: 'paused' });
+      gate = 'paused';
     },
     // Play resumes: the gate opens, and the loop publishes the view it holds again, view-only: resumePlay
     // (:8410), then the barrier it lets go (:8541), and in a resumed session its run's entry (:10020), which
-    // then goes on to the loop's long poll. The frames of those publications.
+    // then goes on to the loop's long poll. The entry does so also when the barrier drained a fold that ended
+    // the hand: the engine state it looks at for a hand in play is the one it read before the barrier (:9977,
+    // :10019). The frames of those publications.
     resumePlay() {
       assert.equal(gate, 'paused', 'play resumes from a pause');
-      gate = 'playing';
       step({ type: 'gate', state: 'playing', patch: { pauseIntent: false, closedDecisionId: null } });
+      gate = 'playing';
       return Array.from({ length: recovering ? 3 : 2 }, republish);
     },
     // The control file as readActionGatePaused finds it while the loop replaces it (the descriptor the
@@ -1842,9 +1875,15 @@ function relayRecording(oracle = relayOracle()) {
       return { answer: respond(exchange, output.answer, 'action'), records: output.records, ok: output.answer.status === 200 };
     },
     // A read reaching the relay: its answer as the relay stood when it arrived (`at`, a node the case took
-    // then, for a read held on its way back).
-    snapshot: (exchange, at = node) => respond(exchange, oracle.read(at, { type: 'snapshot' }), 'snapshot', at),
-    status: (exchange, at = node) => respond(exchange, oracle.read(at, { type: 'status' }), 'status', at),
+    // then, for a read held on its way back). #397 b3: one that arrives now, the page having given it up on
+    // its way, never reaches the relay, as an action does not (the app server's request to the relay goes with
+    // the page's connection, whatever it asks, tools/app-server.js:752, :777).
+    read(type, exchange, at = node) {
+      if (at === node) exchange.admit();
+      return respond(exchange, oracle.read(at, { type }), type, at);
+    },
+    snapshot: (exchange, at) => rec.read('snapshot', exchange, at),
+    status: (exchange, at) => rec.read('status', exchange, at),
     // A stream attaching with cursor `after`: what the relay writes on it. #397 b1: its backlog is every frame
     // the relay's history keeps after the cursor (heldFrames, computed apart), no fewer and no more.
     attach(after) {
@@ -2077,7 +2116,9 @@ function assertShown(app) {
     // press folds.
     const { label, armed } = app.foldButton();
     assert.equal(label, armed ? ARMED_FOLD_LABEL : FOLD_LABEL, 'the open dock\'s fold button is labelled as the action it takes');
-    const view = [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === app.controller.state.decisionId);
+    // (#397 b3: or from the same decision's view the loop published again at the engine's newer version.)
+    const { decisionId } = app.controller.state;
+    const view = app.resyncedView(decisionId) ?? [FOLD_VIEW, NEXT_VIEW].find(({ legal }) => legal.decisionId === decisionId);
     assert.ok(view, `the controller holds the fold's decision or the next: ${app.controller.state.decisionId}`);
     assert.equal(app.paintedView(), JSON.stringify(view), 'the open dock is painted from the view of the controller\'s decision');
     assertOffers(app, view.legal);
@@ -3295,8 +3336,10 @@ function displayRelay() {
 // trimHistoryBudget) holds few of them; #397 b2: one note a hand, so the cases that fill it run late in the
 // session (LATE_VIEWS). `text`: the note's own, where a case sets its size.
 const sideNote = (handNo, text = `핸드 ${handNo} 코치 노트\n\n${'가'.repeat(21000)}`) => {
-  const note = { handNo, text };
-  return { coach: [proofBearingCoachNote(note, { id: publicProofId(`lobby-engine-fault-${handNo}`), payloadSha256: payloadSha256(note) })] };
+  // (#397 b3: its proof names the publication as the coach's queue does, tools/coach-control.js:1167-1170: the
+  // game, the hand, the first generation, the note's digest.)
+  const note = { handNo, text }, digest = payloadSha256(note);
+  return { coach: [proofBearingCoachNote(note, { id: publicProofId(`${GAME_EPOCH}:${handNo}:1:${digest}`), payloadSha256: digest })] };
 };
 const shownDecision = (app) => JSON.parse(app.heldView())?.legal?.decisionId ?? null;
 
@@ -3479,6 +3522,16 @@ function recordedTable() {
 test('#397: a timed tournament\'s level clock, the result hold and the level-up narration reach the table in the relay\'s frames and snapshots', POLL, () => withViews(TIMED_VIEWS, async () => {
   const { HAND2_VIEW, OVER_VIEW } = TIMED_VIEWS;
   const { rec, app } = recordedTable();
+  // #397 b3: what the table holds of them once a frame has come, the read it starts held on its way so that
+  // only the frame can have brought it, and once that read is answered.
+  const held = () => ({ ...app.times(), log: app.log() });
+  const brings = async (frame, expected) => {
+    const hold = app.holdRead();
+    app.commit(frame); app.broadcast(); await app.settled();
+    assert.deepEqual(held(), expected, `what the frame of revision ${frame.revision} brings the table`);
+    await hold.release(); await app.settled();
+    assert.deepEqual(held(), expected, `and a read after the frame of revision ${frame.revision}`);
+  };
   try {
     // The loop's level clock (levelClockFlagFor, tools/game-loop.js:1761-1772): the level's length, what was
     // left of it at `at`, whether play time runs, and the next level's blinds.
@@ -3497,6 +3550,7 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     const snapshot = JSON.parse(app.answers.find(({ endpoint }) => endpoint === 'snapshot').text);
     assert.deepEqual(pick(snapshot, ['revision', 'levelClock', 'resultHold', 'turnDeadline', 'log']),
       { revision: 1, levelClock: opening, resultHold: null, turnDeadline: null, log: EVENTS_OF.get(FOLD_VIEW) });
+    assert.deepEqual(held(), { resultHold: null, levelClock: opening, log: EVENTS_OF.get(FOLD_VIEW) }, 'and the table holds them');
     // The host's fold ends the hand: the loop publishes its result with the hold, the clock going on.
     rec.wait(FOLD.decisionId);
     const { sent } = await app.pressFold(); await sent; await app.settled();
@@ -3505,7 +3559,8 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     const result = rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId, levelClock: ended, at: startAt });
     assert.deepEqual(pick(frameData(result.record), ['resultHold', 'levelClock', 'messages', 'actionAck']), { resultHold, levelClock: ended }, 'the frame carries the hold and the clock, and no acknowledgement');
     assert.deepEqual(pick(rec.current(), ['revision', 'resultHold', 'levelClock']), { revision: 2, resultHold, levelClock: ended });
-    app.commit(result); app.broadcast(); await app.settled();
+    const folded = [...EVENTS_OF.get(FOLD_VIEW), ...EVENTS_OF.get(APPLIED_VIEW)];
+    await brings(result, { resultHold, levelClock: ended, log: folded });
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 });
     // Hand 2 starts a level up: the loop narrates it (tools/game-loop.js:10110), and the new level's clock runs.
     const raised = EVENTS_OF.get(HAND2_VIEW).find(({ type }) => type === 'level_up');
@@ -3516,7 +3571,8 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     const current = rec.current();
     assert.deepEqual(pick(current, ['revision', 'levelClock', 'resultHold']), { revision: 3, levelClock: started, resultHold: null }, 'the next view has no hold');
     assert.deepEqual(current.log.slice(-(EVENTS_OF.get(HAND2_VIEW).length + 1)), [...EVENTS_OF.get(HAND2_VIEW), ...messages], 'the log takes the step\'s events, then its narration');
-    app.commit(next); app.broadcast(); await app.settled();
+    const leveled = [...folded, ...EVENTS_OF.get(HAND2_VIEW), ...messages];
+    await brings(next, { resultHold: null, levelClock: started, log: leveled });
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 3, bar: false, posts: 1 });
     // The AI's call ends the hand and the game: the loop holds it as any other, three streets run out, but a
     // game that is over has no clock (levelClockFlagFor): the relay's frame clears the one shown.
@@ -3529,7 +3585,7 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     // host-fold-fault-resume.test.js), and the snapshot holds none.
     assert.deepEqual({ frames: rec.frames.map(({ record }) => Object.hasOwn(frameData(record), 'turnDeadline')), snapshot: rec.current().turnDeadline },
       { frames: [false, false, false, false], snapshot: null });
-    app.commit(over); app.broadcast(); await app.settled();
+    await brings(over, { resultHold: finalHold, levelClock: null, log: [...leveled, ...EVENTS_OF.get(OVER_VIEW)] });
     assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 4, bar: false, posts: 1 });
   } finally { app.close(); }
 }));
@@ -3591,9 +3647,13 @@ test('#397: a fold the engine rejects: the relay\'s status carries the reason, a
     // The engine refuses the fold the loop took, which names a state version the engine has left
     // (VERSION_MISMATCH, engine/cli.js cmdStep :391, the one refusal a legal fold of the open decision can
     // meet): the loop reads the state again and publishes the decision again with the acknowledgement
-    // rejected and its narration code (tools/game-loop.js handleUserTurn :8643-8645, :8556-8563).
-    const again = rec.publish(FOLD_VIEW, { rejected: { decisionId: FOLD.decisionId, reason: 'VERSION_MISMATCH' }, messages: [{ type: 'narration', code: 'RESYNC', params: {} }] });
+    // rejected and its narration code (tools/game-loop.js handleUserTurn :8643-8645, :8556-8563). #397 b3: the
+    // state was saved since with the decision still open, so the view it reads is the same but for the saved
+    // version in its `legal` (engine/hand.js legalFor).
+    const resynced = { ...FOLD_VIEW, legal: { ...FOLD_VIEW.legal, stateVersion: FOLD_VIEW.legal.stateVersion + 1 } };
+    const again = rec.publish(resynced, { rejected: { decisionId: FOLD.decisionId, reason: 'VERSION_MISMATCH' }, messages: [{ type: 'narration', code: 'RESYNC', params: {} }] });
     app.commit(again); app.broadcast(); await app.settled();
+    assert.deepEqual(pick(frameData(again.record).view.legal, ['decisionId', 'stateVersion']), { decisionId: FOLD.decisionId, stateVersion: FOLD.stateVersion + 1 }, 'the decision at the version the engine holds now');
     assert.equal(frameData(again.record).actionAck, undefined, 'the frame carries no acknowledgement: the table learns of it from the status');
     clock.advance(2500); app.tick(); await app.settled();
     assert.deepEqual({ notice: app.notice(), fold: app.dock().fold }, { notice: { hidden: false, text: NOTICE_WORDS.VERSION_MISMATCH }, fold: true },
@@ -3697,12 +3757,15 @@ test('#397: a late frame alone closes the accepted fold\'s decision while no new
     app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId }));
     const hold = app.holdRead();
     clock.advance(2500); app.tick(); await app.settled();
-    assert.deepEqual({ held: hold.taken, revision: app.revision(), decision: app.controller.state.decisionId, fold: app.dock().fold, retry: app.offered('action-retry'), posts: app.posts.length },
-      { held: true, revision: 1, decision: FOLD.decisionId, fold: false, retry: false, posts: 1 }, 'before the frame the table holds the fold\'s decision, shut, its poll unanswered');
+    assert.deepEqual({ held: hold.taken, revision: app.revision(), decision: app.controller.state.decisionId, fold: app.dock().fold, retry: app.offered('action-retry'), posts: app.posts.length, log: app.log() },
+      { held: true, revision: 1, decision: FOLD.decisionId, fold: false, retry: false, posts: 1, log: EVENTS_OF.get(FOLD_VIEW) }, 'before the frame the table holds the fold\'s decision, shut, its poll unanswered');
     app.broadcast(); await app.settled();
-    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 }, 'the late frame closes the decision');
+    // #397 b3: the frame brings the fold's events too, once: the log has them before any snapshot does.
+    const after = { revision: 2, bar: false, posts: 1, log: [...EVENTS_OF.get(FOLD_VIEW), ...EVENTS_OF.get(APPLIED_VIEW)] };
+    const shown = () => ({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length, log: app.log() });
+    assert.deepEqual(shown(), after, 'the late frame closes the decision');
     await hold.release();
-    assert.deepEqual({ revision: app.revision(), bar: app.dock().bar, posts: app.posts.length }, { revision: 2, bar: false, posts: 1 }, 'and the held read, answered at last, changes nothing');
+    assert.deepEqual(shown(), after, 'and the held read, answered at last, changes nothing');
   } finally { app.close(); }
 });
 
@@ -3722,7 +3785,7 @@ test('#397: a request id the relay refuses (braces in it) is answered 400 BAD_AC
 });
 
 test('#397: the page\'s fetch as a browser\'s: an abort rejects it with an AbortError and sends nothing, and a body is read once', POLL, async () => {
-  const { rec, app } = recordedTable();
+  const { relay, rec, app } = recordedTable();
   try {
     app.commit(rec.publish(FOLD_VIEW));
     await app.loading; await app.opened(); await app.settled();
@@ -3768,6 +3831,22 @@ test('#397: the page\'s fetch as a browser\'s: an abort rejects it with an Abort
     assert.equal(response.bodyUsed, true);
     for (const read of [() => response.json(), () => response.text()]) {
       await assert.rejects(read(), (error) => error.name === 'TypeError' && !(error instanceof TypeError), 'the table realm\'s TypeError');
+    }
+    // #397 b3: a read that left the page, held on its way to the relay: given up there, it never reaches the
+    // relay; not given up, the relay answers it.
+    const { read } = rec, reached = [];
+    rec.read = (...args) => { const answer = read(...args); reached.push(args[0]); return answer; };
+    for (const [givenUp, relayReads] of [[true, []], [false, ['status']]]) {
+      const controller = new AbortController();
+      relay.holdStatus = deferred();
+      const pending = app.pageFetch(`${GAME_ROUTE}action-status`, { headers, signal: controller.signal });
+      pending.catch(() => {});
+      await app.settled();
+      assert.equal(relay.holdStatus.taken, true, 'the read is on its way to the relay');
+      if (givenUp) { controller.abort(); await assert.rejects(pending, isAbort); }
+      relay.holdStatus.resolve(); await app.settled();
+      assert.deepEqual(reached.splice(0), relayReads, givenUp ? 'the relay never got the read the page gave up' : 'the relay answered the read');
+      if (!givenUp) assert.equal((await pending).status, 200);
     }
   } finally { app.close(); }
 });
@@ -3880,7 +3959,7 @@ test('#397: what did not come from the recorded relay or the app server is repor
       relay.forge = { endpoint: 'action', answer: (exchange) => rec.action({ ...exchange, body: JSON.stringify({ ...JSON.parse(exchange.body), action: 'call' }) }).answer }; app.clickFold();
     }, /a relay answer recorded for another request/],
     ['an action whose body is changed on its way to the relay', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action', answer: (exchange) => { exchange.body = '{}'; return rec.action(exchange).answer; } }; app.clickFold(); }, /a failure inside the page's fetch: Cannot assign to read only property/],
-    ['a status read answered with the relay\'s answer to another request', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action-status', answer: () => rec.status({ endpoint: 'action-status', forwarded: false }) }; app.clickFold(); }, /a relay answer recorded for another request/],
+    ['a status read answered with the relay\'s answer to another request', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action-status', answer: () => rec.status({ endpoint: 'action-status', forwarded: false, admit: () => {} }) }; app.clickFold(); }, /a relay answer recorded for another request/],
     ['a status read answered with the relay\'s snapshot for that very request', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action-status', answer: (exchange) => rec.snapshot(exchange) }; app.clickFold(); }, /a relay snapshot answer to a request for action-status/],
     ['a status read answered where the relay stood before the request arrived', ({ relay, rec, app }) => { const before = rec.node.parent; relay.forge = { endpoint: 'action-status', answer: (exchange) => rec.status(exchange, before) }; app.clickFold(); }, /a failure inside the page's fetch: the relay answered action-status where it stood after the request arrived/],
     ['the relay\'s own answer edited after it was given', ({ relay, rec, app }) => { relay.forge = { endpoint: 'action-status', answer: (exchange) => { const answer = rec.status(exchange); answer.text = '{}'; return answer; } }; app.clickFold(); }, /a failure inside the page's fetch: Cannot assign to read only property/],
@@ -3983,6 +4062,12 @@ test('#397: an oracle call that runs out of time ends the oracle, and no later c
   const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault timeout', callTimeoutMs: 50, fault: { stall: 'call' } });
   assert.throws(() => oracle.read(oracle.root, { type: 'snapshot' }), /a recording took over 50 ms/);
   for (const type of ['status', 'snapshot']) assert.throws(() => oracle.read(oracle.root, { type }), /the recording oracle is broken: .*took over 50 ms/);
+  // #397 b3: nor is one it had recorded before.
+  const later = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault timeout after a call', callTimeoutMs: 50, fault: { stall: 'call', after: 1 } });
+  assert.equal(JSON.parse(later.read(later.root, { type: 'status' }).text).phase, 'unreceived');
+  assert.equal(later.read(later.root, { type: 'status' }).status, 200, 'recorded: answered without a call');
+  assert.throws(() => later.read(later.root, { type: 'snapshot' }), /a recording took over 50 ms/);
+  assert.throws(() => later.read(later.root, { type: 'status' }), /the recording oracle is broken: .*took over 50 ms/);
 });
 // The file's cases share one oracle (relayOracle() above): one whose worker does not start is kept, broken,
 // so each case fails at once instead of waiting for a new worker.
@@ -3991,16 +4076,18 @@ test('#397: an oracle whose worker does not start is made once, and every call o
   for (const type of ['snapshot', 'status']) assert.throws(() => oracle.read(oracle.root, { type }), /the recording oracle is broken: the recording worker did not start in 50 ms/);
 });
 // #397 b2: an op that fails after the relay took it (here a publication whose frame the recording never sees)
-// leaves that relay ahead of the history the recording knows: nothing more is recorded from it.
+// leaves that relay ahead of the history the recording knows: nothing more is recorded from it. #397 b3: nor
+// does the loop's side here (relayRecording) go on as if it had been: the same publication is then the next.
 test('#397: an op that fails once the relay has taken it leaves nothing of it in what is recorded next', POLL, () => {
   const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault lost frame', recordWaitMs: 2000, fault: { loseFrame: 2 } });
-  const publish = (publishId, view) => ({ type: 'publish', body: JSON.stringify({ publishId, view, views: { [HOST_ID]: view }, events: EVENTS_OF.get(view) }) });
-  const first = oracle.child(oracle.root, publish(1, FOLD_VIEW)), second = oracle.child(first, publish(2, APPLIED_VIEW));
-  assert.equal(JSON.parse(oracle.output(first).answer.text).revision, 1);
-  assert.throws(() => oracle.output(second), /timed out waiting for the frame of revision 2/);
-  assert.equal(JSON.parse(oracle.read(first, { type: 'snapshot' }).text).revision, 1, 'the relay of the first publication alone');
-  assert.equal(JSON.parse(oracle.output(second).answer.text).revision, 2, 'and the failed op is recorded when it is asked again');
-  assert.equal(JSON.parse(oracle.read(second, { type: 'snapshot' }).text).revision, 2);
+  const rec = relayRecording(oracle);
+  rec.publish(FOLD_VIEW);
+  const first = rec.node;
+  assert.throws(() => rec.publish(FOLD_VIEW), /timed out waiting for the frame of revision 2/);
+  assert.deepEqual({ node: rec.node === first, revision: rec.revision, frames: rec.frames.length, relay: rec.current().revision }, { node: true, revision: 1, frames: 1, relay: 1 }, 'the relay of the first publication alone');
+  rec.publish(FOLD_VIEW);
+  assert.deepEqual({ op: JSON.parse(rec.node.op.body).publishId, parent: rec.node.parent === first, revision: rec.revision, relay: rec.current().revision }, { op: 2, parent: true, revision: 2, relay: 2 },
+    'and the failed op is recorded when it is asked again');
   assert.deepEqual(oracle.violations, []);
 });
 
@@ -4008,6 +4095,8 @@ test('#397: an op that fails once the relay has taken it leaves nothing of it in
 // the action (server/server.js handleAction, clearHintClients at :1694). The answer and the stream are two
 // connections, so a client cannot see that order; it is observed here on the relay's own writes, in this
 // thread.
+// (What the loop's publisher sends for a view, tools/publish.js buildBody, as relayRecording's publish.)
+const publicationOf = (publishId, view, viewOnly = false) => JSON.stringify({ publishId, view, views: { [HOST_ID]: view }, ...(viewOnly ? { viewOnly } : { events: EVENTS_OF.get(view) }) });
 test('#397: the relay writes an accepted action\'s hint-clear to the host stream before it answers the action', POLL, async () => {
   const dir = path.join(createOwnedTempDir('relay-write-order'), 'store');
   fs.mkdirSync(dir, { mode: 0o700 });
@@ -4019,7 +4108,7 @@ test('#397: the relay writes an accepted action\'s hint-clear to the host stream
   const { write, end } = http.ServerResponse.prototype;
   const stream = new AbortController();
   try {
-    assert.equal((await fetch(url('publish'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ publishId: 1, view: FOLD_VIEW }) })).status, 200);
+    assert.equal((await fetch(url('publish'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: publicationOf(1, FOLD_VIEW) })).status, 200);
     const events = await fetch(url('events?after=1'), { signal: stream.signal });
     const reader = events.body.getReader();
     assert.match(new TextDecoder().decode((await reader.read()).value), /^retry: 3000/);
@@ -4040,6 +4129,38 @@ test('#397: the relay writes an accepted action\'s hint-clear to the host stream
   }
 });
 
+// #397 b3: what `end` (appTable) hands the table, seen on the relay itself: one that stops (server/server.js
+// close) ends the host's stream cleanly, after the last frame it wrote.
+test('#397: a relay that stops ends the host\'s stream with no error, after its last frame', POLL, async () => {
+  const dir = path.join(createOwnedTempDir('relay-stream-end'), 'store');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  createSessionControl(dir, GAME_EPOCH);
+  const token = 'session-token-383';
+  const relay = await startServer({ gameDir: dir, port: 0, token, controlProtocolVersion: 1 });
+  const url = (endpoint) => `http://127.0.0.1:${relay.port}/api/${endpoint}${endpoint.includes('?') ? '&' : '?'}token=${token}`;
+  const publish = async (body) => assert.equal((await fetch(url('publish'), { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, 200);
+  const stream = new AbortController();
+  let closing = null;
+  try {
+    await publish(publicationOf(1, FOLD_VIEW));
+    const reader = (await fetch(url('events?after=0'), { signal: stream.signal })).body.getReader(), decoder = new TextDecoder();
+    let text = '';
+    const until = async (revision) => {
+      while (!text.includes(`\nid: ${revision}\n`) || !text.endsWith('\n\n')) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false, `the stream goes on to revision ${revision}`);
+        text += decoder.decode(value, { stream: true });
+      }
+    };
+    await until(1);
+    await publish(publicationOf(2, FOLD_VIEW, true));
+    await until(2);
+    const ids = [...text.matchAll(/^id: (\d+)$/gm)].map(([, id]) => Number(id));
+    closing = relay.close();
+    assert.deepEqual({ ids, end: await reader.read() }, { ids: [1, 2], end: { value: undefined, done: true } }, 'the end of the body, with no error and nothing after the last frame');
+  } finally { stream.abort(); await (closing ?? relay.close()); }
+});
+
 // #397 b2: an answer still on its way when its table goes is checked once it comes, and what it breaks is kept
 // for the last case here.
 test('#397: an answer that comes after its table has gone is still checked', POLL, async () => {
@@ -4050,12 +4171,13 @@ test('#397: an answer that comes after its table has gone is still checked', POL
   relay.forge = { endpoint: 'action-status', answer: async () => { await arrival.promise; return { status: 200, contentType: JSON_CONTENT_TYPE, text: '{}' }; } };
   app.clickFold(); await settled();
   app.close();
-  assert.deepEqual(STRAY, [], 'nothing has come yet');
+  assert.deepEqual({ stray: STRAY, onTheirWay: ON_THEIR_WAY.size }, { stray: [], onTheirWay: 1 }, 'nothing has come yet');
   arrival.resolve(); await settled();
-  assert.deepEqual(STRAY.splice(0), ['an answer of no known source (action-status)']);
+  assert.deepEqual({ stray: STRAY.splice(0), onTheirWay: ON_THEIR_WAY.size }, { stray: ['an answer of no known source (action-status)'], onTheirWay: 0 });
 });
-// This case stays the file's last.
+// This case stays the file's last. #397 b3: and no answer is still on its way, so each has been checked.
 test('#397: no table of this file left an answer behind that broke provenance', POLL, async () => {
+  for (let turn = 0; ON_THEIR_WAY.size > 0 && turn < 100; turn += 1) await settle();
   await settled();
-  assert.deepEqual(STRAY, []);
+  assert.deepEqual({ stray: STRAY, onTheirWay: ON_THEIR_WAY.size }, { stray: [], onTheirWay: 0 });
 });

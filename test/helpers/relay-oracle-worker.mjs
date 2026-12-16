@@ -298,10 +298,11 @@ async function handle({ ops, read: request }) {
 }
 
 if (inOracle) {
+  let calls = 0;
   port.on('message', async (message) => {
     let reply;
     try {
-      if (fault?.stall === 'call') await new Promise(() => {});
+      if (fault?.stall === 'call' && calls++ >= (fault.after ?? 0)) await new Promise(() => {});
       reply = { result: await handle(message) };
     } catch (error) { await discardLive(); reply = { error: String(error?.stack ?? error) }; }
     port.postMessage(reply);
