@@ -3,6 +3,7 @@
 // view will use; fail-closed traversals; and the terminal utility it takes (chip EV by default, a general table).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { createSolver } from '../training/solver/cfr.js';
 import { NODE, asCoded, listOf, plainTyped, textOf } from '../training/solver/kernel-base.js';
 import { describeSpot, ownSpot, readSpot } from '../training/solver/kernel-spot.js';
@@ -19,7 +20,7 @@ const digits70 = `${'0'.repeat(70)}1`;
 const codeOf = (run) => { try { run(); } catch (error) { return error.code; } return null; };
 
 /**
- * Runs cfr.js and the kernel side by side: lanes chosen per block (null), off (0), forced (8), and shared storage
+ * Runs cfr.js and the kernel side by side: lanes chosen per block (null), off (0), forced (LANES), and shared storage
  * (the kernel writing into a second cfr.js solver's arrays, that solver then queried). At every checkpoint every
  * regret and strategy-sum cell, and the exploitability, must be the same bits; the shared view's queries too.
  */
@@ -80,7 +81,7 @@ for (const street of ['river', 'turn']) {
   }
 }
 
-test('lanes forced on blocks whose terminals do not fill the last group of eight', () => {
+test('lanes forced on blocks whose terminals do not fill the last group', () => {
   const description = presetSpec('river', 'standard');
   const kernelSpot = prepareKernelSpot(description);
   const counts = kernelSpot.templateSet.templates.map((T) => {
@@ -123,11 +124,60 @@ test('the kernel is cfr.js bit for bit where it takes its other paths', () => {
   sideBySide('flop-minimal-5', flop, [1, 3]);
 });
 
+test('a decision with seven actions is cfr.js bit for bit: more than any preset has', () => {
+  // The answer to an observed raise: fold, call, the three raises of the tree, the one observed and the all-in.
+  const seven = { ...spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: 100, ranges: [{ KK: 1, AQs: 1, '87s': 0.5 }, { 99: 1, AJs: 1, T8s: 1 }],
+    tree: { bet: [0.5], raise: [0.25, 0.5, 1], maxRaises: 1, allInMaxSpr: 10 } }),
+  line: [{ player: 0, kind: 'bet', to: 5 }], observed: { player: 1, kind: 'raise', to: 21 } };
+  const [{ childCount }] = prepareKernelSpot(seven).templateSet.templates;
+  assert.equal(Math.max(...childCount), 7);
+  sideBySide('seven actions', seven, [1, 5, 20]);
+  // On the turn the upper part goes down that decision once more, for the reaches at its exits.
+  const turn = { ...seven, street: 'turn', board: seven.board.slice(0, 4), stack: 40 };
+  const [first] = prepareKernelSpot(turn).templateSet.templates;
+  assert.deepEqual([Math.max(...first.childCount), first.exits > 0], [7, true]);
+  sideBySide('seven actions, turn', turn, [1, 3]);
+});
+
+test('a range of every hand is cfr.js bit for bit: more than a thousand hands behind another', () => {
+  // On a royal flush everybody ties; on the other board a set of kings has more than a thousand hands behind it.
+  const all = Object.fromEntries(HAND_CLASSES.map((name) => [name, 1]));
+  for (const board of [['Ts', 'Js', 'Qs', 'Ks', 'As'], ['Ks', '9d', '4c', '7h', '2s']]) {
+    const description = spec({ street: 'river', board, pot: 10, stack: 30, ranges: [{ 33: 1, KK: 1 }, all], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+    assert.deepEqual(prepareKernelSpot(description).hands.map(({ c1 }) => c1.length), [9, 1081]);
+    sideBySide(`all hands on ${board.join('')}`, description, [1, 4]);
+  }
+  // All in on the turn: on every river some of the 1,128 hands hold its card, and nobody looks past them.
+  const allIn = spec({ street: 'turn', board: ['Ts', 'Js', 'Qs', 'Ks'], pot: 10, stack: 0, ranges: [{ 33: 1, KK: 1 }, all], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const { solver } = createLocalSolver({ spot: prepareKernelSpot(allIn) });
+  const reference = referenceFor(prepareKernelSpot(allIn), allIn).solver;
+  assert.equal(prepareKernelSpot(allIn).hands[1].c1.length, 1128);
+  for (const p of [0, 1]) assert.ok(Object.is(solver.gameValue(p), reference.gameValue(p)), `all in on the turn: game value ${p}`);
+  assert.ok(Object.is(solver.exploitability(), reference.exploitability()));
+});
+
+test('a value is added up from +0, as cfr.js does it: worth -0 whatever is done, a decision keeps the negative zeros it had', () => {
+  const description = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: 60, ranges: [{ KK: 1 }, { 77: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const kernelSpot = prepareKernelSpot(description);
+  const tree = treeFor(kernelSpot, description);
+  createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+  const nodes = bindTree(kernelSpot, tree);
+  for (const { regret } of nodes) regret.fill(-0);
+  const table = utilityTable(kernelSpot, { fold: () => -0, showdown: () => ({ win: -0, lose: -0, tie: -0 }) });
+  createLocalSolver({ spot: kernelSpot, utility: generalUtility(kernelSpot, table), binding: bindStorage(kernelSpot, tree) }).solver.iterate();
+  // Fold or call: -0 each, 0 + -0 + -0 = +0 for the decision, and a regret of -0 + -0 - +0 = -0.
+  const answers = nodes.filter(({ children }) => children.every(({ type }) => type !== 'decision'));
+  assert.deepEqual(answers.map(({ children }) => children.length), [2, 2]);
+  for (const { regret } of answers) assert.ok(regret.every((cell) => Object.is(cell, -0)), `${regret}`);
+});
+
 test('blocks with more nodes than hands are solved the same in the lanes and out of them', () => {
   // What a spare lane reads and writes lies past every node's own cells, however many nodes there are for a hand.
   const sizes = [];
-  for (const tree of [{ bet: [0.5], raise: [], maxRaises: 0 }, { bet: [0.5], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75, 1.5], raise: [0.6], maxRaises: 2 }]) {
-    const description = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: 80, ranges: [{ KK: 1 }, { 77: 1 }], tree });
+  // The last has more than 256 of them.
+  const deep = { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 };
+  for (const tree of [{ bet: [0.5], raise: [], maxRaises: 0 }, { bet: [0.5], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75], raise: [0.6], maxRaises: 1 }, { bet: [0.33, 0.75, 1.5], raise: [0.6], maxRaises: 2 }, deep]) {
+    const description = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 10, stack: tree === deep ? 500 : 80, ranges: [{ KK: 1 }, { 77: 1 }], tree });
     const kernelSpot = prepareKernelSpot(description);
     const [{ size }] = kernelSpot.templateSet.templates;
     sizes.push(size);
@@ -145,7 +195,38 @@ test('blocks with more nodes than hands are solved the same in the lanes and out
     }
     assert.deepEqual(kernelSpot.hands.map(({ c1 }) => c1.length), [3, 3]);
   }
-  assert.ok(sizes[0] > 3 && sizes.every((size, k) => k === 0 || size > sizes[k - 1]), `nodes ${sizes}`);
+  assert.ok(sizes[0] > 3 && sizes.at(-1) > 512 && sizes.every((size, k) => k === 0 || size > sizes[k - 1]), `nodes ${sizes}`);
+});
+
+// River blocks after a check, by how many showdowns they have: every number from two to eight.
+const SHOWDOWNS = new Map([[2, [1, 0, 50]], [3, [2, 0, 50]], [4, [3, 0, 50]], [5, [1, 2, 50]], [6, [2, 1, 30]], [7, [2, 2, 30]], [8, [3, 1, 50]]]
+  .map(([count, [bets, maxRaises, stack]]) => {
+    const description = spec({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack,
+      ranges: [{ KK: 1, QQ: 0.5, '87s': 1 }, { AA: 1, QQ: 1, JTs: 0.5, '65s': 1 }],
+      tree: { bet: [[0.5], [0.5, 1], [0.33, 0.75, 1.5]][bets - 1], raise: maxRaises ? [0.6] : [], maxRaises } });
+    const kernelSpot = prepareKernelSpot(description, { rootState: { player: 1, checked: true } });
+    const [{ kind }] = kernelSpot.templateSet.templates;
+    assert.equal(kind.filter((k) => k === NODE.SHOWDOWN).length, count);
+    return [count, kernelSpot];
+  }));
+
+test('however many showdowns the last group is left with, a block is solved the same in the lanes and out of them', () => {
+  for (const [count, kernelSpot] of SHOWDOWNS) {
+    const tree = expandTemplates(kernelSpot.templateSet);
+    const reference = createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+    const nodes = bindTree(kernelSpot, tree);
+    const runs = [null, 0, LANES].map((lanes) => [lanes, createLocalSolver({ spot: kernelSpot, lanes })]);
+    for (let it = 0; it < 5; it += 1) {
+      reference.iterate();
+      const want = referenceBytes(nodes);
+      for (const [lanes, { solver, pages }] of runs) {
+        solver.iterate();
+        const got = kernelBytes(pages());
+        assert.ok(got.regrets.equals(want.regrets) && got.sums.equals(want.sums), `${count} showdowns, lanes ${lanes} after ${it + 1}`);
+        assert.ok(Object.is(solver.exploitability(), reference.exploitability()), `${count} showdowns, lanes ${lanes}: exploitability`);
+      }
+    }
+  }
 });
 
 test('a first decision with more actions than any other is solved the same in the lanes and out of them', () => {
@@ -1393,7 +1474,11 @@ test('a general utility with ties: gains and values as an enumeration says, ever
     fold: (amount, folder, p) => (folder === p ? -amount / 2 - p : amount + 2 * p),
     showdown: (amount, p) => ({ win: amount + 3 * p, lose: -amount + p, tie: 0.4 * amount - p }),
   };
-  for (const [description, utility] of [[ties, odd], [SMALL_TURN, odd], [ties, skewed], [SMALL_TURN, skewed]]) {
+  // The first hand of both players is the same two cards: a hand's own copy is left out of its ties from index 0 on.
+  const twins = { ...ties, ranges: [{ KK: 1, 77: 1, 66: 0.3 }, { KK: 1, 88: 1, 66: 0.5 }] };
+  const first = prepareKernelSpot(twins).hands.map(({ c1, c2 }) => [c1[0], c2[0]]);
+  assert.deepEqual(first[0], first[1]);
+  for (const [description, utility] of [[ties, odd], [SMALL_TURN, odd], [ties, skewed], [SMALL_TURN, skewed], [twins, odd], [twins, skewed]]) {
     const { kernelSpot, local } = solveWith(description, (spot) => utilityTable(spot, utility), 9);
     const { gains } = local.solver.exploitability();
     const tree = treeFor(kernelSpot, description);
@@ -1601,7 +1686,7 @@ test('a part refuses a spot whose hands are malformed, a role that is none, a ut
   refused({ role: undefined }, 'SOLVER_INTERNAL');
   refused({ utility: { ...utility, tables: [] } }, 'SOLVER_INTERNAL');
   refused({ utility: { ...utility, tables: [...utility.tables, utility.tables[0]] } }, 'SOLVER_INTERNAL');
-  for (const lanes of [4, '8', [LANES], true, '0', false, '', [0]]) refused({ lanes }, 'SOLVER_SPEC_INVALID');
+  for (const lanes of [8, '4', [LANES], true, '0', false, '', [0]]) refused({ lanes }, 'SOLVER_SPEC_INVALID');
   assert.equal(codeOf(() => laneChoice(kernelSpot.templateSet.templates, undefined, false)), 'SOLVER_SPEC_INVALID');
   for (const role of [['upper'], ['shard'], new String('upper')]) refused({ role }, 'SOLVER_INTERNAL');
   refused({ utility: generalUtility(kernelSpot, utilityTable(kernelSpot, CHIP)), lanes: LANES }, 'SOLVER_SPEC_INVALID');
@@ -1725,8 +1810,8 @@ test('a runout carries the all-in both players called, on the street it runs out
   assert.deepEqual(lists[at].map(({ type, commit }) => `${type} ${commit.join('/')} ${runout.amount[lists[at][0].node]}`), ['showdown 6/6 11']);
 });
 
-test('automatic lanes: showdowns are batched in a block with five or more of them, folds never', () => {
-  assert.deepEqual(LANE_THRESHOLDS, { showdown: 5 });
+test('automatic lanes: showdowns are batched in a block with three or more of them, folds never', () => {
+  assert.deepEqual([LANES, LANE_THRESHOLDS], [4, { showdown: 3 }]);
   // Templates as laneChoice reads them: a river block (no exit) of one decision and the given terminals.
   const block = (folds, showdowns) => {
     const kind = new Uint8Array(1 + folds + showdowns);
@@ -1734,20 +1819,21 @@ test('automatic lanes: showdowns are batched in a block with five or more of the
     kind.fill(NODE.SHOWDOWN, 1 + folds);
     return { exits: 0, decisions: 1, size: kind.length, kind };
   };
-  const templates = [block(0, 5), block(0, 4), block(400, 0), block(400, 4), block(3, 6)];
+  const templates = [block(0, 3), block(0, 2), block(400, 0), block(400, 2), block(3, 6)];
   assert.deepEqual(laneChoice(templates, null, false), [{ fold: false, showdown: true }, null, null, null, { fold: false, showdown: true }]);
   assert.deepEqual(laneChoice(templates, LANES, false), templates.map(() => ({ fold: true, showdown: true })));
   assert.deepEqual(laneChoice(templates, 0, false), templates.map(() => null));
-  // The river light preset's block has exactly five showdowns (and four folds): chosen automatically, showdowns only.
+  // The river light preset's block has five showdowns (and four folds): chosen automatically, showdowns only.
   const local = createLocalSolver({ spot: prepareKernelSpot(presetSpec('river', 'light')) });
   assert.deepEqual(local.lanes, { forced: null, blocks: 1, fold: 0, showdown: 1 });
 });
 
 test('the lanes chosen are the lanes used: terminals swept in groups where they are batched, one by one where not', () => {
-  const kernelSpot = prepareKernelSpot(presetSpec('river', 'light'));
-  const [T] = kernelSpot.templateSet.templates;
-  const chips = chipUtility(kernelSpot);
-  for (const [lanes, fold, showdown] of [[0, false, false], [null, false, true], [LANES, true, true]]) {
+  // Showdowns swept one by one when lanes are chosen per block: what is left for a last group of fewer than three.
+  const alone = new Map([[2, 2], [3, 0], [4, 0], [5, 1], [6, 2], [7, 0], [8, 0]]);
+  for (const [count, kernelSpot] of SHOWDOWNS) for (const [lanes, fold, single] of [[0, false, count], [null, false, alone.get(count)], [LANES, true, 0]]) {
+    const [T] = kernelSpot.templateSet.templates;
+    const chips = chipUtility(kernelSpot);
     // What a traversal does in turn: a utility value it reads, by index; a card sum it starts (a fill), as null.
     const reads = [];
     const watched = (array, note) => new Proxy(array, { get(target, key) {
@@ -1769,10 +1855,10 @@ test('the lanes chosen are the lanes used: terminals swept in groups where they 
       if (!run.includes(node)) run.push(node);
       most = Math.max(most, run.length);
     }
-    assert.equal(most > 1, fold, `lanes ${lanes}: ${most} folds together`);
+    if (T.kind.filter((k) => k === NODE.FOLD).length > 1) assert.equal(most > 1, fold, `lanes ${lanes}: ${most} folds together`);
     // A showdown alone reads what a loss and a tie are worth; a group needs what a win is worth only.
     const losses = reads.filter((index) => index !== null && T.kind[Math.floor(index / 6)] === NODE.SHOWDOWN && index % 3 !== 0);
-    assert.equal(losses.length === 0, showdown, `lanes ${lanes}: showdowns`);
+    assert.equal(new Set(losses.map((index) => Math.floor(index / 6))).size, single, `${count} showdowns, lanes ${lanes}: swept one by one`);
   }
 });
 
