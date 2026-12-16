@@ -712,6 +712,8 @@ export function engineInitFlags(args = {}) {
   if (args.hints !== undefined) extra.push('--hints',String(args.hints));
   if (args.dealBias !== undefined) extra.push('--deal-bias',String(args.dealBias));
   if (args.replayReveal !== undefined) extra.push('--replay-reveal', String(args.replayReveal));
+  // Issue 430: the room's choice of what spectators are shown (only 'public' reaches here).
+  if (args.spectatorCards !== undefined) extra.push('--spectator-cards', String(args.spectatorCards));
   // Issue 406. 'off' (or nothing) leaves the engine default: no ante, winner-take-all.
   if (args.ante === 'bb') extra.push('--ante', 'bb');
   if (args.anteBbPercent !== undefined) extra.push('--ante-bb-percent', initArgText(args.anteBbPercent));

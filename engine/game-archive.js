@@ -351,7 +351,7 @@ export function initGameDir(gameDir, flags, deps = {}) {
   const startTimeOf = deps.processStartTime ?? processStartTime;
   const {
     aiCount, startStack, blinds0, levelEvery, levelMinutes, force, mode, startStackBb, handLimit,
-    opponentRuntime = 'llm', jevConfig, showdownPolicy, replayReveal, hints, dealBias,
+    opponentRuntime = 'llm', jevConfig, showdownPolicy, replayReveal, spectatorCards, hints, dealBias,
     participants, hostName, ante, payouts,
   } = flags;
   validateOpponentRuntime(opponentRuntime);
@@ -368,6 +368,7 @@ export function initGameDir(gameDir, flags, deps = {}) {
     handLimit,
     showdownPolicy,
     replayReveal,
+    ...(spectatorCards !== undefined ? { spectatorCards } : {}),
     hints,
     dealBias,
     participants: participantList.length ? participantList : undefined,

@@ -6,6 +6,7 @@ import { createShellBridge } from './shell-bridge.js';
 import { renderQr, copyText } from './invite.js';
 import { openHelp, helpButton, wireHelpMenu } from './help-panel.js';
 import { paintShellContext } from './shell-context.js';
+import { spectatorCardsChoice } from './seat-format.js';
 import { HOST_TOKEN_KEY, goToLogin, isRemoteHostPage, loginPath, markLogoutStarted, reloadWhenRestored } from './remote-host.js';
 const $ = (id) => document.getElementById(id),
   form = $("setup-form");
@@ -192,6 +193,7 @@ function render() {
     item.append(rejoin,remove);return item;
   }));
   if ($('live-observers')) $('live-observers').hidden = !room || !['open','locked'].includes(room.status);
+  if ($('live-spectator-cards')) $('live-spectator-cards').textContent = `관전자에게 보이는 카드: ${room?.spectatorCards === 'public' ? '공개된 카드만' : '모든 카드'}`;
   for (const id of ['spectator-count','live-spectator-count']) if ($(id)) $(id).textContent=String(room?.spectators?.length ?? 0);
   for (const id of ['room-spectators','live-spectators']) {
     if (!$(id)) continue;
@@ -209,6 +211,7 @@ function render() {
       $("join-code").textContent = room.joinCode ?? "";
       $("room-status").textContent = {open: "참가 대기 중", locked: "게임 중 · 참가 잠김", closed: "세션 닫힘"}[room.status] ?? room.status;
       $("room-status").dataset.status = room.status;
+      if ($("room-spectator-cards")) $("room-spectator-cards").textContent = room.spectatorCards === "public" ? "공개된 카드만" : "모든 카드";
       $("join-links").replaceChildren(
         ...(room.links ?? []).map((link) => {
           const item = document.createElement("li");
@@ -412,6 +415,11 @@ function paintShell() {
   // A room opened, closed or resized changes the seats the setup is checked against.
   if (roomSeatsOf() !== roomShown) { roomShown = roomSeatsOf(); updateSetupSummary(); }
   $("room-open").hidden = roomIsLive();
+  // The choice is fixed when the room opens: a live room shows its own value and the selector stays still.
+  if ($("spectator-cards")) {
+    $("spectator-cards").disabled = roomIsLive();
+    if (roomIsLive()) $("spectator-cards").value = snapshot.room.spectatorCards === "public" ? "public" : "all";
+  }
   // Plain-http join links travel unencrypted; TLS sessions need no warning.
   $("tls-warning").hidden = !roomIsLive() || snapshot.room.tls === true;
   for (const id of ["join-code-block", "join-qr", "join-links", "join-copy", "room-rotate", "room-close"]) $(id).hidden = !roomIsLive();
@@ -1134,11 +1142,23 @@ async function roomOp(op, extra = {}) {
   await refresh();
   return result;
 }
-$("room-open")?.addEventListener("click", () => roomOp("open", {
-  hostName: $("host-name")?.value || "호스트",
-  totalSeats: Number($("total-seats")?.value || 6),
-  actionTimeoutSec: Number($("action-timeout")?.value || 60),
-}));
+$("room-open")?.addEventListener("click", async () => {
+  // A room option, chosen once: the server stores it only for "public" and refuses a change.
+  const spectatorCards = spectatorCardsChoice($("spectator-cards")?.value);
+  const opened = await roomOp("open", {
+    hostName: $("host-name")?.value || "호스트",
+    totalSeats: Number($("total-seats")?.value || 6),
+    actionTimeoutSec: Number($("action-timeout")?.value || 60),
+    spectatorCards,
+  });
+  // An app service still running an older version ignores the choice and opens an all-cards room:
+  // never leave such a room open when the host asked for public cards only.
+  if (spectatorCards === "public" && opened?.spectatorCards !== "public") {
+    await roomOp("close");
+    $("error").dataset.kind = "";
+    $("error").textContent = "실행 중인 앱이 이 선택을 아직 지원하지 않습니다. 앱을 다시 시작한 뒤 세션을 열어 주세요.";
+  }
+});
 $("room-rotate")?.addEventListener("click", () => roomOp("rotate-code"));
 $("live-room-rotate")?.addEventListener("click", () => roomOp("rotate-code").catch(showError));
 $("room-close")?.addEventListener("click", () => roomOp("close"));

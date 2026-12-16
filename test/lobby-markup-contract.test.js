@@ -70,3 +70,31 @@ test('lobby tournaments level up by time by default with a hand-period alternati
   assert.match(js, /data\.get\("levelMode"\) === "hands" \? "levelEvery" : "levelMinutes"/);
   assert.match(js, /defaults\.levelEvery !== undefined\) form\.elements\.levelMode\.value = "hands"/);
 });
+test('#430 the host chooses what spectators see when opening the room, and no screen states "all cards" as a fact',()=>{
+  const html=read('lobby.html'),js=read('lobby.js'),join=read('join.html'),joinJs=read('join.js'),app=read('app.js'),help=read('help-panel.js');
+  const select=html.match(/<select[^>]*id="spectator-cards"[^>]*>[\s\S]*?<\/select>/);
+  assert.ok(select,'a select beside the action time limit');
+  assert.deepEqual([...select[0].matchAll(/<option value="([^"]+)"([^>]*)>([^<]+)</g)].map(m=>[m[1],m[3],/selected/.test(m[2])]),
+    [['all','모든 카드',true],['public','공개된 카드만',false]]);
+  assert.ok(html.indexOf('id="action-timeout"')<html.indexOf('id="spectator-cards"')&&html.indexOf('id="spectator-cards"')<html.indexOf('id="room-open"'));
+  // It is a room option, not a game setup field: the setup the start sends has no such key.
+  assert.doesNotMatch(select[0],/name=/);
+  assert.match(js,/const spectatorCards = spectatorCardsChoice\(\$\("spectator-cards"\)\?\.value\)/);
+  assert.match(js,/room\.spectatorCards/,'the open room panel shows the chosen value');
+  assert.ok(html.includes('id="room-spectator-cards"'));
+  assert.ok(html.includes('탈락한 사람과 게임 시작 뒤 들어온 사람'));
+  // The sentences that said every card is shown now follow the value or are neutral.
+  assert.equal(join.includes('관전자에게는 모든 카드가 공개됩니다'),false);
+  assert.equal(help.includes('관전자에게는 모든 카드가 공개됩니다'),false);
+  assert.equal(html.includes('관전자에게 모든 카드가 실시간 공개됩니다'),false);
+  assert.match(joinJs,/state\.room\.spectatorCards === 'public'/);
+  assert.match(app,/view\?\.spectatorCards === 'public' \? '관전 중 · 공개된 카드만 표시'/);
+  assert.ok(join.includes('id="waiting-spectator-cards"'),'the waiting screen shows the room value');
+  assert.match(joinJs,/waiting-spectator-cards/);
+});
+test('#430 the lobby sends exactly the chosen value and holds the selector still while a room is live',()=>{
+  const js=read('lobby.js');
+  assert.match(js,/const spectatorCards = spectatorCardsChoice\(\$\("spectator-cards"\)\?\.value\)/);
+  assert.match(js,/\$\("spectator-cards"\)\.disabled\s*=\s*roomIsLive\(\)/);
+  assert.match(js,/\$\("spectator-cards"\)\.value\s*=\s*snapshot\.room\.spectatorCards === "public" \? "public" : "all"/);
+});
