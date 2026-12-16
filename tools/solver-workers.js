@@ -112,7 +112,7 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   terminateMs   how long to wait for every worker's end when closing
  *   createWorker  (role) => a Worker, or what behaves as one: it does not touch the memory of a message it has sent
  *                 (tests inject faults here)
- *   lanes         0 or 8 forces the kernel's terminal lanes in every part (tests); null chooses per block
+ *   lanes         0 or LANES (kernel.js) forces the kernel's terminal lanes in every part (tests); null chooses per block
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
