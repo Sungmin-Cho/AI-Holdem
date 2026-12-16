@@ -8,7 +8,8 @@ import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { LANES, createPart } from '../training/solver/kernel.js';
-import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { ownSpot } from '../training/solver/kernel-spot.js';
+import { KERNEL_LIMITS, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { BASE_BYTES, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { WORKER_LIMITS, createWorkerSolver, defaultCreateWorker, workerOptions } from '../tools/solver-workers.js';
@@ -102,10 +103,9 @@ test('a solve says how many blocks each part takes in lanes, and which of their 
       for (const { role, forced, blocks, fold, showdown } of seen) {
         const at = `${label}, threads ${threads}, lanes ${lanes}, ${role}`;
         assert.equal(forced, lanes, at);
-        // Every part chooses for all the templates of the spot; the first block of a turn ends in no showdown.
-        if (lanes === null) assert.deepEqual([blocks > 0, fold, showdown], [true, 0, blocks], at);
-        else if (lanes === 0) assert.deepEqual([blocks, fold, showdown], [0, 0, 0], at);
-        else assert.deepEqual([blocks > 0, fold, showdown], [true, blocks, blocks], at);
+        // A part has the blocks it walks: the one of a river is the upper part's, those below a turn are the shards'.
+        const any = lanes !== 0 && role === (label === 'river' ? 'upper' : 'shard');
+        assert.deepEqual([blocks > 0, fold, showdown], [any, lanes === LANES ? blocks : 0, blocks], at);
       }
       await solver.close();
     }
@@ -914,7 +914,7 @@ test('a spot is taken when a solve is asked for: what is written into it while t
 test('options that are none are refused before any worker starts', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const fakes = fakeWorkers();
-  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 4 }, { lanes: '8' }, { lanes: '0' }, { lanes: false }, { lanes: '' }, { lanes: [LANES] }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
+  for (const options of [{ threads: -1 }, { threads: 1.5 }, { threads: '2' }, { lanes: 8 }, { lanes: '4' }, { lanes: '0' }, { lanes: false }, { lanes: '' }, { lanes: [LANES] }, { lanes: undefined, threads: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { maxBytes: NaN }]) {
     await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
   }
   // A pot and a stack that are numbers, whose sum is none a utility can be bounded by.
@@ -1294,22 +1294,60 @@ test('the spare child-vector buffer goes back to its own player when the two ran
 });
 
 // ------------------------------------------------------------ memory
-test('the estimate covers the arenas every holder allocates, with the lanes chosen, off or forced', () => {
-  const sizes = [];
+// The bytes of every typed array of these kinds that `run` makes (a view of memory that was there already adds none).
+function madeBy(kinds, run) {
+  const own = kinds.map((kind) => globalThis[kind]);
+  let bytes = 0;
+  kinds.forEach((kind, k) => {
+    globalThis[kind] = new Proxy(own[k], { construct(target, args) {
+      const array = new target(...args);
+      if (!(args[0] instanceof ArrayBuffer)) bytes += array.byteLength;
+      return array;
+    } });
+  });
+  try { run(); } finally { kinds.forEach((kind, k) => { globalThis[kind] = own[k]; }); }
+  return bytes;
+}
+
+// The bytes of the level vectors these parts make in one traversal a player of each mode. (The strength tables a shard
+// makes on its way are counted elsewhere, and of other kinds.)
+function levelBytes(kernelSpot, slots, { upper, shards }, modes) {
+  const n = kernelSpot.hands.map(({ c1 }) => c1.length);
+  let bytes = 0;
+  for (const part of [upper, ...shards.map(({ part: shard }) => shard)]) part?.begin(0);
+  for (const mode of modes) {
+    for (const pl of [0, 1]) {
+      const reach = new Float64Array(slots * n[1 - pl]);
+      const sums = new Float64Array(slots * n[pl]);
+      const outs = shards.map(({ entries }) => new Float64Array(entries.length * n[pl]));
+      bytes += madeBy(['Float64Array'], () => {
+        // (As the split order does it: with no exit there is nothing to bring down, and nobody to ask.)
+        if (slots > 0) {
+          upper?.topDown(pl, mode, reach);
+          shards.forEach(({ part }, k) => part.evaluate(pl, mode, reach, outs[k]));
+        }
+        upper?.bottomUp(pl, mode, sums);
+      });
+    }
+  }
+  return bytes;
+}
+
+test('the estimate counts the scratch memory of every holder to the byte, with the lanes chosen, off or forced', () => {
+  const depths = new Set();
+  // Its turns come to the same river at two depths: after a bet and a call, and after a check, a bet and a call.
+  const twice = { ...FLOP, pot: 10, stack: 80, ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0, allInMaxSpr: 3 } };
+  // An answer with seven actions: more than any other here.
+  const seven = { ...TURN, pot: 10, stack: 40, ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [0.25, 0.5, 1], maxRaises: 1, allInMaxSpr: 10 },
+    line: [{ player: 0, kind: 'bet', to: 5 }], observed: { player: 1, kind: 'raise', to: 21 } };
   // The last one starts after a check: its first decision has more actions than any other.
   const started = { ...presetSpec('river', 'light'), tree: { bet: [0.33, 0.75, 1.5], raise: [], maxRaises: 0 } };
-  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [started, { rootState: { player: 1, checked: true } }]]) {
+  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [twice], [seven], [started, { rootState: { player: 1, checked: true } }]]) {
     const kernelSpot = prepareKernelSpot(description, options);
     const utility = chipUtility(kernelSpot);
     const { templates } = kernelSpot.templateSet;
-    // Besides the arenas, per part: two vectors and two strategies at every level a traversal can be at (no more than
-    // the nodes there are, 64 a street), and four vectors.
-    const maxN = Math.max(kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length);
-    const actions = Math.max(1, ...templates.map((T) => Math.max(...T.childCount)));
     const nodes = templates.reduce((sum, T) => sum + T.size, 0);
     const decisions = templates.reduce((sum, T) => sum + T.decisions, 0);
-    sizes.push(nodes);
-    const perPart = (Math.min(nodes, 192) + 2) * 8 * maxN * (2 + 2 * actions) + 4 * 8 * maxN;
     // The templates and the layout as they are in memory: their typed arrays, 52 bytes a node and 96 a decision for the rest.
     const typed = (value) => (ArrayBuffer.isView(value) ? value.byteLength : Array.isArray(value) || (value && typeof value === 'object') ? Object.values(value).reduce((sum, item) => sum + typed(item), 0) : 0);
     const held = typed(templates) + typed(kernelSpot.layout.templates);
@@ -1318,15 +1356,17 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
         const plan = planSplit(kernelSpot, { threads });
         const estimate = estimateKernelBytes(kernelSpot, { threads, lanes });
         const upper = createPart({ spot: kernelSpot, utility, lanes, role: 'upper' });
-        const shards = plan.entries.map((entries) => createPart({ spot: kernelSpot, utility, lanes, role: 'shard', entries }));
-        const holders = plan.split ? [[upper], ...shards.map((shard) => [shard])] : [[upper, shards[0]]];
+        const shards = plan.entries.map((entries) => ({ entries, part: createPart({ spot: kernelSpot, utility, lanes, role: 'shard', entries }) }));
+        const holders = plan.split ? [{ upper, shards: [] }, ...shards.map((shard) => ({ upper: null, shards: [shard] }))] : [{ upper, shards }];
         const shares = threads === 0 ? [estimate.coordinator] : plan.split ? [estimate.coordinator, ...estimate.workers] : [estimate.workers[0]];
         assert.equal(holders.length, shares.length);
-        holders.forEach((parts, h) => {
-          const arenas = parts.reduce((sum, part) => sum + part.scratchBytes, 0);
+        holders.forEach((holder, h) => {
+          const parts = [holder.upper, ...holder.shards.map(({ part }) => part)].filter(Boolean);
+          const fixed = parts.reduce((sum, part) => sum + part.scratchBytes, 0);
+          const levels = levelBytes(kernelSpot, plan.slots, holder, [0]);
+          depths.add(levels);
           const label = `${kernelSpot.street} lanes ${lanes} threads ${threads} holder ${h}`;
-          assert.equal(arenas > 0, (lanes === LANES && decisions > 0) || (lanes === null && shares[h].scratch > parts.length * perPart), label);
-          assert.equal(shares[h].scratch, arenas + parts.length * perPart, label);
+          assert.equal(shares[h].scratch, fixed + levels, label);
           // Each part makes them for itself, next to the holder's own and the ones it was given.
           assert.equal(shares[h].templates, (parts.length + 2) * (held + 52 * nodes + 96 * decisions), `${label}: templates`);
         });
@@ -1337,7 +1377,59 @@ test('the estimate covers the arenas every holder allocates, with the lanes chos
       }
     }
   }
-  assert.ok(sizes.some((nodes) => nodes < 192) && sizes.some((nodes) => nodes > 192), `nodes ${sizes}`);
+  assert.ok(depths.size > 10, `${depths.size} different sizes of level vectors`);
+});
+
+test('a part makes the scratch memory its estimate says, not a byte more or less, however small the tree or the ranges', () => {
+  const KINDS = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint16Array', 'Uint8Array'];
+  // Nothing behind (a block of one node) and two hands a player: what every part has besides its levels weighs most.
+  const nothing = { ...presetSpec('river', 'light'), stack: 0, ranges: [{ KK: 1, QJs: 1 }, { 99: 1, '65s': 1 }] };
+  const tiny = { ...presetSpec('river', 'light'), ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } };
+  for (const description of [nothing, { ...nothing, street: 'turn', board: nothing.board.slice(0, 4) }, tiny, FLOP, TURN, ALL_IN, presetSpec('river', 'light')]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const utility = chipUtility(kernelSpot);
+    const { slots, entries: [entries] } = planSplit(kernelSpot, { threads: 0 });
+    for (const lanes of [null, 0, LANES]) {
+      let upper;
+      let shard;
+      const made = madeBy(KINDS, () => {
+        upper = createPart({ spot: kernelSpot, utility, lanes, role: 'upper' });
+        shard = createPart({ spot: kernelSpot, utility, lanes, role: 'shard', entries });
+      });
+      // (Each part makes its spot again: the hands and the templates, counted elsewhere.)
+      let bytes = made - 2 * madeBy(KINDS, () => ownSpot(kernelSpot)) - upper.storageBytes - shard.storageBytes;
+      assert.equal(bytes, upper.scratchBytes + shard.scratchBytes, `${kernelSpot.street}, stack ${description.stack}, lanes ${lanes}: from the start`);
+      bytes += levelBytes(kernelSpot, slots, { upper, shards: [{ part: shard, entries }] }, [0, 1, 2]);
+      const { scratch } = estimateKernelBytes(kernelSpot, { lanes }).coordinator;
+      assert.equal(bytes, scratch, `${kernelSpot.street}, stack ${description.stack}, lanes ${lanes}`);
+    }
+  }
+});
+
+test('near the default limit a spot is taken as long as what it holds fits', () => {
+  const flop = { schemaVersion: 1, street: 'flop', line: null, observed: null };
+  const classes = (...list) => Object.fromEntries(list.map((name) => [name, 1]));
+  // Few hands and deep trees: hundreds of templates with thousands of nodes, and a part keeps the lists of one block; and
+  // levels that no traversal reaches.
+  const kings = { ...flop, board: ['Ks', 'Kd', '2c'], tree: { bet: [0.34, 0.67, 1], raise: [0.49, 0.74, 0.99], maxRaises: 3, allInThreshold: 1, allInMaxSpr: 0 } };
+  const observed = { ...kings, pot: 17, stack: 850.2667, ranges: [classes('AQs'), classes('KJs', 'J2s')] };
+  const capped = { ...kings, tree: { bet: [0.24, 0.71, 1.16], raise: [0.31, 0.76, 1.28], maxRaises: 3, allInThreshold: 0.87, allInMaxSpr: 1.99 } };
+  const checked = { rootState: { player: 1, checked: true } };
+  const spots = [
+    [{ ...flop, board: ['As', '9d', '4c'], pot: 12, stack: 205.2916, ranges: [classes('AKs', 'QJs', 'T8s'), classes('76s', 'JTs')], tree: { bet: [0.22, 0.42, 0.73], raise: [0.32, 0.61, 1.1], maxRaises: 3 } }],
+    ...[50, 50.05].map((to) => [{ ...observed, observed: { player: 0, kind: 'bet', to } }]),
+    [{ ...kings, pot: 12.1586, stack: 861.2115, ranges: [classes('KQs', 'Q2s'), classes('KJs', 'J2s')] }, checked],
+    [{ ...kings, pot: 9.286, stack: 1315.6714, ranges: [classes('KQs'), classes('KJs')] }, checked],
+    [{ ...capped, pot: 14.6794, stack: 722.7009, ranges: [classes('KK'), classes('QJs', 'K2s')], observed: { player: 0, kind: 'bet', to: 44.2258 } }],
+    [{ ...capped, pot: 14.7877, stack: 1196.5342, ranges: [classes('K2s'), classes('KJs')], observed: { player: 0, kind: 'bet', to: 44.3737 } }],
+  ];
+  for (const [description, options] of spots) {
+    const { total, storage } = estimateKernelBytes(prepareKernelSpot(description, options));
+    assert.ok(total <= KERNEL_LIMITS.maxBytes && total > KERNEL_LIMITS.maxBytes - 2 ** 20, `${total} bytes`);
+    // One byte less, and it is refused.
+    assert.equal(prepareKernelSpot(description, { ...options, maxBytes: total }).layout.cells * 8, storage);
+    assert.throws(() => prepareKernelSpot(description, { ...options, maxBytes: total - 1 }), { code: 'SOLVER_TOO_LARGE' });
+  }
 });
 
 // (All in on the flop: the turn below it has one way on, to the river.)
@@ -1346,7 +1438,7 @@ for (const [street, description] of [['flop', FLOP], ['turn', TURN], ['flop, all
   const kernelSpot = prepareKernelSpot(description);
   const utility = chipUtility(kernelSpot);
   const n = [kernelSpot.hands[0].c1.length, kernelSpot.hands[1].c1.length];
-  // A table holds, per hand, its place in the order and its strength (four bytes each) and its two cards (one each).
+  // A table holds, per hand, its place in the order (four bytes), its two sweep bounds (two each) and its two cards (one each).
   assert.equal(estimateKernelBytes(kernelSpot).coordinator.tables % ((n[0] + n[1]) * 10), 0);
   if (street === 'river') assert.equal(estimateKernelBytes(kernelSpot).coordinator.tables, (n[0] + n[1]) * 10);
   // One traversal of each player through a holder's parts builds every strength table it can reach.
