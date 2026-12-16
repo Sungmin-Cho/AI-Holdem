@@ -10,6 +10,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { newDeck } from '../engine/cards.js';
+import { saveState } from '../engine/state.js';
+import { gameEpochOf } from '../publish-contract.js';
+import { loadUiState, publicSnapshot } from '../server/server.js';
+import { currentTerminalView } from '../server/viewer-projection.js';
+import { SPECTATOR_ID } from '../shared/viewer-access.js';
 import { spectatorView, userView, viewFor } from '../engine/views.js';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { finalStackOf } from '../shared/final-stacks.js';
@@ -157,6 +163,20 @@ test('ended between hands: the stored stacks are already the final stacks, in a 
   }
 });
 
+test('a cash game ended with `end` after its last hand settled keeps the settled stacks: no hand was open', async () => {
+  const dir = createOwnedTempDir('final-stacks-cash-limit');
+  run(dir, ['init', '--ai', '2', '--mode', 'cash-training', '--hands', '1']);
+  finishHand(dir);
+  const settled = readState(dir);
+  assert.equal(settled.result, 'completed');
+  assert.ok(settled.seats.some((seat) => seat.stack !== settled.config.startStack), 'the last hand is not restored');
+  endGame(dir);
+  const read = await readersOf(dir);
+  assert.equal(read.state.result, 'abort');
+  assertAgree(read, Object.fromEntries(read.state.seats.map((seat) => [seat.playerId, seat.stack])), 'cash after its last hand');
+  assert.equal(sum(Object.values(read.summary)), 3 * read.state.config.startStack);
+});
+
 test('a game with a seat out: it is at 0, and the others add up to all the chips', async () => {
   // Three players, the short stack shoves and loses in hand 1; hand 2 is open when the game ends.
   const deck = (front) => { const all = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A'].flatMap((r) => ['c', 'd', 'h', 's'].map((s) => r + s)); return [...front, ...all.filter((card) => !front.includes(card))]; };
@@ -220,6 +240,13 @@ test('final stacks that cannot be read are not guessed: the summary says null, t
   const summary = await summaryOf(dir, broken);
   assert.deepEqual(summary.players.map((row) => [row.playerId, row.finalStack === null]), [['user', false], ['p1', true], ['p2', true]]);
   for (const view of [userView(broken), spectatorView(broken)]) assert.ok(view.seats.every((seat) => Number.isSafeInteger(seat.stack)));
+  // A later hand whose predecessor's record is gone is not guessed from the starting stack.
+  const withoutLast = structuredClone(state);
+  delete withoutLast.lastHand;
+  assert.ok(withoutLast.handNo > 1);
+  assert.ok((await summaryOf(dir, withoutLast)).players.every((row) => row.finalStack === null));
+  assert.ok(userView(withoutLast).seats.every((seat) => Number.isSafeInteger(seat.stack)));
+  assert.ok(spectatorView(withoutLast).seats.every((seat) => Number.isSafeInteger(seat.stack)));
   const withoutStart = structuredClone(state);
   delete withoutStart.lastHand;
   delete withoutStart.config.startStack;
@@ -284,7 +311,7 @@ test('the summary cache keeps a summary while the final stacks are the same and 
 
 test('the rule for one seat: out is 0, and a record that is not a chip count is null, whatever the seat stores', () => {
   const seat = { playerId: 'a', stack: 55, out: false };
-  const ended = (config, lastHand) => ({ result: 'abort', hand: null, config, ...(lastHand ? { lastHand } : {}) });
+  const ended = (config, lastHand, handNo = lastHand ? 2 : 1) => ({ result: 'abort', hand: null, handNo, config, ...(lastHand ? { lastHand: { handNo: 1, ...lastHand } } : {}) });
   const tournament = (startStack, lastHand) => ended({ mode: 'tournament', startStack }, lastHand);
   // A seat that is out is at 0 even where the record or the seat says otherwise.
   assert.equal(finalStackOf(tournament(1000), { ...seat, out: true }), 0);
@@ -298,4 +325,94 @@ test('the rule for one seat: out is 0, and a record that is not a chip count is 
   }
   assert.equal(finalStackOf(tournament(1000, { endStacks: { a: 0 } }), seat), 0);
   assert.equal(finalStackOf(tournament(0), seat), 0);
+  // No finished hand is the first hand's; a later hand without its predecessor's record is not guessed.
+  assert.equal(finalStackOf(ended({ mode: 'tournament', startStack: 1000 }, undefined, 2), seat), null);
+  assert.equal(finalStackOf(ended({ mode: 'tournament', startStack: 1000 }, undefined, undefined), seat), 1000);
+  // Nothing open: ended between hands, or after the last hand settled, the stored stack stands.
+  const between = { ...ended({ mode: 'cash-training', startStack: 1000 }, { endStacks: { a: 1025 } }), handNo: 1 };
+  assert.equal(finalStackOf(between, seat), 55);
+  assert.equal(finalStackOf({ ...between, hand: { street: 'flop' } }, seat), 55);
+  assert.equal(finalStackOf({ ...between, result: 'completed' }, seat), 55);
+});
+
+// A snapshot written before this fix holds the host's view with the stacks the open hand left. A
+// game opened again from it (after the app restarted) gives the same stacks as the summary does,
+// and its spectators are not turned away because the old view no longer matches the engine.
+const RESTORE_TOKEN = 'final-stacks-restore-token';
+// A game ended inside an open hand: `finished` hands settled before it, in the given mode.
+function abortedInsideHand({ mode, finished }) {
+  let state = createGame(mode === 'cash-training' ? { aiCount: 2, mode, handLimit: 20, levelEvery: null } : { aiCount: 2, startStack: 1000, levelEvery: 50 });
+  state.sessionToken = RESTORE_TOKEN;
+  state = startHand(state, { deck: newDeck() }).state;
+  for (let hand = 0; hand < finished; hand += 1) {
+    while (!legalFor(state).handOver) state = applyAction(state, legalFor(state).toAct, legalFor(state).canCheck ? 'check' : 'fold').state;
+    state = startHand(state).state;
+  }
+  const opener = legalFor(state);
+  state = applyAction(state, opener.toAct, 'raise', opener.minRaiseTo).state;
+  return { ...structuredClone(state), gameOver: true, result: 'abort', phase: 'idle', hand: null };
+}
+const stacksByView = (view) => Object.fromEntries(view.seats.map((seat) => [seat.playerId, seat.stack]));
+// The snapshot as the old code wrote it: the host's view of this game with the stored stacks.
+function writeLegacySnapshot(dir, aborted, change = (view) => view) {
+  const legacy = structuredClone(userView(aborted));
+  for (const seat of legacy.seats) seat.stack = aborted.seats.find((row) => row.playerId === seat.playerId).stack;
+  fs.writeFileSync(path.join(dir, 'ui-snapshot.json'), JSON.stringify({
+    revision: 1, publishId: 1, view: change(legacy), log: [], coach: [],
+    projectionAnchor: { gameEpoch: gameEpochOf(RESTORE_TOKEN), stateVersion: aborted.stateVersion, handNo: aborted.handNo, publishId: 1, revision: 1 },
+  }));
+}
+
+test('a game ended inside a hand before this fix, opened again from its saved snapshot, shows the final stacks', async () => {
+  for (const [mode, finished] of [['tournament', 0], ['tournament', 1], ['cash-training', 0], ['cash-training', 1]]) {
+    const label = `${mode} after ${finished} finished hand(s)`;
+    const aborted = abortedInsideHand({ mode, finished });
+    const dir = createOwnedTempDir('final-stacks-restore');
+    saveState(dir, aborted);
+    const chipsDealt = aborted.seats.length * aborted.config.startStack;
+    const expected = Object.fromEntries(aborted.seats.map((seat) => [seat.playerId,
+      mode === 'cash-training' || !finished ? aborted.config.startStack : aborted.lastHand.endStacks[seat.playerId]]));
+    assert.ok(sum(aborted.seats.map((seat) => seat.stack)) < chipsDealt, `${label}: the open hand took chips out of the seats`);
+    writeLegacySnapshot(dir, aborted);
+    const bytesBefore = fs.readFileSync(path.join(dir, 'ui-snapshot.json'));
+    const restored = loadUiState(dir, RESTORE_TOKEN);
+    // (a) the host's view, the spectator's view and the summary agree, add up to the chips dealt, and the spectators are served.
+    assert.deepEqual(stacksByView(restored.view), expected, `${label}: host view`);
+    const spectator = publicSnapshot(restored, null, SPECTATOR_ID);
+    assert.notEqual(spectator.code, 'VIEW_NOT_READY', label);
+    assert.deepEqual(stacksByView(spectator.view), expected, `${label}: spectator view`);
+    const summary = await summaryOf(dir, aborted);
+    assert.deepEqual(Object.fromEntries(summary.players.map((row) => [row.playerId, row.finalStack])), expected, `${label}: summary`);
+    assert.equal(sum(Object.values(expected)), chipsDealt, label);
+    // (b) the saved bytes are the same after the read.
+    assert.ok(bytesBefore.equals(fs.readFileSync(path.join(dir, 'ui-snapshot.json'))), `${label}: ui-snapshot.json`);
+    // (c) one field besides the stacks that differs: the view is served as it was saved and no projection is made, as before.
+    writeLegacySnapshot(dir, aborted, (view) => ({ ...view, handNo: view.handNo + 5 }));
+    const other = loadUiState(dir, RESTORE_TOKEN);
+    assert.deepEqual(stacksByView(other.view), Object.fromEntries(aborted.seats.map((seat) => [seat.playerId, seat.stack])), `${label}: other view as saved`);
+    assert.equal(publicSnapshot(other, null, SPECTATOR_ID).code, 'VIEW_NOT_READY', label);
+  }
+});
+
+test('a game that was not ended inside a hand keeps the view it saved, and a state that cannot be compared opens as before', async () => {
+  for (const [mode, finished] of [['tournament', 0], ['tournament', 1], ['cash-training', 1]]) {
+    const aborted = abortedInsideHand({ mode, finished });
+    // Between hands (hand settled, nothing open) and a game still being played: the view is returned as it is.
+    const between = { ...structuredClone(aborted), handNo: aborted.lastHand?.handNo ?? 0 };
+    const playing = { ...structuredClone(aborted), result: null, gameOver: false, phase: 'play', hand: { street: 'preflop' } };
+    for (const state of [between, playing]) {
+      const view = structuredClone(userView(state));
+      assert.equal(currentTerminalView(state, view), view, `${mode}/${finished}: ${state.result}`);
+    }
+    // A state whose own view cannot be built: the saved view is given back, not an error.
+    const broken = { ...structuredClone(aborted) };
+    Object.defineProperty(broken, 'config', { get() { throw new Error('unreadable'); } });
+    const saved = structuredClone(userView(aborted));
+    assert.equal(currentTerminalView(broken, saved), saved);
+  }
+  // A game that was never dealt a hand and was ended: nothing was open, the stored stacks stand.
+  const never = { ...createGame({ aiCount: 2, startStack: 1000, levelEvery: 50 }), gameOver: true, result: 'abort', hand: null };
+  assert.ok(never.seats.every((seat) => finalStackOf(never, seat) === seat.stack));
+  const view = structuredClone(userView(never));
+  assert.equal(currentTerminalView(never, view).seats.every((seat, i) => seat.stack === never.seats[i].stack), true);
 });

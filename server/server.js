@@ -7,7 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SPECTATOR_ID, viewerRole, spectatorAudience } from '../shared/viewer-access.js';
-import { prepareViewerProjection, restoreViewerProjection } from './viewer-projection.js';
+import { prepareViewerProjection, restoreViewerProjection, currentTerminalView } from './viewer-projection.js';
 import {
   trimHandLog,
   canonicalHandReplayJson,
@@ -780,14 +780,16 @@ export function loadUiState(gameDir, expectedSessionToken, assertRaw = () => {})
     if (droppedAnnotations || replay.dropped || hiddenCoach.size) {
       process.stderr.write(`ui-snapshot restore dropped ${droppedAnnotations} annotation(s) and ${replay.dropped} history row(s), withheld ${hiddenCoach.size} coach note(s)\n`);
     }
-    let views = raw.view ? { [HOST_ID]: raw.view } : undefined;
+    // A game ended inside a hand before issue 426 holds a host view with the stacks that hand left.
+    const hostView = currentTerminalView(engineState, raw.view);
+    let views = hostView ? { [HOST_ID]: hostView } : undefined;
     let decision = raw.decision ?? null;
     if (!decision && raw.view?.legal) {
       decision = { decisionId: raw.view.legal.decisionId, toAct: raw.view.legal.toAct ?? HOST_ID };
     }
     return {
       revision: Number(raw.revision) || 0,
-      view: raw.view ?? null,
+      view: hostView ?? null,
       hint: raw.hint ?? null,
       log: Array.isArray(raw.log) ? raw.log : [],
       coach,

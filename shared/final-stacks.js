@@ -5,13 +5,17 @@
 // - a cash game: the starting stack (each hand restores it);
 // - a tournament: the last finished hand's end stacks, or the starting stack when none finished;
 // - a seat that is out: 0.
-// A game ended between hands already stores these, and any other game is read as stored. Public
-// stacks only; a pure read of the stored state, which is never rewritten.
+// A game ended between hands or after its last hand settled already stores these, and any
+// other game is read as stored. Public stacks only; a pure read of the stored state, which is
+// never rewritten.
 
 const chips = (value) => Number.isSafeInteger(value) && value >= 0;
 
-// A game `end` stopped, whose hand is gone: its seats' stored stacks are not its final stacks.
-const endedInsideAHand = (state) => state?.result === 'abort' && !state.hand;
+// A game `end` stopped inside a hand: no hand is open, and a hand was dealt that no finished hand
+// covers (the dealt hand's number is past the last finished hand's). A game ended between hands,
+// or after its last hand settled (a cash game at its hand limit), has all it stored as final.
+const endedInsideAHand = (state) => state?.result === 'abort' && !state.hand
+  && !(state.handNo <= (state.lastHand?.handNo ?? 0));
 
 /** The final stack of one seat of the game, or null for a game that was ended inside a hand and
  * whose record of the stacks before it cannot be read (a seat missing from the last finished
@@ -25,7 +29,9 @@ export function finalStackOf(state, seat) {
     const { endStacks } = state.lastHand;
     return endStacks && Object.hasOwn(endStacks, seat.playerId) && chips(endStacks[seat.playerId]) ? endStacks[seat.playerId] : null;
   }
-  return chips(state.config?.startStack) ? state.config.startStack : null;
+  // No finished hand: the open hand was the first. A later hand whose predecessor's record
+  // is gone is not guessed.
+  return state.handNo === 1 && chips(state.config?.startStack) ? state.config.startStack : null;
 }
 
 /** What a seat shows: its final stack, and its stored stack where the final one cannot be read
