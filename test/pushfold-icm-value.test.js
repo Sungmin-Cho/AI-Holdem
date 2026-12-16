@@ -137,6 +137,13 @@ test('bubble factor: textbook cases', () => {
   // BF is not monotone in the stack: with 30/30 opponents and prizes 50/30/20, 30 -> 40 lowers it from 4/3 to 1.225
   close(bubbleFactor([30, 30, 30], [50, 30, 20], 0, 1).bf, 4 / 3, 1e-9, '30/30/30');
   close(bubbleFactor([40, 30, 30], [50, 30, 20], 0, 1).bf, 1.225, 1e-9, '40/30/30');
+  // a list shorter than the seats still alive is padded with zero prizes, with unequal stacks too
+  assert.deepEqual(bubbleFactor([120, 80, 60], [60, 40], 0, 1), bubbleFactor([120, 80, 60], [60, 40, 0], 0, 1));
+  assert.deepEqual(bubbleFactor([120, 80, 60], [60, 40], 0, 2), bubbleFactor([120, 80, 60], [60, 40, 0], 0, 2));
+  assert.notDeepEqual(bubbleFactor([120, 80, 60], [60, 40], 0, 1), bubbleFactor([120, 80, 60], [60, 40, 1], 0, 1));
+  // nothing below first place: the factor is exactly 1 with the zero-width interval, not a computed estimate
+  assert.deepEqual(bubbleFactor([120, 80, 60], [100, 0, 0], 0, 1), { status: 'ok', bf: 1, interval: [1, 1] });
+  assert.deepEqual(bubbleFactor([120, 80, 60, 40], [70, 0], 2, 3), { status: 'ok', bf: 1, interval: [1, 1] });
   assert.equal(riskPremium(2), 2 / 3 - 0.5);
   assert.equal(riskPremium(1), 0);
   assert.equal(riskPremium(null), null);
@@ -181,6 +188,9 @@ test('bubble factor and values reject input the ICM module refuses', () => {
   assert.throws(() => handValues(new Array(10).fill(1), new Array(10).fill(SCALE), [100]), /ICM_INVALID|seats/);
   assert.throws(() => bubbleFactor([100, 100], [0.5, 1], 0, 1), /ICM_INVALID|integer/);
   assert.throws(() => bubbleFactor([100, 100], [100], 0, 5), RangeError);
+  assert.throws(() => bubbleFactor([100, 100, 100], [2 ** 53, 1], 0, 1), /ICM_INVALID/, 'an unsafe prize');
+  assert.throws(() => bubbleFactor([100, 100, 100], [100, 2 ** 53], 0, 1), /ICM_INVALID/, 'an unsafe prize below first');
+  assert.throws(() => bubbleFactor([2 ** 53, 1], [100], 0, 1), /ICM_INVALID/, 'an unsafe stack');
   assert.throws(() => bubbleFactor(new Array(10).fill(100), [100], 0, 1), /ICM_INVALID/, 'ten seats, winner-take-all');
   assert.throws(() => bubbleFactor([100, 100, 100], [], 0, 1), /ICM_INVALID/, 'no prizes');
   assert.throws(() => bubbleFactor([100, 100, 100], new Array(10).fill(1), 0, 1), /ICM_INVALID/, 'ten places');

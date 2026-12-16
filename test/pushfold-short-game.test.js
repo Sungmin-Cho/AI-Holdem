@@ -131,6 +131,12 @@ test('spec validation: two to nine seats, short stacks allowed, open and bad sha
     { stacks: [-5, 1000, 1000] },
     { stacks: [1000, 1000] },
     { sb: 100 },
+    { utility: { kind: 'topn', prizes: [50, 30, 20] } },
+    { utility: { kind: 'icm', prizes: [50.5, 49.5] } },
+    { utility: { kind: 'icm', prizes: [60, 40, 0.5, 0] } },
+    { utility: { kind: 'icm', prizes: [NaN, 100] } },
+    { utility: { kind: 'icm', prizes: [-10, 110] } },
+    { utility: { kind: 'icm', prizes: [0, 0, 0] } },
   ]) {
     assert.throws(() => validateSpec(spec(bad)), (e) => codeOf(e) === 'PF_SPEC_INVALID', JSON.stringify(bad));
   }
