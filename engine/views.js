@@ -115,8 +115,14 @@ export function spectatorView(state) {
   delete view.legal;
   view.viewerRole = state.gameOver ? 'finished' : 'spectator';
   view.holeCardsByPlayerId = {};
+  // Issue 430: hole cards go out only for a game without the key or exactly 'all'. Any other
+  // value (a game that chose 'public', or a config this code does not know) carries none, and
+  // names itself with the one closed field the client reads for its wording.
+  const spectatorCards = state.config?.spectatorCards;
+  const showsHoles = spectatorCards === undefined || spectatorCards === 'all';
+  if (!showsHoles) view.spectatorCards = 'public';
   const hand = currentHandData(state);
-  if (!state.gameOver) {
+  if (!state.gameOver && showsHoles) {
     for (const seat of state.seats) {
       if (hand?.holes?.[seat.playerId]) view.holeCardsByPlayerId[seat.playerId] = [...hand.holes[seat.playerId]];
     }

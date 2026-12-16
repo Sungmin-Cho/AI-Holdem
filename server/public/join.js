@@ -124,7 +124,10 @@ async function poll() {
     $('member-controls').hidden = false;
     const spectator = state.me.roomRole === 'spectator';
     const watching = spectator || state.me.viewerRole === 'spectator';
-    $('member-role').textContent = `${watching ? '관전 중 · 모든 카드 공개' : '플레이어'} · 관전자 ${state.room.spectatorCount ?? 0}명`;
+    // The host chose what spectators see when the room opened (issue 430); an absent value is all cards.
+    const publicOnly = state.room.spectatorCards === 'public';
+    $('member-role').textContent = `${watching ? (publicOnly ? '관전 중 · 공개된 카드만' : '관전 중 · 모든 카드 공개') : '플레이어'} · 관전자 ${state.room.spectatorCount ?? 0}명`;
+    $('waiting-spectator-cards').textContent = `관전자에게 보이는 카드: ${publicOnly ? '공개된 카드만' : '모든 카드'}`;
     $('seat-request').hidden = !spectator;
     $('seat-request').disabled = !state.room.canRequestSeat;
     $('seat-request').title = state.room.status !== 'open' ? '게임 종료 후 신청 가능' : state.room.canRequestSeat ? '' : '참가 인원이 가득 찼습니다';

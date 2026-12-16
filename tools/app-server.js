@@ -380,6 +380,17 @@ export async function startAppServer({
   const summaries = summaryCache;
   const summaryRequests = new Map();
   const summaryStates = new Set(['finalizing','completed','ended']);
+  // What the current game's engine config shows spectators against the room's choice. An engine
+  // state that cannot be read keeps the old behaviour for an all room and closes a public one.
+  const roomShowsWhatGameShows = () => {
+    const roomValue = room.load()?.spectatorCards === 'public' ? 'public' : 'all';
+    let gameValue;
+    try {
+      const config = JSON.parse(fs.readFileSync(path.join(manager.current.sessionDir, 'state.json'), 'utf8')).config;
+      gameValue = config?.spectatorCards === undefined ? 'all' : config.spectatorCards;
+    } catch { gameValue = undefined; }
+    return gameValue === undefined ? roomValue === 'all' : gameValue === roomValue;
+  };
   let summaryGameId = manager.current?.gameId;
   const summaryInput = () => ({gameId:manager.current.gameId,sessionDir:manager.current.sessionDir});
   function stateChanged(snapshot) {
@@ -1228,6 +1239,15 @@ export async function startAppServer({
         }
         if (spectator && ['action','action-status'].includes(pMatch[2])) {
           json(res, 403, {code:'SPECTATOR_READ_ONLY'}); return;
+        }
+        // Issue 430: the room tells its people what cards spectators see, and the game decides what
+        // it sends — never serve a game whose value is not the room's (a room that a recovery
+        // marked ROOM_MISMATCH, or another game selected while the app was down). A seated player
+        // who is eliminated becomes a spectator on the same token, so every role is checked on the
+        // routes that carry a table (an action is the relay's own to refuse).
+        if (['snapshot', 'events'].includes(pMatch[2]) && !roomShowsWhatGameShows()) {
+          json(res, 409, { code: "ROOM_MISMATCH" });
+          return;
         }
         const sse = pMatch[2] === "events";
         if (!attachResponse(me.participantId, res, { sse })) {

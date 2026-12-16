@@ -34,7 +34,7 @@
           <div class="ui-field"><label class="ui-label" for="join-name">이름</label><input id="join-name" class="ui-input" name="name" required maxlength="12" autocomplete="nickname" /></div>
           <button type="submit" id="join-submit" class="ui-btn ui-btn--primary ui-btn--lg ui-btn--block">참가하기</button>
         </form>
-        <p class="join-intro">게임 시작 후 입장하면 관전자로 참여하며, 관전자에게는 모든 카드가 공개됩니다.</p>
+        <p class="join-intro">게임 시작 후 입장하면 관전자로 참여합니다. 관전자에게 보일 카드는 호스트가 방을 열 때 정하며, 입장하면 이 화면에 표시됩니다.</p>
         <p class="join-intro join-transfer">호스트가 JEV 모드를 고르면 공개 플레이 정보와 각 AI의 자기 패가 TypeSafe AI로 전송됩니다. 참가자의 패와 이름은 보내지 않습니다. <span id="join-transfer-help"></span></p>
       </section>
       <p id="join-error" class="join-error" role="alert"></p>
@@ -42,6 +42,7 @@
         <p class="waiting-pulse" aria-hidden="true"><span></span></p>
         <h2 id="waiting-status" class="ui-h2">호스트가 시작하기를 기다리는 중</h2>
         <p id="waiting-summary" class="ui-muted"></p>
+        <p id="waiting-spectator-cards" class="ui-muted"></p>
         <ul id="waiting-participants" class="waiting-list" aria-label="참가자"></ul>
       </section>
       <section id="playing" hidden>
