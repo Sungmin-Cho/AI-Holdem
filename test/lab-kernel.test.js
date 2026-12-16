@@ -126,18 +126,27 @@ test('start and more advance the bound kernel: it makes every iteration reported
   const spec = small({});
   let made = null;
   let calls = 0;
+  let measured = 0;
   const makeSolve = (given) => {
     made = createLabSolve(given);
-    const { kernel } = made;
-    return { ...made, kernel: { get iteration() { return kernel.iteration; }, iterate() { calls += 1; return kernel.iterate(); } } };
+    const { kernel, view } = made;
+    return { ...made, kernel: { get iteration() { return kernel.iteration; }, iterate() { calls += 1; return kernel.iterate(); } },
+      view: { ...view, exploitability() { measured += 1; return view.exploitability(); } } };
   };
   const { lab, done } = await solvedTo(spec, 5, { makeSolve });
   assert.equal('iterate' in made.view, false, 'nothing of cfr.js that iterates is in the worker\'s hands');
   assert.deepEqual([calls, done.status.iteration, done.status.revision], [5, 5, 5]);
+  const { tree, hands } = prepareSpot(spec);
+  assert.notEqual(hands[0].c1.length, hands[1].c1.length);
+  assert.deepEqual([done.status.hands, done.status.decisions], [hands.map(({ c1 }) => c1.length), tree.decisions.length]);
+  // Asked for no more than it has done, it does not run again; the gap that stands is not measured again for a question.
+  assert.equal(lab.ask('more', { target: 5, deadlineMs: 1e9 }).result.status.running, false);
+  for (const action of [0, 1]) assert.equal(lab.ask('node', { path: [action] }).ok, true);
+  assert.deepEqual([calls, measured, lab.events.length], [5, 1, 1]);
   const held = made.tree.decisions.map((node) => [node.regret, node.sum]);
   lab.ask('more', { target: 12, deadlineMs: 1e9 });
   const more = await lab.settled();
-  assert.deepEqual([calls, more.status.iteration], [12, 12]);
+  assert.deepEqual([calls, measured, more.status.iteration], [12, 2, 12]);
   made.tree.decisions.forEach((node, k) => assert.ok(node.regret === held[k][0] && node.sum === held[k][1]));
   assert.ok(held.some(([regret]) => regret.some((x) => x !== 0)), 'the kernel wrote into them');
 });
