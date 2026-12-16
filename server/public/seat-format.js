@@ -2,6 +2,9 @@ import {actionVerbs} from './replay-format.js';
 /** No private cards or replay objects are accepted by this state projector. */
 export const viewerId = view => Object.hasOwn(view ?? {}, 'viewer') ? view.viewer : 'user';
 export const isSpectating = view => viewerId(view) === null && Object.hasOwn(view ?? {}, 'holeCardsByPlayerId');
+// Issue 430: the one value a lobby form sends for what spectators are shown: anything but exactly
+// "public" is the default (the server stores the key only for "public").
+export const spectatorCardsChoice = value => value === 'public' ? 'public' : 'all';
 export function seatPresentation(view, seat) {
   const out = view?.mode !== 'cash-training' && seat.out === true;
   const playing = view?.handInProgress !== false;
