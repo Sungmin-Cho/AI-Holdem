@@ -9,7 +9,7 @@ import {
   HAND_CLASSES, HAND_CLASS_INDEX, combosOfClass, comboCount, describeMadeHand, drawsOf, equityVs,
   isSoleRiverNuts, scoreCards, seedFrom, toCardInts,
 } from '../../shared/poker-eval.js';
-import { winnablePotAfterCall } from '../../shared/decision-facts.js';
+import { deadAnteChips, winnablePotAfterCall } from '../../shared/decision-facts.js';
 import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../../shared/preflop-key.js';
 import { nearestBucket, V3_BANDS } from '../../shared/reference-coverage-v3.js';
 import { handClassOf } from '../cards.js';
@@ -255,7 +255,8 @@ function requiredEquity(snapshot, call) {
 
 // The pots a call contests: every layer up to hero's total after the call, with
 // the opponents who can still win it (a shorter all-in only reaches the layers it
-// covered; a player not all-in can match any of them).
+// covered; a player not all-in can match any of them). A big-blind ante is dead
+// money in the first (lowest) pot, which everyone still in the hand can win.
 function contestedPots(snapshot, call) {
   const seats = snapshot.publicSeats ?? [];
   const hero = seats.find((seat) => seat.playerId === snapshot.actorId);
@@ -272,6 +273,7 @@ function contestedPots(snapshot, call) {
     pots.push({ amount, opponents: new Set(live.filter((seat) => !seat.allIn || seat.contribution >= level).map((seat) => seat.playerId)) });
     floor = level;
   }
+  if (pots.length) pots[0].amount += deadAnteChips(snapshot);
   return pots;
 }
 

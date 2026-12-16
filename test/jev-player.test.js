@@ -1,9 +1,11 @@
 import {test} from 'node:test';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {buildJevCandidates,projectJevState,validateJevAnswer,effectiveRemaining,JEV_INSTRUCTIONS,JEV_STYLES,jevGuardContext,fullRaisesThisStreet} from '../tools/jev-player.js';
 import {createGame,startHand,applyAction,legalFor,blindsForLevel} from '../engine/hand.js';
 import {snapshotDecision} from '../engine/decision.js';
 import {ARCHETYPES} from '../engine/personas.js';
+import {winnablePotAfterCall} from '../shared/decision-facts.js';
 import {JEV_CONFIG,resolveOpponentRuntime,validateJevConfig} from '../shared/opponent-runtime.js';
 export function fixture() {
  const legal={toAct:'private-user-id',decisionId:'d-1-preflop-0',canCheck:false,canRaise:true,callAmount:50,minRaiseTo:100,maxRaiseTo:5000};
@@ -216,4 +218,86 @@ test('#234 consecutive short all-ins on a real engine street keep the one-raise 
  assert.equal(fullRaisesThisStreet(snapshot,50),1);
  assert.equal(legal.minRaiseTo,300,'the engine also keeps the last full raise (100)');
  assert.deepEqual(buildJevCandidates(snapshot,legal).map(c=>c.key),['fold','call','raise_to_300','raise_to_600','raise_to_680','raise_to_800']);
+});
+
+// Issue 425: the potOdds JEV is told counts the big-blind ante (rules v3 dead money) once.
+// Four seats [user, p1, p2, p3] at 25/50, 5,000 chips each; p3 is the big blind and pays the ante
+// (100% of the big blind = 50); the user acts first.
+function ante425Table({ante={format:'bb',bbPercent:100},stacks=[5000,5000,5000,5000]}={}){
+ const game=createGame({aiCount:3,button:0,...(ante?{ante}:{})});stacks.forEach((s,i)=>{game.seats[i].stack=s;});
+ return startHand(game).state;
+}
+function peek425(state){const legal=legalFor(state);return {legal,snapshot:snapshotDecision(state,legal.toAct,null,{blinds:blindsForLevel(state.level,state.config.blinds0),legal})};}
+test('425: first-to-act call at 25/50, 4 seats: potOdds 0.40 without an ante, 0.29 with a 50 ante',()=>{
+ // Without: the call 50 meets 50 + SB 25 + BB 50 = 125 -> 50 / 125 = 0.40.
+ const plain=peek425(ante425Table({ante:null}));
+ assert.equal(plain.legal.callAmount,50);assert.equal(plain.snapshot.potBefore,75);assert.equal(Object.hasOwn(plain.snapshot,'anteChips'),false);
+ assert.equal(projected(plain.snapshot,plain.legal).potOdds,0.4);
+ // With: the dead ante 50 joins the pot the call can win -> 50 / 175 = 0.2857 -> 0.29. potBefore (125) already held it.
+ const withAnte=peek425(ante425Table());
+ assert.equal(withAnte.legal.callAmount,50);assert.equal(withAnte.snapshot.potBefore,125);assert.equal(withAnte.snapshot.anteChips,50);
+ const state=projected(withAnte.snapshot,withAnte.legal);
+ assert.equal(state.potOdds,0.29);assert.equal(state.potBefore,125);
+ // The same price the policy and the fact cards use for this call.
+ assert.equal(state.potOdds,Math.round(50/winnablePotAfterCall(withAnte.snapshot)*100)/100);
+ // The ante is a price input only: the projection keeps its keys and carries no ante field.
+ assert.deepEqual(Object.keys(state),Object.keys(projected(plain.snapshot,plain.legal)));
+ // A big blind too short to pay any ante (anteChips 0) is the plain hand: 50 / 125 again.
+ const short=peek425(ante425Table({stacks:[5000,5000,5000,50]}));
+ assert.equal(short.snapshot.anteChips,0);assert.equal(short.snapshot.potBefore,75);
+ assert.equal(projected(short.snapshot,short.legal).potOdds,0.4);
+});
+test('425: a side pot in an ante hand adds the ante once to the pot odds',()=>{
+ // User raises to 600, p1 (100 behind) calls all-in, hero p2 (small blind, 25 in) faces 575.
+ // Matched total 600: user 600 + p1 100 + hero 600 + p3's 50 = 1350 without the ante, 1400 with it.
+ //   with the ante  575 / 1400 = 0.4107 -> 0.41      without it  575 / 1350 = 0.4259 -> 0.43
+ const play=ante=>{let st=ante425Table({ante,stacks:[5000,100,5000,5000]});
+  st=applyAction(st,'user','raise',600).state;st=applyAction(st,'p1','call').state;return peek425(st);};
+ const withAnte=play({format:'bb',bbPercent:100}),plain=play(null);
+ assert.equal(withAnte.legal.toAct,'p2');assert.equal(withAnte.legal.callAmount,575);
+ assert.equal(projected(withAnte.snapshot,withAnte.legal).potOdds,0.41);
+ assert.equal(projected(plain.snapshot,plain.legal).potOdds,0.43);
+ // The pot odds equal the shared fact arithmetic for the same price: one place counts the ante.
+ assert.equal(projected(withAnte.snapshot,withAnte.legal).potOdds,Math.round(575/winnablePotAfterCall(withAnte.snapshot)*100)/100);
+});
+test('425: a hand without an ante, or with anteChips 0, is projected as before (byte snapshots from origin/main 7668747)',()=>{
+ const {snapshot:s,legal:l}=fixture();
+ const three={...s,position:'UTG',potBefore:75,publicSeats:[seat(s.actorId,{position:'UTG'}),seat('sb',{position:'SB',stack:4975,bet:25,contribution:25}),seat('bb',{position:'BB',stack:4950,bet:50,contribution:50})]};
+ const side={...s,street:'flop',potBefore:5000,currentBet:2500,publicSeats:[seat(s.actorId,{stack:500}),seat('a',{stack:0,bet:2500,contribution:2500,allIn:true}),seat('b',{stack:2500,bet:2500,contribution:2500})]};
+ const partial={...s,street:'turn',potBefore:2200,currentBet:1000,publicSeats:[seat(s.actorId,{stack:300,bet:200,contribution:200}),seat('a',{bet:1000,contribution:1000}),seat('b',{bet:1000,contribution:1000})]};
+ const folded={...three,publicSeats:[three.publicSeats[0],{...three.publicSeats[1],folded:true},three.publicSeats[2]]};
+ const cases=[['heads-up',s,l],['three-way',three,l],['side pot',side,{...l,callAmount:500,canRaise:false}],['partial call',partial,{...l,callAmount:300,canRaise:false}],['folded blind',folded,l]];
+ const digest=state=>createHash('sha256').update(JSON.stringify(state)).digest('hex').slice(0,16);
+ const expected={'heads-up':'0a26fe5c5b690369','three-way':'e4b2ff006377faff','side pot':'18f81d473ae9e18f','partial call':'b74c1cf31c762ef0','folded blind':'d9506c18f29524f0'};
+ for(const [name,snapshot,legal] of cases){
+  const state=projected(snapshot,legal);
+  assert.equal(digest(state),expected[name],name);
+  assert.deepEqual(projected({...snapshot,anteChips:0},legal),state,`${name} anteChips 0`);
+ }
+ // The actor's matched total (contribution + call) must stay a safe integer, as before.
+ assert.throws(()=>projected({...s,publicSeats:[{...s.publicSeats[0],contribution:Number.MAX_SAFE_INTEGER},s.publicSeats[1]]},l),{code:'JEV_INPUT_INVALID'});
+ // Chip counts whose pot is beyond the safe integers (stores from before the table cap) keep their
+ // rounded, actor-first sum: 3B + (2B+1) + 1 + 3B with B = 2**50 priced 0.38 on origin/main.
+ const B=2**50,big={...s,publicSeats:[seat('a',{contribution:3*B,bet:3*B}),seat('b',{contribution:2*B+1,bet:2*B+1}),seat('c',{contribution:1,bet:1}),seat(s.actorId)]};
+ assert.equal(projected(big,{...l,callAmount:3*B}).potOdds,0.38);
+ // A contribution that is not a number is refused by the projection, not by a native error.
+ for(const [i,contribution] of [{toString:null},50n,'50',undefined].entries())assert.throws(()=>projected({...s,publicSeats:[s.publicSeats[0],{...s.publicSeats[1],contribution}]},l),{code:'JEV_INPUT_INVALID'},`contribution kind ${i}`);
+});
+test('425: an anteChips that is not a chip count is refused, even when nothing is owed',()=>{
+ const {snapshot:s,legal:l}=fixture();
+ for(const anteChips of [-1,0.5,'50',NaN,Infinity,null,Number.MAX_SAFE_INTEGER+1,[],{}]){
+  assert.throws(()=>projected({...s,anteChips},l),{code:'JEV_INPUT_INVALID'},String(anteChips));
+  assert.throws(()=>projected({...s,anteChips,currentBet:0,publicSeats:[s.publicSeats[0],{...s.publicSeats[1],bet:0}]},{...l,canCheck:true,callAmount:0}),{code:'JEV_INPUT_INVALID'},`check ${String(anteChips)}`);
+ }
+ // The key being present is what counts: an own property holding undefined is not "no ante".
+ assert.throws(()=>projected({...s,anteChips:undefined},l),{code:'JEV_INPUT_INVALID'},'own undefined');
+ assert.equal(projected({...s,anteChips:50},l).potOdds,Math.round(50/150*100)/100);
+ // A short stack matches only part of the opener's bet: the cap on each opponent is the actor's own total,
+ // not that total plus the ante. Hero (small blind, 25 in, 75 behind) calls 75 into an opener at 600 and a
+ // folded big blind (50): matched 100 + opener min(600, 100) + big blind 50 + ante 50 = 300 -> 75 / 300 = 0.25.
+ const short={...s,position:'SB',potBefore:725,currentBet:600,actorBet:25,anteChips:50,
+  publicSeats:[seat(s.actorId,{position:'SB',stack:75,bet:25,contribution:25}),seat('open',{position:'BTN',stack:4400,bet:600,contribution:600}),seat('bb',{position:'BB',stack:4900,bet:50,contribution:50,folded:true})]};
+ const shortCall={...l,callAmount:75,canRaise:false};
+ assert.equal(projected(short,shortCall).potOdds,0.25);
+ assert.equal(projected(short,shortCall).potOdds,Math.round(75/winnablePotAfterCall({...short,toCall:75})*100)/100);
 });

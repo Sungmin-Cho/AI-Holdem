@@ -13,6 +13,13 @@ function seatOf(snapshot, playerId) {
   return (snapshot.publicSeats ?? []).find((seat) => seat.playerId === playerId) ?? null;
 }
 
+/** The big-blind ante (issue 406) of a rules v3 hand: dead money in the first pot,
+ * which every player still in the hand can win. It counts once, outside the capped
+ * contributions. 0 for a hand without an ante or a value that is not a chip count. */
+export function deadAnteChips(snapshot) {
+  return Number.isSafeInteger(snapshot?.anteChips) && snapshot.anteChips > 0 ? snapshot.anteChips : 0;
+}
+
 // Pot structure if hero calls: every contribution is capped at hero's total, so
 // the unmatched part of a larger bet is excluded. When an opponent still in the
 // hand is all-in for less than hero's total, hero contests several pots (main
@@ -20,9 +27,7 @@ function seatOf(snapshot, playerId) {
 function potStructure(snapshot, heroTotal) {
   const seats = snapshot.publicSeats ?? [];
   const contribution = (seat) => (seat.playerId === snapshot.actorId ? heroTotal : seat.contribution);
-  // A big-blind ante (issue 406) is dead money in the first pot, which every player
-  // still in the hand can win: it counts once, outside the capped contributions.
-  const dead = Number.isSafeInteger(snapshot.anteChips) && snapshot.anteChips > 0 ? snapshot.anteChips : 0;
+  const dead = deadAnteChips(snapshot);
   const winnable = seats.reduce((sum, seat) => sum + Math.min(contribution(seat), heroTotal), 0) + dead;
   const live = seats.filter((seat) => !seat.folded && !seat.out && seat.playerId !== snapshot.actorId);
   const heroLevels = new Set(live.map((seat) => Math.min(seat.contribution, heroTotal)).filter((c) => c > 0 && c < heroTotal));
