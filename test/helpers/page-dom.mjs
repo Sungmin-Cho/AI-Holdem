@@ -237,7 +237,13 @@ class PageElement extends PageParent {
   }
   click() {
     if (this.disabled) return;
-    this.dispatchEvent(new PageEvent('click', { bubbles: true, cancelable: true }));
+    const go = this.dispatchEvent(new PageEvent('click', { bubbles: true, cancelable: true }));
+    // A details element's summary opens or shuts it when activated (HTML, "the summary element").
+    const details = this.parentNode;
+    if (go && this.localName === 'summary' && details?.localName === 'details' && [...details.children].find(({ localName }) => localName === 'summary') === this) {
+      details.open = !details.open;
+      details.dispatchEvent(new PageEvent('toggle'));
+    }
   }
 }
 reflected(PageElement, { id: 'id', className: 'class', title: 'title', type: 'type', href: 'href', rel: 'rel', scope: 'scope', min: 'min', max: 'max', step: 'step', name: 'name', htmlFor: 'for' },
@@ -420,6 +426,8 @@ export function openPage({ html, url, fetch, session = {}, local = {}, media = (
      * everything in the field before typing. */
     type(node, text, { all = false } = {}) {
       assert.ok(node.rendered && !node.disabled, `${node.id} can be typed in`);
+      // Only a text field keeps what is typed as it is written (a number field drops "1,250", a password hides it).
+      assert.ok(node.localName === 'textarea' || (node.localName === 'input' && (node.getAttribute('type') ?? 'text') === 'text'), `${node.id} is a text field`);
       if (doc.activeElement !== node) { node.setSelectionRange(node.value.length, node.value.length); node.focus(); }
       if (all) node.select();
       const { value, selectionStart: start, selectionEnd: end } = node;

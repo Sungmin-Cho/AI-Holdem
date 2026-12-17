@@ -141,9 +141,11 @@ export const DOCK_SCRIPT = `(()=>{const d=document.querySelector('#table').conte
 /**
  * The table's notice as the host sees it (#397), one evaluation: its words, whether no style of its own or of a
  * box around it hides it (display, visibility, opacity), whether it is laid out with a size inside the table's
- * frame, and whether that frame is inside the page.
+ * frame, whether that frame is inside the page, and whether its words are painted where the host can see them:
+ * the middle of their text is hit on the notice in the frame (a clip, an overlay or anything else that hides it
+ * moves the hit away) and on the frame in the page.
  */
-export const NOTICE_SCRIPT = `(()=>{const f=document.querySelector('#table'),w=f?.contentWindow,n=f?.contentDocument?.getElementById('action-notice');if(!n)return JSON.stringify(null);let styled=true;for(let a=n;a&&a.nodeType===1;a=a.parentElement){const s=w.getComputedStyle(a);if(s.display==='none'||s.visibility!=='visible'&&a===n||Number(s.opacity)===0)styled=false;}const r=n.getBoundingClientRect(),o=f.getBoundingClientRect();return JSON.stringify({text:n.textContent,hidden:n.hidden,styled,inFrame:r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight,frameInPage:o.width>0&&o.height>0&&o.right>0&&o.bottom>0&&o.left<innerWidth&&o.top<innerHeight});})()`;
+export const NOTICE_SCRIPT = `(()=>{const f=document.querySelector('#table'),w=f?.contentWindow,d=f?.contentDocument,n=d?.getElementById('action-notice');if(!n)return JSON.stringify(null);let styled=true;for(let a=n;a&&a.nodeType===1;a=a.parentElement){const s=w.getComputedStyle(a);if(s.display==='none'||s.visibility!=='visible'&&a===n||Number(s.opacity)===0)styled=false;}const r=n.getBoundingClientRect(),o=f.getBoundingClientRect();const range=d.createRange();range.selectNodeContents(n);const t=range.getBoundingClientRect(),x=t.left+t.width/2,y=t.top+t.height/2,at=t.width>0&&t.height>0?d.elementFromPoint(x,y):null,top=at?document.elementFromPoint(o.left+x,o.top+y):null;return JSON.stringify({text:n.textContent,hidden:n.hidden,styled,inFrame:r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight,frameInPage:o.width>0&&o.height>0&&o.right>0&&o.bottom>0&&o.left<innerWidth&&o.top<innerHeight,painted:Boolean(at&&n.contains(at)&&top===f),hit:at?(at.id||at.className||at.localName):null});})()`;
 
 /** The dock the engine's \`legal\` (engine/hand.js legalFor) asks for: the seat folds, checks or calls, and raises where it may. */
 export function dockOf({ canCheck, canRaise, minRaiseTo, maxRaiseTo }) {

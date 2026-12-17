@@ -7,6 +7,7 @@
 // What a view must look like is written out here: the amounts by the arithmetic below, the words as literals.
 // No function of server/public computes an expectation.
 import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import test from 'node:test';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
@@ -22,6 +23,7 @@ import { mulberry32 } from './helpers/fixtures.js';
 import { openPage } from './helpers/page-dom.mjs';
 import { POLICY_RUNS, POLICY_SHAPES, SWEPT_SEEDS, policyDecisions, policySeats, sweepPolicy, tableShape } from './helpers/policy-shapes.mjs';
 import { createRelayOracle } from './helpers/relay-oracle.mjs';
+import { assignmentFor } from '../training/policies/catalog.js';
 
 const HTML = fs.readFileSync(new URL('../server/public/index.html', import.meta.url), 'utf8');
 const TOKEN = 'session-token-397', EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
@@ -31,6 +33,11 @@ const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
 let ORACLE = null, pages = 0;
 const oracleOf = () => (ORACLE ??= createRelayOracle({ token: TOKEN, label: 'table-display relay' }));
 const { setImmediate: nextTurn } = globalThis;
+// The data of each event-stream record, as JSON.
+const framesOf = (records) => records.flatMap((record) => {
+  const data = String(record).split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, '')).join('\n');
+  try { return data ? [JSON.parse(data)] : []; } catch { return []; }
+});
 const settle = async (turns = 12) => { for (let i = 0; i < turns; i += 1) await new Promise((resolve) => nextTurn(resolve)); };
 
 // --- The words and the arithmetic of the table --------------------------------------------------------------
@@ -89,23 +96,30 @@ function lastActionsOf(log) {
 // The lobby's solo game: policy seats, the button on `button`; a cash game of 100 BB, or a tournament whose
 // level rises every other hand. `stream` names the draws of the policy and of `choose`.
 function newGame({ seed, button, stream = `display:${seed}:${button}`, mode = 'cash-training', startStack = 5000, aiCount = 5 }) {
-  const rng = mulberry32(seed), { draw, pick } = policySeats({ seed, stream, aiCount });
-  const names = generatePersonas(aiCount, { excludeNames: ['나'] }).map(({ name }) => name);
+  const rng = mulberry32(seed), { draw, pick, archetypes } = policySeats({ seed, stream, aiCount });
+  const personas = generatePersonas(aiCount, { excludeNames: ['나'] }), names = personas.map(({ name }) => name);
+  // A fresh lobby game asks for no favourable deals (shared/game-setup.js normalizeSetup); a cash game here asks
+  // for the strong ones the lobby's detail settings offer.
+  const dealBias = mode === 'tournament' ? 'off' : 'strong';
   let state = createGame({ aiCount, startStack, blinds0: [25, 50], names, mode, showdownPolicy: 'open', replayReveal: 'all', hints: 'off', hostName: '나', button,
-    ...(mode === 'tournament' ? { levelEvery: 2 } : { levelEvery: null, startStackBb: startStack / 50, handLimit: 20, dealBias: 'strong' }) });
-  // Init saves the new game once, with the session's token (engine/game-archive.js:455, engine/state.js saveState),
-  // and writes its roster: the host, then the AI seats (engine/game-archive.js:436-454).
-  state = { ...state, sessionToken: TOKEN, stateVersion: state.stateVersion + 1 };
-  const players = state.seats.map(({ playerId, name }, seat) => (playerId === HOST_ID ? { playerId, seat, name: '나', kind: 'human' } : { playerId, seat, name, kind: 'ai' }));
+    dealBias, ...(mode === 'tournament' ? { levelEvery: 2 } : { levelEvery: null, startStackBb: startStack / 50, handLimit: 20 }) });
+  // Init saves the new game once, a policy game with its runtime and policy seed, with the session's token
+  // (engine/game-archive.js:432-455, engine/state.js saveState), and writes its roster: the host, then the AI
+  // seats, each persona with its archetype and the policy the loop stamps for it before the first hand
+  // (tools/policy-player.js stampPlayerPolicies).
+  state = { ...state, config: { ...state.config, opponentRuntime: 'policy' }, policySeed: createHash('sha256').update(`policy:${stream}`).digest('hex'),
+    sessionToken: TOKEN, stateVersion: state.stateVersion + 1 };
+  const players = state.seats.map(({ playerId, name }, seat) => (playerId === HOST_ID ? { playerId, seat, name: '나', kind: 'human' }
+    : { ...personas.find((persona) => persona.playerId === playerId), name, seat, kind: 'ai', archetype: archetypes[playerId], policy: assignmentFor(archetypes[playerId]) }));
   // Each step the loop saves moves the state's version by one; the public events go out with the view.
   const keep = (result) => { state = { ...result.state, stateVersion: result.state.stateVersion + 1 }; return result.events.filter(({ visibility }) => visibility === 'public'); };
   return {
     get state() { return state; },
-    players,
+    players, dealBias,
     draw,
     deal: () => keep(startHand(state, { rng })),
     act: (playerId, action, amount) => keep(applyAction(state, playerId, action, amount)),
-    policy() { const { action, amount } = pick(state); return keep(applyAction(state, legalFor(state).toAct, action, amount)); },
+    policy() { const { action, amount, policyMeta } = pick(state); return keep(applyAction(state, legalFor(state).toAct, action, amount, { policyMeta })); },
     // Every card the host must not see yet: the other seats' hands, less what a showdown has shown.
     hidden(log) {
       const holes = (state.hand ?? state.lastHand)?.holes ?? {}, shown = new Set(log.filter(({ type }) => type === 'showdown').flatMap(({ reveals }) => reveals.map(({ playerId }) => playerId)));
@@ -188,8 +202,15 @@ async function openTable({ game, unit = 'bb', parent = null }) {
       }
       if (events.length) body.events = events;
       publishId += 1; revision += 1; view = next; log.push(...events);
-      const { answer } = step({ type: 'publish', body: JSON.stringify(body) });
+      const { answer, records } = step({ type: 'publish', body: JSON.stringify(body) });
       assert.deepEqual([answer.status, JSON.parse(answer.text).applied, JSON.parse(answer.text).revision], [200, true, revision], 'the relay commits the publication');
+      // The replay the relay sends of the hand just settled: each AI action as the policy's, and the deal's
+      // selection as the game asked for it.
+      if (body.handReplay) {
+        const replay = framesOf(records).flatMap(({ handReplays = [] }) => handReplays).find(({ handNo }) => handNo === lastHandNo);
+        assert.deepEqual(replay && [replay.actions.filter(({ playerId }) => playerId !== HOST_ID).map(({ reasonKind }) => reasonKind), replay.dealSelectionContractVersion, replay.dealSelection?.mode],
+          [state.lastHand.actions.filter(({ playerId }) => playerId !== HOST_ID).map(() => 'policy'), 1, game.dealBias], `the replay of hand ${lastHandNo}`);
+      }
       if (next.legal) step({ type: 'wait', decisionId: next.legal.decisionId, timeoutMs: LOOP_WAIT_MS });
       await settle();
       return body.resultHold ?? null;
@@ -248,14 +269,19 @@ const textOf = (node) => node.textContent;
 const named = (root, selector) => [...root.querySelectorAll(selector)];
 // A face-up card by what it shows (its rank, its suit's colour class and its two suit glyphs) and by its name to a
 // screen reader; written the same way for the cards a view should show (`faceOf`).
+// The suit a glyph draws, told by how its outline starts: the spade's point, the heart's dip, the diamond's top
+// corner and the club's top leaf (server/public/card-render.js draws them in a 24-unit box).
+const OUTLINE = { s: 'M12 2C9.2 6.6 ', h: 'M12 21.1 10.55 19.78C', d: 'M12 2.2 19.2 12 12 21.8 4.8 12Z', c: 'M12 2.5C10 2.5 8.4 4.1 ' };
+const shapeOf = (d) => Object.keys(OUTLINE).find((suit) => String(d).startsWith(OUTLINE[suit])) ?? `unknown ${d}`;
 const cardsIn = (root) => named(root, '.card').map((node) => {
   if (node.classList.contains('card--slot')) return 'slot';
   if (node.classList.contains('card--back')) return 'back';
   const suit = ['s', 'h', 'd', 'c'].filter((key) => node.classList.contains(`suit-${key}`)).join('');
-  const glyphs = [...node.children].filter((child) => child.localName === 'svg').map((child) => child.getAttribute('class')).join(',');
+  const glyphs = [...node.children].filter((child) => child.localName === 'svg')
+    .map((child) => `${child.getAttribute('class')}:${shapeOf([...child.children].find(({ localName }) => localName === 'path')?.getAttribute('d'))}`).join(',');
   return `${node.getAttribute('aria-label')} | ${textOf(node.querySelector('.card-rank') ?? { textContent: '' })} ${suit}${node.classList.contains('is-red') ? ' red' : ''} ${glyphs}`;
 });
-const faceOf = (code) => `${cardName(code)} | ${RANK(code)} ${code[1]}${'hd'.includes(code[1]) ? ' red' : ''} card-suit,card-pip`;
+const faceOf = (code) => `${cardName(code)} | ${RANK(code)} ${code[1]}${'hd'.includes(code[1]) ? ' red' : ''} card-suit:${code[1]},card-pip:${code[1]}`;
 
 function assertBoard(page, board, where) {
   assert.deepEqual(cardsIn(page.$('board')), [...board.map(faceOf), ...Array(5 - board.length).fill('slot')], `${where}: the board`);
@@ -267,6 +293,14 @@ function assertPots({ page, unit }, view, where) {
   const rows = box.querySelector('.pot-detail');
   const expected = !view.handInProgress && view.pots.length > 1 ? view.pots.map(({ amount }, i) => `${i ? `사이드 ${i}` : '메인'} · ${line(amount, bb, unit)}`) : null;
   assert.deepEqual(rows && named(rows, 'div').map(textOf), expected, `${where}: the side pots`);
+  if (!expected) return;
+  // A disclosure the host opens: its summary says what it holds, and the rows show only while it is open.
+  const summary = [...rows.children].find(({ localName }) => localName === 'summary'), shown = () => named(rows, 'div').map(({ rendered }) => rendered);
+  assert.deepEqual([rows.localName, summary && textOf(summary), rows.open, shown()], ['details', '정산 팟 상세', false, expected.map(() => false)], `${where}: the side pots, shut`);
+  page.press(summary);
+  assert.deepEqual([rows.open, shown()], [true, expected.map(() => true)], `${where}: the side pots, open`);
+  page.press(summary); summary.blur();
+  assert.deepEqual([rows.open, shown()], [false, expected.map(() => false)], `${where}: the side pots, shut again`);
 }
 // Each seat from the host's on, clockwise: who, what is left, the one status line, the position, the chips in
 // front and the cards.
@@ -333,14 +367,23 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   if (short) { assert.equal($('raise-panel').hidden, true, `${where}: no amount to choose`); return; }
   // A slider the host can drag, a chip a step (the arrows step half a big blind in big blinds by themselves).
   assert.deepEqual([$('raise-slider').localName, $('raise-slider').type, $('raise-slider').step], ['input', 'range', '1'], `${where}: a slider`);
+  // And a field that holds what is typed in it as written: an amount in chips is written with commas.
+  assert.deepEqual([$('raise-amount').localName, $('raise-amount').type], ['input', 'text'], `${where}: a text field`);
   assert.equal(textOf($('raise-range')), `이번 스트리트 총액 · 최소 ${line(legal.minRaiseTo, bb, unit)} · 최대 ${line(legal.maxRaiseTo, bb, unit)}`, `${where}: the range`);
   assert.deepEqual(['min', 'max', 'value', 'disabled'].map((key) => $('raise-slider')[key]), [String(legal.minRaiseTo), String(legal.maxRaiseTo), String(raiseTo), !open || !legal.canRaise], `${where}: the slider`);
   assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label'))],
     [unit === 'bb' ? String(Math.round((raiseTo * 100) / bb) / 100) : won(raiseTo), !open || !legal.canRaise, unit === 'bb' ? '총액 (BB)' : '총액 (칩)'], `${where}: the amount's field`);
   assert.deepEqual([$('raise-dec').disabled, $('raise-inc').disabled], [!open || !legal.canRaise || raiseTo <= legal.minRaiseTo, !open || !legal.canRaise || raiseTo >= legal.maxRaiseTo], `${where}: the steps`);
-  assert.deepEqual(Object.fromEntries(named($('raise-panel'), '[data-preset]').filter((node) => !node.hidden).map((node) => [node.dataset.preset, node.disabled])),
-    Object.fromEntries(Object.keys(wager.presets).map((name) => [name, !open || !legal.canRaise])), `${where}: the presets`);
+  assert.deepEqual(Object.fromEntries(named($('raise-panel'), '[data-preset]').filter((node) => !node.hidden).map((node) => [textOf(node), node.disabled])),
+    Object.fromEntries(Object.keys(wager.presets).map((name) => [CAPTION[name], !open || !legal.canRaise])), `${where}: the presets`);
 }
+// What each preset says on its button. The host presses the button with the words of the size wanted.
+const CAPTION = { min: '최소', third: '⅓ 팟', half: '½ 팟', twothird: '⅔ 팟', threequarter: '¾ 팟', pot: '팟', allin: '올인', rfi: '2.5BB', threebet: '8.5BB' };
+const presetButton = (panel, name) => {
+  const shown = named(panel, '[data-preset]').filter((node) => !node.hidden && textOf(node) === CAPTION[name]);
+  assert.equal(shown.length, 1, `one button says ${CAPTION[name]}`);
+  return shown[0];
+};
 // "내 차례 · 콜 1 BB 또는 레이즈"
 function promptOf(view, unit) {
   const { legal, blinds: [, bb] } = view, raise = legal.canRaise ? wagerOf(view).word(legal.minRaiseTo) : null;
@@ -399,7 +442,7 @@ function choose(table, game) {
   if (legal.canRaise && at > 0.6) {
     if (legal.minRaiseTo > legal.maxRaiseTo) return { action: 'raise', amount: legal.maxRaiseTo, press: ['btn-allin-only'] };
     const names = Object.keys(wagerOf(view).presets), name = at > 0.96 ? 'allin' : names[Math.floor(game.draw() * names.length)];
-    return { action: 'raise', amount: wagerOf(view).presets[name], press: [named($('raise-panel'), '[data-preset]').find((node) => node.dataset.preset === name), 'btn-raise'] };
+    return { action: 'raise', amount: wagerOf(view).presets[name], press: [presetButton($('raise-panel'), name), 'btn-raise'] };
   }
   if (legal.canCheck) return { action: 'check', press: ['btn-check'] };
   return at > 0.08 ? { action: 'call', press: ['btn-call'] } : { action: 'fold', press: ['btn-fold'] };
@@ -510,7 +553,7 @@ for (const unit of ['bb', 'chips']) {
           assertDock(table, view, { raiseTo }, `${where}, ${how}`);
           assert.equal(textOf($('amount-error')), '', `${where}, ${how}: no complaint`);
         };
-        const button = (name) => named($('raise-panel'), '[data-preset]').find((node) => node.dataset.preset === name);
+        const button = (name) => presetButton($('raise-panel'), name);
         for (const [name, amount] of Object.entries(presets)) { page.press(button(name)); shows(amount, `the preset ${name}`); }
         // The slider, dragged: on half big blinds in big blinds, on the chip in chips, its ends exact.
         const { minRaiseTo: least, maxRaiseTo: most } = legal, middle = Math.floor((least + most) / 2) + 7;

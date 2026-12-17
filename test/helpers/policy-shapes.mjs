@@ -7,6 +7,7 @@ import { generatePersonas } from '../../engine/personas.js';
 import { viewFor } from '../../engine/views.js';
 import { seedFrom, xorshift32 } from '../../shared/poker-eval.js';
 import { HOST_ID } from '../../shared/seat-roles.js';
+import { assignmentFor } from '../../training/policies/catalog.js';
 import { PERSONA_ARCHETYPES_V3, personaConfigV3 } from '../../training/policies/personas-v3.js';
 import { distributionV3 } from '../../training/policies/strategy-v3.js';
 import { mulberry32 } from './fixtures.js';
@@ -15,17 +16,23 @@ import { mulberry32 } from './fixtures.js';
 // the persona's distribution at the decision as the loop peeks it (engine/cli.js decision-peek: the blinds of
 // the current level), drawn by a stream of its own, seeded by `stream`, where the loop draws from its policy
 // seed (tools/policy-player.js decide): any action drawn here is one the loop can draw. `draw` takes the
-// stream's next number in [0, 1).
+// stream's next number in [0, 1). `archetypes` names each seat's; the policy the lobby assigns to it
+// (training/policies/catalog.js assignmentFor) is the persona's. Each pick carries what the loop hands the engine
+// with the action (tools/game-loop.js decideWithPolicy, --policy-meta): the policy, its version, the probability
+// of what was drawn and its reason.
 export function policySeats({ seed, stream, aiCount = 5 }) {
   const next = xorshift32(seedFrom(stream)), draw = () => next() / 2 ** 32;
-  const personas = Object.fromEntries(Array.from({ length: aiCount }, (_, i) => [`p${i + 1}`, personaConfigV3(PERSONA_ARCHETYPES_V3[(i + 1 + seed) % PERSONA_ARCHETYPES_V3.length])]));
-  return { draw,
+  const archetypes = Object.fromEntries(Array.from({ length: aiCount }, (_, i) => [`p${i + 1}`, PERSONA_ARCHETYPES_V3[(i + 1 + seed) % PERSONA_ARCHETYPES_V3.length]]));
+  const personas = Object.fromEntries(Object.entries(archetypes).map(([playerId, archetype]) => [playerId, personaConfigV3(archetype)]));
+  return { draw, archetypes,
     pick(state) {
       const legal = legalFor(state), at = draw();
       const items = distributionV3(snapshotDecision(state, legal.toAct, null, { blinds: blindsForLevel(state.level, state.config.blinds0), legal }), legal, personas[legal.toAct]);
       let sum = 0;
-      const { action, amount } = items.find(({ frequency }) => at < (sum += frequency)) ?? items.at(-1);
-      return { action, amount: action === 'raise' ? amount : undefined };
+      const drawn = items.find(({ frequency }) => at < (sum += frequency)) ?? items.at(-1), { action, amount } = drawn;
+      const { policyId, policyVersion } = assignmentFor(archetypes[legal.toAct]);
+      return { action, amount: action === 'raise' ? amount : undefined,
+        policyMeta: { policyId, policyVersion, sampledProbability: drawn.frequency, reasonCode: drawn.reasonCode ?? 'sampled' } };
     } };
 }
 

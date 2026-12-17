@@ -359,7 +359,10 @@ export async function runLobbyJourney(outDir) {
     // And the host sees it, in these words.
     const notice=JSON.parse(await evaluate(NOTICE_SCRIPT));
     assert.ok(['차례가 바뀌었습니다. 현재 화면을 확인하세요.','이 차례는 이미 끝났습니다. 다음 차례를 기다려 주세요.'].includes(notice?.text)&&observed===`waiting: notice ${notice.text}`,`the notice's words: ${JSON.stringify(notice)}`);
-    assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage},{hidden:false,styled:true,inFrame:true,frameInPage:true},`the notice is there to see: ${JSON.stringify(notice)}`);
+    assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage,painted:notice.painted},{hidden:false,styled:true,inFrame:true,frameInPage:true,painted:true},`the notice is there to see: ${JSON.stringify(notice)}`);
+    // The probe tells a notice clipped away from one painted: clipped for one evaluation, it is not painted.
+    const clipped=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.clipPath='inset(50%)';try{return ${NOTICE_SCRIPT};}finally{n.style.clipPath='';}})()`));
+    assert.deepEqual([clipped.text,clipped.styled,clipped.inFrame,clipped.painted],[notice.text,true,true,false],`a clipped notice is not painted: ${JSON.stringify(clipped)}`);
     // Its buttons look open, and none of them sends anything more.
     await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;for(const id of ['btn-fold','btn-fold','btn-check','btn-call']){const n=d.getElementById(id);if(!n.hidden)n.click();}})()");
     assert.deepEqual(JSON.parse(await evaluate(POSTS)),['fold'],'a press on the closed decision sends nothing');
