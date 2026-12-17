@@ -405,7 +405,7 @@ function choose(table, game) {
   return at > 0.08 ? { action: 'call', press: ['btn-call'] } : { action: 'fold', press: ['btn-fold'] };
 }
 // Plays `hands` hands through the page, or until `done`; `look` sees the table at each view before the host acts.
-async function play({ seed, button, stream, hands = Infinity, unit, mode, startStack, aiCount, look = () => {}, pick = choose, done = () => false }) {
+async function play({ seed, button, stream, hands = Infinity, unit, mode, startStack, aiCount, look = () => {}, pick = choose, done = () => false, coached = false }) {
   const game = newGame({ seed, button, stream, mode, startStack, aiCount }), table = await openTable({ game, unit });
   try {
     const view = () => viewFor(game.state, HOST_ID);
@@ -438,6 +438,9 @@ async function play({ seed, button, stream, hands = Infinity, unit, mode, startS
         events = game.act(HOST_ID, taken.action, taken.amount);
       } else if (table.view.handInProgress) events = game.policy();
       else {
+        // The coach's note of the hand just settled, before anything of the host's has made the page read a
+        // snapshot again: the hand's replay is what the settling frame brought.
+        if (coached) await table.coach(table.view.handNo);
         if (hold) { table.page.advance(RESULT_HOLD_MS); await settle(); }
         hand += 1;
         if (game.state.gameOver) break;
@@ -456,7 +459,7 @@ const GAMES = [
 for (const game of GAMES) {
   const { seed, button, unit, mode = 'cash-training', startStack = 5000, aiCount = 5 } = game;
   test(`#397 the table shows each view of a game played through it: ${mode}, ${aiCount + 1} seats, ${startStack} chips, seed ${seed}, the button on seat ${button}, in ${unit === 'bb' ? 'big blinds' : 'chips'}`,
-    { timeout: 240_000 }, () => play(game));
+    { timeout: 240_000 }, () => play({ ...game, coached: true }));
 }
 test('#397 the games above meet each kind of view', () => {
   assert.deepEqual([...met].sort(), ['a board run out', 'a call', 'a check', 'a decision on the flop', 'a decision on the preflop', 'a decision on the river', 'a decision on the turn',
