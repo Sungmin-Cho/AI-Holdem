@@ -332,7 +332,7 @@ export async function runShortPhoneJourney(outDir, browserFactory = makeBrowser)
       out.help = [...document.querySelectorAll('#help-menu-list button')].filter(shown).map((node) => node.id + ':' + reachTop(node));
       return JSON.stringify(out);`)));
     assert.equal(header.notices, 'ok', JSON.stringify(header));
-    assert.ok(header.list.every((value) => value === 'ok'), JSON.stringify(header));
+    assert.ok(header.list.length === 3 && header.list.every((value) => value === 'ok'), JSON.stringify(header));
     assert.ok(header.helpOpen && header.help.length >= 2 && header.help.every((entry) => entry.endsWith(':ok')), JSON.stringify(header));
     await press(host, '#open-help');
     await wait(() => hostEval("!!document.querySelector('#help-panel[open]')"), 'help panel opens from its menu');
