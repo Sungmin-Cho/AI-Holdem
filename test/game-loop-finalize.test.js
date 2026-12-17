@@ -1937,8 +1937,11 @@ test('startExternalServer waits for a relay that starts after its first polls an
 // between the start of finalization and the stop: longer than the 2 s / 1 s budgets this test used to run on, which
 // on the real clock put the stop after the result-wait cutoff and the deadline, as a loaded runner did by itself.
 const STOP_STALL_MS = 2_500;
+// The heartbeat child that precedes the settle stage is bounded by the loop (its child timeout), not by this test:
+// the wait for the stage is as long as that, and the test's own timeout bounds the whole.
+const STOP_SETTLE_WAIT_MS = 30_000 * WIN32_SCALE;
 
-test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
+test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 45_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const upper = makeCoachAdapter({
@@ -1963,6 +1966,7 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
       return events.indexOf('training-settle-start', events.indexOf('finalize-start')) !== -1;
     },
     'finalization이 코치 settle 단계에 들어가지 않았다',
+    STOP_SETTLE_WAIT_MS,
   );
   await new Promise((resolve) => setTimeout(resolve, STOP_STALL_MS));
   const stopping = loop.requestStop();
