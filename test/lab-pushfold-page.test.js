@@ -387,3 +387,36 @@ test('the calculator names the payout structure of the answer on screen, and the
   page.$('pf-seats').value = '2'; page.$('pf-seats').dispatch('change');
   assert.equal(page.$('pf-submit').disabled, false, 'heads-up stays selectable');
 });
+
+test('a trainer button left on screen by a failed repaint grades nothing of the question that replaced it', async (t) => {
+  const page = await open(t, { script: {
+    '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 500, converged: false, done: false } }
+      : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 500, converged: true, done: true }, result: result() }),
+    '/api/lab/pushfold-node': (path, init) => ({ ok: true, grid: grid(JSON.parse(init.body).key, 0.02) }),
+  } });
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  page.press('이 자리에서 한 문제');
+  const fold = [...page.$('lab-view').querySelectorAll('button')].find((b) => b.textContent === '폴드');
+  const lookup = page.doc.getElementById.bind(page.doc);
+  page.doc.getElementById = (id) => { if (id === 'solve-line') throw new Error('a paint that fails'); return lookup(id); };
+  page.controller.pfAsk();                                        // a new question; the repaint fails, the old button stays
+  page.doc.getElementById = lookup;
+  fold.click();
+  assert.equal(page.controller.state.pf.graded, null, 'the old button graded nothing');
+  assert.deepEqual(page.controller.state.pf.misses, []);
+  page.paintErrors.splice(0);
+});
+
+test('entering the calculator or the push/fold tab takes the earlier tab\'s content off the screen even when the paint fails', async (t) => {
+  const page = await open(t);
+  page.$('lab-view').append('postflop content: a solved spot');
+  const lookup = page.doc.getElementById.bind(page.doc);
+  page.doc.getElementById = (id) => { if (id === 'solve-line') throw new Error('a paint that fails'); return lookup(id); };
+  page.$('tab-icm').click();
+  assert.doesNotMatch(page.view(), /postflop content/);
+  page.doc.getElementById = lookup;
+  await page.controller.settled();
+  page.paintErrors.splice(0);
+});

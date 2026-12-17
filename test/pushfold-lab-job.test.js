@@ -225,3 +225,14 @@ test('a result is a fresh copy all the way down: changing the model or table nam
   assert.ok(!two.model.assumptions.includes('x'));
   if (two.model.showdowns) assert.notEqual(two.model.showdowns[2], 'changed');
 });
+
+test('the result and every grid are the same however the iterations are cut up', () => {
+  for (const request of [headsUp(), headsUp({ stacksBb: [14, 9] }), headsUp({ stacksBb: [7, 7], ante: true }), headsUp({ stacksBb: [7, 13], payouts: [6500, 3500] })]) {
+    const stepwise = createPushFoldJob(request, tables);
+    while (!stepwise.progress().done) stepwise.advance({ budgetMs: 0 });
+    const chunked = createPushFoldJob(request, tables);
+    while (!chunked.progress().done) chunked.advance({ budgetMs: 1e9 });
+    assert.deepEqual(stepwise.result(), chunked.result(), JSON.stringify(request));
+    for (const node of stepwise.result().nodes) assert.deepEqual(stepwise.grid(node.key), chunked.grid(node.key), `${JSON.stringify(request)} ${node.key}`);
+  }
+});

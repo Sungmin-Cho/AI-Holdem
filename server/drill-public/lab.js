@@ -763,7 +763,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     revokeEditor();
     clearHistory();
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
-    if (isPfMode()) offScreen('tab');
+    if (isPfMode() || mode === 'icm' || mode === 'pushfold') offScreen('tab');
     clearPfContent();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
   }
@@ -1088,7 +1088,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     pfPickSeq += 1;
     Object.assign(state.pf, { icm: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false });
   }
-  function clearPf() {
+  // The id of the solve the service holds for this page (the last one it accepted): a start that is refused must still name it
+  // when it is tried again, as the replacement. Only a lock, a lost authorization, leaving the page or the service saying it is
+  // gone let it go.
+  let pfHeld = null;
+  function clearPf(keepHeld = false) {
+    if (!keepHeld) pfHeld = null;
     clearPfContent();
     pfWatch += 1;
     if (pfPoller) { clearTimer(pfPoller); pfPoller = null; }
@@ -1114,6 +1119,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The solve is gone from the service (it let it go, or the page's token changed): only what belongs to it goes.
   function pfDropSolve() {
     pfWatch += 1;
+    pfHeld = null;
     if (pfPoller) { clearTimer(pfPoller); pfPoller = null; }
     // (not `pfGen`: that is the calculator's ticket too, and a calculation on its way is not the solve's)
     pfPickSeq += 1;
@@ -1146,8 +1152,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!pfUsable() || state.mode !== 'pushfold') return Promise.resolve();
     // One start at a time: while one is on its way (it may have been accepted without the page knowing yet) another cannot be sent.
     if (state.pf.starting) return Promise.resolve();
-    const old = state.pf.solve?.id;
-    clearPf();
+    const old = state.pf.solve?.id ?? pfHeld;
+    clearPf(true);
     const gen = pfGen;
     const watching = pfWatch;
     state.pf.busy = true;
@@ -1161,7 +1167,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (!answer.ok) {
           // The table that was there when the page asked is not there now: the page says so, with how to build it.
           const tables = state.presets?.pushFold?.tables;
-          if (tables && (answer.code === 'PFLAB_TABLE_MISSING' || answer.code === 'PFLAB_TABLE_MISMATCH')) tables.triple = answer.code === 'PFLAB_TABLE_MISSING' ? 'missing' : 'mismatch';
+          if (tables && input.seats >= 3 && (answer.code === 'PFLAB_TABLE_MISSING' || answer.code === 'PFLAB_TABLE_MISMATCH')) tables.triple = answer.code === 'PFLAB_TABLE_MISSING' ? 'missing' : 'mismatch';
           pfFail(answer.code, gen);
           return;
         }
@@ -1169,6 +1175,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // meanwhile: only a lock, a lost authorization, another start or leaving the page let it go.
         if (watching !== pfWatch) return;
         state.pf.solve = answer.pushfold;
+        pfHeld = answer.pushfold.id;
         pfSchedule(answer.pushfold.id);
       } finally { if (watching === pfWatch) { state.pf.busy = false; state.pf.starting = false; } }
     });
@@ -2139,13 +2146,14 @@ export function mountLab({ doc = document, location = window.location, history =
     // The trainer: a hand drawn at this node, answered go or fold; a wrong answer goes on this window's review list.
     const train = el('div', null, 'lab-pf-question ui-card');
     train.append(el('h2', '연습', 'ui-h3'));
+    const question = pf.question;   // the buttons are for this one, whatever the state says when they are clicked
     if (!pf.question) {
       train.append(button('이 자리에서 한 문제', () => controller.pfAsk(), 'ui-btn ui-btn--secondary'));
     } else {
       train.append(el('p', `${node ? pfNodeLabel(node) : ''} — ${pf.question.cls}`));
       const choices = el('div', null, 'lab-choices');
       for (const [value, text] of [['go', kind === 'push' ? '푸시' : '콜'], ['fold', '폴드']]) {
-        const b = button(text, () => controller.pfAnswer(value, pf.question), 'ui-btn ui-btn--secondary');
+        const b = button(text, () => controller.pfAnswer(value, question), 'ui-btn ui-btn--secondary');
         b.disabled = Boolean(pf.graded) || !asking;
         choices.append(b);
       }

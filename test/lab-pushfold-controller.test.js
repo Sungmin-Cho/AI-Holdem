@@ -627,3 +627,39 @@ test('a three-seat table that is gone when the solve starts is taken as missing,
   await g.controller.settled();
   assert.equal(g.state.presets.pushFold.tables.triple, 'mismatch');
 });
+
+test('a start that was refused does not lose the solve the service holds: the retry still names it as the replacement', async () => {
+  let refuse = true;
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? (options.body.replace && refuse ? { ok: false, code: 'PFLAB_INVALID' } : RUNNING) : DONE),
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  await h.controller.pfStart({ ...form, seats: 9 });         // refused: the old solve is still the service's
+  await h.controller.settled();
+  assert.equal(h.state.pf.error, 'PFLAB_INVALID');
+  refuse = false;
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/pushfold-solve').map((r) => r.body.replace), [undefined, 'abc', 'abc']);
+  // a lock lets it go
+  const g = harness({ script: solveScript({ '/api/lab/icm': { ok: false, code: 'GRID_LOCKED' } }) });
+  await g.controller.setMode('pushfold');
+  await g.controller.pfStart(form);
+  await g.controller.settled();
+  await g.controller.setMode('icm');
+  await g.controller.pfIcm({ stacks: [70, 30], payouts: 'winner-take-all' });
+  await g.controller.settled();
+  assert.equal(g.state.locked, true);
+});
+
+test('a heads-up solve that finds its table wrong does not mark the three-seat table', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': { ok: false, code: 'PFLAB_TABLE_MISMATCH' } } });
+  h.state.presets = { pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] } } };
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.equal(h.state.presets.pushFold.tables.triple, 'present');
+  assert.equal(h.state.pf.error, 'PFLAB_TABLE_MISMATCH');
+});
