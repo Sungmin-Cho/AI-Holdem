@@ -99,8 +99,8 @@ class LabSolver extends Worker {
 
 /**
  * Starts a solver child behind a relay thread. Throws when no thread could be had. `file`, the module the child runs,
- * `relay`, the thread's module (a test's, which runs this relay with another spawn), and `spawnModule`, a module whose
- * `spawnChild` is that spawn (handed to the thread as it is), are seams for tests.
+ * `relay`, the thread's module (a test's, which runs this relay with a spawn of its own), and `spawnModule`, the module
+ * whose `spawnChild` is that spawn, handed to the thread as it is, are seams for tests.
  */
 export function startLabSolver({ file = CHILD, relay = RELAY, spawnModule = null } = {}) {
   return new LabSolver({ file, relay, spawnModule });

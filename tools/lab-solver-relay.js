@@ -81,8 +81,8 @@ export function relayChild({ child, forward, report = () => {}, quit }) {
 }
 
 /**
- * Runs the relay in this thread. `file` is the child's module; `spawnChild` stands in for spawn (tests: their own thread
- * module calls this, test/helpers/lab-relay-entry.mjs).
+ * Runs the relay in this thread. `file` is the child's module; `spawnChild` stands in for `spawn`: tests give their own,
+ * from a thread module of theirs that calls this (test/helpers/lab-relay-entry.mjs).
  */
 export async function relayThread({ file, control, spawnChild = spawn }) {
   // Whatever goes wrong here ends the child, and this thread with it once its end is seen. (A thread that ended first
@@ -92,7 +92,7 @@ export async function relayThread({ file, control, spawnChild = spawn }) {
   process.on('uncaughtException', trouble);
   process.on('unhandledRejection', trouble);
   const entry = fileURLToPath(file);
-  // Coverage is turned off by name: spawn() gives a child the NODE_V8_COVERAGE of this process when its `env` has none.
+  // Coverage is turned off by name: `spawn` gives a child the NODE_V8_COVERAGE of this process when its `env` has none.
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !NOT_THE_CHILDS.includes(name.toUpperCase()))), NODE_V8_COVERAGE: '' };
   // From here a child may exist: until its pid or its end is told, a relay that ends leaves it unaccounted for.
   control.postMessage({ spawning: true });
