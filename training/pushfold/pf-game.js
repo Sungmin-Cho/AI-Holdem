@@ -94,9 +94,13 @@ export function validateSpec(spec) {
   }
   const utility = checkUtility(spec.utility, players);
   const open = checkOpen(spec.open, players, bb, stacks);
+  const { maxIn } = spec;
+  if (maxIn !== undefined && !(Number.isInteger(maxIn) && maxIn >= 2 && maxIn <= players)) {
+    throw invalid(`maxIn is a whole number from 2 to ${players}`);
+  }
   return Object.freeze({
     players, sb, bb, ante, stacks: Object.freeze([...stacks]), maxIterations, gainTarget, ...(utility === undefined ? {} : { utility }),
-    ...(open === undefined ? {} : { open }),
+    ...(open === undefined ? {} : { open }), ...(maxIn === undefined ? {} : { maxIn }),
   });
 }
 
@@ -188,6 +192,39 @@ export function beforeMask(game, seat) {
 
 const seatsOf = (mask, n) => [...Array(n).keys()].filter((s) => (mask >> s) & 1);
 
+/** `${seat}:${history}`: the seats that act before `seat` is asked, as 0/1 (and 'o' at the opener's place). */
+function nodeKey(game, seat, bits) {
+  const opener = game.open === undefined ? -1 : game.open.seat;
+  const prefix = bits & beforeMask(game, seat);
+  let history = '';
+  const length = seat === opener ? game.players : seat; // the opener answers after every other seat
+  for (let j = 0; j < length; j += 1) history += j === opener ? 'o' : (prefix >> j) & 1;
+  return `${seat}:${history}`;
+}
+
+/**
+ * The pot cap (`maxIn`): an end state with more seats in the pot than `maxIn` does not exist. A node stays a decision
+ * only if both of its actions still lead to an end state; a seat whose only way in leads past the cap folds without
+ * a choice (and a seat whose fold is the one that is cut stays in without one). Returns the end states that remain
+ * with their `decided` masks cut down to the nodes that remain.
+ */
+function capTerminals(game, all) {
+  const n = game.players;
+  const actions = new Map(); // node key -> 1 (a fold remains) | 2 (an in remains)
+  const keep = all.filter((t) => seatsOf(t.inMask, n).length <= game.maxIn);
+  for (const t of keep) {
+    for (const seat of seatsOf(t.decided, n)) {
+      const key = nodeKey(game, seat, t.bits);
+      actions.set(key, (actions.get(key) ?? 0) | (((t.bits >> seat) & 1) === 1 ? 2 : 1));
+    }
+  }
+  return keep.map((t) => {
+    let decided = 0;
+    for (const seat of seatsOf(t.decided, n)) if (actions.get(nodeKey(game, seat, t.bits)) === 3) decided |= 1 << seat;
+    return { ...t, decided };
+  });
+}
+
 /** Seats, posted blinds, live stacks, decision nodes and end states of a (validated) spec. */
 export function buildGame(rawSpec) {
   const spec = validateSpec(rawSpec);
@@ -205,20 +242,22 @@ export function buildGame(rawSpec) {
     throw invalid('nobody behind the opener has a decision to make against the open');
   }
   const found = new Map();
-  const terminals = [];
+  let terminals = [];
   for (let bits = 0; bits < 2 ** n; bits += 1) {
     const state = play(game, bits);
     if (state === null) continue;
     terminals.push({
       bits, ins: seatsOf(bits, n), inMask: state.inMask, decided: state.decided, cont: state.cont,
     });
-    for (const seat of seatsOf(state.decided, n)) {
-      const prefix = bits & beforeMask(game, seat);
-      let history = '';
-      const length = seat === opener ? n : seat; // the opener answers after every other seat
-      for (let j = 0; j < length; j += 1) history += j === opener ? 'o' : (prefix >> j) & 1;
-      const key = `${seat}:${history}`;
-      if (!found.has(key)) found.set(key, { seat, prefix, history, key });
+  }
+  if (spec.maxIn !== undefined) {
+    terminals = capTerminals(game, terminals);
+    if (terminals.length === 0) throw invalid('no end state has at most maxIn seats in the pot');
+  }
+  for (const t of terminals) {
+    for (const seat of seatsOf(t.decided, n)) {
+      const key = nodeKey(game, seat, t.bits);
+      if (!found.has(key)) found.set(key, { seat, prefix: t.bits & beforeMask(game, seat), history: key.slice(key.indexOf(':') + 1), key });
     }
   }
   const nodes = [...found.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
