@@ -12,6 +12,7 @@ import { isMainThread, workerData } from 'node:worker_threads';
 import { startServer } from '../../server/server.js';
 import { writeJsonAtomic } from '../../engine/state.js';
 import { gameEpochOf } from '../../publish-contract.js';
+import { HOST_ID } from '../../shared/seat-roles.js';
 import { createSessionControl } from '../../tools/session-control.js';
 
 // `node --test` with no file list runs every file under test/, this one too: run that way, outside the
@@ -88,9 +89,13 @@ const wake = () => { for (const waker of [...wakers]) waker(); };
 const keyOf = (op) => JSON.stringify(op);
 let stores = 0, live = null;
 
-async function http(relay, endpoint, { method = 'GET', body } = {}) {
+// What the app server forwards from a page carries the page's seat and the relay's token beside the one in the
+// query (tools/app-server.js:764-806); what the loop sends for itself, the query's alone (tools/publish.js
+// postPublish, tools/game-loop.js waitOnlyForUser).
+const forwardedFrom = (seat) => ({ 'x-seat': seat, 'x-session-token': token });
+async function http(relay, endpoint, { method = 'GET', body, seat = null } = {}) {
   const url = `http://127.0.0.1:${relay.port}/api/${endpoint}${endpoint.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
-  const response = await fetch(url, method === 'GET' ? {} : { method, body, headers: { 'content-type': 'application/json' } });
+  const response = await fetch(url, { method, ...(method === 'GET' ? {} : { body }), headers: { ...(seat === null ? {} : forwardedFrom(seat)), ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) } });
   return { status: response.status, contentType: response.headers.get('content-type'), text: await response.text() };
 }
 // A condition on the records the relay wrote to a stream: checked again as each record arrives.
@@ -110,7 +115,7 @@ async function waitFor(what, predicate) {
 async function attachStream(relay, after) {
   const controller = new AbortController();
   lastHeartbeat = null;
-  const response = await fetch(`http://127.0.0.1:${relay.port}/api/events?after=${after}&token=${encodeURIComponent(token)}`, { signal: controller.signal });
+  const response = await fetch(`http://127.0.0.1:${relay.port}/api/events?after=${after}&token=${encodeURIComponent(token)}`, { signal: controller.signal, headers: forwardedFrom(HOST_ID) });
   const stream = { status: response.status, contentType: response.headers.get('content-type'), records: [], ended: false, heartbeat: null,
     close: () => controller.abort() };
   if (!response.body) { stream.ended = true; return stream; }
@@ -160,7 +165,7 @@ async function startRelay(dir, after) {
 }
 async function openStream(relay, after) {
   // Ready once it answers a read.
-  await http(relay, 'snapshot');
+  await http(relay, 'snapshot', { seat: HOST_ID });
   const stream = await attachStream(relay, after);
   if (stream.records[0] !== 'retry: 3000') throw new Error(`relay recording: the host stream opened with ${JSON.stringify(stream.records[0])}`);
   await endOfAttach(stream);
@@ -206,7 +211,7 @@ async function apply(op) {
     await waitFor(`the frame of revision ${revision}`, () => stream.records.slice(from).some((record) => record.startsWith(`id: ${revision}\n`)));
   } else if (op.type === 'action') {
     const parked = live.parked.get(op.decisionId);
-    answer = await http(relay, 'action', { method: 'POST', body: op.body });
+    answer = await http(relay, 'action', { method: 'POST', body: op.body, seat: op.seat });
     // The relay writes 'hint-clear' to every host stream when it accepts an action (before it answers; the
     // stream's own connection may deliver it after the answer's).
     if (answer.status === 200) await waitFor('the action\'s hint-clear', () => stream.records.slice(from).some((record) => record.startsWith('event: hint-clear\n')));
@@ -238,10 +243,12 @@ async function apply(op) {
     // publication (server/server.js publishRoster, validateViewsAgainstEngine, prepareViewerProjection): the
     // roster its init wrote, and its state as the step the loop then publishes saved it (engine/state.js saveState).
     // No read of state.json is open here, which Windows would refuse to replace: the relay's own one as it starts
-    // is over (the snapshot openStream reads first waits for it), and the others, with hints off, are synchronous.
+    // has found no such file (a store gets its first with the history's first 'save'), and the others, with hints
+    // off, are synchronous.
     writeJsonAtomic(path.join(live.dir, 'players.json'), op.players);
     writeJsonAtomic(path.join(live.dir, 'state.json'), op.state);
   } else if (op.type === 'gate') {
+    if (fault?.failGate) { delete fault.failGate; throw new Error('relay recording: the control file was not written'); }
     // (The write that puts the new file in place of one being replaced, if one was: 'unreadable'.)
     replacing = false;
     output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});
@@ -253,17 +260,17 @@ async function apply(op) {
     // closes the gate before it starts its relay (tools/game-loop.js ensureServer :2523, startPaused), and the
     // manager's pause writes that once more before the loop publishes anything (tools/session-manager.js
     // recoverPaused :632-639, tools/game-loop.js pause :8422).
-    const before = { status: await http(relay, 'action-status'), backlog: await attachRead(0) };
+    const before = { status: await http(relay, 'action-status', { seat: HOST_ID }), backlog: await attachRead(0) };
     if (live.parked.size) throw new Error('relay recording: a restart with a parked wait');
     await closeStream(stream);
     await relay.close();
     const started = createSessionControl(live.dir, epoch, { startPaused: true, mustExist: true }).read();
     Object.assign(live, await startRelay(live.dir, live.revision));
     // #397 b5: what that first write left, and what the new relay answers of it, before the manager's.
-    output.started = { control: started, status: await http(live.relay, 'action-status') };
+    output.started = { control: started, status: await http(live.relay, 'action-status', { seat: HOST_ID }) };
     output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set('pausing', { pauseIntent: true });
     output.before = before;
-    output.after = { status: await http(live.relay, 'action-status'), backlog: await attachRead(0) };
+    output.after = { status: await http(live.relay, 'action-status', { seat: HOST_ID }), backlog: await attachRead(0) };
   } else {
     throw new Error(`relay recording: unknown op ${op.type}`);
   }
@@ -284,8 +291,8 @@ async function attachRead(after) {
 
 async function read(request) {
   const { relay } = live;
-  if (request.type === 'snapshot') return http(relay, 'snapshot');
-  if (request.type === 'status') return http(relay, 'action-status');
+  if (request.type === 'snapshot') return http(relay, 'snapshot', { seat: HOST_ID });
+  if (request.type === 'status') return http(relay, 'action-status', { seat: HOST_ID });
   if (request.type === 'attach') return attachRead(request.after);
   if (request.type === 'heartbeat') {
     // The bytes the relay writes on a stream's heartbeat, by the relay's own callback for that stream,
