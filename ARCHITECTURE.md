@@ -65,6 +65,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `engine/game-archive.js` | 게임 디렉터리 초기화, 이전 게임 vacate/archive, 서버 pid 생존 판정(`isAlive`), 사이드카 락 존중(내부 `assertLoopAllowsInit`). |
 | `engine/state.js` | `state.json` 원자적 I/O(`loadState`/`saveState`)와 이 저장소 전체가 재사용하는 pid(+startTime) identity 기반 owned-lock 프리미티브(`withMutation`/`withNamedLock`/`acquireOwnedLock`). |
 | `engine/cli.js` | 엔진의 유일한 외부 표면 — `init`/`new-hand`/`legal`/`apply`/`view`/`step`/`hand`/`stats`/`end`/`resume-check`/`decision-peek` 서브커맨드. |
+| `engine/init-options.js` | `init`이 읽는 새 게임 설정의 읽기와 검사 하나 — 플래그 파서, 참가자 파일 문서(8,192바이트), `resolveNewGame`(CLI와 런처의 사전 검사 `assertNewGameRules`가 같이 부른다), `dryRunNewGame`(메모리에서 `createGame`만 불러 보는 시험 호출: 파일·프로세스 없음, 좌석 순서·버튼은 고정). 런처는 락·relay 정지·보관 앞에서 이 읽기로 거절하고, 거절은 같은 이유와 같은 항목 이름(`field`)으로 나온다. |
 | `engine/session-catalog.js` | store의 영구 `sessions/<gameId>` namespace와 atomic current selector. normal resolve는 directory scan을 하지 않는다. |
 | `tools/app-service.js`, `tools/app-server.js` | store별 앱 수명 락, 비공개 descriptor, 인증된 로비 HTTP와 current game에 한정된 relay 프록시. |
 | `tools/session-manager.js` | requestId 저널, app/selection CAS, 순차 명령, 시작/정지/교체 및 crash 복구. |
