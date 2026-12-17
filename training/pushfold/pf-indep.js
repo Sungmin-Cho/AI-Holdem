@@ -380,6 +380,11 @@ function describeModel(prepared) {
     name: 'independent-seats',
     maxIn: prepared.cap,
     showdowns: { 2: two ? 'exact-table' : null, 3: three ? 'sampled-table' : null },
+    // the files the tables came from (null if the model was made without saying): the result is exact in these tables only
+    tables: prepared.model.tables === null ? null : {
+      ...(two ? { pair: { ...prepared.model.tables.pair } } : {}),
+      ...(three ? { triple: { ...prepared.model.tables.triple } } : {}),
+    },
     assumptions: ['independent-hands', tables.length === 0 ? 'no-contested-showdown' : `${tables.join('-and-')}-showdown-table${tables.length > 1 ? 's' : ''}`, 'impossible-deal-chop', 'pot-cap'],
   };
 }
@@ -489,7 +494,12 @@ export function createIndependentSolver(rawSpec, model, options) {
     ...out,
     ...(out.utility === undefined ? {} : { utility: utilityCopy(out.utility) }),
     ...(out.open === undefined ? {} : { open: { ...out.open, fractions: [...out.open.fractions] } }),
-    model: { ...out.model, showdowns: { ...out.model.showdowns }, assumptions: [...out.model.assumptions] },
+    model: {
+      ...out.model,
+      showdowns: { ...out.model.showdowns },
+      assumptions: [...out.model.assumptions],
+      tables: out.model.tables === null ? null : Object.fromEntries(Object.entries(out.model.tables).map(([key, entry]) => [key, { ...entry }])),
+    },
     gains: out.gains.slice(),
     nodes: out.nodes.map((node) => ({ ...node, act: node.act.slice(), reach: node.reach.slice() })),
   });

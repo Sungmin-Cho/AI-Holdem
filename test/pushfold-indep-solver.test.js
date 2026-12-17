@@ -215,7 +215,7 @@ test('extreme scales of a model\'s numbers change nothing: only the shapes count
   assert.throws(() => independentModel({ ...flat, pair: new Array(12).fill(0).map((x, i) => (i === 3 ? -1 : 1)) }), (e) => codeOf(e) === 'PF_SPEC_INVALID');
   // nobody can reach the numbers a model holds: neither by its fields nor through what it hands out
   const model = independentModel({ ...base, stdErrBound: 0.001 });
-  assert.deepEqual(Object.keys(model).sort(), ['classes', 'inspect', 'maxIn', 'stdErrBound']);
+  assert.deepEqual(Object.keys(model).sort(), ['classes', 'inspect', 'maxIn', 'stdErrBound', 'tables']);
   const one = createIndependentSolver(spec, model); one.step(60);
   const copy = model.inspect();
   copy.pair.fill(0); copy.weight.fill(0); copy.triple.probs.fill(0); copy.triple.scale.fill(0);
@@ -435,6 +435,7 @@ test('a result names its model and what it approximated', () => {
     name: 'independent-seats',
     maxIn: 3,
     showdowns: { 2: 'exact-table', 3: 'sampled-table' },
+    tables: null,
     assumptions: ['independent-hands', 'pair-and-triple-showdown-tables', 'impossible-deal-chop', 'pot-cap'],
   });
   assert.equal(result.tableStdErrBound, 0.001 === model.stdErrBound ? 0.001 : model.stdErrBound);
@@ -499,6 +500,31 @@ test('a game whose pots all have three seats reads only the three-seat table, an
   const again = createIndependentSolver(spec, independentModel(flipped), { opening: [1, 0.5] });
   again.step(50);
   assert.deepEqual(again.result().gains, out.gains, 'no pair row is read');
+});
+
+test('a result says which table files it is exact in, and only the tables its game reads', () => {
+  const raw = rawModel(2, 16);
+  const sha = (c) => c.repeat(64);
+  const tables = { pair: { file: 'allin2-v1.bin', sha256: sha('a') }, triple: { file: 'allin3-v1.bin', sha256: sha('b') } };
+  const model = independentModel({ ...raw, tables });
+  assert.deepEqual(model.tables, tables);
+  assert.ok(Object.isFrozen(model.tables) && Object.isFrozen(model.tables.pair));
+  const run = (spec, m, options) => { const sv = createIndependentSolver(spec, m, options); sv.step(25); return sv.result(); };
+  const six = { players: 6, sb: 50, bb: 100, stacks: new Array(6).fill(1500), maxIn: 3 };
+  assert.deepEqual(run(six, model).model.tables, tables);
+  assert.deepEqual(run({ ...six, maxIn: 2 }, model).model.tables, { pair: tables.pair });
+  // the open of PR 452's kind that leaves no pot of three names the pair table only
+  assert.deepEqual(run({ players: 4, sb: 50, bb: 100, stacks: new Array(4).fill(1500), maxIn: 3, open: { seat: 2, chips: 250, openPct: 20 } }, model, { opening: [1, 0.5] }).model.tables, { pair: tables.pair });
+  // a result is a copy: changing it changes nothing later
+  const first = run(six, model);
+  first.model.tables.pair.sha256 = 'x';
+  assert.equal(run(six, model).model.tables.pair.sha256, sha('a'));
+  // a model made without saying has no file names in its results
+  assert.equal(run(six, independentModel(raw)).model.tables, null);
+  for (const bad of [{ pair: { file: 'f', sha256: 'abc' } }, { pair: { file: '', sha256: sha('a') } }, { triple: tables.triple }, { pair: tables.pair }, { ...tables, extra: 1 }, [], 5]) {
+    assert.throws(() => independentModel({ ...raw, tables: bad }), (e) => codeOf(e) === 'PF_SPEC_INVALID', JSON.stringify(bad));
+  }
+  assert.throws(() => independentModel({ ...rawModel(2, 16, { triple: false }), tables }), (e) => codeOf(e) === 'PF_SPEC_INVALID', 'a triple table the model does not have');
 });
 
 test('a game with nobody to decide is done at once; a stopped solve says it did not converge', () => {

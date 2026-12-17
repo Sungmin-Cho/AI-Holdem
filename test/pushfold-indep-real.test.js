@@ -59,7 +59,11 @@ let modelSeconds = 0;
 const getModel = () => {
   if (model === null) {
     const t0 = process.hrtime.bigint();
-    model = buildIndependentModel({ pairTable, tripleTable: openAllin3(fs.readFileSync(FILE), pinned) });
+    model = buildIndependentModel({
+      pairTable,
+      tripleTable: openAllin3(fs.readFileSync(FILE), pinned),
+      tables: { pair: { file: 'allin2-v1.bin', sha256: pairPin }, triple: { file: 'allin3-v1.bin', sha256: pinned } },
+    });
     modelSeconds = Number(process.hrtime.bigint() - t0) / 1e9;
   }
   return model;
@@ -84,6 +88,7 @@ for (const [name, caseSpec] of CASES) {
       name, iterations: result.iterations, seconds: Math.round(seconds * 10) / 10, gains: result.gains.map((g) => Math.round(g * 1e6) / 1e6), maxGain: Math.max(...result.gains), checkSeconds: Math.round(checkSeconds * 10) / 10, rssMB: Math.round(process.resourceUsage().maxRSS / 1024), modelSeconds: Math.round(modelSeconds * 10) / 10,
     }));
     assert.equal(result.cardModel, 'independent-seats');
+    assert.deepEqual(result.model.tables.pair, { file: 'allin2-v1.bin', sha256: pairPin });
     assert.equal(result.converged, true, `gains ${result.gains}, ${result.iterations} iterations`);
     assert.equal(result.gains.length, caseSpec.players);
     assert.deepEqual(again, result.gains, 'the strategy that is returned has the gains that are reported');

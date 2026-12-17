@@ -111,12 +111,33 @@ export function modelSnapshot(model, withTriple = true) {
  * reads was checked to be a finite non-negative number. The returned model is frozen and holds no buffer a caller can
  * reach: `inspect()` hands out copies.
  */
+// Which files the numbers come from, when the caller says: `{ pair: { file, sha256 }, triple?: { file, sha256 } }`. A result
+// repeats the entries of the tables its game reads, so that it shows which tables it is exact in (another table, another result).
+function identityOf(tables, hasTriple) {
+  if (tables === null || tables === undefined) return null;
+  if (typeof tables !== 'object' || Array.isArray(tables)) throw refuse('tables is an object with the pair (and the triple) table');
+  for (const key of Object.keys(tables)) if (key !== 'pair' && key !== 'triple') throw refuse(`tables has the unknown key ${key}`);
+  const one = (entry, what) => {
+    if (entry === null || typeof entry !== 'object' || typeof entry.file !== 'string' || entry.file.length < 1 || entry.file.length > 120
+      || typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) throw refuse(`${what} needs a file name and a hex SHA-256`);
+    return Object.freeze({ file: entry.file, sha256: entry.sha256 });
+  };
+  if (tables.pair === undefined) throw refuse('tables needs the pair table');
+  const out = { pair: one(tables.pair, 'the pair table') };
+  if (tables.triple !== undefined) {
+    if (!hasTriple) throw refuse('tables names a triple table the model does not have');
+    out.triple = one(tables.triple, 'the triple table');
+  } else if (hasTriple) throw refuse('the model has a triple table that tables does not name');
+  return Object.freeze(out);
+}
+
 export function independentModel({
-  classes, weight, pair, triple = null, stdErrBound = 0,
+  classes, weight, pair, triple = null, stdErrBound = 0, tables = null,
 }, owned = false) {
   if (!Number.isInteger(classes) || classes < 1 || classes > MAX_CLASSES) throw refuse(`classes is a whole number from 1 to ${MAX_CLASSES}`);
   if (!(typeof stdErrBound === 'number' && stdErrBound >= 0 && Number.isFinite(stdErrBound))) throw refuse('stdErrBound is a number of at least 0');
   const marginal = marginalOf(weight, classes);
+  const identity = identityOf(tables, triple !== null && triple !== undefined);
   const inside = {
     weight: marginal.w,
     given: marginal.given,
@@ -127,6 +148,7 @@ export function independentModel({
     classes,
     maxIn: inside.triple === null ? 2 : 3,
     stdErrBound,
+    tables: identity,
     /** Copies of the numbers the model holds: `{ weight, given, pair, triple: { probs, scale } | null }`. */
     inspect: () => modelSnapshot(model),
   });
@@ -138,7 +160,7 @@ export function independentModel({
  * The model of the 169 hand classes from the all-in tables: `pairTable` is what `openAllin2` returned, `tripleTable`
  * (optional) what `openAllin3` returned. Building the 3-seat matrix reads 4.8 million cells of the table.
  */
-export function buildIndependentModel({ pairTable, tripleTable = null }) {
+export function buildIndependentModel({ pairTable, tripleTable = null, tables = null }) {
   const classes = HAND_CLASSES.length;
   if (pairTable === null || typeof pairTable !== 'object' || typeof pairTable.lookup !== 'function') throw refuse('a pair table is required');
   const weight = HAND_CLASSES.map((name) => combosOfClass(name).length);
@@ -175,6 +197,6 @@ export function buildIndependentModel({ pairTable, tripleTable = null }) {
     stdErrBound = 0.5 / Math.sqrt(tripleTable.samples);
   }
   return independentModel({
-    classes, weight, pair, triple, stdErrBound,
+    classes, weight, pair, triple, stdErrBound, tables,
   }, OWNED);
 }
