@@ -1,3 +1,4 @@
+import { shownStackOf } from './final-stacks.js';
 import { HOST_ID, humanIdsOf, isHumanSeat } from './seat-roles.js';
 import { anteConfigured, anteShareOf } from './hand-replay.js';
 
@@ -187,7 +188,7 @@ export function validateViewsAgainstEngine(views, { players, engineState, view }
     for (const seat of row.seats) {
       const engineSeat = engineState.seats.find((entry) => entry.playerId === seat.playerId);
       if (!engineSeat || engineSeat.name !== seat.name || Boolean(engineSeat.out) !== seat.out
-        || engineSeat.stack !== seat.stack
+        || shownStackOf(engineState, engineSeat) !== seat.stack
         || (isHumanSeat(engineSeat) ? 'human' : 'ai') !== seat.kind) {
         fail('BAD_VIEWS', `seat ${seat.playerId} does not bind engine`);
       }

@@ -16,9 +16,11 @@ import { answerQuizQuestion, readQuizSpots } from "./drill-cli.js";
 import { playReportReader } from "./play-report-store.js";
 import { trainingProgressOf } from "../training/play-report.js";
 import { rankPlayers } from "../server/public/final-summary.js";
+import { finalStackOf } from "../shared/final-stacks.js";
 import { placementsOf } from "../shared/tournament-equity.js";
 import { quizCandidates } from "../server/public/review-quiz.js";
 import { HOST_ID } from "../shared/seat-roles.js";
+import { SETUP_KEYS } from "../shared/game-setup.js";
 import { statExact } from "../shared/exact-stat.js";
 import { SPECTATOR_ID, viewerRole } from "../shared/viewer-access.js";
 import tlsModule from "node:tls";
@@ -31,6 +33,9 @@ import {
 } from "./host-auth.js";
 const PUBLIC = fileURLToPath(new URL("../server/public/", import.meta.url));
 const SHARED = fileURLToPath(new URL("../shared/", import.meta.url));
+// The names an INVALID_SETUP answer may carry as `field`: the setup's own keys, the pair name its
+// wait-time check reports, and the whole-setup check.
+const SETUP_FIELD_NAMES = new Set([...SETUP_KEYS, "playerSoftMs/playerHardMs", "setup"]);
 const json = (res, status, value) => {
   res.writeHead(status, {
     "content-type": "application/json",
@@ -1026,7 +1031,11 @@ export async function startAppServer({
               ].includes(code)
             ? 400
             : 409,
-      { code },
+      // Only INVALID_SETUP names the refused setup item, and only by a name the setup defines: a key a
+      // caller invented is never echoed back.
+      code === "INVALID_SETUP" && SETUP_FIELD_NAMES.has(error.field)
+        ? { code, field: error.field }
+        : { code },
     );
   }
   function hostSecurityHeaders(res) {
@@ -1135,14 +1144,14 @@ export async function startAppServer({
               // A tournament's recorded places are in its state, whether or not a summary is built;
               // when they are incomplete its rows are ranked by chips, as on every final screen.
               const tournament=placementsOf(engine),placed=tournament?.ranking==='recorded';
-              const ranking=rankPlayers({summary:summaries.peek(snap.gameId,engine),tournament,view:{seats:engine.seats,mode:engine.config?.mode,sessionNet:engine.sessionNet}});
+              const ranking=rankPlayers({summary:summaries.peek(snap.gameId,engine),tournament,view:{seats:(engine.seats??[]).map((seat)=>({...seat,stack:finalStackOf(engine,seat)})),mode:engine.config?.mode,sessionNet:engine.sessionNet}});
               const byId=new Map(ranking.map(row=>[row.playerId,row]));
               const rankedSeats=tournament?ranking.map(row=>engine.seats.find(seat=>seat.playerId===row.playerId)):engine.seats ?? [];
               final = {
                 stacks: rankedSeats.map((seat) => ({
                   playerId: seat.playerId,
                   name: seat.name,
-                  stack: seat.stack,
+                  stack: finalStackOf(engine, seat),
                   out: seat.out === true,
                   ...(Number.isSafeInteger(byId.get(seat.playerId)?.net)?{net:byId.get(seat.playerId).net,rank:byId.get(seat.playerId).rank}:{}),
                   ...(tournament?{rank:byId.get(seat.playerId).rank}:{}),
