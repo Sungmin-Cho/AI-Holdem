@@ -230,6 +230,13 @@ test('extreme scales of a model\'s numbers change nothing: only the shapes count
   midway.step(59);
   assert.deepEqual(midway.result().gains, reference.gains);
   assert.deepEqual(Object.keys(modelModule).sort(), ['buildIndependentModel', 'independentModel', 'modelSnapshot']);
+  // the weights as given, too, are out of reach: an opening range conditions on them when a solver is made
+  const openSpec = { ...spec, maxIn: 2, open: { seat: 2, chips: 250, openPct: 20 }, maxIterations: 40 };
+  const openRef = createIndependentSolver(openSpec, model, { opening: [1, 0.5] }); openRef.step(40);
+  const taken = modelSnapshot(model);
+  taken.given.fill(0); taken.weight.fill(0);
+  const openAgain = createIndependentSolver(openSpec, model, { opening: [1, 0.5] }); openAgain.step(40);
+  assert.deepEqual(openAgain.result().gains, openRef.result().gains);
   // only models of this module are models
   const fake = { classes: 2, maxIn: 2, stdErrBound: 0, weight: new Float64Array([0.5, 0.5]), pair: new Float64Array(12).fill(1 / 3) };
   assert.throws(() => createIndependentSolver({ ...spec, maxIn: 2 }, fake), (e) => codeOf(e) === 'PF_SPEC_INVALID');

@@ -94,6 +94,19 @@ test('the deal streams are pinned by digest: a change of the domain or of the dr
   }), '6d39e903e8e2cf12f005bcb3181382fc959c69220a96778d4473922eb253949d');
 });
 
+test('a range of the tiniest fractions is drawn in its proportions: the sum is scaled before it is cut', () => {
+  // AA weighs 1 unit of the smallest number, KK 2 units: AA has 6 combos and KK 6, so AA is drawn 1/3 of the time. An unscaled
+  // running sum of such numbers would round every draw to a whole unit and give AA only 5.5/18 of the draws
+  const f = new Float64Array(169);
+  f[HAND_CLASSES.indexOf('AA')] = Number.MIN_VALUE;
+  f[HAND_CLASSES.indexOf('KK')] = 2 * Number.MIN_VALUE;
+  const { classes } = dealHands({ players: 2, count: 30000, role: 'check-a', seed: 4, opener: 0, fractions: f });
+  let aces = 0;
+  for (let d = 0; d < 30000; d += 1) if (classes[d * 2] === HAND_CLASSES.indexOf('AA')) aces += 1;
+  const sigma = Math.sqrt((1 / 3) * (2 / 3) / 30000);
+  assert.ok(Math.abs(aces / 30000 - 1 / 3) < 5 * sigma, `AA drawn ${aces / 30000}`);
+});
+
 test('the diagnostic refuses opening fractions that are not numbers, before it converts them', () => {
   const spec = { players: 2, sb: 50, bb: 100, stacks: [1000, 1000], open: { seat: 0, chips: 250, openPct: 30 } };
   const act = new Array(169).fill(1);
