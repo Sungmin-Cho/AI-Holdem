@@ -104,6 +104,7 @@ export function ledgerSetup(spec) {
 export function ledgerLeaves(spec) {
   const g = ledgerSetup(spec);
   const { n } = g;
+  if (spec.open !== undefined) return { leaves: openLeaves(spec, g), setup: g };
   const leaves = [];
   const walk = (seat, folded, shover, actions, committed) => {
     if (seat === n) {
@@ -133,6 +134,54 @@ export function ledgerLeaves(spec) {
   return { leaves, setup: g };
 }
 
+/**
+ * The legal betting after an open, as an action list: seats before the opener fold, the opener opens to `chips`, the
+ * seats behind choose fold or all-in (the first all-in sets the amount), later seats choose fold or call, and the
+ * opener answers last. Written from the rules of the design, with bets added up in a ledger, not from bit masks.
+ */
+function openLeaves(spec, g) {
+  const { n, bb, posted, live } = g;
+  const o = spec.open.seat;
+  const chips = spec.open.chips;
+  const leaves = [];
+  const others = (folded, seat) => [...Array(n).keys()].filter((s) => s !== seat && !folded.includes(s));
+  const finish = (actions, folded, shover, bets) => {
+    leaves.push({
+      actions, folded, shover, bets, inSeats: [...Array(n).keys()].filter((s) => !folded.includes(s)),
+    });
+  };
+  const behind = (seat, folded, shover, actions, calls) => {
+    if (seat === n) { // the opener's second turn
+      if (shover === null) {
+        finish(actions, folded, shover, g.posted.map((p, s) => (s === o ? chips : folded.includes(s) ? p : Math.max(p, calls[s] ?? p))));
+        return;
+      }
+      const biggest = Math.max(...others(folded, o).map((s) => live[s]));
+      const req = Math.min(Math.max(live[shover], chips, bb), biggest);
+      const commit = Math.min(live[o], req);
+      const bets = (callAmount, openerFolded) => posted.map((p, s) => {
+        if (s === o) return openerFolded ? chips : callAmount;
+        if (folded.includes(s)) return p;
+        if (s === shover) return live[s];
+        return Math.max(p, calls[s] ?? p);
+      });
+      if (commit <= chips) { finish(actions, folded, shover, bets(chips, false)); return; }
+      finish([...actions, { seat: o, act: 'fold' }], [...folded, o], shover, bets(chips, true));
+      finish([...actions, { seat: o, act: 'in' }], folded, shover, bets(commit, false));
+      return;
+    }
+    if (seat === o || seat < o) { behind(seat + 1, folded, shover, actions, calls); return; } // the opener answers last; seats before it fold
+    const biggest = Math.max(0, ...others(folded, seat).map((s) => live[s]));
+    const bar = shover === null ? biggest : Math.min(Math.max(live[shover], chips, bb), biggest);
+    const commit = Math.min(live[seat], bar);
+    if (commit <= posted[seat]) { behind(seat + 1, folded, shover, actions, { ...calls, [seat]: posted[seat] }); return; }
+    behind(seat + 1, [...folded, seat], shover, [...actions, { seat, act: 'fold' }], { ...calls, [seat]: posted[seat] });
+    behind(seat + 1, folded, shover === null ? seat : shover, [...actions, { seat, act: 'in' }], { ...calls, [seat]: commit });
+  };
+  behind(0, [...Array(o).keys()], null, [], {});
+  return leaves;
+}
+
 /** Net chips x 2520 of every seat at a leaf, `ranks[seat]` lower = better, folded seats never win. */
 export function ledgerNetsScaled(setup, leaf, ranks) {
   const { n } = setup;
@@ -157,8 +206,45 @@ export function ledgerNetsScaled(setup, leaf, ranks) {
 export const leafBits = (leaf) => leaf.actions.reduce((bits, a) => (a.act === 'in' ? bits | (1 << a.seat) : bits), 0);
 
 /** Node key of the decision at `seat` on the way to a leaf: `${seat}:${earlier seats' decision bits}`. */
-export function leafNodeKey(leaf, seat) {
+export function leafNodeKey(leaf, seat, open) {
   let history = '';
-  for (let j = 0; j < seat; j += 1) history += leaf.actions.some((a) => a.seat === j && a.act === 'in') ? '1' : '0';
+  const length = open !== undefined && seat === open.seat ? leaf.bets.length : seat;
+  for (let j = 0; j < length; j += 1) {
+    history += open !== undefined && j === open.seat ? 'o' : leaf.actions.some((a) => a.seat === j && a.act === 'in') ? '1' : '0';
+  }
   return `${seat}:${history}`;
+}
+
+/** Seats whose decision bits come before `seat` is asked (the opener answers after everybody else). */
+export function beforeSeats(n, open, seat) {
+  if (open === undefined) return [...Array(seat).keys()];
+  if (seat === open.seat) return [...Array(n).keys()].filter((s) => s !== open.seat);
+  return [...Array(seat).keys()].filter((s) => s !== open.seat);
+}
+
+/**
+ * The ICM chip-equivalent utility of an end state as a payoff function `(bits, ranks) -> utility per seat`, built only
+ * from the ledger leaves and the exact rational ICM: nothing of the game or utility modules of the product.
+ */
+export function ledgerUtilityOf(spec, prizes) {
+  const { leaves, setup } = ledgerLeaves(spec);
+  const byBits = new Map(leaves.map((leaf) => [leafBits(leaf), leaf]));
+  return (bits, ranks) => {
+    const leaf = byBits.get(bits);
+    if (leaf === undefined) throw new Error(`no ledger leaf for bits ${bits}`);
+    const nets = ledgerNetsScaled(setup, leaf, ranks);
+    const end = spec.stacks.map((stack, seat) => stack * SCALE + nets[seat]);
+    return exactUtility(spec.stacks, end, prizes);
+  };
+}
+
+/** The chip payoff `(bits, ranks) => nets in chips` of a spec with an open, from the ledger leaves alone. */
+export function ledgerChipsOf(spec) {
+  const { leaves, setup } = ledgerLeaves(spec);
+  const byBits = new Map(leaves.map((leaf) => [leafBits(leaf), leaf]));
+  return (bits, ranks) => {
+    const leaf = byBits.get(bits);
+    if (leaf === undefined) throw new Error(`no ledger leaf for bits ${bits}`);
+    return ledgerNetsScaled(setup, leaf, ranks).map((net) => net / SCALE);
+  };
 }
