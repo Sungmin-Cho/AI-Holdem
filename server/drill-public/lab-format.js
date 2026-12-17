@@ -478,7 +478,10 @@ export function pfClaimView(result) {
 
 /** "UTG 푸시" or "BB 콜 · SB 올인에 대해". */
 export function pfNodeLabel(node) {
-  return node.kind === 'push' ? `${node.position} 푸시` : `${node.position} 콜 · ${node.facing.join('·')} 올인에 대해`;
+  if (node.kind === 'push') return `${node.position} 푸시`;
+  // the first seat that went in shoved; the seats after it called (a call can be for less than the shove)
+  const [shover, ...callers] = node.facing;
+  return `${node.position} 콜 · ${[`${shover} 올인`, ...callers.map((position) => `${position} 콜`)].join('·')}에 대해`;
 }
 
 /** The progress line of a running solve. */
@@ -543,3 +546,6 @@ export function icmBubbleRows(answer) {
     }),
   }));
 }
+
+/** The payout structure of a calculator answer, as it was computed. */
+export const icmPayoutLabel = (payouts) => (payouts.presetId === 'custom' ? payouts.shares.join('/') : `${payouts.presetId} (${payouts.shares.join('/')})`);

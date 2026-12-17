@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PF_HONESTY_KO, PF_QUEUE_NOTE_KO, PF_REAL_DECK_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfModelName, pfNodeLabel,
-  pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel,
+  pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
 } from '../server/drill-public/lab-format.js';
 
 const SHA = '0123abcd'.repeat(8);
@@ -55,7 +55,9 @@ test('positions and node labels', () => {
   assert.equal(pfPositions(9).length, 9);
   assert.deepEqual(pfPositions(1), []);
   assert.equal(pfNodeLabel({ kind: 'push', position: 'BTN', facing: [] }), 'BTN 푸시');
-  assert.equal(pfNodeLabel({ kind: 'call', position: 'BB', facing: ['UTG', 'SB'] }), 'BB 콜 · UTG·SB 올인에 대해');
+  assert.equal(pfNodeLabel({ kind: 'call', position: 'BB', facing: ['SB'] }), 'BB 콜 · SB 올인에 대해');
+  // the first seat in shoved; the next ones called (for less, if they were short): it is not "two all-ins"
+  assert.equal(pfNodeLabel({ kind: 'call', position: 'BB', facing: ['BTN', 'SB'] }), 'BB 콜 · BTN 올인·SB 콜에 대해');
 });
 
 test('the progress line of a running, stopped, converged and not converged solve', () => {
@@ -155,4 +157,9 @@ test('a bubble cell carries its break-even win rate as text of its own, not only
   assert.equal(cell.detail, '필요 60.0% · +10.0%p');
   assert.match(cell.note, /리스크 프리미엄 10\.0%p/);
   assert.equal(icmBubbleRows(answer)[1].cells[0].detail, '');
+});
+
+test('a calculator answer names the payout structure it was computed with', () => {
+  assert.equal(icmPayoutLabel({ presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] }), 'sng-50-30-20 (5000/3000/2000)');
+  assert.equal(icmPayoutLabel({ presetId: 'custom', shares: [6500, 3500] }), '6500/3500');
 });

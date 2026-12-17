@@ -286,7 +286,7 @@ test('a lost connection stops the poll until the user looks again; a solve the s
   assert.equal(h.state.pf.stalled, false);
   await h.tick();
   assert.equal(h.state.pf.solve, null);
-  assert.equal(h.state.pf.error, 'LAB_NOT_FOUND');
+  assert.equal(h.state.pf.solveError, 'LAB_NOT_FOUND');
 });
 
 test('nothing is asked while the page is covered, locked or out of the tab', async () => {
@@ -556,4 +556,74 @@ test('a node read that failed after it was superseded leaves no error beside the
   await slow; await fast; await h.controller.settled();
   assert.equal(h.state.pf.grid.key, '0:');
   assert.equal(h.state.pf.error, null);
+});
+
+test('a calculation submitted while a background look at the solve is held is sent, and answered, when that look finds the solve gone', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : hold.promise.then(() => ({ ok: false, code: 'LAB_NOT_FOUND' }))),
+    '/api/lab/icm': ICM,
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();
+  await later(() => h.requests.some((r) => r.path.startsWith('/api/lab/pushfold-solve?')));
+  const away = h.controller.setMode('icm');
+  const calc = h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  hold.resolve();
+  await poll; await away; await calc; await h.controller.settled();
+  assert.equal(h.posts('/api/lab/icm').length, 1, 'the calculation was sent');
+  assert.ok(h.state.pf.icm);
+  assert.equal(h.state.pf.busy, false, 'and the button is free again');
+});
+
+test('a background failure of the look at the solve is the push/fold tab\'s notice, not the calculator\'s', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : hold.promise.then(() => ({ ok: false, code: 'LAB_BUSY' }))),
+    '/api/lab/icm': ICM,
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();
+  await later(() => h.requests.some((r) => r.path.startsWith('/api/lab/pushfold-solve?')));
+  const away = h.controller.setMode('icm');
+  const calc = h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  hold.resolve();
+  await poll; await away; await calc; await h.controller.settled();
+  assert.ok(h.state.pf.icm);
+  assert.equal(h.state.pf.error, null);
+  assert.equal(h.state.pf.solveError, 'LAB_BUSY');
+});
+
+test('an answer is for the question its button was drawn for: a button left over from another question grades nothing', async () => {
+  const h = harness({ random: () => 0, script: solveScript() });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  h.controller.pfAsk();
+  const old = h.state.pf.question;
+  h.state.pf.question = { ...old, cls: '72o', p: 0 };         // the question moved on; the old button is still on a screen that did not repaint
+  h.controller.pfAnswer('fold', old);
+  assert.equal(h.state.pf.graded, null);
+  h.controller.pfAnswer('fold', h.state.pf.question);
+  assert.equal(h.state.pf.graded.verdict, 'correct');
+});
+
+test('a three-seat table that is gone when the solve starts is taken as missing, so the page can say how to build it', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': { ok: false, code: 'PFLAB_TABLE_MISSING' } } });
+  h.state.presets = { pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] } } };
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart({ ...form, seats: 3, stacksBb: [10, 10, 10] });
+  await h.controller.settled();
+  assert.equal(h.state.presets.pushFold.tables.triple, 'missing');
+  assert.equal(h.state.pf.error, 'PFLAB_TABLE_MISSING');
+  const g = harness({ script: { '/api/lab/pushfold-solve': { ok: false, code: 'PFLAB_TABLE_MISMATCH' } } });
+  g.state.presets = { pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] } } };
+  await g.controller.setMode('pushfold');
+  await g.controller.pfStart({ ...form, seats: 3, stacksBb: [10, 10, 10] });
+  await g.controller.settled();
+  assert.equal(g.state.presets.pushFold.tables.triple, 'mismatch');
 });

@@ -369,3 +369,21 @@ test('the bubble cell shows the risk premium as text as well', async (t) => {
   await until(() => page.view().includes('버블 팩터'), 'the tables');
   assert.match(page.view(), /필요 54\.5% · \+4\.5%p/);
 });
+
+test('the calculator names the payout structure of the answer on screen, and the page says how to build a table that went missing after the preset said present', async (t) => {
+  const presets = { ...PRESETS, pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['node tools/build-allin-tables.js --table 3 --part 1/8'] } } };
+  const page = await open(t, { presets, script: { '/api/lab/icm': ICM, '/api/lab/pushfold-solve': () => ({ ok: false, code: 'PFLAB_TABLE_MISSING' }) } });
+  page.$('tab-icm').click();
+  page.$('icm-form').dispatch('submit');
+  await until(() => page.view().includes('기대 상금 지분'), 'the share table');
+  page.$('icm-payouts').value = 'winner-take-all'; page.$('icm-payouts').dispatch('change');   // the form moves on, the answer does not
+  assert.match(page.view(), /상금 구조: sng-50-30-20 \(5000\/3000\/2000\)/);
+  page.$('tab-pushfold').click();
+  page.$('pf-seats').value = '3'; page.$('pf-seats').dispatch('change');
+  assert.doesNotMatch(page.view(), /build-allin-tables/);
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.view().includes('build-allin-tables.js --table 3 --part 1/8'), 'the build commands');
+  assert.equal(page.$('pf-submit').disabled, true);
+  page.$('pf-seats').value = '2'; page.$('pf-seats').dispatch('change');
+  assert.equal(page.$('pf-submit').disabled, false, 'heads-up stays selectable');
+});
