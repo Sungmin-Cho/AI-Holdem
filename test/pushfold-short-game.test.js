@@ -140,11 +140,7 @@ test('spec validation: two to nine seats, short stacks allowed, open and bad sha
   ]) {
     assert.throws(() => validateSpec(spec(bad)), (e) => codeOf(e) === 'PF_SPEC_INVALID', JSON.stringify(bad));
   }
-  assert.throws(
-    () => validateSpec(spec({ open: { seat: 0, chips: 250, openPct: 20 } })),
-    (e) => codeOf(e) === 'PF_UNSUPPORTED',
-    'a re-shove spec is not silently solved as push/fold',
-  );
+  assert.doesNotThrow(() => validateSpec(spec({ open: { seat: 0, chips: 250, openPct: 20 } })), 'a re-shove spec is a game of its own since B2b');
 });
 
 test('a game that breaks the invariants is not settled silently', () => {

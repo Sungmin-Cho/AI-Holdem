@@ -1,6 +1,17 @@
 // Synthetic showdown sources and an independent best-response oracle for the push/fold solver tests (#413 PR-B1).
 import { WEAK_ORDERINGS } from '../../training/pushfold/allin-format.js';
 import { buildGame, settle } from '../../training/pushfold/pf-game.js';
+import { beforeSeats, ledgerLeaves, leafBits } from './pushfold-ledger.mjs';
+
+// Who is in at each end state, from the independent ledger (an opener or a forced all-in is in without a bit).
+const ledgerIns = new WeakMap();
+function insOf(game, bits) {
+  if (!ledgerIns.has(game)) ledgerIns.set(game, new Map(ledgerLeaves(game).leaves.map((leaf) => [leafBits(leaf), leaf.inSeats.length])));
+  return ledgerIns.get(game).get(bits);
+}
+
+/** The bits of the seats that act before `seat` (the opener answers last), from the spec's open and nothing else. */
+export const beforeMask = (n, open, seat) => beforeSeats(n, open, seat).reduce((m, s) => m | (1 << s), 0);
 
 export const PAIR_RANKS = [[0, 1], [0, 0], [1, 0]];
 
@@ -58,8 +69,9 @@ export function prng(seed) {
  * except that the seats in `override` play the pure strategy given there. Plain enumeration of cells and
  * action profiles: no counterfactual values, no regret, nothing shared with the solver but `settle`.
  */
-export function expectedNet(game, source, acts, seat, override = {}) {
+export function expectedNet(game, source, acts, seat, override = {}, payoff = null) {
   const n = game.players;
+  const pay = payoff ?? ((b, r) => settle(game, b, r));
   const K = source.classes;
   const nodeOf = (s, prefix) => game.nodes.find((x) => x.seat === s && x.prefix === prefix);
   const probIn = (node, cls) => (override[node.key] !== undefined ? override[node.key][cls] : acts[node.key][cls]);
@@ -78,7 +90,7 @@ export function expectedNet(game, source, acts, seat, override = {}) {
     for (let bits = 0; bits < 2 ** n; bits += 1) {
       let p = 1;
       for (let s = 0; s < n; s += 1) {
-        const prefix = bits & ((1 << s) - 1);
+        const prefix = bits & beforeMask(n, game.open, s);
         const node = nodeOf(s, prefix);
         const bit = (bits >> s) & 1;
         if (node === undefined) { if (bit === 1) p = 0; continue; }
@@ -87,9 +99,8 @@ export function expectedNet(game, source, acts, seat, override = {}) {
       }
       if (p === 0) continue;
       let value = 0;
-      const ins = [...Array(n).keys()].filter((s) => (bits >> s) & 1);
-      if (ins.length >= 2) dist.forEach((prob, o) => { if (prob > 0) value += prob * settle(game, bits, source.rankVectors[o])[seat]; });
-      else value = settle(game, bits, new Array(n).fill(0))[seat];
+      if (insOf(game, bits) >= 2) dist.forEach((prob, o) => { if (prob > 0) value += prob * pay(bits, source.rankVectors[o])[seat]; });
+      else value = pay(bits, new Array(n).fill(0))[seat];
       total += w * p * value;
     }
   };
@@ -98,19 +109,19 @@ export function expectedNet(game, source, acts, seat, override = {}) {
 }
 
 /** Best-response gain of every seat in BB per hand by trying every pure strategy of that seat. */
-export function bruteForceGains(spec, source, acts) {
+export function bruteForceGains(spec, source, acts, payoff = null) {
   const game = buildGame(spec);
   const K = source.classes;
   const gains = [];
   for (let seat = 0; seat < game.players; seat += 1) {
     const mine = game.nodes.filter((x) => x.seat === seat);
     const bitsCount = mine.length * K;
-    const base = expectedNet(game, source, acts, seat);
+    const base = expectedNet(game, source, acts, seat, {}, payoff);
     let best = -Infinity;
     for (let mask = 0; mask < 2 ** bitsCount; mask += 1) {
       const override = {};
       mine.forEach((node, k) => { override[node.key] = Array.from({ length: K }, (_, c) => (mask >> (k * K + c)) & 1); });
-      best = Math.max(best, expectedNet(game, source, acts, seat, override).total);
+      best = Math.max(best, expectedNet(game, source, acts, seat, override, payoff).total);
     }
     gains.push((best - base.total) / base.weights / spec.bb);
   }
@@ -188,8 +199,9 @@ export function bruteReach(spec, source, acts) {
       if (w === 0) return;
       den[cell[node.seat]] += w;
       let p = w;
-      for (let j = 0; j < node.seat; j += 1) {
-        const earlier = game.nodes.find((x) => x.seat === j && x.prefix === (node.prefix & ((1 << j) - 1)));
+      for (const j of beforeSeats(n, game.open, node.seat)) {
+        const earlier = game.nodes.find((x) => x.seat === j && x.prefix === (node.prefix & beforeMask(n, game.open, j)));
+        if (earlier === undefined) continue; // a seat with no decision here is not a factor
         const q = acts[earlier.key][cell[j]];
         p *= (node.prefix >> j) & 1 ? q : 1 - q;
       }

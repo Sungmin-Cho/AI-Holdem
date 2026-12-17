@@ -288,8 +288,8 @@ test('unsupported inputs are refused, never solved as something else', () => {
   assert.throws(() => createSolver(four, fakeSource), (e) => codeOf(e) === 'PF_UNSUPPORTED');
   assert.throws(() => analyzeProfile(four, fakeSource, {}), (e) => codeOf(e) === 'PF_UNSUPPORTED');
   assert.throws(
-    () => createSolver({ ...specOf(), open: { seat: 0, chips: 250, openPct: 20 } }, toySource(2, 3)),
-    (e) => codeOf(e) === 'PF_UNSUPPORTED',
+    () => createSolver({ ...specOf({ stacks: [1000, 1000] }), open: { seat: 0, chips: 250, openPct: 20 } }, toySource(2, 3)),
+    (e) => codeOf(e) === 'PF_SPEC_INVALID', // a re-shove needs options.opening (B2b)
   );
   const bad = (utility) => assert.throws(
     () => createSolver({ ...specOf({ stacks: [500, 500] }), utility }, toySource(2, 3)),
