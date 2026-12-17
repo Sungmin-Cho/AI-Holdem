@@ -277,6 +277,11 @@ async function apply(op) {
   } else {
     throw new Error(`relay recording: unknown op ${op.type}`);
   }
+  // #397 b9: all the relay wrote to the host's stream for the op is there before it is recorded. The op's answer comes
+  // on another connection, so a record the relay wrote before it (one it writes as it refuses an action, say) can
+  // reach the stream's reader after it, and would otherwise be left out of this op's records and the next one's: the
+  // stream's own heartbeat, run now, writes after all of them on the same connection (endOfAttach).
+  await endOfAttach(live.stream);
   output.answer = answer;
   output.records = live.stream.records.slice(op.type === 'restart' ? 0 : from);
   if (op.type === 'restart') live.stream.records.length = 0;
