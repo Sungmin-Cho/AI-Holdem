@@ -19,19 +19,31 @@ const invalid = (over, what) => assert.throws(
   what,
 );
 
-test('a spec is accepted only when every seat has live chips above the big blind', () => {
+test('a three-way tie of 1000 chip stacks with a 100 chip ante pays exact thirds', () => {
+  const game = buildGame({
+    players: 3, sb: 50, bb: 100, ante: 100, stacks: [1000, 1000, 1000],
+  });
+  const nets = settle(game, 0b111, [0, 0, 0]);
+  assert.equal(nets[0], 200 / 6);
+  assert.equal(nets[1], 200 / 6);
+  assert.equal(nets[2], -400 / 6);
+});
+
+test('spec validation: whole chips, sane blinds and caps (B2a lifted the live-stack and seat-count limits)', () => {
   assert.doesNotThrow(() => validateSpec(spec()));
   assert.doesNotThrow(() => validateSpec(spec({ ante: 0 })), 'ante 0 is a valid spec');
   assert.doesNotThrow(() => validateSpec(spec({ players: 3, stacks: [1000, 1000, 1000], ante: 100 })));
-  invalid({ stacks: [75, 1000] }, 'a short small blind has no decision to make');
-  invalid({ stacks: [1000, 100] }, 'a big blind stack equal to the blind');
-  invalid({ stacks: [1000, 200], ante: 100 }, 'the ante is not live: 200 − 100 is not above the blind');
+  assert.doesNotThrow(() => validateSpec(spec({ stacks: [75, 1000] })), 'a short small blind is allowed since B2a');
+  assert.doesNotThrow(() => validateSpec(spec({ stacks: [1000, 100] })), 'a big blind stack equal to the blind is a forced all-in');
+  assert.doesNotThrow(() => validateSpec(spec({ stacks: [1000, 200], ante: 100 })), 'the ante leaves 100 live: a forced all-in');
+  invalid({ stacks: [0, 1000] }, 'a seat without chips');
   invalid({ stacks: [1000, 1000.5] }, 'fractional chips');
   invalid({ stacks: [1000] }, 'wrong stack count');
   invalid({ stacks: [1000, 1000, 1000] }, 'a third stack for two players'); // not silently ignored
   assert.equal(validateSpec(spec({ sb: 5e8, bb: 1e9, stacks: [2 ** 39, 2 ** 39] })).stacks.length, 2, 'a stack sum of exactly 2^40 is allowed');
   invalid({ sb: 5e8, bb: 1e9, stacks: [2 ** 39 + 1, 2 ** 39] }, 'one chip above the 2^40 cap');
-  invalid({ players: 4, stacks: [1000, 1000, 1000, 1000] }, 'four players are a later change');
+  assert.doesNotThrow(() => validateSpec(spec({ players: 4, stacks: [1000, 1000, 1000, 1000] })), 'the game is defined up to nine seats');
+  invalid({ players: 10, stacks: new Array(10).fill(1000) }, 'ten players');
   invalid({ players: 1, stacks: [1000] }, 'one player');
   invalid({ sb: 100 }, 'sb must be below bb');
   invalid({ sb: 0 }, 'sb must be positive');
