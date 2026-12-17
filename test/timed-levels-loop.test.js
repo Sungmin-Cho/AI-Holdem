@@ -154,7 +154,8 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
   let posting = false;
   let stopping = false;
   let stoppedOn = null;
-  let heldTicks = 0; // ticks that ran to their end with `control.holdUser` on and sent nothing
+  let heldOn = null; // the open user decision a tick last saw with `control.holdUser` on, and left unanswered
+  const attempted = new Set(); // decisions a POST was started for, whatever its outcome
   const timer = setInterval(async () => {
     if (posting || stopping) return;
     posting = true;
@@ -164,11 +165,12 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
       if (snap.view?.handNo >= stopAtHand && openUserTurn(snap)) { stopping = true; stoppedOn = snap; await loop.requestStop(); return; }
       const legal = snap.view?.legal;
       if (openUserTurn(snap) && loop.playState !== 'paused' && !control.holdUser) {
+        attempted.add(legal.decisionId);
         const lock = readJson(root, 'lock.json');
         const response = await fetch(`http://127.0.0.1:${lock.port}/api/action`, {method: 'POST', headers: {'content-type': 'application/json'},
           body: JSON.stringify({token: lock.sessionToken, decisionId: legal.decisionId, requestId: randomUUID(), action: legal.canCheck ? 'check' : 'fold'})});
         if (response.ok) sent.add(legal.decisionId);
-      } else if (control.holdUser) heldTicks++;
+      } else if (openUserTurn(snap) && control.holdUser) heldOn = legal.decisionId;
     } catch { /* the relay may be between states */ } finally { posting = false; }
   }, 20);
   const clear = () => clearInterval(timer);
@@ -185,42 +187,45 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
     await loop.requestStop().catch(() => {});
     throw new Error(`the loop reached no open user turn to stop at within ${waitMs}ms`);
   };
-  // What `holdUserTurn` waits on: no answer in flight, and which decisions the driver answered.
-  return {clear, stop, stoppedOn: () => stoppedOn, heldTicks: () => heldTicks, answering: () => posting,
-    answered: (decisionId) => sent.has(decisionId)};
+  // What `holdUserTurn` waits on: no answer in flight, which decisions a POST was started for (one
+  // whose reply was lost may still have been delivered), and the decision a tick saw held.
+  return {clear, stop, stoppedOn: () => stoppedOn, answering: () => posting, heldOn: () => heldOn,
+    forgetHeld: () => { heldOn = null; }, attempted: (decisionId) => attempted.has(decisionId)};
 }
 
-// Turns `holdUser` on and waits until the user's turn is really held: the driver has no answer in
-// flight (an answer still on its way publishes after the hold, and the snapshot still shows the turn
-// it answers), the snapshot's open user decision is one the driver has not answered, and a driver
-// tick that began after the hold saw it and sent nothing. Fails with what did not match.
-// With today's driver (a tick sets `posting` before any await) the in-flight check and the tick check
-// each cover an answer on its way; both stay so that an await added before the driver's fetch cannot
-// reopen the window. A coach or training task still running for the hand before can publish while
-// the turn is held (#436 logged a coach envelope publish), so none may be pending. The wait ends
-// when the turn is held; at `waitMs` it fails with the state it saw, it never passes quietly.
-async function holdUserTurn(f, {minHand = 1, waitMs = 10_000} = {}) {
+// Waits for `minHand`, turns `holdUser` on, then waits until the user's turn is really held: the driver
+// has no answer in flight (an answer still on its way publishes after the hold, and the snapshot still
+// shows the turn it answers), the snapshot's open user decision is one the driver never started a POST
+// for (a POST whose reply was lost may still have been delivered), a driver tick after the hold saw that
+// very decision and left it unanswered, and no coach or training task is still running for the hand
+// before (it publishes on its own time: #436 logged a coach envelope publish). With today's driver (a
+// tick sets `posting` before any await) the in-flight check and the tick check each cover an answer on
+// its way; both stay so that an await added before the driver's fetch cannot reopen the window. The wait
+// ends when the turn is held; at `waitMs` it fails with the state it saw, it never passes quietly.
+async function holdUserTurn(f, {minHand = 1, waitMs = 45_000} = {}) {
   const {driver, control, root} = f;
+  const handNo = () => peekJson(root, 'state.json')?.handNo ?? 0;
+  const deadline = Date.now() + waitMs;
+  // The driver keeps playing until the hand the test needs: holding earlier would stop the game short of it.
+  while (handNo() < minHand && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(handNo() >= minHand, `hand ${minHand} did not start within ${waitMs}ms: hand ${handNo()}`);
+  driver.forgetHeld();
   control.holdUser = true;
-  const base = driver.heldTicks();
   const state = () => {
     const snap = peekJson(root, 'ui-snapshot.json');
     const decisionId = snap?.view?.legal?.decisionId ?? null;
     return {
-      handNo: peekJson(root, 'state.json')?.handNo ?? 0,
+      handNo: handNo(),
       answering: driver.answering(),
       openUser: snap?.view?.toAct === 'user' && decisionId !== null,
       decisionId,
-      answeredOpen: decisionId !== null && driver.answered(decisionId),
-      heldTicks: driver.heldTicks() - base,
-      // The previous hand's coach and training work publishes on its own time, held turn or not.
+      attempted: decisionId !== null && driver.attempted(decisionId),
+      seenHeld: decisionId !== null && driver.heldOn() === decisionId,
       background: f.loop.pauseProgress.coach + f.loop.pauseProgress.training + f.loop.pauseProgress.other,
       publishes: f.publishes.length,
     };
   };
-  const held = (s) => s.handNo >= minHand && !s.answering && s.openUser && !s.answeredOpen && s.heldTicks >= 1
-    && s.background === 0;
-  const deadline = Date.now() + waitMs;
+  const held = (s) => !s.answering && s.openUser && !s.attempted && s.seenHeld && s.background === 0;
   let s = state();
   while (!held(s) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -466,8 +471,7 @@ test('paused time does not count toward the level and the clock resumes after th
   const f = await timedFixture(t, {managed: true, stepMs: 1000, stopAtHand: 99});
   const running = f.loop.run();
   running.catch(() => {});
-  // Wait for hand 2, then pause and spend ten minutes parked.
-  for (let i = 0; i < 400 && !(peekJson(f.root, 'state.json')?.handNo >= 2); i++) await new Promise((r) => setTimeout(r, 25));
+  // Hold the user's turn in hand 2, then pause and spend ten minutes parked.
   // While the clock runs, checkpoints follow it without any publish: hold the
   // user's turn so the loop only waits, then move the clock.
   await holdUserTurn(f, {minHand: 2});
