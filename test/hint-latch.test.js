@@ -95,6 +95,18 @@ async function hostEvents(t, f) {
   };
 }
 
+// #465: the first initialization of a verifier context is one read under the product's 1-second bound; on a loaded host it can
+// miss it and answer `{ ready: false }` (the product's contract). A test that needs the initialized context initializes again on
+// a cleared one, a bounded number of times, and gets the last answer — an initialization that never succeeds still fails.
+async function initializeReady(args) {
+  let answer = await verifyHintPublication(args);
+  for (let retry = 0; retry < 3 && answer.ready !== true; retry += 1) {
+    for (const key of Object.keys(args.context)) delete args.context[key];
+    answer = await verifyHintPublication(args);
+  }
+  return answer;
+}
+
 const ready = async (f) => (await f.request('health')).body.capabilities?.preActionHintsReady;
 
 test('#347 C: the hint retry policy is three retries at least five seconds apart', () => {
@@ -194,7 +206,7 @@ test('#347 C: transient failures of an initialization are retried; the retry pro
       let clock = 0;
       const f = await hintFixture(tt);
       const prepared = await f.prepareSupported();
-      assert.equal(prepared.hint?.status, 'supported');
+      assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
       const context = {};
       const failure = hold(tt);
       assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: false });
@@ -214,9 +226,9 @@ test('#347 C: a changed source stays off: no later publication initializes again
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   assert.deepEqual(await publish(), { hint: prepared.hint, disposition: null });
   replaceDescriptor(f.dir);
@@ -234,7 +246,7 @@ test('#347 C: a retry never adopts a source other than the one the relay first r
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try reads the descriptor whole (two stats: before and after reading it), then misses
   // the deadline on its second read of it.
@@ -273,9 +285,9 @@ test('#347 C: a descriptor replaced during a proof read turns hints off; a repla
       let clock = 0;
       const f = await hintFixture(tt);
       const prepared = await f.prepareSupported();
-      assert.equal(prepared.hint?.status, 'supported');
+      assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
       const context = {};
-      assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+      assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
       const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
       const swap = swapAfterStat(tt, name);
       assert.deepEqual(await publish(), { hint: null, disposition: 'unverifiable' });
@@ -292,7 +304,7 @@ test('#347 C: retries stop at their limit, never come sooner than the interval, 
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const stuck = holdHintStat(t, 'state.json', { count: Infinity, never: true });
   const context = {};
   assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: false });
@@ -322,9 +334,9 @@ test('#347 C: descriptor evidence is not hidden behind a transient failure of th
       let clock = 0;
       const f = await hintFixture(tt);
       const prepared = await f.prepareSupported();
-      assert.equal(prepared.hint?.status, 'supported');
+      assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
       const context = {};
-      assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+      assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
       const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
       // Another file at the descriptor's path; the pinned one is kept aside to be put back.
       const file = path.join(f.dir, 'reference-source.json');
@@ -356,9 +368,9 @@ test('#347 C: descriptor evidence is not hidden behind a transient failure of th
 test('#347 C: a proof that another one disabled while it waited never returns its hint', async (t) => {
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true }), { ready: true });
   const verify = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view });
   // The first proof is held at its last state read: the third stat of state.json (the probe's read
   // stats it before and after reading).
@@ -436,7 +448,7 @@ test('#347 C: a slow retry and its proof still finish inside the publisher\'s bu
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   const failFirst = holdHintStat(t, 'state.json');
   assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: false });
@@ -468,7 +480,7 @@ test('#347 C: a retry that resolves the session path to another directory stays 
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const links = fs.mkdtempSync(path.join(path.dirname(f.dir), 'hint-links-'));
   t.after(() => fs.rmSync(links, { recursive: true, force: true }));
   const copy = path.join(links, 'copy');
@@ -518,7 +530,7 @@ test('#347 C: a replacement detected during initialization stays off after the o
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   await abaDescriptorAtCapture(path.join(f.dir, 'reference-source.json'), async () => {
     assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: false });
@@ -535,9 +547,9 @@ test('#347 C: a replacement a proof read detects stays detected when the read ou
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // The descriptor read finds another file after reading it (its second stat answers with
   // state.json's identity), and its close then takes longer than the read's whole bound.
@@ -571,9 +583,9 @@ test('#347 C: a descriptor path that turned into a symlink while it was read sta
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   const file = path.join(f.dir, 'reference-source.json'), held = `${file}.held`;
   const lstat = fs.promises.lstat;
@@ -605,7 +617,7 @@ test('#347 C: a training detail file missing for a while is retried; a detail of
       let clock = 0;
       const f = await hintFixture(tt);
       const prepared = await f.prepareSupported();
-      assert.equal(prepared.hint?.status, 'supported');
+      assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
       // An authority entry of this session's source that names a detail record.
       const training = path.join(f.dir, 'training'), ref = 'a'.repeat(64);
       fs.mkdirSync(path.join(training, 'details'), { recursive: true });
@@ -646,9 +658,9 @@ test('#347 C: a whole read of another descriptor counts even when its close outl
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // Another file at the path, consistent for the whole read; the pinned one kept aside.
   const file = path.join(f.dir, 'reference-source.json');
@@ -669,7 +681,7 @@ test('#347 C: the first whole descriptor read pins the source even when its clos
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   const slow = descriptorCloses(t, { delay: HOLD_MS });
   assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: false });
@@ -688,9 +700,9 @@ test('#347 C: a replacement a read sees only after its deadline still turns hint
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // The descriptor read's stat after reading answers late, with another file's identity.
   const lstat = fs.promises.lstat;
@@ -715,9 +727,9 @@ test('#347 C: a replacement detected before a failing close is not lost to the c
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   const failing = descriptorCloses(t, { reject: true });
   const lstat = fs.promises.lstat;
@@ -754,9 +766,9 @@ test('#347 C: a descriptor that vanishes during a proof read is a change; one mi
       let clock = 0;
       const f = await hintFixture(tt);
       const prepared = await f.prepareSupported();
-      assert.equal(prepared.hint?.status, 'supported');
+      assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
       const context = {};
-      assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+      assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
       const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
       const mock = vanishAt(tt, f, nth, after);
       assert.deepEqual(await publish(), { hint: null, disposition: 'unverifiable' });
@@ -771,7 +783,7 @@ test('#347 C: a descriptor that vanishes during a proof read is a change; one mi
     let clock = 0;
     const f = await hintFixture(tt);
     const prepared = await f.prepareSupported();
-    assert.equal(prepared.hint?.status, 'supported');
+    assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
     const context = {};
     fs.renameSync(file(f), `${file(f)}.away`);
     assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: false });
@@ -785,7 +797,7 @@ test('#347 C: a descriptor that vanishes during a proof read is a change; one mi
 test('#347 C: a malformed hint is still refused with 400 by a relay whose hints are off or not ready', async (t) => {
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const malformed = { ...prepared.hint, actions: 'not a list' };
   // Not ready: the first initialization missed its deadline.
   assert.equal(await ready(f), true);
@@ -811,7 +823,7 @@ test('#347 C: the first descriptor content the relay reads binds later tries eve
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try's descriptor read gets its bytes only after its deadline (the read itself is slow).
   const open = fs.promises.open;
@@ -856,9 +868,9 @@ test('#347 C: an identity seen of another descriptor counts even when the read t
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   const file = path.join(f.dir, 'reference-source.json');
   fs.renameSync(file, `${file}.old`);
@@ -883,7 +895,7 @@ test('#347 C: a late anomaly that lands while a retry runs keeps that retry from
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try's first stat of the descriptor answers after its deadline, and what it answers is
   // not a regular file (the session directory's own stat). The retry's second capture is held until
@@ -918,7 +930,7 @@ test('#347 C: a late anomaly that lands while a retry runs keeps that retry from
 test('#347 C: a forged hint keeps its verdict: unverifiable before the relay is ready, mismatch after a late turn-off', async (t) => {
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   // Well-formed (it passes the hint contract) but not the exposure the engine recorded.
   const forged = { ...prepared.hint, exposureId: `${prepared.hint.exposureId[0] === 'f' ? 'e' : 'f'}${prepared.hint.exposureId.slice(1)}` };
   // Not ready: the existing contract — the hint is dropped, the publication stands.
@@ -933,7 +945,7 @@ test('#347 C: a forged hint keeps its verdict: unverifiable before the relay is 
   // Ready, and another read's late anomaly turns hints off while this proof waits for its reads:
   // the forgery is still judged a mismatch.
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true }), { ready: true });
   const lstat = fs.promises.lstat;
   let seen = 0, lateAnswer, stateSeen = 0;
   const answered = new Promise((resolve) => { lateAnswer = resolve; });
@@ -959,7 +971,7 @@ test('#347 C: the identity pin alone: an identity seen by a read that never got 
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try's descriptor read sees the file (its first stat) and then cannot open it.
   const open = fs.promises.open;
@@ -984,7 +996,7 @@ test('#347 C: the content pin alone: another valid descriptor written into the s
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try reads the descriptor whole, then misses the deadline on its second read of it.
   const hold = holdHintStat(t, 'reference-source.json', { skip: 2 });
@@ -1008,9 +1020,9 @@ test('#347 C: the content pin alone: another valid descriptor written into the s
 test('#347 C: every proof sharing a read that saw another descriptor gets no hint', async (t) => {
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true }), { ready: true });
   replaceDescriptor(f.dir);
   const reads = holdHintStat(t, 'reference-source.json', { count: 0 });
   const verify = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view });
@@ -1024,9 +1036,9 @@ test('#347 C: content changed in place and put back stays off', async (t) => {
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   const file = path.join(f.dir, 'reference-source.json');
   const original = fs.readFileSync(file);
@@ -1042,7 +1054,7 @@ test('#347 C: a first descriptor stat that answers ENOENT only after a retry pin
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try's first descriptor stat is held past its deadline and answered later, by hand.
   const lstat = fs.promises.lstat;
@@ -1070,9 +1082,9 @@ test('#347 C: a descriptor read shorter than its stat is a change even when the 
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // The handle reads one byte less than the file's size (it was truncated meanwhile), and the stat
   // after reading then fails for a passing reason.
@@ -1109,7 +1121,7 @@ test('#347 C: the retry interval counts from the end of the previous try', async
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
   // The first try fails on its state read, which takes a whole interval on the injected clock.
   const lstat = fs.promises.lstat;
@@ -1139,9 +1151,9 @@ test('#347 C: a descriptor whose size changes between its first stat and the ope
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // The first stat sees the file truncated; its bytes are back (same file) before the open.
   const file = path.join(f.dir, 'reference-source.json');
@@ -1165,9 +1177,9 @@ test('#347 C: other content read whole is a change even when the stat after read
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // Same file, same length, one byte different; the stat after reading it fails for a passing reason.
   const file = path.join(f.dir, 'reference-source.json');
@@ -1195,9 +1207,9 @@ test('#347 C: a size seen at the first stat counts even when the open then fails
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const context = {};
-  assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+  assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
   const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
   // The same file shortened by a byte; the read sees that at its first stat and then cannot open it.
   const file = path.join(f.dir, 'reference-source.json');
@@ -1222,7 +1234,7 @@ test('#347 C: a descriptor with a second name is refused, and stays refused once
   let clock = 0;
   const f = await hintFixture(t);
   const prepared = await f.prepareSupported();
-  assert.equal(prepared.hint?.status, 'supported');
+  assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
   const file = path.join(f.dir, 'reference-source.json'), second = path.join(f.dir, 'reference-source.second');
   fs.linkSync(file, second);
   const context = {};
@@ -1243,9 +1255,9 @@ test('#347 C: a second name the descriptor gets during a read counts at whicheve
       let clock = 0;
       const f = await hintFixture(tt);
       const prepared = await f.prepareSupported();
-      assert.equal(prepared.hint?.status, 'supported');
+      assert.equal(prepared.hint?.status, 'supported', JSON.stringify({ code: prepared.hint?.code ?? null, logged: f.logged }));
       const context = {};
-      assert.deepEqual(await verifyHintPublication({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
+      assert.deepEqual(await initializeReady({ sessionDir: f.dir, token: f.token, context, initialize: true, now: () => clock }), { ready: true });
       const publish = () => verifyHintPublication({ sessionDir: f.dir, token: f.token, context, hint: prepared.hint, view: prepared.view, retry: true });
       const file = path.join(f.dir, 'reference-source.json'), second = path.join(f.dir, 'reference-source.second');
       const lstat = fs.promises.lstat;

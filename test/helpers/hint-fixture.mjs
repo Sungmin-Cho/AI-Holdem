@@ -39,12 +39,13 @@ export async function hintFixture(t,{hints='on',dealBias,serverOptions={}}={}) {
     state:()=>JSON.parse(fs.readFileSync(path.join(dir,'state.json'))),
     restart,
     // #465: the relay's hint reads are bounded to 1 s each (tools/hint-proof.js); on a loaded host its first
-    // initialization can miss that bound and the prepared hint is then `unavailable` — the product's contract, but
-    // not the premise of a test that needs a supported hint. This prepares again on a fresh relay, a bounded number of
-    // times, and returns the last answer (so a hint that never supports still fails the test's own assertion).
+    // initialization can miss that bound and the relay then reports its hints unready: the prepared hint is
+    // `unavailable` with HINT_RELAY_UNAVAILABLE — the product's contract, but not the premise of a test that needs a
+    // supported hint. Only that answer is retried (on a fresh relay, a bounded number of times); any other answer, and
+    // the last one, is returned as it is, so a hint that never supports, or fails otherwise, still fails the test.
     prepareSupported:async()=>{
       let prepared=await control.prepare(cli('step'));
-      for(let retry=0;retry<PREPARE_RETRIES&&prepared.hint?.status!=='supported';retry+=1){
+      for(let retry=0;retry<PREPARE_RETRIES&&prepared.hint?.code==='HINT_RELAY_UNAVAILABLE';retry+=1){
         await restart();
         prepared=await control.prepare(cli('step'));
       }
