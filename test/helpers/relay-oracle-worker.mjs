@@ -82,6 +82,28 @@ if (inOracle) {
   };
   fs.closeSync = function (fd) { replaced.delete(fd); return closeSync.call(this, fd); };
 }
+// #397 b9: the loop's write of the control file failing inside the product's writer (tools/app-files.js
+// writePrivateJson), at the step `failing` names: 'write', the temporary file's contents (no room left on the
+// disk), or 'rename', the temporary file put in place of the control file.
+let failing = null;
+if (inOracle) {
+  const { writeFileSync, renameSync } = fs, failingFds = new Set();
+  const temporary = (file) => typeof file === 'string' && path.basename(file).startsWith(`.${CONTROL_FILE}.`) && file.endsWith('.tmp');
+  const opened = fs.openSync; // (the one above, which keeps its own work)
+  fs.openSync = function (file, ...rest) {
+    const fd = opened.call(this, file, ...rest);
+    if (failing === 'write' && temporary(file)) failingFds.add(fd);
+    return fd;
+  };
+  fs.writeFileSync = function (target, ...rest) {
+    if (typeof target === 'number' && failingFds.delete(target)) throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC', syscall: 'write' });
+    return writeFileSync.call(this, target, ...rest);
+  };
+  fs.renameSync = function (from, to, ...rest) {
+    if (failing === 'rename' && temporary(from) && path.basename(to) === CONTROL_FILE) throw Object.assign(new Error(`EIO: i/o error, rename '${from}' -> '${to}'`), { code: 'EIO', syscall: 'rename' });
+    return renameSync.call(this, from, to, ...rest);
+  };
+}
 // Wakes a recording waiting for a stream's records (waitFor) when one arrives.
 const wakers = new Set();
 const wake = () => { for (const waker of [...wakers]) waker(); };
@@ -251,7 +273,19 @@ async function apply(op) {
     writeJsonAtomic(path.join(live.dir, 'players.json'), op.players);
     writeJsonAtomic(path.join(live.dir, 'state.json'), op.state);
   } else if (op.type === 'gate') {
-    if (fault?.failGate) { delete fault.failGate; throw new Error('relay recording: the control file was not written'); }
+    if (fault?.failGate?.length) {
+      // #397 b9: the product's writer runs and fails, and what it left is read on this store, before the op fails
+      // and the store is let go (a failed op is no step of the history): the control file's bytes before and
+      // after the write, and the relay's status of the gate.
+      const file = path.join(live.dir, CONTROL_FILE), before = fs.readFileSync(file, 'utf8');
+      failing = fault.failGate.shift();
+      let code = null;
+      try { createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {}); } catch (error) { code = error?.code ?? String(error); } finally { failing = null; }
+      let after = null;
+      try { after = fs.readFileSync(file, 'utf8'); } catch (error) { after = error?.code ?? String(error); }
+      const status = await http(live.relay, 'action-status', { seat: HOST_ID });
+      throw new Error(`relay recording: the control file was not written; the store after it: ${JSON.stringify({ code, before, after, status: { status: status.status, text: status.text } })}`);
+    }
     // (The write that puts the new file in place of one being replaced, if one was: 'unreadable'.)
     replacing = false;
     output.control = createSessionControl(live.dir, epoch, { mustExist: true }).set(op.state, op.patch ?? {});

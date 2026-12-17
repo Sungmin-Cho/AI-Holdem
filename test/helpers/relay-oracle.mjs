@@ -27,8 +27,9 @@ const keyOf = (value) => JSON.stringify(value);
 // `fault`: what the recording's own tests make go wrong, once: `{ stall: 'start' }`, the worker never says it
 // is ready; `{ stall: 'call', after: n }`, it answers the first n calls (none by default), however long they
 // take, and none after; `{ loseFrame: n }`, the recording's stream loses the frame of revision n after the
-// relay committed it, and the wait for it runs out then; `{ failGate: true }`, the loop's first write of the control
-// file fails, the file left as it was.
+// relay committed it, and the wait for it runs out then; `{ failGate: ['write', 'rename'] }`, the loop's next writes
+// of the control file fail in the product's writer, one for each step named, and the op's error carries what the
+// store held after it.
 export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS, startTimeoutMs = CALL_TIMEOUT_MS,
   fault = null }) {
   const root = createOwnedTempDir('relay-oracle');

@@ -1332,7 +1332,11 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // publishes such a step with the hold of its result (resultHoldOf, below). #397 b8: each with the settings of its
 // game the hold goes by: the lobby's form sends a normal pace and four seconds of a result (server/public/lobby.html
 // :218-219); the journey starts its game at an instant pace (test/browser/lobby-session-journey.mjs:145), in which no
-// street is held.
+// street is held. #397 b9: the journey's games other than the policy's (journeyViews with no policySeed) are of LLM
+// players: their AI seats check or call wherever they can, which the lobby's policy does not (a v3 persona folds 8♦3♥
+// under the gun), and an LLM player may (the loop publishes the legal action the engine takes, tools/game-loop.js
+// :10176-10186). The runtime changes no byte the relay is given in a solo game (tools/publish.js buildBody has no field
+// of it), nor the hold: an instant pace waits for no AI seat either way.
 const HAND_OVER = new Map(), LOBBY_HOLD = { pace: 'normal', resultHoldSec: 4 }, JOURNEY_HOLD = { pace: 'instant', resultHoldSec: 4 };
 // #397 b8: a game as the engine plays it for the host: each of its steps, in order, with the host's view after it and
 // who acted in it (none: a hand's start), and, by that view, where it stands among them (STEP_OF) and its public
@@ -1396,7 +1400,8 @@ const RAISE_SHAPES = {
 // and the host folds its free check (#397 b3: the coach writes a note of its own only for a hand with a
 // decision of the host's, tools/game-loop.js:6276-6281).
 function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null, policySeed = null, played = 0 } = {}) {
-  const { EVENTS_OF, step, shown } = enginePlay(JOURNEY_HOLD), saved = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
+  // The AI actions are ones the game's setup can make: an LLM player's, or with policySeed the lobby's policy's.
+  const { EVENTS_OF, step, shown } = enginePlay({ ...JOURNEY_HOLD, opponentRuntime: policySeed === null ? 'llm' : 'policy' }), saved = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const raised = new Set(), before = { 1: 0, 2: 0, 3: 0 };
   // The hand the host wins without a decision: its big blind, every AI seat folding to it.
   const walkOver = (state, hand) => {
@@ -3801,6 +3806,8 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       // the relay refuses it: it holds the call (server/action-receipts.js accept).
       await actElsewhere(relay, clock, 'call');
       const { sent } = await app.pressFold(); await sent; await app.settled();
+      // #397 b9: the relay's answer, as the table got it (server/server.js:1699).
+      assert.deepEqual(lastRead(app, 'action'), { status: 409, text: JSON.stringify({ ok: false, code: 'ACTION_ALREADY_RECEIVED' }) }, 'the relay refuses the fold');
       const refused = { hidden: false, text: NOTICE_WORDS.ACTION_ALREADY_RECEIVED };
       assert.deepEqual(app.notice(), refused, 'the refusal\'s notice');
       app.catchUp(); await app.settled();
@@ -4412,6 +4419,9 @@ test('#397: the same input history recorded on two fresh stores gives the same b
     assert.deepEqual(receipt(), kept, 'the resumed session\'s relay keeps the receipt and the cancellation');
     assert.equal(rec.drain(), true, 'the resumed loop takes the delivered fold');
     rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
+    // #397 b9: the view published has no decision of the host's open: its receipt is of none, and lists no
+    // cancellation, which was of the decision the fold closed (server/action-receipts.js status).
+    assert.deepEqual(rec.receipt(), { ok: true, decisionId: null, requestId: null, phase: 'unreceived', paused: true }, 'the receipt once the fold is applied');
     rec.paused(); rec.resumePlay();
     const nodes = [];
     for (let at = rec.node; at.parent; at = at.parent) nodes.unshift(at);
@@ -4557,13 +4567,25 @@ test('#397: the recording refuses a participant\'s turn left without its action,
 // writePrivateJson): a write that fails leaves the old one, as readable as it was, and is no step of the recorded
 // history. And the relay meets a replacement only where one is under way: the write that finishes it comes next.
 test('#397: a control file the loop fails to write stays as it was, and one it is replacing is unreadable until the write is done', POLL, () => {
-  const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault failed gate', fault: { failGate: true } }), rec = relayRecording(oracle);
+  const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault failed gate', fault: { failGate: ['write', 'rename'] } }), rec = relayRecording(oracle);
   const gate = () => [rec.playState, rec.receipt().paused];
   rec.publish(FOLD_VIEW);
   const played = rec.node;
-  assert.throws(() => rec.pausing(), /the control file was not written/);
-  assert.equal(rec.node === played, true, 'the failed write is no step');
-  assert.deepEqual(gate(), ['playing', false], 'and leaves the gate open');
+  // #397 b9: the product's writer fails as it writes the new file, then as it puts it in place of the old one
+  // (tools/app-files.js writePrivateJson); on the store it failed on, the old file is there whole and the relay says
+  // the gate is open.
+  for (const [step, code] of [['write', 'ENOSPC'], ['rename', 'EIO']]) {
+    let failure = null;
+    try { rec.pausing(); } catch (error) { failure = error; }
+    const found = /the control file was not written; the store after it: (\{.*\})/.exec(String(failure?.message));
+    assert.ok(found, `the pause's write fails at its ${step}: ${failure?.message}`);
+    const after = JSON.parse(found[1]);
+    assert.equal(JSON.parse(after.before).playState, 'playing', `the control file before the failed ${step}`);
+    assert.deepEqual({ code: after.code, after: after.after, status: after.status.status, paused: JSON.parse(after.status.text).paused },
+      { code, after: after.before, status: 200, paused: false }, `the failed ${step} leaves the old file whole, and the gate open`);
+    assert.equal(rec.node === played, true, 'the failed write is no step');
+  }
+  assert.deepEqual(gate(), ['playing', false], 'and the next history goes on from the open gate');
   rec.unreadable();
   assert.deepEqual(gate(), ['playing', null]);
   assert.throws(() => rec.publish(FOLD_VIEW), /the loop's write of the control file that replaces it comes next/);
