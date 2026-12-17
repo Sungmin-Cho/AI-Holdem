@@ -17,6 +17,7 @@ import { makeBrowser } from './multiplayer-journey.mjs';
 
 export const requiredJourneyChecks = [
   'finished-568x320',
+  'finished-440x320',
   'finished-360x360',
   'finished-320x405',
   'layout-boundaries',
@@ -32,16 +33,16 @@ export const requiredJourneyChecks = [
 
 // The sizes the issue names and the layout each must get: a phone held sideways keeps the rail, a
 // frame too narrow for the rail gets the upright layout.
-export const FINISHED_SIZES = [[568, 320, 'L'], [360, 360, 'P'], [320, 405, 'P']];
+export const FINISHED_SIZES = [[568, 320, 'L'], [440, 320, 'L'], [360, 360, 'P'], [320, 405, 'P']];
 // Viewports either side of the width where the rail no longer leaves room for the records tabs
 // (the table frame is as wide as the page and lower by the header and the result bar).
-export const BOUNDARY_SIZES = [[479, 320], [480, 320], [479, 480], [480, 480], [600, 700], [601, 400], [844, 390], [1023, 500], [1024, 500], [390, 667], [1280, 800]];
+export const BOUNDARY_SIZES = [[439, 320], [440, 320], [439, 480], [440, 480], [470, 460], [600, 700], [601, 400], [844, 390], [1023, 500], [1024, 500], [390, 667], [1280, 800]];
 // What a frame of this size gets, written from the issue's rule and not from the stylesheet: the
 // rail where a phone is held sideways and has room for it, the upright layout where it is narrow
 // (or upright), the desktop table otherwise.
 export const expectedLayout = (width, height) => {
-  if (width > height && height <= 500 && width >= 480 && width <= 1023) return 'L';
-  if (width <= 479 || (width <= 600 && (height >= width || height >= 501))) return 'P';
+  if (width > height && height <= 500 && width >= 440 && width <= 1023) return 'L';
+  if (width < 440 || (width <= 600 && (height >= width || height >= 501))) return 'P';
   return 'D';
 };
 

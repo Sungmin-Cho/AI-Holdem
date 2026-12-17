@@ -54,8 +54,8 @@ const matches = (query, width, height) => query.split(',').some((part) => part.s
 // Written from the rule, not from the strings above: the rail where a phone is held sideways and
 // has room for it, the upright layout where it is narrow or upright, the desktop table otherwise.
 const expectedLayout = (width, height) => {
-  if (width > height && height <= 500 && width >= 480 && width <= 1023) return 'L';
-  if (width < 480 || (width <= 600 && (height >= width || height >= 501))) return 'P';
+  if (width > height && height <= 500 && width >= 440 && width <= 1023) return 'L';
+  if (width < 440 || (width <= 600 && (height >= width || height >= 501))) return 'P';
   return 'D';
 };
 
@@ -73,8 +73,8 @@ test('every frame size from 300x240 to 1100x900 (half pixels in the width) gets 
 });
 
 test('a phone held sideways keeps the rail and a narrow frame gets the upright layout', () => {
-  for (const [width, height] of [[568, 320], [667, 375], [844, 390], [926, 428], [480, 320]]) assert.equal(expectedLayout(width, height), 'L', `${width}x${height}`);
-  for (const [width, height] of [[320, 240], [360, 240], [479, 320], [479, 500], [390, 667]]) assert.equal(expectedLayout(width, height), 'P', `${width}x${height}`);
+  for (const [width, height] of [[568, 320], [667, 375], [844, 390], [926, 428], [440, 320], [470, 460]]) assert.equal(expectedLayout(width, height), 'L', `${width}x${height}`);
+  for (const [width, height] of [[320, 240], [360, 240], [439, 320], [439, 500], [390, 667]]) assert.equal(expectedLayout(width, height), 'P', `${width}x${height}`);
   assert.ok(matches(PHONE_LANDSCAPE_QUERY, 568, 320) && !matches(PHONE_PORTRAIT_QUERY, 568, 320));
   assert.ok(matches(PHONE_PORTRAIT_QUERY, 320, 240) && !matches(PHONE_LANDSCAPE_QUERY, 320, 240));
 });

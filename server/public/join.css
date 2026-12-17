@@ -131,7 +131,7 @@ body.has-game #final { flex: none; max-height: 45vh; overflow: auto; margin: 0; 
 }
 /* A phone held sideways: the table's HUD sits over the table column, left of the
    dock rail; the pause note keeps to that column's left half. */
-@media (orientation: landscape) and (max-height: 500px) and (min-width: 480px) and (max-width: 1023px) {
+@media (orientation: landscape) and (max-height: 500px) and (min-width: 440px) and (max-width: 1023px) {
   .pause-banner { top: var(--sp-1); left: var(--sp-2); max-width: calc((100% - clamp(212px, 30vw, 268px)) / 2 - var(--sp-2)); transform: none; white-space: normal; text-align: center; }
 }
 @media (max-width: 420px) {
