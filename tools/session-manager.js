@@ -933,6 +933,8 @@ export function createSessionManager({
   // `jevConfig`: the descriptor a journaled row carries for its game, which start(row) validates.
   function assertNewSetup(setup, jevConfig) {
     try {
+      // start(row) validates a descriptor the row carries whatever its runtime: so does this.
+      if (jevConfig) validateJevConfig(jevConfig);
       assertNewGameRules({ ...setupToArgs(setup), ...(jevConfig ? { jevConfig } : {}) });
     } catch (error) {
       throw error?.code === "USAGE" ? setupError(error.field ?? "stack") : error;

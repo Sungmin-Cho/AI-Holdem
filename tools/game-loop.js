@@ -787,14 +787,9 @@ export function assertNewGameRules({
   for (const [field, value] of Object.entries({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, anteBbPercent })) {
     if (value !== undefined && typeof value !== 'string' && typeof value !== 'number') refuse(field === 'ai' ? 'aiCount' : field, `${field} 값의 형식이 올바르지 않습니다.`);
   }
-  // The serialization turns these into text as well: a list or an object reads as the text it
-  // prints as, so a value that is not text is refused by its own name.
-  for (const [field, value] of Object.entries({ showdownPolicy, replayReveal, hints, dealBias, spectatorCards })) {
-    if (value !== undefined && typeof value !== 'string') refuse(field, `${field} 값의 형식이 올바르지 않습니다.`);
-  }
   // A JEV config file is read by init only for the JEV runtime (the launcher writes its own
   // for that runtime and replaces this one).
-  if (jevConfigFile && opponentRuntime !== 'jev') refuse('opponentRuntime', 'invalid JEV config file');
+  if (jevConfigFile && opponentRuntime !== 'jev') refuse('jevConfigFile', 'invalid JEV config file');
   if (payouts !== undefined && typeof payouts !== 'string'
     && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every((share) => Number.isSafeInteger(share)))) {
     refuse('payouts', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.');
@@ -10435,6 +10430,10 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   // which checks the settings it is given (they may arrive only there).
   args = { ...args };
   args.payouts = copyPayoutList(args.payouts);
+  // The host name goes into the participants file as JSON: kept as the value that was checked.
+  if (args.hostName !== undefined && typeof args.hostName !== 'string') {
+    try { args.hostName = JSON.parse(JSON.stringify(args.hostName)); } catch { /* left for the check to refuse */ }
+  }
   // The roster counts the seats the payouts are checked on, and init seats it.
   if (Array.isArray(args.participants)) {
     // Each row as the participants file will hold it (JSON): nothing nested stays shared with

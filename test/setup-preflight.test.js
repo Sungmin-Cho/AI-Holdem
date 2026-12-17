@@ -33,7 +33,7 @@ const ITEMS = [
   { name: 'dealBias', args: { dealBias: 'wild' }, refusal: 'USAGE:dealBias', message: 'dealBias는 off/light/strong이어야 합니다.', boot: true },
   { name: 'dealBias with a guest', args: { dealBias: 'light', participants: GUEST }, refusal: 'USAGE:dealBias', message: WITH_GUEST },
   { name: 'dealBias with a guest, hints off', args: { hints: 'off', dealBias: 'light', participants: GUEST }, refusal: 'USAGE:dealBias', message: WITH_GUEST },
-  { name: 'a JEV file with a runtime that takes none', args: { opponentRuntime: 'policy', jevConfigFile: '/unused.json' }, refusal: 'USAGE:opponentRuntime', message: 'invalid JEV config file' },
+  { name: 'a JEV file with a runtime that takes none', args: { opponentRuntime: 'policy', jevConfigFile: '/unused.json' }, refusal: 'USAGE:jevConfigFile', message: 'invalid JEV config file' },
   { name: 'cash with a level length', args: { mode: 'cash-training', levelEvery: 8 }, refusal: 'USAGE:mode', message: 'cash-training은 --level-every를 쓰지 않습니다.' },
   { name: 'cash with a level time', args: { mode: 'cash-training', levelMinutes: 5 }, refusal: 'USAGE:mode', message: 'cash-training은 --level-minutes를 쓰지 않습니다.' },
   { name: 'cash with an ante', args: { mode: 'cash-training', ante: 'bb' }, refusal: 'USAGE:mode', message: 'cash-training은 --ante와 --payouts를 쓰지 않습니다.' },
@@ -91,9 +91,11 @@ test('P1: every setting init reads is refused by the new-game check, by its own 
     { opponentRuntime: 'jev' }, { hints: 'off', participants: GUEST, hostName: 'Host' }, { hostName: 'h'.repeat(100), participants: GUEST }]) {
     assert.equal(check(args), 'ok', JSON.stringify(args));
   }
-  // A value that is not text reads as other text through the serialization: refused by name.
-  assert.equal(check({ hints: ['on'] }), 'USAGE:hints');
-  assert.equal(check({ showdownPolicy: { toString: () => 'open' } }), 'USAGE:showdownPolicy');
+  // A value is read as the text the launcher passes to init, as it was: a one-element list
+  // of a valid value still starts, a list of an invalid one is refused by its name.
+  assert.equal(check({ hints: ['on'] }), 'ok');
+  assert.equal(check({ showdownPolicy: ['standard'] }), 'ok');
+  assert.equal(check({ showdownPolicy: ['x'] }), 'USAGE:showdownPolicy');
 });
 
 test('P2: the launcher refuses before it locks or stops anything: a forced bootstrap leaves the relay, the lock and the game as they were', { timeout: LONG }, async (t) => {
@@ -148,9 +150,10 @@ test('P3b: what the store launcher checked is what it writes: a caller that chan
   t.after(() => fs.rmSync(store, { recursive: true, force: true }));
   const guest = { playerId: 'h1', participantId: 'pa', name: 'Ann', extra: { notes: '' } };
   const jev = { ...JEV_CONFIG };
-  const prepared = await prepareGameSession({ storeDir: store, ai: 2, port: 0, opponentRuntime: 'jev', hostName: 'Host', participants: [guest], jevConfig: jev },
+  const host = ['Host'];
+  const prepared = await prepareGameSession({ storeDir: store, ai: 2, port: 0, opponentRuntime: 'jev', hostName: host, participants: [guest], jevConfig: jev },
     { resolver, loopOptions: { jevPreflight: async () => {} },
-      onReserve: async () => { guest.extra.notes = 'x'.repeat(9000); jev.model = 'changed'; return null; } });
+      onReserve: async () => { guest.extra.notes = 'x'.repeat(9000); jev.model = 'changed'; host[0] = 'Ann'; return null; } });
   try {
     const sessions = path.join(store, '.session-store', 'sessions');
     const [id] = fs.readdirSync(sessions);
@@ -222,7 +225,7 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3, earlier: earlie
 }
 
 test('P4b: a journaled replacement that carries its own JEV descriptor is checked with it before the current game is ended', { timeout: LONG }, async (t) => {
-  const setup = normalizeSetup({ mode: 'cash-training', aiCount: 2, opponentRuntime: 'jev' });
+  const setup = normalizeSetup({ mode: 'cash-training', aiCount: 2, opponentRuntime: 'policy' });
   const { manager, sessionDir, gameBefore, gameId, fake, root } = await parkedApp(t, { totalSeats: 3, earlier: { setup, jevConfig: { schemaVersion: 1 } } });
   // The row is refused for its own descriptor: the game it would replace is still the current one, as it was.
   assert.equal(manager.snapshot().state, 'paused');
