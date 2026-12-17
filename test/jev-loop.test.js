@@ -56,14 +56,12 @@ function assertRecomputed(dir){
  }
  return top.size;
 }
-// budgetMs is the overall wait (the caller's test timeout minus a margin, #454: the fixed 30000 cut a
-// 3-hand mixed game short on slow runners while it was still progressing). stallMs is separate: the
-// loop's stateVersion (bumped by every applied action and hand step) not moving that long while the
-// game is still being played is a stuck game, reported as such long before the budget ends. After
-// gameOver nothing bumps it (finalization, coach fallback), so only the budget bounds that tail.
-async function drive(dir,loop,{budgetMs=30000,stallMs=20000}={}){const running=loop.run();running.catch(()=>{});const sent=new Set();let seen,since=Date.now();await wait(async()=>{
+// budgetMs is the overall wait. The fixed 30000 cut a 3-hand mixed game short on a slow runner (#454);
+// the mixed test passes its own, sized from its test timeout. No stall guard: stateVersion is flat
+// during legitimate work (inter-hand coach heartbeats, finalization), so a version-only guard
+// cannot tell slow from stuck without knowing the loop's phase.
+async function drive(dir,loop,{budgetMs=30000}={}){const running=loop.run();running.catch(()=>{});const sent=new Set();await wait(async()=>{
  const ls=read(dir,'loop-state.json');if(ls.phase==='done')return true;if(ls.pendingDecision?.status==='recovery_required')throw new Error(JSON.stringify(ls.pendingDecision));
- const st=read(dir,'state.json'),version=st.stateVersion;if(version!==seen||st.gameOver){seen=version;since=Date.now();}else if(Date.now()-since>stallMs*SCALE)throw new Error(`drive stalled at stateVersion ${version} for ${stallMs*SCALE}ms`);
  try { const lock=read(dir,'lock.json');const res=await fetch(`http://127.0.0.1:${lock.port}/api/snapshot?token=${lock.sessionToken}`);const snap=await res.json();const legal=snap.view?.legal;
  if(legal?.toAct==='user'&&!sent.has(legal.decisionId)){sent.add(legal.decisionId);await fetch(`http://127.0.0.1:${lock.port}/api/action?token=${lock.sessionToken}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({decisionId:legal.decisionId,action:legal.canCheck?'check':'call'})});}
  } catch(error) {if(!read(dir,'state.json').gameOver)throw error;await running;return true;}
@@ -235,14 +233,15 @@ test('the sampled class and median size are executed, not the API argmax label',
  assert.deepEqual(entry.selection.pruned,['fold','call']);
  await f.loop.requestStop();await f.running.catch(e=>{if(!['STOPPING','CHILD_FAILED'].includes(e.code))throw e;});
 });
-test('mixed distributions: every applied AI action recomputes from its entry; private fields stay out of argv and log', {timeout:60000*SCALE},async t=>{
+test('mixed distributions: every applied AI action recomputes from its entry; private fields stay out of argv and log', {timeout:90000*SCALE},async t=>{
  const dir=createOwnedTempDir('jev-mixed'),argv=[];let selectCalls=0;
  const loop=createGameLoop({gameDir:dir,resolver,opts:{port:0,waitMs:40,opponentRuntime:'jev',jevPreflight:async()=>{},
   createJevRuntime:options=>createJevRuntime({...options,client:mixedClient([])}),onEngineInvoke(args){argv.push(args);},
   selectJevAction:(...a)=>{selectCalls++;return selectJevAction(...a);}}});
  t.after(()=>loop.requestStop());await loop.bootstrap({ai:3,mode:'cash-training',stackBb:100,blinds:'25/50',hands:3});
- // Test timeout 60000 minus a 5000 margin; seen at 9.2-21.2s on green runs, 30.3s on the failed one.
- await drive(dir,loop,{budgetMs:55000});
+ // Test timeout 90000 (was 60000) leaves 10000 for bootstrap and the asserts after the wait; the game
+ // took 9.2-21.2s on green runs and hit the old 30s cap on the failed one.
+ await drive(dir,loop,{budgetMs:80000});
  const ls=read(dir,'loop-state.json'),entries=ls.jevDiagnostics.entries;
  assert.ok(assertRecomputed(dir)>=3);assert.equal(selectCalls,entries.length);
  assert.equal(ls.metrics.filter(m=>m.outcome==='jev_accepted').length,entries.length);
