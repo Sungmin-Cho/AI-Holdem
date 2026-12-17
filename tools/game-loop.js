@@ -10438,7 +10438,10 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   // which checks the settings it is given (they may arrive only there).
   args = { ...args };
   args.payouts = copyPayoutList(args.payouts);
-  for (const field of ['showdownPolicy', 'replayReveal', 'hints', 'dealBias', 'spectatorCards']) args[field] = initText(args[field]);
+  // What the live loop is given stays as the caller gave it; what the check reads and init is
+  // told is that value as text, fixed once.
+  const loopTexts = { hints: args.hints, dealBias: args.dealBias };
+  if (!args.resume) for (const field of ['showdownPolicy', 'replayReveal', 'hints', 'dealBias', 'spectatorCards']) args[field] = initText(args[field]);
   // The host name goes into the participants file as JSON: kept as the value that was checked.
   if (args.hostName !== undefined && typeof args.hostName !== 'string') {
     try { args.hostName = JSON.parse(JSON.stringify(args.hostName)); } catch { /* left for the check to refuse */ }
@@ -10460,7 +10463,7 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   if (!args.resume && args.opponentRuntime === 'jev' && args.ai !== 0) await (loopOptions.jevPreflight ?? preflightJev)();
   loopOptions = { ...loopOptions, pace:args.pace ?? loopOptions.pace,
     ...((args.resultHoldSec ?? loopOptions.resultHoldSec) !== undefined ? { resultHoldSec: args.resultHoldSec ?? loopOptions.resultHoldSec } : {}),
-    dealBias:args.dealBias, retryDecisionId: args.retryDecisionId,
+    dealBias:loopTexts.dealBias, retryDecisionId: args.retryDecisionId,
     ...(args.abortUnrecoverableId !== undefined ? {abortUnrecoverable:{operationId:args.abortUnrecoverableId}} : {}),
     ...(args.freshSession ? {freshAuthorization:{source:'legacy',requestId:null}} : {}),
     retryBudget: { ...(args.playerSoftMs !== undefined ? { softMs: args.playerSoftMs } : {}),
@@ -10549,7 +10552,7 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
             opts: {
               ...loopOptions,
               port: args.port,
-              hints: args.hints,
+              hints: loopTexts.hints,
               trainingEnabled: true,
               storeDir: args.storeDir,
               opponentRuntime: args.opponentRuntime,
