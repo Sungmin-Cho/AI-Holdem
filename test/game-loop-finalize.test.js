@@ -2052,7 +2052,8 @@ test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff�
         if (pid === orphan.pid) {
           const polls = Number(fs.readFileSync(countPath, 'utf8')) + 1;
           fs.writeFileSync(countPath, String(polls));
-          if (polls === 2) clock.jumpBy(resultWaitMs);
+          // The first read is taken before the poll loop starts: jump at the third, once the loop has slept at least once.
+          if (polls === 3) clock.jumpBy(resultWaitMs);
           return null;
         }
         return processStartTime(pid);
@@ -2066,7 +2067,7 @@ test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff�
 
   await assert.rejects(loop.resume(), (error) => error.code === 'FINALIZATION_ABORTED');
 
-  assert.equal(Number(fs.readFileSync(countPath, 'utf8')) > 1, true);
+  assert.equal(Number(fs.readFileSync(countPath, 'utf8')) >= 3, true, 'the identity was polled past the loop\'s first sleep');
   assert.deepEqual(signals, []);
   assert.equal(coachInvocations(calls, 'fence').length, 1);
   assert.equal(coachInvocations(calls, 'cleanup-result').length, 1);
@@ -4954,7 +4955,8 @@ test('#192 S2b 분류자 10: stamp, live orphan의 authority handle이지만 pro
       processStartTime: (pid) => {
         if (pid !== orphan.pid) return processStartTime(pid);
         polls += 1;
-        if (polls === 2) clock.jumpBy(resultWaitMs);
+        // The first read is taken before the poll loop starts: jump at the third, once the loop has slept at least once.
+        if (polls === 3) clock.jumpBy(resultWaitMs);
         return null;
       },
       signalProcess: (pid, signal) => {
@@ -4966,6 +4968,7 @@ test('#192 S2b 분류자 10: stamp, live orphan의 authority handle이지만 pro
 
   await assert.rejects(loop.resume(), (error) => error.code === 'FINALIZATION_ABORTED');
 
+  assert.ok(polls >= 3, 'the identity was polled past the loop\'s first sleep');
   assert.deepEqual(signals, [], '해소되지 않는 identity의 orphan에 signal을 보냈다');
   const state = readJson(path.join(gameDir, 'loop-state.json'));
   const row = state.halt.recovery.attempts.find((entry) => entry.handNo === 1);

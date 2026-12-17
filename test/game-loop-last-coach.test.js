@@ -44,6 +44,7 @@ async function lastHand(t, { releaseOn, waitMs }) {
       },
       onCoachInvoke: (args) => {
         calls.push({ kind: 'coach', args });
+        if (args[0] === 'heartbeat') events.push({ at: Date.now(), what: 'heartbeat' });
         if (args[0] === 'reserve') events.push({ at: Date.now(), what: 'reserve' });
         if (args[0] === 'reserve' && releaseOn === 'reserve') finish();
         if (args[0] === 'finalize-cutoff') events.push({ at: Date.now(), what: 'cutoff', terminations: upper.terminations.length });
@@ -82,11 +83,13 @@ test('a longer last-hand coach is not cancelled by the wait and not reserved aga
   const clock = events.find((row) => row.what === 'clock');
   assert.ok(clock, JSON.stringify(events));
   assert.ok(clock.at - startedAt >= LAST_COACH_WAIT_MS, 'the clock started only after the bounded wait');
-  // The wait is the configured one, not a longer one: the clock starts within WAIT_SLACK_MS of the wait's own length
-  // after the coach was reserved. The slack is generous and scaled (a slow runner only adds to it); the wait that
-  // product code could stretch to 5 s, or to the generation's end (never, here), would exceed it.
-  const reserved = events.find((row) => row.what === 'reserve');
-  assert.ok(reserved && clock.at - reserved.at <= LAST_COACH_WAIT_MS + WAIT_SLACK_MS, `the wait outlasted its ${LAST_COACH_WAIT_MS} ms: ${JSON.stringify(events)}`);
+  // The wait is the configured one, not a longer one. It is armed right after the last heartbeat child, before the coach
+  // captures its inputs and reserves, so the bound runs from that heartbeat (not from the reserve, which a slow capture
+  // would push later): clock within WAIT_SLACK_MS of the wait's own length. The slack is generous and scaled; a product
+  // wait stretched to 5 s, or to the generation's end (never, here), would exceed it.
+  const heartbeat = events.filter((row) => row.what === 'heartbeat' && row.at <= clock.at).at(-1);
+  assert.ok(heartbeat, `no heartbeat before the clock: ${JSON.stringify(events)}`);
+  assert.ok(clock.at - heartbeat.at <= LAST_COACH_WAIT_MS + WAIT_SLACK_MS, `the wait outlasted its ${LAST_COACH_WAIT_MS} ms: ${JSON.stringify(events)}`);
   const done = events.find((row) => row.what === 'coach-done');
   assert.ok(done && clock.at <= done.at, 'the bounded wait ended before the slow generation did');
   assert.equal(clock.terminations, 0, 'the wait itself cancelled nothing');
