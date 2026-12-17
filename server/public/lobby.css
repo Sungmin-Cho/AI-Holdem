@@ -22,11 +22,11 @@
 .header-spacer { flex: 1; }
 .shell-context { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); color: var(--c-text-2); font-size: var(--fs-13); min-width: 0; }
 .shell-context .ui-num { color: var(--c-text); }
-/* An ante makes the line longer than a low or crowded screen has room for. In a game with one the
-   page scrolls where it is higher than the screen, and above phone width the header takes another
-   row before it squeezes its buttons, so the line can show every label. */
-body.has-game:has(.shell-ante) { overflow: hidden auto; }
-body.has-game:has(.shell-ante) #game { min-height: auto; }
+/* On a screen too low for the header, the table and the result bar together, the page scrolls
+   instead of cutting the buttons off (#429): the frame keeps its own minimum and the page grows
+   past the screen. Where the screen is high enough nothing is taller than it, so there is no
+   scroll bar and nothing moves. An ante makes the context line longer than a crowded screen has
+   room for, so above phone width the header takes another row before it squeezes its buttons. */
 @media not all and (max-width: 767px) {
   body.has-game:has(.shell-ante) > .app-header { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--sp-1); }
   body.has-game .shell-context:has(.shell-ante) { flex: 1000 1 200px; overflow-wrap: anywhere; }
@@ -157,9 +157,9 @@ select[name="pace"] {
 
 /* The game view fills the viewport under the header; the result bar sits at
    the bottom so the table keeps its height. */
-body.has-game { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+body.has-game { height: 100dvh; display: flex; flex-direction: column; overflow: hidden auto; }
 body.has-game > header { flex: none; position: static; }
-body.has-game #game { flex: 1; min-height: 240px; display: flex; flex-direction: column; }
+body.has-game #game { flex: 1; min-height: auto; display: flex; flex-direction: column; }
 body.has-game #game iframe { display: block; flex: 1; height: 100%; min-height: 240px; }
 body.has-game #table { display: block; }
 #boot-title:focus { outline: none; }
@@ -232,7 +232,10 @@ body.has-game .seat-management { order: 11; flex: none; max-width: none; max-hei
 }
 
 /* Help and display settings (design §3.4, §10.4). */
-.help-menu { position: relative; }
+/* margin-left: auto keeps the menu at the right when a crowded header wraps it onto a row of its
+   own (#429): its list hangs from the button's right edge, so a button wrapped to the left would
+   put the list off the screen. Where the spacer shares the row, it takes the free space first. */
+.help-menu { position: relative; margin-left: auto; }
 .help-menu__list {
   position: absolute;
   top: calc(100% + 4px);
