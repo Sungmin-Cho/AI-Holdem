@@ -206,10 +206,11 @@ export function createPushFoldJob(rawRequest, tables, options = {}) {
     return {
       request: { seats, stacksBb: request.stacks.map((chips) => chips / BB), ante: request.ante, payouts: request.utility.kind === 'icm' ? [...request.utility.prizes] : null },
       modelKind: kind,
+      // (a fresh copy every time, nested objects too: what a page does to a result does not reach the next one)
       model: kind === 'independent-seats' && known
-        ? { ...out.model, assumptions: [...out.model.assumptions], tables: out.model.tables === null ? null : { ...out.model.tables } }
+        ? structuredClone(out.model)
         : { name: kind === 'exact-pair' ? 'exact-table' : kind === 'table-triple' ? 'sampled-table' : 'independent-seats', maxIn: kind === 'independent-seats' ? LAB_MAX_IN : seats,
-          tables: tablesNamed },
+          tables: structuredClone(tablesNamed) },
       phase: state.phase,
       iterations: state.iterations,
       maxIterations,

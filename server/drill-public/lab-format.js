@@ -413,7 +413,7 @@ export function trainerHistoryView(summary) {
 // Nothing here says "GTO answer": a gain is the best-response gain inside the model that is named next to it.
 export const PF_HONESTY_KO = '푸시/폴드 풀이는 올인 아니면 폴드만 있는 단순화한 게임의 균형 근사입니다. 위 이득은 이름 붙은 모델 안에서만 재 본 값이고(실제 덱의 최적 대응 이득이 아닙니다), GTO 정답·실제 수익·실력을 증명하지 않습니다. 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고, 기준표를 쓰지도 견주지도 않으며, 아무것도 저장하지 않습니다.';
 export const PF_QUEUE_NOTE_KO = '틀린 칸의 복습 목록은 이 창에만 있습니다. 새로 고치면 사라집니다.';
-export const ICM_NOTE_KO = '말콤-해리슨 ICM(칩 비율로 다음 순위가 정해진다는 모형)의 기대 상금 지분입니다. 버블 팩터는 같은 칩을 걸었을 때 잃는 가치 ÷ 얻는 가치이고, 필요한 승률은 bf/(bf+1)입니다(칩 EV라면 50%).';
+export const ICM_NOTE_KO = '말콤-해리슨 ICM(칩 비율로 다음 순위가 정해진다는 모형)의 기대 상금 지분입니다. 칸마다 위는 버블 팩터(같은 칩을 걸었을 때 잃는 가치 ÷ 얻는 가치), 아래는 올인에서 필요한 승률 bf/(bf+1)입니다(칩 EV라면 50%). 리스크 프리미엄은 필요한 승률에서 50%를 뺀 값입니다.';
 export const PF_REAL_DECK_KO = '실제 덱 진단(고정 사례 4·6·9인, 13만 핸드 표본): 한 자리만 전략을 바꿨을 때의 이득 추정이 모두 0.006BB 이하(표준오차 0.004~0.011BB)였습니다. 추정이며 실제 덱의 최적 대응 이득이 아닙니다.';
 const PF_ERRORS = {
   PFLAB_INVALID: '입력을 확인해 주세요(좌석 2~9, 스택 5~25BB, 상금 구조는 좌석 수에 맞아야 합니다).',
@@ -430,6 +430,15 @@ const PF_NAMES = { 2: ['SB', 'BB'], 3: ['BTN', 'SB', 'BB'], 4: ['UTG', 'BTN', 'S
   7: ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 8: ['UTG', 'UTG+1', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 9: ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'] };
 export const pfPositions = (seats) => (PF_NAMES[seats] ? [...PF_NAMES[seats]] : []);
 
+/** What was solved, in words: seats, stacks, ante and the value basis (from `result.request`, never from the form). */
+export function pfRequestLabel(request) {
+  const stacks = request.stacksBb.map((bb) => String(bb)).join('·');
+  const basis = request.payouts === null ? '칩 EV' : `ICM 상금 ${request.payouts.join('/')}`;
+  return `${request.seats}인 · 스택 ${stacks}BB · ${request.ante ? '빅블라인드 앤티 1BB' : '앤티 없음'} · ${basis}`;
+}
+/** Two requests are the same solve when this is the same string. */
+export const pfSetupKey = (request) => JSON.stringify([request.seats, request.stacksBb, request.ante, request.payouts]);
+
 const short = (sha) => (typeof sha === 'string' ? sha.slice(0, 8) : '?');
 const BB4 = (value) => (Number.isFinite(value) ? (Math.round(value * 10000) / 10000).toFixed(4) : '—');
 
@@ -437,7 +446,7 @@ const BB4 = (value) => (Number.isFinite(value) ? (Math.round(value * 10000) / 10
 export function pfModelName(result) {
   const kind = result?.modelKind;
   if (kind === 'exact-pair') return '정확한 2인 표';
-  if (kind === 'table-triple') return `표본 3인 표(표본 오차 한계 ±${(Math.round((result.tableStdErrBound ?? 0) * 10000) / 100).toFixed(2)}%p)`;
+  if (kind === 'table-triple') return `표본 3인 표(팟 지분 표준오차 상한 ${(Math.round((result.tableStdErrBound ?? 0) * 10000) / 100).toFixed(2)}%p)`;
   if (kind === 'independent-seats') return `좌석 독립 근사 + 팟 최대 ${result.model?.maxIn ?? 3}인(그보다 많은 올인은 모델에 없음)`;
   return '모델 이름 없음';
 }
@@ -450,13 +459,15 @@ export function pfClaimView(result) {
   if (!result || result.gains === null || result.gains === undefined) return null;
   const files = Object.values(result.model?.tables ?? {}).map((entry) => `${entry.file} ${short(entry.sha256)}`);
   const model = pfModelName(result);
-  const gain = `모델 안 최대 이득 ${BB4(result.maxGain)}BB/핸드`;
+  const icm = result.request?.payouts !== null && result.request?.payouts !== undefined;
+  const gain = `모델 안 최대 이득 ${BB4(result.maxGain)}BB/핸드${icm ? '(ICM 칩 환산 효용 기준)' : ''}`;
+  const setup = result.request ? pfRequestLabel(result.request) : null;
   const progress = `반복 ${result.iterations}/${result.maxIterations}`;
   if (result.claim) {
-    return { tone: 'ok', claim: '이 모델에서 이득 ≤ 0.01BB', model, gain, files, progress,
+    return { tone: 'ok', claim: '이 모델에서 이득 ≤ 0.01BB', model, setup, gain, files, progress,
       diagnostic: result.modelKind === 'independent-seats' ? PF_REAL_DECK_KO : null };
   }
-  return { tone: 'warn', claim: null, model, gain: `덜 풀림 — ${gain}`, files, progress, diagnostic: result.modelKind === 'independent-seats' ? PF_REAL_DECK_KO : null,
+  return { tone: 'warn', claim: null, model, setup, gain: `덜 풀림 — ${gain}`, files, progress, diagnostic: result.modelKind === 'independent-seats' ? PF_REAL_DECK_KO : null,
     stopped: result.phase === 'stopped' };
 }
 
@@ -521,9 +532,9 @@ export function icmBubbleRows(answer) {
   return answer.bubble.map((row, i) => ({
     seat: i + 1,
     cells: row.map((entry, j) => {
-      if (entry === null) return { text: '—', note: '' };
-      if (entry.status === 'ok') return { text: entry.bf.toFixed(2), note: `필요한 승률 ${pct(entry.breakEvenEquity, 1)} (칩 EV 50% + 리스크 프리미엄 ${(entry.riskPremium * 100).toFixed(1)}%p)` };
-      return { text: '—', note: entry.status === 'flat' ? '모든 입상 순위의 상금이 같아 견줄 수 없습니다' : '계산 한계로 값을 내지 않았습니다' };
+      if (entry === null) return { text: '—', detail: '', note: '' };
+      if (entry.status === 'ok') return { text: entry.bf.toFixed(2), detail: `필요 ${pct(entry.breakEvenEquity, 1)}`, note: `필요한 승률 ${pct(entry.breakEvenEquity, 1)} (칩 EV 50% + 리스크 프리미엄 ${(entry.riskPremium * 100).toFixed(1)}%p)` };
+      return { text: '—', detail: '', note: entry.status === 'flat' ? '모든 입상 순위의 상금이 같아 견줄 수 없습니다' : '계산 한계로 값을 내지 않았습니다' };
     }),
   }));
 }

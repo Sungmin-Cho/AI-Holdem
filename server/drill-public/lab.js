@@ -9,7 +9,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
-  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion } from './lab-format.js';
+  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -55,6 +55,7 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
 // come off the screen with it); `solve` is the progress of the solve; `misses` is this window's own review list.
 function newPf() {
   return { icm: null, solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false, stalled: false, misses: [] };
+  // (`misses`: { setup, key, cls, kind, label } — the solve's request it was missed in, the node, the hand class.)
 }
 
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
@@ -761,6 +762,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     supersede();
     revokeEditor();
     clearHistory();
+    // What the tab showed comes off the screen now, not with the next paint (which may fail).
+    if (pfHas()) offScreen('tab');
     clearPfContent();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
   }
@@ -1074,10 +1077,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const isPfMode = () => state.mode === 'icm' || state.mode === 'pushfold';
   const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question);
   let pfGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
+  let pfPickSeq = 0;   // moves with every look at a node: only the latest one's answer is put on screen
   let pfWatch = 0;     // moves whenever the poll of the solve is cancelled
   let pfPoller = null;
   function clearPfContent() {
     pfGen += 1;
+    pfPickSeq += 1;
     Object.assign(state.pf, { icm: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false });
   }
   function clearPf() {
@@ -1121,18 +1126,21 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const old = state.pf.solve?.id;
     clearPf();
     const gen = pfGen;
+    const watching = pfWatch;
     state.pf.busy = true;
     emit();
     return enqueue(async () => {
       try {
-        if (gen !== pfGen) return;
+        if (watching !== pfWatch) return;
         const answer = usable(await ask('/api/lab/pushfold-solve', { method: 'POST', body: { ...input, ...(old ? { replace: old } : {}) } }));
         if (answer.code === 'DISPOSED') return;
         if (!answer.ok) { pfFail(answer.code, gen); return; }
-        if (gen !== pfGen) return;
+        // The solve that was accepted is the page's to control (progress, stop, replace) however the tab or the cover moved
+        // meanwhile: only a lock, a lost authorization, another start or leaving the page let it go.
+        if (watching !== pfWatch) return;
         state.pf.solve = answer.pushfold;
         pfSchedule(answer.pushfold.id);
-      } finally { if (gen === pfGen) state.pf.busy = false; }
+      } finally { if (watching === pfWatch) state.pf.busy = false; }
     });
   }
   function pfSchedule(id) {
@@ -1143,6 +1151,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // One look at the solve: its progress, and, once it is over, what it came to.
   async function pfPoll(id, watching) {
     if (watching !== pfWatch || state.pf.solve?.id !== id) return;
+    const gen = pfGen;   // the content this look is for: if it comes off meanwhile, a finished solve is read again, not shown from here
     const answer = usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
     if (answer.code === 'DISPOSED' || watching !== pfWatch) return;
     if (!answer.ok) {
@@ -1157,7 +1166,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.pf.stalled = false;
     state.pf.solve = { id, ...answer.pushfold };
     if (answer.pushfold.phase === 'running') { pfSchedule(id); return; }
-    await pfShow(answer);
+    await pfShow(gen === pfGen ? answer : null);
   }
   /** What the tab shows once the solve is over: its result, and the grid of a node. Read again after a cover. */
   async function pfShow(known = null) {
@@ -1165,6 +1174,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const solve = state.pf.solve;
     if (!solve || solve.phase === 'running' || !pfUsable()) return;
     const gen = pfGen;
+    const pick = (pfPickSeq += 1);
     if (!state.pf.result) {
       const answer = known ?? usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
       if (answer.code === 'DISPOSED') return;
@@ -1174,15 +1184,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       opened();
     }
     const first = state.pf.nodeKey ?? state.pf.result.nodes[0]?.key;
-    if (first !== undefined && !state.pf.grid) await pfGrid(first, gen);
+    if (first !== undefined && !state.pf.grid && pick === pfPickSeq) await pfGrid(first, gen, pick);
   }
-  async function pfGrid(key, gen) {
+  async function pfGrid(key, gen, pick) {
     const id = state.pf.solve?.id;
     if (!id) return;
     const answer = usable(await ask('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) { pfFail(answer.code, gen); return; }
-    if (gen !== pfGen || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
+    if (gen !== pfGen || pick !== pfPickSeq || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
     state.pf.nodeKey = key;
     state.pf.grid = answer.grid;
     state.pf.question = null;
@@ -1193,12 +1203,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function pfPick(key) {
     if (!pfUsable() || state.mode !== 'pushfold' || !state.pf.result?.nodes.some((node) => node.key === key)) return Promise.resolve();
     const gen = pfGen;
+    const pick = (pfPickSeq += 1);
     state.pf.nodeKey = key;
     state.pf.grid = null;
     state.pf.question = null;
     state.pf.graded = null;
     emit();
-    return enqueue(async () => { if (gen === pfGen) await pfGrid(key, gen); });
+    return enqueue(async () => { if (gen === pfGen && pick === pfPickSeq) await pfGrid(key, gen, pick); });
   }
   /** Stops the solve after the iteration in hand. */
   function pfStop() {
@@ -1235,16 +1246,19 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable()) return;
     const graded = pfGrade(question, choice);
     state.pf.graded = graded;
-    if (graded.verdict === 'wrong' && !state.pf.misses.some((m) => m.key === question.key && m.cls === question.cls)) {
-      const node = state.pf.result?.nodes.find((n) => n.key === question.key);
-      state.pf.misses.push({ key: question.key, cls: question.cls, kind: question.kind, label: node ? pfNodeLabel(node) : question.key });
+    const request = state.pf.result?.request;
+    // A miss belongs to the solve it was missed in (its stacks, ante and prizes): the same node and hand of another solve is another spot.
+    if (graded.verdict === 'wrong' && request && !state.pf.misses.some((m) => m.setup === pfSetupKey(request) && m.key === question.key && m.cls === question.cls)) {
+      const node = state.pf.result.nodes.find((n) => n.key === question.key);
+      state.pf.misses.push({ setup: pfSetupKey(request), setupLabel: pfRequestLabel(request), key: question.key, cls: question.cls, kind: question.kind, label: node ? pfNodeLabel(node) : question.key });
     }
     emit();
   }
   /** Asks a missed hand again (its node is read again if it is not the one on screen). */
   function pfReview(index) {
     const miss = state.pf.misses[index];
-    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result) return Promise.resolve();
+    // Only against the solve it was missed in (the same request solves to the same strategy): another one has other frequencies.
+    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result.request)) return Promise.resolve();
     const again = () => {
       const cell = state.pf.grid?.rows.flat().find((c) => c.cls === miss.cls);
       if (!cell) return;
@@ -1253,12 +1267,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     };
     if (state.pf.grid?.key === miss.key) { again(); emit(); return Promise.resolve(); }
     const gen = pfGen;
+    const pick = (pfPickSeq += 1);
     state.pf.nodeKey = miss.key;
     state.pf.grid = null;
     state.pf.question = null;
     state.pf.graded = null;
     emit();
-    return enqueue(async () => { if (gen === pfGen) { await pfGrid(miss.key, gen); if (gen === pfGen) again(); } });
+    return enqueue(async () => { if (gen === pfGen && pick === pfPickSeq) { await pfGrid(miss.key, gen, pick); if (gen === pfGen && pick === pfPickSeq && state.pf.grid?.key === miss.key) again(); } });
   }
 
   /** The keepalive (not one of the lab's requests) was refused: a lost authorization takes effect at once. */
@@ -1365,13 +1380,14 @@ export function mountLab({ doc = document, location = window.location, history =
   const emptied = (box) => { if (!emptyBox(box)) throw new Error('the box could not be emptied'); };
   // What a step that takes content down takes off the screen, at once and each part on its own: none depends on
   // another being found, hidden or emptied, nor on the next paint (which may fail).
+  // - `tab` (the push/fold or ICM tab is left): the view.
   // - `cover` (the minute is over): the content — the editor's weights, the view, the trainer record's card. The solve's progress and a played
   //   hand's decisions are not content the gate lets through: they stay, as they always did.
   // - `lock` (a measurement run): that, and the solve's progress (the solve is let go).
   // - `withdraw` (a refused authorization) and `leave` (the page is left): everything the service gave — that, a played
   //   hand's decisions, the retries — and nothing more can be asked for; the status says why (or, left, nothing).
   // Taken while a paint is going on (by something that paint set off), it is taken again once that paint is over.
-  const SCRUB_RANK = { cover: 1, lock: 2, withdraw: 3, leave: 4 };
+  const SCRUB_RANK = { tab: 0, cover: 1, lock: 2, withdraw: 3, leave: 4 };
   function scrub(kind = 'leave', code = null) {
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
@@ -1510,7 +1526,7 @@ export function mountLab({ doc = document, location = window.location, history =
       input.id = `${kind}-stack-${seat}`;
       input.type = 'number';
       input.inputMode = 'decimal';
-      if (kind === 'pf') { input.min = '5'; input.max = '25'; input.step = '0.5'; } else { input.min = '1'; input.step = '1'; }
+      if (kind === 'pf') { input.min = '5'; input.max = '25'; input.step = '0.01'; } else { input.min = '1'; input.step = '1'; }
       input.value = old[seat] ?? (kind === 'pf' ? '15' : '1000');
       label.htmlFor = input.id;
       row.append(label, input);
@@ -1967,7 +1983,13 @@ export function mountLab({ doc = document, location = window.location, history =
     for (const row of icmBubbleRows(answer)) {
       const tr = el('tr');
       tr.append(el('td', `좌석 ${row.seat}`));
-      for (const cell of row.cells) { const td = el('td', cell.text); if (cell.note) td.title = cell.note; tr.append(td); }
+      for (const cell of row.cells) {
+        const td = el('td', cell.text);
+        // The break-even win rate is on the screen, not in a tooltip alone (the tooltip adds the risk premium).
+        if (cell.detail) { td.append(el('br'), el('span', cell.detail, 'ui-caption')); }
+        if (cell.note) td.title = cell.note;
+        tr.append(td);
+      }
       grid.append(tr);
     }
     bubble.append(grid, el('p', ICM_NOTE_KO, 'ui-caption'));
@@ -2002,6 +2024,25 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     box.append(board, legend);
   }
+  // The review list of this window: each miss with the solve it was missed in. It is asked again only against that solve.
+  function renderMisses(box, asking) {
+    const pf = state.pf;
+    if (!pf.misses.length) return;
+    const card = el('div', null, 'lab-pf-question ui-card');
+    card.append(el('h3', '틀린 칸 복습', 'ui-h3'));
+    const list = el('ul', null, 'lab-pf-misses');
+    const now = pf.result ? pfSetupKey(pf.result.request) : null;
+    pf.misses.forEach((miss, index) => {
+      const item = el('li');
+      const b = button(`${miss.setupLabel} · ${miss.label} · ${miss.cls}`, () => controller.pfReview(index), 'ui-btn ui-btn--ghost');
+      b.disabled = !asking || pf.busy || miss.setup !== now || !pf.grid && !pf.result;
+      if (miss.setup !== now) b.title = '이 설정으로 다시 풀면 복습할 수 있습니다.';
+      item.append(b);
+      list.append(item);
+    });
+    card.append(list, el('p', PF_QUEUE_NOTE_KO, 'ui-caption'));
+    box.append(card);
+  }
   function paintPf(lab, asking) {
     const pf = state.pf;
     const pushfold = state.mode === 'pushfold';
@@ -2027,13 +2068,14 @@ export function mountLab({ doc = document, location = window.location, history =
     const result = pf.result;
     if (!result) {
       if (asking && !pf.error && !missing) lab.append(el('p', pf.solve ? '풀고 있습니다. 끝나면 여기에 표가 나옵니다.' : '스택과 가치 기준을 정하고 "풀기"를 누르세요.', 'ui-muted'));
+      renderMisses(lab, asking);
       return;
     }
     const view = pfClaimView(result);
     if (view) {
       const card = el('div', null, `lab-pf-claim ui-card is-${view.tone}`);
       if (view.claim) card.append(el('strong', view.claim));
-      card.append(el('p', `모델: ${view.model}`), el('p', view.gain), el('p', view.progress, 'ui-caption'));
+      card.append(el('p', `푼 설정: ${view.setup}`), el('p', `모델: ${view.model}`), el('p', view.gain), el('p', view.progress, 'ui-caption'));
       if (view.files.length) card.append(el('p', `이 표들 안에서의 값입니다: ${view.files.join(' · ')}`, 'ui-caption'));
       if (view.stopped) card.append(el('p', '중지한 풀이입니다.', 'ui-caption'));
       if (view.diagnostic) card.append(el('p', view.diagnostic, 'ui-caption'));
@@ -2049,7 +2091,7 @@ export function mountLab({ doc = document, location = window.location, history =
       nodes.append(b);
     }
     lab.append(nodes);
-    if (!pf.grid) { if (asking && !pf.error) lab.append(el('p', '표를 불러오고 있습니다.', 'ui-muted')); return; }
+    if (!pf.grid) { if (asking && !pf.error) lab.append(el('p', '표를 불러오고 있습니다.', 'ui-muted')); renderMisses(lab, asking); return; }
     const node = result.nodes.find((n) => n.key === pf.grid.key);
     const kind = node?.kind ?? 'push';
     renderPfGrid(lab, pf.grid, kind);
@@ -2071,20 +2113,9 @@ export function mountLab({ doc = document, location = window.location, history =
         train.append(el('p', pf.graded.text, pf.graded.verdict === 'wrong' ? 'ui-banner ui-banner--warn' : 'ui-muted'), button('다음 문제', () => controller.pfAsk(), 'ui-btn ui-btn--primary'));
       }
     }
-    if (pf.misses.length) {
-      train.append(el('h3', '틀린 칸 복습', 'ui-h3'));
-      const list = el('ul', null, 'lab-pf-misses');
-      pf.misses.forEach((miss, index) => {
-        const item = el('li');
-        const b = button(`${miss.label} · ${miss.cls}`, () => controller.pfReview(index), 'ui-btn ui-btn--ghost');
-        b.disabled = !asking || pf.busy;
-        item.append(b);
-        list.append(item);
-      });
-      train.append(list);
-    }
-    train.append(el('p', PF_QUEUE_NOTE_KO, 'ui-caption'));
+    if (!pf.misses.length) train.append(el('p', PF_QUEUE_NOTE_KO, 'ui-caption'));
     lab.append(train);
+    renderMisses(lab, asking);
   }
 
   function paint(lab, status) {

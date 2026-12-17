@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PF_HONESTY_KO, PF_QUEUE_NOTE_KO, PF_REAL_DECK_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfModelName, pfNodeLabel,
-  pfPositions, pfProgressLine, pfQuestion,
+  pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey,
 } from '../server/drill-public/lab-format.js';
 
 const SHA = '0123abcd'.repeat(8);
@@ -117,4 +117,32 @@ test('calculator rows: an equal share is "+0.0%p"; a bubble cell that the servic
   const cell = icmBubbleRows(answer)[0].cells[0];
   assert.equal(cell.text, '—');
   assert.match(cell.note, /계산 한계/);
+});
+
+test('the sampled table\'s number is worded as what it bounds: the standard error of a pot share', () => {
+  assert.match(pfModelName({ modelKind: 'table-triple', tableStdErrBound: 0.005 }), /팟 지분 표준오차 상한 0\.50%p/);
+  assert.doesNotMatch(pfModelName({ modelKind: 'table-triple', tableStdErrBound: 0.005 }), /오차 한계/);
+});
+
+test('what was solved is read from the result\'s request: seats, stacks, ante and the value basis; ICM gains are named in their unit', () => {
+  const chips = { seats: 2, stacksBb: [10, 12.5], ante: false, payouts: null };
+  const icm = { seats: 3, stacksBb: [10, 10, 10], ante: true, payouts: [5000, 3000, 2000] };
+  assert.equal(pfRequestLabel(chips), '2인 · 스택 10·12.5BB · 앤티 없음 · 칩 EV');
+  assert.equal(pfRequestLabel(icm), '3인 · 스택 10·10·10BB · 빅블라인드 앤티 1BB · ICM 상금 5000/3000/2000');
+  assert.notEqual(pfSetupKey(chips), pfSetupKey({ ...chips, ante: true }));
+  assert.notEqual(pfSetupKey(chips), pfSetupKey({ ...chips, stacksBb: [10, 12] }));
+  assert.equal(pfSetupKey(chips), pfSetupKey({ ...chips }));
+  assert.equal(pfClaimView({ ...base, request: chips }).setup, pfRequestLabel(chips));
+  assert.doesNotMatch(pfClaimView({ ...base, request: chips }).gain, /ICM/);
+  assert.match(pfClaimView({ ...base, request: icm }).gain, /ICM 칩 환산 효용 기준/);
+  assert.match(pfClaimView({ ...base, claim: false, request: icm }).gain, /^덜 풀림 — .*ICM 칩 환산 효용 기준/);
+});
+
+test('a bubble cell carries its break-even win rate as text of its own, not only in the tooltip', () => {
+  const answer = { seats: [{ stack: 1, chipShare: 0.5, prizeShare: 0.5 }, { stack: 1, chipShare: 0.5, prizeShare: 0.5 }],
+    bubble: [[null, { status: 'ok', bf: 1.5, riskPremium: 0.1, breakEvenEquity: 0.6 }], [{ status: 'flat' }, null]] };
+  const cell = icmBubbleRows(answer)[0].cells[1];
+  assert.equal(cell.detail, '필요 60.0%');
+  assert.match(cell.note, /리스크 프리미엄 10\.0%p/);
+  assert.equal(icmBubbleRows(answer)[1].cells[0].detail, '');
 });

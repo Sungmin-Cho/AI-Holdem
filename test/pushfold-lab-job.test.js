@@ -203,3 +203,25 @@ test('four seats run in the independent-seats model with a pot of three at most,
   job.advance({ budgetMs: 0 });
   assert.equal(job.progress().phase, 'running');
 });
+
+test('a result is a fresh copy all the way down: changing the model or table names of one does not change the next', () => {
+  const job = createPushFoldJob(headsUp(), tables);
+  finish(job);
+  const first = job.result();
+  first.model.tables.pair.sha256 = 'changed';
+  first.model.name = 'changed';
+  assert.equal(job.result().model.tables.pair.sha256, pairSha);
+  assert.equal(job.result().model.name, 'exact-table');
+  const many = createPushFoldJob({ seats: 4, stacksBb: [10, 10, 10, 10], ante: false, payouts: null }, { ...tables, triple }, fakeOpen);
+  many.advance({ budgetMs: 0 });
+  for (let i = 0; i < 99; i += 1) many.advance({ budgetMs: 0 });
+  many.stop();
+  const one = many.result();
+  one.model.tables.pair.sha256 = 'changed';
+  one.model.assumptions.push('x');
+  if (one.model.showdowns) one.model.showdowns[2] = 'changed';
+  const two = many.result();
+  assert.equal(two.model.tables.pair.sha256, pairSha);
+  assert.ok(!two.model.assumptions.includes('x'));
+  if (two.model.showdowns) assert.notEqual(two.model.showdowns[2], 'changed');
+});

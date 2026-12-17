@@ -78,7 +78,7 @@ async function open(t, { script = {}, presets = PRESETS } = {}) {
   const $ = (id) => doc.getElementById(id);
   await until(() => $('f-seated').children.length > 0, 'the presets arrived');
   return {
-    doc, $, controller, sent, repeats,
+    doc, $, controller, sent, repeats, paintErrors,
     view: () => $('lab-view').textContent,
     cells: () => $('lab-view').querySelectorAll('.lab-cell'),
     buttons: () => [...$('lab-view').querySelectorAll('button')].map((b) => b.textContent),
@@ -231,7 +231,7 @@ test('the trainer on the page: a question, an answer, the grade, and the review 
   assert.match(page.view(), /이 칸은 푸시입니다/);
   assert.match(page.view(), /틀린 칸 복습/);
   assert.match(page.view(), /새로 고치면 사라집니다/);
-  assert.ok(page.buttons().includes('SB 푸시 · AA'));
+  assert.ok(page.buttons().includes('2인 · 스택 10·10BB · 앤티 없음 · 칩 EV · SB 푸시 · AA'));
   page.press('다음 문제');
   assert.doesNotMatch(page.view(), /이 칸은/);
 });
@@ -279,4 +279,67 @@ test('the trainer takes one answer per question: the answer buttons are off once
   assert.ok(answers().every((b) => !b.disabled));
   page.press('폴드');
   assert.ok(answers().every((b) => b.disabled));
+});
+
+test('the grid says which settings it was solved for, from the result and not from the form, and names the unit of an ICM gain', async (t) => {
+  const page = await open(t, { script: {
+    '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 500, converged: false, done: false } }
+      : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 500, converged: true, done: true }, result: result({ request: { seats: 2, stacksBb: [10, 10], ante: false, payouts: [6500, 3500] } }) }),
+    '/api/lab/pushfold-node': (path, init) => ({ ok: true, grid: grid(JSON.parse(init.body).key) }),
+  } });
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  page.$('pf-stacks').querySelectorAll('input')[0].value = '20';       // the form moves on; the result does not
+  assert.match(page.view(), /푼 설정: 2인 · 스택 10·10BB · 앤티 없음 · ICM 상금 6500\/3500/);
+  assert.match(page.view(), /ICM 칩 환산 효용 기준/);
+});
+
+test('the bubble table shows the win rate it needs as text in the cell', async (t) => {
+  const page = await open(t, { script: { '/api/lab/icm': ICM } });
+  page.$('tab-icm').click();
+  page.$('icm-form').dispatch('submit');
+  await until(() => page.view().includes('버블 팩터'), 'the tables');
+  assert.match(page.view(), /1\.20.*필요 54\.5%/);
+});
+
+test('leaving a tab takes its content off the screen even when the next paint fails', async (t) => {
+  const page = await open(t, { script: { '/api/lab/icm': ICM } });
+  page.$('tab-icm').click();
+  page.$('icm-form').dispatch('submit');
+  await until(() => page.view().includes('기대 상금 지분'), 'the share table');
+  const lookup = page.doc.getElementById.bind(page.doc);
+  page.doc.getElementById = (id) => { if (id === 'solve-line') throw new Error('a paint that fails'); return lookup(id); };
+  page.$('tab-pushfold').click();
+  assert.doesNotMatch(page.view(), /기대 상금 지분/);
+  assert.doesNotMatch(page.view(), /버블 팩터/);
+  page.doc.getElementById = lookup;
+  await page.controller.settled();
+  assert.ok(page.paintErrors.length >= 1, 'the paint did fail');
+  page.paintErrors.splice(0);       // the failure is the test's own
+});
+
+test('a miss of an earlier solve stays listed with its settings, and cannot be asked while another solve is on screen', async (t) => {
+  let stack = 10;
+  const page = await open(t, { script: {
+    '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 500, converged: false, done: false } }
+      : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 500, converged: true, done: true }, result: result({ request: { seats: 2, stacksBb: [stack, stack], ante: false, payouts: null } }) }),
+    '/api/lab/pushfold-node': (path, init) => ({ ok: true, grid: grid(JSON.parse(init.body).key, 0.02) }),
+  } });
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  page.press('이 자리에서 한 문제');
+  page.press('폴드');
+  const label = '2인 · 스택 10·10BB · 앤티 없음 · 칩 EV · SB 푸시 · AA';
+  assert.ok(page.buttons().includes(label));
+  stack = 20;
+  page.$('pf-stacks').querySelectorAll('input')[0].value = '20';
+  page.$('pf-stacks').querySelectorAll('input')[1].value = '20';
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.view().includes('푼 설정: 2인 · 스택 20·20BB'), 'the second solve');
+  const miss = [...page.$('lab-view').querySelectorAll('button')].find((b) => b.textContent === label);
+  assert.ok(miss, 'the miss is still listed');
+  assert.equal(miss.disabled, true);
+  assert.match(miss.title, /다시 풀면/);
 });

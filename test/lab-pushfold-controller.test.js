@@ -348,3 +348,115 @@ test('a gate check that finds the minute over covers the content at once, withou
   assert.equal(h.state.veiled, true);
   assert.equal(h.state.pf.icm, null);
 });
+
+const solveScript = (extra = {}) => ({
+  '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : DONE),
+  '/api/lab/pushfold-node': (path, options) => ({ ok: true, grid: gridOf(options.body.key, [1, 0.9, 0.05]) }),
+  ...extra,
+});
+const later = async (condition) => { for (let i = 0; i < 200 && !condition(); i += 1) await new Promise((resolve) => { setImmediate(resolve); }); };
+
+test('a completion poll that was in flight when the tab was left and came back is not painted: the result is read again', async () => {
+  const hold = deferred();
+  let gets = 0;
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => {
+      if (options.method === 'POST') return RUNNING;
+      gets += 1;
+      return gets === 1 ? hold.promise.then(() => ({ ...DONE, result: { ...RESULT, maxGain: 0.0099 } })) : { ...DONE, result: { ...RESULT, maxGain: 0.0011 } };
+    },
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();
+  await later(() => gets === 1);
+  const away = h.controller.setMode('icm');       // (queued behind the held look)
+  const back = h.controller.setMode('pushfold');
+  hold.resolve();
+  await poll; await away; await back; await h.controller.settled();
+  assert.equal(gets >= 2, true, 'a fresh gated read');
+  assert.equal(h.state.pf.result.maxGain, 0.0011, 'what is on screen came from the read made for this view');
+});
+
+test('overlapping node selections: only the latest one\'s grid is shown, and a failed latest one leaves no old grid behind', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-node': (path, options) => (options.body.key === '1:1' ? hold.promise.then(() => ({ ok: true, grid: gridOf('1:1', [0, 0, 0]) })) : { ok: true, grid: gridOf(options.body.key, [1, 0.9, 0.05]) }),
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  assert.equal(h.state.pf.grid.key, '0:');
+  const slow = h.controller.pfPick('1:1');
+  await later(() => h.requests.filter((r) => r.path === '/api/lab/pushfold-node').length === 2);
+  const fast = h.controller.pfPick('0:');
+  hold.resolve();
+  await slow; await fast; await h.controller.settled();
+  assert.equal(h.state.pf.nodeKey, '0:');
+  assert.equal(h.state.pf.grid.key, '0:');
+  // the same again, with the latest one failing
+  const hold2 = deferred();
+  const h2 = harness({ script: solveScript({
+    '/api/lab/pushfold-node': (path, options) => {
+      const nth = h2.requests.filter((r) => r.path === '/api/lab/pushfold-node').length;
+      if (nth === 1) return { ok: true, grid: gridOf('0:', [1, 0.9, 0.05]) };
+      return options.body.key === '1:1' ? hold2.promise.then(() => ({ ok: true, grid: gridOf('1:1', [0, 0, 0]) })) : { ok: false, code: 'CONNECTION' };
+    },
+  }) });
+  await h2.controller.setMode('pushfold');
+  await h2.controller.pfStart(form);
+  await h2.tick();
+  const a = h2.controller.pfPick('1:1');
+  await later(() => h2.requests.filter((r) => r.path === '/api/lab/pushfold-node').length === 2);
+  const b = h2.controller.pfPick('0:');
+  hold2.resolve();
+  await a; await b; await h2.controller.settled();
+  assert.equal(h2.state.pf.grid, null, 'the old grid of the node that was left is not there to train on');
+});
+
+test('a solve that was accepted while the tab was left stays the page\'s: its progress, its stop and its replacement', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({ '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? hold.promise.then(() => RUNNING) : DONE) }) });
+  await h.controller.setMode('pushfold');
+  const start = h.controller.pfStart(form);
+  await later(() => h.posts('/api/lab/pushfold-solve').length === 1);
+  const away = h.controller.setMode('icm');
+  const back = h.controller.setMode('pushfold');
+  hold.resolve();
+  await start; await away; await back; await h.controller.settled();
+  assert.equal(h.state.pf.solve.id, 'abc');
+  assert.equal(h.timers.length, 1, 'and it is looked at');
+  await h.tick();
+  assert.equal(h.state.pf.solve.phase, 'done');
+});
+
+test('a miss belongs to the solve it was missed in: the same node and hand of another solve is another spot, and review needs the same solve on screen', async () => {
+  let which = 'a';
+  const requestOf = (stack) => ({ ...RESULT.request, stacksBb: [stack, stack] });
+  const h = harness({ random: () => 0, script: {
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : { ...DONE, result: { ...RESULT, request: requestOf(which === 'a' ? 5 : 25) } }),
+    '/api/lab/pushfold-node': (path, options) => ({ ok: true, grid: gridOf(options.body.key, which === 'a' ? [1, 1, 1] : [0, 0, 0]) }),
+  } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart({ ...form, stacksBb: [5, 5] });
+  await h.tick();
+  h.controller.pfAsk();
+  h.controller.pfAnswer('fold');        // wrong in solve a: the push frequency is 100%
+  which = 'b';
+  await h.controller.pfStart({ ...form, stacksBb: [25, 25] });
+  await h.tick();
+  h.controller.pfAsk();
+  h.controller.pfAnswer('go');          // wrong in solve b: the push frequency is 0%
+  assert.equal(h.state.pf.misses.length, 2, 'not one miss for the same node and hand');
+  assert.deepEqual(h.state.pf.misses.map((m) => m.setupLabel), ['2인 · 스택 5·5BB · 앤티 없음 · 칩 EV', '2인 · 스택 25·25BB · 앤티 없음 · 칩 EV']);
+  const asked = h.requests.length;
+  await h.controller.pfReview(0);       // the miss of solve a, with solve b on screen
+  await h.controller.settled();
+  assert.equal(h.requests.length, asked, 'nothing is read, nothing is graded against the wrong frequencies');
+  h.controller.pfAsk();
+  assert.equal(h.state.pf.question.p, 0, 'solve b\'s question is untouched');
+  await h.controller.pfReview(1);
+  await h.controller.settled();
+  assert.equal(h.state.pf.question.p, 0);
+});
