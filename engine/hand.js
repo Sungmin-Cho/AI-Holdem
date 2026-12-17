@@ -106,8 +106,9 @@ function emptyStats() {
   };
 }
 
-// `field` (issue 406) names the setting a tournament-rules refusal is about, for callers
-// that report it (engine/init-options.js).
+// `field` (issues 406, 428) names the setting a refusal is about, for callers that report
+// it (engine/init-options.js, the game loop's check before init): the lobby's key for it.
+// The CLI answers with the code and message only.
 function throwBadConfig(message, field) {
   const error = new Error(message);
   error.code = 'BAD_CONFIG';
@@ -143,7 +144,7 @@ export function createGame({
   // A missing period keeps the old default of eight hands, unless the game
   // levels up by time instead.
   const levelEvery = requestedLevelEvery === undefined && !timed ? 8 : requestedLevelEvery;
-  if (dealBias !== undefined && !DEAL_BIAS_MODES.includes(dealBias)) throwBadConfig('dealBias는 off/light/strong이어야 합니다.');
+  if (dealBias !== undefined && !DEAL_BIAS_MODES.includes(dealBias)) throwBadConfig('dealBias는 off/light/strong이어야 합니다.', 'dealBias');
   if (resolvedMode !== 'tournament' && resolvedMode !== 'cash-training') {
     throwBadConfig('mode는 tournament 또는 cash-training이어야 합니다.');
   }
@@ -203,7 +204,7 @@ export function createGame({
     throwBadConfig('AI 0명은 참가자가 있을 때만 허용됩니다.');
   }
   if (K >= 1 && ((dealBias ?? 'off') !== 'off' || hints === 'on')) {
-    throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.');
+    throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.', 'hints');
   }
   // Every chip on the table must stay a safe integer: pots, the ICM and the summaries
   // add stacks up (a new game only; resume never calls createGame).
@@ -267,11 +268,11 @@ export function createGame({
 
   const resolvedShowdown = showdownPolicy ?? 'standard';
   if (resolvedShowdown !== 'open' && resolvedShowdown !== 'standard') {
-    throwBadConfig('showdownPolicy는 open 또는 standard여야 합니다.');
+    throwBadConfig('showdownPolicy는 open 또는 standard여야 합니다.', 'showdownPolicy');
   }
   const resolvedReplay = replayReveal ?? 'showdown';
   if (resolvedReplay !== 'all' && resolvedReplay !== 'showdown') {
-    throwBadConfig('replayReveal는 all 또는 showdown이어야 합니다.');
+    throwBadConfig('replayReveal는 all 또는 showdown이어야 합니다.', 'replayReveal');
   }
 
   // Issue 430: what a spectating audience (an eliminated player, a late joiner) is shown.
@@ -293,7 +294,7 @@ export function createGame({
   if (K >= 1) config.humanCount = 1 + K;
   if (dealBias !== undefined) { config.dealBias=dealBias; config.dealSelectionContractVersion=1; }
   if (hints !== undefined) {
-    if (!['on', 'off'].includes(hints)) throwBadConfig('hints는 on 또는 off여야 합니다.');
+    if (!['on', 'off'].includes(hints)) throwBadConfig('hints는 on 또는 off여야 합니다.', 'hints');
     config.hintContractVersion = 1; config.hints = hints;
   }
   if (resolvedMode === 'cash-training') {

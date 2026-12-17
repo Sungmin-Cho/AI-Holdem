@@ -144,7 +144,7 @@ import { createProfileStore } from './training-stores.js';
 import { ensureStudyService } from './study-service.js';
 import { assertNotSessionCatalogTarget, relayMayBeAlive } from '../engine/game-archive.js';
 import { blindsForLevel } from '../engine/hand.js';
-import { parseAiFlag, resolveInitOptions } from '../engine/init-options.js';
+import { dryRunNewGame, participantsDocumentOf, resolveNewGame } from '../engine/init-options.js';
 import {
   commitSession,
   ensureSessionStore,
@@ -737,13 +737,17 @@ export function engineInitFlags(args = {}) {
 
 export const applyModeDefaults = cliModeDefaults;
 
-// Issue 406: checks a new game's options - the tournament rules and the chip total over
+// Issues 406, 428: checks a new game's options - every setting engine init reads, over
 // every seat among them - before anything is locked, stopped or archived. The values are
 // serialized as the launcher writes them for `engine/cli.js init` and read with init's own
-// reading (engine/init-options.js), so what passes here is what init accepts.
+// reading (engine/init-options.js `resolveNewGame`, the function the CLI calls), then the
+// game init would build is tried in memory (`dryRunNewGame`), so what passes here is what
+// init accepts and a refusal names the same setting.
 const INIT_FLAG_FIELDS = {
   '--ai': 'aiCount', '--mode': 'mode', '--stack': 'stack', '--stack-bb': 'stack', '--hands': 'hands', '--blinds': 'blinds',
   '--level-every': 'levelEvery', '--level-minutes': 'levelMinutes', '--ante': 'ante', '--ante-bb-percent': 'anteBbPercent', '--payouts': 'payouts',
+  '--hints': 'hints', '--deal-bias': 'dealBias', '--showdown-policy': 'showdownPolicy', '--replay-reveal': 'replayReveal',
+  '--spectator-cards': 'spectatorCards', '--opponent-runtime': 'opponentRuntime', '--participants-file': 'participants',
 };
 // Issue 406: a launcher copies a payout list by index before anything reads it (never through
 // its iterator, which could give other shares than its elements), as the setup does; a list
@@ -757,14 +761,18 @@ function copyPayoutList(payouts) {
 // Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function assertNewGameRules({
   mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants, hostName,
+  opponentRuntime, showdownPolicy, replayReveal, hints, dealBias, spectatorCards, jevConfig,
 } = {}) {
   // `field` names the setup key, for the app's INVALID_SETUP answer.
   const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
-  // The roster counts seats for the payouts below: it is the one engine init takes, checked
-  // as init checks the participants file the launcher writes (engine/cli.js).
-  if (Array.isArray(participants) && participants.length >= 1) {
+  // The roster counts seats for the payouts below: it is the one engine init takes. The
+  // participants file the launcher writes for it is made and read as init reads it (size
+  // and roster included) - in memory, as nothing is written here.
+  const roster = Array.isArray(participants) && participants.length >= 1 ? participants : undefined;
+  let participantsText;
+  if (roster) {
     try {
-      validateParticipantList(participants, { hostName: hostName ?? '호스트' });
+      participantsText = JSON.stringify(participantsDocumentOf({ hostName, participants: roster }));
     } catch {
       refuse('participants', '참가자 목록이 올바르지 않습니다.');
     }
@@ -779,26 +787,41 @@ export function assertNewGameRules({
   for (const [field, value] of Object.entries({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, anteBbPercent })) {
     if (value !== undefined && typeof value !== 'string' && typeof value !== 'number') refuse(field === 'ai' ? 'aiCount' : field, `${field} 값의 형식이 올바르지 않습니다.`);
   }
+  // The policies, hints and the room's choice are text: a list or an object would read as
+  // the text it prints as.
+  for (const [field, value] of Object.entries({ showdownPolicy, replayReveal, hints, dealBias, spectatorCards })) {
+    if (value !== undefined && typeof value !== 'string') refuse(field, `${field} 값의 형식이 올바르지 않습니다.`);
+  }
   if (payouts !== undefined && typeof payouts !== 'string'
     && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every((share) => Number.isSafeInteger(share)))) {
     refuse('payouts', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.');
   }
-  const argv = ['--ai', String(ai), ...engineInitFlags({ stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands, ante, anteBbPercent, payouts })];
+  const argv = ['--ai', String(ai), ...engineInitFlags({
+    stack, levelEvery, levelMinutes, blinds, mode, stackBb, hands, ante, anteBbPercent, payouts,
+    opponentRuntime, showdownPolicy, hints, dealBias, replayReveal, spectatorCards,
+  })];
   const flags = {};
   for (let i = 0; i < argv.length; i += 2) {
     // engine/cli.js reads a value that starts with `--` as a missing value.
     if (argv[i + 1].startsWith('--')) refuse(INIT_FLAG_FIELDS[argv[i]] ?? 'stack', `옵션 ${argv[i]}의 값이 필요합니다.`);
     flags[argv[i].slice(2)] = argv[i + 1];
   }
+  if (roster) flags['participants-file'] = 'participants.json';
   try {
-    const aiCount = parseAiFlag(flags.ai);
-    // The launcher writes a participants file only for a non-empty roster.
-    const roster = Array.isArray(participants) && participants.length >= 1 ? participants : undefined;
-    resolveInitOptions(flags, { aiCount, participants: roster });
+    const resolved = resolveNewGame(flags, {
+      readParticipantsFile: () => ({ text: participantsText, bytes: Buffer.byteLength(participantsText) }),
+      // The launcher writes a JEV config only for the JEV runtime, and the one it validates below.
+      readJevConfig: () => undefined,
+    });
     // The table size createGame takes, whatever the payout structure: init would refuse a
     // larger table only after the launcher has locked and staged.
-    if (1 + (roster?.length ?? 0) + aiCount > 9) refuse('aiCount', '총 좌석은 2에서 9 사이여야 합니다.');
+    if (1 + (roster?.length ?? 0) + resolved.aiCount > 9) refuse('aiCount', '총 좌석은 2에서 9 사이여야 합니다.');
+    // The descriptor the launcher writes for the JEV runtime (initializePreparedSession).
+    if (resolved.opponentRuntime === 'jev') validateJevConfig(jevConfig ?? JEV_CONFIG);
+    // The game init would build, tried in memory: whatever else it refuses is refused here.
+    dryRunNewGame(resolved);
   } catch (error) {
+    if (error.code === 'BAD_CONFIG') refuse(error.field ?? 'setup', error.message);
     if (error.code !== 'USAGE' || error.field !== undefined) throw error;
     refuse(INIT_FLAG_FIELDS[error.flag] ?? 'stack', error.message);
   }
@@ -9241,7 +9264,10 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     // Issue 406: the payout list init receives is the one checked here - a copy taken by
     // index before the first await, so a caller that keeps the array cannot change it.
     payouts = copyPayoutList(payouts);
-    if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts });
+    // Issue 428: every setting init will read is checked here, before the lock and before the
+    // running relay is stopped (the runtime an explicit option names, as init would be told).
+    if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts,
+      opponentRuntime, showdownPolicy, replayReveal, hints, dealBias });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);
       if (opts.opponentRuntime !== undefined && opponentRuntime !== opts.opponentRuntime) throw jevError('OPPONENT_RUNTIME_MISMATCH');
@@ -10330,11 +10356,7 @@ export async function initializePreparedSession(gameDir, args) {
   const initArgs = ['init', '--ai', initArgText(args.ai), '--game-dir', gameDir, ...engineInitFlags(args)];
   if (Array.isArray(args.participants) && args.participants.length >= 1) {
     const file = path.join(gameDir, '.participants.json');
-    writeJsonAtomic(file, {
-      schemaVersion: 1,
-      hostName: args.hostName ?? '호스트',
-      participants: args.participants,
-    });
+    writeJsonAtomic(file, participantsDocumentOf({ hostName: args.hostName, participants: args.participants }));
     initArgs.push('--participants-file', file);
   }
   return new Promise((resolve, reject) => {
