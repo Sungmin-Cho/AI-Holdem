@@ -317,14 +317,16 @@ export async function runShortPhoneJourney(outDir, browserFactory = makeBrowser)
 
     // ---- A crowded header on a low phone: the notices and the help menu's inner buttons ----
     await viewport(host, 320, 405);
-    await hostEval(`(() => {
+    // The fake notices are put in and measured in ONE synchronous script (no await between): the
+    // lobby's paintNotices runs on every snapshot and would replace the list and, with no stored
+    // open state, hide it between two separate hostEval calls (#454). The help menu is wired by
+    // help-panel.js and is not repainted by snapshots, so its click and reads can follow in-script.
+    const header = JSON.parse(await hostEval(page(`
       document.querySelector('#notices').hidden = false;
       document.querySelector('#notices-count').textContent = '3';
       document.querySelector('#notices-toggle').setAttribute('aria-expanded', 'true');
-      const list = document.querySelector('#notices-list'); list.hidden = false;
-      list.replaceChildren(...['첫 알림', '둘째 알림', '셋째 알림'].map((text) => { const item = document.createElement('li'); item.textContent = text; return item; }));
-      return true; })()`);
-    const header = JSON.parse(await hostEval(page(`
+      const noticeList = document.querySelector('#notices-list'); noticeList.hidden = false;
+      noticeList.replaceChildren(...['첫 알림', '둘째 알림', '셋째 알림'].map((text) => { const item = document.createElement('li'); item.textContent = text; return item; }));
       window.scrollTo({ top: 0, behavior: 'instant' });
       const out = { notices: reachTop(document.querySelector('#notices-toggle')), list: [...document.querySelectorAll('#notices-list li')].map((node) => reachTop(node)) };
       document.querySelector('#help-menu').click();
