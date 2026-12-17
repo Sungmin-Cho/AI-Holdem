@@ -122,7 +122,12 @@ export async function runShortPhoneJourney(outDir, browserFactory = makeBrowser)
   // A real press: the browser's own pointer at the control's point, in the table frame when asked.
   const press = async (browser, selector, inFrame = false) => {
     if (inFrame) await browser(['frame', '#table']);
-    try { await browser(['snapshot', '-i']); await browser(['click', selector]); } finally { if (inFrame) await browser(['frame', 'main']); }
+    try {
+      // The pointer lands where the control is. A person scrolls it clear of the sticky header first, so do the same:
+      // the middle of the viewport (not the browser's own scroll, which can leave it right under the header).
+      await browser(['eval', `(() => { const n = document.querySelector(${JSON.stringify(selector)}); if (n) n.scrollIntoView({ block: 'center', inline: 'nearest' }); return Boolean(n); })()`]);
+      await browser(['snapshot', '-i']); await browser(['click', selector]);
+    } finally { if (inFrame) await browser(['frame', 'main']); }
   };
   const tableReady = (browser) => wait(async () => (await evaluate(browser, `(() => { const d = document.querySelector('#table')?.contentDocument; return Boolean(d && d.readyState !== 'loading' && d.body && d.querySelector('.table')); })()`)) === true, 'table document');
   const overlayOpen = async () => JSON.parse(await hostEval(frameState(`return doc.querySelector('#review-overlay')?.hidden === false;`)));
