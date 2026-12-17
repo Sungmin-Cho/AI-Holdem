@@ -25,13 +25,16 @@ export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 
 // 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
 // Pin a heavy new file in the NAMED shard with the lowest max in that table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
 export const NAMED = {
-  // lobby-engine-fault (#383): 8.7 / 5.2 min on Windows Node 20 / 22 and 6.7 / 4.2 on Linux at 5e60360; unnamed, it put learning-b at 37 and Linux rest at 36 of 40.
-  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js', 'timed-levels-loop.test.js'],
+  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'timed-levels-loop.test.js'],
   'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
-  loop: ['game-loop.test.js'],
+  // lobby-engine-fault (#383): 8.7 / 5.2 min on Windows Node 20 / 22 and 6.7 / 4.2 on Linux at 5e60360; unnamed, it put learning-b at 37 and Linux rest at 36 of 40.
+  // #397 records the real relay: 11.4-12.6 / 8.6-8.9 min on Windows and 9.6 / 6.2 on Linux in the first two
+  // runs of its PR, which put study-a at 37.1-39.8 min on Node 20. Moved from study-a to loop, the lowest
+  // shard in those runs (17.5 / 13.2 min). Its Linux partition is services (ci-linux-partitions.mjs).
+  loop: ['game-loop.test.js', 'lobby-engine-fault.test.js'],
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js', 'game-loop-body-deadline.test.js'],
   // study-lock-followups (#388, #393): several study service starts; recovery had the lowest max in the #394 table
   // (27.1 / 27.2 min on Windows Node 20 / 22), and its Linux partition, loops, 21.9 / 20.1.

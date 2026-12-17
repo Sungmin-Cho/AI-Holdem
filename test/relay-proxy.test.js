@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { SPECTATOR_ID } from '../shared/viewer-access.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import {
@@ -280,6 +281,25 @@ test('#270 an upstream relay that drops an SSE stream ends the proxied stream an
   assert.deepEqual([h.relay.seen.connections, h.loop.calls.listener], [2, 2], 'the next request is a fresh verified connection');
 });
 
+// #397: the relay's socket lost before the stream's headers (tools/app-server.js openUpstream's request
+// error): the app answers the table 409 APP_UNAVAILABLE, which app-transport.js retries, and keeps serving.
+test('#397 an upstream relay lost before the stream\'s headers is answered 409 APP_UNAVAILABLE, and the next attach is served', { timeout: TIMEOUT }, async (t) => {
+  const h = await boot(t);
+  h.relay.cutNext('/api/events');
+  const refused = await fetch(h.hostUrl('events'), { headers: h.hostHeaders() });
+  assert.deepEqual({ status: refused.status, type: refused.headers.get('content-type'), body: await refused.text() },
+    { status: 409, type: 'application/json', body: JSON.stringify({ code: 'APP_UNAVAILABLE' }) });
+  assert.deepEqual([h.relay.seen.requests.map(({ path }) => path), h.relay.seen.connections], [['/api/events'], 1], 'the relay saw the attach, on one connection');
+  const again = await fetch(h.hostUrl('events'), { headers: h.hostHeaders() });
+  assert.equal(again.status, 200);
+  const reader = again.body.getReader();
+  let text = '';
+  while (!text.includes('\n\n')) { const { value, done } = await reader.read(); assert.equal(done, false, `the next attach reaches the relay's stream: ${JSON.stringify(text)}`); text += Buffer.from(value).toString('latin1'); }
+  await reader.cancel();
+  assert.equal(text.split('\n\n')[0], 'data: hello', 'the relay\'s first record, whole');
+  assert.deepEqual([h.relay.seen.requests.length, h.relay.seen.connections], [2, 2], 'a fresh connection for the next attach');
+});
+
 for (const viewer of ['host', 'participant', 'spectator']) {
   test(`#270 a ${viewer} disconnect during SSE backpressure closes upstream and permits a fresh request`, { timeout: TIMEOUT }, async (t) => {
     const h = await boot(t);
@@ -413,6 +433,63 @@ test('#270 SSE opens a verified fresh connection and ends when the binding is re
   assert.equal(refused.status, 503);
   assert.equal(seen.connections, connectionsBefore, 'no reconnect reaches the relay while there is no verified binding');
   assert.equal(h.relay.seen.requests.filter((request) => request.path === '/api/events').length, 2);
+});
+
+// #397: the app passes a game answer on chunk by chunk (tools/app-server.js, the forwarding loop), and ends
+// it, cleanly, at the first chunk it meets once the relay's binding has changed or the app holds another
+// game: the table gets the chunks forwarded before that, as the relay wrote them, and the end of the body,
+// with no error (test/host-fold-fault-resume.test.js leaves that order to this contract). It reads no
+// more of the relay's answer: the relay's connection is cut while its answer is still open.
+test('#397 an answer the app forwards in chunks ends cleanly after the chunks it passed on when the binding or the game changes', { timeout: TIMEOUT }, async (t) => {
+  const chunks = ['{"ok":true,"decisionId":"d-1-preflop-0",', '"requestId":null,', '"phase":"unreceived"}'];
+  for (const [label, change] of [
+    ['the relay\'s binding is replaced between the chunks', (h) => { h.loop.state.binding = { ...h.loop.state.binding }; }],
+    ['the app holds another game between the chunks, its binding kept', (h) => { h.manager.current = { ...h.manager.current, gameId: randomUUID() }; }],
+    ['nothing changes between the chunks', null],
+  ]) {
+    await t.test(label, async (t) => {
+      const h = await boot(t);
+      const split = h.relay.splitNext('/api/action-status', ...chunks);
+      const response = await fetch(h.hostUrl('action-status'), { headers: h.hostHeaders() });
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader(), decoder = new TextDecoder();
+      // The first chunk reaches the table before anything changes.
+      let passed = '';
+      while (passed.length < chunks[0].length) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false, 'the first chunk reaches the table');
+        passed += decoder.decode(value, { stream: true });
+      }
+      assert.equal(passed, chunks[0], 'the first chunk, as the relay wrote it');
+      change?.(h);
+      // The relay writes its second chunk; with nothing changed, its last one too.
+      split.release();
+      if (!change) split.release();
+      // The rest of the body, read to its end within a bound: a clean end (a cut connection would reject
+      // the read), and an end that does not wait for the relay's answer to end.
+      let rest = '', timer;
+      const ended = (async () => {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return;
+          rest += decoder.decode(value, { stream: true });
+        }
+      })();
+      try {
+        await Promise.race([ended, new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('the table\'s answer did not end')), 10_000); })]);
+      } finally { clearTimeout(timer); }
+      rest += decoder.decode();
+      if (change) {
+        assert.equal(passed + rest, chunks[0], 'the table gets the chunk passed on before the change, and nothing after it');
+        assert.throws(() => JSON.parse(passed + rest), SyntaxError, 'a non-empty body that is not whole JSON');
+        assert.equal(await split.closed, false, 'the app cut the relay\'s connection while its answer was open');
+      } else {
+        assert.deepEqual(JSON.parse(passed + rest), { ok: true, decisionId: 'd-1-preflop-0', requestId: null, phase: 'unreceived' }, 'the whole answer');
+        assert.equal(await split.closed, true, 'the relay ended its answer');
+      }
+      assert.deepEqual([h.relay.seen.requests.length, h.relay.seen.connections], [1, 1], 'one relay request, on one connection');
+    });
+  }
 });
 
 test('#270 a redirect from the relay is not followed with the session token', { timeout: TIMEOUT }, async (t) => {

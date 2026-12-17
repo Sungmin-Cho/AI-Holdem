@@ -2,6 +2,7 @@
 // the production `createRelayAccess` factory with deterministic OS seams, and an app server
 // around them. The listener's raw `connections`/`requests` counters are the leak boundary:
 // a denied request must leave both at zero, whatever status the app answers with.
+import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +25,9 @@ const relayAccessModule = await import('../../tools/relay-access.js').catch(() =
 export async function fakeRelay({ snapshotExtra = {} } = {}) {
   const seen = { connections: 0, requests: [], redirectTo: null };
   const streams = new Set();
+  // #397: an answer the relay writes in chunks (`splitNext`): the next request on that path gets the first
+  // chunk at once and each next one when the case lets it go, the last ending the answer.
+  const splits = new Map(), cuts = new Set();
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
@@ -36,11 +40,28 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
         headers: req.headers,
         body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : null,
       });
+      // #397: the next request on a path in `cuts` loses its socket before the relay writes its headers.
+      if (cuts.delete(url.pathname)) { req.socket.destroy(); return; }
       if (url.pathname === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('data: hello\n\n');
         streams.add(res);
         res.on('close', () => streams.delete(res));
+        return;
+      }
+      const split = splits.get(url.pathname);
+      if (split) {
+        splits.delete(url.pathname);
+        res.on('error', () => {});
+        res.writeHead(200, { 'content-type': 'application/json' });
+        let at = 0;
+        split.write = () => {
+          if (res.destroyed || at >= split.chunks.length) return;
+          const chunk = split.chunks[at++];
+          if (at === split.chunks.length) res.end(chunk); else res.write(chunk);
+        };
+        split.write();
+        res.on('close', () => split.closed.resolve(res.writableFinished));
         return;
       }
       if (seen.redirectTo) {
@@ -59,6 +80,20 @@ export async function fakeRelay({ snapshotExtra = {} } = {}) {
     seen,
     port: server.address().port,
     openStreams: () => streams.size,
+    // The next answer on `pathname`, written as `chunks`: the first once the request arrives, and each
+    // `release()` the next (the last ends the answer). `closed` resolves once its connection closed: true
+    // when the relay had ended the answer itself, false when the connection was cut before.
+    splitNext: (pathname, ...chunks) => {
+      const split = { chunks, write: null, closed: deferred() };
+      splits.set(pathname, split);
+      return {
+        release: () => { assert.ok(split.write, 'the answer was requested'); split.write(); },
+        closed: split.closed.promise,
+      };
+    },
+    // #397: the next request on `pathname` reaches the relay, whose socket then goes away before any header
+    // (a relay crash seen from the proxy before it answers).
+    cutNext: (pathname) => { cuts.add(pathname); },
     push: (text) => { for (const res of streams) res.write(text); },
     // Abruptly closes every open event stream's socket (a relay crash seen from the proxy).
     drop: () => { for (const res of streams) res.destroy(); },
