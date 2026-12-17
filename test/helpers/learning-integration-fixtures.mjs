@@ -176,7 +176,7 @@ const LAG_SAMPLE_MS = 50;
 // A request that ran out of time says why it can be told apart: this process's event loop (the loop under test runs
 // in it, and a synchronous stretch of it holds every timer and socket here) against the relay (an /api/health asked
 // right after, which a relay busy for the whole window would not answer either).
-async function describeTimeout(lock, route, startedAt, lagMs, budgetMs) {
+async function describeTimeout(lock, route, elapsedMs, lagMs, budgetMs) {
   let health;
   const probeStarted = performance.now();
   try {
@@ -185,7 +185,7 @@ async function describeTimeout(lock, route, startedAt, lagMs, budgetMs) {
   } catch (error) {
     health = `/api/health failed after ${Math.round(performance.now() - probeStarted)} ms (${error?.code ?? error?.name})`;
   }
-  return `relay ${route} did not answer within ${budgetMs} ms (${Math.round(performance.now() - startedAt)} ms elapsed; `
+  return `relay ${route} did not answer within ${budgetMs} ms (${Math.round(elapsedMs)} ms elapsed; `
     + `this process's event loop was held up at most ${Math.round(lagMs)} ms at a time during it; afterwards ${health})`;
 }
 
@@ -209,8 +209,9 @@ export async function relayRequest(lock, route, body, { timeoutMs = RELAY_REQUES
     if (error?.name !== 'TimeoutError') throw error;
     // The lag the sampler saw ends at its last tick; a block still going when the abort fired counts too.
     const heldUp = Math.max(lag, performance.now() - last - LAG_SAMPLE_MS);
+    const elapsed = performance.now() - startedAt;
     clearInterval(sampler);
-    throw Object.assign(new Error(await describeTimeout(lock, route, startedAt, heldUp, timeoutMs), { cause: error }),
+    throw Object.assign(new Error(await describeTimeout(lock, route, elapsed, heldUp, timeoutMs), { cause: error }),
       { name: 'TimeoutError', code: error.code });
   } finally {
     clearInterval(sampler);

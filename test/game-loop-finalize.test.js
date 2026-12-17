@@ -1955,9 +1955,15 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
     () => readLoopLog(gameDir).some((entry) => entry.event === 'finalize-start'),
     'finalize가 시작되지 않았다',
   );
-  // The coach round is running and parked on its gate: the stop lands while finalization waits for it, not while it is
-  // still on the heartbeat child before that.
-  await waitFor(() => upper.starts.length >= 1, 'finalizing 중 코치 round가 시작되지 않았다');
+  // Finalization has left the heartbeat step and is waiting for the parked coach round (the stage that logs
+  // `training-settle-start`): the stop lands there, whatever the runner's speed, not on an earlier step.
+  await waitFor(
+    () => {
+      const events = readLoopLog(gameDir).map((entry) => entry.event);
+      return events.indexOf('training-settle-start', events.indexOf('finalize-start')) !== -1;
+    },
+    'finalization이 코치 settle 단계에 들어가지 않았다',
+  );
   await new Promise((resolve) => setTimeout(resolve, STOP_STALL_MS));
   const stopping = loop.requestStop();
   const result = await running;
