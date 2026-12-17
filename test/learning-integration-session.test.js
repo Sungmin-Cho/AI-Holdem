@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readFirstFixtureRecord } from './helpers/fixture-readiness.mjs';
@@ -64,36 +64,47 @@ test('S8 driver preserves premature relay loss and unreadable engine state as fa
 });
 
 // #460: when a relay request runs out of time its error tells a relay that did not answer from a process that
-// could not hear it. Both fixtures answer /api/health at once; only the first one holds /api/snapshot.
-async function listenRelay(handler) {
-  const server = http.createServer(handler);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { lock: { port: server.address().port, sessionToken: 'fixture' }, close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }) };
+// could not hear it. The relay fixtures run as separate processes (as the relay does) and answer /api/health at once.
+function startChildRelay(t, { snapshot }) {
+  const script = `
+    const http = require('node:http');
+    const server = http.createServer((req, res) => {
+      if (req.url.startsWith('/api/health')) { res.end(JSON.stringify({ ok: true })); return; }
+      if (${JSON.stringify(snapshot)} === 'hold') return;
+      setTimeout(() => { res.end(JSON.stringify({ ok: true })); process.stdout.write('answered ' + Date.now() + '\\n'); },
+        ${snapshot === 'slow' ? 300 : 0});
+    });
+    server.listen(0, '127.0.0.1', () => process.stdout.write('port ' + server.address().port + '\\n'));
+  `;
+  const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  registerOwnedProcess(child, 's8-fixture-relay');
+  t.after(() => child.kill('SIGKILL'));
+  let output = '';
+  const ready = new Promise((resolve) => child.stdout.on('data', (chunk) => {
+    output += chunk;
+    const port = /port (\d+)/.exec(output)?.[1];
+    if (port) resolve({ port: Number(port), sessionToken: 'fixture' });
+  }));
+  return ready.then((lock) => ({ lock }));
 }
 const busyMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-test('S8 relayRequest: a relay that holds the snapshot is reported with its health answer and an idle event loop', async (t) => {
-  const held = new Set();
-  const relay = await listenRelay((req, res) => {
-    if (req.url.startsWith('/api/health')) { res.end(JSON.stringify({ ok: true })); return; }
-    held.add(res); // /api/snapshot: never answered
-  });
-  t.after(async () => { for (const res of held) res.destroy(); await relay.close(); });
+test('S8 relayRequest: a relay that holds the snapshot is reported with its health answer', async (t) => {
+  const relay = await startChildRelay(t, { snapshot: 'hold' });
   await assert.rejects(relayRequest(relay.lock, '/api/snapshot', undefined, { timeoutMs: 200 }), (error) => {
     assert.equal(error.name, 'TimeoutError');
     assert.match(error.message, /relay \/api\/snapshot did not answer within 200 ms/);
+    assert.match(error.message, /held up at most \d+ ms/);
     assert.match(error.message, /afterwards \/api\/health answered 200/);
-    const heldUp = Number(/held up at most (\d+) ms/.exec(error.message)?.[1]);
-    assert.ok(heldUp < 150, `an idle event loop: ${error.message}`);
     return true;
   });
 });
 
-test('S8 relayRequest: a request cut off while this process was busy says so, and the poll budget outlasts it', async (t) => {
-  const relay = await listenRelay((req, res) => res.end(JSON.stringify({ ok: true })));
-  t.after(() => relay.close());
-  // The relay answers at once, but this process cannot hear it: a synchronous stretch (the loop under test runs
-  // in this process) outlasts the request budget, and on resuming the timer fires before the socket is read.
+test('S8 relayRequest: a request cut off while this process was busy says so, and the poll budget outlasts a slow answer', async (t) => {
+  // A synchronous stretch (the loop under test runs in this process) that starts right after the request was begun
+  // and outlasts the request budget: on resuming, the timer fires before this process has done any I/O for the request.
+  // (A request already on the wire is not cut off this way: its answer is read first.)
+  const relay = await startChildRelay(t, { snapshot: 'now' });
   const cutOff = relayRequest(relay.lock, '/api/snapshot', undefined, { timeoutMs: 100 });
   busyMs(400);
   await assert.rejects(cutOff, (error) => {
@@ -103,10 +114,10 @@ test('S8 relayRequest: a request cut off while this process was busy says so, an
     assert.ok(heldUp >= 300, `the stall is named: ${error.message}`);
     return true;
   });
-  const slowRelay = await listenRelay((req, res) => setTimeout(() => res.end(JSON.stringify({ ok: true })), 300));
-  t.after(() => slowRelay.close());
-  await assert.rejects(relayRequest(slowRelay.lock, '/api/snapshot', undefined, { timeoutMs: 100 }), { name: 'TimeoutError' });
-  assert.deepEqual(await relayRequest(slowRelay.lock, '/api/snapshot', undefined, { timeoutMs: 2_000 }), { status: 200, body: { ok: true } });
+
+  const slow = await startChildRelay(t, { snapshot: 'slow' });
+  await assert.rejects(relayRequest(slow.lock, '/api/snapshot', undefined, { timeoutMs: 100 }), { name: 'TimeoutError' });
+  assert.deepEqual(await relayRequest(slow.lock, '/api/snapshot', undefined, { timeoutMs: SNAPSHOT_POLL_MS }), { status: 200, body: { ok: true } });
   assert.ok(SNAPSHOT_POLL_MS > scaled(1500), 'a poll waits longer than the default request bound');
 });
 

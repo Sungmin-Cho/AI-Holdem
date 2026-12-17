@@ -1925,11 +1925,13 @@ test('startExternalServer waits for a relay that starts after its first polls an
 });
 
 // #410: the stop must land inside the finalization budget, and "inside" was a race between the runner and a
-// 1 s result wait on the real clock (FINALIZATION_ABORTED on a loaded Windows runner). The loop's own
-// monotonic clock is held still, so the budget cannot run out while the stop is on its way — whatever the
-// runner does. The stall below is longer than the whole nominal budget: on the real clock the stop that follows
-// it would arrive after the result-wait cutoff and the deadline, which is what a loaded runner did by itself.
-const STOP_STALL_PAST_BUDGET_MS = 2_500;
+// 1 s result wait on the real clock (FINALIZATION_ABORTED on a loaded Windows runner). The loop's own monotonic
+// clock is held still, so the budget cannot run out while the stop is on its way, whatever the runner does. The
+// budgets stay at the platform defaults — a small one would also cap every real child the loop starts under the
+// finalization deadline (a child's timeout is the time left on that clock). The stall is real time that passes
+// between the start of finalization and the stop: longer than the 2 s / 1 s budgets this test used to run on, which
+// on the real clock put the stop after the result-wait cutoff and the deadline, as a loaded runner did by itself.
+const STOP_STALL_MS = 2_500;
 
 test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
@@ -1940,7 +1942,7 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
   const heldNs = process.hrtime.bigint();
   const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper,
-    loopOpts: { finalizeBudgetMs: 2_000, finalizeCutoffLeadMs: 1_000, monotonicNs: () => heldNs },
+    loopOpts: { monotonicNs: () => heldNs },
   });
   await loop.resume();
   const running = loop.run();
@@ -1948,7 +1950,7 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
     () => readLoopLog(gameDir).some((entry) => entry.event === 'finalize-start'),
     'finalize가 시작되지 않았다',
   );
-  await new Promise((resolve) => setTimeout(resolve, STOP_STALL_PAST_BUDGET_MS));
+  await new Promise((resolve) => setTimeout(resolve, STOP_STALL_MS));
   const stopping = loop.requestStop();
   const result = await running;
   await stopping;
