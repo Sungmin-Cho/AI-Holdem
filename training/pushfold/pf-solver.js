@@ -1,12 +1,14 @@
-// The push/fold solver of #413 (PR-B1, ICM utility and short stacks in PR-B2a): discounted CFR over a showdown
-// source, 2 or 3 seats, in chips or in the chip-equivalent ICM utility.
+// The push/fold solver of #413 (PR-B1, ICM utility and short stacks in PR-B2a, the re-shove in PR-B2b): discounted
+// CFR over a showdown source, 2 or 3 seats, in chips or in the chip-equivalent ICM utility.
 //
-// A decision node is (seat, who before it is in); each seat decides at most once on a path, so a seat's best
+// A decision node is (seat, what the seats before it chose; with an open the opener answers after every other seat); each seat decides at most once on a path, so a seat's best
 // response is the sum over its nodes and own classes of the best action there. Every node of every seat is
 // updated from the same strategy at each iteration (simultaneous), with the DCFR discounts alpha 1.5, beta 0,
 // gamma 2 written out below; no randomness, no clock, no pow/log/exp, and one fixed order of summation, so
 // the same input gives the same bytes however the iterations are cut up.
-import { PushFoldError, buildGame, validateSpec } from './pf-game.js';
+import {
+  PushFoldError, beforeMask, buildGame, validateSpec,
+} from './pf-game.js';
 import { payoffOf, usesIcm } from './pf-utility.js';
 
 const CHECK_EVERY = 25;
@@ -26,11 +28,40 @@ function checkSource(spec, source) {
   }
 }
 
+/**
+ * The opening range of a re-shove: one fraction in [0, 1] per class, how much of the class the opener opens with.
+ * It is required with `spec.open` and refused without it; the solver copies it and reports the copy.
+ */
+function checkOpening(spec, source, options) {
+  if (options !== undefined && (options === null || typeof options !== 'object')) throw refuse('the solver options are an object');
+  const opening = options === undefined ? undefined : options.opening;
+  if (spec.open === undefined) {
+    if (opening !== undefined) throw refuse('an opening range needs a spec with an open');
+    return undefined;
+  }
+  if (!Array.isArray(opening) && !(opening instanceof Float64Array)) throw refuse('a spec with an open needs options.opening: an array or Float64Array of one fraction per class');
+  if (opening.length !== source.classes) throw refuse(`options.opening needs ${source.classes} fractions, not ${opening.length}`);
+  const fractions = new Float64Array(source.classes);
+  for (let c = 0; c < source.classes; c += 1) { // by index: a hole is not a fraction
+    const f = opening[c];
+    if (!(typeof f === 'number' && f >= 0 && f <= 1)) throw refuse(`the opening fraction of class ${c} is ${typeof f === 'number' ? f : typeof f}, not a number in [0, 1]`);
+    fractions[c] = f;
+  }
+  return fractions;
+}
+
+// The smallest weight that a dealt cell of an opening game may have, as the product of its deal weight relative to the
+// heaviest deal and its fraction relative to the largest fraction. Below it a product with an action probability is no
+// longer a number the arithmetic keeps (and a gain per opened hand is not worth reading).
+const MIN_RELATIVE_OPENING = 1e-12;
+
 /** Everything that depends only on the spec and the source: end-state payoffs per cell, weights, node tables. */
-function prepare(rawSpec, source) {
+function prepare(rawSpec, source, options) {
   const spec = validateSpec(rawSpec);
+  if (spec.maxIn !== undefined) throw new PushFoldError('PF_UNSUPPORTED', 'a pot cap (maxIn) is solved by createIndependentSolver, not by the table solver');
   if (spec.players > 3) throw new PushFoldError('PF_UNSUPPORTED', 'the solver handles 2 and 3 seats; more seats are a later change');
   checkSource(spec, source);
+  const opening = checkOpening(spec, source, options);
   const game = buildGame(spec);
   const n = game.players;
   const C = source.classes;
@@ -50,7 +81,7 @@ function prepare(rawSpec, source) {
   let stride = 0;
   terminals.forEach((terminal, ti) => {
     for (let seat = 0; seat < n; seat += 1) {
-      const prefix = terminal.bits & ((1 << seat) - 1);
+      const prefix = terminal.bits & beforeMask(game, seat);
       const index = (terminal.decided >> seat) & 1 ? nodeAt.get(`${seat}:${prefix}`) : undefined;
       nodeOf[ti * n + seat] = index === undefined ? -1 : index;
       bitOf[ti * n + seat] = (terminal.bits >> seat) & 1;
@@ -84,6 +115,8 @@ function prepare(rawSpec, source) {
   for (let i = 0; i < n; i += 1) capacity *= C;
   const cls = new Uint8Array(capacity * n);
   const weight = new Float64Array(capacity);
+  const thin = opening === undefined ? null : new Float64Array(capacity); // the opener's fraction of each dealt cell
+  let topFraction = 0;
   const paid = new Float64Array(capacity * Math.max(stride, 1));
   let count = 0;
   const tuple = new Array(n).fill(0);
@@ -92,9 +125,13 @@ function prepare(rawSpec, source) {
       for (let c = 0; c < C; c += 1) { tuple[depth] = c; visit(depth + 1); }
       return;
     }
-    const w = source.weight(...tuple);
-    if (!(w >= 0) || !Number.isFinite(w)) throw refuse(`the weight of ${tuple} is ${w}`);
-    if (w === 0) return;
+    const base = source.weight(...tuple);
+    if (!(base >= 0) || !Number.isFinite(base)) throw refuse(`the weight of ${tuple} is ${base}`);
+    if (base === 0) return;
+    const fraction = opening === undefined ? 1 : opening[tuple[spec.open.seat]];
+    if (fraction === 0) return; // the opener never holds this class
+    if (opening !== undefined && fraction > topFraction) topFraction = fraction;
+    const w = base;
     const probs = source.outcomes(...tuple);
     if (!probs || probs.length !== O) throw refuse(`outcomes of ${tuple} must list ${O} probabilities`);
     let mass = 0;
@@ -105,6 +142,7 @@ function prepare(rawSpec, source) {
     if (!(Math.abs(mass - 1) <= 1e-6)) throw refuse(`the outcomes of ${tuple} add up to ${mass}, not 1`);
     for (let seat = 0; seat < n; seat += 1) cls[count * n + seat] = tuple[seat];
     weight[count] = w;
+    if (thin !== null) thin[count] = fraction;
     for (const sd of showdown) {
       for (let k = 0; k < sd.stored.length; k += 1) {
         let value = 0;
@@ -118,6 +156,21 @@ function prepare(rawSpec, source) {
   let totalWeight = 0;
   for (let cell = 0; cell < count; cell += 1) totalWeight += weight[cell];
   if (!(totalWeight > 0)) throw refuse('the source deals no hand at all');
+  if (opening !== undefined) {
+    // A gain is per opened hand: each dealt cell weighs its deal times the opener's fraction, each divided by the
+    // largest of its kind (the deals' own, the fractions'), so neither a source of tiny weights nor a range of
+    // tiny fractions loses anything to underflow. A cell far below the largest would lose its own precision:
+    // that is refused, not silently rounded.
+    let topBase = 0;
+    for (let cell = 0; cell < count; cell += 1) if (weight[cell] > topBase) topBase = weight[cell];
+    for (let cell = 0; cell < count; cell += 1) {
+      const relative = (weight[cell] / topBase) * (thin[cell] / topFraction);
+      if (!(relative >= MIN_RELATIVE_OPENING)) throw refuse(`a dealt cell weighs ${relative} (its deal weight over the heaviest times its fraction over the largest), below ${MIN_RELATIVE_OPENING}`);
+      weight[cell] = relative;
+    }
+    totalWeight = 0;
+    for (let cell = 0; cell < count; cell += 1) totalWeight += weight[cell];
+  }
 
   const seatOfNode = Int32Array.from(nodes.map((node) => node.seat));
   const pIn = new Float64Array(m);
@@ -181,8 +234,10 @@ function prepare(rawSpec, source) {
   // Earlier seats' actions on the way to each node: [node, bit] pairs.
   const chain = nodes.map((node) => {
     const links = [];
-    for (let j = 0; j < node.seat; j += 1) {
-      const earlier = nodeAt.get(`${j}:${node.prefix & ((1 << j) - 1)}`);
+    const before = beforeMask(game, node.seat);
+    for (let j = 0; j < n; j += 1) {
+      if (!((before >> j) & 1)) continue;
+      const earlier = nodeAt.get(`${j}:${node.prefix & beforeMask(game, j)}`);
       if (earlier !== undefined) links.push([earlier, (node.prefix >> j) & 1]); // a seat with no decision here is not a factor
     }
     return links;
@@ -210,9 +265,12 @@ function prepare(rawSpec, source) {
   }
 
   return {
-    spec, game, source, C, m, n, nodes, totalWeight, values, gainsOf, reachOf,
+    spec, game, source, C, m, n, nodes, totalWeight, values, gainsOf, reachOf, opening,
   };
 }
+
+/** The open as it was solved: the spec's open and the fractions that were used (a fresh array each time). */
+const openEcho = (model) => ({ ...model.spec.open, fractions: Array.from(model.opening) });
 
 const utilityCopy = (utility) => (utility.kind === 'icm' ? { kind: 'icm', prizes: [...utility.prizes] } : { kind: 'chip' });
 
@@ -222,6 +280,7 @@ function profileFrom(model, sigma, extra) {
   return {
     ...extra,
     ...(model.spec.utility === undefined ? {} : { utility: utilityCopy(model.spec.utility) }),
+    ...(model.spec.open === undefined ? {} : { open: openEcho(model) }),
     cardModel: model.source.cardModel,
     tableStdErrBound: model.source.stdErrBound,
     nodes: nodes.map((node, k) => ({
@@ -233,8 +292,8 @@ function profileFrom(model, sigma, extra) {
 }
 
 /** Gain and reach of a given profile `acts` (node key -> in-probability per class). */
-export function analyzeProfile(spec, source, acts) {
-  const model = prepare(spec, source);
+export function analyzeProfile(spec, source, acts, options) {
+  const model = prepare(spec, source, options);
   const sigma = new Float64Array(model.m * model.C);
   model.nodes.forEach((node, k) => {
     const row = acts?.[node.key];
@@ -246,11 +305,13 @@ export function analyzeProfile(spec, source, acts) {
   });
   const gains = model.gainsOf(sigma, new Float64Array(model.m * model.C * 2));
   const reach = Object.fromEntries(model.reachOf(sigma).map((r, k) => [model.nodes[k].key, r]));
-  return { gains, reach };
+  return {
+    gains, reach, ...(model.spec.open === undefined ? {} : { open: openEcho(model) }),
+  };
 }
 
-export function createSolver(rawSpec, source) {
-  const model = prepare(rawSpec, source);
+export function createSolver(rawSpec, source, options) {
+  const model = prepare(rawSpec, source, options);
   const {
     spec, m, C,
   } = model;
@@ -314,6 +375,7 @@ export function createSolver(rawSpec, source) {
   const copyOf = (out) => ({
     ...out,
     ...(out.utility === undefined ? {} : { utility: utilityCopy(out.utility) }),
+    ...(out.open === undefined ? {} : { open: { ...out.open, fractions: [...out.open.fractions] } }),
     gains: out.gains.slice(),
     nodes: out.nodes.map((node) => ({ ...node, act: node.act.slice(), reach: node.reach.slice() })),
   });
