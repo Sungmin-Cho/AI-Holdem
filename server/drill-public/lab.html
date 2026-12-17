@@ -27,6 +27,8 @@
         <button type="button" id="tab-spot" aria-pressed="true">스팟 풀이</button>
         <button type="button" id="tab-trainer" aria-pressed="false">트레이너</button>
         <button type="button" id="tab-mine" aria-pressed="false">내 핸드</button>
+        <button type="button" id="tab-icm" aria-pressed="false" hidden>ICM 계산기</button>
+        <button type="button" id="tab-pushfold" aria-pressed="false" hidden>푸시/폴드</button>
       </div>
       <p id="lab-status" class="lab-status" role="status" aria-live="polite">연구실을 준비하고 있습니다.</p>
       <button id="lab-retry" class="ui-btn ui-btn--ghost" type="button" hidden>읽기 다시 시도</button>
@@ -48,6 +50,34 @@
         <div class="ui-field"><label class="ui-label" for="f-tree">벳 크기 설정</label><span class="ui-select-wrap"><select id="f-tree" class="ui-select"></select></span></div>
         <div class="ui-field" id="f-side-field" hidden><label class="ui-label" for="f-side">연습할 자리</label><span class="ui-select-wrap"><select id="f-side" class="ui-select"><option value="">무작위</option><option value="0">먼저 행동하는 쪽</option><option value="1">나중에 행동하는 쪽</option></select></span></div>
         <button id="spot-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">스팟 만들어 풀기</button>
+      </form>
+      <form id="icm-form" class="lab-form" hidden>
+        <div class="ui-field"><label class="ui-label" for="icm-seats">인원</label><span class="ui-select-wrap"><select id="icm-seats" class="ui-select"></select></span></div>
+        <div id="icm-stacks" class="lab-stacks"></div>
+        <div class="ui-field"><label class="ui-label" for="icm-payouts">상금 구조</label><span class="ui-select-wrap"><select id="icm-payouts" class="ui-select"></select></span></div>
+        <div class="ui-field" id="icm-custom-field" hidden>
+          <label class="ui-label" for="icm-custom">상금 지분(만분율, 쉼표로)</label>
+          <input id="icm-custom" class="ui-input" type="text" autocomplete="off" spellcheck="false" placeholder="5000, 3000, 2000" aria-describedby="icm-error">
+        </div>
+        <p id="icm-error" class="ui-error" role="alert"></p>
+        <button id="icm-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">계산</button>
+      </form>
+      <form id="pf-form" class="lab-form" hidden>
+        <div class="ui-field"><label class="ui-label" for="pf-seats">인원</label><span class="ui-select-wrap"><select id="pf-seats" class="ui-select"></select></span></div>
+        <div id="pf-stacks" class="lab-stacks"></div>
+        <button id="pf-equal" class="ui-btn ui-btn--quiet" type="button">모두 첫 자리와 같은 스택으로</button>
+        <div class="ui-field"><label class="ui-check"><input type="checkbox" id="pf-ante"> 빅블라인드 앤티(1BB)</label></div>
+        <div class="ui-field"><label class="ui-label" for="pf-payouts">가치 기준</label><span class="ui-select-wrap"><select id="pf-payouts" class="ui-select"></select></span></div>
+        <div class="ui-field" id="pf-custom-field" hidden>
+          <label class="ui-label" for="pf-custom">상금 지분(만분율, 쉼표로)</label>
+          <input id="pf-custom" class="ui-input" type="text" autocomplete="off" spellcheck="false" placeholder="5000, 3000, 2000" aria-describedby="pf-error">
+        </div>
+        <p id="pf-error" class="ui-error" role="alert"></p>
+        <p id="pf-line" class="ui-caption" role="status" aria-live="polite"></p>
+        <div class="lab-solve-buttons">
+          <button id="pf-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">풀기</button>
+          <button id="pf-stop" class="ui-btn ui-btn--ghost" type="button" hidden>중지</button>
+        </div>
       </form>
       <section id="hand-panel" class="lab-hand" aria-label="플레이한 핸드의 내 결정" hidden></section>
       <section id="solve-panel" class="lab-solve ui-card" aria-label="풀이 진행" hidden>
@@ -81,6 +111,7 @@
         <li><strong>차이</strong>: 한 패에서 값이 가장 높은 행동과 고른 행동의 값 차이입니다. "거의 같음(팟 1% 이하) · 차이 있음(5% 이하) · 큰 차이"는 화면 표시용 구간이고, 풀이가 덜 풀렸거나 견줄 행동이 하나뿐이면 표시하지 않습니다.</li>
         <li><strong>값 없음</strong>: 모델 레인지 전체가 0.5% 미만으로 쓰는 행동은 그 뒤의 상대 대응이 풀리지 않아 값을 내지 않습니다. 그 행동 뒤에 상대의 결정이 없으면(예: 베팅을 끝내는 콜) 드물게 쓰여도 값을 냅니다. 이 기준은 표시 규칙이며, 더 자주 쓰이는 행동의 값이 모두 정확하다는 뜻은 아닙니다.</li>
         <li><strong>내 핸드</strong>: 처음부터 두 사람이 플랍을 본 싱글 레이즈 팟·3벳 팟의 턴·리버 결정만 풉니다. 상대의 실제 패는 쓰지 않습니다. 내 패가 추정 레인지에 없으면 상대 전략을 그대로 두고 그 패가 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교로 표시합니다. 이전 규칙 버전으로 기록된 핸드는 풀지 않습니다.</li>
+        <li id="help-pf" hidden><strong>푸시/폴드·ICM 탭</strong>: 푸시/폴드는 올인 아니면 폴드만 있는 게임의 균형 근사입니다. "이 모델에서 이득 ≤ 0.01BB"는 이름 붙은 모델 안에서 잰 최적 대응 이득이 0.01BB 이하라는 뜻이고, 실제 덱의 최적 대응 이득이 아닙니다. 2인은 정확한 표, 3인은 표본으로 만든 고정 표, 4인 이상은 좌석 독립 근사(팟 최대 3인)입니다. 틀린 칸의 복습 목록은 이 창에만 있고 새로 고치면 사라집니다. 이 탭들은 아무것도 저장하지 않고 기준표를 쓰지도 견주지도 않습니다.</li>
         <li><strong>기록</strong>: 연구실은 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않습니다. <span id="help-trainer-log" hidden>트레이너에서 프리셋 스팟 문제에 처음 낸 답은 학습 서비스의 트레이너 기록에 남고(남기지 못하면 답 아래에 알립니다), 트레이너 탭의 "저장된 트레이너 기록"에서 추세를 봅니다 — 연구실만 읽는 별도 집계이며, 모델과의 비교일 뿐 실력·수익·GTO 정답의 증명이 아닙니다.</span><span id="help-trainer-none">지금 학습 서비스는 트레이너의 답을 저장하지 않습니다(이 창에서만 셉니다).</span> 스팟의 레인지는 기준표 내용이므로 학습실의 "차트 보기"와 같이 열람으로 기록되고, 평가·재평가·일반화 연습이 진행 중일 때는 연구실의 내용도 기록 추세도 볼 수 없습니다.</li>
       </ul>
     </details>

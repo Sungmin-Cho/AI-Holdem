@@ -1,0 +1,112 @@
+// #413 PR-C: the words and view models of the ICM and push/fold tabs (lab-format.js). The claim is worded only for a solve that
+// converged inside 0.01BB, always with the model it is exact in; a trainer cell is graded by its frequency.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PF_HONESTY_KO, PF_QUEUE_NOTE_KO, PF_REAL_DECK_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfModelName, pfNodeLabel,
+  pfPositions, pfProgressLine, pfQuestion,
+} from '../server/drill-public/lab-format.js';
+
+const SHA = '0123abcd'.repeat(8);
+const base = { gains: [0.004], maxGain: 0.004, claim: true, converged: true, iterations: 25, maxIterations: 500, phase: 'done', modelKind: 'exact-pair', tableStdErrBound: 0,
+  model: { name: 'exact-table', maxIn: 2, tables: { pair: { file: 'allin2-v1.bin', sha256: SHA } } } };
+
+test('the honesty text names the limits, and says nothing is written or compared', () => {
+  assert.match(PF_HONESTY_KO, /GTO 정답/);
+  assert.match(PF_HONESTY_KO, /실제 덱의 최적 대응 이득이 아닙니다/);
+  assert.match(PF_HONESTY_KO, /기준표를 쓰지도 견주지도 않/);
+  assert.match(PF_QUEUE_NOTE_KO, /새로 고치면 사라집니다/);
+});
+
+test('the claim is made only by a converged solve inside 0.01BB, with its model and files; otherwise "덜 풀림" with the exact gain', () => {
+  const ok = pfClaimView(base);
+  assert.equal(ok.claim, '이 모델에서 이득 ≤ 0.01BB');
+  assert.equal(ok.tone, 'ok');
+  assert.deepEqual(ok.files, ['allin2-v1.bin 0123abcd']);
+  assert.equal(ok.model, '정확한 2인 표');
+  assert.match(ok.gain, /0\.0040BB/);
+  assert.equal(ok.diagnostic, null);
+  const loose = pfClaimView({ ...base, claim: false, converged: false, maxGain: 0.0312 });
+  assert.equal(loose.claim, null);
+  assert.equal(loose.tone, 'warn');
+  assert.match(loose.gain, /^덜 풀림 — .*0\.0312BB/);
+  assert.equal(pfClaimView({ ...base, gains: null }), null, 'a running solve has no gain to show');
+  assert.equal(pfClaimView(null), null);
+  assert.equal(pfClaimView({ ...base, claim: false, phase: 'stopped' }).stopped, true);
+});
+
+test('the model is named in words; the real-deck diagnostic is next to the independent-seats model only', () => {
+  assert.match(pfModelName({ modelKind: 'table-triple', tableStdErrBound: 0.0025 }), /표본 3인 표.*0\.25%p/);
+  assert.match(pfModelName({ modelKind: 'independent-seats', model: { maxIn: 3 } }), /좌석 독립 근사 \+ 팟 최대 3인/);
+  assert.equal(pfModelName({ modelKind: 'x' }), '모델 이름 없음');
+  const view = pfClaimView({ ...base, modelKind: 'independent-seats', model: { name: 'independent-seats', maxIn: 3, tables: {} } });
+  assert.equal(view.diagnostic, PF_REAL_DECK_KO);
+  assert.deepEqual(view.files, []);
+  assert.equal(pfClaimView({ ...base, modelKind: 'table-triple' }).diagnostic, null);
+});
+
+test('errors: the lab\'s own codes are worded, others fall through to the lab\'s wording', () => {
+  for (const code of ['PFLAB_INVALID', 'PFLAB_TABLE_MISSING', 'PFLAB_TABLE_MISMATCH', 'PFLAB_NOT_READY', 'ICM_INVALID', 'PAYOUTS_INVALID']) assert.ok(pfError(code).length > 10, code);
+  assert.match(pfError('GRID_LOCKED'), /./);
+});
+
+test('positions and node labels', () => {
+  assert.deepEqual(pfPositions(2), ['SB', 'BB']);
+  assert.equal(pfPositions(9).length, 9);
+  assert.deepEqual(pfPositions(1), []);
+  assert.equal(pfNodeLabel({ kind: 'push', position: 'BTN', facing: [] }), 'BTN 푸시');
+  assert.equal(pfNodeLabel({ kind: 'call', position: 'BB', facing: ['UTG', 'SB'] }), 'BB 콜 · UTG·SB 올인에 대해');
+});
+
+test('the progress line of a running, stopped, converged and not converged solve', () => {
+  assert.match(pfProgressLine({ phase: 'running', iterations: 3, maxIterations: 500 }), /풀이 중 · 반복 3\/500/);
+  assert.match(pfProgressLine({ phase: 'stopped', iterations: 7, maxIterations: 500 }), /중지됨 · 반복 7/);
+  assert.match(pfProgressLine({ phase: 'done', iterations: 25, maxIterations: 500, converged: true }), /풀이 완료/);
+  assert.match(pfProgressLine({ phase: 'done', iterations: 500, maxIterations: 500, converged: false }), /수렴하지 못했습니다/);
+  assert.equal(pfProgressLine(null), '');
+});
+
+test('cells: a fold share and the node\'s action share; tiny shares are dropped; the label says both', () => {
+  assert.deepEqual(pfCellSegments(0.25, 'push'), [{ slot: 'fold', share: 0.75 }, { slot: 'allin', share: 0.25 }]);
+  assert.deepEqual(pfCellSegments(1, 'call'), [{ slot: 'passive', share: 1 }]);
+  assert.deepEqual(pfCellSegments(0, 'push'), [{ slot: 'fold', share: 1 }]);
+  assert.deepEqual(pfCellSegments(1.2, 'push'), [{ slot: 'allin', share: 1 }], 'out of range is clamped');
+  assert.match(pfCellLabel('AKs', 0.5, 'push'), /AKs: 푸시 50.*폴드 50/);
+  assert.match(pfCellLabel('AKs', 0.5, 'call'), /콜/);
+});
+
+test('a question is drawn by combos (6 pair, 4 suited, 12 offsuit) and carries its node', () => {
+  const grid = { key: '0:', seat: 0, rows: [[{ cls: 'AA', p: 1 }, { cls: 'AKs', p: 0.5 }, { cls: 'AKo', p: 0 }]] };
+  assert.equal(pfQuestion(grid, 'push', () => 0).cls, 'AA');
+  assert.equal(pfQuestion(grid, 'push', () => 5.9 / 22).cls, 'AA');
+  assert.equal(pfQuestion(grid, 'push', () => 6.1 / 22).cls, 'AKs');
+  assert.equal(pfQuestion(grid, 'push', () => 10.1 / 22).cls, 'AKo');
+  assert.equal(pfQuestion(grid, 'push', () => 0.9999).cls, 'AKo');
+  assert.deepEqual(pfQuestion(grid, 'call', () => 0), { key: '0:', seat: 0, kind: 'call', cls: 'AA', p: 1 });
+});
+
+test('grading: 0.1 < p < 0.9 is mixed (either answer), outside it the larger share is the answer', () => {
+  const q = (p, kind = 'push') => ({ key: 'k', seat: 0, kind, cls: 'AA', p });
+  assert.equal(pfGrade(q(1), 'go').verdict, 'correct');
+  assert.equal(pfGrade(q(1), 'fold').verdict, 'wrong');
+  assert.equal(pfGrade(q(0), 'fold').verdict, 'correct');
+  assert.equal(pfGrade(q(0.05), 'go').verdict, 'wrong');
+  assert.equal(pfGrade(q(0.9), 'fold').verdict, 'wrong', '0.9 is not mixed');
+  assert.equal(pfGrade(q(0.1), 'go').verdict, 'wrong', '0.1 is not mixed');
+  assert.equal(pfGrade(q(0.5), 'fold').verdict, 'mixed');
+  assert.equal(pfGrade(q(0.5), 'go').verdict, 'mixed');
+  assert.match(pfGrade(q(1, 'call'), 'fold').text, /콜/);
+  assert.equal(pfGrade(q(0.95), 'fold').best, 'go');
+});
+
+test('calculator rows: shares as percentages with the gap to the chip share; bubble cells carry the break-even note', () => {
+  const answer = { seats: [{ stack: 70, chipShare: 0.7, prizeShare: 0.56 }, { stack: 30, chipShare: 0.3, prizeShare: 0.44 }],
+    bubble: [[null, { status: 'ok', bf: 1.2345, riskPremium: 0.04, breakEvenEquity: 0.54 }], [{ status: 'flat' }, null]] };
+  assert.deepEqual(icmRows(answer).map((r) => [r.seat, r.stack, r.chips, r.prize, r.gap]), [[1, '70', '70.0%', '56.0%', '−14.0%p'], [2, '30', '30.0%', '44.0%', '+14.0%p']]);
+  const rows = icmBubbleRows(answer);
+  assert.equal(rows[0].cells[0].text, '—');
+  assert.equal(rows[0].cells[1].text, '1.23');
+  assert.match(rows[0].cells[1].note, /필요한 승률 54\.0%/);
+  assert.equal(rows[1].cells[0].text, '—');
+  assert.match(rows[1].cells[0].note, /상금이 같아/);
+});

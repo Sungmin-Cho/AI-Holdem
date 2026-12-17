@@ -8,7 +8,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
-  LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView } from './lab-format.js';
+  LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
+  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -50,6 +51,12 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
  * Other failures are dealt with as before. What was put in place before a
  * cover stays and is not read again.
  */
+// What the push/fold and ICM tabs hold. `icm`, `result`, `grid` and `question` are content (they came through the gate and
+// come off the screen with it); `solve` is the progress of the solve; `misses` is this window's own review list.
+function newPf() {
+  return { icm: null, solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false, stalled: false, misses: [] };
+}
+
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   // `now` measures elapsed time: a clock that never goes back (a wall clock can be set back).
   onPaintError = (error) => queueMicrotask(() => { throw error; }), now = () => performance.now(),
@@ -58,7 +65,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // authorization, with its code: everything the service gave), `lock` (a measurement run: the content and the solve),
   // `cover` (the minute is over: the content). The page takes that off the screen there and then, without waiting for
   // (or depending on) the next paint, which draws what is left.
-  onWithdraw = () => {} }) {
+  onWithdraw = () => {},
+  // The trainer of the push/fold tab draws its hand with this (a test hands in a fixed one).
+  random = () => Math.random() }) {
   const state = { mode: 'spot', presets: null, spot: null, solve: null, starting: false, stalled: false, node: null, path: [], steps: [], view: 'strategy', detail: null,
     question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
     // Three notices, each cleared by its own kind of success: `error` is about a change (a spot, a solve, a hand,
@@ -71,7 +80,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // the answer was kept in the trainer record (null: not asked of a service that keeps one).
     questionClosed: null, recorded: null,
     // The trainer record's trends (see "the trainer record" below): the summary on screen, the period picked.
-    history: null, historyPeriod: '7d', historyLoading: false, historyError: null };
+    history: null, historyPeriod: '7d', historyLoading: false, historyError: null,
+    // The ICM calculator and push/fold tabs (see "the push/fold and ICM tabs" below).
+    pf: newPf() };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -205,6 +216,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     unwatch();
     clearContent();
     clearHistory();
+    clearPf();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, locked: true, error: code, readError: null, progressError: null, editor: null });
     offScreen('lock');
@@ -223,6 +235,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, occupied: null, retry: null, retryContent: null, results: [], hand: null,
       notice: '', error: null, readError: null, progressError: null, editor: null });
     clearHistory();
+    clearPf();
+    state.pf.misses = [];
     offScreen('withdraw');
   }
   function failure(code, slot = 'error') {
@@ -431,6 +445,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return state.solve?.solveId !== id || state.solve.revision !== before || state.solve.state !== 'done';
   }
   async function show() {
+    if (isPfMode()) { await pfShow(); return; }
     if (state.stalled) return;
     await look();
     if (!readable() || !visible() || state.stalled) return;
@@ -746,6 +761,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     supersede();
     revokeEditor();
     clearHistory();
+    clearPfContent();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
   }
   function setMode(mode) {
@@ -934,6 +950,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function cover() {
     revokeEditor();
     clearHistory();
+    clearPfContent();
     if (!state.veiled) { state.veiled = true; offScreen('cover'); emit(); }
   }
   // The gate let something through just now. A minute from now, unless it does again, the content is covered:
@@ -943,7 +960,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (deadline !== null) clearDeadline(deadline);
     if (disposed) return;
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
-    deadline = setDeadline(() => { deadline = null; if (state.spot || state.history) cover(); }, VIEW_LIMIT_MS);
+    deadline = setDeadline(() => { deadline = null; if (state.spot || state.history || pfHas()) cover(); }, VIEW_LIMIT_MS);
   }
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
@@ -952,11 +969,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * content is covered until one does.
    */
   function checkGate() {
-    if ((state.spot || state.history) && now() - lastOpen > VIEW_LIMIT_MS) cover();
+    if ((state.spot || state.history || pfHas()) && now() - lastOpen > VIEW_LIMIT_MS) cover();
     if (gateWaiting) return gateWaiting;
     const run = enqueue(async () => {
       gateWaiting = null;
-      if (!state.spot && !state.history && !state.veiled && !state.locked) return;
+      if (!state.spot && !state.history && !pfHas() && !state.veiled && !state.locked) return;
       // The view this check is for: an answer to a check sent before the page last came back does not uncover it.
       const period = gatePeriod;
       const gate = usable(await ask(GATE), GATE);
@@ -1046,6 +1063,204 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.historyPeriod = period;
     return loadHistory();
   }
+
+  // ---- the push/fold and ICM tabs (#413 PR-C) -------------------------------------------------------------------
+  // Two more tabs on the same page: an ICM calculator and the push/fold solve with its 13x13 grid and trainer. They are
+  // content like the trainer record's trends: what they hold passed the gate, is covered by the same minute and checks, and
+  // a cover, a lock, leaving the tab and a lost authorization take it off (`pfGen` voids what was on its way); only the user
+  // asks again. The solve's progress is numbers, not content: it stays through a cover and a tab change (so a long solve is
+  // not lost), and goes with a lock or a refused authorization. The review list of missed hands is this window's own and
+  // is gone when the page is refreshed.
+  const isPfMode = () => state.mode === 'icm' || state.mode === 'pushfold';
+  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question);
+  let pfGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
+  let pfWatch = 0;     // moves whenever the poll of the solve is cancelled
+  let pfPoller = null;
+  function clearPfContent() {
+    pfGen += 1;
+    Object.assign(state.pf, { icm: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false });
+  }
+  function clearPf() {
+    clearPfContent();
+    pfWatch += 1;
+    if (pfPoller) { clearTimer(pfPoller); pfPoller = null; }
+    state.pf.solve = null;
+    state.pf.stalled = false;
+  }
+  // A failure of one of these requests. About the whole page whoever asked and whenever the answer comes: a measurement
+  // run (the content comes off), a refused authorization; the rest is the tab's own notice.
+  function pfFail(code, gen) {
+    if (code === 'DISPOSED') return;
+    if (hidesContent(code) || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { failure(code, 'readError'); return; }
+    if (serviceLost(code)) lose(code);
+    if (gen === pfGen) state.pf.error = code;
+  }
+  const pfUsable = () => !state.veiled && !state.locked && !disposed && !authLost();
+  /** The calculator: stacks (whole chips) and a payout preset id or share list. */
+  function pfIcm(input) {
+    if (!pfUsable() || state.mode !== 'icm') return Promise.resolve();
+    clearPfContent();
+    const gen = pfGen;
+    state.pf.busy = true;
+    emit();
+    return enqueue(async () => {
+      try {
+        if (gen !== pfGen) return;
+        const answer = usable(await ask('/api/lab/icm', { method: 'POST', body: input }));
+        if (answer.code === 'DISPOSED') return;
+        if (!answer.ok) { pfFail(answer.code, gen); return; }
+        if (gen !== pfGen || state.mode !== 'icm' || !pfUsable()) return;
+        state.pf.icm = answer.icm;
+        opened();
+      } finally { if (gen === pfGen) state.pf.busy = false; }
+    });
+  }
+  /** Starts a push/fold solve: `{ seats, stacksBb, ante, payouts }`. It replaces the solve this page had. */
+  function pfStart(input) {
+    if (!pfUsable() || state.mode !== 'pushfold') return Promise.resolve();
+    const old = state.pf.solve?.id;
+    clearPf();
+    const gen = pfGen;
+    state.pf.busy = true;
+    emit();
+    return enqueue(async () => {
+      try {
+        if (gen !== pfGen) return;
+        const answer = usable(await ask('/api/lab/pushfold-solve', { method: 'POST', body: { ...input, ...(old ? { replace: old } : {}) } }));
+        if (answer.code === 'DISPOSED') return;
+        if (!answer.ok) { pfFail(answer.code, gen); return; }
+        if (gen !== pfGen) return;
+        state.pf.solve = answer.pushfold;
+        pfSchedule(answer.pushfold.id);
+      } finally { if (gen === pfGen) state.pf.busy = false; }
+    });
+  }
+  function pfSchedule(id) {
+    if (pfPoller) clearTimer(pfPoller);
+    const watching = pfWatch;
+    pfPoller = setTimer(() => { pfPoller = null; if (watching === pfWatch) void enqueue(() => pfPoll(id, watching)); }, POLL_MS);
+  }
+  // One look at the solve: its progress, and, once it is over, what it came to.
+  async function pfPoll(id, watching) {
+    if (watching !== pfWatch || state.pf.solve?.id !== id) return;
+    const answer = usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
+    if (answer.code === 'DISPOSED' || watching !== pfWatch) return;
+    if (!answer.ok) {
+      if (answer.code === 'LAB_NOT_FOUND') { clearPf(); state.pf.error = 'LAB_NOT_FOUND'; return; }
+      pfFail(answer.code, pfGen);
+      // The connection is gone: the page stops asking by itself ("look again" is the user's), like the postflop solve's.
+      if (serviceLost(answer.code)) { state.pf.stalled = true; return; }
+      if (hidesContent(answer.code)) return;
+      pfSchedule(id);
+      return;
+    }
+    state.pf.stalled = false;
+    state.pf.solve = { id, ...answer.pushfold };
+    if (answer.pushfold.phase === 'running') { pfSchedule(id); return; }
+    await pfShow(answer);
+  }
+  /** What the tab shows once the solve is over: its result, and the grid of a node. Read again after a cover. */
+  async function pfShow(known = null) {
+    if (state.mode !== 'pushfold') return;
+    const solve = state.pf.solve;
+    if (!solve || solve.phase === 'running' || !pfUsable()) return;
+    const gen = pfGen;
+    if (!state.pf.result) {
+      const answer = known ?? usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
+      if (answer.code === 'DISPOSED') return;
+      if (!answer.ok) { pfFail(answer.code, gen); return; }
+      if (gen !== pfGen || !pfUsable() || !answer.result) return;
+      state.pf.result = answer.result;
+      opened();
+    }
+    const first = state.pf.nodeKey ?? state.pf.result.nodes[0]?.key;
+    if (first !== undefined && !state.pf.grid) await pfGrid(first, gen);
+  }
+  async function pfGrid(key, gen) {
+    const id = state.pf.solve?.id;
+    if (!id) return;
+    const answer = usable(await ask('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
+    if (answer.code === 'DISPOSED') return;
+    if (!answer.ok) { pfFail(answer.code, gen); return; }
+    if (gen !== pfGen || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
+    state.pf.nodeKey = key;
+    state.pf.grid = answer.grid;
+    state.pf.question = null;
+    state.pf.graded = null;
+    opened();
+  }
+  /** Looks at a decision node of the finished solve. */
+  function pfPick(key) {
+    if (!pfUsable() || state.mode !== 'pushfold' || !state.pf.result?.nodes.some((node) => node.key === key)) return Promise.resolve();
+    const gen = pfGen;
+    state.pf.nodeKey = key;
+    state.pf.grid = null;
+    state.pf.question = null;
+    state.pf.graded = null;
+    emit();
+    return enqueue(async () => { if (gen === pfGen) await pfGrid(key, gen); });
+  }
+  /** Stops the solve after the iteration in hand. */
+  function pfStop() {
+    const id = state.pf.solve?.id;
+    if (!id || state.pf.solve.phase !== 'running' || !pfUsable()) return Promise.resolve();
+    const watching = pfWatch;
+    return enqueue(async () => {
+      const answer = usable(await ask('/api/lab/pushfold-stop', { method: 'POST', body: { id } }));
+      if (answer.code === 'DISPOSED' || watching !== pfWatch) return;
+      if (!answer.ok) { pfFail(answer.code, pfGen); return; }
+      state.pf.solve = { id, ...answer.pushfold };
+      pfSchedule(id);
+    });
+  }
+  /** The poll gave up (the connection dropped): look again. */
+  function pfRecheck() {
+    const id = state.pf.solve?.id;
+    if (id && pfUsable()) { state.pf.stalled = false; pfSchedule(id); emit(); }
+    return Promise.resolve();
+  }
+  /** A question: a hand drawn at the node on screen. */
+  function pfAsk() {
+    const { grid, result } = state.pf;
+    if (!grid || !result || !pfUsable()) return;
+    const node = result.nodes.find((n) => n.key === grid.key);
+    if (!node) return;
+    state.pf.question = pfQuestion(grid, node.kind, random);
+    state.pf.graded = null;
+    emit();
+  }
+  /** The answer, 'go' (push or call) or 'fold'. A wrong one goes to this window's review list. */
+  function pfAnswer(choice) {
+    const question = state.pf.question;
+    if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable()) return;
+    const graded = pfGrade(question, choice);
+    state.pf.graded = graded;
+    if (graded.verdict === 'wrong' && !state.pf.misses.some((m) => m.key === question.key && m.cls === question.cls)) {
+      const node = state.pf.result?.nodes.find((n) => n.key === question.key);
+      state.pf.misses.push({ key: question.key, cls: question.cls, kind: question.kind, label: node ? pfNodeLabel(node) : question.key });
+    }
+    emit();
+  }
+  /** Asks a missed hand again (its node is read again if it is not the one on screen). */
+  function pfReview(index) {
+    const miss = state.pf.misses[index];
+    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result) return Promise.resolve();
+    const again = () => {
+      const cell = state.pf.grid?.rows.flat().find((c) => c.cls === miss.cls);
+      if (!cell) return;
+      state.pf.question = { key: miss.key, seat: state.pf.grid.seat, kind: miss.kind, cls: miss.cls, p: cell.p };
+      state.pf.graded = null;
+    };
+    if (state.pf.grid?.key === miss.key) { again(); emit(); return Promise.resolve(); }
+    const gen = pfGen;
+    state.pf.nodeKey = miss.key;
+    state.pf.grid = null;
+    state.pf.question = null;
+    state.pf.graded = null;
+    emit();
+    return enqueue(async () => { if (gen === pfGen) { await pfGrid(miss.key, gen); if (gen === pfGen) again(); } });
+  }
+
   /** The keepalive (not one of the lab's requests) was refused: a lost authorization takes effect at once. */
   function heard(code) {
     if (disposed || (code !== 'UNAUTHORIZED' && code !== 'FORBIDDEN')) return;
@@ -1071,12 +1286,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod,
+    pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
     repaint: () => emit(),
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
-      disposed = true; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+      disposed = true; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
     } };
 }
 
@@ -1172,7 +1388,9 @@ export function mountLab({ doc = document, location = window.location, history =
         () => hideNode(solveBoxes.panel),
         () => emptyBox(solveBoxes.line),
         () => emptyBox(solveBoxes.note),
-        () => hideNode(solveBoxes.occupied));
+        () => hideNode(solveBoxes.occupied),
+        () => emptyBox($('pf-line')),
+        () => hideNode($('pf-stop')));
     }
     if (rank >= SCRUB_RANK.withdraw) {
       steps.push(
@@ -1212,6 +1430,7 @@ export function mountLab({ doc = document, location = window.location, history =
   function fillFormOnce() {
     if (formFilled || !state.presets) return;
     fillForm();
+    if (state.presets.pushFold) fillPf();
     formFilled = true;
   }
   let linksSet = false;
@@ -1219,6 +1438,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (linksSet || !state.presets) return;
     // Played hands and the play record exist only on a listener that serves the replay library.
     $('tab-mine').hidden = !state.presets.replay;
+    for (const mode of ['icm', 'pushfold']) $(`tab-${mode}`).hidden = !state.presets.pushFold;
     if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
     linksSet = true;
   }
@@ -1273,6 +1493,78 @@ export function mountLab({ doc = document, location = window.location, history =
   $('lab-retry').addEventListener('click', () => controller.retryRead());
   $('lab-retry-change').addEventListener('click', () => controller.retryChange());
   $('solve-recheck').addEventListener('click', () => controller.recheck());
+
+  // ---- the ICM and push/fold forms -----------------------------------------------------------------------------
+  const PAYOUT_CHOICES = [['winner-take-all', '승자 독식'], ['sng-50-30-20', '3인 입상 50/30/20'], ['mtt-ft-9', '9인 결승 테이블'], ['custom', '직접 입력']];
+  const pfForm = { seats: $('pf-seats'), stacks: $('pf-stacks'), ante: $('pf-ante'), payouts: $('pf-payouts'), custom: $('pf-custom') };
+  const icmForm = { seats: $('icm-seats'), stacks: $('icm-stacks'), payouts: $('icm-payouts'), custom: $('icm-custom') };
+  // One input per seat, keeping what was typed when the number of seats changes.
+  function stackRows(box, count, kind) {
+    const old = [...box.querySelectorAll('input')].map((input) => input.value);
+    const names = pfPositions(count);
+    const rows = [];
+    for (let seat = 0; seat < count; seat += 1) {
+      const row = el('div', null, 'lab-stack-row');
+      const label = el('label', kind === 'pf' ? `${names[seat]} 스택(BB)` : `좌석 ${seat + 1} 스택`, 'ui-label');
+      const input = el('input', null, 'ui-input');
+      input.id = `${kind}-stack-${seat}`;
+      input.type = 'number';
+      input.inputMode = 'decimal';
+      if (kind === 'pf') { input.min = '5'; input.max = '25'; input.step = '0.5'; } else { input.min = '1'; input.step = '1'; }
+      input.value = old[seat] ?? (kind === 'pf' ? '15' : '1000');
+      label.htmlFor = input.id;
+      row.append(label, input);
+      rows.push(row);
+    }
+    box.replaceChildren(...rows);
+  }
+  function fillPf() {
+    const seatOptions = () => Array.from({ length: 8 }, (_, k) => option(String(k + 2), `${k + 2}인`));
+    icmForm.seats.replaceChildren(...seatOptions());
+    pfForm.seats.replaceChildren(...seatOptions());
+    icmForm.seats.value = '3'; pfForm.seats.value = '2';
+    icmForm.payouts.replaceChildren(...PAYOUT_CHOICES.map(([value, text]) => option(value, text)));
+    pfForm.payouts.replaceChildren(option('chips', '칩 EV(상금 없음)'), ...PAYOUT_CHOICES.map(([value, text]) => option(value, text)));
+    icmForm.payouts.value = 'sng-50-30-20'; pfForm.payouts.value = 'chips';
+    stackRows(icmForm.stacks, 3, 'icm');
+    stackRows(pfForm.stacks, 2, 'pf');
+    syncPf();
+  }
+  function syncPf() {
+    $('icm-custom-field').hidden = icmForm.payouts.value !== 'custom';
+    $('pf-custom-field').hidden = pfForm.payouts.value !== 'custom';
+  }
+  // "5000, 3000, 2000" -> [5000, 3000, 2000]; null (and a notice) when it is not a list of whole numbers.
+  function readShares(input, errorBox) {
+    const parts = input.value.split(',').map((part) => part.trim());
+    const shares = parts.map((part) => (/^[0-9]+$/.test(part) ? Number(part) : NaN));
+    if (!parts.length || shares.some((n) => !Number.isSafeInteger(n) || n < 1)) { errorBox.textContent = '상금 지분은 쉼표로 나눈 양의 정수입니다(합 10000).'; return null; }
+    return shares;
+  }
+  function readIcm() {
+    const stacks = [...icmForm.stacks.querySelectorAll('input')].map((input) => Number(input.value));
+    if (stacks.some((n) => !Number.isSafeInteger(n) || n < 1)) { $('icm-error').textContent = pfError('ICM_INVALID'); return null; }
+    let payouts = icmForm.payouts.value;
+    if (payouts === 'custom') { payouts = readShares(icmForm.custom, $('icm-error')); if (!payouts) return null; }
+    $('icm-error').textContent = '';
+    return { stacks, payouts };
+  }
+  function readPf() {
+    const stacksBb = [...pfForm.stacks.querySelectorAll('input')].map((input) => Number(input.value));
+    if (stacksBb.some((n) => !Number.isFinite(n) || n < 5 || n > 25)) { $('pf-error').textContent = pfError('PFLAB_INVALID'); return null; }
+    let payouts = null;
+    if (pfForm.payouts.value === 'custom') { payouts = readShares(pfForm.custom, $('pf-error')); if (!payouts) return null; } else if (pfForm.payouts.value !== 'chips') payouts = pfForm.payouts.value;
+    $('pf-error').textContent = '';
+    return { seats: stacksBb.length, stacksBb, ante: pfForm.ante.checked, payouts };
+  }
+  icmForm.seats.addEventListener('change', () => stackRows(icmForm.stacks, Number(icmForm.seats.value), 'icm'));
+  pfForm.seats.addEventListener('change', () => { stackRows(pfForm.stacks, Number(pfForm.seats.value), 'pf'); controller.repaint(); });
+  for (const select of [icmForm.payouts, pfForm.payouts]) select.addEventListener('change', syncPf);
+  $('pf-equal').addEventListener('click', () => { const inputs = [...pfForm.stacks.querySelectorAll('input')]; for (const input of inputs) input.value = inputs[0].value; });
+  $('icm-form').addEventListener('submit', (event) => { event.preventDefault(); const input = readIcm(); if (input) void controller.pfIcm(input); });
+  $('pf-form').addEventListener('submit', (event) => { event.preventDefault(); const input = readPf(); if (input) void controller.pfStart(input); });
+  $('pf-stop').addEventListener('click', () => controller.pfStop());
+  for (const mode of ['icm', 'pushfold']) $(`tab-${mode}`).addEventListener('click', () => controller.setMode(mode));
 
   // ---- rendering -------------------------------------------------------------------------------------------
   // The matrix is one tab stop: the arrow keys move inside it, and every cell, clickable or not, can be reached and
@@ -1648,9 +1940,162 @@ export function mountLab({ doc = document, location = window.location, history =
       }
     }
   }
+  // ---- the ICM and push/fold tabs: what they draw into the content area ------------------------------------------
+  function paintIcm(lab, asking) {
+    const answer = state.pf.icm;
+    if (!answer) { if (asking && !state.pf.error) lab.append(el('p', state.pf.busy ? '계산하고 있습니다.' : '스택과 상금 구조를 넣고 "계산"을 누르세요.', 'ui-muted')); return; }
+    const card = el('div', null, 'lab-summary ui-card');
+    card.append(el('h2', '기대 상금 지분', 'ui-h3'));
+    const table = el('table', null, 'lab-pf-table');
+    const head = el('tr');
+    for (const text of ['좌석', '스택', '칩 비중', '상금 지분', '차이']) head.append(el('th', text));
+    table.append(head);
+    for (const row of icmRows(answer)) {
+      const tr = el('tr');
+      tr.append(el('td', `좌석 ${row.seat}`), el('td', row.stack), el('td', row.chips), el('td', row.prize), el('td', row.gap));
+      table.append(tr);
+    }
+    card.append(table);
+    lab.append(card);
+    const bubble = el('div', null, 'lab-summary ui-card');
+    bubble.append(el('h2', '버블 팩터(행의 좌석이 열의 좌석에게 칩을 걸 때)', 'ui-h3'));
+    const grid = el('table', null, 'lab-pf-table');
+    const gridHead = el('tr');
+    gridHead.append(el('th', ''));
+    answer.seats.forEach((_, j) => gridHead.append(el('th', `좌석 ${j + 1}`)));
+    grid.append(gridHead);
+    for (const row of icmBubbleRows(answer)) {
+      const tr = el('tr');
+      tr.append(el('td', `좌석 ${row.seat}`));
+      for (const cell of row.cells) { const td = el('td', cell.text); if (cell.note) td.title = cell.note; tr.append(td); }
+      grid.append(tr);
+    }
+    bubble.append(grid, el('p', ICM_NOTE_KO, 'ui-caption'));
+    lab.append(bubble);
+  }
+  function renderPfGrid(box, grid, kind) {
+    const board = el('div', null, 'lab-matrix');
+    board.setAttribute('role', 'group');
+    board.setAttribute('aria-label', `${kind === 'push' ? '푸시' : '콜'} 빈도. 화살표 키로 칸을 옮깁니다.`);
+    const cells = [];
+    for (const { cls, p } of grid.rows.flat()) {
+      const b = el('button', cls, 'lab-cell');
+      b.type = 'button';
+      b.title = pfCellLabel(cls, p, kind);
+      b.setAttribute('aria-label', pfCellLabel(cls, p, kind));
+      b.dataset.labCell = `pf:${grid.key}:${cls}`;
+      b.setAttribute('aria-disabled', 'true');
+      b.tabIndex = -1;
+      b.style.background = cellBackground(pfCellSegments(p, kind));
+      cells.push(b);
+      board.append(b);
+    }
+    if (cells[0]) cells[0].tabIndex = 0;
+    arrowKeys(board, cells);
+    const legend = el('ul', null, 'lab-actions');
+    for (const [slot, text] of [['fold', '폴드'], [kind === 'push' ? 'allin' : 'passive', kind === 'push' ? '푸시(올인)' : '콜']]) {
+      const item = el('li', null, 'lab-action');
+      const swatch = el('span', null, `lab-swatch lab-swatch--${slot}`);
+      swatch.setAttribute('aria-hidden', 'true');
+      item.append(swatch, el('span', text, 'lab-action-label'));
+      legend.append(item);
+    }
+    box.append(board, legend);
+  }
+  function paintPf(lab, asking) {
+    const pf = state.pf;
+    const pushfold = state.mode === 'pushfold';
+    $('pf-stop').hidden = !(pushfold && pf.solve?.phase === 'running');
+    $('pf-stop').disabled = !asking;
+    $('pf-line').textContent = pushfold && pf.solve ? pfProgressLine(pf.solve) : '';
+    $('icm-submit').disabled = pf.busy || !asking;
+    const tables = state.presets?.pushFold?.tables;
+    const missing = Number(pfForm.seats.value) >= 3 && tables && tables.triple !== 'present';
+    $('pf-submit').disabled = pf.busy || !asking || Boolean(missing) || pf.solve?.phase === 'running';
+    if (pf.error) lab.append(el('p', pfError(pf.error), 'ui-banner ui-banner--warn'));
+    if (!pushfold) { paintIcm(lab, asking); return; }
+    if (pf.stalled && asking) {
+      lab.append(el('p', '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다.', 'ui-muted'), button('진행 상태 다시 보기', () => controller.pfRecheck(), 'ui-btn ui-btn--ghost'));
+    }
+    if (missing) {
+      const note = el('div', null, 'ui-banner ui-banner--warn');
+      note.append(el('p', `3인 이상 풀이에는 올인 에퀴티 표(${tables.tripleFile})가 필요한데 ${tables.triple === 'wrong-size' ? '크기가 맞지 않습니다' : '없습니다'}. 2인(헤즈업)은 지금도 풀 수 있습니다. 표는 아래 명령으로 만들며 몇 시간 걸립니다. 만든 뒤 이 화면을 새로 열어 주세요.`));
+      const commands = el('pre', tables.build.join('\n'));
+      note.append(commands);
+      lab.append(note);
+    }
+    const result = pf.result;
+    if (!result) {
+      if (asking && !pf.error && !missing) lab.append(el('p', pf.solve ? '풀고 있습니다. 끝나면 여기에 표가 나옵니다.' : '스택과 가치 기준을 정하고 "풀기"를 누르세요.', 'ui-muted'));
+      return;
+    }
+    const view = pfClaimView(result);
+    if (view) {
+      const card = el('div', null, `lab-pf-claim ui-card is-${view.tone}`);
+      if (view.claim) card.append(el('strong', view.claim));
+      card.append(el('p', `모델: ${view.model}`), el('p', view.gain), el('p', view.progress, 'ui-caption'));
+      if (view.files.length) card.append(el('p', `이 표들 안에서의 값입니다: ${view.files.join(' · ')}`, 'ui-caption'));
+      if (view.stopped) card.append(el('p', '중지한 풀이입니다.', 'ui-caption'));
+      if (view.diagnostic) card.append(el('p', view.diagnostic, 'ui-caption'));
+      lab.append(card);
+    }
+    const nodes = el('div', null, 'lab-pf-nodes');
+    nodes.setAttribute('role', 'group');
+    nodes.setAttribute('aria-label', '결정 자리');
+    for (const node of result.nodes) {
+      const b = button(pfNodeLabel(node), () => controller.pfPick(node.key), 'ui-btn ui-btn--ghost');
+      b.setAttribute('aria-pressed', String(pf.nodeKey === node.key));
+      b.disabled = pf.busy || !asking;
+      nodes.append(b);
+    }
+    lab.append(nodes);
+    if (!pf.grid) { if (asking && !pf.error) lab.append(el('p', '표를 불러오고 있습니다.', 'ui-muted')); return; }
+    const node = result.nodes.find((n) => n.key === pf.grid.key);
+    const kind = node?.kind ?? 'push';
+    renderPfGrid(lab, pf.grid, kind);
+    // The trainer: a hand drawn at this node, answered go or fold; a wrong answer goes on this window's review list.
+    const train = el('div', null, 'lab-pf-question ui-card');
+    train.append(el('h2', '연습', 'ui-h3'));
+    if (!pf.question) {
+      train.append(button('이 자리에서 한 문제', () => controller.pfAsk(), 'ui-btn ui-btn--secondary'));
+    } else {
+      train.append(el('p', `${node ? pfNodeLabel(node) : ''} — ${pf.question.cls}`));
+      const choices = el('div', null, 'lab-choices');
+      for (const [value, text] of [['go', kind === 'push' ? '푸시' : '콜'], ['fold', '폴드']]) {
+        const b = button(text, () => controller.pfAnswer(value), 'ui-btn ui-btn--secondary');
+        b.disabled = Boolean(pf.graded) || !asking;
+        choices.append(b);
+      }
+      train.append(choices);
+      if (pf.graded) {
+        train.append(el('p', pf.graded.text, pf.graded.verdict === 'wrong' ? 'ui-banner ui-banner--warn' : 'ui-muted'), button('다음 문제', () => controller.pfAsk(), 'ui-btn ui-btn--primary'));
+      }
+    }
+    if (pf.misses.length) {
+      train.append(el('h3', '틀린 칸 복습', 'ui-h3'));
+      const list = el('ul', null, 'lab-pf-misses');
+      pf.misses.forEach((miss, index) => {
+        const item = el('li');
+        const b = button(`${miss.label} · ${miss.cls}`, () => controller.pfReview(index), 'ui-btn ui-btn--ghost');
+        b.disabled = !asking || pf.busy;
+        item.append(b);
+        list.append(item);
+      });
+      train.append(list);
+    }
+    train.append(el('p', PF_QUEUE_NOTE_KO, 'ui-caption'));
+    lab.append(train);
+  }
+
   function paint(lab, status) {
-    for (const mode of ['spot', 'trainer', 'mine']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
-    $('spot-form').hidden = state.mode === 'mine' || !state.presets;
+    for (const mode of ['spot', 'trainer', 'mine', 'icm', 'pushfold']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
+    const pfMode = state.mode === 'icm' || state.mode === 'pushfold';
+    const pfOffered = Boolean(state.presets?.pushFold);
+    $('spot-form').hidden = pfMode || state.mode === 'mine' || !state.presets;
+    $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
+    $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
+    $('help-pf').hidden = !pfMode;
+    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : LAB_HONESTY_KO;
     $('f-side-field').hidden = state.mode !== 'trainer';
     $('spot-submit').textContent = state.mode === 'trainer' ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
     // After a refused authorization nothing more can be asked of the service from this page.
@@ -1667,7 +2112,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // The solve is continued from the tab that shows its spot.
     const shown = controller.onItsTab() && !state.veiled;
     const unread = solve?.state === 'done' && (solve.iteration ?? 0) < 1;
-    $('solve-panel').hidden = !solve && !state.occupied;
+    $('solve-panel').hidden = pfMode || (!solve && !state.occupied);
     $('solve-line').textContent = solve ? solveLine(solve) : '';
     $('solve-note').textContent = solve ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = solve?.state !== 'running';
@@ -1719,6 +2164,8 @@ export function mountLab({ doc = document, location = window.location, history =
       if (asking) lab.append(button('지금 다시 확인', () => controller.checkGate()));
       return;
     }
+    // The push/fold and ICM tabs draw their own content; nothing of the postflop spot is shown on them.
+    if (pfMode) { paintPf(lab, asking); return; }
     // The trainer record's card: on the trainer tab of a service that keeps the record, with or without a spot.
     // (After a refused authorization no spot can be made and nothing can be asked: the notice above says what to do.)
     const records = state.mode === 'trainer' && state.presets?.trainerLog === true && asking;
