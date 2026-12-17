@@ -1,156 +1,20 @@
 name: Test
 
+# THROWAWAY EXPERIMENT (issue 407 probe). Test steps are echo only; job names,
+# matrices and aggregate wiring match main. Delete this branch when done.
 on:
   pull_request:
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read
 
-# A Windows run takes over an hour and bills at twice the rate. A push that
-# supersedes one must not leave it running to completion beside the new run.
-concurrency:
-  group: test-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-# Windows shards (test/helpers/ci-shards.mjs). NAMED pins the heavy files; every
-# other top-level *.test.js goes to learning-a, study-b, learning-b or rest by the
-# SHA-256 of its basename, weighted 3:2:2:3 (SPREAD), so a new file never moves
-# another and new files no longer all land in rest (#317). GATE and the three
-# relay tests run only in their own steps (rest, every Linux partition).
-# Test minutes, median/max over 11 runs that include PR 389 (main 790196a and
-# f8a8042, nine PR 386 runs; #394): each file's tap-file-timing minutes summed
-# per run for the placement below, Node 20.x | Node 22.x. On the placement those
-# runs used, the sums match each Run tests step within 0.5 min (in study-a,
-# tap-file-timing names a few app-command-store tests app-recovery-exit; they
-# are counted back). Outside the Run tests step a job spent at most 1.0 min on
-# setup (job set-up, checkout, setup-node, npm ci) and at most 2.2 min in all;
-# Windows rest, with its pre-steps, 2.5 median and 3.5 max; Linux at most 0.4.
-#   study-a 24.9/29.4 | 24.6/27.6   study-b 22.8/28.5 | 22.8/27.2
-#   learning-a 26.5/29.3 | 27.7/28.7   learning-b 25.5/28.9 | 26.6/28.2
-#   loop 18.1/20.9 | 18.6/34.6   loop-b 27.7/28.9 | 23.9/26.8
-#   recovery 24.3/27.1 | 24.6/27.2   rest 13.4/16.3 | 12.5/16.0
-#   Linux services 17.6/19.0 | 14.7/15.5   loops 18.2/21.9 | 18.8/20.1
-#   Linux rest 22.0/24.6 | 22.8/23.7
-# Before #394: study-b 32.9/40.5 | 33.2/39.1, learning-a 33.6/36.8 | 34.2/35.4,
-# Linux services (then all of NAMED) 30.1/35.7 | 28.4/30.3. loop's 34.6 is one
-# slow runner on game-loop.test.js alone, which no placement changes.
-# Pin a heavy new file in the NAMED shard with the lowest max above, check the max of its Linux partition (LINUX_NAMED_PARTITION), and keep rest light for new unnamed files.
-# Targets: jobs <= 40 min, files <= 36 min; caps remain 60 and 45 min.
-# A shard whose tests run over 35 min writes a ::warning:: annotation. Remeasure
-# from attempt 1 of a run (the API returns CRLF logs; tap-file-timing accepts them):
-#   gh api "repos/{owner}/{repo}/actions/runs/<run>/attempts/1/jobs?per_page=100" \
-#     --jq '.jobs[] | [.id, .name, .started_at, .completed_at] | @tsv'
-#   gh api repos/{owner}/{repo}/actions/jobs/<job>/logs > job.log
-#   node test/helpers/tap-file-timing.mjs job.log test
-#   node test/helpers/ci-shards.mjs list <shard>
-# Then pin a heavy file in NAMED or change the SPREAD weights.
-# #210 split game-loop.test.js by topic: persisted coach recovery/finalize
-# moved to game-loop-finalize.test.js (loop-b), shared fixtures to
-# test/helpers/game-loop-fixtures.mjs. If either file exceeds 36 min on Windows,
-# split it again by topic.
-# Track app-recovery-exit against its 22.1 min baseline separately (#211).
-# Eight shards x Node 20/22 include the multiplayer loop partition.
-# npm ci skips the audit request: on main ae74aaa a stalled bulk advisory call
-# held every install for up to 5 min (npm's fetch-timeout) and cancelled two jobs.
 jobs:
-  ui-browser:
-    name: UI browser
-    runs-on: ubuntu-latest
-    # 35 successful runs (10-16..10-22) took 12.3-19.8 min: presentation
-    # 5.5-8.7, the other journeys 5.9-11.1, installs under 0.5. The registry
-    # stall on ae74aaa added 12.3 min of installs and cancelled the job at 20.
-    timeout-minutes: 30
-    # Every step and journey reaches agent-browser through npx, which otherwise
-    # revalidates its registry manifest on each call; with the cache below these
-    # calls need no registry. The env is job-level so the Node 26 steps keep it.
-    env:
-      npm_config_audit: 'false'
-      npm_config_fund: 'false'
-      npm_config_prefer_offline: 'true'
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version: 22.x
-      - name: Restore npm and agent-browser package cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.npm
-          key: ui-browser-npm-${{ runner.os }}-agent-browser-0.36.0-${{ hashFiles('package-lock.json') }}
-      - name: Install project dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Install pinned browser and dependencies
-        run: npx --yes agent-browser@0.36.0 install --with-deps
-      - name: Prepare protected default game store
-        run: mkdir -p "$GITHUB_WORKSPACE/game"
-      - name: Check UI presentation
-        run: npm run test:ui:browser -- --ci
-      - name: Fresh-session recovery browser journey
-        run: node test/browser/fresh-session-journey.mjs --out-dir output/playwright/ui-journey/fresh-session
-      - name: Unverifiable recovery exit browser journey
-        run: node test/browser/recovery-exit-journey.mjs --out-dir output/playwright/ui-journey/recovery-exit
-      - name: Lobby form sync browser journey
-        run: node test/browser/lobby-form-sync-journey.mjs --out-dir output/playwright/ui-journey/lobby-form-sync
-      - name: Multiplayer spectator real-play journey
-        run: node test/browser/spectator-journey.mjs --out-dir output/playwright/ui-journey/spectator
-      - name: JEV recovery browser journey
-        run: node test/browser/jev-journey.mjs --out-dir output/playwright/ui-journey/jev
-      - name: Lobby session browser journey
-        run: npm run test:lobby:browser
-      - name: Multiplayer browser journey
-        run: npm run test:multiplayer:browser
-      - name: Remote host login browser journey
-        run: node test/browser/remote-host-journey.mjs --out-dir output/playwright/ui-journey/remote-host
-      - name: Coaching study next-step browser journey
-        run: node test/browser/coaching-study-journey.mjs --out-dir output/playwright/ui-journey/coaching-study
-      - name: Solver lab browser journey
-        run: node test/browser/lab-journey.mjs --out-dir output/playwright/ui-journey/lab
-      - name: Short phone screen browser journey
-        run: node test/browser/short-phone-journey.mjs --out-dir output/playwright/ui-journey/short-phone
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version: 26.0.0
-      - name: Install project dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Learning browser journey
-        run: node test/browser/learning-journey.mjs --out-dir output/playwright/ui-journey/learning --user-store-dir "$GITHUB_WORKSPACE/game"
-      - name: Replay library browser journey
-        run: node test/browser/replay-library-journey.mjs --out-dir output/playwright/ui-journey/replay-library
-      - name: Preserve UI check results and screenshots
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ui-browser-evidence
-          path: output/playwright/ui-journey/
-          retention-days: 7
-  windows-publisher:
-    name: Publisher shutdown (Windows Node 24.12.0)
-    runs-on: windows-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version: 24.12.0
-      - name: Install project dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Prepare cold Windows privacy dependencies
-        timeout-minutes: 3
-        run: node test/helpers/windows-privacy-probe.mjs --cold-start
-      - name: Verify Windows private directory creation
-        run: node test/helpers/windows-privacy-probe.mjs
-      - name: Verify publisher exit on the reported Node version
-        run: node --test --test-name-pattern="publish shutdown:" test/publish.test.js
-  # Linux runs the full suite as three complete partitions (services, loops,
-  # rest) per Node version, each under the 40 minute job cap. A partition with
-  # a file list is run by test/helpers/ci-linux-partitions.mjs; GATE runs first.
   test:
     name: Node ${{ matrix.node-version }} (${{ matrix.os }}, ${{ matrix.partition }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    # Attempt 1: one leg asks for a runner label that does not exist, so it
+    # never gets a runner and is cancelled by hand.
+    runs-on: ${{ (github.run_attempt == 1 && matrix.node-version == '20.x' && matrix.partition == 'loops') && 'ci-407-no-such-runner' || matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -164,29 +28,24 @@ jobs:
           - loops
           - rest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 0
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version: ${{ matrix.node-version }}
-      - name: Install project dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Verify learning runtime on the runner platform
-        run: node --test --test-concurrency=1 test/platform-learning-runtime.test.js
-      - name: Verify relay proxy ownership and transport
-        run: node --test --test-concurrency=1 test/relay-access.test.js test/relay-proxy.test.js test/relay-proxy-live.test.js
-      - name: Run tests
-        run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}
-  # Keep the existing required status-check names. Both succeed only after
-  # every Linux Node/version partition succeeds, including on retry/cancellation.
+      - name: Probe leg
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          NODE_V: ${{ matrix.node-version }}
+          LEG: ${{ matrix.partition }}
+        run: |
+          echo "leg $NODE_V $LEG attempt $ATTEMPT"
+          sleep 5
+          if [ "$ATTEMPT" = 2 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = rest ]; then echo "failing on purpose"; exit 1; fi
+          if [ "$ATTEMPT" = 4 ] && [ "$NODE_V" = 20.x ] && [ "$LEG" = services ]; then echo "failing on purpose"; exit 1; fi
   linux-suite:
     name: Node ${{ matrix.node-version }} (ubuntu-latest)
     needs: test
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -194,14 +53,23 @@ jobs:
           - 20.x
           - 22.x
     steps:
-      - name: Require every Linux partition
+      - name: Dump jobs API
         env:
+          GH_TOKEN: ${{ github.token }}
           PARTITION_RESULT: ${{ needs.test.result }}
-        run: test "$PARTITION_RESULT" = "success"
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "needs.test.result=$PARTITION_RESULT run_attempt=$ATTEMPT"
+          for q in "jobs?filter=latest" "jobs?filter=all" "attempts/$ATTEMPT/jobs"; do
+            echo "== $q  (id, run_attempt, name, status, conclusion, started, completed, steps, runner)"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/$q" --paginate -f per_page=100 --jq '.jobs[] | [.id, .run_attempt, .name, .status, .conclusion, .started_at, .completed_at, (.steps|length), .runner_name] | @tsv'
+          done
+          test "$PARTITION_RESULT" = "success"
   windows:
     name: Node ${{ matrix.node-version }} (windows-latest, ${{ matrix.shard }})
-    runs-on: windows-latest
-    timeout-minutes: 60
+    # Runs on Ubuntu here: the name is what the aggregate sees, not the OS.
+    runs-on: ${{ (github.run_attempt == 1 && matrix.node-version == '20.x' && matrix.shard == 'study-b') && 'ci-407-no-such-runner' || 'ubuntu-latest' }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -218,67 +86,34 @@ jobs:
           - recovery
           - rest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 0
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version: ${{ matrix.node-version }}
-      - name: Install project dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Prepare Windows diagnostics directory
+      - name: Probe leg
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          NODE_V: ${{ matrix.node-version }}
+          LEG: ${{ matrix.shard }}
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'holdem-diag'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          echo "AI_HOLDEM_PLATFORM_DIAGNOSTICS=$dir" >> $env:GITHUB_ENV
-      # Hosted images may spend most of the first call loading Windows
-      # PowerShell/.NET and compiling the native directory helper. Preparation
-      # proves the actual ACL/lock under a bounded cold budget; the gate below
-      # repeats the same operations with the unchanged production 15s cap.
-      - name: Prepare cold Windows privacy dependencies
-        timeout-minutes: 3
-        run: node test/helpers/windows-privacy-probe.mjs --cold-start
-      - name: Verify Windows private directory creation
-        run: node test/helpers/windows-privacy-probe.mjs
-      - name: Verify the Windows child environment can prove privacy
-        run: node test/helpers/windows-child-environment-probe.mjs
-      - name: Verify learning runtime on the runner platform
-        if: matrix.shard == 'rest'
-        run: node --test --test-concurrency=1 test/platform-learning-runtime.test.js
-      - name: Verify relay proxy ownership and transport
-        if: matrix.shard == 'rest'
-        run: node --test --test-concurrency=1 test/relay-access.test.js test/relay-proxy.test.js test/relay-proxy-live.test.js
-      - name: Verify fresh retry recovery before the long study shard
-        if: matrix.shard == 'study-a'
-        run: node --test --test-name-pattern="fresh retry command forwards" test/app-command-store.test.js
-      - name: Run tests
-        run: npm run test:ci:windows -- ${{ matrix.shard }}
-      - name: Report Windows proof profile
-        if: always()
-        run: |
-          $file = Join-Path $env:AI_HOLDEM_PLATFORM_DIAGNOSTICS 'proofs.jsonl'
-          if (Test-Path $file) { node test/helpers/proof-profile-report.mjs $file } else { echo 'no proofs.jsonl' }
-          $log = Join-Path $env:AI_HOLDEM_PLATFORM_DIAGNOSTICS 'study-children.log'
-          if (Test-Path $log) { Get-Content $log }
-          $events = Join-Path $env:AI_HOLDEM_PLATFORM_DIAGNOSTICS 'events.jsonl'
-          if (Test-Path $events) { echo 'diagnostic events:'; Get-Content $events }
-      - name: Upload Windows proof profile
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: proofs-${{ matrix.shard }}-node${{ matrix.node-version }}
-          path: ${{ env.AI_HOLDEM_PLATFORM_DIAGNOSTICS }}/proofs.jsonl
-          if-no-files-found: ignore
-          retention-days: 14
-          # A re-run attempt uploads under the same name.
-          overwrite: true
+          echo "leg $NODE_V $LEG attempt $ATTEMPT"
+          sleep 5
+          if [ "$ATTEMPT" = 2 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = learning-b ]; then echo "failing on purpose"; exit 1; fi
+          if [ "$ATTEMPT" = 4 ] && [ "$NODE_V" = 20.x ] && [ "$LEG" = study-a ]; then echo "failing on purpose"; exit 1; fi
   windows-suite:
     name: Windows suite
     needs: windows
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Require every Windows shard
-        run: test "${{ needs.windows.result }}" = "success"
+      - name: Dump jobs API
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "needs.windows.result=$WINDOWS_RESULT run_attempt=$ATTEMPT"
+          for q in "jobs?filter=latest" "jobs?filter=all" "attempts/$ATTEMPT/jobs"; do
+            echo "== $q  (id, run_attempt, name, status, conclusion, started, completed, steps, runner)"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/$q" --paginate -f per_page=100 --jq '.jobs[] | [.id, .run_attempt, .name, .status, .conclusion, .started_at, .completed_at, (.steps|length), .runner_name] | @tsv'
+          done
+          test "$WINDOWS_RESULT" = "success"
