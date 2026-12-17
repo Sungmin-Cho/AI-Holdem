@@ -1081,10 +1081,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question || state.pf.busy || pfFlight > 0);
   let pfFlight = 0;
   let pfAsks = 0;
-  const pfAsking = (delta) => { pfAsks += delta; state.pf.busy = pfAsks > 0; };
+  const pfAsking = (delta) => { pfAsks = Math.max(0, pfAsks + delta); state.pf.busy = pfAsks > 0; };
+  // An answer to a request that was sent before the armed minute ended, and comes after it, is covered, whether or not the timer
+  // has run yet (it may be late): what the gate said when the request was served is more than a minute old. A request that was sent
+  // after the minute ended was served by the gate just now.
+  const pfLate = (sent) => deadline !== null && sent <= lastOpen + VIEW_LIMIT_MS && now() > lastOpen + VIEW_LIMIT_MS;
   async function pfRead(path, options) {
     pfFlight += 1;
-    try { return await ask(path, options); } finally { pfFlight -= 1; }
+    const sent = now();
+    try { return { ...(await ask(path, options)), sent }; } finally { pfFlight -= 1; }
   }
   let pfGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
   let pfPickSeq = 0;   // moves with every look at a node: only the latest one's answer is put on screen
@@ -1155,10 +1160,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       try {
         if (gen !== pfGen) return;
+        const sent = now();
         const answer = usable(await ask('/api/lab/icm', { method: 'POST', body: input }));
         if (answer.code === 'DISPOSED') return;
         if (!answer.ok) { pfFail(answer.code, gen); return; }
         if (gen !== pfGen || state.mode !== 'icm' || !pfUsable()) return;
+        if (pfLate(sent)) { cover(); return; }
         state.pf.icm = answer.icm;
         opened();
       } finally { pfAsking(-1); }
@@ -1241,6 +1248,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (answer.code === 'DISPOSED') return;
       if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, solve.id)) return; pfFail(answer.code, gen); return; }
       if (gen !== pfGen || !pfUsable() || !answer.result) return;
+      if (pfLate(answer.sent)) { cover(); return; }
       state.pf.result = answer.result;
       opened();
     }
@@ -1254,6 +1262,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, id)) return; pfFail(answer.code, gen, pick === pfPickSeq); return; }
     if (gen !== pfGen || pick !== pfPickSeq || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
+    if (pfLate(answer.sent)) { cover(); return; }
     state.pf.nodeKey = key;
     state.pf.error = null;
     state.pf.grid = answer.grid;
@@ -1378,7 +1387,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
-      disposed = true; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+      disposed = true; pfAsks = 0; state.pf.busy = false; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
     } };
 }
 

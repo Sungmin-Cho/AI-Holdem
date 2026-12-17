@@ -751,9 +751,9 @@ test('a solve start that settles does not end the cover of a calculation that is
   await later(() => h.requests.some((r) => r.path === '/api/lab/pushfold-solve'));
   const away = h.controller.setMode('icm');
   const calc = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
-  await later(() => icmCalls === 2);
-  holdStart.resolve();
+  holdStart.resolve();                                   // the start settles; the calculation behind it is then sent
   await start;
+  await later(() => icmCalls === 2);
   h.elapse(16_000);
   assert.equal(h.state.veiled, true, 'the start that settled did not take the calculation off the minute');
   holdCalc.resolve();
@@ -786,4 +786,44 @@ test('a result read that is on its way when the minute ends is covered, and neit
   await back; await h.controller.settled();
   assert.equal(h.state.pf.result, null, 'the late result is not shown');
   assert.equal(h.posts('/api/lab/pushfold-node').length, gridsBefore, 'no grid is asked for under the expired view');
+});
+
+test('an answer that arrives after the minute but before its timer has run is covered, one to a request sent after the minute is not', async () => {
+  const hold = deferred();
+  let calls = 0;
+  const h = harness({ script: { '/api/lab/icm': () => { calls += 1; return calls === 2 ? hold.promise.then(() => ICM) : ICM; }, '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } } });
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  h.clock.now += 50_000;
+  const second = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
+  await later(() => calls === 2);
+  h.clock.now += 15_000;                                 // the minute is over; the timer has not run
+  hold.resolve();
+  await second; await h.controller.settled();
+  assert.equal(h.state.pf.icm, null, 'the answer was served before the minute ended: it is covered');
+  assert.equal(h.state.veiled, true);
+  // after the cover the user opens it again; a request sent after a quiet minute is served by the gate just now
+  const g = harness({ script: { '/api/lab/icm': ICM } });
+  await g.controller.setMode('icm');
+  await g.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await g.controller.settled();
+  g.clock.now += 61_000;
+  await g.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
+  await g.controller.settled();
+  assert.ok(g.state.pf.icm, 'a request sent after the minute is shown');
+});
+
+test('a disposed page does not keep a queued request counted', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({ '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? hold.promise.then(() => RUNNING) : RUNNING), '/api/lab/icm': ICM }) });
+  await h.controller.setMode('pushfold');
+  const start = h.controller.pfStart(form);
+  await later(() => h.requests.some((r) => r.path === '/api/lab/pushfold-solve'));
+  const away = h.controller.setMode('icm');       // (not awaited: it queues behind the held start)
+  const calc = h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  h.controller.dispose();
+  hold.resolve();
+  await Promise.race([Promise.all([start, away, calc]), later(() => false)]);
+  assert.equal(h.state.pf.busy, false);
 });
