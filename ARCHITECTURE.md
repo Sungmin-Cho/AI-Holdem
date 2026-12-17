@@ -46,7 +46,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `tools/lab-service.js` | 솔버 연구실의 서비스: 서버가 들고 있는 스팟, 풀이 자식 하나의 소유, 내용이 나가는 문(`labGate`). 학습 서비스 핸들러(`tools/drill-server.js`)가 첫 `/api/lab/*` 요청 때 만든다. |
 | `tools/lab-solver-process.js`, `lab-solver-relay.js`, `lab-solver-child.js`, `lab-solver-watch.js`, `lab-solver-job.js`, `tools/solver-resources.js` | 풀이 자식: 서비스가 말하는 워커(중계 스레드)와 그 스레드에서 자식을 띄우고 메시지를 넘기는 중계, 자식 진입점, 부모의 끝을 지키는 감시 스레드, 풀이 하나의 상태 기계, 스레드·메모리·게임 중 정책. |
 | `server/drill-public/lab.html`·`lab.js`·`lab-format.js`·`lab.css` | 솔버 연구실 페이지. 수치는 전부 `/api/lab/*`에서 받고, `shared/`의 솔버 상수를 import하지 않는다. |
-| `training/pushfold/` | 푸시/폴드 솔버의 순수 계층. `allin-format.js`(올인 에퀴티 표의 바이트 형식·조각·병합), `allin-build.js`(2인 정확 열거·3인 몬테카를로 생성), `allin-tables.js`(SHA-256을 대조하고 클래스 번호로 조회), `pf-game.js`(푸시/폴드 게임 정의 — 좌석·노드·BB 앤티를 뺀 라이브 스택·층별 정산), `pf-source.js`(표를 가중치·결과 분포 source로 감쌈), `pf-solver.js`(2·3인 칩 EV 할인 CFR 풀이기와 최적 대응 이득). |
+| `training/pushfold/` | 푸시/폴드 솔버의 순수 계층. `allin-format.js`(올인 에퀴티 표의 바이트 형식·조각·병합), `allin-build.js`(2인 정확 열거·3인 몬테카를로 생성), `allin-tables.js`(SHA-256을 대조하고 클래스 번호로 조회), `pf-game.js`(푸시/폴드 게임 정의 — 2~9좌석, 짧은 스택·강제 올인, 결정이 없는 좌석, BB 앤티를 뺀 라이브 스택, 1/2520칩 단위 층별 정산), `icm-value.js`(ICM 핸드 값·칩 환산 효용·버블 팩터. `shared/icm.js`·`shared/payouts.js`를 그대로 쓴다), `pf-utility.js`(칩 정산 또는 ICM 효용 중 풀이기가 쓰는 보수), `pf-source.js`(표를 가중치·결과 분포 source로 감쌈), `pf-open.js`(재숏의 오픈 레인지 — 2인 표의 "무작위 상대 대비 에퀴티 상위 X%"를 등급별 몫으로. 풀이기는 그 몫을 옵션으로 받아 쓰고 결과에 그대로 싣는다), `pf-solver.js`(2·3인 할인 CFR 풀이기 — 칩 EV 또는 ICM 효용, 2·3인 재숏(`spec.open`) — 와 최적 대응 이득), `pf-model.js`·`pf-indep.js`(4~9인용 **독립 좌석 모델**: 좌석마다 등급을 따로 뽑고 쇼다운 결과만 기존 2·3인 표에서 읽는다. 결정론적이고 이득을 모델 안에서 정확히 계산한다. 팟에 남는 좌석 수 상한 `spec.maxIn`은 `pf-game.js`가 다룬다), `pf-deals.js`·`pf-realdeck.js`(실제 덱 대비 오차 진단 — 인증이 아니라 참고 수치). |
 | `tools/build-allin-tables.js`, `tools/solver-cache-dir.js` | 올인 표를 조각으로 만들고 합치는 명령. 2인 표는 `training/data/allin2-v1.bin`으로 커밋하고, 3인 표(19.7 MB)는 해시(`allin3-v1.sha256`)만 커밋해 사용자 캐시에 만든다. |
 | `shared/reference.js` | 휴리스틱 기준표의 출처·허용 액션·분포 일치 계약. 학습 효과나 solver 권위로 승격하지 않는다. |
 | `shared/free-text.js` | 사유·메모 정규화(`normalizeFreeText`). 코드포인트·바이트 상한. import 없음. |
@@ -55,6 +55,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `shared/hand-replay.js` | 완료 핸드 복기 투영(`replayRecord`). 엔진 CLI와 서버가 같은 함수를 부른다. 기록의 규칙 버전 판독(`rulesOfRecord`: 버전 없는 옛 기록과 v2·v3만 받고, v3는 닫힌 `antes` 행을 요구)도 여기 하나다. |
 | `shared/payouts.js` | 토너먼트 상금 구조(만분율 프리셋·사용자 목록 정규화 `normalizePayouts`, 승자 독식 기본)와 탈락 순위 배정(`placeBusts`). |
 | `shared/icm.js` | Malmuth-Harville ICM 기대 상금(부분집합 DP). 스택 합·상금 합은 안전 정수 안이어야 한다. |
+| `shared/final-stacks.js` | 최종 스택(`finalStackOf`·`shownStackOf`) — 핸드 도중 종료한(`result: abort`, 열린 핸드 없음, 마지막으로 딜한 `handNo` 가 끝난 `lastHand.handNo` 보다 뒤) 게임은 저장된 좌석 스택 대신 그 핸드를 시작하기 직전의 스택(바로 앞 핸드의 끝 스택, 첫 핸드면 시작 스택, 캐시는 시작 스택, 탈락은 0)을 낸다. 앞 핸드 기록이 없거나 바로 앞 핸드가 아니면 null. 요약·좌석 투영·참가자 최종 결과·ICM 기준이 이 함수 하나를 읽고, 저장 상태는 고치지 않는다. 읽을 수 없으면 요약은 null, 투영은 저장 값. |
 | `shared/tournament-equity.js` | 토너먼트 표시 값 — 공개 순위·상금(`placementsOf`: 요약·참가자 최종 상태)과 호스트 전용 ICM 지분(`standingsOf`: HUD, `handEquities`: 리포트). 서버에서만 계산한다. |
 | `tools/room-manager.js` | 로비 룸 상태(`open/locked/closed/error`), 참가 코드·토큰 세대, `lockForStart`/`bind`/`unlock`/`release`. |
 | `server/public/replay-format.js` | 복기 오버레이용 순수 행 모델(`formatReplay`). 표식 문구와 벳/레이즈 동사. |
@@ -65,6 +66,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `engine/game-archive.js` | 게임 디렉터리 초기화, 이전 게임 vacate/archive, 서버 pid 생존 판정(`isAlive`), 사이드카 락 존중(내부 `assertLoopAllowsInit`). |
 | `engine/state.js` | `state.json` 원자적 I/O(`loadState`/`saveState`)와 이 저장소 전체가 재사용하는 pid(+startTime) identity 기반 owned-lock 프리미티브(`withMutation`/`withNamedLock`/`acquireOwnedLock`). |
 | `engine/cli.js` | 엔진의 유일한 외부 표면 — `init`/`new-hand`/`legal`/`apply`/`view`/`step`/`hand`/`stats`/`end`/`resume-check`/`decision-peek` 서브커맨드. |
+| `engine/init-options.js` | `init`이 읽는 새 게임 설정의 읽기와 검사 하나 — 플래그 파서, 참가자 파일 문서(8,192바이트), `resolveNewGame`(CLI와 런처의 사전 검사 `assertNewGameRules`가 같이 부른다), `dryRunNewGame`(메모리에서 `createGame`만 불러 보는 시험 호출: 파일·프로세스 없음, 좌석 순서·버튼은 고정). 런처는 락·relay 정지·보관 앞에서 이 읽기로 거절하고, 거절은 같은 이유와 같은 항목 이름(`field`)으로 나온다. |
 | `engine/session-catalog.js` | store의 영구 `sessions/<gameId>` namespace와 atomic current selector. normal resolve는 directory scan을 하지 않는다. |
 | `tools/app-service.js`, `tools/app-server.js` | store별 앱 수명 락, 비공개 descriptor, 인증된 로비 HTTP와 current game에 한정된 relay 프록시. |
 | `tools/session-manager.js` | requestId 저널, app/selection CAS, 순차 명령, 시작/정지/교체 및 crash 복구. |

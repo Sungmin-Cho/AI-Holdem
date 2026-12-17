@@ -10,7 +10,7 @@
 */
 
 /* ===== P and L: the shared app shell ===================================== */
-@media (max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (orientation: landscape) and (max-height: 500px) and (max-width: 1023px) {
+@media (max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (width < 440px), (orientation: landscape) and (max-height: 500px) and (min-width: 440px) and (max-width: 1023px) {
   :root { --dock-h: 148px; --hud-h: 44px; --safe-b: env(safe-area-inset-bottom, 0px); }
   /* No overflow:hidden — the shell fits the viewport exactly, and a zoomed page
      (the list fallback below) must still scroll to everything. */
@@ -177,7 +177,7 @@
 }
 
 /* ===== P: a phone held upright =========================================== */
-@media (max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px) {
+@media (max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (width < 440px) {
   /* Dialogs rise from the bottom, within the thumb's reach. */
   .overlay:not(#replay-overlay) { place-items: end center; }
   /* Too little room under the board (a short phone, an open keyboard): the whole
@@ -283,7 +283,7 @@
 
 /* ===== L: a phone held sideways ========================================= */
 /* The table on the left, the dock as a rail on the right (the right thumb). */
-@media (orientation: landscape) and (max-height: 500px) and (max-width: 1023px) {
+@media (orientation: landscape) and (max-height: 500px) and (min-width: 440px) and (max-width: 1023px) {
   :root { --rail-w: clamp(212px, 30vw, 268px); }
   .topbar { min-height: 40px; }
   .stage, .stage:has(> .pre-action-hint:not([hidden])) { display: grid; grid-template-columns: minmax(0, 1fr) var(--rail-w); grid-template-rows: var(--hud-h) auto minmax(0, 1fr); }
@@ -414,7 +414,7 @@
 /* At 200% zoom (or a frame under 300px) the stage cannot hold the phone table.
    table.css turns the seats into an ordered list; here the app shell lets go —
    the table and dock flow, and the page scrolls to every seat and button. */
-@media (max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (orientation: landscape) and (max-height: 500px) and (max-width: 1023px) {
+@media (max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (width < 440px), (orientation: landscape) and (max-height: 500px) and (min-width: 440px) and (max-width: 1023px) {
   @container stage (max-width: 300px) {
     .table-context { height: auto; min-height: var(--hud-h); flex-wrap: wrap; padding: 4px 8px; }
     .table-context-tools { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }

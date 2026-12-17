@@ -92,6 +92,8 @@ jobs:
         run: node test/browser/fresh-session-journey.mjs --out-dir output/playwright/ui-journey/fresh-session
       - name: Unverifiable recovery exit browser journey
         run: node test/browser/recovery-exit-journey.mjs --out-dir output/playwright/ui-journey/recovery-exit
+      - name: Lobby form sync browser journey
+        run: node test/browser/lobby-form-sync-journey.mjs --out-dir output/playwright/ui-journey/lobby-form-sync
       - name: Multiplayer spectator real-play journey
         run: node test/browser/spectator-journey.mjs --out-dir output/playwright/ui-journey/spectator
       - name: JEV recovery browser journey
@@ -106,6 +108,8 @@ jobs:
         run: node test/browser/coaching-study-journey.mjs --out-dir output/playwright/ui-journey/coaching-study
       - name: Solver lab browser journey
         run: node test/browser/lab-journey.mjs --out-dir output/playwright/ui-journey/lab
+      - name: Short phone screen browser journey
+        run: node test/browser/short-phone-journey.mjs --out-dir output/playwright/ui-journey/short-phone
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 26.0.0
