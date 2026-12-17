@@ -145,6 +145,10 @@ test('server imports only contracts, named containment and pure viewer projectio
     if (edge.from === 'server/viewer-projection.js' && edge.to === 'engine/views.js'
       && !edge.dynamic && edge.bindings?.length
       && edge.bindings.every(name=>['viewFor','spectatorView'].includes(name))) continue;
+    // The same adapter reads the final stacks of a game through the pure rule every other reader uses.
+    if (edge.from === 'server/viewer-projection.js' && edge.to === 'shared/final-stacks.js'
+      && !edge.dynamic && edge.bindings?.length
+      && edge.bindings.every(name=>['endedInsideAHand','shownStackOf'].includes(name))) continue;
     if (edge.from === 'server/server.js' && edge.to === 'shared/viewer-access.js'
       && !edge.dynamic && edge.bindings?.length
       && edge.bindings.every(name=>['SPECTATOR_ID','viewerRole','spectatorAudience'].includes(name))) continue;

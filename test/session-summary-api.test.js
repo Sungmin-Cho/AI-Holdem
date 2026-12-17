@@ -147,3 +147,32 @@ test('participant final net follows the state rules and the archives the cached 
  fs.writeFileSync(swap,JSON.stringify(other));fs.renameSync(swap,archive);
  assert.ok(absent(await finalOf()));
 });
+
+// Issue 426: a game ended inside a hand gives its participants the stacks that hand began with.
+test('participant final stacks of a game ended inside a hand are the stacks before that hand, and null where they cannot be read',async t=>{
+ const finalOf=async f=>(await (await fetch(f.app.publicOrigin+'/api/p/state',{headers:f.participant})).json()).game.final.stacks;
+ const stacksOf=rows=>Object.fromEntries(rows.map(row=>[row.playerId,row.stack]));
+ // A tournament: the last finished hand's end stacks (the stored seats are what the open hand left).
+ const tournament=await fixture(t,{initial:'completed',mode:'tournament'});
+ assert.deepEqual(stacksOf(await finalOf(tournament)),{user:120,h1:80});
+ // The chips of the open hand are in no seat, and the two add up to what was dealt.
+ assert.equal(Object.values(stacksOf(await finalOf(tournament))).reduce((a,b)=>a+b,0),200);
+ // A cash game: the starting stack.
+ const cash=await fixture(t,{initial:'completed',mode:'cash-training'});
+ assert.deepEqual(stacksOf(await finalOf(cash)),{user:100,h1:100});
+ // A record that does not give a seat's stack is not guessed, and the answer is still given.
+ const broken=JSON.parse(fs.readFileSync(path.join(tournament.root,'state.json')));
+ delete broken.lastHand.endStacks.h1;
+ fs.writeFileSync(path.join(tournament.root,'state.json'),JSON.stringify(broken));
+ assert.deepEqual(stacksOf(await finalOf(tournament)),{user:120,h1:null});
+ // Players still in play are ranked by those stacks, not by what the open hand left in their seats.
+ const flipped=JSON.parse(fs.readFileSync(path.join(tournament.root,'state.json')));
+ flipped.lastHand.endStacks={user:70,h1:130};flipped.placements=[];// no seat is out: the places are recorded and the rows are ranked by the final stack
+ fs.writeFileSync(path.join(tournament.root,'state.json'),JSON.stringify(flipped));
+ assert.deepEqual((await finalOf(tournament)).map(row=>[row.playerId,row.stack]),[['h1',130],['user',70]]);
+ // A game that ended by itself is as stored.
+ const done=JSON.parse(fs.readFileSync(path.join(cash.root,'state.json')));
+ done.result='completed';
+ fs.writeFileSync(path.join(cash.root,'state.json'),JSON.stringify(done));
+ assert.deepEqual(stacksOf(await finalOf(cash)),{user:105,h1:75});
+});

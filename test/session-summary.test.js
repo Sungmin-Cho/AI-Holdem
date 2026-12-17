@@ -40,9 +40,16 @@ test('first hand abort has zero completed hands and zero completed-play net',asy
   assert.equal(result.handCount,0);assert.equal(result.complete,true);assert.deepEqual(result.hands,[]);assert.deepEqual(result.players.map(p=>p.net),[0,0]);
 });
 test('a chip count past the safe integers, which an old deep game can reach, is answered as null',async()=>{
-  const input={...state(null,'tournament'),result:'abort',seats:[{playerId:'user',name:'나',kind:'human',stack:2**53,out:false},{playerId:'p1',name:'상대',kind:'ai',stack:0,out:true}]};
+  // A game that did not end inside a hand: the stored seat stack is the final stack (issue 426 leaves it as it was).
+  const input={...state(null,'tournament'),result:'completed',seats:[{playerId:'user',name:'나',kind:'human',stack:2**53,out:false},{playerId:'p1',name:'상대',kind:'ai',stack:0,out:true}]};
   const result=JSON.parse(JSON.stringify(await (await cache()).get({gameId:'a',sessionDir:fixture([]),state:input})));
   assert.deepEqual(result.players.map(row=>[Object.hasOwn(row,'finalStack'),row.finalStack]),[[true,null],[true,0]]);
+});
+test('a game ended inside a hand answers the stack that hand began with, and null where that cannot be read',async()=>{
+  const seats=[{playerId:'user',name:'나',kind:'human',stack:2**53,out:false},{playerId:'p1',name:'상대',kind:'ai',stack:0,out:true}];
+  const stacksOf=async(config)=>(await (await cache()).get({gameId:'a',sessionDir:fixture([]),state:{...state(null,'tournament'),result:'abort',config,seats}})).players.map(row=>row.finalStack);
+  assert.deepEqual(await stacksOf({mode:'tournament',startStack:100}),[100,0]);
+  assert.deepEqual(await stacksOf({mode:'tournament',startStack:2**53}),[null,0]);
 });
 test('missing last archive uses lastHand once; an existing archive takes precedence',async()=>{
   const a=record(1),root=fixture([]),builder=await cache();
