@@ -438,16 +438,17 @@ export async function readLine(child, timeoutMs = 5_000) {
 // PowerShell child (the same reason WIN32_SCALE exists), so the bound takes the same scale (#460).
 export const EXTERNAL_SERVER_HEALTHY_MS = 3_000 * WIN32_SCALE;
 
-// `healthyMs` and `startDelayMs` exist so a test can make a start slower than the bound without a slow runner:
-// the child waits `startDelayMs` before it starts the relay.
+// `healthyMs` and `startGate` exist so a test can make a start slower than the bound without a slow runner: the
+// child does not start the relay until the file `startGate` exists, so the test decides when the start happens.
 export async function startExternalServer(gameDir, token, {
-  ignoreTerm = false, healthyMs = EXTERNAL_SERVER_HEALTHY_MS, startDelayMs = 0,
+  ignoreTerm = false, healthyMs = EXTERNAL_SERVER_HEALTHY_MS, startGate = null,
 } = {}) {
-  const argv = ignoreTerm || startDelayMs > 0
+  const argv = ignoreTerm || startGate
     ? ['--input-type=module', '-e', `
       import { startServer } from ${JSON.stringify(pathToFileURL(SERVER).href)};
       ${ignoreTerm ? "process.on('SIGTERM', () => {});" : ''}
-      ${startDelayMs > 0 ? `await new Promise((resolve) => setTimeout(resolve, ${Number(startDelayMs)}));` : ''}
+      ${startGate ? `import fs from 'node:fs';
+      while (!fs.existsSync(${JSON.stringify(startGate)})) await new Promise((resolve) => setTimeout(resolve, 10));` : ''}
       await startServer({ gameDir: ${JSON.stringify(gameDir)}, port: 0, token: ${JSON.stringify(token)} });
     `]
     : [SERVER, '--game-dir', gameDir, '--port', '0', '--token', token];

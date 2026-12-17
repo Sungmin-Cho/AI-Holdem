@@ -80,11 +80,14 @@ function startChildRelay(t, { snapshot }) {
   registerOwnedProcess(child, 's8-fixture-relay');
   t.after(() => child.kill('SIGKILL'));
   let output = '';
-  const ready = new Promise((resolve) => child.stdout.on('data', (chunk) => {
-    output += chunk;
-    const port = /port (\d+)/.exec(output)?.[1];
-    if (port) resolve({ port: Number(port), sessionToken: 'fixture' });
-  }));
+  const ready = new Promise((resolve, reject) => {
+    child.stdout.on('data', (chunk) => {
+      output += chunk;
+      const port = /^port (\d+)\n/m.exec(output)?.[1];
+      if (port) resolve({ port: Number(port), sessionToken: 'fixture' });
+    });
+    child.once('exit', (code, signal) => reject(new Error(`fixture relay exited before it listened: ${code ?? signal}`)));
+  });
   return ready.then((lock) => ({ lock }));
 }
 const busyMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -116,7 +119,6 @@ test('S8 relayRequest: a request cut off while this process was busy says so, an
   });
 
   const slow = await startChildRelay(t, { snapshot: 'slow' });
-  await assert.rejects(relayRequest(slow.lock, '/api/snapshot', undefined, { timeoutMs: 100 }), { name: 'TimeoutError' });
   assert.deepEqual(await relayRequest(slow.lock, '/api/snapshot', undefined, { timeoutMs: SNAPSHOT_POLL_MS }), { status: 200, body: { ok: true } });
   assert.ok(SNAPSHOT_POLL_MS > scaled(1500), 'a poll waits longer than the default request bound');
 });

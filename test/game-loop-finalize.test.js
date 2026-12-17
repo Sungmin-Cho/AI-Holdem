@@ -1900,20 +1900,25 @@ test('Task 7A r2: expired deadline의 rejected terminate도 관찰되어 unhandl
 });
 
 // #460: startExternalServer's health wait is an arrival bound with the file's platform scale, and a wait that
-// runs out says what it last saw instead of a bare "did not become healthy".
+// runs out says what it last saw instead of a bare "did not become healthy". The children are gated: the test, not
+// the runner's speed, decides when a relay starts.
 test('startExternalServer waits for a relay that starts after its first polls and reports where a late one was stuck', async (t) => {
   assert.equal(EXTERNAL_SERVER_HEALTHY_MS, 3_000 * WIN32_SCALE);
   const slowDir = tmpGame();
   const slowInit = await seedFinishedGame(slowDir);
-  const slow = await startExternalServer(slowDir, slowInit.sessionToken, { startDelayMs: 400 });
+  const slowGate = path.join(createOwnedTempDir('holdem-external-gate'), 'go');
+  const opened = setTimeout(() => fs.writeFileSync(slowGate, 'go'), 400);
+  t.after(() => clearTimeout(opened));
+  const slow = await startExternalServer(slowDir, slowInit.sessionToken, { startGate: slowGate });
   t.after(() => terminateIfAlive(slow.child));
   assert.equal(slow.lock.serverPid, slow.child.pid);
 
   const lateDir = tmpGame();
   const lateInit = await seedFinishedGame(lateDir);
   fs.rmSync(path.join(lateDir, 'lock.json'), { force: true });
+  const lateGate = path.join(createOwnedTempDir('holdem-external-gate'), 'never');
   await assert.rejects(
-    startExternalServer(lateDir, lateInit.sessionToken, { startDelayMs: 1_500, healthyMs: 250 }),
+    startExternalServer(lateDir, lateInit.sessionToken, { startGate: lateGate, healthyMs: 250 }),
     (error) => {
       assert.match(error.message, /did not become healthy within 250 ms/);
       assert.match(error.message, /child still running/);
@@ -1950,6 +1955,9 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
     () => readLoopLog(gameDir).some((entry) => entry.event === 'finalize-start'),
     'finalize가 시작되지 않았다',
   );
+  // The coach round is running and parked on its gate: the stop lands while finalization waits for it, not while it is
+  // still on the heartbeat child before that.
+  await waitFor(() => upper.starts.length >= 1, 'finalizing 중 코치 round가 시작되지 않았다');
   await new Promise((resolve) => setTimeout(resolve, STOP_STALL_MS));
   const stopping = loop.requestStop();
   const result = await running;
