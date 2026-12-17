@@ -930,9 +930,12 @@ export function createSessionManager({
   }
   // Issue 406: the game loop's new-game check over a setup whose roster is resolved,
   // answered as the setup error the lobby shows.
-  function assertNewSetup(setup) {
+  // `jevConfig`: the descriptor a journaled row carries for its game, which start(row) validates.
+  function assertNewSetup(setup, jevConfig) {
     try {
-      assertNewGameRules(setupToArgs(setup));
+      // start(row) validates a descriptor the row carries whatever its runtime: so does this.
+      if (jevConfig) validateJevConfig(jevConfig);
+      assertNewGameRules({ ...setupToArgs(setup), ...(jevConfig ? { jevConfig } : {}) });
     } catch (error) {
       throw error?.code === "USAGE" ? setupError(error.field ?? "stack") : error;
     }
@@ -978,7 +981,7 @@ export function createSessionManager({
           } else if (row.recovery?.kind==='abort-unrecoverable') {
             // A row accepted before this check existed (issue 406) is checked before
             // anything is ended for it.
-            if (row.kind === 'restart') assertNewSetup(row.setup);
+            if (row.kind === 'restart') assertNewSetup(row.setup, row.jevConfig);
             await abortUnrecoverable(row);
             if (row.kind==='restart') {
               await start(row,{recover:true});
@@ -992,7 +995,7 @@ export function createSessionManager({
             await recoverPaused();
             // The recovered game stays parked when a row accepted before this check
             // existed (issue 406) names a game the launcher would refuse.
-            if (["restart", "replace-current"].includes(row.kind)) assertNewSetup(row.setup);
+            if (["restart", "replace-current"].includes(row.kind)) assertNewSetup(row.setup, row.jevConfig);
             if (["end", "restart", "replace-current"].includes(row.kind)) {
               if (session) {
                 emit("stopping");

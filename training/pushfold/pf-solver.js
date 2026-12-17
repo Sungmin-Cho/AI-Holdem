@@ -58,6 +58,7 @@ const MIN_RELATIVE_OPENING = 1e-12;
 /** Everything that depends only on the spec and the source: end-state payoffs per cell, weights, node tables. */
 function prepare(rawSpec, source, options) {
   const spec = validateSpec(rawSpec);
+  if (spec.maxIn !== undefined) throw new PushFoldError('PF_UNSUPPORTED', 'a pot cap (maxIn) is solved by createIndependentSolver, not by the table solver');
   if (spec.players > 3) throw new PushFoldError('PF_UNSUPPORTED', 'the solver handles 2 and 3 seats; more seats are a later change');
   checkSource(spec, source);
   const opening = checkOpening(spec, source, options);

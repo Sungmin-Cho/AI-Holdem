@@ -152,9 +152,9 @@ test('partition rejects unknown names and a named file missing from the inventor
   const files = realInventory();
   assert.throws(() => linuxPartition(files, 'shard'), /unknown linux partition/);
   assert.throws(() => linuxPartition(files, undefined), /unknown linux partition/);
-  const withoutLoop = files.filter((name) => name !== NAMED.loop[0]);
-  assert.throws(() => linuxPartition(withoutLoop, 'loops'), /named test file missing: game-loop\.test\.js/);
-  assert.doesNotThrow(() => linuxPartition(withoutLoop, 'services'));
+  const withoutLoopB = files.filter((name) => name !== NAMED['loop-b'][0]);
+  assert.throws(() => linuxPartition(withoutLoopB, 'loops'), /named test file missing: game-loop-multiplayer\.test\.js/);
+  assert.doesNotThrow(() => linuxPartition(withoutLoopB, 'services'));
   const withoutStudy = files.filter((name) => name !== NAMED['study-a'][0]);
   assert.throws(() => linuxPartition(withoutStudy, 'services'), /named test file missing: study-service\.test\.js/);
   assert.doesNotThrow(() => linuxPartition(withoutStudy, 'loops'));
