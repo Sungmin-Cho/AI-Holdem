@@ -327,6 +327,20 @@ function assertTable(table, game, where, { board = table.view.board } = {}) {
 
 // --- The cases ------------------------------------------------------------------------------------------------
 
+// The seats after the button up to the big blind, in the table's order, with one that is out among them: the table's
+// position badges count only the seats in play (server/public/seat-format.js blindPositions), so such a view is the
+// one where counting the seats that are out would move a badge.
+function outBetweenButtonAndBigBlind(seats) {
+  const at = seats.findIndex(({ isButton, out }) => isButton && !out), live = seats.filter(({ out }) => !out).length;
+  if (at < 0 || live < 2) return false;
+  for (let k = 1, blinds = live === 2 ? 1 : 2; blinds > 0; k += 1) {
+    const seat = seats[(at + k) % seats.length];
+    if (seat.out) return true;
+    blinds -= 1;
+  }
+  return false;
+}
+
 // What the games of a run met, so that a change that thins them out is seen.
 const met = new Set();
 function note(view, events) {
@@ -338,6 +352,7 @@ function note(view, events) {
   if (events.some(({ type }) => type === 'showdown')) met.add('a showdown');
   if (view.seats.some(({ stack }) => (stack * 100) % view.blinds[1])) met.add('an amount of big blinds that two decimals do not hold');
   if (view.seats.some(({ out }) => out)) met.add('a seat that is out');
+  if (view.handInProgress && view.street && outBetweenButtonAndBigBlind(view.seats)) met.add('a seat that is out between the button and the big blind');
   if (view.handInProgress && view.seats.filter(({ out }) => !out).length === 2) met.add('two seats in play');
 }
 // The host's choice at a decision, and the buttons that make it.
@@ -398,6 +413,7 @@ const GAMES = [
   { seed: 5, button: 3, unit: 'bb', hands: 8 }, { seed: 9, button: 1, unit: 'chips', hands: 8 },
   { seed: 14, button: 0, unit: 'bb', hands: 8, startStack: 1500 }, { seed: 23, button: 5, unit: 'chips', hands: 8, startStack: 2000 },
   { seed: 31, button: 2, unit: 'bb', hands: 14, mode: 'tournament', startStack: 1000 }, { seed: 4, button: 4, unit: 'chips', hands: 14, mode: 'tournament', startStack: 1000 },
+  { seed: 30, button: 0, unit: 'bb', hands: 14, mode: 'tournament', startStack: 1000 },
   { seed: 33, button: 0, unit: 'bb', hands: 8, startStack: 3000, aiCount: 1 }];
 for (const game of GAMES) {
   const { seed, button, unit, mode = 'cash-training', startStack = 5000, aiCount = 5 } = game;
@@ -406,7 +422,7 @@ for (const game of GAMES) {
 }
 test('#397 the games above meet each kind of view', () => {
   assert.deepEqual([...met].sort(), ['a board run out', 'a call', 'a check', 'a decision on the flop', 'a decision on the preflop', 'a decision on the river', 'a decision on the turn',
-    'a raise answered all-in only', 'a seat that is out', 'a showdown', 'a side pot', 'an all-in the host cannot raise over', 'an amount of big blinds that two decimals do not hold', 'no raise to make though the host has the chips for one', 'two seats in play'].sort());
+    'a raise answered all-in only', 'a seat that is out', 'a seat that is out between the button and the big blind', 'a showdown', 'a side pot', 'an all-in the host cannot raise over', 'an amount of big blinds that two decimals do not hold', 'no raise to make though the host has the chips for one', 'two seats in play'].sort());
 });
 
 // The decisions the lobby's policy brings the host to, whatever the games above met: the list is the sweep's,
