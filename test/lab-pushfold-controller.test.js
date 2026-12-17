@@ -664,23 +664,6 @@ test('a heads-up solve that finds its table wrong does not mark the three-seat t
   assert.equal(h.state.pf.error, 'PFLAB_TABLE_MISMATCH');
 });
 
-test('a calculation that was sent and has not come back is content: the minute ending covers it, and its late answer is not shown', async () => {
-  const hold = deferred();
-  let calls = 0;
-  const h = harness({ script: { '/api/lab/icm': () => { calls += 1; return calls === 1 ? ICM : hold.promise.then(() => ICM); }, '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } } });
-  await h.controller.setMode('icm');
-  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
-  await h.controller.settled();
-  h.elapse(50_000);
-  const second = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });   // clears the answer; the next one is on its way
-  await later(() => calls === 2);
-  h.elapse(15_000);                                                                 // the minute since the first answer is over
-  assert.equal(h.state.veiled, true, 'the pending request did not keep the minute from ending');
-  hold.resolve();
-  await second; await h.controller.settled();
-  assert.equal(h.state.pf.icm, null, 'the late answer is not put on screen');
-});
-
 test('a solve the service lost is dropped whichever request finds out: the result read, the node read and the stop; and a newer solve is not touched', async () => {
   for (const route of ['node', 'result', 'stop']) {
     let phase = 'done';
@@ -734,86 +717,6 @@ test('a refusal that names the two-seat table marks that table, and the three-se
   assert.deepEqual(h.state.presets.pushFold.tables, { pair: 'mismatch', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] });
 });
 
-test('a solve start that settles does not end the cover of a calculation that is still on its way', async () => {
-  const holdStart = deferred(); const holdCalc = deferred();
-  let icmCalls = 0;
-  const h = harness({ script: solveScript({
-    '/api/lab/icm': () => { icmCalls += 1; return icmCalls === 1 ? ICM : holdCalc.promise.then(() => ICM); },
-    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? holdStart.promise.then(() => RUNNING) : RUNNING),
-    '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' },
-  }) });
-  await h.controller.setMode('icm');
-  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
-  await h.controller.settled();
-  h.elapse(45_000);
-  await h.controller.setMode('pushfold');
-  const start = h.controller.pfStart(form);
-  await later(() => h.requests.some((r) => r.path === '/api/lab/pushfold-solve'));
-  const away = h.controller.setMode('icm');
-  const calc = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
-  holdStart.resolve();                                   // the start settles; the calculation behind it is then sent
-  await start;
-  await later(() => icmCalls === 2);
-  h.elapse(16_000);
-  assert.equal(h.state.veiled, true, 'the start that settled did not take the calculation off the minute');
-  holdCalc.resolve();
-  await away; await calc; await h.controller.settled();
-  assert.equal(h.state.pf.icm, null, 'the late answer is not shown');
-});
-
-test('a result read that is on its way when the minute ends is covered, and neither it nor its grid is shown or asked for', async () => {
-  const hold = deferred();
-  let reads = 0;
-  const h = harness({ script: solveScript({
-    '/api/lab/icm': ICM,
-    '/api/lab/pushfold-solve': (path, options) => { if (options.method === 'POST') return RUNNING; reads += 1; return reads <= 1 ? DONE : hold.promise.then(() => DONE); },
-  }) });
-  await h.controller.setMode('pushfold');
-  await h.controller.pfStart(form);
-  await h.tick();
-  await h.controller.settled();
-  assert.ok(h.state.pf.result);
-  await h.controller.setMode('icm');
-  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
-  await h.controller.settled();
-  h.elapse(45_000);
-  const back = h.controller.setMode('pushfold');                // the finished solve is read again
-  await later(() => reads >= 2);
-  h.elapse(16_000);
-  assert.equal(h.state.veiled, true, 'a read on its way is content the minute covers');
-  const gridsBefore = h.posts('/api/lab/pushfold-node').length;
-  hold.resolve();
-  await back; await h.controller.settled();
-  assert.equal(h.state.pf.result, null, 'the late result is not shown');
-  assert.equal(h.posts('/api/lab/pushfold-node').length, gridsBefore, 'no grid is asked for under the expired view');
-});
-
-test('an answer that arrives after the minute but before its timer has run is covered, one to a request sent after the minute is not', async () => {
-  const hold = deferred();
-  let calls = 0;
-  const h = harness({ script: { '/api/lab/icm': () => { calls += 1; return calls === 2 ? hold.promise.then(() => ICM) : ICM; }, '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } } });
-  await h.controller.setMode('icm');
-  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
-  await h.controller.settled();
-  h.clock.now += 50_000;
-  const second = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
-  await later(() => calls === 2);
-  h.clock.now += 15_000;                                 // the minute is over; the timer has not run
-  hold.resolve();
-  await second; await h.controller.settled();
-  assert.equal(h.state.pf.icm, null, 'the answer was served before the minute ended: it is covered');
-  assert.equal(h.state.veiled, true);
-  // after the cover the user opens it again; a request sent after a quiet minute is served by the gate just now
-  const g = harness({ script: { '/api/lab/icm': ICM } });
-  await g.controller.setMode('icm');
-  await g.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
-  await g.controller.settled();
-  g.clock.now += 61_000;
-  await g.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
-  await g.controller.settled();
-  assert.ok(g.state.pf.icm, 'a request sent after the minute is shown');
-});
-
 test('a disposed page does not keep a queued request counted', async () => {
   const hold = deferred();
   const h = harness({ script: solveScript({ '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? hold.promise.then(() => RUNNING) : RUNNING), '/api/lab/icm': ICM }) });
@@ -828,23 +731,42 @@ test('a disposed page does not keep a queued request counted', async () => {
   assert.equal(h.state.pf.busy, false);
 });
 
-test('a trainer click after the minute but before its timer has run covers the view and grades nothing', async () => {
-  for (const action of ['answer', 'ask', 'review']) {
-    const h = harness({ random: () => 0, script: solveScript({ '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } }) });
-    await h.controller.setMode('pushfold');
-    await h.controller.pfStart(form);
-    await h.tick();
-    await h.controller.settled();
-    h.controller.pfAsk();
-    if (action === 'review') { h.controller.pfAnswer('fold'); }
-    const missesBefore = h.state.pf.misses.length;
-    const question = h.state.pf.question;
-    h.clock.now += 61_000;                                 // the minute is over; the timer has not run
-    if (action === 'answer') h.controller.pfAnswer(question.p > 0.5 ? 'fold' : 'go', question);
-    if (action === 'ask') h.controller.pfAsk();
-    if (action === 'review') await h.controller.pfReview(0);
-    assert.equal(h.state.veiled, true, action);
-    assert.equal(h.state.pf.graded, null, action);
-    assert.equal(h.state.pf.misses.length, action === 'review' ? missesBefore : 0, action);
-  }
+test('the minute is the postflop view\'s: what is on screen is covered a minute after the last gate pass, and a late answer is shown and arms it again', async () => {
+  const hold = deferred();
+  let calls = 0;
+  const h = harness({ script: { '/api/lab/icm': () => { calls += 1; return calls === 1 ? ICM : hold.promise.then(() => ICM); }, '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } } });
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  h.elapse(50_000);
+  const second = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });   // the first answer is off the screen; this one is on its way
+  await later(() => calls === 2);
+  h.elapse(15_000);                                                                 // the minute of the first answer ends: nothing on screen to cover
+  assert.equal(h.state.veiled, false, 'a request on its way is not content');
+  hold.resolve();
+  await second; await h.controller.settled();
+  assert.ok(h.state.pf.icm, 'the late answer is shown: the service passed its gate when it answered');
+  h.elapse(61_000);
+  assert.equal(h.state.veiled, true, 'and it is covered a minute after that');
+  assert.equal(h.state.pf.icm, null);
+});
+
+test('a missed hand is kept as a key; reviewing it asks the service for the node again and grades from that answer', async () => {
+  let p = 1;
+  const h = harness({ random: () => 0, script: solveScript({ '/api/lab/pushfold-node': (path, options) => ({ ok: true, grid: gridOf(options.body.key, [p, 0.9, 0.05]) }) }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  await h.controller.settled();
+  h.controller.pfAsk();
+  h.controller.pfAnswer('fold');                                   // AA, p = 1: wrong, kept as a miss
+  assert.deepEqual(Object.keys(h.state.pf.misses[0]).sort(), ['cls', 'key', 'kind', 'label', 'setup', 'setupLabel']);
+  await h.controller.pfPick('1:1');                                // another node: the grid of the missed one is no longer held
+  await h.controller.settled();
+  p = 0.5;                                                         // what the service answers now
+  const before = h.posts('/api/lab/pushfold-node').length;
+  await h.controller.pfReview(0);
+  await h.controller.settled();
+  assert.equal(h.posts('/api/lab/pushfold-node').length, before + 1, 'the node is asked again');
+  assert.equal(h.state.pf.question.p, 0.5, 'and the question is the fresh answer, not what was held');
 });

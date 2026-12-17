@@ -1075,30 +1075,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // not lost), and goes with a lock or a refused authorization. The review list of missed hands is this window's own and
   // is gone when the page is refreshed.
   const isPfMode = () => state.mode === 'icm' || state.mode === 'pushfold';
-  // (a request on its way counts: an answer that comes after the minute is over is not shown, with no earlier content on screen either)
-  // Each one counts its own requests (a solve start's answer must not end a calculation's cover): `busy` is the user's asks, `pfFlight`
-  // the reads that can bring content (the solve's look, its result, a node's grid).
-  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question || state.pf.busy || pfFlight > 0);
-  let pfFlight = 0;
+  // The minute is the postflop view's: what is on screen is covered a minute after the gate last let something through, and an
+  // answer that comes late is shown and arms the minute again (the service passes its gate on every request, so what it answers was
+  // let through when it answered). Requests on their way are not content. `busy` is the user's asks (a count, so that the answer
+  // to one does not free the button of another).
+  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question);
   let pfAsks = 0;
   const pfAsking = (delta) => { pfAsks = Math.max(0, pfAsks + delta); state.pf.busy = pfAsks > 0; };
-  // An answer to a request that was sent before the armed minute ended, and comes after it, is covered, whether or not the timer
-  // has run yet (it may be late): what the gate said when the request was served is more than a minute old. A request that was sent
-  // after the minute ended was served by the gate just now.
-  const pfLate = (sent) => deadline !== null && sent <= lastOpen + VIEW_LIMIT_MS && now() > lastOpen + VIEW_LIMIT_MS;
-  // The armed minute is over, whether or not its timer has run: what is on screen is covered, and nothing that is only on the page
-  // (a question, a grade, the grid held for a review) is used (a request is served by the gate again: `pfLate`).
-  const pfOver = () => deadline !== null && now() > lastOpen + VIEW_LIMIT_MS;
-  function pfSpent() {
-    if (!pfOver()) return false;
-    cover();
-    return true;
-  }
-  async function pfRead(path, options) {
-    pfFlight += 1;
-    const sent = now();
-    try { return { ...(await ask(path, options)), sent }; } finally { pfFlight -= 1; }
-  }
   let pfGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
   let pfPickSeq = 0;   // moves with every look at a node: only the latest one's answer is put on screen
   let pfWatch = 0;     // moves whenever the poll of the solve is cancelled
@@ -1168,12 +1151,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       try {
         if (gen !== pfGen) return;
-        const sent = now();
         const answer = usable(await ask('/api/lab/icm', { method: 'POST', body: input }));
         if (answer.code === 'DISPOSED') return;
         if (!answer.ok) { pfFail(answer.code, gen); return; }
         if (gen !== pfGen || state.mode !== 'icm' || !pfUsable()) return;
-        if (pfLate(sent)) { cover(); return; }
         state.pf.icm = answer.icm;
         opened();
       } finally { pfAsking(-1); }
@@ -1225,7 +1206,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function pfPoll(id, watching) {
     if (watching !== pfWatch || state.pf.solve?.id !== id) return;
     const gen = pfGen;   // the content this look is for: if it comes off meanwhile, a finished solve is read again, not shown from here
-    const answer = usable(await pfRead(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
+    const answer = usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok && pfPageWide(answer.code)) { pfFail(answer.code, pfGen); return; }
     if (watching !== pfWatch) return;
@@ -1252,11 +1233,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const gen = pfGen;
     const pick = (pfPickSeq += 1);
     if (!state.pf.result) {
-      const answer = known ?? usable(await pfRead(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
+      const answer = known ?? usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
       if (answer.code === 'DISPOSED') return;
       if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, solve.id)) return; pfFail(answer.code, gen); return; }
       if (gen !== pfGen || !pfUsable() || !answer.result) return;
-      if (pfLate(answer.sent)) { cover(); return; }
       state.pf.result = answer.result;
       opened();
     }
@@ -1266,11 +1246,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function pfGrid(key, gen, pick) {
     const id = state.pf.solve?.id;
     if (!id || !pfUsable()) return;
-    const answer = usable(await pfRead('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
+    const answer = usable(await ask('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, id)) return; pfFail(answer.code, gen, pick === pfPickSeq); return; }
     if (gen !== pfGen || pick !== pfPickSeq || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
-    if (pfLate(answer.sent)) { cover(); return; }
     state.pf.nodeKey = key;
     state.pf.error = null;
     state.pf.grid = answer.grid;
@@ -1317,7 +1296,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** A question: a hand drawn at the node on screen. */
   function pfAsk() {
     const { grid, result } = state.pf;
-    if (!grid || !result || !pfUsable() || pfSpent()) return;
+    if (!grid || !result || !pfUsable()) return;
     const node = result.nodes.find((n) => n.key === grid.key);
     if (!node) return;
     state.pf.question = pfQuestion(grid, node.kind, random);
@@ -1330,7 +1309,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The answer is for the question the button was drawn for: a button that is still on screen after the question changed (a
     // repaint that failed) does not grade the new one.
     if (asked !== undefined && asked !== question) return;
-    if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable() || pfSpent()) return;
+    if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable()) return;
     const graded = pfGrade(question, choice);
     state.pf.graded = graded;
     const done = state.pf.result;
@@ -1346,7 +1325,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function pfReview(index) {
     const miss = state.pf.misses[index];
     // Only against the solve it was missed in (the same request solves to the same strategy): another one has other frequencies.
-    if (!miss || !pfUsable() || pfSpent() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result)) return Promise.resolve();
+    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result)) return Promise.resolve();
     const again = () => {
       const cell = state.pf.grid?.rows.flat().find((c) => c.cls === miss.cls);
       if (!cell) return;
