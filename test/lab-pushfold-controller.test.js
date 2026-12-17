@@ -827,3 +827,24 @@ test('a disposed page does not keep a queued request counted', async () => {
   await Promise.race([Promise.all([start, away, calc]), later(() => false)]);
   assert.equal(h.state.pf.busy, false);
 });
+
+test('a trainer click after the minute but before its timer has run covers the view and grades nothing', async () => {
+  for (const action of ['answer', 'ask', 'review']) {
+    const h = harness({ random: () => 0, script: solveScript({ '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } }) });
+    await h.controller.setMode('pushfold');
+    await h.controller.pfStart(form);
+    await h.tick();
+    await h.controller.settled();
+    h.controller.pfAsk();
+    if (action === 'review') { h.controller.pfAnswer('fold'); }
+    const missesBefore = h.state.pf.misses.length;
+    const question = h.state.pf.question;
+    h.clock.now += 61_000;                                 // the minute is over; the timer has not run
+    if (action === 'answer') h.controller.pfAnswer(question.p > 0.5 ? 'fold' : 'go', question);
+    if (action === 'ask') h.controller.pfAsk();
+    if (action === 'review') await h.controller.pfReview(0);
+    assert.equal(h.state.veiled, true, action);
+    assert.equal(h.state.pf.graded, null, action);
+    assert.equal(h.state.pf.misses.length, action === 'review' ? missesBefore : 0, action);
+  }
+});

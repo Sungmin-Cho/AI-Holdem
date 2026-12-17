@@ -173,3 +173,8 @@ test('the grade shows two decimals next to a limit of the mixed range, so the tw
   assert.match(outside.text, /90\.00%/);
   assert.match(pfGrade({ kind: 'push', cls: 'AA', p: 1 }, 'go').text, /100\.0%/);
 });
+
+test('the claim lists each position\'s gain beside the largest', () => {
+  const view = pfClaimView({ gains: [0.004, 0.0042], maxGain: 0.0042, positions: ['SB', 'BB'], claim: true, phase: 'done', iterations: 25, maxIterations: 500, modelKind: 'exact-pair', model: { name: 'exact-table', maxIn: 2, tables: {} }, request: { seats: 2, stacksBb: [10, 10], ante: false, payouts: null } });
+  assert.match(view.gain, /최대 이득 0\.0042BB\/핸드 \(SB 0\.0040 · BB 0\.0042\)/);
+});

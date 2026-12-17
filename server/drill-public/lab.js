@@ -1086,6 +1086,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // has run yet (it may be late): what the gate said when the request was served is more than a minute old. A request that was sent
   // after the minute ended was served by the gate just now.
   const pfLate = (sent) => deadline !== null && sent <= lastOpen + VIEW_LIMIT_MS && now() > lastOpen + VIEW_LIMIT_MS;
+  // The armed minute is over, whether or not its timer has run: what is on screen is covered, and nothing that is only on the page
+  // (a question, a grade, the grid held for a review) is used (a request is served by the gate again: `pfLate`).
+  const pfOver = () => deadline !== null && now() > lastOpen + VIEW_LIMIT_MS;
+  function pfSpent() {
+    if (!pfOver()) return false;
+    cover();
+    return true;
+  }
   async function pfRead(path, options) {
     pfFlight += 1;
     const sent = now();
@@ -1309,7 +1317,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** A question: a hand drawn at the node on screen. */
   function pfAsk() {
     const { grid, result } = state.pf;
-    if (!grid || !result || !pfUsable()) return;
+    if (!grid || !result || !pfUsable() || pfSpent()) return;
     const node = result.nodes.find((n) => n.key === grid.key);
     if (!node) return;
     state.pf.question = pfQuestion(grid, node.kind, random);
@@ -1322,7 +1330,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The answer is for the question the button was drawn for: a button that is still on screen after the question changed (a
     // repaint that failed) does not grade the new one.
     if (asked !== undefined && asked !== question) return;
-    if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable()) return;
+    if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable() || pfSpent()) return;
     const graded = pfGrade(question, choice);
     state.pf.graded = graded;
     const done = state.pf.result;
@@ -1338,7 +1346,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function pfReview(index) {
     const miss = state.pf.misses[index];
     // Only against the solve it was missed in (the same request solves to the same strategy): another one has other frequencies.
-    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result)) return Promise.resolve();
+    if (!miss || !pfUsable() || pfSpent() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result)) return Promise.resolve();
     const again = () => {
       const cell = state.pf.grid?.rows.flat().find((c) => c.cls === miss.cls);
       if (!cell) return;

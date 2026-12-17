@@ -465,7 +465,9 @@ export function pfClaimView(result) {
   const files = Object.values(result.model?.tables ?? {}).map((entry) => `${entry.file} ${short(entry.sha256)}`);
   const model = pfModelName(result);
   const icm = result.request?.payouts !== null && result.request?.payouts !== undefined;
-  const gain = `모델 안 최대 이득 ${BB4(result.maxGain)}BB/핸드${icm ? '(ICM 칩 환산 효용 기준)' : ''}`;
+  const bySeat = Array.isArray(result.gains) && result.gains.length > 1 && Array.isArray(result.positions)
+    ? ` (${result.gains.map((g, i) => `${result.positions[i] ?? `좌석 ${i + 1}`} ${BB4(g)}`).join(' · ')})` : '';
+  const gain = `모델 안 최대 이득 ${BB4(result.maxGain)}BB/핸드${bySeat}${icm ? '(ICM 칩 환산 효용 기준)' : ''}`;
   const setup = result.request ? pfRequestLabel(result.request) : null;
   const progress = `반복 ${result.iterations}/${result.maxIterations}`;
   if (result.claim) {
