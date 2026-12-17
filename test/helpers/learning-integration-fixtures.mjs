@@ -164,13 +164,57 @@ export async function waitValue(probe, timeoutMs = scaled(5000)) {
   assert.fail('owned integration state did not converge');
 }
 
-export async function relayRequest(lock, route, body) {
-  const response = await fetch(`http://127.0.0.1:${lock.port}${route}?token=${encodeURIComponent(lock.sessionToken)}`, {
-    method: body === undefined ? 'GET' : 'POST',
-    ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(scaled(1500)),
-  });
-  return { status: response.status, body: await response.json() };
+// How long a request to the relay may take: an arrival bound for the relay answering at all. The default is for a
+// relay that is idle between hands. A request issued while a hand is being played waits behind everything the
+// loop and relay do for it (every proof out of process on win32), and on the slowest runner seen so far a hand took
+// 10-17 s of wall time (#460: hands 17-19 of one default-20 session) — so the action driver's polls get the longer
+// SNAPSHOT_POLL_MS, a little over twice that, instead of the 15 s default.
+export const RELAY_REQUEST_MS = scaled(1500);
+export const SNAPSHOT_POLL_MS = scaled(4000);
+const LAG_SAMPLE_MS = 50;
+
+// A request that ran out of time says why it can be told apart: this process's event loop (the loop under test runs
+// in it, and a synchronous stretch of it holds every timer and socket here) against the relay (an /api/health asked
+// right after, which a relay busy for the whole window would not answer either).
+async function describeTimeout(lock, route, startedAt, lagMs, budgetMs) {
+  let health;
+  const probeStarted = performance.now();
+  try {
+    const response = await fetch(`http://127.0.0.1:${lock.port}/api/health`, { signal: AbortSignal.timeout(RELAY_REQUEST_MS) });
+    health = `/api/health answered ${response.status} in ${Math.round(performance.now() - probeStarted)} ms`;
+  } catch (error) {
+    health = `/api/health failed after ${Math.round(performance.now() - probeStarted)} ms (${error?.code ?? error?.name})`;
+  }
+  return `relay ${route} did not answer within ${budgetMs} ms (${Math.round(performance.now() - startedAt)} ms elapsed; `
+    + `this process's event loop was held up at most ${Math.round(lagMs)} ms at a time during it; afterwards ${health})`;
+}
+
+export async function relayRequest(lock, route, body, { timeoutMs = RELAY_REQUEST_MS } = {}) {
+  const startedAt = performance.now();
+  let last = startedAt;
+  let lag = 0;
+  const sampler = setInterval(() => {
+    const at = performance.now();
+    lag = Math.max(lag, at - last - LAG_SAMPLE_MS);
+    last = at;
+  }, LAG_SAMPLE_MS);
+  try {
+    const response = await fetch(`http://127.0.0.1:${lock.port}${route}?token=${encodeURIComponent(lock.sessionToken)}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return { status: response.status, body: await response.json() };
+  } catch (error) {
+    if (error?.name !== 'TimeoutError') throw error;
+    // The lag the sampler saw ends at its last tick; a block still going when the abort fired counts too.
+    const heldUp = Math.max(lag, performance.now() - last - LAG_SAMPLE_MS);
+    clearInterval(sampler);
+    throw Object.assign(new Error(await describeTimeout(lock, route, startedAt, heldUp, timeoutMs), { cause: error }),
+      { name: 'TimeoutError', code: error.code });
+  } finally {
+    clearInterval(sampler);
+  }
 }
 
 export async function studyRequest(service, route, body) {

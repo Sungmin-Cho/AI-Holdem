@@ -865,7 +865,9 @@ test('#196 a failed resume publication rolls back fresh authorization without wa
   await f.loop.requestStop();await running.catch(error=>{if(error.code!=='CHILD_FAILED'||!error.cause?.killed)throw error;});
 });
 
-async function waitWhileRunning(runPromise, predicate, message, timeoutMs = 3_000) {
+// #410: an arrival bound with the file's platform scale — on win32 every step behind the loop is a PowerShell child
+// (WIN32_SCALE) — not a product latency assertion. The unscaled 3 s cut the REQ-007 rejection wait on loaded runners.
+async function waitWhileRunning(runPromise, predicate, message, timeoutMs = 3_000 * WIN32_SCALE) {
   return Promise.race([
     waitFor(predicate, message, timeoutMs),
     runPromise.then(
@@ -875,7 +877,7 @@ async function waitWhileRunning(runPromise, predicate, message, timeoutMs = 3_00
   ]);
 }
 
-async function waitForUserAction(gameDir, predicate = () => true, timeoutMs = 3_000) {
+async function waitForUserAction(gameDir, predicate = () => true, timeoutMs = 3_000 * WIN32_SCALE) {
   return waitFor(() => {
     const state = readJson(path.join(gameDir, 'state.json'));
     const actions = state.hand?.actions ?? state.lastHand?.actions ?? [];
@@ -3933,7 +3935,7 @@ test('REQ-007: a moved engine decision consumes a VERSION_MISMATCH receipt witho
   assert.equal(original.actions.filter((row) => row.decisionId === action.decisionId).length, 1);
 });
 
-test('REQ-007: sidecar synchronizes an engine-applied action after lost publish and applies it once', { timeout: 20_000 }, async (t) => {
+test('REQ-007: sidecar synchronizes an engine-applied action after lost publish and applies it once', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   let interrupted = false;
   let fixtureDir;
   const { gameDir, loop } = await setupUserFirst(t, { loopOpts: {
@@ -3973,7 +3975,7 @@ test('REQ-007: sidecar synchronizes an engine-applied action after lost publish 
   t.after(() => resumed.requestStop());
   await resumed.resume();
   const rerun = startRun(resumed);
-  await waitWhileRunning(rerun, () => readJson(receiptFile).phase === 'consumed', 'old receipt did not retire after engine synchronization', 5_000);
+  await waitWhileRunning(rerun, () => readJson(receiptFile).phase === 'consumed', 'old receipt did not retire after engine synchronization', 5_000 * WIN32_SCALE);
   const recoveredReceipt = readJson(receiptFile);
   assert.equal(recoveredReceipt.requestId, submitted.requestId);
   assert.equal(recoveredReceipt.reason, 'DECISION_ADVANCED');
@@ -3994,7 +3996,7 @@ test('REQ-007: sidecar synchronizes an engine-applied action after lost publish 
   await terminateIfAlive(restored.child);
 });
 
-test('REQ-007: sidecar rejection survives restart and a corrected new request resumes controls', { timeout: 20_000 }, async (t) => {
+test('REQ-007: sidecar rejection survives restart and a corrected new request resumes controls', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const { gameDir, loop } = await setupUserFirst(t);
   const running = startRun(loop);
   const { lock, snapshot } = await waitForUserSnapshot(gameDir);

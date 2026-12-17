@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readFirstFixtureRecord } from './helpers/fixture-readiness.mjs';
@@ -26,6 +27,7 @@ import {
   command,
   waitValue,
   relayRequest,
+  SNAPSHOT_POLL_MS,
   studyRequest,
   captureCliRelay,
   cleanupCli,
@@ -59,6 +61,53 @@ test('S8 driver preserves premature relay loss and unreadable engine state as fa
   await assert.rejects(snapshotForActiveGame(file, async () => { throw original; }), error => error === original);
   fs.writeFileSync(file, '{');
   await assert.rejects(snapshotForActiveGame(file, async () => ({ status: 200 })), SyntaxError);
+});
+
+// #460: when a relay request runs out of time its error tells a relay that did not answer from a process that
+// could not hear it. Both fixtures answer /api/health at once; only the first one holds /api/snapshot.
+async function listenRelay(handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { lock: { port: server.address().port, sessionToken: 'fixture' }, close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }) };
+}
+const busyMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+test('S8 relayRequest: a relay that holds the snapshot is reported with its health answer and an idle event loop', async (t) => {
+  const held = new Set();
+  const relay = await listenRelay((req, res) => {
+    if (req.url.startsWith('/api/health')) { res.end(JSON.stringify({ ok: true })); return; }
+    held.add(res); // /api/snapshot: never answered
+  });
+  t.after(async () => { for (const res of held) res.destroy(); await relay.close(); });
+  await assert.rejects(relayRequest(relay.lock, '/api/snapshot', undefined, { timeoutMs: 200 }), (error) => {
+    assert.equal(error.name, 'TimeoutError');
+    assert.match(error.message, /relay \/api\/snapshot did not answer within 200 ms/);
+    assert.match(error.message, /afterwards \/api\/health answered 200/);
+    const heldUp = Number(/held up at most (\d+) ms/.exec(error.message)?.[1]);
+    assert.ok(heldUp < 150, `an idle event loop: ${error.message}`);
+    return true;
+  });
+});
+
+test('S8 relayRequest: a request cut off while this process was busy says so, and the poll budget outlasts it', async (t) => {
+  const relay = await listenRelay((req, res) => res.end(JSON.stringify({ ok: true })));
+  t.after(() => relay.close());
+  // The relay answers at once, but this process cannot hear it: a synchronous stretch (the loop under test runs
+  // in this process) outlasts the request budget, and on resuming the timer fires before the socket is read.
+  const cutOff = relayRequest(relay.lock, '/api/snapshot', undefined, { timeoutMs: 100 });
+  busyMs(400);
+  await assert.rejects(cutOff, (error) => {
+    assert.equal(error.name, 'TimeoutError');
+    assert.match(error.message, /afterwards \/api\/health answered 200/);
+    const heldUp = Number(/held up at most (\d+) ms/.exec(error.message)?.[1]);
+    assert.ok(heldUp >= 300, `the stall is named: ${error.message}`);
+    return true;
+  });
+  const slowRelay = await listenRelay((req, res) => setTimeout(() => res.end(JSON.stringify({ ok: true })), 300));
+  t.after(() => slowRelay.close());
+  await assert.rejects(relayRequest(slowRelay.lock, '/api/snapshot', undefined, { timeoutMs: 100 }), { name: 'TimeoutError' });
+  assert.deepEqual(await relayRequest(slowRelay.lock, '/api/snapshot', undefined, { timeoutMs: 2_000 }), { status: 200, body: { ok: true } });
+  assert.ok(SNAPSHOT_POLL_MS > scaled(1500), 'a poll waits longer than the default request bound');
 });
 
 test('S8 full: default 20-hand production session records support then study remains usable and reusable', { timeout: scaled(240000) }, async (t) => {
@@ -173,7 +222,7 @@ test('S8 full: default 20-hand production session records support then study rem
         let lock;
         const snapshot = await snapshotForActiveGame(stateFile, () => {
           lock = JSON.parse(fs.readFileSync(path.join(gameDir, 'lock.json')));
-          return relayRequest(lock, '/api/snapshot');
+          return relayRequest(lock, '/api/snapshot', undefined, { timeoutMs: SNAPSHOT_POLL_MS });
         });
         if (snapshot === null) { diagnostic('engine-complete-release-relay'); break; }
         assert.equal(snapshot.status, 200);

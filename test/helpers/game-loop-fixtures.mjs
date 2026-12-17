@@ -433,16 +433,29 @@ export async function readLine(child, timeoutMs = 5_000) {
   });
 }
 
-export async function startExternalServer(gameDir, token, { ignoreTerm = false } = {}) {
-  const argv = ignoreTerm
+// How long a spawned relay child may take to answer /api/health: an arrival bound, like waitFor's, not a
+// product latency assertion. A cold relay start is several out-of-process proofs, and on win32 each one is a
+// PowerShell child (the same reason WIN32_SCALE exists), so the bound takes the same scale (#460).
+export const EXTERNAL_SERVER_HEALTHY_MS = 3_000 * WIN32_SCALE;
+
+// `healthyMs` and `startDelayMs` exist so a test can make a start slower than the bound without a slow runner:
+// the child waits `startDelayMs` before it starts the relay.
+export async function startExternalServer(gameDir, token, {
+  ignoreTerm = false, healthyMs = EXTERNAL_SERVER_HEALTHY_MS, startDelayMs = 0,
+} = {}) {
+  const argv = ignoreTerm || startDelayMs > 0
     ? ['--input-type=module', '-e', `
       import { startServer } from ${JSON.stringify(pathToFileURL(SERVER).href)};
-      process.on('SIGTERM', () => {});
+      ${ignoreTerm ? "process.on('SIGTERM', () => {});" : ''}
+      ${startDelayMs > 0 ? `await new Promise((resolve) => setTimeout(resolve, ${Number(startDelayMs)}));` : ''}
       await startServer({ gameDir: ${JSON.stringify(gameDir)}, port: 0, token: ${JSON.stringify(token)} });
     `]
     : [SERVER, '--game-dir', gameDir, '--port', '0', '--token', token];
   const child = spawn(process.execPath, argv, { stdio: 'ignore' });
-  const deadline = Date.now() + 3_000;
+  const startedAt = Date.now();
+  const deadline = startedAt + healthyMs;
+  // The last thing each step saw, so a wait that ends without a verdict says where it was stuck.
+  const seen = { lock: 'lock.json was never readable', health: 'no /api/health request was answered' };
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`external server exited early: ${child.exitCode ?? child.signalCode}`);
@@ -450,14 +463,27 @@ export async function startExternalServer(gameDir, token, { ignoreTerm = false }
     try {
       const lock = readJson(path.join(gameDir, 'lock.json'));
       if (lock.serverPid === child.pid) {
-        const health = await fetch(`http://127.0.0.1:${lock.port}/api/health`);
+        seen.lock = `lock.json names the child (port ${lock.port})`;
+        const health = await fetch(`http://127.0.0.1:${lock.port}/api/health`, {
+          signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+        });
+        seen.health = `/api/health answered ${health.status}`;
         if (health.ok && (await health.json()).ok === true) return { child, lock };
+      } else {
+        seen.lock = `lock.json names pid ${lock.serverPid}, not the child ${child.pid}`;
       }
-    } catch { /* server not ready */ }
+    } catch (error) {
+      if (error?.code === 'ENOENT') seen.lock = 'lock.json was not written yet';
+      else if (seen.lock.startsWith('lock.json names the child')) seen.health = `/api/health failed: ${error?.code ?? error?.name}`;
+      /* server not ready */
+    }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  const childState = child.exitCode !== null || child.signalCode !== null
+    ? `exited ${child.exitCode ?? child.signalCode}` : 'still running';
   child.kill('SIGKILL');
-  throw new Error('external server did not become healthy');
+  throw new Error(`external server did not become healthy within ${healthyMs} ms `
+    + `(${Date.now() - startedAt} ms elapsed; child ${childState}; ${seen.lock}; ${seen.health})`);
 }
 
 export async function terminateIfAlive(child) {

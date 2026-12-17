@@ -69,6 +69,7 @@ import {
   startRun,
   stopRun,
   startExternalServer,
+  EXTERNAL_SERVER_HEALTHY_MS,
   terminateIfAlive,
   injectCurrentHandCard,
   decisionIdOfMessage,
@@ -1898,15 +1899,48 @@ test('Task 7A r2: expired deadline의 rejected terminate도 관찰되어 unhandl
   assert.equal(readJson(path.join(gameDir, 'loop-state.json')).finalization.cutoff.reason, 'deadline_exceeded');
 });
 
-test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 20_000 }, async (t) => {
+// #460: startExternalServer's health wait is an arrival bound with the file's platform scale, and a wait that
+// runs out says what it last saw instead of a bare "did not become healthy".
+test('startExternalServer waits for a relay that starts after its first polls and reports where a late one was stuck', async (t) => {
+  assert.equal(EXTERNAL_SERVER_HEALTHY_MS, 3_000 * WIN32_SCALE);
+  const slowDir = tmpGame();
+  const slowInit = await seedFinishedGame(slowDir);
+  const slow = await startExternalServer(slowDir, slowInit.sessionToken, { startDelayMs: 400 });
+  t.after(() => terminateIfAlive(slow.child));
+  assert.equal(slow.lock.serverPid, slow.child.pid);
+
+  const lateDir = tmpGame();
+  const lateInit = await seedFinishedGame(lateDir);
+  fs.rmSync(path.join(lateDir, 'lock.json'), { force: true });
+  await assert.rejects(
+    startExternalServer(lateDir, lateInit.sessionToken, { startDelayMs: 1_500, healthyMs: 250 }),
+    (error) => {
+      assert.match(error.message, /did not become healthy within 250 ms/);
+      assert.match(error.message, /child still running/);
+      assert.match(error.message, /lock\.json (was not written yet|was never readable)/);
+      assert.match(error.message, /no \/api\/health request was answered/);
+      return true;
+    },
+  );
+});
+
+// #410: the stop must land inside the finalization budget, and "inside" was a race between the runner and a
+// 1 s result wait on the real clock (FINALIZATION_ABORTED on a loaded Windows runner). The loop's own
+// monotonic clock is held still, so the budget cannot run out while the stop is on its way — whatever the
+// runner does. The stall below is longer than the whole nominal budget: on the real clock the stop that follows
+// it would arrive after the result-wait cutoff and the deadline, which is what a loaded runner did by itself.
+const STOP_STALL_PAST_BUDGET_MS = 2_500;
+
+test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const upper = makeCoachAdapter({
     rounds: [{ gate: new Promise(() => {}), raw: JSON.stringify({ handNo: 1, text: '정지 대기' }) }],
   });
+  const heldNs = process.hrtime.bigint();
   const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper,
-    loopOpts: { finalizeBudgetMs: 2_000, finalizeCutoffLeadMs: 1_000 },
+    loopOpts: { finalizeBudgetMs: 2_000, finalizeCutoffLeadMs: 1_000, monotonicNs: () => heldNs },
   });
   await loop.resume();
   const running = loop.run();
@@ -1914,6 +1948,7 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
     () => readLoopLog(gameDir).some((entry) => entry.event === 'finalize-start'),
     'finalize가 시작되지 않았다',
   );
+  await new Promise((resolve) => setTimeout(resolve, STOP_STALL_PAST_BUDGET_MS));
   const stopping = loop.requestStop();
   const result = await running;
   await stopping;
