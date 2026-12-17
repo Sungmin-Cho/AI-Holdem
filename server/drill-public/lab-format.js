@@ -436,8 +436,13 @@ export function pfRequestLabel(request) {
   const basis = request.payouts === null ? '칩 EV' : `ICM 상금 ${request.payouts.join('/')}`;
   return `${request.seats}인 · 스택 ${stacks}BB · ${request.ante ? '빅블라인드 앤티 1BB' : '앤티 없음'} · ${basis}`;
 }
-/** Two requests are the same solve when this is the same string. */
-export const pfSetupKey = (request) => JSON.stringify([request.seats, request.stacksBb, request.ante, request.payouts]);
+/**
+ * Two results hold the same strategies when this is the same string: the same request, solved to the same point (a solve is
+ * deterministic in its request and its iteration count, and a solve stopped early has other frequencies than a finished one).
+ */
+export const pfSetupKey = (result) => JSON.stringify([result.request.seats, result.request.stacksBb, result.request.ante, result.request.payouts, result.phase, result.iterations]);
+/** What a miss says about the solve it was missed in. */
+export const pfSetupLabel = (result) => `${pfRequestLabel(result.request)}${result.phase === 'stopped' ? ` · 반복 ${result.iterations}에서 중지` : ''}`;
 
 const short = (sha) => (typeof sha === 'string' ? sha.slice(0, 8) : '?');
 const BB4 = (value) => (Number.isFinite(value) ? (Math.round(value * 10000) / 10000).toFixed(4) : '—');
@@ -533,7 +538,7 @@ export function icmBubbleRows(answer) {
     seat: i + 1,
     cells: row.map((entry, j) => {
       if (entry === null) return { text: '—', detail: '', note: '' };
-      if (entry.status === 'ok') return { text: entry.bf.toFixed(2), detail: `필요 ${pct(entry.breakEvenEquity, 1)}`, note: `필요한 승률 ${pct(entry.breakEvenEquity, 1)} (칩 EV 50% + 리스크 프리미엄 ${(entry.riskPremium * 100).toFixed(1)}%p)` };
+      if (entry.status === 'ok') return { text: entry.bf.toFixed(2), detail: `필요 ${pct(entry.breakEvenEquity, 1)} · +${(entry.riskPremium * 100).toFixed(1)}%p`, note: `필요한 승률 ${pct(entry.breakEvenEquity, 1)} (칩 EV 50% + 리스크 프리미엄 ${(entry.riskPremium * 100).toFixed(1)}%p)` };
       return { text: '—', detail: '', note: entry.status === 'flat' ? '모든 입상 순위의 상금이 같아 견줄 수 없습니다' : '계산 한계로 값을 내지 않았습니다' };
     }),
   }));

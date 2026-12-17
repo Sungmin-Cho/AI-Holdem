@@ -9,7 +9,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
-  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey } from './lab-format.js';
+  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -54,7 +54,7 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
 // What the push/fold and ICM tabs hold. `icm`, `result`, `grid` and `question` are content (they came through the gate and
 // come off the screen with it); `solve` is the progress of the solve; `misses` is this window's own review list.
 function newPf() {
-  return { icm: null, solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false, stalled: false, misses: [] };
+  return { icm: null, solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false, starting: false, stalled: false, misses: [] };
   // (`misses`: { setup, key, cls, kind, label } — the solve's request it was missed in, the node, the hand class.)
 }
 
@@ -763,7 +763,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     revokeEditor();
     clearHistory();
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
-    if (pfHas()) offScreen('tab');
+    if (isPfMode()) offScreen('tab');
     clearPfContent();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
   }
@@ -1081,6 +1081,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let pfWatch = 0;     // moves whenever the poll of the solve is cancelled
   let pfPoller = null;
   function clearPfContent() {
+    // What was on screen comes off the screen now, not with the next paint (which may fail): and by the mode it was shown for,
+    // not by what the controller holds (a resubmission has cleared that already).
+    if (pfHas()) offScreen('tab');
     pfGen += 1;
     pfPickSeq += 1;
     Object.assign(state.pf, { icm: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false });
@@ -1091,14 +1094,28 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (pfPoller) { clearTimer(pfPoller); pfPoller = null; }
     state.pf.solve = null;
     state.pf.stalled = false;
+    state.pf.starting = false;
   }
   // A failure of one of these requests. About the whole page whoever asked and whenever the answer comes: a measurement
   // run (the content comes off), a refused authorization; the rest is the tab's own notice.
-  function pfFail(code, gen) {
+  // A refusal about the whole page (a measurement run, a refused authorization) is taken whoever asked, however late the
+  // answer comes: a request that was superseded does not hide it.
+  const pfPageWide = (code) => hidesContent(code) || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
+  function pfFail(code, gen, current = true) {
     if (code === 'DISPOSED') return;
-    if (hidesContent(code) || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { failure(code, 'readError'); return; }
+    if (pfPageWide(code)) { failure(code, 'readError'); return; }
     if (serviceLost(code)) lose(code);
-    if (gen === pfGen) state.pf.error = code;
+    if (gen === pfGen && current) state.pf.error = code;
+  }
+  // The solve is gone from the service (it let it go, or the page's token changed): only what belongs to it goes.
+  function pfDropSolve() {
+    pfWatch += 1;
+    if (pfPoller) { clearTimer(pfPoller); pfPoller = null; }
+    pfGen += 1;
+    pfPickSeq += 1;
+    if (state.pf.result || state.pf.grid || state.pf.question) offScreen('tab');
+    Object.assign(state.pf, { solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, stalled: false, starting: false,
+      error: state.mode === 'pushfold' ? 'LAB_NOT_FOUND' : state.pf.error });
   }
   const pfUsable = () => !state.veiled && !state.locked && !disposed && !authLost();
   /** The calculator: stacks (whole chips) and a payout preset id or share list. */
@@ -1123,11 +1140,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Starts a push/fold solve: `{ seats, stacksBb, ante, payouts }`. It replaces the solve this page had. */
   function pfStart(input) {
     if (!pfUsable() || state.mode !== 'pushfold') return Promise.resolve();
+    // One start at a time: while one is on its way (it may have been accepted without the page knowing yet) another cannot be sent.
+    if (state.pf.starting) return Promise.resolve();
     const old = state.pf.solve?.id;
     clearPf();
     const gen = pfGen;
     const watching = pfWatch;
     state.pf.busy = true;
+    state.pf.starting = true;
     emit();
     return enqueue(async () => {
       try {
@@ -1140,7 +1160,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (watching !== pfWatch) return;
         state.pf.solve = answer.pushfold;
         pfSchedule(answer.pushfold.id);
-      } finally { if (watching === pfWatch) state.pf.busy = false; }
+      } finally { if (watching === pfWatch) { state.pf.busy = false; state.pf.starting = false; } }
     });
   }
   function pfSchedule(id) {
@@ -1153,9 +1173,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (watching !== pfWatch || state.pf.solve?.id !== id) return;
     const gen = pfGen;   // the content this look is for: if it comes off meanwhile, a finished solve is read again, not shown from here
     const answer = usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
-    if (answer.code === 'DISPOSED' || watching !== pfWatch) return;
+    if (answer.code === 'DISPOSED') return;
+    if (!answer.ok && pfPageWide(answer.code)) { pfFail(answer.code, pfGen); return; }
+    if (watching !== pfWatch) return;
     if (!answer.ok) {
-      if (answer.code === 'LAB_NOT_FOUND') { clearPf(); state.pf.error = 'LAB_NOT_FOUND'; return; }
+      if (answer.code === 'LAB_NOT_FOUND') { pfDropSolve(); return; }
       pfFail(answer.code, pfGen);
       // The connection is gone: the page stops asking by itself ("look again" is the user's), like the postflop solve's.
       if (serviceLost(answer.code)) { state.pf.stalled = true; return; }
@@ -1191,9 +1213,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!id) return;
     const answer = usable(await ask('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
     if (answer.code === 'DISPOSED') return;
-    if (!answer.ok) { pfFail(answer.code, gen); return; }
+    if (!answer.ok) { pfFail(answer.code, gen, pick === pfPickSeq); return; }
     if (gen !== pfGen || pick !== pfPickSeq || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
     state.pf.nodeKey = key;
+    state.pf.error = null;
     state.pf.grid = answer.grid;
     state.pf.question = null;
     state.pf.graded = null;
@@ -1218,7 +1241,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const watching = pfWatch;
     return enqueue(async () => {
       const answer = usable(await ask('/api/lab/pushfold-stop', { method: 'POST', body: { id } }));
-      if (answer.code === 'DISPOSED' || watching !== pfWatch) return;
+      if (answer.code === 'DISPOSED') return;
+      if (!answer.ok && pfPageWide(answer.code)) { pfFail(answer.code, pfGen); return; }
+      if (watching !== pfWatch) return;
       if (!answer.ok) { pfFail(answer.code, pfGen); return; }
       state.pf.solve = { id, ...answer.pushfold };
       pfSchedule(id);
@@ -1246,11 +1271,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!question || state.pf.graded || (choice !== 'go' && choice !== 'fold') || !pfUsable()) return;
     const graded = pfGrade(question, choice);
     state.pf.graded = graded;
-    const request = state.pf.result?.request;
-    // A miss belongs to the solve it was missed in (its stacks, ante and prizes): the same node and hand of another solve is another spot.
-    if (graded.verdict === 'wrong' && request && !state.pf.misses.some((m) => m.setup === pfSetupKey(request) && m.key === question.key && m.cls === question.cls)) {
-      const node = state.pf.result.nodes.find((n) => n.key === question.key);
-      state.pf.misses.push({ setup: pfSetupKey(request), setupLabel: pfRequestLabel(request), key: question.key, cls: question.cls, kind: question.kind, label: node ? pfNodeLabel(node) : question.key });
+    const done = state.pf.result;
+    // A miss belongs to the solve it was missed in (its stacks, ante, prizes and how far it was solved): the same node and hand of
+    // another solve is another spot.
+    if (graded.verdict === 'wrong' && done && !state.pf.misses.some((m) => m.setup === pfSetupKey(done) && m.key === question.key && m.cls === question.cls)) {
+      const node = done.nodes.find((n) => n.key === question.key);
+      state.pf.misses.push({ setup: pfSetupKey(done), setupLabel: pfSetupLabel(done), key: question.key, cls: question.cls, kind: question.kind, label: node ? pfNodeLabel(node) : question.key });
     }
     emit();
   }
@@ -1258,7 +1284,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function pfReview(index) {
     const miss = state.pf.misses[index];
     // Only against the solve it was missed in (the same request solves to the same strategy): another one has other frequencies.
-    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result.request)) return Promise.resolve();
+    if (!miss || !pfUsable() || state.mode !== 'pushfold' || !state.pf.result || miss.setup !== pfSetupKey(state.pf.result)) return Promise.resolve();
     const again = () => {
       const cell = state.pf.grid?.rows.flat().find((c) => c.cls === miss.cls);
       if (!cell) return;
@@ -2031,7 +2057,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const card = el('div', null, 'lab-pf-question ui-card');
     card.append(el('h3', '틀린 칸 복습', 'ui-h3'));
     const list = el('ul', null, 'lab-pf-misses');
-    const now = pf.result ? pfSetupKey(pf.result.request) : null;
+    const now = pf.result ? pfSetupKey(pf.result) : null;
     pf.misses.forEach((miss, index) => {
       const item = el('li');
       const b = button(`${miss.setupLabel} · ${miss.label} · ${miss.cls}`, () => controller.pfReview(index), 'ui-btn ui-btn--ghost');
@@ -2052,7 +2078,7 @@ export function mountLab({ doc = document, location = window.location, history =
     $('icm-submit').disabled = pf.busy || !asking;
     const tables = state.presets?.pushFold?.tables;
     const missing = Number(pfForm.seats.value) >= 3 && tables && tables.triple !== 'present';
-    $('pf-submit').disabled = pf.busy || !asking || Boolean(missing) || pf.solve?.phase === 'running';
+    $('pf-submit').disabled = pf.busy || pf.starting || !asking || Boolean(missing) || pf.solve?.phase === 'running';
     if (pf.error) lab.append(el('p', pfError(pf.error), 'ui-banner ui-banner--warn'));
     if (!pushfold) { paintIcm(lab, asking); return; }
     if (pf.stalled && asking) {

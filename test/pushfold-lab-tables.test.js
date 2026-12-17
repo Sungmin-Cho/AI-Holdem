@@ -50,3 +50,15 @@ test('reading gives the committed two-seat bytes with the committed digest, and 
     assert.equal(both.triple.sha256, fs.readFileSync(new URL('../training/data/allin3-v1.sha256', import.meta.url), 'utf8').split(/\s+/)[0]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('a three-seat table that has its size but cannot be read does not take the two-seat table with it', () => {
+  const fsApi = {
+    ...fs,
+    lstatSync: (file) => (String(file).endsWith(TRIPLE_FILE) ? { isFile: () => true, size: TRIPLE_BYTES } : fs.lstatSync(file)),
+    readFileSync: (file, ...rest) => { if (String(file).endsWith(TRIPLE_FILE)) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return fs.readFileSync(file, ...rest); },
+  };
+  const tables = readPushFoldTables({ dir: '/nowhere', fsApi });
+  assert.equal(tables.triple, undefined);
+  assert.ok(tables.pair.bytes.length > 0);
+  assert.equal(tables.pair.sha256.length, 64);
+});

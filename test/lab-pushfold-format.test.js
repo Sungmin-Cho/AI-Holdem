@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PF_HONESTY_KO, PF_QUEUE_NOTE_KO, PF_REAL_DECK_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfModelName, pfNodeLabel,
-  pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey,
+  pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel,
 } from '../server/drill-public/lab-format.js';
 
 const SHA = '0123abcd'.repeat(8);
@@ -129,20 +129,30 @@ test('what was solved is read from the result\'s request: seats, stacks, ante an
   const icm = { seats: 3, stacksBb: [10, 10, 10], ante: true, payouts: [5000, 3000, 2000] };
   assert.equal(pfRequestLabel(chips), '2인 · 스택 10·12.5BB · 앤티 없음 · 칩 EV');
   assert.equal(pfRequestLabel(icm), '3인 · 스택 10·10·10BB · 빅블라인드 앤티 1BB · ICM 상금 5000/3000/2000');
-  assert.notEqual(pfSetupKey(chips), pfSetupKey({ ...chips, ante: true }));
-  assert.notEqual(pfSetupKey(chips), pfSetupKey({ ...chips, stacksBb: [10, 12] }));
-  assert.equal(pfSetupKey(chips), pfSetupKey({ ...chips }));
   assert.equal(pfClaimView({ ...base, request: chips }).setup, pfRequestLabel(chips));
   assert.doesNotMatch(pfClaimView({ ...base, request: chips }).gain, /ICM/);
   assert.match(pfClaimView({ ...base, request: icm }).gain, /ICM 칩 환산 효용 기준/);
   assert.match(pfClaimView({ ...base, claim: false, request: icm }).gain, /^덜 풀림 — .*ICM 칩 환산 효용 기준/);
 });
 
+test('two results are the same spot only when the request and the point it was solved to are the same: a solve stopped early is another strategy', () => {
+  const chips = { seats: 2, stacksBb: [10, 10], ante: false, payouts: null };
+  const done = { request: chips, phase: 'done', iterations: 25 };
+  assert.equal(pfSetupKey(done), pfSetupKey({ ...done, request: { ...chips } }));
+  assert.notEqual(pfSetupKey(done), pfSetupKey({ ...done, request: { ...chips, ante: true } }));
+  assert.notEqual(pfSetupKey(done), pfSetupKey({ ...done, request: { ...chips, stacksBb: [10, 12] } }));
+  assert.notEqual(pfSetupKey(done), pfSetupKey({ ...done, request: { ...chips, payouts: [6500, 3500] } }));
+  assert.notEqual(pfSetupKey(done), pfSetupKey({ ...done, phase: 'stopped', iterations: 2 }));
+  assert.notEqual(pfSetupKey({ ...done, phase: 'stopped', iterations: 2 }), pfSetupKey({ ...done, phase: 'stopped', iterations: 3 }));
+  assert.equal(pfSetupLabel(done), pfRequestLabel(chips));
+  assert.equal(pfSetupLabel({ ...done, phase: 'stopped', iterations: 2 }), `${pfRequestLabel(chips)} · 반복 2에서 중지`);
+});
+
 test('a bubble cell carries its break-even win rate as text of its own, not only in the tooltip', () => {
   const answer = { seats: [{ stack: 1, chipShare: 0.5, prizeShare: 0.5 }, { stack: 1, chipShare: 0.5, prizeShare: 0.5 }],
     bubble: [[null, { status: 'ok', bf: 1.5, riskPremium: 0.1, breakEvenEquity: 0.6 }], [{ status: 'flat' }, null]] };
   const cell = icmBubbleRows(answer)[0].cells[1];
-  assert.equal(cell.detail, '필요 60.0%');
+  assert.equal(cell.detail, '필요 60.0% · +10.0%p');
   assert.match(cell.note, /리스크 프리미엄 10\.0%p/);
   assert.equal(icmBubbleRows(answer)[1].cells[0].detail, '');
 });

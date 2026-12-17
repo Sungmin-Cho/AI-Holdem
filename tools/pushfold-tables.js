@@ -53,6 +53,9 @@ export function readPushFoldTables({ dir = solverCacheDir(), fsApi = fs } = {}) 
   const out = { pair: { bytes: fsApi.readFileSync(path.join(DATA, PAIR_FILE)), sha256: digestOf('allin2-v1.sha256') } };
   const file = path.join(dir, TRIPLE_FILE);
   // A file of the wrong size is not read (it cannot be the table): the job reports the table as missing.
-  if (sizeOf(file, fsApi) === expectedBytes(3)) out.triple = { bytes: fsApi.readFileSync(file), sha256: digestOf('allin3-v1.sha256') };
+  if (sizeOf(file, fsApi) === expectedBytes(3)) {
+    // (a file that cannot be read is no table: heads-up does not depend on it, and the page says the table is missing)
+    try { out.triple = { bytes: fsApi.readFileSync(file), sha256: digestOf('allin3-v1.sha256') }; } catch { /* no triple table */ }
+  }
   return out;
 }

@@ -343,3 +343,29 @@ test('a miss of an earlier solve stays listed with its settings, and cannot be a
   assert.equal(miss.disabled, true);
   assert.match(miss.title, /다시 풀면/);
 });
+
+test('a resubmission whose repaint fails still leaves nothing of the earlier answer on screen after a tab change or the minute', async (t) => {
+  let second = null;
+  const page = await open(t, { script: { '/api/lab/icm': () => second ?? ICM } });
+  page.$('tab-icm').click();
+  page.$('icm-form').dispatch('submit');
+  await until(() => page.view().includes('기대 상금 지분'), 'the share table');
+  const lookup = page.doc.getElementById.bind(page.doc);
+  second = { ok: false, code: 'ICM_INVALID' };
+  page.doc.getElementById = (id) => { if (id === 'solve-line') throw new Error('a paint that fails'); return lookup(id); };
+  page.$('icm-form').dispatch('submit');                          // clears the answer in the controller; the repaint fails
+  await page.controller.settled();
+  page.$('tab-pushfold').click();
+  assert.doesNotMatch(page.view(), /기대 상금 지분/);
+  page.doc.getElementById = lookup;
+  await page.controller.settled();
+  page.paintErrors.splice(0);
+});
+
+test('the bubble cell shows the risk premium as text as well', async (t) => {
+  const page = await open(t, { script: { '/api/lab/icm': ICM } });
+  page.$('tab-icm').click();
+  page.$('icm-form').dispatch('submit');
+  await until(() => page.view().includes('버블 팩터'), 'the tables');
+  assert.match(page.view(), /필요 54\.5% · \+4\.5%p/);
+});

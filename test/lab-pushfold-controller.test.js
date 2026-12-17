@@ -460,3 +460,100 @@ test('a miss belongs to the solve it was missed in: the same node and hand of an
   await h.controller.settled();
   assert.equal(h.state.pf.question.p, 0);
 });
+
+test('a refusal about the whole page is taken even when the answer belongs to a request that was superseded', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : hold.promise.then(() => ({ ok: false, code: 'GRID_LOCKED' }))),
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();
+  await later(() => h.requests.some((r) => r.path.startsWith('/api/lab/pushfold-solve?')));
+  const again = h.controller.pfStart({ ...form, ante: true });   // supersedes the look that is in flight
+  hold.resolve();
+  await poll; await again; await h.controller.settled();
+  assert.equal(h.state.locked, true, 'the measurement run is not hidden by the superseded look');
+});
+
+test('a solve stopped early and a finished one of the same request are two spots for a miss, and a miss is reviewed only against its own', async () => {
+  let stopped = true;
+  const result = () => (stopped ? { ...RESULT, phase: 'stopped', converged: false, claim: false, iterations: 2 } : RESULT);
+  const h = harness({ random: () => 0, script: {
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : { ok: true, pushfold: { phase: stopped ? 'stopped' : 'done', iterations: stopped ? 2 : 25, maxIterations: 500, converged: !stopped, done: !stopped }, result: result() }),
+    '/api/lab/pushfold-node': (path, options) => ({ ok: true, grid: gridOf(options.body.key, stopped ? [0.9, 0.9, 0.9] : [0.01, 0.01, 0.01]) }),
+  } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  h.controller.pfAsk(); h.controller.pfAnswer('fold');    // wrong against 90%
+  stopped = false;
+  await h.controller.pfStart(form);
+  await h.tick();
+  h.controller.pfAsk(); h.controller.pfAnswer('go');      // wrong against 1%
+  assert.equal(h.state.pf.misses.length, 2);
+  assert.match(h.state.pf.misses[0].setupLabel, /반복 2에서 중지/);
+  assert.doesNotMatch(h.state.pf.misses[1].setupLabel, /중지/);
+  const asked = h.requests.length;
+  await h.controller.pfReview(0);
+  await h.controller.settled();
+  assert.equal(h.requests.length, asked, 'the stopped solve\'s miss is not graded against the finished solve');
+});
+
+test('a start that is on its way cannot be superseded by another across a tab round trip: the accepted solve keeps its progress and stop', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({ '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? hold.promise.then(() => RUNNING) : DONE) }) });
+  await h.controller.setMode('pushfold');
+  const first = h.controller.pfStart(form);
+  await later(() => h.posts('/api/lab/pushfold-solve').length === 1);
+  const away = h.controller.setMode('icm');
+  const back = h.controller.setMode('pushfold');
+  const second = h.controller.pfStart({ ...form, ante: true });
+  hold.resolve();
+  await first; await away; await back; await second; await h.controller.settled();
+  assert.equal(h.posts('/api/lab/pushfold-solve').length, 1, 'no second start while the first has no answer');
+  assert.equal(h.state.pf.solve.id, 'abc');
+  assert.equal(h.timers.length, 1);
+});
+
+test('a solve the service lost takes its own result with it, not the calculator\'s answer', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : hold.promise.then(() => ({ ok: false, code: 'LAB_NOT_FOUND' }))),
+    '/api/lab/icm': ICM,
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();
+  await later(() => h.requests.some((r) => r.path.startsWith('/api/lab/pushfold-solve?')));
+  const away = h.controller.setMode('icm');
+  hold.resolve();
+  await poll; await away;
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  assert.ok(h.state.pf.icm, 'the calculator\'s answer is on screen');
+  assert.equal(h.state.pf.solve, null);
+});
+
+test('a node read that failed after it was superseded leaves no error beside the grid that succeeded', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-node': (path, options) => {
+      const nth = h.requests.filter((r) => r.path === '/api/lab/pushfold-node').length;
+      if (nth === 1) return { ok: true, grid: gridOf('0:', [1, 0.9, 0.05]) };
+      return options.body.key === '1:1' ? hold.promise.then(() => ({ ok: false, code: 'LAB_BUSY' })) : { ok: true, grid: gridOf('0:', [1, 0.9, 0.05]) };
+    },
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  const slow = h.controller.pfPick('1:1');
+  await later(() => h.requests.filter((r) => r.path === '/api/lab/pushfold-node').length === 2);
+  const fast = h.controller.pfPick('0:');
+  hold.resolve();
+  await slow; await fast; await h.controller.settled();
+  assert.equal(h.state.pf.grid.key, '0:');
+  assert.equal(h.state.pf.error, null);
+});
