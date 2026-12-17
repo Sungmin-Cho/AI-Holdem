@@ -90,7 +90,7 @@ const keyOf = (op) => JSON.stringify(op);
 let stores = 0, live = null;
 
 // What the app server forwards from a page carries the page's seat and the relay's token beside the one in the
-// query (tools/app-server.js:764-806); what the loop sends for itself, the query's alone (tools/publish.js
+// query (tools/app-server.js:768-810); what the loop sends for itself, the query's alone (tools/publish.js
 // postPublish, tools/game-loop.js waitOnlyForUser).
 const forwardedFrom = (seat) => ({ 'x-seat': seat, 'x-session-token': token });
 async function http(relay, endpoint, { method = 'GET', body, seat = null } = {}) {
