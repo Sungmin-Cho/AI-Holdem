@@ -155,7 +155,7 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
   let stopping = false;
   let stoppedOn = null;
   let heldOn = null; // the open user decision a tick last saw with `control.holdUser` on, and left unanswered
-  const attempted = new Set(); // decisions a POST was started for, whatever its outcome
+  const attempted = new Set(); // decisions a POST was started for whose delivery is not ruled out
   const timer = setInterval(async () => {
     if (posting || stopping) return;
     posting = true;
@@ -165,11 +165,15 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
       if (snap.view?.handNo >= stopAtHand && openUserTurn(snap)) { stopping = true; stoppedOn = snap; await loop.requestStop(); return; }
       const legal = snap.view?.legal;
       if (openUserTurn(snap) && loop.playState !== 'paused' && !control.holdUser) {
-        attempted.add(legal.decisionId);
         const lock = readJson(root, 'lock.json');
+        attempted.add(legal.decisionId);
         const response = await fetch(`http://127.0.0.1:${lock.port}/api/action`, {method: 'POST', headers: {'content-type': 'application/json'},
           body: JSON.stringify({token: lock.sessionToken, decisionId: legal.decisionId, requestId: randomUUID(), action: legal.canCheck ? 'check' : 'fold'})});
         if (response.ok) sent.add(legal.decisionId);
+        // A refusal (4xx, or the relay's 503 CONTROL_*) accepted nothing: the decision stays open and is
+        // answered later, so it is no longer "attempted". A reply that never came, or any other status,
+        // may still have been delivered: that decision stays attempted.
+        else if ((response.status >= 400 && response.status < 500) || response.status === 503) attempted.delete(legal.decisionId);
       } else if (openUserTurn(snap) && control.holdUser) heldOn = legal.decisionId;
     } catch { /* the relay may be between states */ } finally { posting = false; }
   }, 20);
@@ -202,13 +206,16 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
 // tick sets `posting` before any await) the in-flight check and the tick check each cover an answer on
 // its way; both stay so that an await added before the driver's fetch cannot reopen the window. The wait
 // ends when the turn is held; at `waitMs` it fails with the state it saw, it never passes quietly.
-async function holdUserTurn(f, {minHand = 1, waitMs = 45_000} = {}) {
+async function holdUserTurn(f, {minHand = 1, minHandMs = 25_000, waitMs = 75_000} = {}) {
   const {driver, control, root} = f;
   const handNo = () => peekJson(root, 'state.json')?.handNo ?? 0;
-  const deadline = Date.now() + waitMs;
   // The driver keeps playing until the hand the test needs: holding earlier would stop the game short of it.
-  while (handNo() < minHand && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.ok(handNo() >= minHand, `hand ${minHand} did not start within ${waitMs}ms: hand ${handNo()}`);
+  const handDeadline = Date.now() + minHandMs;
+  while (handNo() < minHand && Date.now() < handDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  const reached = handNo();
+  assert.ok(reached >= minHand, `hand ${minHand} did not start within ${minHandMs}ms: hand ${reached}`);
+  // Its own budget, longer than the loop's 60s child timeout: a coach child of the hand before may run that long.
+  const deadline = Date.now() + waitMs;
   driver.forgetHeld();
   control.holdUser = true;
   const state = () => {
