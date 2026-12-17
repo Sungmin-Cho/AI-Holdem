@@ -54,10 +54,9 @@ function childWith({ failAt = null, fatal = null }) {
         const fails = failAt !== null && message?.type === 'iterate' && (asked += 1) === failAt;
         return postMessage.call(this, fails ? { ...message, type: 'nonsense' } : message, transfer);
       };
+      const types = new Map();
       if (fatal) {
-        const types = new Map();
         let answered = 0;
-        process.prependListener('message', (message) => { if (message?.id !== undefined) types.set(message.id, message.type); });
         const send = process.send.bind(process);
         process.send = (message, done) => send(message, (error) => {
           done?.(error);
@@ -69,6 +68,10 @@ function childWith({ failAt = null, fatal = null }) {
       }
       const { serveLabSolver } = await import(${JSON.stringify(CHILD.href)});
       serveLabSolver();
+      // Only now, and first in line: Node keeps what the parent sends until this process has a 'message' listener, then
+      // gives it to the listeners there are. One added before serveLabSolver's (as this was) took what came while the
+      // module above loaded, and the solver never had it (a start not answered, on Windows Node 20).
+      if (fatal) process.prependListener('message', (message) => { if (message?.id !== undefined) types.set(message.id, message.type); });
     `);
   }
   return pathToFileURL(file);
@@ -340,119 +343,164 @@ async function same(label, program) {
   return old;
 }
 
+// A program of a test below is there to show one order (its premise, asserted of main's run). Whether that order comes
+// about is a matter of speed: on a slow machine a timer can be late, a solver slower than a hold. Every run is compared
+// (`same`: a difference fails at once); a run where the premise did not come about is made again, at most
+// PREMISE_RETRIES times, and never coming about fails the test with what each run showed instead.
+const PREMISE_RETRIES = 3;
+async function sameWhere(t, label, program, premise) {
+  const missed = [];
+  for (;;) {
+    const seen = await same(label, program);
+    try {
+      premise(seen);
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError)) throw error;
+      missed.push(error.message);
+      assert.ok(missed.length <= PREMISE_RETRIES, `${label}: premise not met (retried ${PREMISE_RETRIES} times):\n${missed.join('\n---\n')}`);
+      continue;
+    }
+    t.diagnostic(`${label}: ${missed.length + 1} run(s) compared, ${missed.length} made again${missed.length ? `:\n${missed.join('\n---\n')}` : ''}`);
+    return seen;
+  }
+}
+
 // ---- the orders a review found -------------------------------------------------------------------------------------
 
-test('a solve asked for twice before its start was heard, read in one go with its end: one solve, as before', async () => {
-  const seen = await same('two of the same spot', { bursts: [{ ops: [{ op: 'solve', spot: 'A' }, { op: 'solve', spot: 'A' }], block: 400 }] });
-  const [[, first], [, second]] = seen.log[0].said;
-  assert.deepEqual([first.value.iteration, second.value.iteration, seen.log[0].settled.state, seen.made], [0, 0, 'done', 1]);
+test('a solve asked for twice before its start was heard, read in one go with its end: one solve, as before', async (t) => {
+  await sameWhere(t, 'two of the same spot', { bursts: [{ ops: [{ op: 'solve', spot: 'A' }, { op: 'solve', spot: 'A' }], block: 400 }] }, (seen) => {
+    const [[, first], [, second]] = seen.log[0].said;
+    assert.deepEqual([first.value.iteration, second.value.iteration, seen.log[0].settled.state, seen.made], [0, 0, 'done', 1]);
+  });
 });
 
-test('a solve that fails as it starts, another spot waiting without replacing it: that one is refused, as before', async () => {
-  const seen = await same('failed at the first iteration', { fail: { nth: 1, at: 1 }, bursts: [{ ops: [{ op: 'solve', spot: 'A' }, { op: 'solve', spot: 'B' }], block: 400 }] });
-  assert.deepEqual(seen.log[0].said.map(([, { code }]) => code ?? null), [null, 'LAB_OCCUPIED']);
-  assert.equal(seen.log[0].settled.state, 'failed');
+test('a solve that fails as it starts, another spot waiting without replacing it: that one is refused, as before', async (t) => {
+  await sameWhere(t, 'failed at the first iteration', { fail: { nth: 1, at: 1 }, bursts: [{ ops: [{ op: 'solve', spot: 'A' }, { op: 'solve', spot: 'B' }], block: 400 }] }, (seen) => {
+    assert.deepEqual(seen.log[0].said.map(([, { code }]) => code ?? null), [null, 'LAB_OCCUPIED']);
+    assert.equal(seen.log[0].settled.state, 'failed');
+  });
 });
 
-test('two answers whose grades are read in one go, and another answer to the second soon after the first left: the first answer to each is recorded, as before', async () => {
-  const seen = await same('answers in one go', { bursts: [
+test('two answers whose grades are read in one go, and another answer to the second soon after the first left: the first answer to each is recorded, as before', async (t) => {
+  await sameWhere(t, 'answers in one go', { bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { ops: [{ op: 'deal' }, { op: 'deal' }] },
     { ops: [{ op: 'answer', question: -2, action: 0, then: { after: 15, op: { op: 'answer', question: -1, action: 1 } } }, { op: 'answer', question: -1, action: 0 }], block: 400 },
-  ] });
-  const answers = seen.log[2].said;
-  assert.deepEqual(answers.map(([at, { code }]) => [at, code ?? null]), [['0', null], ['0+', 'LAB_ANSWERED'], ['1', null]]);
-  assert.equal(seen.trainer.rows?.length ?? seen.trainer.length, 2);
+  ] }, (seen) => {
+    const answers = seen.log[2].said;
+    assert.deepEqual(answers.map(([at, { code }]) => [at, code ?? null]), [['0', null], ['0+', 'LAB_ANSWERED'], ['1', null]]);
+    assert.equal(seen.trainer.rows?.length ?? seen.trainer.length, 2);
+  });
 });
 
-test('two questions dealt and a request to go on, read in one go: as before', async () => {
-  const seen = await same('deals and more', { bursts: [
+test('two questions dealt and a request to go on, read in one go: as before', async (t) => {
+  await sameWhere(t, 'deals and more', { bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 20 }] },
     { ops: [{ op: 'deal' }, { op: 'deal' }, { op: 'solve', spot: 'A', iterations: 40 }], block: 300 },
     { ops: [{ op: 'answer', question: -1, action: 0 }, { op: 'node', path: [], current: true }] },
-  ] });
-  // main's own answer: the request to go on set the solve moving before the two questions came back, so neither leaves.
-  const codes = seen.log.map(({ said }) => said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok']));
-  assert.deepEqual(codes, [[['0', 'running']], [['0', 'LAB_STALE'], ['1', 'LAB_STALE'], ['2', 'running']], [['0', 'LAB_QUESTION_GONE'], ['1', 'ok']]]);
+  ] }, (seen) => {
+    // main's own answer: the request to go on set the solve moving before the two questions came back, so neither leaves.
+    const codes = seen.log.map(({ said }) => said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok']));
+    assert.deepEqual(codes, [[['0', 'running']], [['0', 'LAB_STALE'], ['1', 'LAB_STALE'], ['2', 'running']], [['0', 'LAB_QUESTION_GONE'], ['1', 'ok']]]);
+  });
 });
 
 // ---- the orders of round 6: a timer, a request or a death beside what was read in one go ----------------------------
 // These are held from a timer or right where the requests go out (not from the check phase): the solver's answers are
 // then read after the hold, in the same turn as timers that came due during it.
 
-test('a grade held up by the drill lock and tried again while two replies read in one go wait: the later answer is the one recorded, as before', async () => {
-  const seen = await same('a retry beside a batch', { bursts: [
+test('a grade held up by the drill lock and tried again while two replies read in one go wait: the later answer is the one recorded, as before', async (t) => {
+  // The first answer is refused by the lock (its grade back within 200 ms) and tried again every 400 ms. The burst is made
+  // from a timer 200 ms on and held 400 ms: the retry comes due during the hold, and is not yet due when that timer's
+  // phase begins unless the phase is 200 ms late or more (with the lab's 100 ms and a 40 ms delay, 60 ms late was enough
+  // to run the retry before the replies, on both sides, on slow runners).
+  await sameWhere(t, 'a retry beside a batch', { limits: { lockRetryMs: 400 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { ops: [{ op: 'deal' }] },
     { lock: true, nowait: true, ops: [{ op: 'answer', question: -1, action: 0 }] },
-    { delay: 40, lock: false, holdAfter: 2, block: 130, ops: [{ op: 'deal' }, { op: 'answer', question: -1, action: 1 }] },
-  ] });
-  assert.deepEqual([seen.log[2].said[0][1].code, seen.log[3].said[1][1].code ?? null], ['LAB_ANSWERED', null]);
+    { delay: 200, lock: false, holdAfter: 2, block: 400, ops: [{ op: 'deal' }, { op: 'answer', question: -1, action: 1 }] },
+  ] }, (seen) => {
+    assert.deepEqual([seen.log[2].said[0][1].code, seen.log[3].said[1][1].code ?? null], ['LAB_ANSWERED', null]);
+  });
 });
 
-test('a request to go on made while two replies already read wait: the question is dealt first, as before', async () => {
-  const seen = await same('a request to go on amid', { bursts: [
+test('a request to go on made while two replies already read wait: the question is dealt first, as before', async (t) => {
+  await sameWhere(t, 'a request to go on amid', { bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { delay: 1, holdAfter: 2, block: 110, amid: { block: 20, op: { op: 'solve', spot: 'A', iterations: 90 } }, ops: [{ op: 'stop' }, { op: 'deal' }] },
-  ] });
-  assert.deepEqual(seen.log[1].order, ['0', '1', 'amid']);
-  assert.equal(seen.log[1].said[1][1].code, undefined);
-  // The request to go on reached the solver and was taken: the solve went on to its new target.
-  assert.deepEqual([seen.log[1].said.find(([at]) => at === 'amid')[1].value?.running, seen.log[1].settled.state, seen.log[1].settled.target], [true, 'done', 90]);
+  ] }, (seen) => {
+    assert.deepEqual(seen.log[1].order, ['0', '1', 'amid']);
+    assert.equal(seen.log[1].said[1][1].code, undefined);
+    // The request to go on reached the solver and was taken: the solve went on to its new target.
+    assert.deepEqual([seen.log[1].said.find(([at]) => at === 'amid')[1].value?.running, seen.log[1].settled.state, seen.log[1].settled.target], [true, 'done', 90]);
+  });
 });
 
-test('two replies read in one go once their deadline has passed: both are answered, as before', async () => {
-  const seen = await same('replies past their deadline', { limits: { replyMs: 250 }, bursts: [
+test('two replies read in one go once their deadline has passed: both are answered, as before', async (t) => {
+  // The deadline (2 s) is longer than a solver takes to start: a child's start includes making its process and loading its
+  // modules (over 250 ms on CI runners); the hold (2.5 s) is longer than the deadline, so both replies are read past it.
+  await sameWhere(t, 'replies past their deadline', { limits: { replyMs: 2000 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
-    { delay: 1, holdAfter: 2, block: 400, ops: [{ op: 'stop' }, { op: 'deal' }] },
-  ] });
-  assert.deepEqual(seen.log[1].said.map(([, { code }]) => code ?? null), [null, null]);
+    { delay: 1, holdAfter: 2, block: 2500, ops: [{ op: 'stop' }, { op: 'deal' }] },
+  ] }, (seen) => {
+    assert.deepEqual(seen.log[1].said.map(([, { code }]) => code ?? null), [null, null]);
+  });
 });
 
-test('a solve that ends while this process is held past its watchdog, its progress and its end read in one go: it is done, as before', async () => {
-  const seen = await same('an end past the watchdog', { loose: true, limits: { deadlineMs: 600, runGraceMs: 100, goalShare: 0, maxIterations: 1e8 }, bursts: [
-    // Held from 350 ms after the solve was taken (its deadline 600 ms and watchdog 700 ms from then) to 850 ms.
-    { holdAt: 350, block: 500, ops: [{ op: 'solve', spot: 'A', iterations: 1e8 }] },
+test('a solve that ends while this process is held past its watchdog, its progress and its end read in one go: it is done, as before', async (t) => {
+  // The grace (1 s) is longer than an iteration takes on a slow machine (100 ms was not, on CI: the watchdog failed the
+  // solve on both sides), so the solve stops at its deadline by itself; the hold ends past the watchdog.
+  await sameWhere(t, 'an end past the watchdog', { loose: true, limits: { deadlineMs: 600, runGraceMs: 1000, goalShare: 0, maxIterations: 1e8 }, bursts: [
+    // Held from 350 ms after the solve was taken (its deadline 600 ms and watchdog 1,600 ms from then) to 1,850 ms.
+    { holdAt: 350, block: 1500, ops: [{ op: 'solve', spot: 'A', iterations: 1e8 }] },
     // A question asked of the strategy it stopped at (how many iterations that was is a matter of speed).
     { ops: [{ op: 'node', path: [], current: true, codeOnly: true }] },
-  ] });
-  assert.deepEqual([seen.log[0].settled.state, seen.log[0].settled.stopped, seen.log[0].settled.revisionIsIteration], ['done', 'deadline', true]);
-  assert.deepEqual(seen.log[1].said[0][1], { value: 'answered', sent: ['sent'] });
+  ] }, (seen) => {
+    assert.deepEqual([seen.log[0].settled.state, seen.log[0].settled.stopped, seen.log[0].settled.revisionIsIteration], ['done', 'deadline', true]);
+    assert.deepEqual(seen.log[1].said[0][1], { value: 'answered', sent: ['sent'] });
+  });
 });
 
 // Whether main's service hears such a death before or after the answers its worker posted first is the platform's (on
 // Linux under Node 20 the death came first, elsewhere after them: #445 PR-A, the relay's delivery test). What is pinned
 // here is the category, either way: the solve failed. That the child's answers are main's own, on the platform the test
 // runs on, is what `same` asserts.
-test('a solver that dies right after its start was answered, both read in one go: the solve fails, as before', async () => {
-  const seen = await same('a death after the start', { fatal: { nth: 1, type: 'start', count: 1 }, bursts: [
-    { delay: 1, holdAfter: 1, block: 400, ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
-  ] });
-  const [[, start]] = seen.log[0].said;
-  // Refused (the death heard first), or taken and then failed.
-  assert.equal(start.code === 'LAB_FAILED' || (start.value?.running === true && seen.log[0].settled?.state === 'failed'), true, JSON.stringify(seen.log[0]));
+test('a solver that dies right after its start was answered, both read in one go: the solve fails, as before', async (t) => {
+  // The hold (3 s) is longer than a child takes to start and answer: its process made and its modules loaded (a child
+  // started a second late changes no other program here, and this one only through a hold of 400 ms).
+  await sameWhere(t, 'a death after the start', { fatal: { nth: 1, type: 'start', count: 1 }, bursts: [
+    { delay: 1, holdAfter: 1, block: 3000, ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
+  ] }, (seen) => {
+    const [[, start]] = seen.log[0].said;
+    // Refused (the death heard first), or taken and then failed.
+    assert.equal(start.code === 'LAB_FAILED' || (start.value?.running === true && seen.log[0].settled?.state === 'failed'), true, JSON.stringify(seen.log[0]));
+  });
 });
 
-test('a solver that dies right after answering three stops, all read in one go: each stop says the solve failed, as before', async () => {
-  const seen = await same('a death after three stops', { fatal: { nth: 1, type: 'stop', count: 3 }, bursts: [
+test('a solver that dies right after answering three stops, all read in one go: each stop says the solve failed, as before', async (t) => {
+  // The hold (1.5 s) is longer than the solver takes to read three stops between two iterations, answer them and die on a
+  // slow machine (200 ms was not, on CI: the answers were read before the death, on both sides).
+  await sameWhere(t, 'a death after three stops', { fatal: { nth: 1, type: 'stop', count: 3 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
-    { delay: 1, holdAfter: 3, block: 200, ops: [{ op: 'stop' }, { op: 'stop' }, { op: 'stop' }] },
-  ] });
-  // Each says the solve failed: in its state (the death heard after the answers), or refused for it (heard first).
-  const said = seen.log[1].said.map(([, { value, code }]) => value?.state ?? code);
-  assert.equal(said.length === 3 && said.every((one) => one === 'failed' || one === 'LAB_FAILED'), true, String(said));
+    { delay: 1, holdAfter: 3, block: 1500, ops: [{ op: 'stop' }, { op: 'stop' }, { op: 'stop' }] },
+  ] }, (seen) => {
+    // Each says the solve failed: in its state (the death heard after the answers), or refused for it (heard first).
+    const said = seen.log[1].said.map(([, { value, code }]) => value?.state ?? code);
+    assert.equal(said.length === 3 && said.every((one) => one === 'failed' || one === 'LAB_FAILED'), true, String(said));
+  });
 });
 
 // d9 (sol 2): the node's answer already made, held on its way to the service (main's worker right before it posts it,
 // the child's relay once it has read it), while a request to go on comes from a timer: the request to go on is taken
 // first and the node is stale, on both sides.
-test('a node answered but held on its way to the service while a timer asks to go on: the node is stale, as before', async () => {
-  const seen = await same('a node held on its way', { hold: { nth: 1, type: 'node', ms: 300 }, bursts: [
+test('a node answered but held on its way to the service while a timer asks to go on: the node is stale, as before', async (t) => {
+  await sameWhere(t, 'a node held on its way', { hold: { nth: 1, type: 'node', ms: 300 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { amid: { block: 20, op: { op: 'solve', spot: 'A', iterations: 90 } }, ops: [{ op: 'stop' }, { op: 'node', path: [], current: true }] },
-  ] });
-  const said = Object.fromEntries(seen.log[1].said.map(([at, { code, value, sent }]) => [at, code ?? (value?.running === undefined ? sent.length : value.running)]));
-  assert.deepEqual([said['1'], said.amid, seen.log[1].settled.state, seen.log[1].settled.target], ['LAB_STALE', true, 'done', 90]);
+  ] }, (seen) => {
+    const said = Object.fromEntries(seen.log[1].said.map(([at, { code, value, sent }]) => [at, code ?? (value?.running === undefined ? sent.length : value.running)]));
+    assert.deepEqual([said['1'], said.amid, seen.log[1].settled.state, seen.log[1].settled.target], ['LAB_STALE', true, 'done', 90]);
+  });
 });
 
 // d10 (both seats): a solver dies while a node it answered waits for the drill lock, and its death is told late (the
@@ -460,59 +508,65 @@ test('a node answered but held on its way to the service while a timer asks to g
 // goes out, and right after it the solve is still done: its status, the same spot and target asked again (the same
 // solve), another spot (refused: occupied). Once the death is told the solve has failed. That is main's own order when it
 // hears the death after these; the child path has no other (nothing on it reads the child's end before the death is told).
-test('a solver that dies while a node waits for the drill lock, its death told late: the node goes out and the solve is done until it is told, as before', async () => {
-  const seen = await same('a death told late', { fatal: { nth: 1, type: 'node', count: 1, afterMs: 200, heldMs: 1500 }, bursts: [
+test('a solver that dies while a node waits for the drill lock, its death told late: the node goes out and the solve is done until it is told, as before', async (t) => {
+  await sameWhere(t, 'a death told late', { fatal: { nth: 1, type: 'node', count: 1, afterMs: 200, heldMs: 1500 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { lock: true, nowait: true, ops: [{ op: 'node', path: [], current: true }] },
     { delay: 400, lock: false, ops: [] },
     { after: 'answered', ops: [{ op: 'status' }, { op: 'solve', spot: 'A', iterations: 40 }, { op: 'solve', spot: 'B' }] },
     { delay: 2500, ops: [{ op: 'status' }] },
-  ] });
-  const said = (index) => seen.log[index].said.map(([at, { code, value, sent }]) => [at, code ?? value?.state ?? null, value?.solveId ?? null, sent.length]);
-  assert.deepEqual(said(1), [['0', null, null, 1]], 'the node went out');
-  const first = seen.log[0].said[0][1].value.solveId;
-  assert.deepEqual(said(3), [['0', 'done', first, 0], ['1', 'done', first, 0], ['2', 'LAB_OCCUPIED', null, 0]]);
-  assert.deepEqual(said(4), [['0', 'failed', first, 0]], 'then the death is told');
+  ] }, (seen) => {
+    const said = (index) => seen.log[index].said.map(([at, { code, value, sent }]) => [at, code ?? value?.state ?? null, value?.solveId ?? null, sent.length]);
+    assert.deepEqual(said(1), [['0', null, null, 1]], 'the node went out');
+    const first = seen.log[0].said[0][1].value.solveId;
+    assert.deepEqual(said(3), [['0', 'done', first, 0], ['1', 'done', first, 0], ['2', 'LAB_OCCUPIED', null, 0]]);
+    assert.deepEqual(said(4), [['0', 'failed', first, 0]], 'then the death is told');
+  });
 });
 
 // ---- the orders of round 7: what another source of I/O makes beside what the solver said -----------------------------
 // The solver's answers, a thread-pool completion and another source's read are ready together in one poll phase.
 
-test('a reply already read when another source asks to go on: the reply is told first, as before', async () => {
-  const seen = await same('a request to go on from another source', { bursts: [
+test('a reply already read when another source asks to go on: the reply is told first, as before', async (t) => {
+  await sameWhere(t, 'a request to go on from another source', { bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { holdAfter: 1, block: 300, poll: { after: 150, op: { op: 'solve', spot: 'A', iterations: 90 } }, ops: [{ op: 'node', path: [], current: true }] },
-  ] });
-  // main's own answer: the node is answered from the strategy it asked about, then the request to go on is taken.
-  assert.deepEqual([seen.log[1].order, seen.log[1].said.map(([at, { code, value, sent }]) => [at, code ?? (value.node ? 'node' : value.running), sent.length])],
-    [['0', 'poll'], [['0', 'node', 1], ['poll', true, 0]]]);
+  ] }, (seen) => {
+    // main's own answer: the node is answered from the strategy it asked about, then the request to go on is taken.
+    assert.deepEqual([seen.log[1].order, seen.log[1].said.map(([at, { code, value, sent }]) => [at, code ?? (value.node ? 'node' : value.running), sent.length])],
+      [['0', 'poll'], [['0', 'node', 1], ['poll', true, 0]]]);
+  });
 });
 
-test('eight questions waiting, a thread-pool completion ready first, another source asking for a question and a retry come due: as before', async () => {
+test('eight questions waiting, a thread-pool completion ready first, another source asking for a question and a retry come due: as before', async (t) => {
   const stop = { op: 'stop' };
-  const seen = await same('eight waiting beside another source', { bursts: [
+  // As in 'a retry beside a batch': a retry every 400 ms and a burst 200 ms on, so the retry comes due during the hold
+  // (600 ms) and not before its timer's phase began; the other source becomes readable 300 ms into the hold.
+  await sameWhere(t, 'eight waiting beside another source', { limits: { lockRetryMs: 400 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { ops: [{ op: 'deal' }] },
     { lock: true, nowait: true, ops: [{ op: 'answer', question: -1, action: 0 }] },
-    { delay: 40, lock: false, holdAfter: 8, block: 300, fs: true, poll: { after: 150, op: { op: 'deal' } },
+    { delay: 200, lock: false, holdAfter: 8, block: 600, fs: true, poll: { after: 300, op: { op: 'deal' } },
       ops: [stop, { op: 'answer', question: -1, action: 1 }, stop, stop, stop, stop, stop, stop] },
-  ] });
-  // main's own answer: the replies free the slots before the other source's question is asked, which is dealt; the
-  // answer read with them is recorded, and the one tried again finds the question answered.
-  assert.deepEqual([seen.log[2].said[0][1].code, seen.log[3].said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok'])],
-    ['LAB_ANSWERED', [['0', 'done'], ['1', 'ok'], ['2', 'done'], ['3', 'done'], ['4', 'done'], ['5', 'done'], ['6', 'done'], ['7', 'done'], ['poll', 'ok']]]);
-  assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [1]);
+  ] }, (seen) => {
+    // main's own answer: the replies free the slots before the other source's question is asked, which is dealt; the
+    // answer read with them is recorded, and the one tried again finds the question answered.
+    assert.deepEqual([seen.log[2].said[0][1].code, seen.log[3].said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok'])],
+      ['LAB_ANSWERED', [['0', 'done'], ['1', 'ok'], ['2', 'done'], ['3', 'done'], ['4', 'done'], ['5', 'done'], ['6', 'done'], ['7', 'done'], ['poll', 'ok']]]);
+    assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [1]);
+  });
 });
 
-test('a higher target that comes while the solve runs, and one that comes once it stopped: as before', async () => {
+test('a higher target that comes while the solve runs, and one that comes once it stopped: as before', async (t) => {
   // No goal stops it on the way (goalShare 0): from either side of its end it goes on to the higher target.
   // Made as soon as the first solve was taken, and once it stopped.
   for (const after of ['answered', 'stopped']) {
-    const seen = await same(`a higher target once the first was ${after}`, { limits: { goalShare: 0 }, bursts: [
+    await sameWhere(t, `a higher target once the first was ${after}`, { limits: { goalShare: 0 }, bursts: [
       { nowait: true, ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
       { after, ops: [{ op: 'solve', spot: 'A', iterations: 80 }] },
-    ] });
-    assert.deepEqual([seen.log[1].settled.state, seen.log[1].settled.iteration], ['done', 80]);
+    ] }, (seen) => {
+      assert.deepEqual([seen.log[1].settled.state, seen.log[1].settled.iteration], ['done', 80]);
+    });
   }
 });
 

@@ -732,6 +732,17 @@ function holdLoop(t) {
   const timer = setInterval(() => {}, 1000);
   t.after(() => clearInterval(timer));
 }
+/**
+ * The service ended after the test, the loop held until its end is seen: the hooks run in the order they were added, so
+ * holdLoop's is done by then, and a child's end is nothing the loop waits for (on Node 20 and 22 the loop emptied while
+ * the end was awaited, and the test was cancelled).
+ */
+function disposeAfter(t, service) {
+  t.after(async () => {
+    const timer = setInterval(() => {}, 1000);
+    try { await service.dispose(); } finally { clearInterval(timer); }
+  });
+}
 
 /** The service's end of a worker whose state machine runs in this thread (`create` makes it, `options` are its own). */
 function workerHere({ create = createLabJob, ...options }) {
@@ -758,7 +769,7 @@ test('through the service and its solver child, what leaves and what is recorded
     const storeDir = createOwnedTempDir('lab-kernel');
     let seed = 0;
     const service = createLabService({ storeDir, now: () => 1_800_000_000_000, dealSeed: () => (seed += 1), limits: { ...LAB_LIMITS, goalShare: 0 }, ...(createWorker ? { createWorker } : {}) });
-    t.after(() => service.dispose());
+    disposeAfter(t, service);
     const seen = [];
     const { spotId } = await service.spot(PRESET, () => {});
     for (const iterations of [5, 24]) {
@@ -783,7 +794,7 @@ test('through the service and its solver child, a solve that does not fit its me
   // (Where the line is, thread by thread, is workersWithin's: above.)
   for (const [bytes, code] of [[CHILD_BYTES, 'LAB_TOO_LARGE'], [2 ** 34, null]]) {
     const service = createLabService({ storeDir: createOwnedTempDir('lab-kernel'), threads: () => 5, playing: () => false, memory: () => bytes });
-    t.after(() => service.dispose());
+    disposeAfter(t, service);
     const { spotId } = await service.spot(PRESET, () => {});
     assert.equal(await codeFrom(ended(service, spotId, { iterations: 2 })), code, String(bytes));
   }
@@ -809,7 +820,7 @@ test('in the service a solve that cannot start leaves none, and one that fails g
     } };
     const service = createLabService({ storeDir: createOwnedTempDir('lab-kernel'), dealSeed: () => 7, limits: { ...LAB_LIMITS, goalShare: 0 },
       createWorker: () => { const worker = workerHere(options); workers.push(worker); return worker; } });
-    t.after(() => service.dispose());
+    disposeAfter(t, service);
     const got = [];
     const note = async (promise) => { got.push(await codeFrom(promise)); };
     const { spotId } = await service.spot({ ...PRESET, street: 'river', turnLine: 'xx', board: RIVER }, () => {});
