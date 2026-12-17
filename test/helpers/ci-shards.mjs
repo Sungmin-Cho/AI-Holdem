@@ -25,7 +25,12 @@ export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 
 // 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
 // Pin a heavy new file in the NAMED shard with the lowest max in that table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
 export const NAMED = {
-  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'timed-levels-loop.test.js'],
+  // lab-solver-differential, lab-solver-process (#445): the lab's solver child against main's worker, and the child's
+  // relay and lifetime, with real processes. In the first CI run of their PR (50133124262, attempt 1) they took 7.8 / 5.7
+  // and 1.2 / 1.5 min on Windows Node 20 / 22 (the first, unnamed, put learning-a at 38.3) and 4.1 / 2.7 and 1.3 / 1.3 on
+  // Linux (both in rest, then 36.1 / 33.6). study-a was the lowest shard in that run (17.8 / 18.3), and its Linux
+  // partition, services, 23.0 / 25.1.
+  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'timed-levels-loop.test.js', 'lab-solver-differential.test.js', 'lab-solver-process.test.js'],
   'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
