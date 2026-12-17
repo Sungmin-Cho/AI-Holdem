@@ -414,13 +414,13 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 //   - the table's actions and reads that reach it (an action without `seat`, as the app server forwards it).
 // What stays a model is when these happen and when each output reaches the table (the loop's and the app
 // server's timing), and the app server's own refusals (APP_REFUSALS below), whose body is `{ code }` alone:
-// 409 GAME_PAUSED while the loop is down (tools/app-server.js:721-726), 503 SESSION_UNAVAILABLE while no
-// session runs (:749 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:760, :793 and
-// :825 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
+// 409 GAME_PAUSED while the loop is down (tools/app-server.js:722-727), 503 SESSION_UNAVAILABLE while no
+// session runs (:750 there), 503 RELAY_UNAVAILABLE while the relay it would pin is replaced (:761, :794 and
+// :826 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
 // upstream connection is lost before the relay's headers.
 // Not recorded: a non-null `hint` and what a hint proof's mismatch writes (hints are off), `review`,
 // `training`, `trainingAnnotations` and `handReplays`, the frames and snapshots of participants, and the relay's
-// 503s of a recovery (server/server.js:1264, :1797). Nor, in the #383 cases and runs, the loop's views between
+// 503s of a recovery (server/server.js:1268, :1801). Nor, in the #383 cases and runs, the loop's views between
 // APPLIED_VIEW and NEXT_VIEW (the rest of the hand, its result, and the next hand up to the host): they say nothing
 // of the table while the AI seats play (`abridged`, relayRecording's publish). The cases of #397 and #403 that go on
 // to the next decision publish each of those.
@@ -458,10 +458,10 @@ const RELAY_KIND = { snapshot: 'snapshot', 'action-status': 'status', action: 'a
 // The app server's refusals (tools/app-server.js), each code with its status: proxyGame's method check
 // (405), its token and epoch checks (401, 409 STALE_GAME), its query check (400 BAD_QUERY), bodyOf's
 // size and JSON checks (413, 400 BAD_JSON) and the `token` field's refusal (400 BAD_COMMAND), the action
-// refused while the loop is down (409 GAME_PAUSED, :721-726), no session (503 SESSION_UNAVAILABLE,
-// :749), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :760, :793 and :825), and the
-// upstream connection lost before the relay's headers (409 APP_UNAVAILABLE, openUpstream :71 and
-// hostError :1018-1030).
+// refused while the loop is down (409 GAME_PAUSED, :722-727), no session (503 SESSION_UNAVAILABLE,
+// :750), the relay it would pin replaced (503 RELAY_UNAVAILABLE, :761, :794 and :826), and the
+// upstream connection lost before the relay's headers (409 APP_UNAVAILABLE, openUpstream :72 and
+// hostError :1019-1031).
 const APP_REFUSALS = { METHOD_NOT_ALLOWED: 405, UNAUTHORIZED: 401, STALE_GAME: 409, BAD_QUERY: 400, PAYLOAD_TOO_LARGE: 413, BAD_JSON: 400,
   BAD_COMMAND: 400, GAME_PAUSED: 409, SESSION_UNAVAILABLE: 503, RELAY_UNAVAILABLE: 503, APP_UNAVAILABLE: 409 };
 const appRefusal = (code, exchange = null) => {
@@ -695,7 +695,7 @@ function appTable(network, clock, relay) {
   // #397 b1: and in the order the relay wrote it on that connection (what its attach wrote, then each record
   // it wrote to its host streams since, relayRecording's `writes`): one connection delivers its records in
   // order, late or not at all, never one before another the relay wrote before it. The relay's heartbeat
-  // is its own timer's, on each connection (server/server.js:1718-1722), and has no place in that order.
+  // is its own timer's, on each connection (server/server.js:1722-1726), and has no place in that order.
   const written = () => [...attached.opened, ...relay.writesSince(attached.writtenFrom)];
   const send = (record) => {
     if (!relay.wrote(record)) violation(`a stream record the relay did not write: ${record.slice(0, 120)}`);
@@ -757,7 +757,7 @@ function appTable(network, clock, relay) {
     return serve(exchange, signal);
   };
   // The page's response to an envelope: its body (the text, or the stream's) read once, and its content type
-  // as the relay or the app server sent it (the app server passes the relay's on, tools/app-server.js:828).
+  // as the relay or the app server sent it (the app server passes the relay's on, tools/app-server.js:829).
   // #397 b1: as a browser's, a read of the body once the request's signal has aborted rejects with an
   // AbortError.
   const pageResponse = ({ status, text = null, body = null, contentType = null }, signal) => {
@@ -790,7 +790,7 @@ function appTable(network, clock, relay) {
   // just before it leaves; once the relay has received it its effect stays (a POST keeps its receipt) and
   // only the answer is lost; after the answer, a read of its body rejects. #397 b2: on its way between the
   // two (held before the relay), an abort ends it: the app server ends its own request to the relay when the
-  // page's connection closes (tools/app-server.js:767), and the relay never receives it (`admit`).
+  // page's connection closes (tools/app-server.js:768), and the relay never receives it (`admit`).
   // The code the controller gives a lost answer: the error's message. Only the controller aborts an action,
   // when its time runs out, and it then says so itself (action-controller.js bounded).
   const lostAs = (error) => (error?.name === 'AbortError' ? 'TIMEOUT' : String(error?.message));
@@ -888,7 +888,7 @@ function appTable(network, clock, relay) {
     }
     if (sent !== null && ok) { acceptedFor = sent; intervalWindow = true; }
     // #397: a GAME_PAUSED the relay answered with the proof of the request's cancellation (server/server.js
-    // :1689-1701, server/action-receipts.js cancel: that request's decision and id) is not the app
+    // :1693-1705, server/action-receipts.js cancel: that request's decision and id) is not the app
     // server's (which the relay never saw): the request is cancelled.
     const cancelled = ISSUED.get(response).source === 'relay' && answered()?.code === 'GAME_PAUSED'
       && answered()?.cancelled?.decisionId === sent && answered()?.cancelled?.requestId === sentRequest;
@@ -1146,7 +1146,7 @@ function appTable(network, clock, relay) {
     // Whether a committed frame is still on its way to the attached stream.
     get behind() { return attached !== null && history.some(({ revision }) => revision > attached.lastRevision); },
     // The relay accepted an action: the 'hint-clear' it wrote to every host stream (server/server.js
-    // clearHintClients, called at :1694), from the recording, reaches the attached stream.
+    // clearHintClients, called at :1698), from the recording, reaches the attached stream.
     hintClear: (records) => {
       if (!attached) return;
       const clears = records.filter((record) => record.startsWith('event: hint-clear\n'));
@@ -1723,7 +1723,7 @@ let RELAY_ORACLE = null;
 // #397 b1: the frames the relay's replay history keeps of `frames` (each `{ revision, record }`, in order),
 // computed apart from the relay: it keeps the newest entries `{ revision, at, payload }` whose JSON fits
 // HISTORY_BUDGET_BYTES, 1 MiB, and always the newest (server/server.js:60, trimHistoryBudget :357-364,
-// :1617). `at` is an ISO time, 24 characters; the payload is the frame's data less the hint the relay adds
+// :1621). `at` is an ISO time, 24 characters; the payload is the frame's data less the hint the relay adds
 // when it writes it (sendCommitted). (`kept`: the frame as the relay writes it to the host from that history. #397
 // b6: while the host watches as a spectator it wrote something else, the snapshot `record`: rec.publish.)
 const HISTORY_BUDGET_BYTES = 1024 * 1024;
@@ -1847,7 +1847,7 @@ function relayRecording(oracle = relayOracle()) {
     : { revision, view: view ?? null, hint: null, log, coach: notes, training: [], trainingAnnotations: [], turnDeadline: ends, resultHold: hold,
       ...(clock === null ? {} : { levelClock: clock }), viewerRole: view === undefined ? 'unavailable' : view.gameOver ? 'finished' : 'player', handReplays: [] });
   // The relay's answer to a read of the host's where its history stood at `at`: the snapshot it is to give there,
-  // whole; and no action status to a host who watches (server/server.js :1787).
+  // whole; and no action status to a host who watches (server/server.js :1791).
   const readAt = (type, at) => {
     const answer = oracle.read(at, { type });
     if (!LOOKED_AT[type].has(at)) {
@@ -1864,7 +1864,7 @@ function relayRecording(oracle = relayOracle()) {
   const reaches = (seat, request, body) => {
     let action = null;
     // #397 b8: the relay writes the host's stream one record as it accepts an action, whichever seat's: the decision
-    // it held open closes (server/server.js handleAction :1694, clearHintClients); and none as it refuses one.
+    // it held open closes (server/server.js handleAction :1698, clearHintClients); and none as it refuses one.
     const closes = `event: hint-clear\ndata: ${JSON.stringify({ gameEpoch: GAME_EPOCH, decisionId: openTurn()?.decisionId ?? null })}`;
     const output = step({ type: 'action', seat, decisionId: request.decisionId ?? null, body }, ({ answer, records: written, waitAnswer }) => {
       assert.deepEqual(written, answer.status === 200 ? [closes] : [], `what the relay writes as it ${answer.status === 200 ? 'accepts' : 'refuses'} an action`);
@@ -1986,7 +1986,7 @@ function relayRecording(oracle = relayOracle()) {
         body.coach = coach;
       }
       // #397 b5: the frame the relay makes of it for the host, each key of it and no other (server/server.js
-      // :1496-1523 and sendCommitted): the view; the hold the publication brings, or the one the relay still
+      // :1500-1527 and sendCommitted): the view; the hold the publication brings, or the one the relay still
       // holds of the same ended hand; the clock with a view, or null where the last view had one and this has none,
       // and no such key in a game with no timed level; the end of a human's turn, in a game that has one; what else
       // the publication carries; and the hint, none here. Not among them: the acknowledgement.
@@ -2102,10 +2102,10 @@ function relayRecording(oracle = relayOracle()) {
       return republish();
     },
     // An action reaching the relay, as the app server forwards it (the table's object without `seat`,
-    // tools/app-server.js:773-779): the relay's answer, bound to the request, and what it wrote. #397 b2:
+    // tools/app-server.js:774-780): the relay's answer, bound to the request, and what it wrote. #397 b2:
     // the body is the request's own; and a request the page gave up on its way never reaches the relay. #397
     // b4: nor does one sent while a resumed session starts, until its pause holds: the app server answers it
-    // itself (its manager is 'starting', tools/session-manager.js:767-770; tools/app-server.js:721-727).
+    // itself (its manager is 'starting', tools/session-manager.js:767-770; tools/app-server.js:722-728).
     action(exchange) {
       exchange.admit();
       assert.ok(!(recovering && gate === 'pausing'), 'the app server refuses an action itself while a resumed session starts');
@@ -2127,7 +2127,7 @@ function relayRecording(oracle = relayOracle()) {
     // A read reaching the relay: its answer as the relay stood when it arrived (`at`, a node the case took
     // then, for a read held on its way back). #397 b3: one that arrives now, the page having given it up on
     // its way, never reaches the relay, as an action does not (the app server's request to the relay goes with
-    // the page's connection, whatever it asks, tools/app-server.js:767, :792).
+    // the page's connection, whatever it asks, tools/app-server.js:768, :793).
     read(type, exchange, at = node) {
       if (at === node) exchange.admit();
       return respond(exchange, readAt(type, at), type, at);
@@ -3555,7 +3555,7 @@ function displayRelay() {
     // A case that checks the harness answers the next request for `forge.endpoint` itself, once.
     if (relay.forge && (endpoint === relay.forge.endpoint || relay.forge.endpoint === 'events?' && endpoint.startsWith('events?'))) { const { answer } = relay.forge; relay.forge = null; return answer(exchange, serve, signal); }
     // A planned refusal of the next stream: the app server's own, before the relay's headers (#397:
-    // 409 APP_UNAVAILABLE, openUpstream's lost upstream socket, tools/app-server.js:71).
+    // 409 APP_UNAVAILABLE, openUpstream's lost upstream socket, tools/app-server.js:72).
     if (endpoint.startsWith('events?') && relay.streamRefusals.length) return appRefusal(relay.streamRefusals.shift(), exchange);
     if (endpoint.startsWith('events?')) { relay.attaches.push(Number(new URLSearchParams(endpoint.split('?')[1]).get('after'))); return serve(endpoint, signal); }
     // A planned refusal of the next snapshot read: the app server's 503 while the relay it would pin is
@@ -3806,7 +3806,7 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       // the relay refuses it: it holds the call (server/action-receipts.js accept).
       await actElsewhere(relay, clock, 'call');
       const { sent } = await app.pressFold(); await sent; await app.settled();
-      // #397 b9: the relay's answer, as the table got it (server/server.js:1699).
+      // #397 b9: the relay's answer, as the table got it (server/server.js:1703).
       assert.deepEqual(lastRead(app, 'action'), { status: 409, text: JSON.stringify({ ok: false, code: 'ACTION_ALREADY_RECEIVED' }) }, 'the relay refuses the fold');
       const refused = { hidden: false, text: NOTICE_WORDS.ACTION_ALREADY_RECEIVED };
       assert.deepEqual(app.notice(), refused, 'the refusal\'s notice');
@@ -3890,7 +3890,7 @@ test('#397: a timed tournament\'s level clock, the result hold and the level-up 
     const opening = clockAt(0, 0);
     assert.throws(() => rec.publish(FOLD_VIEW), /a timed level's view carries its clock/, 'the recording takes no view of a timed level without it');
     const opened = rec.publish(FOLD_VIEW, { levelClock: opening });
-    // The frame the relay wrote carries the clock as the loop sent it (server/server.js :1514).
+    // The frame the relay wrote carries the clock as the loop sent it (server/server.js :1518).
     assert.ok(opened.record.startsWith('id: 1\n'), 'the frame of revision 1');
     assert.deepEqual(pick(frameData(opened.record), ['levelClock', 'resultHold', 'messages', 'events']), { levelClock: opening, events: EVENTS_OF.get(FOLD_VIEW) });
     app.commit(opened);
@@ -3979,8 +3979,8 @@ test('#397: a fold the relay refuses while the loop closes the gate carries its 
     app.commit(rec.publish(FOLD_VIEW));
     await app.loading; await app.opened(); await app.settled();
     // The loop's pause closes the gate (tools/game-loop.js pause); the app server still passes the action
-    // on (its manager pausing, tools/app-server.js:721-725), and the relay refuses it with the proof of the
-    // request's cancellation (server/server.js :1689-1701).
+    // on (its manager pausing, tools/app-server.js:722-726), and the relay refuses it with the proof of the
+    // request's cancellation (server/server.js :1693-1705).
     rec.pausing();
     // Any read the table starts from here would be held on its way: what the table shows below comes from the
     // refusal's own proof (action-controller.js submit), not from a status read.
@@ -4111,7 +4111,7 @@ test('#397: a stream the app server refuses before the relay\'s headers (409 APP
     app.broadcast(); await app.settled();
     app.drop(); await app.settled();
     // The app server lost its upstream socket before the relay's headers (tools/app-server.js openUpstream
-    // :70): its own refusal, a JSON body with the code, which the transport reads as a failed attempt and
+    // :71): its own refusal, a JSON body with the code, which the transport reads as a failed attempt and
     // not a fatal one.
     relay.streamRefusals = ['APP_UNAVAILABLE'];
     const attaches = app.attaches, before = reconnectingAttempt(app);
@@ -4281,7 +4281,7 @@ test('#397: an action whose time runs out after the relay received it is aborted
 });
 
 // #397 b2: the same time running out while the fold is still on its way to the relay: the app server ends its
-// own request when the page's connection closes (tools/app-server.js:767), and the relay never receives it.
+// own request when the page's connection closes (tools/app-server.js:768), and the relay never receives it.
 test('#397: an action whose time runs out on its way to the relay never reaches it, and the table offers the same request again', POLL, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { relay, rec, app } = recordedTable();
@@ -4595,7 +4595,7 @@ test('#397: a control file the loop fails to write stays as it was, and one it i
 });
 
 // #397: the relay writes the 'hint-clear' of an action it accepts to the host's stream before it answers
-// the action (server/server.js handleAction, clearHintClients at :1694). The answer and the stream are two
+// the action (server/server.js handleAction, clearHintClients at :1698). The answer and the stream are two
 // connections, so a client cannot see that order; it is observed here on the relay's own writes, in this
 // thread.
 // (What the loop's publisher sends for a view, tools/publish.js buildBody, as relayRecording's publish.)
