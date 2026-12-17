@@ -324,6 +324,8 @@ export async function runShortPhoneJourney(outDir, browserFactory = makeBrowser)
       const list = document.querySelector('#notices-list'); list.hidden = false;
       list.replaceChildren(...['첫 알림', '둘째 알림', '셋째 알림'].map((text) => { const item = document.createElement('li'); item.textContent = text; return item; }));
       return true; })()`);
+    // DIAGNOSTIC (#454): let one snapshot refresh (1 s interval) land between the two calls.
+    await new Promise((resolve) => setTimeout(resolve, 2500));
     const header = JSON.parse(await hostEval(page(`
       window.scrollTo({ top: 0, behavior: 'instant' });
       const out = { notices: reachTop(document.querySelector('#notices-toggle')), list: [...document.querySelectorAll('#notices-list li')].map((node) => reachTop(node)) };
