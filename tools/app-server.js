@@ -19,6 +19,7 @@ import { rankPlayers } from "../server/public/final-summary.js";
 import { placementsOf } from "../shared/tournament-equity.js";
 import { quizCandidates } from "../server/public/review-quiz.js";
 import { HOST_ID } from "../shared/seat-roles.js";
+import { SETUP_KEYS } from "../shared/game-setup.js";
 import { statExact } from "../shared/exact-stat.js";
 import { SPECTATOR_ID, viewerRole } from "../shared/viewer-access.js";
 import tlsModule from "node:tls";
@@ -31,6 +32,9 @@ import {
 } from "./host-auth.js";
 const PUBLIC = fileURLToPath(new URL("../server/public/", import.meta.url));
 const SHARED = fileURLToPath(new URL("../shared/", import.meta.url));
+// The names an INVALID_SETUP answer may carry as `field`: the setup's own keys, the pair name its
+// wait-time check reports, and the whole-setup check.
+const SETUP_FIELD_NAMES = new Set([...SETUP_KEYS, "playerSoftMs/playerHardMs", "setup"]);
 const json = (res, status, value) => {
   res.writeHead(status, {
     "content-type": "application/json",
@@ -1026,7 +1030,11 @@ export async function startAppServer({
               ].includes(code)
             ? 400
             : 409,
-      { code },
+      // Only INVALID_SETUP names the refused setup item, and only by a name the setup defines: a key a
+      // caller invented is never echoed back.
+      code === "INVALID_SETUP" && SETUP_FIELD_NAMES.has(error.field)
+        ? { code, field: error.field }
+        : { code },
     );
   }
   function hostSecurityHeaders(res) {

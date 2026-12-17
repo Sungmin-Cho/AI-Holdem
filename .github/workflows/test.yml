@@ -92,6 +92,8 @@ jobs:
         run: node test/browser/fresh-session-journey.mjs --out-dir output/playwright/ui-journey/fresh-session
       - name: Unverifiable recovery exit browser journey
         run: node test/browser/recovery-exit-journey.mjs --out-dir output/playwright/ui-journey/recovery-exit
+      - name: Lobby form sync browser journey
+        run: node test/browser/lobby-form-sync-journey.mjs --out-dir output/playwright/ui-journey/lobby-form-sync
       - name: Multiplayer spectator real-play journey
         run: node test/browser/spectator-journey.mjs --out-dir output/playwright/ui-journey/spectator
       - name: JEV recovery browser journey
