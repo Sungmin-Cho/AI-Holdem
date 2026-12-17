@@ -525,5 +525,30 @@ test('P10: the app starts what it checked: the setup it accepts is the one over 
   // The row's setup is what the launcher is given, and what was checked.
   assert.deepEqual([row.setup.aiCount, row.setup.totalSeats, row.setup.stack], [2, 3, 2e15]);
   assert.equal(setupToArgs(row.setup, root).ai, 2);
+  // The replacement starts: three seats, 2e15 each (the game the setup was checked for).
+  const settle = async (id) => {
+    const deadline = Date.now() + (process.platform === 'win32' ? 240000 : 30000);
+    while (Date.now() < deadline) {
+      const now = manager.receipt(id);
+      if (now.status !== 'accepted') return now;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('receipt timeout');
+  };
+  assert.equal((await settle(body.requestId)).status, 'succeeded');
+  const started = manager.snapshot();
+  const state = JSON.parse(fs.readFileSync(path.join(root, '.session-store', 'sessions', started.gameId, 'state.json'), 'utf8'));
+  assert.equal(state.seats.length, 3);
+  assert.deepEqual([...new Set(state.seats.map((seat) => seat.stack))], [2e15]);
+  // Leave nothing running: pause the game, then end it.
+  const pause = ask('pause');
+  manager.command(pause);
+  assert.equal((await settle(pause.requestId)).status, 'succeeded');
+  const deadline = Date.now() + (process.platform === 'win32' ? 240000 : 30000);
+  while (manager.snapshot().state !== 'paused' && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(manager.snapshot().state, 'paused');
+  const end = ask('end');
+  manager.command(end);
+  assert.equal((await settle(end.requestId)).status, 'succeeded');
   await manager.close();
 });
