@@ -1075,7 +1075,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // not lost), and goes with a lock or a refused authorization. The review list of missed hands is this window's own and
   // is gone when the page is refreshed.
   const isPfMode = () => state.mode === 'icm' || state.mode === 'pushfold';
-  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question);
+  // (a request on its way counts: an answer that comes after the minute is over is not shown, with no earlier content on screen either)
+  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question || state.pf.busy);
   let pfGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
   let pfPickSeq = 0;   // moves with every look at a node: only the latest one's answer is put on screen
   let pfWatch = 0;     // moves whenever the poll of the solve is cancelled
@@ -1115,6 +1116,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (serviceLost(code)) lose(code);
     if (scope === 'solve') { state.pf.solveError = code; return; }
     if (gen === pfGen && current) state.pf.error = code;
+  }
+  // A refusal that says the solve is gone, for the solve the page holds: only what belongs to it goes (a newer solve or the
+  // calculator's answer is not touched: the ids must be the same).
+  function pfGone(code, id) {
+    if (code !== 'LAB_NOT_FOUND' || state.pf.solve?.id !== id) return false;
+    pfDropSolve();
+    return true;
   }
   // The solve is gone from the service (it let it go, or the page's token changed): only what belongs to it goes.
   function pfDropSolve() {
@@ -1167,7 +1175,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (!answer.ok) {
           // The table that was there when the page asked is not there now: the page says so, with how to build it.
           const tables = state.presets?.pushFold?.tables;
-          if (tables && input.seats >= 3 && (answer.code === 'PFLAB_TABLE_MISSING' || answer.code === 'PFLAB_TABLE_MISMATCH')) tables.triple = answer.code === 'PFLAB_TABLE_MISSING' ? 'missing' : 'mismatch';
+          if (tables && (answer.code === 'PFLAB_TABLE_MISSING' || answer.code === 'PFLAB_TABLE_MISMATCH')) {
+            // the table the refusal is about (the service names it); without a name, the one a solve of that many seats reads last
+            const which = answer.table === 'pair' || answer.table === 'triple' ? answer.table : input.seats >= 3 ? 'triple' : 'pair';
+            tables[which] = answer.code === 'PFLAB_TABLE_MISSING' ? 'missing' : 'mismatch';
+          }
           pfFail(answer.code, gen);
           return;
         }
@@ -1218,7 +1230,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!state.pf.result) {
       const answer = known ?? usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
       if (answer.code === 'DISPOSED') return;
-      if (!answer.ok) { pfFail(answer.code, gen); return; }
+      if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, solve.id)) return; pfFail(answer.code, gen); return; }
       if (gen !== pfGen || !pfUsable() || !answer.result) return;
       state.pf.result = answer.result;
       opened();
@@ -1231,7 +1243,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!id) return;
     const answer = usable(await ask('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
     if (answer.code === 'DISPOSED') return;
-    if (!answer.ok) { pfFail(answer.code, gen, pick === pfPickSeq); return; }
+    if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, id)) return; pfFail(answer.code, gen, pick === pfPickSeq); return; }
     if (gen !== pfGen || pick !== pfPickSeq || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
     state.pf.nodeKey = key;
     state.pf.error = null;
@@ -1258,11 +1270,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!id || state.pf.solve.phase !== 'running' || !pfUsable()) return Promise.resolve();
     const watching = pfWatch;
     return enqueue(async () => {
+      // (a look before this one may have found the solve gone, or a lock: then there is nothing to stop)
+      if (watching !== pfWatch || state.pf.solve?.id !== id) return;
       const answer = usable(await ask('/api/lab/pushfold-stop', { method: 'POST', body: { id } }));
       if (answer.code === 'DISPOSED') return;
       if (!answer.ok && pfPageWide(answer.code)) { pfFail(answer.code, pfGen); return; }
       if (watching !== pfWatch) return;
-      if (!answer.ok) { pfFail(answer.code, pfGen, true, 'solve'); return; }
+      if (!answer.ok) { if (pfGone(answer.code, id)) return; pfFail(answer.code, pfGen, true, 'solve'); return; }
       state.pf.solveError = null;
       state.pf.solve = { id, ...answer.pushfold };
       pfSchedule(id);
@@ -2099,14 +2113,19 @@ export function mountLab({ doc = document, location = window.location, history =
     $('pf-line').textContent = pushfold && pf.solve ? pfProgressLine(pf.solve) : '';
     $('icm-submit').disabled = pf.busy || !asking;
     const tables = state.presets?.pushFold?.tables;
-    const missing = Number(pfForm.seats.value) >= 3 && tables && tables.triple !== 'present';
+    const tripleBad = Boolean(tables) && Number(pfForm.seats.value) >= 3 && tables.triple !== 'present';
+    const pairBad = Boolean(tables) && tables.pair !== 'present';
+    const missing = tripleBad || pairBad;
     $('pf-submit').disabled = pf.busy || pf.starting || !asking || Boolean(missing) || pf.solve?.phase === 'running';
     for (const code of pushfold ? [pf.error, pf.solveError] : [pf.error]) if (code) lab.append(el('p', pfError(code), 'ui-banner ui-banner--warn'));
     if (!pushfold) { paintIcm(lab, asking); return; }
     if (pf.stalled && asking) {
       lab.append(el('p', '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다.', 'ui-muted'), button('진행 상태 다시 보기', () => controller.pfRecheck(), 'ui-btn ui-btn--ghost'));
     }
-    if (missing) {
+    if (pairBad) {
+      lab.append(el('p', `2인 올인 에퀴티 표(allin2-v1.bin)가 ${tables.pair === 'mismatch' ? '저장소에 고정된 값과 다릅니다' : '없습니다'}. 저장소의 파일을 다시 받아 주세요. 이 표 없이는 어느 풀이도 시작할 수 없습니다.`, 'ui-banner ui-banner--warn'));
+    }
+    if (tripleBad) {
       const note = el('div', null, 'ui-banner ui-banner--warn');
       note.append(el('p', `3인 이상 풀이에는 올인 에퀴티 표(${tables.tripleFile})가 필요한데 ${tables.triple === 'wrong-size' ? '크기가 맞지 않습니다' : tables.triple === 'mismatch' ? '저장소에 고정된 값과 다릅니다' : '없습니다'}. 2인(헤즈업)은 지금도 풀 수 있습니다. 표는 아래 명령으로 만들며 몇 시간 걸립니다. 만든 뒤 이 화면을 새로 열어 주세요.`));
       const commands = el('pre', tables.build.join('\n'));

@@ -164,7 +164,7 @@ test('the push/fold tab: solve, progress, the claim with the model and the files
   assert.equal(page.$('pf-stop').hidden, true);
   assert.deepEqual(page.buttons().slice(0, 2), ['SB 푸시', 'BB 콜 · SB 올인에 대해']);
   assert.equal(page.cells()[0].dataset.labCell, 'pf:0::AA');
-  assert.match(page.cells()[0].title, /AA: 푸시 100%/);
+  assert.match(page.cells()[0].title, /AA: 푸시 100\.0%/);
   page.press('BB 콜 · SB 올인에 대해');
   await until(() => page.cells()[0]?.dataset.labCell === 'pf:1:1:AA', 'the other node\'s grid');
 });
@@ -419,4 +419,15 @@ test('entering the calculator or the push/fold tab takes the earlier tab\'s cont
   page.doc.getElementById = lookup;
   await page.controller.settled();
   page.paintErrors.splice(0);
+});
+
+test('a two-seat table that went wrong is said so and stops every solve, while the three-seat table keeps its own status', async (t) => {
+  const presets = { ...PRESETS, pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: [] } } };
+  const page = await open(t, { presets, script: { '/api/lab/pushfold-solve': () => ({ ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' }) } });
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.view().includes('allin2-v1.bin'), 'the note');
+  assert.match(page.view(), /저장소에 고정된 값과 다릅니다/);
+  assert.equal(page.$('pf-submit').disabled, true);
+  assert.doesNotMatch(page.view(), /allin3-v1\.bin/);
 });

@@ -21,10 +21,12 @@ import { createSolver } from './pf-solver.js';
 import { pairSource, tripleSource } from './pf-source.js';
 
 export class PushFoldLabError extends Error {
-  constructor(code, message) {
+  /** `table` ('pair' or 'triple') names the table a PFLAB_TABLE_* refusal is about, so that a page marks only that one. */
+  constructor(code, message, table = null) {
     super(message);
     this.name = 'PushFoldLabError';
     this.code = code;
+    this.table = table;
   }
 }
 const invalid = (message) => new PushFoldLabError('PFLAB_INVALID', message);
@@ -88,7 +90,7 @@ export const modelKindOf = (seats) => (seats === 2 ? 'exact-pair' : seats === 3 
 function tableEntry(tables, key, required) {
   const entry = tables?.[key];
   if (entry === undefined || entry === null) {
-    if (required) throw new PushFoldLabError('PFLAB_TABLE_MISSING', `the ${key === 'pair' ? 'two' : 'three'}-seat all-in table is not there`);
+    if (required) throw new PushFoldLabError('PFLAB_TABLE_MISSING', `the ${key === 'pair' ? 'two' : 'three'}-seat all-in table is not there`, key);
     return null;
   }
   if (!ArrayBuffer.isView(entry.bytes) || typeof entry.sha256 !== 'string') throw invalid(`the ${key} table needs bytes and a digest`);
@@ -101,7 +103,7 @@ function readers(options) {
 
 function openTable(open, entry, key) {
   try { return open(entry.bytes, entry.sha256); } catch (error) {
-    throw new PushFoldLabError('PFLAB_TABLE_MISMATCH', `the ${key === 'pair' ? 'two' : 'three'}-seat all-in table is not the committed one: ${error.message}`);
+    throw new PushFoldLabError('PFLAB_TABLE_MISMATCH', `the ${key === 'pair' ? 'two' : 'three'}-seat all-in table is not the committed one: ${error.message}`, key);
   }
 }
 

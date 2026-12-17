@@ -236,3 +236,16 @@ test('the result and every grid are the same however the iterations are cut up',
     for (const node of stepwise.result().nodes) assert.deepEqual(stepwise.grid(node.key), chunked.grid(node.key), `${JSON.stringify(request)} ${node.key}`);
   }
 });
+
+test('a table refusal names the table it is about, so that a page marks only that one', () => {
+  const flipped = Buffer.from(pairBytes); flipped[100] ^= 1;
+  const refusal = (request, tablesArg, opts) => { try { createPushFoldJob(request, tablesArg, opts); } catch (error) { return error; } return null; };
+  const four = { seats: 4, stacksBb: [10, 10, 10, 10], ante: false, payouts: null };
+  const badPair = refusal(four, { pair: { bytes: flipped, sha256: pairSha }, triple }, fakeOpen);
+  assert.equal(badPair.code, 'PFLAB_TABLE_MISMATCH'); assert.equal(badPair.table, 'pair');
+  const noTriple = refusal({ ...four, seats: 3, stacksBb: [10, 10, 10] }, tables);
+  assert.equal(noTriple.code, 'PFLAB_TABLE_MISSING'); assert.equal(noTriple.table, 'triple');
+  const badTriple = refusal({ ...four, seats: 3, stacksBb: [10, 10, 10] }, { ...tables, triple }, { open: { triple: () => { throw new Error('digest'); } } });
+  assert.equal(badTriple.code, 'PFLAB_TABLE_MISMATCH'); assert.equal(badTriple.table, 'triple');
+  assert.equal(refusal(headsUp({ seats: 1 }), tables).table, null);
+});

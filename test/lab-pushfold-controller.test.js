@@ -663,3 +663,73 @@ test('a heads-up solve that finds its table wrong does not mark the three-seat t
   assert.equal(h.state.presets.pushFold.tables.triple, 'present');
   assert.equal(h.state.pf.error, 'PFLAB_TABLE_MISMATCH');
 });
+
+test('a calculation that was sent and has not come back is content: the minute ending covers it, and its late answer is not shown', async () => {
+  const hold = deferred();
+  let calls = 0;
+  const h = harness({ script: { '/api/lab/icm': () => { calls += 1; return calls === 1 ? ICM : hold.promise.then(() => ICM); }, '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' } } });
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  h.elapse(50_000);
+  const second = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });   // clears the answer; the next one is on its way
+  await later(() => calls === 2);
+  h.elapse(15_000);                                                                 // the minute since the first answer is over
+  assert.equal(h.state.veiled, true, 'the pending request did not keep the minute from ending');
+  hold.resolve();
+  await second; await h.controller.settled();
+  assert.equal(h.state.pf.icm, null, 'the late answer is not put on screen');
+});
+
+test('a solve the service lost is dropped whichever request finds out: the result read, the node read and the stop; and a newer solve is not touched', async () => {
+  for (const route of ['node', 'result', 'stop']) {
+    let phase = 'done';
+    let gone = false;
+    const h = harness({ script: {
+      '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : gone && route === 'result' ? { ok: false, code: 'LAB_NOT_FOUND' } : { ok: true, pushfold: { phase, iterations: 25, maxIterations: 500, converged: phase === 'done', done: phase === 'done' }, result: RESULT }),
+      '/api/lab/pushfold-node': (path, options) => (gone && route === 'node' ? { ok: false, code: 'LAB_NOT_FOUND' } : { ok: true, grid: gridOf(options.body.key, [1, 0.9, 0.05]) }),
+      '/api/lab/pushfold-stop': { ok: false, code: 'LAB_NOT_FOUND' },
+    } });
+    await h.controller.setMode('pushfold');
+    if (route === 'stop') phase = 'running';
+    await h.controller.pfStart(form);
+    await h.tick();
+    if (route === 'node') { gone = true; await h.controller.pfPick('1:1'); }
+    if (route === 'result') { gone = true; await h.controller.setMode('icm'); await h.controller.setMode('pushfold'); }
+    if (route === 'stop') await h.controller.pfStop();
+    await h.controller.settled();
+    assert.equal(h.state.pf.solve, null, route);
+    assert.equal(h.state.pf.result, null, route);
+    assert.equal(h.state.pf.solveError, 'LAB_NOT_FOUND', route);
+    await h.controller.pfStart(form);
+    await h.controller.settled();
+    assert.equal(h.posts('/api/lab/pushfold-solve').at(-1).body.replace, undefined, `${route}: the lost solve is not named as the replacement`);
+  }
+});
+
+test('a stop queued behind a look that found a measurement run sends nothing', async () => {
+  const hold = deferred();
+  const h = harness({ script: solveScript({
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : hold.promise.then(() => ({ ok: false, code: 'GRID_LOCKED' }))),
+    '/api/lab/pushfold-stop': { ok: true, pushfold: RUNNING.pushfold },
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();
+  await later(() => h.requests.some((r) => r.path.startsWith('/api/lab/pushfold-solve?')));
+  const stop = h.controller.pfStop();
+  hold.resolve();
+  await poll; await stop; await h.controller.settled();
+  assert.equal(h.state.locked, true);
+  assert.equal(h.posts('/api/lab/pushfold-stop').length, 0);
+});
+
+test('a refusal that names the two-seat table marks that table, and the three-seat one stays', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' } } });
+  h.state.presets = { pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] } } };
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart({ ...form, seats: 4, stacksBb: [10, 10, 10, 10] });
+  await h.controller.settled();
+  assert.deepEqual(h.state.presets.pushFold.tables, { pair: 'mismatch', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] });
+});
