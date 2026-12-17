@@ -1,11 +1,13 @@
-// The chip-EV push/fold solver of #413 PR-B1: discounted CFR over a showdown source, 2 or 3 seats.
+// The push/fold solver of #413 (PR-B1, ICM utility and short stacks in PR-B2a): discounted CFR over a showdown
+// source, 2 or 3 seats, in chips or in the chip-equivalent ICM utility.
 //
 // A decision node is (seat, who before it is in); each seat decides at most once on a path, so a seat's best
 // response is the sum over its nodes and own classes of the best action there. Every node of every seat is
 // updated from the same strategy at each iteration (simultaneous), with the DCFR discounts alpha 1.5, beta 0,
 // gamma 2 written out below; no randomness, no clock, no pow/log/exp, and one fixed order of summation, so
 // the same input gives the same bytes however the iterations are cut up.
-import { PushFoldError, buildGame, settle, validateSpec } from './pf-game.js';
+import { PushFoldError, buildGame, validateSpec } from './pf-game.js';
+import { payoffOf, usesIcm } from './pf-utility.js';
 
 const CHECK_EVERY = 25;
 const refuse = (message) => new PushFoldError('PF_SPEC_INVALID', message);
@@ -27,6 +29,7 @@ function checkSource(spec, source) {
 /** Everything that depends only on the spec and the source: end-state payoffs per cell, weights, node tables. */
 function prepare(rawSpec, source) {
   const spec = validateSpec(rawSpec);
+  if (spec.players > 3) throw new PushFoldError('PF_UNSUPPORTED', 'the solver handles 2 and 3 seats; more seats are a later change');
   checkSource(spec, source);
   const game = buildGame(spec);
   const n = game.players;
@@ -36,6 +39,7 @@ function prepare(rawSpec, source) {
   const T = terminals.length;
   const O = source.rankVectors.length;
   const nodeAt = new Map(nodes.map((node) => [`${node.seat}:${node.prefix}`, node.index]));
+  const icm = usesIcm(spec.utility);
 
   // Per end state and seat: the node the seat decided at (or -1) and the bit it chose.
   const nodeOf = new Int32Array(T * n).fill(-1);
@@ -47,19 +51,24 @@ function prepare(rawSpec, source) {
   terminals.forEach((terminal, ti) => {
     for (let seat = 0; seat < n; seat += 1) {
       const prefix = terminal.bits & ((1 << seat) - 1);
-      const index = nodeAt.get(`${seat}:${prefix}`);
+      const index = (terminal.decided >> seat) & 1 ? nodeAt.get(`${seat}:${prefix}`) : undefined;
       nodeOf[ti * n + seat] = index === undefined ? -1 : index;
       bitOf[ti * n + seat] = (terminal.bits >> seat) & 1;
     }
-    if (terminal.ins.length < 2) {
-      const nets = settle(game, terminal.bits, new Array(n).fill(0));
+    // Who is in the hand is read from the end state, not from who decided: a seat that already covers the bet,
+    // or a forced all-in, is in without a decision, so a shove can still meet a showdown.
+    const inSeats = [...Array(n).keys()].filter((s) => (terminal.inMask >> s) & 1);
+    if (inSeats.length < 2) {
+      const nets = payoffOf(game, spec.utility, terminal.bits, new Array(n).fill(0));
       for (let seat = 0; seat < n; seat += 1) constPay[ti * n + seat] = nets[seat];
       return;
     }
-    const byOutcome = source.rankVectors.map((ranks) => settle(game, terminal.bits, ranks));
-    const stored = terminal.ins.slice(0, -1);
-    const last = terminal.ins[terminal.ins.length - 1];
-    const folded = [...Array(n).keys()].filter((s) => !terminal.ins.includes(s));
+    const byOutcome = source.rankVectors.map((ranks) => payoffOf(game, spec.utility, terminal.bits, ranks));
+    // Chips: a folded seat's payoff is the same for every outcome, so it is a constant. ICM: what a seat that folds
+    // is worth depends on who wins, so every seat but the last one in is stored and that one is the rest.
+    const last = inSeats[inSeats.length - 1];
+    const stored = icm ? [...Array(n).keys()].filter((s) => s !== last) : inSeats.slice(0, -1);
+    const folded = icm ? [] : [...Array(n).keys()].filter((s) => !inSeats.includes(s));
     const foldedSum = folded.reduce((sum, s) => sum + byOutcome[0][s], 0);
     folded.forEach((s) => { constPay[ti * n + s] = byOutcome[0][s]; });
     showdown.push({
@@ -173,7 +182,8 @@ function prepare(rawSpec, source) {
   const chain = nodes.map((node) => {
     const links = [];
     for (let j = 0; j < node.seat; j += 1) {
-      links.push([nodeAt.get(`${j}:${node.prefix & ((1 << j) - 1)}`), (node.prefix >> j) & 1]);
+      const earlier = nodeAt.get(`${j}:${node.prefix & ((1 << j) - 1)}`);
+      if (earlier !== undefined) links.push([earlier, (node.prefix >> j) & 1]); // a seat with no decision here is not a factor
     }
     return links;
   });
@@ -204,11 +214,14 @@ function prepare(rawSpec, source) {
   };
 }
 
+const utilityCopy = (utility) => (utility.kind === 'icm' ? { kind: 'icm', prizes: [...utility.prizes] } : { kind: 'chip' });
+
 function profileFrom(model, sigma, extra) {
   const { game, nodes, C } = model;
   const reach = model.reachOf(sigma);
   return {
     ...extra,
+    ...(model.spec.utility === undefined ? {} : { utility: utilityCopy(model.spec.utility) }),
     cardModel: model.source.cardModel,
     tableStdErrBound: model.source.stdErrBound,
     nodes: nodes.map((node, k) => ({
@@ -254,6 +267,11 @@ export function createSolver(rawSpec, source) {
   let converged = false;
   let finalGains = null;
   let finalResult = null;
+  if (m === 0) { // nobody has a decision: the hand is settled by rank alone and there is nothing to solve
+    done = true;
+    converged = true;
+    finalGains = new Array(model.n).fill(0);
+  }
 
   const refreshAverage = () => {
     for (let i = 0; i < size; i += 1) {
@@ -295,6 +313,7 @@ export function createSolver(rawSpec, source) {
   // A result is a snapshot the caller owns: every call returns fresh arrays, never the solver's cached ones.
   const copyOf = (out) => ({
     ...out,
+    ...(out.utility === undefined ? {} : { utility: utilityCopy(out.utility) }),
     gains: out.gains.slice(),
     nodes: out.nodes.map((node) => ({ ...node, act: node.act.slice(), reach: node.reach.slice() })),
   });

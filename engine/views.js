@@ -5,6 +5,7 @@ import { addDeadMoney, buildPots } from './sidepots.js';
 import { SAFE_ACTION_KEYS, rulesOfRecord } from '../shared/hand-replay.js';
 import {dealSelectionFields} from '../shared/deal-selection.js';
 import { HOST_ID, isHumanSeat, seatLabel } from '../shared/seat-roles.js';
+import { shownStackOf } from '../shared/final-stacks.js';
 
 export { SAFE_ACTION_KEYS };
 
@@ -53,7 +54,8 @@ function publicSeat(state, hand, seat) {
   return {
     playerId: seat.playerId,
     name: seat.name,
-    stack: seat.stack,
+    // A game ended inside a hand shows the stacks that hand began with (issue 426).
+    stack: shownStackOf(state, seat),
     out: Boolean(seat.out),
     bet: hand?.bets?.[seat.playerId] ?? 0,
     folded: Boolean(hand?.folded?.includes(seat.playerId)),

@@ -31,7 +31,10 @@
 .app-header .ui-btn { min-height: 40px; }
 .member-controls { display: flex; align-items: center; gap: var(--sp-2); }
 .member-role { color: var(--c-text-2); font-size: var(--fs-13); font-weight: 600; white-space: nowrap; }
-.help-menu { position: relative; }
+/* margin-left: auto keeps the menu at the right when a crowded header wraps it onto a row of its
+   own (#429): its list hangs from the button's right edge, so a button wrapped to the left would
+   put the list off the screen. Where the spacer shares the row, it takes the free space first. */
+.help-menu { position: relative; margin-left: auto; }
 .help-menu__list {
   position: absolute;
   top: calc(100% + 4px);
@@ -128,7 +131,7 @@ body.has-game #final { flex: none; max-height: 45vh; overflow: auto; margin: 0; 
 }
 /* A phone held sideways: the table's HUD sits over the table column, left of the
    dock rail; the pause note keeps to that column's left half. */
-@media (orientation: landscape) and (max-height: 500px) and (max-width: 1023px) {
+@media (orientation: landscape) and (max-height: 500px) and (min-width: 440px) and (max-width: 1023px) {
   .pause-banner { top: var(--sp-1); left: var(--sp-2); max-width: calc((100% - clamp(212px, 30vw, 268px)) / 2 - var(--sp-2)); transform: none; white-space: normal; text-align: center; }
 }
 @media (max-width: 420px) {

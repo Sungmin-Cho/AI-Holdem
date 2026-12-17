@@ -2,6 +2,7 @@
 // pays, and the prize money the players still in play can expect (ICM, shared/icm.js). Shares
 // are parts of PAYOUT_SCALE of the prize pool. Public stacks and the public payout structure
 // only: no card is read. Server side: the browser gets the numbers, not this module.
+import { endedInsideAHand, finalStackOf } from './final-stacks.js';
 import { icmEquities } from './icm.js';
 import { normalizePayouts, PAYOUT_SCALE, payoutsOf, placeBusts, prizeForPlace, remainingPrizes } from './payouts.js';
 
@@ -89,7 +90,11 @@ export function placementsOf(state) {
 function chipsOf(state) {
   if (state.hand) return { basis: 'hand-start', stackOf: (seat) => state.hand.startStacks[seat.playerId] };
   if (state.result !== 'abort') return { basis: 'settled', stackOf: (seat) => seat.stack };
-  if (state.lastHand) return { basis: 'last-hand', stackOf: (seat) => state.lastHand.endStacks[seat.playerId] };
+  if (state.lastHand) {
+    // Read as it was stored unless the game was ended inside a hand.
+    const inside = endedInsideAHand(state);
+    return { basis: 'last-hand', stackOf: (seat) => (inside ? finalStackOf(state, seat) : state.lastHand.endStacks[seat.playerId]) };
+  }
   return { basis: null };
 }
 
