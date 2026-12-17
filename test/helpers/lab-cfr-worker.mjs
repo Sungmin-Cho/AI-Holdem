@@ -1,18 +1,10 @@
-// The solver lab's worker thread: it owns one solve (tree, kernel, solution)
-// and answers the lab service's questions about it. It reads no file and opens
-// no socket. Importing this module does nothing outside a worker.
-//
-// The solver kernel (training/solver/kernel*.js) iterates, in this thread, and
-// writes into the arrays of a cfr.js solver over the same tree. That solver
-// never iterates: its query methods read what the kernel has written.
-import { parentPort } from 'node:worker_threads';
+// The solver lab's worker as it was before its solves moved to a child process and to the kernel's worker threads: the
+// same state machine, iterating cfr.js itself, in the caller's thread. Every answer of the lab is compared with it.
 import { randomInt } from 'node:crypto';
-import { prepareSpot } from '../training/solver/spot.js';
-import { createSolver } from '../training/solver/cfr.js';
-import { createLocalSolver } from '../training/solver/kernel-split.js';
-import { bindStorage, prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { CONVERGED_SHARE, createSolution } from '../training/solver/solution.js';
-import { xorshift32 } from '../shared/poker-eval.js';
+import { prepareSpot } from '../../training/solver/spot.js';
+import { createSolver } from '../../training/solver/cfr.js';
+import { CONVERGED_SHARE, createSolution } from '../../training/solver/solution.js';
+import { xorshift32 } from '../../shared/poker-eval.js';
 
 const MEASURE_EVERY = 20;
 const PROGRESS_MS = 400;
@@ -24,27 +16,10 @@ function coded(code, message) {
   return error;
 }
 
-/**
- * Everything one solve is made of. prepareSpot alone decides which spots are taken: a kernel that refuses one of them,
- * or a tree it cannot write into, is a defect (SOLVER_INTERNAL), found before anything is solved.
- *   kernel   the solver that iterates, and the only writer of the tree's arrays
- *   view     cfr.js's query methods over the same arrays, without its iterate()
- *   solution the answers (solution.js), read through the view
- * `solverOver` makes the cfr.js solver (tests hand out a tampered tree here).
- */
-export function createLabSolve(spec, { solverOver = createSolver } = {}) {
+export function cfrSolve(spec) {
   const { tree, hands, board, bytes } = prepareSpot(spec);
-  const { size, averageStrategy, valuesAt, compatibleExact, exploitability } = solverOver({ tree, board, hands });
-  const view = { size, averageStrategy, valuesAt, compatibleExact, exploitability };
-  let kernel;
-  try {
-    const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
-    // From here the nodes' arrays cannot be replaced: what the view reads is what the kernel writes.
-    kernel = createLocalSolver({ spot: kernelSpot, binding: bindStorage(kernelSpot, tree) }).solver;
-  } catch {
-    throw coded('SOLVER_INTERNAL', 'the kernel does not take the spot');
-  }
-  return { tree, bytes, view, kernel, solution: createSolution({ spec, tree, solver: view, hands }) };
+  const solver = createSolver({ tree, board, hands });
+  return { tree, bytes, view: solver, kernel: solver, solution: createSolution({ spec, tree, solver, hands }) };
 }
 
 /**
@@ -52,9 +27,9 @@ export function createLabSolve(spec, { solverOver = createSolver } = {}) {
  * injected so it can be driven without a thread.
  *   post(message)   sends an event or a reply to the service
  *   pause()         resolves once queued messages have been handled
- *   makeSolve(spec) makes the solve, as createLabSolve does
+ *   makeSolve(spec) makes the solve, as cfrSolve does
  */
-export function createLabWorker({ post, now = Date.now, pause = () => new Promise((resolve) => setImmediate(resolve)), makeSolve = createLabSolve }) {
+export function createCfrWorker({ post, now = Date.now, pause = () => new Promise((resolve) => setImmediate(resolve)), makeSolve = cfrSolve }) {
   let job = null;
 
   // `revision` names the strategy an answer was computed from: the iteration count, which only moves while running.
@@ -182,9 +157,4 @@ export function createLabWorker({ post, now = Date.now, pause = () => new Promis
       }
     },
   };
-}
-
-if (parentPort) {
-  const worker = createLabWorker({ post: (message) => parentPort.postMessage(message) });
-  parentPort.on('message', (message) => worker.handle(message));
 }

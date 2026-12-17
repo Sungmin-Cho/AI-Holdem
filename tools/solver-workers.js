@@ -3,6 +3,8 @@
 //   const solver = await createWorkerSolver({ kernelSpot, threads, maxBytes, utility, signal });
 //   await solver.iterate();          // one DCFR iteration, committed only once both traversals are done
 //   await solver.exploitability();   // chip EV: a number (cfr.js's); a general utility: { gains: [g0, g1] }
+//   const copy = await solver.copyStorage();  // a copy of the storage in canonical order; the solve can go on
+//   solver.setActive(1);             // how many workers compute at once, from the next traversal on
 //   const pages = await solver.exportFinal(); // the storage in canonical order, after every worker has ended
 //   const { confirmed } = await solver.close(); // idempotent; retries a termination that was not confirmed
 //
@@ -100,11 +102,14 @@ function checkPages(holders) {
 
 // The longest delay a Node timer keeps: a longer one (or Infinity) fires after 1 ms, with a warning.
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** Whether `count` workers may compute at once: a whole number, 1 or more (more than there are means all of them). */
+const activeOk = (count) => count === Infinity || (Number.isSafeInteger(count) && count >= 1);
 const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
 
 /**
  * A solver for a kernel spot (training/solver/kernel-tree.js prepareKernelSpot). Options:
  *   threads       0 (this thread), 1 (one whole worker) or more (shard workers, at most one per card)
+ *   active        how many of the shard workers compute at once (all of them when omitted); see setActive
  *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more
  *   utility       a general utility table (kernel-utility.js generalUtility); chip EV when omitted
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
@@ -116,9 +121,10 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
-export async function createWorkerSolver({ kernelSpot, threads = 0, maxBytes = Infinity, utility = null, signal = null,
+export async function createWorkerSolver({ kernelSpot, threads = 0, active = Infinity, maxBytes = Infinity, utility = null, signal = null,
   roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null } = {}) {
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
+  if (!activeOk(active)) throw coded('SOLVER_SPEC_INVALID', 'active');
   if (!timerOk(roundTripMs) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
   if (signal !== null && abortedNow(signal) === null) throw coded('SOLVER_SPEC_INVALID', 'signal');
   let spot;
@@ -134,8 +140,17 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, maxBytes = I
   if (!(estimate.total <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
   if (abortedNow(signal)) throw coded('SOLVER_CLOSED', 'cancelled before the start');
   if (threads === 0) return localSolver({ spot, internal, lanes, estimate, signal });
-  return workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker });
+  return workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker, active });
 }
+
+// A promise, and what resolves it.
+function notice() {
+  let tell;
+  const told = new Promise((resolve) => { tell = resolve; });
+  return { told, tell };
+}
+
+const copyOf = (pages) => ({ regrets: pages.regrets.map((page) => page.slice()), sums: pages.sums.map((page) => page.slice()) });
 
 // threads: 0. An operation runs to its end in the call: the kernel is synchronous and reads nothing of its caller's on
 // the way. Whatever still gets in between and asks for another one is refused with SOLVER_BUSY, and once it has ended the
@@ -144,6 +159,7 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
   let local;
   let state = 'ready';
   let failure = null;
+  const { told: broken, tell } = notice();
   const refusal = () => coded(failure.code, failure.message);
   let forget = () => {};
   // The first reason stays.
@@ -152,6 +168,7 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
     failure = reason;
     state = reason.code === 'SOLVER_CLOSED' ? 'closed' : 'broken';
     local.solver.breakWith(reason);
+    if (state === 'broken') tell();
     forget();
   };
   // The signal's own state decides whether the solve was cancelled. The solver below asks (its `check`) before an
@@ -174,12 +191,12 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
       return Promise.reject(refusal());
     }
   };
-  const copy = (pages) => ({ regrets: pages.regrets.map((page) => page.slice()), sums: pages.sums.map((page) => page.slice()) });
   return {
     get state() { return state; },
     get iteration() { return local.solver.iteration; },
     bytes: estimate.total,
     threads: 0,
+    broken,
     role: 'local',
     diagnostics: { lanes: [lanesOf(local.parts.upper, 'upper'), lanesOf(local.parts.shard, 'shard')] },
     iterate: () => operate(() => local.solver.iterate()),
@@ -188,7 +205,10 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
      * A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. Refused
      * by pages() as an operation would be: end() breaks the solve below with the same failure.
      */
-    peekStorage: () => copy(local.pages()),
+    peekStorage: () => copyOf(local.pages()),
+    copyStorage: () => operate(() => copyOf(local.pages())),
+    /** Nothing to choose here: this thread is the only one. */
+    setActive(count) { if (!activeOk(count)) throw coded('SOLVER_SPEC_INVALID', 'active'); },
     exportFinal() {
       return operate(() => {
         const pages = local.pages();
@@ -203,13 +223,14 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
   };
 }
 
-async function workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker }) {
+async function workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker, active }) {
   const shards = plan.split;
   const size = [spot.hands[0].c1.length, spot.hands[1].c1.length];
   const records = [];
   const owned = new Set();
   let state = 'starting';
   let failure = null;
+  const { told: broken, tell } = notice();
   let closing = false;
   let terminating = null;
   let forget = () => {};
@@ -267,6 +288,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
         clearTimeout(pending.timer);
         pending.reject(error);
       }
+      if (state === 'broken') tell();
     }
     const ending = endAll();
     forget();
@@ -368,7 +390,10 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       const transport = {
         sync: false,
         async eval({ previous, pl, mode, reach }) {
-          const outs = await Promise.all(records.map((record, h) => {
+          // At most `active` workers have a request at a time, as the number stands now: the rest wait for theirs, in
+          // order. What comes back is summed in the order of the plan, whenever it came.
+          const outs = new Array(records.length);
+          const evaluate = (record, h) => {
             const spare = spares[h][pl];
             const body = spare ? { previous, pl, mode, reach, spare } : { previous, pl, mode, reach };
             return request(record, 'eval', 'outs', body, spare ? [spare.buffer] : []).then(({ answer }) => {
@@ -379,11 +404,14 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
               }
               // Before anything is summed or updated: a finite value can still be out of any traversal's range.
               for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(buffer[i]) <= limit[pl])) throw coded('SOLVER_WORKER_FAILED', 'a child value is out of range');
-              return { buffer };
+              spares[h][pl] = buffer;
+              outs[h] = buffer;
             });
-          }));
-          outs.forEach(({ buffer }, h) => { spares[h][pl] = buffer; });
-          return outs.map(({ buffer }) => buffer);
+          };
+          let next = 0;
+          const inTurn = async () => { while (next < records.length) { const h = next; next += 1; await evaluate(records[h], h); } };
+          await Promise.all(Array.from({ length: Math.min(active, records.length) }, inTurn));
+          return outs;
         },
       };
       split = createSplitSolver({ spot, plan, upper, transport, utility: internal });
@@ -439,6 +467,15 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   }
 
   const [whole] = records;
+  // The storage in canonical order, as the workers answer `type`: 'copy' (they keep theirs) or 'export' (they give it
+  // up). Checked before it is used; `mine` is the coordinator's own part of it.
+  async function gather(type, mine) {
+    if (!shards) return checkPages([{ pages: (await request(whole, type, 'pages')).answer, cells: canonicalPageCells(plan) }])[0];
+    const held = await Promise.all(records.map((record) => request(record, type, 'pages')));
+    const [own, ...holderPages] = checkPages([{ pages: mine(upper.pages()), cells: [plan.pageCells.upper] },
+      ...held.map(({ answer }, h) => ({ pages: answer, cells: plan.entries[h].map((entry) => plan.pageCells.slot[entry.slot]) }))]);
+    return canonicalPages(plan, own, holderPages);
+  }
   return {
     get state() { return state; },
     // The coordinator's own count, published only by a completed operation (a split solver counts too, but a close
@@ -446,6 +483,8 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     get iteration() { return iteration; },
     bytes: estimate.total,
     threads: records.length,
+    /** Resolves when the solver breaks, between two operations too (a worker that dies while nothing is asked of it). */
+    broken,
     role: shards ? 'shard' : 'whole',
     diagnostics: { lanes: lanesSeen },
     iterate() {
@@ -458,6 +497,18 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     exploitability() {
       return operate(() => (shards ? split.exploitability() : request(whole, 'exploitability', 'value').then(valueOf)), (value) => value);
     },
+    /** A copy of the storage in canonical order. The workers keep theirs and the solve can go on. */
+    copyStorage() {
+      return operate(() => gather('copy', copyOf), (pages) => pages);
+    },
+    /**
+     * How many shard workers compute at once, from the next traversal on (one whole worker is always the only one). The
+     * storage stays where it is and the numbers do not depend on it.
+     */
+    setActive(count) {
+      if (!activeOk(count)) throw coded('SOLVER_SPEC_INVALID', 'active');
+      active = count;
+    },
     /**
      * The storage, in canonical order, once every worker has ended. A close() or an abort before that, or an end
      * that is not confirmed, drops it: the call is refused (SOLVER_CLOSED, SOLVER_TERMINATION_UNCONFIRMED).
@@ -468,14 +519,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       state = 'exporting';
       let pages;
       try {
-        if (shards) {
-          const held = await Promise.all(records.map((record) => request(record, 'export', 'pages')));
-          const [own, ...holderPages] = checkPages([{ pages: upper.pages(), cells: [plan.pageCells.upper] },
-            ...held.map(({ answer }, h) => ({ pages: answer, cells: plan.entries[h].map((entry) => plan.pageCells.slot[entry.slot]) }))]);
-          pages = canonicalPages(plan, own, holderPages);
-        } else {
-          [pages] = checkPages([{ pages: (await request(whole, 'export', 'pages')).answer, cells: canonicalPageCells(plan) }]);
-        }
+        pages = await gather('export', (own) => own);
       } catch (error) {
         void fail(asCoded(error));
         throw refusal();
@@ -485,6 +529,7 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       if (!confirmed) {
         failure = coded('SOLVER_TERMINATION_UNCONFIRMED', 'a worker was not seen to end');
         state = 'broken';
+        tell();
         forget();
         throw refusal();
       }

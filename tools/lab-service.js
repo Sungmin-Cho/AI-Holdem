@@ -1,5 +1,5 @@
 // The solver lab behind the study service: spots (made here and kept here),
-// one solve at a time in a worker thread, and the gate every answer that
+// one solve at a time in a child process, and the gate every answer that
 // carries chart-derived content passes on its way out.
 //
 // What leaves this module is a comparison inside an abstracted game with
@@ -10,7 +10,6 @@
 import path from 'node:path';
 import { randomBytes, randomInt } from 'node:crypto';
 import { types } from 'node:util';
-import { Worker } from 'node:worker_threads';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
@@ -18,6 +17,8 @@ import { replayDecisionRows, replaySpot } from '../training/solver/from-replay.j
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
+import { startLabSolver } from './lab-solver-process.js';
+import { gameRunning, solverMemory, solverThreads } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
 // The questions of one solve the lab takes an answer to: the most recent ones (a page asks one at a time).
@@ -65,15 +66,14 @@ export const LAB_LIMITS = Object.freeze({
   queued: 4,
   // How long a termination may take to answer before the worker counts as not confirmed gone.
   terminateMs: 5000,
+  // While a solve runs, whether a game has begun or ended is looked at this often.
+  gameEveryMs: 2000,
 });
 // Solver errors as the lab's client errors.
 const SOLVER_CODES = Object.freeze({
   SOLVER_SPEC_INVALID: 'LAB_SPEC_INVALID', SOLVER_LINE_INVALID: 'LAB_SPEC_INVALID', SOLVER_PATH_INVALID: 'LAB_SPEC_INVALID',
   SOLVER_RANGE_EMPTY: 'LAB_RANGE_EMPTY', SOLVER_TOO_LARGE: 'LAB_TOO_LARGE',
 });
-// The worker runs this one file with no flags of its own: whatever options the service's process was started with
-// (an inline script, a loader, an inspector) are not the worker's.
-const WORKER = new URL('./lab-solver-worker.js', import.meta.url);
 const RANKS = '23456789TJQKA';
 const SUITS = 'shdc';
 
@@ -157,13 +157,15 @@ function sameRange(a, b) {
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
- * `yieldTurn()` resolves once the listener has had its turn).
+ * `yieldTurn()` resolves once the listener has had its turn; `threads()`, `memory()` and `playing()` are what a solve may
+ * take of the machine, tools/solver-resources.js).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
-  createWorker = () => new Worker(WORKER, { execArgv: [] }), now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
+  createWorker = startLabSolver, threads = solverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
+  now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
@@ -289,6 +291,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
 
   // ---- the worker ------------------------------------------------------------------------------------------
+  // The worker's thread is a relay to a solver child (tools/lab-solver-process.js): the solve runs in the child, and the
+  // worker's port and exit carry what it says as main's solver thread did. The child does not outlive this process: one
+  // that could not be confirmed gone ends at the latest when the service does, and leaves nothing behind.
   // A worker is owned from the moment it is spawned until it is known to be gone: its termination succeeded or its
   // exit was seen. Replacing a solve, the idle timer, a failure and closing the lab all wait on the same promise, so
   // two workers never run at once. A termination that fails leaves the worker owned (and nothing new is spawned);
@@ -319,10 +324,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     }
     return entry.gone;
   }
-  // Every worker this lab still owns is asked to go; throws when one of them cannot be confirmed gone.
+  // Every worker this lab still owns is asked to go; throws when one of them cannot be confirmed gone (LAB_STUCK: what
+  // the page says tells the user that a restart of the study service ends it, as its process's end ends the child).
   async function clearWorkers(reason) {
     await Promise.all([...owned].map((entry) => retire(entry, reason)));
-    if (owned.size) throw coded('LAB_FAILED', 'a solver could not be stopped');
+    if (owned.size) throw coded('LAB_STUCK', 'a solver could not be stopped');
   }
   function ask(entry, type, body = {}) {
     if (entry.retired) return Promise.reject(coded('LAB_NOT_FOUND', 'the solve is gone'));
@@ -353,12 +359,29 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     }, limits.deadlineMs + limits.runGraceMs);
     entry.watchdog.unref?.();
   }
+  // A game of this store comes first: while one may be under way the solve computes on one thread, otherwise on all it
+  // has. Its storage stays where it is and its numbers are the same. The worker is told, not asked: no answer comes, and
+  // none of the places for questions is taken.
+  let workers = null;
+  function share(entry) {
+    entry.lookedAt = performance.now();
+    const active = playing() ? 1 : workers;
+    if (active === entry.active) return;
+    entry.active = active;
+    entry.notices += 1;
+    try { entry.worker.postMessage({ type: 'threads', active }); } catch { /* it is gone: its exit is on its way */ }
+  }
   function attach(entry) {
     entry.worker.on('message', (message) => {
       if (entry.retired || !message || typeof message !== 'object') return;
       if (message.event) {
         if (message.status) entry.status = message.status;
         if (message.event === 'done') { entry.state = 'done'; clearTimeout(entry.watchdog); }
+        // From progress only once the worker has heard every notice it was sent (it says how many with each progress
+        // event): progress read late, a notice still unread, tells nothing more. Beside a request to go on, below, one
+        // goes with each request that got a place. So what waits unread for a worker that reads nothing is bounded.
+        if (message.event === 'progress' && message.notices === entry.notices && performance.now() - entry.lookedAt >= limits.gameEveryMs) share(entry);
+        // The worker stays, as it did when it was a thread, until the next retire.
         if (message.event === 'failed') { entry.state = 'failed'; entry.failed = SOLVER_CODES[message.code] ?? 'LAB_FAILED'; clearTimeout(entry.watchdog); }
         return;
       }
@@ -580,6 +603,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           if (live.status?.running ? target > (live.status.target ?? 0) : target > done) {
             // From here no content of the old revision leaves; a request the worker never took changes nothing.
             live.moving = true;
+            // Told only with the request that follows it: one refused for want of a place (LAB_BUSY) tells nothing either,
+            // so what waits for the worker stays within its places (limits.pending) and one notice for each.
+            if (live.pending.size < limits.pending) share(live);
             try { await ask(live, 'more', { target, deadlineMs: limits.deadlineMs }); } catch (error) { live.moving = false; throw error; }
             live.state = 'running';
             live.moving = false;
@@ -592,12 +618,18 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
         await clearWorkers('replaced');
         open();
-        const fresh = { solveId: id(), spotId, worker: createWorker(), pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
-          exited: false, moving: false, entry, questions: new Map() };
+        // The id first, as in main: nothing that can still fail comes between making a solver and owning it.
+        const solveId = id();
+        let worker;
+        try { worker = createWorker(); } catch { throw coded('LAB_FAILED', 'the solver could not be started'); }
+        const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
+          exited: false, moving: false, entry, questions: new Map(), active: null, notices: 0, lookedAt: performance.now() };
         owned.add(fresh);
         attach(fresh);
         try {
-          await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs });
+          workers ??= threads();
+          fresh.active = playing() ? 1 : workers;
+          await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers, active: fresh.active, maxBytes: memory() });
         } catch (error) {
           await retire(fresh, 'failed to start');
           throw translate(error);
@@ -738,11 +770,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (idle) clearTimeout(idle);
         solve = null;
         spots.clear();
-        // Every worker this lab ever spawned and has not seen exit, one that is still starting included.
+        // Every worker this lab ever spawned and has not seen exit, one that is still starting included. None is added
+        // once the lab is closed, and each is waited for once: the study service's end waits for this.
         await Promise.all([...owned].map((entry) => retire(entry, 'closed')));
         await chain;
         // Rejects when a worker could not be confirmed gone: the caller is told, not reassured.
-        await clearWorkers('closed');
+        if (owned.size) throw coded('LAB_FAILED', 'a solver could not be stopped');
       })();
       closing = attempt;
       attempt.catch(() => { if (closing === attempt) closing = null; });
