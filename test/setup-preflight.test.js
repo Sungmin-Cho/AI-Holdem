@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { normalizeSetup, setupToArgs } from '../shared/game-setup.js';
 import { assertNewGameRules, createGameLoop, engineInitFlags, prepareGameSession } from '../tools/game-loop.js';
 import { JEV_CONFIG } from '../shared/opponent-runtime.js';
+import { inspectStudyService, stopStudyService } from '../tools/study-service.js';
 
 // Issue 428: every setting engine init reads is checked, with the setting's own name,
 // before a launcher locks, stops or archives anything, and a new setup's chip total is
@@ -19,6 +20,12 @@ const ENGINE_CLI = path.join(ROOT, 'engine/cli.js');
 const LONG = process.platform === 'win32' ? 300000 : 120000;
 const resolver = async () => ({ player: null, upper: null, notices: [] });
 const GUEST = [{ playerId: 'h1', participantId: 'pa', name: 'Ann' }];
+// A launched game leaves its store's study service running (the app's shutdown keeps it on
+// purpose): a test that owns the store stops it before the directory is removed.
+async function stopStudy(dir) {
+  const study = await inspectStudyService(dir);
+  if (study.status === 'running') await stopStudyService(dir, { expectedInstanceId: study.instanceId });
+}
 const verdict = (fn) => { try { fn(); } catch (error) { return `${error.code}${error.field !== undefined ? `:${error.field}` : ''}`; } return 'ok'; };
 const check = (args) => verdict(() => assertNewGameRules({ ai: 2, ...args }));
 const messageOf = (args) => { try { assertNewGameRules({ ai: 2, ...args }); } catch (error) { return error.message; } return null; };
@@ -102,7 +109,7 @@ test('P2: the launcher refuses before it locks or stops anything: a forced boots
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-boot-'));
   // A process standing for the running relay, and the lock that names it.
   const relay = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
-  t.after(() => { relay.kill('SIGTERM'); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { relay.kill('SIGTERM'); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); });
   const init = JSON.parse(execFileSync(process.execPath, [ENGINE_CLI, 'init', '--ai', '2', '--game-dir', dir], { encoding: 'utf8' }));
   fs.writeFileSync(path.join(dir, 'lock.json'), JSON.stringify({ serverPid: relay.pid, port: 8877, sessionToken: init.sessionToken, startedAt: new Date().toISOString() }));
   const before = snapshot(dir);
@@ -127,7 +134,7 @@ test('P2: the launcher refuses before it locks or stops anything: a forced boots
 test('P2b: a forced bootstrap checks the runtime the loop state names when none is given, before it stops anything', { timeout: LONG }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-boot-state-'));
   const relay = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
-  t.after(() => { relay.kill('SIGTERM'); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { relay.kill('SIGTERM'); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); });
   const init = JSON.parse(execFileSync(process.execPath, [ENGINE_CLI, 'init', '--ai', '2', '--game-dir', dir], { encoding: 'utf8' }));
   fs.writeFileSync(path.join(dir, 'lock.json'), JSON.stringify({ serverPid: relay.pid, port: 8877, sessionToken: init.sessionToken, startedAt: new Date().toISOString() }));
   fs.writeFileSync(path.join(dir, 'loop-state.json'), JSON.stringify({ opponentRuntime: 'unsupported' }));
@@ -162,6 +169,7 @@ test('P3b: what the store launcher checked is what it writes: a caller that chan
     assert.ok(JSON.stringify(players).includes('Ann'));
   } finally {
     await prepared.loop.requestStop().catch(() => {});
+    await stopStudy(store).catch(() => {});
   }
 });
 
@@ -182,7 +190,6 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3, earlier: earlie
   const { sealPreparation } = await import('../tools/session-preparation.js');
   const { resolveSessionReference } = await import('../tools/reference-source.js');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-app-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   let manager = createSessionManager({ storeDir: root, resolver });
   await manager.initialize();
   manager.close();
@@ -212,7 +219,14 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3, earlier: earlie
   };
   const gameBefore = snapshot(prepared.sessionDir);
   manager = createSessionManager({ storeDir: root, room: fake, resolver });
-  t.after(() => manager.close());
+  // Every manager is closed - its relay and loop stopped - before the directory they hold is removed.
+  const managers = [manager];
+  const track = (made) => { managers.push(made); return made; };
+  t.after(async () => {
+    for (const made of managers) await made.close().catch(() => {});
+    await stopStudy(root).catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  });
   await manager.initialize();
   assert.equal(manager.snapshot().state, 'paused');
   room.guests = [];
@@ -222,12 +236,12 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3, earlier: earlie
     return { requestId: randomUUID(), expectedInstanceId: snap.instanceId, expectedAppRevision: snap.appRevision,
       expectedGameId: snap.gameId, expectedSelectionVersion: snap.selectionVersion, kind, ...extra };
   };
-  return { manager, root, room, ask, sessionDir: prepared.sessionDir, gameBefore, gameId: reservation.gameId, fake };
+  return { manager, root, room, ask, sessionDir: prepared.sessionDir, gameBefore, gameId: reservation.gameId, fake, track };
 }
 
 test('P4b: a journaled replacement that carries its own JEV descriptor is checked with it before the current game is ended', { timeout: LONG }, async (t) => {
   const setup = normalizeSetup({ mode: 'cash-training', aiCount: 2, opponentRuntime: 'policy' });
-  const { manager, sessionDir, gameBefore, gameId, fake, root } = await parkedApp(t, { totalSeats: 3, earlier: { setup, jevConfig: { schemaVersion: 1 } } });
+  const { manager, sessionDir, gameBefore, gameId, fake, root, track } = await parkedApp(t, { totalSeats: 3, earlier: { setup, jevConfig: { schemaVersion: 1 } } });
   // The row is refused for its own descriptor: the game it would replace is still the current one, as it was.
   assert.equal(manager.snapshot().state, 'paused');
   assert.equal(manager.snapshot().gameId, gameId);
@@ -241,8 +255,7 @@ test('P4b: a journaled replacement that carries its own JEV descriptor is checke
     recovery: { kind: 'abort-unrecoverable', mode: 'abort', gameId: parked.gameId, selectionVersion: parked.selectionVersion, gameEpoch: parked.gameEpoch, reason: 'BAD_PLAYER_RECOVERY' } };
   fs.writeFileSync(path.join(root, '.app', 'commands', `${body.requestId}.json`), JSON.stringify(row));
   const { createSessionManager } = await import('../tools/session-manager.js');
-  const second = createSessionManager({ storeDir: root, room: fake, resolver });
-  t.after(() => second.close());
+  const second = track(createSessionManager({ storeDir: root, room: fake, resolver }));
   await second.initialize();
   assert.equal(second.receipt(body.requestId).status, 'failed');
   assert.equal(second.snapshot().gameId, gameId);
