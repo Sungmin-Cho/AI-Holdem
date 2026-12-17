@@ -8,6 +8,7 @@ import { startServer } from '../../server/server.js';
 import { resolveSessionReference } from '../../tools/reference-source.js';
 import { createHintControl } from '../../tools/hint-control.js';
 import { gameEpochOf } from '../../publish-contract.js';
+const PREPARE_RETRIES=3;
 // `serverOptions` reach every relay this fixture starts (#347 C: the hint initialization clock).
 export async function hintFixture(t,{hints='on',dealBias,serverOptions={}}={}) {
   const dir=createOwnedTempDir('holdem-hint');
@@ -32,10 +33,23 @@ export async function hintFixture(t,{hints='on',dealBias,serverOptions={}}={}) {
   const control=createHintControl({sessionDir:dir,runCli:async args=>cli(...args),ready:async()=>{
     const result=await request('health');return result.body.capabilities?.preActionHintsReady===true;
   },log:(event,fields)=>logged.push({event,...fields})});
+  const restart=async()=>{await relay.close();relay=await startServer({gameDir:dir,port:0,token,...serverOptions});};
   return {dir,cli,request,epoch,token,control,logged,
     prepare:()=>control.prepare(cli('step')),
     state:()=>JSON.parse(fs.readFileSync(path.join(dir,'state.json'))),
-    restart:async()=>{await relay.close();relay=await startServer({gameDir:dir,port:0,token,...serverOptions});},
+    restart,
+    // #465: the relay's hint reads are bounded to 1 s each (tools/hint-proof.js); on a loaded host its first
+    // initialization can miss that bound and the prepared hint is then `unavailable` — the product's contract, but
+    // not the premise of a test that needs a supported hint. This prepares again on a fresh relay, a bounded number of
+    // times, and returns the last answer (so a hint that never supports still fails the test's own assertion).
+    prepareSupported:async()=>{
+      let prepared=await control.prepare(cli('step'));
+      for(let retry=0;retry<PREPARE_RETRIES&&prepared.hint?.status!=='supported';retry+=1){
+        await restart();
+        prepared=await control.prepare(cli('step'));
+      }
+      return prepared;
+    },
     url:()=>`http://127.0.0.1:${relay.port}`,
   };
 }

@@ -1305,7 +1305,7 @@ async function runUntilUserBoundary(loop, gameDir) {
   await stopRun(loop, running);
 }
 
-test('#195 S4: resolver receives lockRoot for store and legacy game dirs', { timeout: 10_000 }, async (t) => {
+test('#195 S4: resolver receives lockRoot for store and legacy game dirs', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const lockDir = tmpGame();
   const seen = [];
@@ -1427,7 +1427,7 @@ test('bootstrap owns lock before init, writes initial state before resolver, the
   assert.equal(adapter.disposed, 1);
 });
 
-test('bootstrap auto-select ignores a symlink practice-focus and records a notice', { timeout: 10_000 }, async (t) => {
+test('bootstrap auto-select ignores a symlink practice-focus and records a notice', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'symlink fixtures require POSIX privilege semantics')) return;
   const gameDir = tmpGame();
   const storeDir = tmpGame();
@@ -1551,7 +1551,7 @@ test('bootstrap reports one aggregate notice and log event when terminal sweep c
   assert.equal(authority.items[good.evaluationId].consumers.profiled, true);
 });
 
-test('bootstrap auto-select rejects an oversized practice-focus', { timeout: 10_000 }, async (t) => {
+test('bootstrap auto-select rejects an oversized practice-focus', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const storeDir = tmpGame();
   const training = path.join(storeDir, '.training');
@@ -1574,7 +1574,7 @@ test('bootstrap auto-select rejects an oversized practice-focus', { timeout: 10_
   assert.equal(fs.existsSync(path.join(gameDir, '.practice-focus.json')), false);
 });
 
-test('bootstrap auto-select rejects a practice-focus schema mismatch', { timeout: 10_000 }, async (t) => {
+test('bootstrap auto-select rejects a practice-focus schema mismatch', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const storeDir = tmpGame();
   const training = path.join(storeDir, '.training');
@@ -1596,7 +1596,7 @@ test('bootstrap auto-select rejects a practice-focus schema mismatch', { timeout
   assert.equal(fs.existsSync(path.join(gameDir, '.practice-focus.json')), false);
 });
 
-test('requestStop holds the loop lock until an in-flight resolver settles and disposes every registered adapter', { timeout: 10_000 }, async () => {
+test('requestStop holds the loop lock until an in-flight resolver settles and disposes every registered adapter', { timeout: 10_000 * WIN32_SCALE }, async () => {
   const gameDir = tmpGame();
   let resolverEntered;
   const entered = new Promise((resolve) => { resolverEntered = resolve; });
@@ -1670,7 +1670,7 @@ test('bootstrap records NO_PLAYER_RUNTIME, removes the canary, and releases owne
   await loop.requestStop();
 });
 
-test('warmup failure waits for every sibling to settle before adapter cleanup and bootstrap rejection', { timeout: 10_000 }, async (t) => {
+test('warmup failure waits for every sibling to settle before adapter cleanup and bootstrap rejection', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const completed = [];
   let inFlight = 0;
@@ -1794,7 +1794,7 @@ test('two bootstrap processes racing on one game directory produce exactly one o
   );
 });
 
-test('a positively dead loop lock is reclaimed before bootstrap without force', { timeout: 10_000 }, async (t) => {
+test('a positively dead loop lock is reclaimed before bootstrap without force', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const deadOwner = await startOwnedLoopHolder(gameDir);
   const recorded = fs.readFileSync(path.join(gameDir, 'loop.lock.d', 'pid'), 'utf8');
@@ -1967,7 +1967,7 @@ test('Q2a resume clears any repaired halt by training-migration source, not a co
   assert.equal(resumed.halt, undefined);
 });
 
-test('resume from bootstrap never calls init, preserves engine files, and completes server plus warmup', { timeout: 10_000 }, async (t) => {
+test('resume from bootstrap never calls init, preserves engine files, and completes server plus warmup', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   const originalState = fs.readFileSync(path.join(gameDir, 'state.json'));
@@ -2024,7 +2024,7 @@ test('playing resume reuses every valid matching player session without warmup',
   assert.equal(readJson(path.join(gameDir, 'loop-state.json')).startedAt, state.startedAt);
 });
 
-test('playing resume recreates only missing, corrupt, runtime-mismatched, or argv-unsafe session entries', { timeout: 10_000 }, async (t) => {
+test('playing resume recreates only missing, corrupt, runtime-mismatched, or argv-unsafe session entries', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   const state = writeLoopStateFixture(gameDir, init.sessionToken);
@@ -2280,7 +2280,7 @@ test('repair_failed halt clears only after resume-check reports a successful rep
   )), true);
 });
 
-test('resume adopts a healthy external server and requestStop identity-confirms its death', { timeout: 10_000 }, async (t) => {
+test('resume adopts a healthy external server and requestStop identity-confirms its death', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'adopted-server listener proof is POSIX lsof')) return;
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
@@ -2409,7 +2409,7 @@ test('#319 resume adopts a recorded relay whose start time reads again within th
   await waitUntilDead(external.child.pid);
 });
 
-test('requestStop fails closed without signalling an adopted server when identity revalidation is unavailable', { timeout: 10_000 }, async (t) => {
+test('requestStop fails closed without signalling an adopted server when identity revalidation is unavailable', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   fs.writeFileSync(path.join(gameDir, 'loop-state.json'), JSON.stringify({
@@ -2446,7 +2446,7 @@ test('requestStop fails closed without signalling an adopted server when identit
   assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false);
 });
 
-test('forged lock cannot bind an unrelated live pid to another healthy authenticated server', { timeout: 10_000 }, async (t) => {
+test('forged lock cannot bind an unrelated live pid to another healthy authenticated server', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   fs.writeFileSync(path.join(gameDir, 'loop-state.json'), JSON.stringify({
@@ -2576,7 +2576,7 @@ test('#265 an unproven start-time mismatch (Linux lstart) still fails closed on 
   assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
 });
 
-test('listener ownership without token-authenticated snapshot is never adopted', { timeout: 10_000 }, async (t) => {
+test('listener ownership without token-authenticated snapshot is never adopted', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   fs.writeFileSync(path.join(gameDir, 'loop-state.json'), JSON.stringify({
@@ -2598,7 +2598,7 @@ test('listener ownership without token-authenticated snapshot is never adopted',
   assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false);
 });
 
-test('snapshot endpoint that accepts a fresh wrong token is not treated as authenticated', { timeout: 10_000 }, async (t) => {
+test('snapshot endpoint that accepts a fresh wrong token is not treated as authenticated', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   fs.writeFileSync(path.join(gameDir, 'loop-state.json'), JSON.stringify({
@@ -2620,7 +2620,7 @@ test('snapshot endpoint that accepts a fresh wrong token is not treated as authe
   assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false);
 });
 
-test('missing or timed-out listener verifier fails closed without adopting or signalling', { timeout: 10_000 }, async (t) => {
+test('missing or timed-out listener verifier fails closed without adopting or signalling', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'listener verifier fixture injects POSIX lsof')) return;
   for (const mode of ['missing', 'timeout']) {
     await t.test(mode, async (st) => {
@@ -2744,7 +2744,7 @@ test('bootstrap validates present invalid lock.json before init, archive, spawn,
   }
 });
 
-test('adopted server startTime mismatch after capture is never signalled', { timeout: 10_000 }, async (t) => {
+test('adopted server startTime mismatch after capture is never signalled', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
   fs.writeFileSync(path.join(gameDir, 'loop-state.json'), JSON.stringify({
@@ -2801,7 +2801,7 @@ test('direct server child startTime mismatch is rechecked before the first stop 
   assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false);
 });
 
-test('TERM-resistant adopted server is KILLed and death-confirmed', { timeout: 10_000 }, async (t) => {
+test('TERM-resistant adopted server is KILLed and death-confirmed', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'SIGTERM is TerminateProcess on win32; ignoreTerm cannot survive it')) return;
   const gameDir = tmpGame();
   const init = await initGame(gameDir);
@@ -2861,7 +2861,7 @@ test('resume derives a missing loop state from engine state, but an entirely abs
   assert.equal(adapter.calls.length, 2);
 });
 
-test('idle playing resume starts the next hand without an unnecessary view-only publish', { timeout: 10_000 }, async (t) => {
+test('idle playing resume starts the next hand without an unnecessary view-only publish', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = JSON.parse((await execFileAsync(process.execPath, [
     CLI, 'init', '--ai', '1', '--game-dir', gameDir,
@@ -3264,7 +3264,7 @@ test('new default LLM hard budget reaches the runtime first', { timeout: 10000 }
   assert.ok(adapter.decideCalls[1].timeoutMs<=300000);
 });
 
-test('zero-delay AI metrics include every timing field and keep non-model overhead under one second', { timeout: 10_000 }, async (t) => {
+test('zero-delay AI metrics include every timing field and keep non-model overhead under one second', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'non-model overhead 1s bound is POSIX; win32 proofs exceed it')) return;
   const adapter = makeAdapter();
   const { gameDir, loop } = await setupAiFirst(t, { adapter });
@@ -3333,7 +3333,7 @@ test('archivePending runs resume-check once and repair_failed halts before a new
   );
 });
 
-test('VERSION_MISMATCH discards the stale model decision, resynchronizes with an argumentless step, and continues', { timeout: 10_000 }, async (t) => {
+test('VERSION_MISMATCH discards the stale model decision, resynchronizes with an argumentless step, and continues', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   let gameDir = null;
   const adapter = makeAdapter({
     onDecide: async ({ playerId, message }, attempt) => {
@@ -3777,7 +3777,7 @@ test('user timeouts repeat wait-only indefinitely and never force-default before
   assert.equal(readLoopLog(gameDir).some((entry) => entry.event === 'user-force-default'), false);
 });
 
-test('wait-only child supervision exceeds waitMs plus network margin (the default 60s wait is not capped at 30s)', { timeout: 10_000 }, async (t) => {
+test('wait-only child supervision exceeds waitMs plus network margin (the default 60s wait is not capped at 30s)', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'wait-only timeout vs child rejection races under Windows ACL/child cost')) return;
   const { gameDir, loop } = await setupUserFirst(t, {
     loopOpts: { waitMs: 2_000, childTimeoutMs: 1_000, waitNetworkMarginMs: 500 },
@@ -3889,7 +3889,7 @@ test('illegal user action resynchronizes, narrates, and waits again without fold
   await stopRun(loop, running);
 });
 
-test('user VERSION_MISMATCH republishes the authoritative decision with narration and re-waits', { timeout: 10_000 }, async (t) => {
+test('user VERSION_MISMATCH republishes the authoritative decision with narration and re-waits', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const { gameDir, loop } = await setupUserFirst(t, { loopOpts: { waitMs: 40 } });
   const running = startRun(loop);
   const { lock, snapshot } = await waitForUserSnapshot(gameDir);
@@ -7030,7 +7030,7 @@ test('--force stale-lock cleanup atomically preserves an inode swapped at retire
   assert.equal(fs.readFileSync(lockPath, 'utf8'), originalRaw);
 });
 
-test('--force leaves the game byte-for-byte unchanged when loop termination is unconfirmed', { timeout: 10_000 }, async (t) => {
+test('--force leaves the game byte-for-byte unchanged when loop termination is unconfirmed', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   if (skipOnWin32(t, 'SIGTERM is TerminateProcess on win32; ignoreTerm cannot survive it')) return;
   const gameDir = tmpGame();
   await initGame(gameDir);
@@ -7060,7 +7060,7 @@ test('--force leaves the game byte-for-byte unchanged when loop termination is u
   assert.doesNotThrow(() => process.kill(holder.pid, 0));
 });
 
-test('--force treats a reused-pid startTime mismatch as dead and never signals that process', { timeout: 10_000 }, async (t) => {
+test('--force treats a reused-pid startTime mismatch as dead and never signals that process', { timeout: 10_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const signalLog = path.join(gameDir, 'pid-reuse-signals.log');
   const holder = await startOwnedLoopHolder(gameDir, { signalLog });
