@@ -154,6 +154,7 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
   let posting = false;
   let stopping = false;
   let stoppedOn = null;
+  let heldTicks = 0; // ticks that ran to their end with `control.holdUser` on and sent nothing
   const timer = setInterval(async () => {
     if (posting || stopping) return;
     posting = true;
@@ -167,7 +168,7 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
         const response = await fetch(`http://127.0.0.1:${lock.port}/api/action`, {method: 'POST', headers: {'content-type': 'application/json'},
           body: JSON.stringify({token: lock.sessionToken, decisionId: legal.decisionId, requestId: randomUUID(), action: legal.canCheck ? 'check' : 'fold'})});
         if (response.ok) sent.add(legal.decisionId);
-      }
+      } else if (control.holdUser) heldTicks++;
     } catch { /* the relay may be between states */ } finally { posting = false; }
   }, 20);
   const clear = () => clearInterval(timer);
@@ -184,7 +185,48 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
     await loop.requestStop().catch(() => {});
     throw new Error(`the loop reached no open user turn to stop at within ${waitMs}ms`);
   };
-  return {clear, stop, stoppedOn: () => stoppedOn};
+  // What `holdUserTurn` waits on: no answer in flight, and which decisions the driver answered.
+  return {clear, stop, stoppedOn: () => stoppedOn, heldTicks: () => heldTicks, answering: () => posting,
+    answered: (decisionId) => sent.has(decisionId)};
+}
+
+// Turns `holdUser` on and waits until the user's turn is really held: the driver has no answer in
+// flight (an answer still on its way publishes after the hold, and the snapshot still shows the turn
+// it answers), the snapshot's open user decision is one the driver has not answered, and a driver
+// tick that began after the hold saw it and sent nothing. Fails with what did not match.
+// With today's driver (a tick sets `posting` before any await) the in-flight check and the tick check
+// each cover an answer on its way; both stay so that an await added before the driver's fetch cannot
+// reopen the window. A coach or training task still running for the hand before can publish while
+// the turn is held (#436 logged a coach envelope publish), so none may be pending. The wait ends
+// when the turn is held; at `waitMs` it fails with the state it saw, it never passes quietly.
+async function holdUserTurn(f, {minHand = 1, waitMs = 10_000} = {}) {
+  const {driver, control, root} = f;
+  control.holdUser = true;
+  const base = driver.heldTicks();
+  const state = () => {
+    const snap = peekJson(root, 'ui-snapshot.json');
+    const decisionId = snap?.view?.legal?.decisionId ?? null;
+    return {
+      handNo: peekJson(root, 'state.json')?.handNo ?? 0,
+      answering: driver.answering(),
+      openUser: snap?.view?.toAct === 'user' && decisionId !== null,
+      decisionId,
+      answeredOpen: decisionId !== null && driver.answered(decisionId),
+      heldTicks: driver.heldTicks() - base,
+      // The previous hand's coach and training work publishes on its own time, held turn or not.
+      background: f.loop.pauseProgress.coach + f.loop.pauseProgress.training + f.loop.pauseProgress.other,
+      publishes: f.publishes.length,
+    };
+  };
+  const held = (s) => s.handNo >= minHand && !s.answering && s.openUser && !s.answeredOpen && s.heldTicks >= 1
+    && s.background === 0;
+  const deadline = Date.now() + waitMs;
+  let s = state();
+  while (!held(s) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    s = state();
+  }
+  assert.ok(held(s), `the user's turn was not held within ${waitMs}ms: ${JSON.stringify(s)}`);
 }
 
 // A timed tournament against one policy AI. Each publish moves the play clock
@@ -252,7 +294,7 @@ async function timedFixture(t, {managed = false, stepMs = 20_000.6, stopAtHand =
     if (entries.length) t.diagnostic(`#347 relay diagnostics: ${JSON.stringify(entries)}`);
   });
   const stop = () => driver.stop();
-  return {root, loop, clock, control, publishes, attempts, injected, recovery, transport, stop, stoppedOn: driver.stoppedOn};
+  return {root, loop, clock, control, driver, publishes, attempts, injected, recovery, transport, stop, stoppedOn: driver.stoppedOn};
 }
 
 test('CLI and setup carry the level minutes to a tournament', () => {
@@ -428,14 +470,12 @@ test('paused time does not count toward the level and the clock resumes after th
   for (let i = 0; i < 400 && !(peekJson(f.root, 'state.json')?.handNo >= 2); i++) await new Promise((r) => setTimeout(r, 25));
   // While the clock runs, checkpoints follow it without any publish: hold the
   // user's turn so the loop only waits, then move the clock.
-  f.control.holdUser = true;
-  for (let i = 0; i < 400 && peekJson(f.root, 'ui-snapshot.json')?.view?.toAct !== 'user'; i++) await new Promise((r) => setTimeout(r, 10));
-  await new Promise((r) => setTimeout(r, 50));
+  await holdUserTurn(f, {minHand: 2});
   const quietPublishes = f.publishes.length;
   const beforeTick = readJson(f.root, 'loop-state.json').playClockMs;
   f.clock.play += 7_000;
   for (let i = 0; i < 200 && !(readJson(f.root, 'loop-state.json').playClockMs >= beforeTick + 7_000); i++) await new Promise((r) => setTimeout(r, 10));
-  assert.equal(f.publishes.length, quietPublishes, 'no publish happened while the user held the turn');
+  assert.equal(f.publishes.length, quietPublishes, `no publish happened while the user held the turn: ${JSON.stringify(f.publishes.slice(quietPublishes))}`);
   assert.ok(readJson(f.root, 'loop-state.json').playClockMs >= beforeTick + 7_000, 'the running clock is checkpointed by its timer');
   const paused = await f.loop.pause();
   assert.equal(paused.state, 'paused');
@@ -468,9 +508,7 @@ test('a loop whose lock was replaced writes no play time, by timer or by stop', 
   const running = f.loop.run();
   running.catch(() => {});
   // Hold the user's turn so nothing but the checkpoint timer could write.
-  f.control.holdUser = true;
-  for (let i = 0; i < 400 && !(peekJson(f.root, 'state.json')?.handNo >= 1 && peekJson(f.root, 'ui-snapshot.json')?.view?.toAct === 'user'); i++) await new Promise((r) => setTimeout(r, 10));
-  await new Promise((r) => setTimeout(r, 50));
+  await holdUserTurn(f);
   const before = readJson(f.root, 'loop-state.json').playClockMs;
   assert.ok(Number.isSafeInteger(before));
   // Another owner takes the game: the lock directory is replaced.
