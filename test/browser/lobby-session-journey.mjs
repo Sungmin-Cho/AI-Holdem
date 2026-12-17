@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { startAppService } from "../../tools/app-service.js";
 import { shareText } from "../../server/public/final-summary.js";
 import { standingsOf } from "../../shared/tournament-equity.js";
-import { HOST_TURN_OPEN, damageEngineState, pollResumedTurn } from "./lobby-engine-fault.mjs";
+import { legalFor } from "../../engine/hand.js";
+import { CLOSED_DECISION_NOTICES, DOCK_SCRIPT, HOST_TURN_OPEN, damageEngineState, dockOf, openStreamGate, pollResumedTurn, resumePollScript } from "./lobby-engine-fault.mjs";
 import {
   inspectStudyService,
   stopStudyService,
@@ -27,6 +28,8 @@ export const requiredJourneyChecks = [
   "deal-bias-selection-restart",
   "pause-resume",
   "host-iframe-survives-error-resume",
+  "resumed-turn-action-dock",
+  "closed-decision-notice-connected",
   "host-embed-fit",
   "setup-back-no-resume",
   "menu-close-reopen",
@@ -81,7 +84,7 @@ export async function runLobbyJourney(outDir) {
   const userStore = path.resolve("game"),
     before = hashTree(userStore),
     session = `lobby-${randomUUID()}`;
-  let app, outdatedServer;
+  let app, outdatedServer, gate;
   const checks = [];
   let failure;
   const browser = async (args) => {
@@ -313,6 +316,62 @@ export async function runLobbyJourney(outDir) {
     assert.equal(app.manager.snapshot().gameId,beforeFault.gameId);
     assert.equal(await evaluate("document.querySelector('#table').contentDocument===window.__recoveryDocument && !document.querySelector('#game').hidden"),true);
     check('host-iframe-survives-error-resume');
+    // #397: the resumed decision's dock is there to use: the buttons the engine's decision allows, each shown
+    // with a size and met by a click at its middle, with no retry and no notice beside them. The loop waits on
+    // the host, so the engine's file is at rest.
+    const resumedLegal=legalFor(readEngine());
+    assert.equal(resumedLegal.toAct,'user');
+    let dock=null;
+    await wait(async()=>{dock=JSON.parse(await evaluate(DOCK_SCRIPT));return JSON.stringify(dock)===JSON.stringify(dockOf(resumedLegal));})
+      .catch(()=>assert.deepEqual(dock,dockOf(resumedLegal),'the resumed decision\'s dock'));
+    check('resumed-turn-action-dock');
+
+    // #397: a connected table that shows a closed decision's notice. A second tab comes through a gate of this
+    // process that hands the event stream over a record at a time (lobby-engine-fault.mjs openStreamGate). The
+    // gate holds what follows the decision on screen, another client of the host's folds that decision, and the
+    // tab's own Fold then meets a relay past it. The poll after resume must not take that table for an open
+    // decision (#383 path 3).
+    const game=app.manager.snapshot(),hostHeaders={authorization:`Bearer ${app.token}`,'x-game-epoch':game.gameEpoch};
+    const hostApi=async(endpoint,init={})=>{
+      const response=await fetch(`${app.origin}/api/game/${game.gameId}/${endpoint}`,{...init,headers:{...hostHeaders,...(init.body?{'content-type':'application/json'}:{})}});
+      return {status:response.status,body:await response.json()};
+    };
+    gate=await openStreamGate(app.origin);
+    await browser(["tab","new",`${gate.origin}/#token=${app.token}`]);
+    const seen=()=>evaluate(resumePollScript(0));
+    await wait(async()=>(await seen())==='open',60000);
+    const openDecision=(await hostApi('snapshot')).body.view.legal.decisionId;
+    gate.hold();
+    assert.deepEqual(await hostApi('action',{method:'POST',body:JSON.stringify({decisionId:openDecision,requestId:randomUUID(),action:'fold'})}),{status:200,body:{ok:true}});
+    // The loop applies it and goes on to the host's next decision, whose frame the gate holds last.
+    const decisionOf=({data})=>data?.view?data.view.legal?.decisionId??null:undefined;
+    const next=()=>gate.held().findIndex((record)=>typeof decisionOf(record)==='string'&&decisionOf(record)!==openDecision);
+    await wait(()=>next()>=0,60000);
+    assert.equal(await seen(),'open','the tab has heard of nothing since its decision opened');
+    // The tab's own Fold (twice where a check is free: the first press only arms it), with the action POSTs of
+    // the table counted from here on.
+    const POSTS="JSON.stringify(document.querySelector('#table').contentWindow.__closedPosts)";
+    await evaluate(`(()=>{const w=document.querySelector('#table').contentWindow,posts=w.__closedPosts=[],original=w.fetch;w.fetch=function(url,options){if(options?.method==='POST'&&/\\/action$/.test(String(url)))posts.push(JSON.parse(options.body).action);return original.apply(this,arguments);};
+      const fold=w.document.querySelector('#btn-fold');fold.click();if(fold.classList.contains('is-armed'))fold.click();})()`);
+    let observed=null;
+    await wait(async()=>String(observed=await seen()).startsWith('waiting: notice')).catch(()=>{});
+    assert.ok(CLOSED_DECISION_NOTICES.some((notice)=>observed===`waiting: notice ${notice}`),`the tab is connected and says that its decision has closed: ${observed}`);
+    // Its buttons look open, and none of them sends anything more.
+    await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;for(const id of ['btn-fold','btn-fold','btn-check','btn-call']){const n=d.getElementById(id);if(!n.hidden)n.click();}})()");
+    assert.deepEqual(JSON.parse(await evaluate(POSTS)),['fold'],'a press on the closed decision sends nothing');
+    assert.equal(await seen(),observed);
+    await browser(["screenshot",path.join(outDir,'closed-decision-notice.png')]);
+    // The first record held is the 'hint-clear' the relay wrote when it took the other client's fold: the page
+    // reads again on it, and the next decision opens without the notice. The frames held behind it change nothing.
+    assert.equal(gate.release()?.kind,'hint-clear');
+    await wait(async()=>(await seen())==='open');
+    assert.deepEqual(JSON.parse(await evaluate(DOCK_SCRIPT)),dockOf(legalFor(readEngine())),'the next decision\'s dock');
+    while(gate.release());
+    assert.equal(await seen(),'open');
+    await browser(["tab","close"]);await browser(["tab","t1"]);
+    await gate.close();gate=null;
+    await wait(()=>evaluate(HOST_TURN_OPEN));
+    check('closed-decision-notice-connected');
     const embedStates = [];
     const measureEmbed = async (stateName, expectResult = false) => {
       for (const [width, height] of [[1280, 800], [390, 667]]) {
@@ -709,6 +768,7 @@ export async function runLobbyJourney(outDir) {
     const cleanup = await cleanupJourney({ failure, steps: [
       () => browser(['close']),
       () => outdatedServer && new Promise(resolve => outdatedServer.close(resolve)),
+      () => gate?.close(),
       () => app?.close(),
       async () => { const study = await inspectStudyService(root);
         if (study.status === 'running') await stopStudyService(root, { expectedInstanceId: study.instanceId }); },

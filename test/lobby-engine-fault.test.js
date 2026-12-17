@@ -16,16 +16,13 @@ import util from 'node:util';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { createRelayOracle } from './helpers/relay-oracle.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
-import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
+import { POLICY_RUNS, POLICY_SHAPES, policySeats, tableShape } from './helpers/policy-shapes.mjs';
+import { CLOSED_DECISION_NOTICES, HOST_TURN_OPEN, damageEngineState, openStreamGate, pollResumedTurn, resumePollScript } from './browser/lobby-engine-fault.mjs';
 import { startServer } from '../server/server.js';
 import { createSessionControl } from '../tools/session-control.js';
 import { applyAction, blindsForLevel, createGame, legalFor, startHand } from '../engine/hand.js';
 import { resolveInitOptions } from '../engine/init-options.js';
 import { generatePersonas } from '../engine/personas.js';
-import { snapshotDecision } from '../engine/decision.js';
-import { seedFrom, xorshift32 } from '../shared/poker-eval.js';
-import { distributionV3 } from '../training/policies/strategy-v3.js';
-import { PERSONA_ARCHETYPES_V3, personaConfigV3 } from '../training/policies/personas-v3.js';
 import { spectatorView, viewFor } from '../engine/views.js';
 import { gameEpochOf, payloadSha256, proofBearingCoachNote, publicProofId } from '../publish-contract.js';
 import { normalizeSetup } from '../shared/game-setup.js';
@@ -1429,16 +1426,12 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   };
   const rng = mulberry32(policySeed ?? 383);
   const policy = policySeed === null ? null : (() => {
-    const next = xorshift32(seedFrom(`catalogue:${policySeed}:${button}`));
-    const personas = Object.fromEntries([1, 2, 3, 4, 5].map((i) => [`p${i}`, personaConfigV3(PERSONA_ARCHETYPES_V3[(i + policySeed) % PERSONA_ARCHETYPES_V3.length])]));
+    const { pick } = policySeats({ seed: policySeed, stream: `catalogue:${policySeed}:${button}` });
     return (state) => {
-      const legal = legalFor(state), pid = legal.toAct;
-      assert.notEqual(pid, HOST_ID, 'the policy acts for the AI seats only');
-      const items = distributionV3(snapshotDecision(state, pid, null, { blinds: state.config.blinds0, legal }), legal, personas[pid]);
-      const unit = next() / 4294967296;
-      let sum = 0;
-      const picked = items.find(({ frequency }) => unit < (sum += frequency)) ?? items.at(-1);
-      return step(applyAction(state, pid, picked.action, picked.action === 'raise' ? picked.amount : undefined));
+      const { toAct } = legalFor(state);
+      assert.notEqual(toAct, HOST_ID, 'the policy acts for the AI seats only');
+      const { action, amount } = pick(state);
+      return step(applyAction(state, toAct, action, amount));
     };
   })();
   // With the policy: AI seats act until the host is to act, a hand that ends first (a walk to the host's
@@ -1643,60 +1636,10 @@ assert.deepEqual(SHAPE_SETS.filter(([, { NEXT_VIEW }]) => NEXT_VIEW.handNo === 3
   [...FACINGS.map((facing) => `hands 2 and 3: small blind, ${facing}; no blind, ${facing}`),
     ...FACINGS.map((facing) => `hands 1 and 3: no blind, the blind to call; small blind, ${facing}`)].sort(),
   'past a walk in hand 1 or hand 2, each decision meets each thing its position can face');
-// The decisions the lobby's own policy brings the host to. A decision's shape is what the host's view of
-// the table shows: the host's position, each other seat by its state (folded, all-in, its bet: none, the
-// small blind, the big blind, the most bet, or less than the most), and what the host can raise. A sweep
-// of 1000 policy seeds, the button on each seat (journeyViews with policySeed; the sweep itself is in the
-// review notes), found 33 shapes of the fold's decision and 34 of the recovered one, among them a raise
-// with flat callers, a 3-bet, limpers, and an all-in the host cannot raise over; POLICY_RUNS is the runs
-// that first met each, and POLICY_SHAPES each shape, marked f where a fold's decision has it and n where
-// a recovered one does.
-const tableShape = (view) => {
-  const [small, big] = view.blinds, most = Math.max(...view.seats.map(({ bet }) => bet));
-  const host = view.seats.find(({ playerId }) => playerId === HOST_ID);
-  const state = (seat) => (seat.folded ? 'folded' : seat.allIn ? 'all-in' : seat.bet === 0 ? '0' : seat.bet === small ? 'sb'
-    : seat.bet === big ? 'bb' : seat.bet === most ? 'max' : 'below-max');
-  const position = host.bet === big ? 'BB' : host.bet === small ? 'SB' : 'none';
-  return `${position} | ${view.seats.filter(({ playerId }) => playerId !== HOST_ID).map(state).sort().join(',')} | canRaise=${view.legal.canRaise} short=${view.legal.minRaiseTo > view.legal.maxRaiseTo}`;
-};
-const POLICY_RUNS = [[0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [3, 2], [4, 2], [5, 2], [0, 3], [3, 4], [1, 5], [2, 5], [3, 5], [3, 7], [2, 8], [4, 8], [0, 10], [5, 10], [0, 11], [2, 12], [3, 12], [4, 12], [5, 12], [3, 13], [0, 16], [3, 17], [4, 17], [4, 18], [1, 22], [5, 23], [2, 36], [4, 37], [4, 46], [3, 47], [3, 48], [4, 52], [0, 60], [4, 60], [2, 76], [2, 79], [5, 79], [5, 106], [2, 113], [3, 113], [4, 113], [5, 126], [3, 136], [4, 163], [5, 169], [0, 171], [3, 188], [4, 241], [2, 244], [4, 311], [0, 371], [3, 410], [2, 419], [5, 851], [5, 900]];
-const POLICY_SHAPES = [
-  ["fn", "BB | all-in,below-max,below-max,folded,folded | canRaise=false short=true"],
-  ["fn", "BB | bb,bb,bb,folded,folded | canRaise=true short=false"],
-  ["fn", "BB | bb,bb,folded,folded,folded | canRaise=true short=false"],
-  ["fn", "BB | bb,folded,folded,folded,folded | canRaise=true short=false"],
-  ["fn", "BB | bb,folded,folded,folded,max | canRaise=true short=false"],
-  ["fn", "BB | below-max,folded,folded,folded,max | canRaise=true short=false"],
-  ["fn", "BB | folded,folded,folded,folded,max | canRaise=true short=false"],
-  ["fn", "BB | folded,folded,folded,max,max | canRaise=true short=false"],
-  ["fn", "BB | folded,folded,max,max,max | canRaise=true short=false"],
-  ["n", "BB | folded,max,max,max,max | canRaise=true short=false"],
-  ["f", "SB | bb,bb,bb,bb,folded | canRaise=true short=false"],
-  ["fn", "SB | bb,bb,bb,folded,folded | canRaise=true short=false"],
-  ["fn", "SB | bb,bb,folded,folded,folded | canRaise=true short=false"],
-  ["fn", "SB | bb,below-max,folded,folded,max | canRaise=true short=false"],
-  ["fn", "SB | bb,folded,folded,folded,folded | canRaise=true short=false"],
-  ["fn", "SB | bb,folded,folded,folded,max | canRaise=true short=false"],
-  ["fn", "SB | bb,folded,folded,max,max | canRaise=true short=false"],
-  ["fn", "SB | bb,folded,max,max,max | canRaise=true short=false"],
-  ["fn", "none | 0,0,0,bb,sb | canRaise=true short=false"],
-  ["fn", "none | 0,0,bb,bb,sb | canRaise=true short=false"],
-  ["fn", "none | 0,0,bb,folded,sb | canRaise=true short=false"],
-  ["fn", "none | 0,0,bb,max,sb | canRaise=true short=false"],
-  ["fn", "none | 0,bb,bb,bb,sb | canRaise=true short=false"],
-  ["fn", "none | 0,bb,bb,folded,sb | canRaise=true short=false"],
-  ["fn", "none | 0,bb,below-max,max,sb | canRaise=true short=false"],
-  ["fn", "none | 0,bb,folded,folded,sb | canRaise=true short=false"],
-  ["fn", "none | 0,bb,folded,max,sb | canRaise=true short=false"],
-  ["fn", "none | 0,bb,max,max,sb | canRaise=true short=false"],
-  ["n", "none | all-in,bb,below-max,below-max,sb | canRaise=false short=true"],
-  ["fn", "none | bb,bb,bb,folded,sb | canRaise=true short=false"],
-  ["fn", "none | bb,bb,folded,folded,sb | canRaise=true short=false"],
-  ["fn", "none | bb,below-max,folded,max,sb | canRaise=true short=false"],
-  ["fn", "none | bb,folded,folded,folded,sb | canRaise=true short=false"],
-  ["fn", "none | bb,folded,folded,max,sb | canRaise=true short=false"],
-  ["fn", "none | bb,folded,max,max,sb | canRaise=true short=false"],
-];
+// The decisions the lobby's own policy brings the host to: the runs (test/helpers/policy-shapes.mjs) that first
+// met each shape of the fold's decision and of the recovered one in a sweep of 1000 policy seeds, the button on
+// each seat, among them a raise with flat callers, a 3-bet, limpers, and an all-in the host cannot raise over.
+// test/table-display-contract.test.js plays that sweep and holds the lists to it.
 const POLICY_SETS = POLICY_RUNS.map(([button, seed]) => [`the button on seat ${button}, the lobby's policy (seed ${seed})`,
   journeyViews(button, { policySeed: seed, strictShapes: false })]);
 assert.deepEqual(['f', 'n'].map((mark) => [...new Set(POLICY_SETS.map(([, views]) => tableShape(mark === 'f' ? views.FOLD_VIEW : views.NEXT_VIEW)))].sort()),
@@ -4385,6 +4328,46 @@ test('#397: what did not come from the recorded relay or the app server is repor
       } finally { app.close(); }
     });
   }
+});
+
+// #397: the journey's second tab reads its stream through this gate, so the gate must change nothing but when a
+// record arrives: the records whole, in order and byte for byte, also where a chunk ends inside a character.
+test('#397: the journey\'s stream gate passes requests on as they are and hands a held stream over a record at a time', POLL, async (t) => {
+  const asked = [];
+  let stream = null;
+  const app = http.createServer((req, res) => {
+    asked.push({ method: req.method, url: req.url, host: req.headers.host, origin: req.headers.origin ?? null });
+    if (req.url === '/api/game/g/events?after=0') { res.writeHead(200, { 'content-type': 'text/event-stream' }); stream = res; res.write('retry: 3000\n\n'); return; }
+    let body = '';
+    req.setEncoding('utf8').on('data', (chunk) => { body += chunk; }).on('end', () => { res.writeHead(409, { 'content-type': 'application/json' }); res.end(JSON.stringify({ body })); });
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${app.address().port}`, gate = await openStreamGate(origin);
+  t.after(async () => { await gate.close(); app.closeAllConnections(); await new Promise((resolve) => app.close(resolve)); });
+  const { signal } = t, answer = await fetch(`${gate.origin}/api/game/g/action`, { method: 'POST', headers: { origin: gate.origin, connection: 'close' }, body: '{"가":1}', signal });
+  assert.deepEqual([answer.status, await answer.json()], [409, { body: '{"가":1}' }]);
+  // The app server takes no other host or origin than its own (tools/app-server.js createServer).
+  assert.deepEqual(asked, [{ method: 'POST', url: '/api/game/g/action', host: new URL(origin).host, origin }]);
+
+  const events = await fetch(`${gate.origin}/api/game/g/events?after=0`, { signal });
+  let read = '', over = false;
+  const reading = (async () => { for await (const chunk of events.body.pipeThrough(new TextDecoderStream())) read += chunk; over = true; })();
+  const until = async (what, done) => { while (!done()) { assert.ok(!signal.aborted, `${what} did not come: ${JSON.stringify(read)}`); await new Promise((resolve) => setTimeout(resolve, 5)); } };
+  await until('the stream\'s first record', () => read === 'retry: 3000\n\n');
+  gate.hold();
+  const records = ['id: 4\ndata: {"view":"가나"}', 'event: hint-clear\ndata: {"decisionId":"d"}', ':heartbeat', 'id: 5\ndata: {"view":5}'].map((record) => `${record}\n\n`);
+  const bytes = Buffer.from(records.join('')), inside = bytes.indexOf('가') + 1;
+  stream.write(bytes.subarray(0, inside)); stream.write(bytes.subarray(inside));
+  await until('the records held', () => gate.held().length === 3);
+  await until('the heartbeat', () => read === 'retry: 3000\n\n:heartbeat\n\n');
+  assert.deepEqual(gate.held(), [{ kind: 'message', id: 4, data: { view: '가나' } }, { kind: 'hint-clear', id: 0, data: { decisionId: 'd' } }, { kind: 'message', id: 5, data: { view: 5 } }]);
+  assert.equal(gate.release().id, 4);
+  await until('the first record', () => read.endsWith(`:heartbeat\n\n${records[0]}`));
+  assert.equal(gate.release().kind, 'hint-clear');
+  await until('the second', () => read.endsWith(`${records[0]}${records[1]}`));
+  // A stream that ends takes what it still held with it.
+  stream.end(); await until('the end', () => over); await reading;
+  assert.deepEqual([gate.held(), gate.release()], [[], null]);
 });
 
 // #397: the recording is a function of the input history: the same history recorded from two fresh stores

@@ -1,0 +1,714 @@
+// #397 item 2: what the table shows the host, through the whole of server/public/app.js on the page's own
+// markup (test/helpers/page-dom.mjs). The games are the real engine's, with the lobby's policy seats; every
+// frame, snapshot, status and answer the page gets is the real relay's (test/helpers/relay-oracle.mjs); and
+// the host plays them with the page's own buttons, so what a button says is held against what it sends and
+// what the engine then does with it.
+//
+// What a view must look like is written out here: the amounts by the arithmetic below, the words as literals.
+// No function of server/public computes an expectation.
+import { strict as assert } from 'node:assert';
+import fs from 'node:fs';
+import test from 'node:test';
+import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
+import { generatePersonas } from '../engine/personas.js';
+import { viewFor } from '../engine/views.js';
+import { gameEpochOf, payloadSha256, proofBearingCoachNote, publicProofId } from '../publish-contract.js';
+import { PACE_PRESETS } from '../shared/pace.js';
+import { createShellBridge } from '../server/public/shell-bridge.js';
+import { paintShellContext } from '../server/public/shell-context.js';
+import { HOST_ID } from '../shared/seat-roles.js';
+import { dockOf } from './browser/lobby-engine-fault.mjs';
+import { mulberry32 } from './helpers/fixtures.js';
+import { openPage } from './helpers/page-dom.mjs';
+import { POLICY_RUNS, POLICY_SHAPES, SWEPT_SEEDS, policyDecisions, policySeats, sweepPolicy, tableShape } from './helpers/policy-shapes.mjs';
+import { createRelayOracle } from './helpers/relay-oracle.mjs';
+
+const HTML = fs.readFileSync(new URL('../server/public/index.html', import.meta.url), 'utf8');
+const TOKEN = 'session-token-397', EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
+// app-transport.js reads the address once, when it is first loaded: every page of this file has the same one.
+const URL_OF_PAGE = `http://127.0.0.1:8877/table.html?appGame=${GAME}&epoch=${EPOCH}`;
+const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
+let ORACLE = null, pages = 0;
+const oracleOf = () => (ORACLE ??= createRelayOracle({ token: TOKEN, label: 'table-display relay' }));
+const { setImmediate: nextTurn } = globalThis;
+const settle = async (turns = 12) => { for (let i = 0; i < turns; i += 1) await new Promise((resolve) => nextTurn(resolve)); };
+
+// --- The words and the arithmetic of the table --------------------------------------------------------------
+
+const won = (value) => value.toLocaleString('ko-KR');
+// Big blinds to two decimals, half up; "≈" when that is not the amount itself, and never a 0 for some chips.
+const inBb = (chips, bb) => (chips > 0 && chips * 100 < bb ? '<0.01 BB' : `${(chips * 100) % bb ? '≈' : ''}${(Math.round((chips * 100) / bb) / 100).toLocaleString('ko-KR', { maximumFractionDigits: 2 })} BB`);
+const inChips = (chips) => `${won(chips)} 칩`;
+// An amount as the table writes it: the unit the host chose, then the other.
+const both = (chips, bb, unit) => (unit === 'bb' ? [inBb(chips, bb), inChips(chips)] : [inChips(chips), inBb(chips, bb)]);
+const line = (chips, bb, unit) => both(chips, bb, unit).join(' / ');
+const label = (word, chips, bb, unit) => `${word} ${both(chips, bb, unit).join('')}`;
+const RANK = (code) => (code[0] === 'T' ? '10' : code[0]);
+const SUIT = { s: '스페이드', h: '하트', d: '다이아몬드', c: '클럽' };
+const cardName = (code) => `${RANK(code)} ${SUIT[code[1]]}`;
+const clamp = (value, { minRaiseTo, maxRaiseTo }) => Math.min(Math.max(Math.round(value), Math.min(minRaiseTo, maxRaiseTo)), maxRaiseTo);
+
+// What the host may wager at `view`, and how the dock offers it.
+function wagerOf(view) {
+  const { legal, seats, street, blinds: [, bb] } = view;
+  const bets = seats.map(({ bet }) => bet), most = Math.max(...bets), mine = seats.find(({ playerId }) => playerId === HOST_ID).bet;
+  // "팟 x": call first, then that share of the pot with the call in it.
+  const pot = (share) => clamp(mine + legal.callAmount + share * (legal.potTotal + legal.callAmount), legal);
+  const inRange = (value) => legal.canRaise && value >= legal.minRaiseTo && value <= legal.maxRaiseTo && Number.isInteger(value);
+  return {
+    // The word on the button for a street total of `amount`.
+    word: (amount) => (amount >= legal.maxRaiseTo ? '올인' : street === 'preflop' || most > 0 ? '레이즈' : '벳'),
+    // What a new decision proposes: an open of 2.5 BB, three times a raise faced, half the pot for a first bet;
+    // where the host cannot raise, the least.
+    opening: !legal.canRaise ? clamp(legal.minRaiseTo, legal) : street === 'preflop' ? clamp(most <= bb ? 2.5 * bb : 3 * most, legal) : most === 0 ? pot(0.5) : clamp(3 * most, legal),
+    presets: {
+      min: legal.minRaiseTo, half: pot(0.5), pot: pot(1), allin: legal.maxRaiseTo,
+      ...(street === 'preflop'
+        ? { ...(inRange(2.5 * bb) ? { rfi: 2.5 * bb } : {}), ...(inRange(8.5 * bb) ? { threebet: 8.5 * bb } : {}) }
+        : { third: pot(1 / 3), twothird: pot(2 / 3), threequarter: pot(0.75) }),
+    },
+  };
+}
+// The words of the seats' last actions on this street, from the public events since the street began.
+function lastActionsOf(log) {
+  let rows = {}, chipsIn = false;
+  for (const event of log) {
+    if (event.type === 'hand_start') { rows = {}; chipsIn = true; }
+    else if (event.type === 'street') { rows = {}; chipsIn = false; }
+    else if (event.type === 'action') {
+      const word = { fold: '폴드', check: '체크', call: '콜', raise: chipsIn ? '레이즈' : '벳' }[event.action];
+      rows[event.playerId] = { word: event.allIn ? '올인' : word, amount: event.action === 'raise' ? event.amount : null };
+      if (event.action === 'raise') chipsIn = true;
+    }
+  }
+  return rows;
+}
+
+// --- A game played through the page ----------------------------------------------------------------------
+
+// The lobby's solo game: policy seats, the button on `button`; a cash game of 100 BB, or a tournament whose
+// level rises every other hand. `stream` names the draws of the policy and of `choose`.
+function newGame({ seed, button, stream = `display:${seed}:${button}`, mode = 'cash-training', startStack = 5000, aiCount = 5 }) {
+  const rng = mulberry32(seed), { draw, pick } = policySeats({ seed, stream, aiCount });
+  const names = generatePersonas(aiCount, { excludeNames: ['나'] }).map(({ name }) => name);
+  let state = createGame({ aiCount, startStack, blinds0: [25, 50], names, mode, showdownPolicy: 'open', replayReveal: 'all', hints: 'off', hostName: '나', button,
+    ...(mode === 'tournament' ? { levelEvery: 2 } : { levelEvery: null, startStackBb: startStack / 50, handLimit: 20, dealBias: 'strong' }) });
+  // Each step the loop saves moves the state's version by one; the public events go out with the view.
+  const keep = (result) => { state = { ...result.state, stateVersion: result.state.stateVersion + 1 }; return result.events.filter(({ visibility }) => visibility === 'public'); };
+  return {
+    get state() { return state; },
+    draw,
+    deal: () => keep(startHand(state, { rng })),
+    act: (playerId, action, amount) => keep(applyAction(state, playerId, action, amount)),
+    policy() { const { action, amount } = pick(state); return keep(applyAction(state, legalFor(state).toAct, action, amount)); },
+    // Every card the host must not see yet: the other seats' hands, less what a showdown has shown.
+    hidden(log) {
+      const holes = (state.hand ?? state.lastHand)?.holes ?? {}, shown = new Set(log.filter(({ type }) => type === 'showdown').flatMap(({ reveals }) => reveals.map(({ playerId }) => playerId)));
+      return Object.entries(holes).filter(([playerId]) => playerId !== HOST_ID && !shown.has(playerId)).flatMap(([, cards]) => cards);
+    },
+  };
+}
+
+// The relay (recorded) and the page attached to it.
+async function openTable({ unit = 'bb', parent = null } = {}) {
+  const oracle = oracleOf();
+  let node = oracle.root, publishId = 0, revision = 0, stream = null, view = null, waiting = null, held = null, late = null, ended = false;
+  const posts = [], log = [], unknown = new Set();
+  const enqueue = (record) => stream?.enqueue(new TextEncoder().encode(`${record}\n\n`));
+  const write = (records) => { for (const record of records) if (late && stream) late.push(record); else enqueue(record); };
+  const step = (op) => { node = oracle.child(node, op); const output = oracle.output(node); write(output.records); return output; };
+  const reply = ({ status, contentType = 'application/json', text }) => new Response(text, { status, headers: { 'content-type': contentType } });
+  const errors = [], { error: realError } = console;
+  console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+  const page = openPage({ html: HTML, url: URL_OF_PAGE, parent, session: { 'holdem-app-token': 'app-token' }, local: { 'holdem.display-unit.v1': unit },
+    fetch: async (path, options = {}) => {
+      const url = new URL(path, URL_OF_PAGE), endpoint = url.pathname.replace(`/api/game/${GAME}/`, '');
+      // A game the host has ended: the app server has its last snapshot and nothing else (tools/app-server.js:726-748).
+      if (ended && endpoint !== 'snapshot') return new Response(JSON.stringify({ code: 'SESSION_INACTIVE' }), { status: 409, headers: { 'content-type': 'application/json' } });
+      if (endpoint === 'snapshot') return reply(oracle.read(node, { type: 'snapshot' }));
+      if (endpoint === 'action-status') return reply(oracle.read(node, { type: 'status' }));
+      if (endpoint === 'events') {
+        const { status, contentType, records } = oracle.read(node, { type: 'attach', after: Number(url.searchParams.get('after')) });
+        const body = new ReadableStream({ start(controller) { stream = controller; } });
+        write(records);
+        return new Response(body, { status, headers: { 'content-type': contentType } });
+      }
+      if (endpoint === 'action') {
+        // The app server takes an action only with the game's epoch (tools/app-server.js:704).
+        assert.equal(options.headers.get('x-game-epoch'), EPOCH);
+        posts.push(JSON.parse(options.body));
+        if (held) await held.promise;
+        const { seat, ...forwarded } = posts.at(-1);
+        assert.equal(seat, undefined, 'the host\'s page names no seat');
+        const { answer, waitAnswer } = step({ type: 'action', seat: HOST_ID, decisionId: forwarded.decisionId, body: JSON.stringify(forwarded) });
+        if (waitAnswer) waiting = JSON.parse(waitAnswer.text);
+        return reply(answer);
+      }
+      // The host-only routes beside the table (the HUD and the like) are not part of this contract.
+      unknown.add(endpoint);
+      return new Response(JSON.stringify({ code: 'NOT_FOUND' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    } });
+  const table = {
+    page, posts, log, errors, unknown, unit,
+    // The host picks the other unit in the table's own control.
+    async showIn(next) { page.set(page.$('display-unit'), next); table.unit = next; await settle(); },
+    // Or in another tab of the same origin: this page hears of it wherever its focus is.
+    async showInFromAnotherTab(next) { page.store('holdem.display-unit.v1', next); table.unit = next; await settle(); },
+    get view() { return view; },
+    get revision() { return revision; },
+    // The loop publishes `next` with the events of the step that made it, after the host's action it took if
+    // there is one (tools/publish.js buildBody), and waits for the host where the view opens a decision.
+    async publish(next, events) {
+      const body = { publishId: publishId + 1, view: next, views: { [HOST_ID]: next } };
+      if (!next.handInProgress && events.some(({ type }) => type === 'pot_award')) {
+        const { runoutStepMs } = PACE_PRESETS.normal, startAt = new Date(page.now()).toISOString();
+        const runoutStreets = runoutOf(events);
+        body.resultHold = { handNo: next.handNo, startAt, until: new Date(page.now() + RESULT_HOLD_MS + runoutStreets * runoutStepMs).toISOString(), runoutStepMs, runoutStreets };
+      }
+      if (waiting) {
+        const { gameEpoch, decisionId, requestId, digest } = waiting;
+        body.actionAck = { gameEpoch, decisionId, requestId, digest, phase: 'consumed', reason: 'ACTION_APPLIED' };
+        waiting = null;
+      }
+      if (events.length) body.events = events;
+      publishId += 1; revision += 1; view = next; log.push(...events);
+      const { answer } = step({ type: 'publish', body: JSON.stringify(body) });
+      assert.deepEqual([answer.status, JSON.parse(answer.text).applied, JSON.parse(answer.text).revision], [200, true, revision], 'the relay commits the publication');
+      if (next.legal) step({ type: 'wait', decisionId: next.legal.decisionId, timeoutMs: LOOP_WAIT_MS });
+      await settle();
+      return body.resultHold ?? null;
+    },
+    // A publication with no view, as the coach's note of a finished hand comes while the next is played.
+    async coach(handNo) {
+      const note = { handNo, text: `핸드 ${handNo} 코치 노트` }, digest = payloadSha256(note);
+      const coach = [proofBearingCoachNote(note, { id: publicProofId(`${EPOCH}:${handNo}:1:${digest}`), payloadSha256: digest })];
+      publishId += 1; revision += 1;
+      const { answer } = step({ type: 'publish', body: JSON.stringify({ publishId, coach }) });
+      assert.deepEqual([answer.status, JSON.parse(answer.text).revision], [200, revision], 'the relay commits the note');
+      await settle();
+    },
+    // Another page of the host's plays the open decision.
+    async playElsewhere(action, amount) {
+      const { decisionId } = view.legal;
+      const { answer, waitAnswer } = step({ type: 'action', seat: HOST_ID, decisionId, body: JSON.stringify({ decisionId, requestId: `another-page-${revision}`, action, ...(amount === undefined ? {} : { amount }) }) });
+      assert.equal(answer.status, 200);
+      waiting = JSON.parse(waitAnswer.text);
+      await settle();
+    },
+    // The stream falls behind: what the relay writes waits for `catchUp`, a record at a time in its order.
+    lag() { late = []; },
+    async catchUp() { const record = late.shift(); if (record === undefined) { late = null; return null; } enqueue(record); await settle(); return record; },
+    // The stream ends, and the page opens another after its delay (app-transport.js: 1.2 to 1.8 s the first time).
+    async drop() { stream.close(); stream = null; await settle(); },
+    async reconnect() { page.advance(1800); await settle(40); },
+    end() { ended = true; },
+    // The action the loop's wait brought it, once the page has sent one.
+    taken: () => waiting,
+    // Holds the page's next request back until `let go`.
+    hold() { let open; const promise = new Promise((resolve) => { open = resolve; }); held = { promise }; return async () => { held = null; open(); await settle(); }; },
+    close() { page.close(); console.error = realError; assert.deepEqual(errors, [], 'the page logs no error'); },
+  };
+  return Object.assign(table, {
+    async load() {
+      pages += 1;
+      await import(`../server/public/app.js?case=${pages}`);
+      await settle(40);
+      assert.equal(page.$('conn-text').textContent, '연결됨');
+    },
+  });
+}
+// The streets a step dealt after its last action: the board the table lays out street by street.
+const runoutOf = (events) => (events.some(({ type }) => type === 'showdown') ? events.slice(events.findLastIndex(({ type }) => type === 'action') + 1).filter(({ type }) => type === 'street').length : 0);
+
+// --- What the table must show at a view --------------------------------------------------------------------
+
+const textOf = (node) => node.textContent;
+const named = (root, selector) => [...root.querySelectorAll(selector)];
+const cardsIn = (root) => named(root, '.card').map((node) => (node.classList.contains('card--slot') ? 'slot' : node.classList.contains('card--back') ? 'back' : node.getAttribute('aria-label')));
+
+function assertBoard(page, board, where) {
+  assert.deepEqual(cardsIn(page.$('board')), [...board.map(cardName), ...Array(5 - board.length).fill('slot')], `${where}: the board`);
+}
+function assertPots({ page, unit }, view, where) {
+  const box = page.$('pots'), [, bb] = view.blinds, total = view.pots.reduce((sum, { amount }) => sum + amount, 0);
+  assert.equal(box.hidden, false);
+  assert.deepEqual([textOf(box.querySelector('.pot-label')), textOf(box.querySelector('.pot-amount'))], [view.handInProgress ? '팟' : '팟 합계', both(total, bb, unit).join('')], `${where}: the pot`);
+  const rows = box.querySelector('.pot-detail');
+  const expected = !view.handInProgress && view.pots.length > 1 ? view.pots.map(({ amount }, i) => `${i ? `사이드 ${i}` : '메인'} · ${line(amount, bb, unit)}`) : null;
+  assert.deepEqual(rows && named(rows, 'div').map(textOf), expected, `${where}: the side pots`);
+}
+// Each seat from the host's on, clockwise: who, what is left, the one status line, the position, the chips in
+// front and the cards.
+function seatsExpected({ unit }, view, log) {
+  const [, bb] = view.blinds, { seats } = view, from = seats.findIndex(({ playerId }) => playerId === HOST_ID);
+  const live = seats.filter(({ out }) => !out), dealer = live.findIndex(({ isButton }) => isButton), acted = lastActionsOf(log);
+  // The button, then the two blinds, among the seats still in; heads-up the button posts the small blind.
+  const positions = !view.handInProgress ? {} : Object.fromEntries((live.length === 2 ? ['D/SB', 'BB'] : ['D', 'SB', 'BB']).map((word, i) => [live[(dealer + i) % live.length].playerId, word]));
+  const showdown = log.slice(log.findLastIndex(({ type }) => type === 'hand_start')).find(({ type }) => type === 'showdown');
+  return seats.map((_, i) => {
+    const at = (from + i) % seats.length, seat = seats[at], host = seat.playerId === HOST_ID, playing = view.handInProgress;
+    const allIn = playing && seat.allIn, turn = playing && view.toAct === seat.playerId, action = acted[seat.playerId];
+    const reveal = showdown?.reveals.find(({ playerId }) => playerId === seat.playerId);
+    return {
+      name: host ? '나' : seat.name,
+      // A seat that is out keeps its place, its name and the word for it.
+      stack: seat.out ? '' : both(seat.stack, bb, unit).join(''),
+      status: seat.out ? '탈락' : allIn ? '올인' : seat.folded ? '폴드' : turn ? (host ? '내 차례' : '생각 중 · 0초')
+        : action ? `${action.word}${action.amount === null ? '' : ` ${both(action.amount, bb, unit)[0]}`}` : '',
+      kind: seat.out ? 'is-out' : allIn ? 'is-allin' : seat.folded ? 'is-fold' : turn ? 'is-turn' : action ? 'plate-action' : '',
+      position: positions[seat.playerId] ?? '',
+      bet: playing && seat.bet > 0 ? both(seat.bet, bb, unit)[0] : '',
+      turn, folded: seat.folded && !seat.out, allIn: allIn && !seat.out, out: Boolean(seat.out),
+      cards: host ? view.myCards.map(cardName) : reveal ? reveal.cards.map(cardName) : playing && !seat.folded && !seat.out ? ['back', 'back'] : [],
+      muck: !host && !reveal && Boolean(showdown?.mucks?.includes(seat.playerId)),
+    };
+  });
+}
+function seatsShown(page) {
+  return [...page.$('seats').children].map((node) => {
+    const of = (selector) => { const found = node.querySelector(selector); return found ? textOf(found) : ''; };
+    return {
+      name: of('.plate-name'), stack: of('.plate-stack'), status: of('.plate-status'), kind: ['is-out', 'is-allin', 'is-fold', 'is-turn', 'plate-action'].find((name) => node.querySelector(`.plate-status .${name}`)) ?? '', position: of('.dealer-btn'), bet: of('.bet-amount'),
+      turn: node.classList.contains('is-to-act'), folded: node.classList.contains('is-folded'), allIn: node.classList.contains('is-allin'), out: node.classList.contains('is-out'),
+      cards: cardsIn(node), muck: named(node, '.seat-cards .plate-tag').some((tag) => textOf(tag) === '머크'),
+    };
+  });
+}
+// No card the host must not see is face up anywhere in the page. The event log is left out: its rows are the
+// public events, and an earlier hand's showdown may name a card that is another seat's again in this one.
+function assertNoSecret({ page }, hidden, where) {
+  const seen = new Set(named(page.document, '[aria-label]').filter((node) => !node.closest('#log-list')).map((node) => node.getAttribute('aria-label')));
+  for (const code of hidden) assert.equal(seen.has(cardName(code)), false, `${where}: the table shows ${code}, another seat's hidden card`);
+}
+// The dock at the host's decision: what it offers, at what amounts, and whether it takes a press.
+function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view).opening, armed = false } = {}, where = '') {
+  const { $ } = page, { legal, blinds: [, bb] } = view, wager = wagerOf(view), short = legal.minRaiseTo > legal.maxRaiseTo;
+  const shown = (id) => $(id).rendered && { text: textOf($(id)), disabled: $(id).disabled };
+  const hero = view.seats.find(({ playerId }) => playerId === HOST_ID), pot = view.pots.reduce((sum, { amount }) => sum + amount, 0);
+  assert.equal($('action-bar').hidden, false, `${where}: the dock is there`);
+  assert.deepEqual({ fold: shown('btn-fold'), check: shown('btn-check'), call: shown('btn-call'), raise: shown('btn-raise'), allIn: shown('btn-allin-only') }, {
+    fold: { text: armed ? '체크 가능 — 다시 누르면 폴드' : '폴드', disabled: !open },
+    check: legal.canCheck && { text: '체크', disabled: !open },
+    call: !legal.canCheck && { text: label('콜', legal.callAmount, bb, unit), disabled: !open },
+    raise: !short && { text: label(wager.word(raiseTo), raiseTo, bb, unit), disabled: !open || !legal.canRaise },
+    allIn: short && { text: label('올인', legal.maxRaiseTo, bb, unit), disabled: !open || !legal.canRaise },
+  }, `${where}: the dock's buttons`);
+  assert.equal(textOf($('action-summary')), `내 스택 ${line(hero.stack, bb, unit)} · 팟 ${line(pot, bb, unit)} · 내 카드 ${view.myCards.map(cardName).join(', ')}`, `${where}: the dock's summary`);
+  if (short) { assert.equal($('raise-panel').hidden, true, `${where}: no amount to choose`); return; }
+  assert.equal(textOf($('raise-range')), `이번 스트리트 총액 · 최소 ${line(legal.minRaiseTo, bb, unit)} · 최대 ${line(legal.maxRaiseTo, bb, unit)}`, `${where}: the range`);
+  assert.deepEqual(['min', 'max', 'value', 'disabled'].map((key) => $('raise-slider')[key]), [String(legal.minRaiseTo), String(legal.maxRaiseTo), String(raiseTo), !open || !legal.canRaise], `${where}: the slider`);
+  assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label'))],
+    [unit === 'bb' ? String(Math.round((raiseTo * 100) / bb) / 100) : won(raiseTo), !open || !legal.canRaise, unit === 'bb' ? '총액 (BB)' : '총액 (칩)'], `${where}: the amount's field`);
+  assert.deepEqual([$('raise-dec').disabled, $('raise-inc').disabled], [!open || !legal.canRaise || raiseTo <= legal.minRaiseTo, !open || !legal.canRaise || raiseTo >= legal.maxRaiseTo], `${where}: the steps`);
+  assert.deepEqual(Object.fromEntries(named($('raise-panel'), '[data-preset]').filter((node) => !node.hidden).map((node) => [node.dataset.preset, node.disabled])),
+    Object.fromEntries(Object.keys(wager.presets).map((name) => [name, !open || !legal.canRaise])), `${where}: the presets`);
+}
+// "내 차례 · 콜 1 BB 또는 레이즈"
+function promptOf(view, unit) {
+  const { legal, blinds: [, bb] } = view, raise = legal.canRaise ? wagerOf(view).word(legal.minRaiseTo) : null;
+  if (legal.canCheck) return raise ? `내 차례 · 체크 또는 ${raise}` : '내 차례 · 체크할 수 있습니다';
+  return `내 차례 · 콜 ${line(legal.callAmount, bb, unit)}${raise ? ` 또는 ${raise}` : ''}`;
+}
+function assertTable(table, game, where, { board = table.view.board } = {}) {
+  const { page, view, log, unit } = table;
+  assertBoard(page, board, where);
+  assertPots(table, view, where);
+  assert.deepEqual(seatsShown(page), seatsExpected(table, view, log), `${where}: the seats`);
+  assertNoSecret(table, game.hidden(log.slice(log.findLastIndex(({ type }) => type === 'hand_start'))), where);
+  assert.equal(textOf(page.$('hand-no')), view.handLimit ? `${view.handNo} / ${view.handLimit}` : String(view.handNo));
+  if (!view.legal) { assert.equal(page.$('action-bar').hidden, true, `${where}: no dock without a decision of the host's`); return; }
+  assertDock(table, view, {}, where);
+  // The lobby's browser journey asks for this dock on the decision it resumes to: it must be the table's own.
+  assert.deepEqual(Object.fromEntries(Object.keys(dockOf(view.legal)).map((id) => [id, !page.$(id).rendered ? 'hidden' : page.$(id).disabled ? 'disabled' : 'enabled'])), dockOf(view.legal), `${where}: the journey's dock`);
+  assert.deepEqual([textOf(page.$('amount-error')), page.$('raise-amount').getAttribute('aria-invalid') === 'true'], ['', false], `${where}: no complaint about an amount`);
+  assert.equal(textOf(page.$('action-status')), promptOf(view, unit), `${where}: the status`);
+  assert.equal(page.$('action-notice').hidden, true, `${where}: no notice`);
+}
+
+// --- The cases ------------------------------------------------------------------------------------------------
+
+// What the games of a run met, so that a change that thins them out is seen.
+const met = new Set();
+function note(view, events) {
+  if (view.legal) met.add(view.legal.canCheck ? 'a check' : 'a call').add(`a decision on the ${view.street}`);
+  if (view.legal && !view.legal.canRaise) met.add(view.legal.minRaiseTo > view.legal.maxRaiseTo ? 'an all-in the host cannot raise over' : 'no raise to make though the host has the chips for one');
+  if (view.legal && view.legal.minRaiseTo > view.legal.maxRaiseTo && view.legal.canRaise) met.add('a raise answered all-in only');
+  if (!view.handInProgress && view.pots.length > 1) met.add('a side pot');
+  if (runoutOf(events)) met.add('a board run out');
+  if (events.some(({ type }) => type === 'showdown')) met.add('a showdown');
+  if (view.seats.some(({ stack }) => (stack * 100) % view.blinds[1])) met.add('an amount of big blinds that two decimals do not hold');
+  if (view.seats.some(({ out }) => out)) met.add('a seat that is out');
+  if (view.handInProgress && view.seats.filter(({ out }) => !out).length === 2) met.add('two seats in play');
+}
+// The host's choice at a decision, and the buttons that make it.
+function choose(table, game) {
+  const { page: { $ }, view } = table, { legal } = view, at = game.draw();
+  if (legal.canRaise && at > 0.6) {
+    if (legal.minRaiseTo > legal.maxRaiseTo) return { action: 'raise', amount: legal.maxRaiseTo, press: ['btn-allin-only'] };
+    const names = Object.keys(wagerOf(view).presets), name = at > 0.96 ? 'allin' : names[Math.floor(game.draw() * names.length)];
+    return { action: 'raise', amount: wagerOf(view).presets[name], press: [named($('raise-panel'), '[data-preset]').find((node) => node.dataset.preset === name), 'btn-raise'] };
+  }
+  if (legal.canCheck) return { action: 'check', press: ['btn-check'] };
+  return at > 0.08 ? { action: 'call', press: ['btn-call'] } : { action: 'fold', press: ['btn-fold'] };
+}
+// Plays `hands` hands through the page, or until `done`; `look` sees the table at each view before the host acts.
+async function play({ seed, button, stream, hands = Infinity, unit, mode, startStack, aiCount, look = () => {}, pick = choose, done = () => false }) {
+  const game = newGame({ seed, button, stream, mode, startStack, aiCount }), table = await openTable({ unit });
+  try {
+    const view = () => viewFor(game.state, HOST_ID);
+    let events = game.deal(), loaded = false;
+    for (let hand = 1; hand <= hands;) {
+      const hold = await table.publish(view(), events);
+      if (!loaded) { await table.load(); loaded = true; }
+      const where = `seed ${seed}, button ${button}, revision ${table.revision}`;
+      note(table.view, events);
+      // A hand that ran out is laid out street by street, then the whole table stands.
+      // The table looks at its clock four times a second.
+      if (hold?.runoutStreets) { table.page.advance(250); await settle(); }
+      for (let street = 0; street < (hold?.runoutStreets ?? 0); street += 1) {
+        const shown = table.view.board.length - (hold.runoutStreets - street === 3 ? 5 : hold.runoutStreets - street);
+        assertBoard(table.page, table.view.board.slice(0, shown), `${where}, the board before street ${street + 1} of ${hold.runoutStreets} run out`);
+        table.page.advance(hold.runoutStepMs); await settle();
+      }
+      assertTable(table, game, where);
+      await look(table, game, where);
+      if (done()) break;
+      if (table.view.legal) {
+        const { action, amount, press } = pick(table, game), { decisionId } = table.view.legal;
+        for (const target of press) table.page.press(typeof target === 'string' ? table.page.$(target) : target);
+        await settle();
+        const { requestId, note: memo, ...sent } = table.posts.at(-1);
+        assert.deepEqual(sent, { decisionId, action, ...(amount === undefined ? {} : { amount }) }, `${where}: the page sends what its button says, in chips`);
+        assert.deepEqual([typeof requestId, memo], ['string', '']);
+        const taken = table.taken();
+        assert.deepEqual([taken?.decisionId, taken?.action, taken?.amount], [decisionId, action, amount], `${where}: the loop gets the host's action`);
+        events = game.act(HOST_ID, taken.action, taken.amount);
+      } else if (table.view.handInProgress) events = game.policy();
+      else {
+        if (hold) { table.page.advance(RESULT_HOLD_MS); await settle(); }
+        hand += 1;
+        if (game.state.gameOver) break;
+        if (hand <= hands) events = game.deal();
+      }
+    }
+  } finally { table.close(); }
+}
+
+const GAMES = [
+  { seed: 5, button: 3, unit: 'bb', hands: 8 }, { seed: 9, button: 1, unit: 'chips', hands: 8 },
+  { seed: 14, button: 0, unit: 'bb', hands: 8, startStack: 1500 }, { seed: 23, button: 5, unit: 'chips', hands: 8, startStack: 2000 },
+  { seed: 31, button: 2, unit: 'bb', hands: 14, mode: 'tournament', startStack: 1000 }, { seed: 4, button: 4, unit: 'chips', hands: 14, mode: 'tournament', startStack: 1000 },
+  { seed: 33, button: 0, unit: 'bb', hands: 8, startStack: 3000, aiCount: 1 }];
+for (const game of GAMES) {
+  const { seed, button, unit, mode = 'cash-training', startStack = 5000, aiCount = 5 } = game;
+  test(`#397 the table shows each view of a game played through it: ${mode}, ${aiCount + 1} seats, ${startStack} chips, seed ${seed}, the button on seat ${button}, in ${unit === 'bb' ? 'big blinds' : 'chips'}`,
+    { timeout: 240_000 }, () => play(game));
+}
+test('#397 the games above meet each kind of view', () => {
+  assert.deepEqual([...met].sort(), ['a board run out', 'a call', 'a check', 'a decision on the flop', 'a decision on the preflop', 'a decision on the river', 'a decision on the turn',
+    'a raise answered all-in only', 'a seat that is out', 'a showdown', 'a side pot', 'an all-in the host cannot raise over', 'an amount of big blinds that two decimals do not hold', 'no raise to make though the host has the chips for one', 'two seats in play'].sort());
+});
+
+// The decisions the lobby's policy brings the host to, whatever the games above met: the list is the sweep's,
+// and the table is held to each shape on it.
+test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the lobby's policy meet, the button on each seat`, { timeout: 900_000 }, () => {
+  const { runs, shapes } = sweepPolicy(SWEPT_SEEDS);
+  assert.deepEqual({ runs, shapes }, { runs: POLICY_RUNS, shapes: POLICY_SHAPES },
+    `test/helpers/policy-shapes.mjs holds another sweep's lists; this one's:\nPOLICY_RUNS = ${JSON.stringify(runs)}\nPOLICY_SHAPES = ${JSON.stringify(shapes)}`);
+});
+const shapesShown = new Set(), planned = new Set();
+for (const [button, seed] of POLICY_RUNS) {
+  // A run whose two shapes the runs before it have shown adds nothing here.
+  const shapes = policyDecisions(button, seed).map(tableShape), added = shapes.filter((shape) => !planned.has(shape));
+  if (!added.length) continue;
+  for (const shape of shapes) planned.add(shape);
+  const unit = planned.size % 2 ? 'bb' : 'chips';
+  test(`#397 the table shows the decision ${[...new Set(added)].map((shape) => `"${shape}"`).join(' and ')} (seed ${seed}, the button on seat ${button}, in ${unit === 'bb' ? 'big blinds' : 'chips'})`, { timeout: 60_000 }, async () => {
+    const seen = [];
+    await play({ seed, button, stream: `catalogue:${seed}:${button}`, unit,
+      look: ({ view }) => { if (view.legal) seen.push(tableShape(view)); }, done: () => seen.length === 2, pick: ({ view }) => ({ action: 'fold', press: view.legal.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold'] }) });
+    assert.deepEqual(seen, shapes);
+    for (const shape of seen) shapesShown.add(shape);
+  });
+}
+test('#397 the cases above show each shape on the list', () => {
+  assert.deepEqual([...shapesShown].sort(), POLICY_SHAPES.map(([, shape]) => shape).sort());
+});
+
+// The raise panel at every decision of a game that lets the host raise: each way to choose an amount, what the
+// panel then shows, and (with the press that ends the decision) what is sent.
+const HALF = (value, bb, { minRaiseTo, maxRaiseTo }) => (value <= minRaiseTo ? minRaiseTo : value >= maxRaiseTo ? maxRaiseTo : clamp(Math.round(value / (bb / 2)) * (bb / 2), { minRaiseTo, maxRaiseTo }));
+for (const unit of ['bb', 'chips']) {
+  test(`#397 the raise panel: each way to choose an amount, in ${unit === 'bb' ? 'big blinds' : 'chips'}`, { timeout: 240_000 }, async () => {
+    let decisions = 0, typed = null, left = false, leftOver = 0;
+    const coached = new Set();
+    await play({ seed: 41, button: 3, unit, hands: 8,
+      async look(table, game, where) {
+        typed = null; left = false;
+        const { page, view } = table, { $ } = page, { legal } = view ?? {};
+        if (!legal?.canRaise || legal.minRaiseTo > legal.maxRaiseTo) return;
+        decisions += 1;
+        const [, bb] = view.blinds, half = bb / 2, { presets } = wagerOf(view), step = unit === 'bb' ? half : bb;
+        const shows = (raiseTo, how) => {
+          assertDock(table, view, { raiseTo }, `${where}, ${how}`);
+          assert.equal(textOf($('amount-error')), '', `${where}, ${how}: no complaint`);
+        };
+        const button = (name) => named($('raise-panel'), '[data-preset]').find((node) => node.dataset.preset === name);
+        for (const [name, amount] of Object.entries(presets)) { page.press(button(name)); shows(amount, `the preset ${name}`); }
+        // The slider, dragged: on half big blinds in big blinds, on the chip in chips, its ends exact.
+        const { minRaiseTo: least, maxRaiseTo: most } = legal, middle = Math.floor((least + most) / 2) + 7;
+        for (const at of [least, least + 7, middle, most - 3, most]) {
+          page.set($('raise-slider'), String(at));
+          shows(unit === 'bb' ? HALF(Math.min(at, most), bb, legal) : Math.min(at, most), `the slider at ${at}`);
+        }
+        // The buttons beside it: the next half big blind, or one big blind more or less in chips.
+        page.press(button('half'));
+        let at = presets.half;
+        for (const id of ['raise-inc', 'raise-inc', 'raise-dec', 'raise-dec', 'raise-dec']) {
+          if ($(id).disabled) continue;
+          page.press($(id));
+          const up = id === 'raise-inc';
+          at = clamp(unit === 'bb' ? (up ? Math.floor(at / half) + 1 : Math.ceil(at / half) - 1) * half : at + (up ? step : -step), legal);
+          shows(at, `${up ? 'one step up' : 'one step down'}`);
+        }
+        // The arrows on the slider: the same half steps in big blinds (a chip slider moves by itself).
+        if (unit === 'bb') {
+          for (const [key, up] of [['ArrowRight', true], ['ArrowLeft', false]]) {
+            page.key($('raise-slider'), key);
+            at = clamp((up ? Math.floor(at / half) + 1 : Math.ceil(at / half) - 1) * half, legal);
+            shows(at, `${key} on the slider`);
+          }
+        }
+        // A number typed in the unit shown: taken as it is typed, and one big blind up or down with the arrows.
+        const write = (chips) => (unit === 'bb' ? String(chips / bb) : won(chips));
+        const whole = clamp(least + bb, legal);
+        page.type($('raise-amount'), write(whole));
+        shows(whole, 'a typed amount');
+        page.key($('raise-amount'), 'ArrowUp'); at = clamp(whole + bb, legal);
+        $('raise-amount').blur(); shows(at, 'ArrowUp in the field');
+        // Text that is no amount: the panel says so, keeps the last amount, and the button sends nothing.
+        const sent = table.posts.length, complaint = unit === 'bb' ? 'BB 숫자(소수 둘째 자리까지)와 합법 범위를 확인해 주세요.' : '칩 정수와 합법 범위를 확인해 주세요.';
+        page.type($('raise-amount'), '12x');
+        assert.deepEqual([textOf($('amount-error')), $('raise-amount').getAttribute('aria-invalid')], [complaint, 'true'], `${where}: text that is no amount`);
+        page.press($('btn-raise')); await settle();
+        assert.deepEqual([table.posts.length, textOf($('amount-error')), $('raise-amount').value], [sent, complaint, '12x'], `${where}: and it is not sent`);
+        // An amount past the stack: brought to the most there is, and sent only after the host has seen that.
+        page.type($('raise-amount'), write(most + 10 * bb));
+        assert.equal(textOf($('amount-error')), complaint);
+        $('raise-amount').blur();
+        assertDock(table, view, { raiseTo: most }, `${where}, an amount past the stack`);
+        assert.equal(textOf($('amount-error')), '합법 범위로 보정했습니다. 레이즈를 눌러 금액을 확인해 주세요.', `${where}: corrected`);
+        page.press($('btn-raise')); await settle();
+        assert.deepEqual([table.posts.length, textOf($('amount-error'))], [sent, `보정된 금액(${line(most, bb, unit)})을 확인했습니다. 레이즈를 다시 눌러 제출하세요.`], `${where}: the first press only confirms it`);
+        // Another choice drops the correction. A note of the coach's repaints the table on the same decision: the
+        // amount chosen stays.
+        page.press(button('pot')); shows(presets.pot, 'the pot after a correction');
+        if (view.handNo > 1 && !coached.has(view.handNo - 1)) {
+          coached.add(view.handNo - 1);
+          await table.coach(view.handNo - 1);
+          shows(presets.pot, 'a coach note on the same decision');
+        }
+        if (game.draw() < 0.5) { page.press(button('min')); shows(least, 'the least again'); }
+        // What this decision ends with: an amount typed, the preset `choose` presses, or a check or call with text
+        // that is no amount left in the field, which the next decision must not keep.
+        const end = game.draw();
+        if (end < 0.3) { typed = clamp(least + bb, legal); page.type($('raise-amount'), write(typed)); }
+        else if (end < 0.6) { left = true; page.type($('raise-amount'), '12x'); }
+      },
+      pick(table, game) {
+        if (typed !== null) return { action: 'raise', amount: typed, press: ['btn-raise'] };
+        if (!left) return choose(table, game);
+        leftOver += 1;
+        return table.view.legal.canCheck ? { action: 'check', press: ['btn-check'] } : { action: 'call', press: ['btn-call'] };
+      },
+    });
+    assert.ok(decisions >= 8 && leftOver >= 2, `the panel was tried at ${decisions} decisions, ${leftOver} of them left with no amount in the field`);
+  });
+}
+
+test('#397 while an action is on its way and until the next decision, the dock keeps its words and takes no press', { timeout: 240_000 }, async () => {
+  const seen = new Set();
+  let turns = 0;
+  await play({ seed: 44, button: 3, unit: 'bb', hands: 8,
+    async look(table, game, where) {
+      const { page, view } = table, { $ } = page;
+      if (!view.legal) return;
+      const { legal, legal: { decisionId } } = view, before = table.posts.length;
+      // Every fourth decision is folded, whatever it is; the others as in the games above.
+      turns += 1;
+      const { action, amount, press } = turns % 4 === 0 ? { action: 'fold', press: ['btn-fold'] } : choose(table, game);
+      // The first press of fold where a check is free only arms it: the second folds, and a check leaves it armed.
+      const armed = legal.canCheck && ['check', 'fold'].includes(action);
+      if (armed) {
+        page.press($('btn-fold')); await settle();
+        assert.equal(table.posts.length, before, `${where}: nothing is sent`);
+        assertDock(table, view, { armed: true }, `${where}, an armed fold`);
+      }
+      const go = table.hold();
+      for (const target of press) page.press(typeof target === 'string' ? $(target) : target);
+      await settle();
+      const raiseTo = amount ?? wagerOf(view).opening;
+      const locked = (status, reconcile) => {
+        // The fold that went out is an ordinary one again; one left armed keeps its words.
+        assertDock(table, view, { open: false, raiseTo, armed: armed && action !== 'fold' }, `${where}, ${status}`);
+        assert.deepEqual([textOf($('action-status')), $('action-reconcile').hidden, $('action-retry').hidden, $('action-notice').hidden], [status, reconcile, true, true], `${where}: the status`);
+        for (const id of ['btn-fold', 'btn-check', 'btn-call', 'btn-raise', 'btn-allin-only']) $(id).click();
+        assert.equal(table.posts.length, before + 1, `${where}: a press sends nothing more`);
+      };
+      locked('액션을 보내는 중…', true);
+      await go();
+      // The loop's wait takes it as the relay accepts it, and the page's read finds it delivered.
+      locked('접수된 액션을 처리하는 중입니다. 다시 누르지 않아도 됩니다.', false);
+      assert.equal(table.posts.at(-1).decisionId, decisionId);
+      seen.add(`${action}${armed ? ' with the fold armed' : ''}`);
+    },
+    // The decision is made: `play` goes on from the action the loop took.
+    pick: (table) => { const { action, amount } = table.posts.at(-1); return { action, amount, press: [] }; },
+  });
+  assert.deepEqual([...seen].sort(), ['call', 'check with the fold armed', 'fold', 'fold with the fold armed', 'raise'].sort());
+});
+
+test('#397 the table shows the same decision in the other unit when the host picks it, the amount kept', { timeout: 240_000 }, async () => {
+  let switched = 0;
+  await play({ seed: 47, button: 1, unit: 'bb', hands: 6,
+    async look(table, game, where) {
+      const { page, view } = table;
+      const raise = view.legal?.canRaise && view.legal.minRaiseTo <= view.legal.maxRaiseTo, raiseTo = raise ? wagerOf(view).presets.pot : undefined;
+      if (raise) page.press(named(page.$('raise-panel'), '[data-preset]').find((node) => node.dataset.preset === 'pot'));
+      for (const next of [table.unit === 'bb' ? 'chips' : 'bb', table.unit]) {
+        await table.showIn(next);
+        assertPots(table, view, where);
+        assert.deepEqual(seatsShown(page), seatsExpected(table, view, table.log), `${where}: the seats in ${next}`);
+        if (view.legal) assertDock(table, view, raise ? { raiseTo } : {}, `${where}, in ${next}`);
+        switched += 1;
+      }
+      if (!raise) return;
+      // The same choice made in another tab, the field in use here: the amount and its text follow the unit.
+      page.$('raise-amount').focus();
+      for (const next of [table.unit === 'bb' ? 'chips' : 'bb', table.unit]) {
+        await table.showInFromAnotherTab(next);
+        assert.equal(page.focused(), page.$('raise-amount'), `${where}: the field keeps the focus`);
+        assertDock(table, view, { raiseTo }, `${where}, in ${next}, picked in another tab`);
+      }
+      page.$('raise-amount').blur();
+    } });
+  assert.ok(switched > 20);
+});
+
+// --- A decision that closed elsewhere ----------------------------------------------------------------------
+
+// The host's next open decision, with nothing on the way shown to the page but what `publish` does.
+async function toNextDecision(table, game, events) {
+  for (;;) {
+    await table.publish(viewFor(game.state, HOST_ID), events);
+    if (table.view.legal) return;
+    events = table.view.handInProgress ? game.policy() : game.deal();
+  }
+}
+test('#397 a decision another page has played takes no press here, whichever button was pressed first, until the next one opens', { timeout: 240_000 }, async () => {
+  const first = new Set(), game = newGame({ seed: 61, button: 2 }), table = await openTable({ unit: 'bb' }), { page } = table, { $ } = page;
+  try {
+    await toNextDecision(table, game, game.deal());
+    await table.load();
+    const buttons = () => ['btn-fold', 'btn-check', 'btn-call', 'btn-raise', 'btn-allin-only'].filter((id) => $(id).rendered && !$(id).disabled);
+    for (let turn = 0; turn < 24 && first.size < 4; turn += 1) {
+      const closed = table.view, where = `revision ${table.revision}`, sent = table.posts.length;
+      assertDock(table, closed, {}, where);
+      table.lag();
+      const played = closed.legal.canCheck ? 'check' : 'call';
+      await table.playElsewhere(played);
+      const next = game.act(HOST_ID, played);
+      await toNextDecision(table, game, next);
+      const opened = table.view;
+      // The page still shows the old decision. What it sends of it meets a relay on the next one.
+      const id = buttons().find((name) => !first.has(name)) ?? 'btn-fold', armed = id === 'btn-fold' && closed.legal.canCheck;
+      first.add(id);
+      page.press($(id)); if (armed) page.press($(id));
+      await settle();
+      const closedDock = (words) => {
+        assert.deepEqual([$('action-notice').hidden, textOf($('action-notice'))], [false, '차례가 바뀌었습니다. 현재 화면을 확인하세요.'], `${where}, ${words}: the notice`);
+        assertDock(table, closed, {}, `${where}, ${words}`);
+        assert.equal(table.posts.length, sent + 1, `${where}, ${words}: one request in all`);
+      };
+      closedDock(`refused on ${id}`);
+      // Every button it has, pressed again: nothing goes out, and the notice stays.
+      for (const name of buttons()) {
+        page.press($(name)); await settle();
+        if (name === 'btn-fold' && closed.legal.canCheck) { page.press($(name)); await settle(); }
+        closedDock(`then ${name}`);
+      }
+      // Then the relay's records, one at a time. The first is the 'hint-clear' it wrote when it took the other
+      // page's action: the page reads again, and is on the next decision at once, without the notice. The frames
+      // between the two come after that read and take nothing back.
+      for (let record = await table.catchUp(), n = 0; record !== null; record = await table.catchUp(), n += 1) {
+        assert.equal(/^event: hint-clear\n/.test(record), n === 0, `${where}: record ${n}`);
+        assertDock(table, opened, {}, `${where}, the next decision after record ${n}`);
+        assertBoard(page, opened.board, `${where}, after record ${n}`);
+        assert.deepEqual([$('action-notice').hidden, textOf($('action-status'))], [true, promptOf(opened, 'bb')], `${where}, after record ${n}: the notice and the status`);
+      }
+    }
+    assert.deepEqual([...first].sort(), ['btn-call', 'btn-check', 'btn-fold', 'btn-raise']);
+    // And that one takes a press.
+    const sent = table.posts.length;
+    page.press($(table.view.legal.canCheck ? 'btn-check' : 'btn-call')); await settle();
+    assert.deepEqual([table.posts.length, table.posts.at(-1).decisionId], [sent + 1, table.view.legal.decisionId]);
+  } finally { table.close(); }
+});
+
+// --- The lobby's header ------------------------------------------------------------------------------------
+
+// The lobby around the table's frame: its own bridge and header painter (server/public/lobby.js :42-46,
+// paintContext), and the messages between the two windows, each in a later task as a browser's are.
+function lobbyAround() {
+  const origin = new URL(URL_OF_PAGE).origin, heard = new Set(), header = { node: null };
+  let child = null;
+  const lobby = { location: { origin }, addEventListener: (type, fn) => { if (type === 'message') heard.add(fn); }, removeEventListener: (type, fn) => heard.delete(fn),
+    postMessage(data, to) { assert.equal(to, origin); const message = structuredClone(data); nextTurn(() => { for (const fn of heard) fn({ origin, source: frame.contentWindow, data: message }); }); } };
+  const frame = { contentWindow: { postMessage(data, to) { assert.equal(to, origin); const message = structuredClone(data); nextTurn(() => child.emit('message', { origin, source: lobby, data: message })); } }, addEventListener() {}, removeEventListener() {} };
+  return {
+    lobby,
+    attach(page) {
+      child = page; header.node = page.document.createElement('div');
+      createShellBridge({ win: lobby, frame, identity: () => ({ gameId: GAME, gameEpoch: EPOCH }), onContext: (context) => paintShellContext(header.node, context) });
+    },
+    words: () => [...header.node.children].map(textOf),
+  };
+}
+test('#397 the lobby\'s header says when the table has lost its connection, and no longer once it is back', { timeout: 240_000 }, async () => {
+  const { lobby, attach, words } = lobbyAround(), game = newGame({ seed: 71, button: 2 }), table = await openTable({ unit: 'bb', parent: lobby }), { page } = table;
+  // The table tells the lobby at most four times a second.
+  const told = async () => { page.advance(250); await settle(); };
+  try {
+    attach(page);
+    await toNextDecision(table, game, game.deal());
+    await table.load(); await told();
+    const header = (view, ...rest) => {
+      const net = view.sessionNet[HOST_ID], [, bb] = view.blinds;
+      return [`핸드 ${view.handNo}/20`, '블라인드 25/50', `손익 ${net > 0 ? '+' : net < 0 ? '−' : ''}${inBb(Math.abs(net), bb)}`, ...rest];
+    };
+    const before = table.view;
+    assert.equal(page.document.body.classList.contains('embedded'), true, 'the table leaves its own bar to the lobby');
+    assert.deepEqual(words(), header(before));
+    await table.drop(); await told();
+    assert.deepEqual([textOf(page.$('conn-text')), words()], ['재접속 중… (1번째)', header(before, '연결 재연결 중')]);
+    // Meanwhile the game goes on to the next hand: the lobby hears of it from the table, once that is back.
+    await table.playElsewhere('fold');
+    await toNextDecision(table, game, game.act(HOST_ID, 'fold'));
+    assert.notEqual(table.view.handNo, before.handNo);
+    await told();
+    assert.deepEqual(words(), header(before, '연결 재연결 중'));
+    await table.reconnect(); await told();
+    assert.deepEqual([textOf(page.$('conn-text')), words()], ['연결됨', header(table.view)]);
+    // Connected, the lobby follows the table from hand to hand.
+    const { handNo } = table.view;
+    while (table.view.handNo === handNo) {
+      await table.playElsewhere('fold');
+      await toNextDecision(table, game, game.act(HOST_ID, 'fold'));
+    }
+    await told();
+    assert.deepEqual(words(), header(table.view));
+    // The host ends the game: the stream ends, and the next one is refused for good.
+    table.end(); await table.drop(); await table.reconnect(); await told();
+    assert.deepEqual([textOf(page.$('conn-text')), words()], ['게임 종료', header(table.view, '연결 종료')]);
+  } finally { table.close(); }
+});

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runExclusive, writeJsonAtomic } from "../../engine/state.js";
 import { formatActionNotice } from "../../server/public/action-controller.js";
+import http from "node:http";
 
 // The host's own decision is open on the table. The action bar is shown only for it, and fold is
 // enabled only while no action of the host is pending (server/public/app.js paintActionBar). The
@@ -74,4 +75,72 @@ export async function pollResumedTurn({ evaluate, describe = () => "", budgetMs 
     }
     await sleep(intervalMs);
   }
+}
+
+/**
+ * The app server at `target` behind a port of this process, which passes everything on as it is (with the
+ * Host and Origin the app server checks, tools/app-server.js) but the host's event stream: that it hands over
+ * a record (up to its blank line) at a time, in the relay's order. While it holds, a record stays here until
+ * `release()`; the relay's heartbeats, which carry nothing, still go by, so the page's stream stays open.
+ */
+export async function openStreamGate(target) {
+  const to = new URL(target), streams = new Set();
+  let holding = false;
+  const kept = [];
+  const hand = ({ record, res }) => { if (!res.destroyed) res.write(`${record}\n\n`); };
+  const server = http.createServer((req, res) => {
+    const headers = { ...req.headers, host: to.host };
+    if (headers.origin) headers.origin = to.origin;
+    const upstream = http.request({ hostname: to.hostname, port: to.port, method: req.method, path: req.url, headers, agent: false }, (answer) => {
+      res.writeHead(answer.statusCode, answer.headers);
+      if (!String(answer.headers["content-type"]).startsWith("text/event-stream")) { answer.pipe(res); return; }
+      const decoder = new TextDecoder();
+      let rest = "";
+      streams.add(res);
+      answer.on("data", (chunk) => {
+        const records = (rest + decoder.decode(chunk, { stream: true })).split("\n\n");
+        rest = records.pop();
+        for (const record of records) {
+          if (record.startsWith(":") || (!holding && !kept.length)) hand({ record, res });
+          else kept.push({ record, res });
+        }
+      });
+      // What the stream still holds is of no use once it has ended.
+      const ended = () => { streams.delete(res); for (let i = kept.length - 1; i >= 0; i -= 1) if (kept[i].res === res) kept.splice(i, 1); res.end(); };
+      answer.on("end", ended); answer.on("error", ended);
+    });
+    upstream.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    res.on("close", () => upstream.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  /** A record as the page will read it: its kind, its id and its data. */
+  const read = ({ record }) => {
+    const field = (name) => record.split("\n").find((line) => line.startsWith(`${name}: `))?.slice(name.length + 2);
+    return { kind: field("event") ?? "message", id: Number(field("id") ?? 0), data: field("data") === undefined ? null : JSON.parse(field("data")) };
+  };
+  return {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    get streams() { return streams.size; },
+    hold() { holding = true; },
+    /** The records held, oldest first. */
+    held: () => kept.map(read),
+    /** Hands over the oldest record held, and says what it was. */
+    release() { const next = kept.shift(); if (!next) return null; hand(next); return read(next); },
+    async close() { for (const res of streams) res.destroy(); server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); },
+  };
+}
+
+/**
+ * The dock of the host's open decision as the page has it, read in one browser evaluation: each button with
+ * whether it is shown with a size, can be pressed and is what a click at its middle meets; and the retry and
+ * the notice that may stand beside it.
+ */
+export const DOCK_SCRIPT = `(()=>{const d=document.querySelector('#table').contentDocument;const shown=(id)=>{const n=d.getElementById(id);if(!n)return null;const r=n.getBoundingClientRect();if(!n.getClientRects().length||!r.width||!r.height)return 'hidden';const at=d.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return (n.disabled?'disabled':'enabled')+(n.contains(at)?'':' covered by '+(at?at.id||at.className||at.tagName:'nothing'));};return JSON.stringify(Object.fromEntries(['btn-fold','btn-check','btn-call','btn-raise','btn-allin-only','action-retry','action-notice'].map((id)=>[id,shown(id)])));})()`;
+
+/** The dock the engine's \`legal\` (engine/hand.js legalFor) asks for: the seat folds, checks or calls, and raises where it may. */
+export function dockOf({ canCheck, canRaise, minRaiseTo, maxRaiseTo }) {
+  const shortAllIn = minRaiseTo > maxRaiseTo, raise = canRaise ? "enabled" : "disabled";
+  return { "btn-fold": "enabled", "btn-check": canCheck ? "enabled" : "hidden", "btn-call": canCheck ? "hidden" : "enabled",
+    "btn-raise": shortAllIn ? "hidden" : raise, "btn-allin-only": shortAllIn ? raise : "hidden", "action-retry": "hidden", "action-notice": "hidden" };
 }
