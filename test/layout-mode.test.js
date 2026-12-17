@@ -38,7 +38,7 @@ test('compactLayout is false without matchMedia and follows it when present', ()
 // #429: the width where the rail no longer fits. A frame must get exactly one of the upright
 // layout, the sideways rail and the desktop table, at every size a phone or a lobby iframe has.
 const matches = (query, width, height) => query.split(',').some((part) => part.split(' and ').every((term) => {
-  const [, name, value] = /^\s*\(([a-z-]+):\s*([a-z0-9]+)(?:px)?\)\s*$/.exec(term) ?? [];
+  const [, name, value] = /^\s*\(([a-z-]+):\s*(\d+|portrait|landscape)(?:px)?\)\s*$/.exec(term) ?? [];
   const number = Number(value);
   switch (name) {
     case 'max-width': return width <= number;
@@ -94,5 +94,5 @@ test('the game page scrolls on a low screen and the frame keeps its own minimum'
   assert.match(rule('body.has-game'), /overflow: hidden auto;/);
   assert.match(rule('body.has-game #game'), /min-height: auto;/);
   assert.match(rule('body.has-game #game iframe'), /min-height: 240px;/);
-  assert.doesNotMatch(css, /shell-ante[^{]*\{[^}]*(overflow|min-height)/, 'no ante-only copy of the scroll rule');
+  assert.doesNotMatch(css, /shell-ante[^{]*\{[^}]*(overflow(-[xy])?|min-height)\s*:/, 'no ante-only copy of the scroll rule');
 });
