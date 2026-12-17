@@ -39,11 +39,12 @@ async function lastHand(t, { releaseOn, waitMs }) {
       port: 0, waitMs: 40, lastHandCoachWaitMs: waitMs,
       // The result-wait clock starts when the bounded wait ends.
       onFinalizationDeadline: () => {
-        events.push({ at: Date.now(), what: 'clock', terminations: upper.terminations.length });
+        events.push({ at: Date.now(), what: 'clock', terminations: upper.terminations.length, starts: upper.starts.length });
         if (releaseOn === 'clock') finish();
       },
       onCoachInvoke: (args) => {
         calls.push({ kind: 'coach', args });
+        if (args[0] === 'reserve') events.push({ at: Date.now(), what: 'reserve' });
         if (args[0] === 'reserve' && releaseOn === 'reserve') finish();
         if (args[0] === 'finalize-cutoff') events.push({ at: Date.now(), what: 'cutoff', terminations: upper.terminations.length });
       },
@@ -72,11 +73,19 @@ test('a last-hand coach that finishes inside the wait is published before the cu
   assert.equal(coachInvocations(calls, 'reserve').length, 1);
 });
 
+const WAIT_SLACK_MS = 3_000 * WIN32_SCALE;
+
 test('a longer last-hand coach is not cancelled by the wait and not reserved again', { timeout: 60_000 * WIN32_SCALE }, async (t) => {
   const { calls, events, upper, startedAt } = await lastHand(t, { releaseOn: 'clock', waitMs: 400 });
   const clock = events.find((row) => row.what === 'clock');
   assert.ok(clock, JSON.stringify(events));
   assert.ok(clock.at - startedAt >= 400, 'the clock started only after the bounded wait');
+  assert.equal(clock.starts, 1, 'the generation was running when the wait ended');
+  // The wait is the configured 400 ms, not a longer one: the clock starts within WAIT_SLACK_MS of the wait's own
+  // 400 ms after the coach was reserved. A one-sided margin (a slow runner only adds to it); it is 3 s on the POSIX
+  // runners that carry it, where a wait of 5 s or the generation's end (never, here) would exceed it.
+  const reserved = events.find((row) => row.what === 'reserve');
+  assert.ok(reserved && clock.at - reserved.at <= 400 + WAIT_SLACK_MS, `the wait outlasted its 400 ms: ${JSON.stringify(events)}`);
   const done = events.find((row) => row.what === 'coach-done');
   assert.ok(done && clock.at <= done.at, 'the bounded wait ended before the slow generation did');
   assert.equal(clock.terminations, 0, 'the wait itself cancelled nothing');
