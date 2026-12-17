@@ -203,9 +203,9 @@ export function createGame({
   if (K === 0 && aiCount === 0) {
     throwBadConfig('AI 0명은 참가자가 있을 때만 허용됩니다.');
   }
-  if (K >= 1 && ((dealBias ?? 'off') !== 'off' || hints === 'on')) {
-    throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.', 'hints');
-  }
+  // One refusal, one text; the field is the setting that is not allowed.
+  if (K >= 1 && hints === 'on') throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.', 'hints');
+  if (K >= 1 && (dealBias ?? 'off') !== 'off') throwBadConfig('참가자가 있는 게임은 힌트와 편향 딜을 쓸 수 없습니다.', 'dealBias');
   // Every chip on the table must stay a safe integer: pots, the ICM and the summaries
   // add stacks up (a new game only; resume never calls createGame).
   if (!Number.isSafeInteger(startStack) || startStack < 1 || !Number.isSafeInteger(startStack * totalSeats)) {

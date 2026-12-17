@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeSetup, setupToArgs } from '../shared/game-setup.js';
 import { assertNewGameRules, createGameLoop, engineInitFlags, prepareGameSession } from '../tools/game-loop.js';
+import { JEV_CONFIG } from '../shared/opponent-runtime.js';
 
 // Issue 428: every setting engine init reads is checked, with the setting's own name,
 // before a launcher locks, stops or archives anything, and a new setup's chip total is
@@ -30,7 +31,16 @@ const ITEMS = [
   { name: 'hints', args: { hints: 'maybe' }, refusal: 'USAGE:hints', message: 'hints는 on 또는 off여야 합니다.', boot: true },
   { name: 'hints with a guest', args: { hints: 'on', participants: GUEST }, refusal: 'USAGE:hints', message: WITH_GUEST },
   { name: 'dealBias', args: { dealBias: 'wild' }, refusal: 'USAGE:dealBias', message: 'dealBias는 off/light/strong이어야 합니다.', boot: true },
-  { name: 'dealBias with a guest', args: { dealBias: 'light', participants: GUEST }, refusal: 'USAGE:hints', message: WITH_GUEST },
+  { name: 'dealBias with a guest', args: { dealBias: 'light', participants: GUEST }, refusal: 'USAGE:dealBias', message: WITH_GUEST },
+  { name: 'dealBias with a guest, hints off', args: { hints: 'off', dealBias: 'light', participants: GUEST }, refusal: 'USAGE:dealBias', message: WITH_GUEST },
+  { name: 'a JEV file with a runtime that takes none', args: { opponentRuntime: 'policy', jevConfigFile: '/unused.json' }, refusal: 'USAGE:opponentRuntime', message: 'invalid JEV config file' },
+  { name: 'cash with a level length', args: { mode: 'cash-training', levelEvery: 8 }, refusal: 'USAGE:mode', message: 'cash-training은 --level-every를 쓰지 않습니다.' },
+  { name: 'cash with a level time', args: { mode: 'cash-training', levelMinutes: 5 }, refusal: 'USAGE:mode', message: 'cash-training은 --level-minutes를 쓰지 않습니다.' },
+  { name: 'cash with an ante', args: { mode: 'cash-training', ante: 'bb' }, refusal: 'USAGE:mode', message: 'cash-training은 --ante와 --payouts를 쓰지 않습니다.' },
+  { name: 'cash with payouts', args: { mode: 'cash-training', payouts: 'winner-take-all' }, refusal: 'USAGE:mode', message: 'cash-training은 --ante와 --payouts를 쓰지 않습니다.' },
+  { name: 'tournament with a depth in big blinds', args: { mode: 'tournament', stackBb: 20 }, refusal: 'USAGE:mode', message: '--stack-bb와 --hands는 cash-training에서만 쓸 수 있습니다.' },
+  { name: 'cash with a zero depth', args: { mode: 'cash-training', stackBb: 0 }, refusal: 'USAGE:stack', message: '--stack-bb는 양의 안전 정수여야 합니다.' },
+  { name: 'ten seats under a payout rule', args: { ai: 8, mode: 'tournament', ante: 'bb', participants: GUEST }, refusal: 'USAGE:aiCount', message: 'PAYOUTS_INVALID: seats must be 2 to 9' },
   { name: 'showdownPolicy', args: { showdownPolicy: 'x' }, refusal: 'USAGE:showdownPolicy', message: '--showdown-policy는 open 또는 standard여야 합니다.', boot: true },
   { name: 'replayReveal', args: { replayReveal: 'x' }, refusal: 'USAGE:replayReveal', message: '--replay-reveal는 all 또는 showdown이어야 합니다.', boot: true },
   { name: 'spectatorCards', args: { spectatorCards: 'x' }, refusal: 'USAGE:spectatorCards', message: '--spectator-cards는 all 또는 public이어야 합니다.' },
@@ -46,7 +56,8 @@ const APP_ITEMS = [
   { name: 'replayReveal', setup: { replayReveal: 'x' }, field: 'replayReveal' },
   { name: 'opponentRuntime', setup: { opponentRuntime: 'x' }, field: 'opponentRuntime' },
   { name: 'hints with a guest', setup: { hints: 'on' }, guests: true, field: 'hints' },
-  { name: 'dealBias with a guest', setup: { dealBias: 'light' }, guests: true, field: 'hints' },
+  { name: 'dealBias with a guest', setup: { dealBias: 'light' }, guests: true, field: 'dealBias' },
+  { name: 'a tournament with a depth in big blinds', setup: { stackBb: 20 }, field: 'stackBb' },
   { name: 'participants file size', setup: {}, guests: true, hostName: 'h'.repeat(9000), field: 'participants' },
 ];
 
@@ -111,6 +122,45 @@ test('P2: the launcher refuses before it locks or stops anything: a forced boots
   }
 });
 
+test('P2b: a forced bootstrap checks the runtime the loop state names when none is given, before it stops anything', { timeout: LONG }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-boot-state-'));
+  const relay = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
+  t.after(() => { relay.kill('SIGTERM'); fs.rmSync(dir, { recursive: true, force: true }); });
+  const init = JSON.parse(execFileSync(process.execPath, [ENGINE_CLI, 'init', '--ai', '2', '--game-dir', dir], { encoding: 'utf8' }));
+  fs.writeFileSync(path.join(dir, 'lock.json'), JSON.stringify({ serverPid: relay.pid, port: 8877, sessionToken: init.sessionToken, startedAt: new Date().toISOString() }));
+  fs.writeFileSync(path.join(dir, 'loop-state.json'), JSON.stringify({ opponentRuntime: 'unsupported' }));
+  const before = snapshot(dir);
+  const engineCalls = [];
+  const loop = createGameLoop({ gameDir: dir, resolver, opts: { port: 0, waitMs: 0, pace: 'instant', resultHoldSec: 0,
+    onEngineInvoke: (argv) => { engineCalls.push(argv[0]); } } });
+  try {
+    await assert.rejects(loop.bootstrap({ ai: 2, force: true }), { code: 'INVALID_OPPONENT_RUNTIME' });
+  } finally {
+    await loop.requestStop().catch(() => {});
+  }
+  assert.deepEqual(engineCalls, []);
+  assert.deepEqual(snapshot(dir), before);
+  assert.doesNotThrow(() => process.kill(relay.pid, 0), 'the relay is still running');
+});
+
+test('P3b: what the store launcher checked is what it writes: a caller that changes its objects while the launch waits changes nothing', { timeout: LONG }, async (t) => {
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-store-copy-'));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const guest = { playerId: 'h1', participantId: 'pa', name: 'Ann', extra: { notes: '' } };
+  const jev = { ...JEV_CONFIG };
+  const prepared = await prepareGameSession({ storeDir: store, ai: 2, port: 0, opponentRuntime: 'jev', hostName: 'Host', participants: [guest], jevConfig: jev },
+    { resolver, loopOptions: { jevPreflight: async () => {} },
+      onReserve: async () => { guest.extra.notes = 'x'.repeat(9000); jev.model = 'changed'; return null; } });
+  try {
+    const sessions = path.join(store, '.session-store', 'sessions');
+    const [id] = fs.readdirSync(sessions);
+    const players = JSON.parse(fs.readFileSync(path.join(sessions, id, 'players.json'), 'utf8'));
+    assert.ok(JSON.stringify(players).includes('Ann'));
+  } finally {
+    await prepared.loop.requestStop().catch(() => {});
+  }
+});
+
 test('P3: the store launcher refuses before it locks the store or makes a session', { timeout: LONG }, async (t) => {
   for (const item of ITEMS) {
     const store = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-store-'));
@@ -121,7 +171,7 @@ test('P3: the store launcher refuses before it locks the store or makes a sessio
   }
 });
 
-async function parkedApp(t, { hostName = 'Host', totalSeats = 3 } = {}) {
+async function parkedApp(t, { hostName = 'Host', totalSeats = 3, earlier: earlierRow } = {}) {
   const { createSessionManager } = await import('../tools/session-manager.js');
   const { prepareSession, commitSession } = await import('../engine/session-catalog.js');
   const { initializePreparedSession } = await import('../tools/game-loop.js');
@@ -142,11 +192,11 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3 } = {}) {
   // A replacement the app accepted earlier that its own check now refuses (nine seats at
   // 1.1e15): it leaves the game parked, which is the state a replacement can be asked in.
   const guests = [{ playerId: 'h1', name: 'Ann', participantId: 'pa' }, { playerId: 'h2', name: 'Bob', participantId: 'pb' }];
-  const setup = normalizeSetup({ mode: 'tournament', stack: 1100000000000000, hostName: 'Host', totalSeats: 9, actionTimeoutSec: 60, participants: guests });
+  const setup = earlierRow?.setup ?? normalizeSetup({ mode: 'tournament', stack: 1100000000000000, hostName: 'Host', totalSeats: 9, actionTimeoutSec: 60, participants: guests });
   const earlier = { requestId: randomUUID(), expectedInstanceId: 'earlier', expectedAppRevision: 0,
     expectedGameId: reservation.gameId, expectedSelectionVersion: reservation.selectionVersion, kind: 'replace-current', setup };
   fs.writeFileSync(path.join(root, '.app', 'commands', `${earlier.requestId}.json`), JSON.stringify({ ...earlier, payload: JSON.stringify(earlier), setup,
-    roomLocked: false, status: 'accepted', acceptedAt: new Date().toISOString() }));
+    roomLocked: false, status: 'accepted', acceptedAt: new Date().toISOString(), ...(earlierRow?.jevConfig ? { jevConfig: earlierRow.jevConfig } : {}) }));
   fs.writeFileSync(path.join(prepared.sessionDir, '.app-setup.json'), JSON.stringify({ mode: 'tournament', aiCount: 5, stack: 1100000000000000 }));
   const room = { guests: [{ name: 'Ann', participantId: 'pa' }, { name: 'Bob', participantId: 'pb' }], hostName, totalSeats: 9, locked: [], unlocked: [] };
   const fake = {
@@ -156,6 +206,7 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3 } = {}) {
     unlock: (requestId) => room.unlocked.push(requestId),
     bind() {},
   };
+  const gameBefore = snapshot(prepared.sessionDir);
   manager = createSessionManager({ storeDir: root, room: fake, resolver });
   t.after(() => manager.close());
   await manager.initialize();
@@ -167,8 +218,32 @@ async function parkedApp(t, { hostName = 'Host', totalSeats = 3 } = {}) {
     return { requestId: randomUUID(), expectedInstanceId: snap.instanceId, expectedAppRevision: snap.appRevision,
       expectedGameId: snap.gameId, expectedSelectionVersion: snap.selectionVersion, kind, ...extra };
   };
-  return { manager, root, room, ask, sessionDir: prepared.sessionDir };
+  return { manager, root, room, ask, sessionDir: prepared.sessionDir, gameBefore, gameId: reservation.gameId, fake };
 }
+
+test('P4b: a journaled replacement that carries its own JEV descriptor is checked with it before the current game is ended', { timeout: LONG }, async (t) => {
+  const setup = normalizeSetup({ mode: 'cash-training', aiCount: 2, opponentRuntime: 'jev' });
+  const { manager, sessionDir, gameBefore, gameId, fake, root } = await parkedApp(t, { totalSeats: 3, earlier: { setup, jevConfig: { schemaVersion: 1 } } });
+  // The row is refused for its own descriptor: the game it would replace is still the current one, as it was.
+  assert.equal(manager.snapshot().state, 'paused');
+  assert.equal(manager.snapshot().gameId, gameId);
+  assert.equal(snapshot(sessionDir)['state.json'], gameBefore['state.json']);
+  // The same for a restart the earlier app accepted to abort a game it could not recover.
+  const parked = manager.snapshot();
+  await manager.close();
+  const body = { requestId: randomUUID(), expectedInstanceId: 'earlier', expectedAppRevision: 0,
+    expectedGameId: parked.gameId, expectedSelectionVersion: parked.selectionVersion, kind: 'restart' };
+  const row = { ...body, payload: JSON.stringify(body), setup, jevConfig: { schemaVersion: 1 }, roomLocked: false, status: 'accepted', acceptedAt: new Date().toISOString(),
+    recovery: { kind: 'abort-unrecoverable', mode: 'abort', gameId: parked.gameId, selectionVersion: parked.selectionVersion, gameEpoch: parked.gameEpoch, reason: 'BAD_PLAYER_RECOVERY' } };
+  fs.writeFileSync(path.join(root, '.app', 'commands', `${body.requestId}.json`), JSON.stringify(row));
+  const { createSessionManager } = await import('../tools/session-manager.js');
+  const second = createSessionManager({ storeDir: root, room: fake, resolver });
+  t.after(() => second.close());
+  await second.initialize();
+  assert.equal(second.receipt(body.requestId).status, 'failed');
+  assert.equal(second.snapshot().gameId, gameId);
+  assert.equal(snapshot(sessionDir)['state.json'], gameBefore['state.json']);
+});
 
 test('P4: the app refuses a replacement before accepting it, and the current game stays as it was', { timeout: LONG }, async (t) => {
   const { manager, root, room, ask, sessionDir } = await parkedApp(t);
@@ -371,6 +446,9 @@ test('P8: the check and engine init answer alike over a grid of settings', { tim
     const bare = Buffer.byteLength(JSON.stringify({ schemaVersion: 1, hostName: '', participants: args.participants }));
     rows.push({ ...args, hostName: 'h'.repeat(8192 + over - bare) });
   }
+  // No host name given: the launcher writes the default one, and a guest may not take it.
+  rows.push({ ai: 2, participants: [{ playerId: 'h1', participantId: 'p0', name: '호스트' }] });
+  rows.push({ ai: 2, participants: [{ playerId: 'h1', participantId: 'p0', name: 'Guest0' }] });
   for (let i = 0; i < 150; i += 1) rows.push(make(Object.fromEntries(Object.entries(DIMS).map(([key, values]) => [key, pick(values)]))));
   const T = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-428-grid-'));
   try {

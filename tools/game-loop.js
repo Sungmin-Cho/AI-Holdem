@@ -761,7 +761,7 @@ function copyPayoutList(payouts) {
 // Input: plain JSON values (defined at rulesOfRecord, shared/hand-replay.js).
 export function assertNewGameRules({
   mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts, participants, hostName,
-  opponentRuntime, showdownPolicy, replayReveal, hints, dealBias, spectatorCards, jevConfig,
+  opponentRuntime, showdownPolicy, replayReveal, hints, dealBias, spectatorCards, jevConfig, jevConfigFile,
 } = {}) {
   // `field` names the setup key, for the app's INVALID_SETUP answer.
   const refuse = (field, message) => { throw Object.assign(codedError('USAGE', message), { field }); };
@@ -787,11 +787,14 @@ export function assertNewGameRules({
   for (const [field, value] of Object.entries({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, anteBbPercent })) {
     if (value !== undefined && typeof value !== 'string' && typeof value !== 'number') refuse(field === 'ai' ? 'aiCount' : field, `${field} 값의 형식이 올바르지 않습니다.`);
   }
-  // The policies, hints and the room's choice are text: a list or an object would read as
-  // the text it prints as.
+  // The serialization turns these into text as well: a list or an object reads as the text it
+  // prints as, so a value that is not text is refused by its own name.
   for (const [field, value] of Object.entries({ showdownPolicy, replayReveal, hints, dealBias, spectatorCards })) {
     if (value !== undefined && typeof value !== 'string') refuse(field, `${field} 값의 형식이 올바르지 않습니다.`);
   }
+  // A JEV config file is read by init only for the JEV runtime (the launcher writes its own
+  // for that runtime and replaces this one).
+  if (jevConfigFile && opponentRuntime !== 'jev') refuse('opponentRuntime', 'invalid JEV config file');
   if (payouts !== undefined && typeof payouts !== 'string'
     && !(Array.isArray(payouts) && payouts.length > 0 && payouts.every((share) => Number.isSafeInteger(share)))) {
     refuse('payouts', '상금 구조는 프리셋 id 또는 정수 몫 목록입니다.');
@@ -823,6 +826,11 @@ export function assertNewGameRules({
   } catch (error) {
     if (error.code === 'BAD_CONFIG') refuse(error.field ?? 'setup', error.message);
     if (error.code !== 'USAGE' || error.field !== undefined) throw error;
+    // The default payout rule reads the table size too: a table of more than nine seats is
+    // refused in its words (init's own text) when no payout structure was asked for - the
+    // setting at fault is then the seat count. A structure that was named is refused as named.
+    const seatCount = 1 + (roster?.length ?? 0) + Number(flags.ai);
+    if (error.flag === '--payouts' && flags.payouts === undefined && seatCount > 9) refuse('aiCount', error.message);
     refuse(INIT_FLAG_FIELDS[error.flag] ?? 'stack', error.message);
   }
 }
@@ -9265,9 +9273,10 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     // index before the first await, so a caller that keeps the array cannot change it.
     payouts = copyPayoutList(payouts);
     // Issue 428: every setting init will read is checked here, before the lock and before the
-    // running relay is stopped (the runtime an explicit option names, as init would be told).
+    // running relay is stopped. The runtime init is told is the explicit one or else the one
+    // the loop state names (read here, so a state that names none init takes is refused too).
     if (!preinitialized) assertNewGameRules({ mode, ai, stack, stackBb, blinds, hands, levelEvery, levelMinutes, ante, anteBbPercent, payouts,
-      opponentRuntime, showdownPolicy, replayReveal, hints, dealBias });
+      opponentRuntime: opponentRuntime ?? opponentRuntimeOf(), showdownPolicy, replayReveal, hints, dealBias });
     if (opponentRuntime !== undefined) {
       validateOpponentRuntime(opponentRuntime);
       if (opts.opponentRuntime !== undefined && opponentRuntime !== opts.opponentRuntime) throw jevError('OPPONENT_RUNTIME_MISMATCH');
@@ -10428,9 +10437,18 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   args.payouts = copyPayoutList(args.payouts);
   // The roster counts the seats the payouts are checked on, and init seats it.
   if (Array.isArray(args.participants)) {
-    args.participants = args.participants.map((row) => (row && typeof row === 'object' ? { ...row } : row));
+    // Each row as the participants file will hold it (JSON): nothing nested stays shared with
+    // the caller, so the size checked is the size written.
+    args.participants = args.participants.map((row) => {
+      if (!row || typeof row !== 'object') return row;
+      try { return JSON.parse(JSON.stringify(row)); } catch { return { ...row }; }
+    });
   }
-  if (!args.resume && args.storeDir !== undefined) assertNewGameRules(args);
+  if (!args.resume && args.storeDir !== undefined) {
+    assertNewGameRules(args);
+    // The descriptor the launcher writes for the JEV runtime: the checked, canonical copy.
+    if (args.opponentRuntime === 'jev') args.jevConfig = validateJevConfig(args.jevConfig ?? JEV_CONFIG);
+  }
   if (!args.resume && args.opponentRuntime === 'jev' && args.ai !== 0) await (loopOptions.jevPreflight ?? preflightJev)();
   loopOptions = { ...loopOptions, pace:args.pace ?? loopOptions.pace,
     ...((args.resultHoldSec ?? loopOptions.resultHoldSec) !== undefined ? { resultHoldSec: args.resultHoldSec ?? loopOptions.resultHoldSec } : {}),

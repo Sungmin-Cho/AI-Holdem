@@ -136,8 +136,8 @@ export function normalizeSetup(input = {}) {
     if (value.stack === undefined) value.stackBb ??= 100;
     value.hands ??= 20;
   } else {
-    if (value.stackBb !== undefined || value.hands !== undefined)
-      throw setupError("hands");
+    if (value.stackBb !== undefined) throw setupError("stackBb");
+    if (value.hands !== undefined) throw setupError("hands");
     value.stack ??= 5000;
     // Lobby tournaments level up by time unless a hand period is chosen; the
     // CLI keeps its own default of eight hands (cliModeDefaults adds none).
@@ -176,7 +176,8 @@ export function normalizeSetup(input = {}) {
     if (aiCount < 0 || aiCount > 8) throw setupError("aiCount");
     value.aiCount = aiCount;
     if (k >= 1) {
-      if (value.hints !== "off" || value.dealBias !== "off") throw setupError("hints");
+      if (value.hints !== "off") throw setupError("hints");
+      if (value.dealBias !== "off") throw setupError("dealBias");
       if (aiCount === 0 && (value.mirrorSelf || value.exploitSelf)) throw setupError("mirrorSelf");
       if (value.actionTimeoutSec === 0) throw setupError("actionTimeoutSec");
       value.actionTimeoutSec ??= 60;
