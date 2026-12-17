@@ -151,9 +151,10 @@ test('P3b: what the store launcher checked is what it writes: a caller that chan
   const guest = { playerId: 'h1', participantId: 'pa', name: 'Ann', extra: { notes: '' } };
   const jev = { ...JEV_CONFIG };
   const host = ['Host'];
-  const prepared = await prepareGameSession({ storeDir: store, ai: 2, port: 0, opponentRuntime: 'jev', hostName: host, participants: [guest], jevConfig: jev },
+  const hints = ['off'];
+  const prepared = await prepareGameSession({ storeDir: store, ai: 2, port: 0, opponentRuntime: 'jev', hostName: host, hints, participants: [guest], jevConfig: jev },
     { resolver, loopOptions: { jevPreflight: async () => {} },
-      onReserve: async () => { guest.extra.notes = 'x'.repeat(9000); jev.model = 'changed'; host[0] = 'Ann'; return null; } });
+      onReserve: async () => { guest.extra.notes = 'x'.repeat(9000); jev.model = 'changed'; host[0] = 'Ann'; hints[0] = 'on'; return null; } });
   try {
     const sessions = path.join(store, '.session-store', 'sessions');
     const [id] = fs.readdirSync(sessions);

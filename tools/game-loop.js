@@ -711,6 +711,10 @@ export function initArgText(value) {
   return /^-?\d+$|^\d+\/\d+$|^\d+(,\d+)*$/.test(text) ? text.replace(/\d+/g, (digits) => digits.replace(/^0+(?=\d)/, '')) : text;
 }
 
+// A list or object given for a text option reads as the text it prints as (the text init is
+// told). It is fixed to that text once, so the value checked is the value passed on.
+const initText = (value) => (value !== null && typeof value === 'object' ? String(value) : value);
+
 export function engineInitFlags(args = {}) {
   const extra = [];
   if (args.stack !== undefined) extra.push('--stack', initArgText(args.stack));
@@ -9267,6 +9271,10 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     // Issue 406: the payout list init receives is the one checked here - a copy taken by
     // index before the first await, so a caller that keeps the array cannot change it.
     payouts = copyPayoutList(payouts);
+    showdownPolicy = initText(showdownPolicy);
+    replayReveal = initText(replayReveal);
+    hints = initText(hints);
+    dealBias = initText(dealBias);
     // Issue 428: every setting init will read is checked here, before the lock and before the
     // running relay is stopped. The runtime init is told is the explicit one or else the one
     // the loop state names (read here, so a state that names none init takes is refused too).
@@ -10430,6 +10438,7 @@ export async function prepareGameSession(args, { resolver, loopOptions = {}, onR
   // which checks the settings it is given (they may arrive only there).
   args = { ...args };
   args.payouts = copyPayoutList(args.payouts);
+  for (const field of ['showdownPolicy', 'replayReveal', 'hints', 'dealBias', 'spectatorCards']) args[field] = initText(args[field]);
   // The host name goes into the participants file as JSON: kept as the value that was checked.
   if (args.hostName !== undefined && typeof args.hostName !== 'string') {
     try { args.hostName = JSON.parse(JSON.stringify(args.hostName)); } catch { /* left for the check to refuse */ }
