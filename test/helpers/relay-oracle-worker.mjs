@@ -18,7 +18,7 @@ import { createSessionControl } from '../../tools/session-control.js';
 // `node --test` with no file list runs every file under test/, this one too: run that way, outside the
 // oracle's worker, it patches nothing and does nothing.
 const inOracle = !isMainThread && workerData?.relayOracle === true;
-const { port, flag, root, token, recordWaitMs, fault } = inOracle ? workerData : {};
+const { port, flag, root, token, fault } = inOracle ? workerData : {};
 const epoch = inOracle ? gameEpochOf(token) : null;
 const CONTROL_FILE = '.session-control.json';
 
@@ -98,11 +98,14 @@ async function http(relay, endpoint, { method = 'GET', body, seat = null } = {})
   const response = await fetch(url, { method, ...(method === 'GET' ? {} : { body }), headers: { ...(seat === null ? {} : forwardedFrom(seat)), ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) } });
   return { status: response.status, contentType: response.headers.get('content-type'), text: await response.text() };
 }
-// A condition on the records the relay wrote to a stream: checked again as each record arrives.
+// A condition on the records the relay wrote to a stream: checked again as each record arrives, for as long as
+// `waitMs` (none once the frame it waits for has been lost, `loseFrame`: nothing else will come).
+const RECORD_WAIT_MS = 20000;
+let waitMs = RECORD_WAIT_MS;
 async function waitFor(what, predicate) {
-  const deadline = Date.now() + recordWaitMs;
+  const from = Date.now();
   while (!predicate()) {
-    const left = deadline - Date.now();
+    const left = from + waitMs - Date.now();
     if (left <= 0) throw new Error(`relay recording: timed out waiting for ${what}`);
     let waker;
     const arrived = new Promise((resolve) => { waker = resolve; wakers.add(waker); });
@@ -129,7 +132,7 @@ async function attachStream(relay, after) {
         const parts = (rest + decoder.decode(value, { stream: true })).split('\n\n');
         rest = parts.pop();
         for (const record of parts) {
-          if (fault?.loseFrame !== undefined && record.startsWith(`id: ${fault.loseFrame}\n`)) { delete fault.loseFrame; continue; }
+          if (fault?.loseFrame !== undefined && record.startsWith(`id: ${fault.loseFrame}\n`)) { delete fault.loseFrame; waitMs = 0; continue; }
           stream.records.push(record);
         }
         if (parts.length) wake();
@@ -183,7 +186,7 @@ async function closeLive() {
 // An op or a read that failed leaves the relay where its history no longer says (a publication it committed,
 // its frame not seen, say): that relay and its store are let go, and the next call starts from a fresh store.
 async function discardLive() {
-  parking = null; replacing = false;
+  parking = null; replacing = false; waitMs = RECORD_WAIT_MS;
   await closeLive().catch(() => {});
 }
 async function freshLive() {
@@ -217,7 +220,7 @@ async function apply(op) {
     if (answer.status === 200) await waitFor('the action\'s hint-clear', () => stream.records.slice(from).some((record) => record.startsWith('event: hint-clear\n')));
     if (parked) {
       // The long poll the loop parked on this decision: the acceptance answers it, and nothing else does.
-      const result = await Promise.race([parked.answer, pause(answer.status === 200 ? recordWaitMs : 50).then(() => 'open')]);
+      const result = await Promise.race([parked.answer, pause(answer.status === 200 ? RECORD_WAIT_MS : 50).then(() => 'open')]);
       if (answer.status === 200) {
         if (result === 'open' || result === null) throw new Error('relay recording: an accepted action did not answer the parked wait');
         live.parked.delete(op.decisionId);

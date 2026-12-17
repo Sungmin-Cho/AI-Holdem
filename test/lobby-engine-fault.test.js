@@ -419,9 +419,11 @@ test('#383 path 1: after resume the poll presses the retry of a refused fold, th
 // :825 there), the last two also to snapshot reads and stream requests, and 409 APP_UNAVAILABLE when its
 // upstream connection is lost before the relay's headers.
 // Not recorded: a non-null `hint` and what a hint proof's mismatch writes (hints are off), `review`,
-// `training`, `trainingAnnotations` and `handReplays`, the frames and snapshots of participants, the loop's views
-// between APPLIED_VIEW and NEXT_VIEW (the rest of hand 1 and its result), and the relay's 503s of a
-// recovery (server/server.js:1264, :1797).
+// `training`, `trainingAnnotations` and `handReplays`, the frames and snapshots of participants, and the relay's
+// 503s of a recovery (server/server.js:1264, :1797). Nor, in the #383 cases and runs, the loop's views between
+// APPLIED_VIEW and NEXT_VIEW (the rest of the hand, its result, and the next hand up to the host): they say nothing
+// of the table while the AI seats play (`abridged`, relayRecording's publish). The cases of #397 and #403 that go on
+// to the next decision publish each of those.
 // Nor is the browser's behaviour in general (CSS, hiding through the DOM, fetch), beyond what the fake
 // table and the page's fetch model: the dock's nesting and what hides its nodes (fakeTable), and a request
 // built as fetch builds it (a Request on the page's origin). A change that hides the retry or the notice,
@@ -1327,9 +1329,30 @@ function appTable(network, clock, relay) {
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 // #397 b2: the views whose engine step ended a hand (engine/cli.js applyEnvelope, `handOver`): the loop
-// publishes such a step with the hold of its result (resultHoldOf, below).
-const HAND_OVER = new Set();
-const noteHandOver = (state, view) => { if (legalFor(state).handOver) HAND_OVER.add(view); return view; };
+// publishes such a step with the hold of its result (resultHoldOf, below). #397 b8: each with the settings of its
+// game the hold goes by: the lobby's form sends a normal pace and four seconds of a result (server/public/lobby.html
+// :218-219); the journey starts its game at an instant pace (test/browser/lobby-session-journey.mjs:145), in which no
+// street is held.
+const HAND_OVER = new Map(), LOBBY_HOLD = { pace: 'normal', resultHoldSec: 4 }, JOURNEY_HOLD = { pace: 'instant', resultHoldSec: 4 };
+// #397 b8: a game as the engine plays it for the host: each of its steps, in order, with the host's view after it and
+// who acted in it (none: a hand's start), and, by that view, where it stands among them (STEP_OF) and its public
+// events. Each engine command that changes the state saves it one version up. The loop publishes every one of them
+// (tools/game-loop.js runAtomicStepPublish; `publish` of relayRecording, and playTo, below).
+const STEP_OF = new WeakMap();
+function enginePlay(hold) {
+  const steps = [], EVENTS_OF = new Map();
+  const step = (result, by = null) => {
+    const state = { ...result.state, stateVersion: result.state.stateVersion + 1 }, view = viewFor(state, HOST_ID);
+    const events = result.events.filter(({ visibility }) => visibility === 'public');
+    if (legalFor(state).handOver) HAND_OVER.set(view, hold);
+    STEP_OF.set(view, { steps, at: steps.length }); EVENTS_OF.set(view, events);
+    steps.push({ view, by });
+    return { state, events };
+  };
+  return { EVENTS_OF, step, shown: () => steps.at(-1).view };
+}
+// The host's view after the engine's `count`-th step from the one after which it was `view`.
+const viewAfter = (view, count = 1) => { const { steps, at } = STEP_OF.get(view); return steps[at + count].view; };
 // The host's views as the engine projects them (engine/views.js viewFor, as engine/cli.js:402-413 hands
 // them to the loop), in a game set up as the lobby journey's is: the settings the journey starts with
 // (test/browser/lobby-session-journey.mjs:190-220; the lobby's defaults, shared/game-setup.js, with the
@@ -1351,7 +1374,7 @@ const noteHandOver = (state, view) => { if (legalFor(state).handOver) HAND_OVER.
 // host is hand 1's big blind, every AI seat calls, and the fold's decision is a free check; on seat 2 the
 // host acts first in hand 1 and is hand 2's big blind, every AI seat calls, and the next decision is a
 // free check. When AI seats act before the host in hand 2, NEXT_VIEW is the host's decision after them,
-// with the events of the step that opened it (the publications between are not reproduced).
+// with the events of the step that opened it. (#397 b8: the steps between are kept too, STEP_OF.)
 // `raises` ({ 1: shape, 2: shape }): in that hand the first AI seat to act before the host raises, as the
 // lobby's policy may, and the seats after it fold: the host's decision there faces that raise. Its shape:
 // 'least', the least raise the engine allows (the host can call or raise over a range); 'short', a raise
@@ -1373,8 +1396,7 @@ const RAISE_SHAPES = {
 // and the host folds its free check (#397 b3: the coach writes a note of its own only for a hand with a
 // decision of the host's, tools/game-loop.js:6276-6281).
 function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null, policySeed = null, played = 0 } = {}) {
-  const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
-  const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
+  const { EVENTS_OF, step, shown } = enginePlay(JOURNEY_HOLD), saved = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
   const raised = new Set(), before = { 1: 0, 2: 0, 3: 0 };
   // The hand the host wins without a decision: its big blind, every AI seat folding to it.
   const walkOver = (state, hand) => {
@@ -1426,7 +1448,7 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   };
   const names = generatePersonas(5, { excludeNames: ['나'] }).map((persona) => persona.name);
   // Hand 1's start, the step that opens the host's decision when the host acts first.
-  let { state, events } = step(startHand(save(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
+  let { state, events } = step(startHand(saved(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names,
     mode: 'cash-training', startStackBb: 100, handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off',
     dealBias: 'strong', hostName: '나', button })), { rng }));
   for (let hand = 1; hand <= played; hand += 1) {
@@ -1442,9 +1464,9 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   if (policy) ({ state, events } = untilHost(state, events));
   const foldHand = policy ? state.handNo : walkIn === 1 ? 2 : 1;
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, foldHand));
-  const fold = viewFor(state, HOST_ID), foldEvents = events;
+  const fold = shown(), foldEvents = events;
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
-  const applied = noteHandOver(state, viewFor(state, HOST_ID)), appliedEvents = events;
+  const applied = shown(), appliedEvents = events;
   while (state.hand && legalFor(state).toAct) ({ state, events } = policy ? policy(state) : aiActs(state));
   let opensNext;
   if (policy) {
@@ -1457,7 +1479,7 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   }
   const nextHand = policy ? state.handNo : walkIn === null ? 2 : 3;
   while (legalFor(state).toAct !== HOST_ID) ({ state, events } = aiActs(state, nextHand));
-  const next = viewFor(state, HOST_ID), nextEvents = events;
+  const next = shown(), nextEvents = events;
   assert.ok(nextHand > foldHand && nextHand <= foldHand + 2, `the recovered decision is in the hand after the fold's, or the one after a walk: hands ${foldHand} and ${nextHand}`);
   // A hand whose first action is the host's has no raise before it.
   assert.deepEqual([foldHand, nextHand].map((hand) => raised.has(hand)), [foldHand, nextHand].map((hand) => Boolean(raises[hand]) && before[hand] > 0), 'an AI seat raised before the host where one acted first');
@@ -1467,7 +1489,7 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   }
   // NEXT_APPLIED_VIEW: the view right after the host folds the next decision too (no host decision).
   ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
-  const nextApplied = noteHandOver(state, viewFor(state, HOST_ID)), nextAppliedEvents = events;
+  const nextApplied = shown();
   assert.deepEqual([nextApplied.handNo, nextApplied.legal], [nextHand, undefined], `the host folds the next decision in hand ${nextHand}`);
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.legal, next.handNo, next.legal?.toAct],
     [foldHand, HOST_ID, foldHand, undefined, nextHand, HOST_ID], `the host folds in hand ${foldHand}, and hand ${nextHand} opens on the host`);
@@ -1477,22 +1499,23 @@ function journeyViews(button, { raises = {}, strictShapes = true, walkIn = null,
   assert.ok(fold.legal.stateVersion >= 2 && next.legal.stateVersion > fold.legal.stateVersion + 1,
     `the saved versions: the fold's decision ${fold.legal.stateVersion}, the next ${next.legal.stateVersion}`);
   if (opensNext) assert.ok(['hand_start', 'blinds_posted'].every((type) => nextEvents.some((event) => event.type === type)), `hand ${nextHand} starts with its events`);
-  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next, NEXT_APPLIED_VIEW: nextApplied,
-    EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [next, nextEvents], [nextApplied, nextAppliedEvents]]) };
+  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, NEXT_VIEW: next, NEXT_APPLIED_VIEW: nextApplied, EVENTS_OF };
 }
 // #397 b7: a tournament as the lobby starts one, before its first hand: the setup with the lobby's own defaults
 // (shared/game-setup.js normalizeSetup: the fair deal, hints off, an open showdown), the engine's init flags the loop
 // makes of it (engineInitFlags), init's reading of those (resolveInitOptions), and the game init builds and saves
 // (engine/cli.js cmdInit, engine/game-archive.js initGameDir). `table`: what init draws, fixed here: the AI seats'
-// names, the button, the seats' order.
+// names, the button, the seats' order. #397 b8: the AI seats are LLM players', the host's choice on that form: the
+// loop publishes whatever legal action of theirs the engine took (tools/game-loop.js decideWithWatchdog), where the
+// lobby's default, the local policy, never takes some of those the cases have (an all-in of a hundred big blinds).
 const lobbyTournament = (input, table) => {
-  const setup = normalizeSetup({ mode: 'tournament', ...input }), { aiCount, participants, hostName = '나' } = setup, args = engineInitFlags(setup);
+  const setup = normalizeSetup({ mode: 'tournament', opponentRuntime: 'llm', ...LOBBY_HOLD, ...input }), { aiCount, participants, hostName = '나' } = setup, args = engineInitFlags(setup);
   const flags = Object.fromEntries(Array.from({ length: args.length / 2 }, (_, i) => [args[2 * i].slice('--'.length), args[2 * i + 1]]));
   const state = createGame({ aiCount, participants, hostName, hints: flags.hints, dealBias: flags['deal-bias'], showdownPolicy: flags['showdown-policy'],
     replayReveal: flags['replay-reveal'], ...resolveInitOptions(flags, { aiCount, participants }), ...table });
   state.config.opponentRuntime = flags['opponent-runtime'];
-  assert.deepEqual([state.config.opponentRuntime, state.config.dealBias, state.config.hints], ['policy', 'off', 'off'], 'the lobby\'s defaults');
-  return { ...state, policySeed: '5e'.repeat(32), sessionToken: 'session-token-383', stateVersion: 1 };
+  assert.deepEqual([state.config.opponentRuntime, state.config.dealBias, state.config.hints], ['llm', 'off', 'off'], 'LLM players, and the lobby\'s defaults');
+  return { ...state, sessionToken: 'session-token-383', stateVersion: 1 };
 };
 // What a host's view says once a hand is over, or the game: nobody's turn, and no decision. (Looked at here, apart
 // from the recorded relay, which is given the view and cannot tell.)
@@ -1508,30 +1531,26 @@ const assertNoTurn = (view, what) => assert.deepEqual([view.toAct, view.legal, v
 const TIMED_LEVEL_MINUTES = 2, TIMED_PAUSED_AT = 121_000, TIMED_RESUMED_AT = 125_000;
 const timedPlayMs = (ms) => (ms < TIMED_PAUSED_AT ? ms : ms < TIMED_RESUMED_AT ? TIMED_PAUSED_AT : ms - (TIMED_RESUMED_AT - TIMED_PAUSED_AT));
 const TIMED_VIEWS = (() => {
-  const save = (state) => ({ ...state, stateVersion: state.stateVersion + 1 });
-  const step = ({ state, events }) => ({ state: save(state), events: events.filter((event) => event.visibility === 'public') });
+  const { EVENTS_OF, step, shown } = enginePlay(LOBBY_HOLD);
   const rng = mulberry32(383), [{ name }] = generatePersonas(1, { excludeNames: ['나'] });
-  let { state, events } = step(startHand(lobbyTournament({ aiCount: 1, stack: 125, levelMinutes: TIMED_LEVEL_MINUTES }, { names: [name], button: 1 }), { rng, playMs: 0 }));
-  const fold = viewFor(state, HOST_ID), foldEvents = events;
-  ({ state, events } = step(applyAction(state, HOST_ID, 'fold')));
-  const applied = noteHandOver(state, viewFor(state, HOST_ID)), appliedEvents = events;
+  let events, { state } = step(startHand(lobbyTournament({ aiCount: 1, stack: 125, levelMinutes: TIMED_LEVEL_MINUTES }, { names: [name], button: 1 }), { rng, playMs: 0 }));
+  const fold = shown();
+  ({ state } = step(applyAction(state, HOST_ID, 'fold')));
+  const applied = shown();
   ({ state, events } = step(startHand(state, { rng, playMs: timedPlayMs(TIMED_RESUMED_AT) })));
-  const hand2 = viewFor(state, HOST_ID), hand2Events = events;
-  ({ state, events } = step(applyAction(state, legalFor(state).toAct, 'call')));
-  const over = noteHandOver(state, viewFor(state, HOST_ID)), overEvents = events;
+  const hand2 = shown(), hand2Events = events;
+  step(applyAction(state, legalFor(state).toAct, 'call'));
+  const over = shown();
   assert.deepEqual([fold.handNo, fold.legal?.toAct, applied.handNo, applied.handInProgress, applied.legal, hand2.handNo, hand2.level, hand2.legal, over.handNo, over.gameOver],
     [1, HOST_ID, 1, false, undefined, 2, 1, undefined, 2, true], 'the host\'s fold ends hand 1, hand 2 starts a level up, and the AI\'s call ends the game');
   assert.ok(hand2Events.some((event) => event.type === 'level_up'), 'hand 2\'s start raises the level');
-  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, HAND2_VIEW: hand2, OVER_VIEW: over, NEXT_VIEW: hand2, NEXT_APPLIED_VIEW: undefined,
-    EVENTS_OF: new Map([[fold, foldEvents], [applied, appliedEvents], [hand2, hand2Events], [over, overEvents]]) };
+  return { FOLD_VIEW: fold, APPLIED_VIEW: applied, HAND2_VIEW: hand2, OVER_VIEW: over, NEXT_VIEW: hand2, NEXT_APPLIED_VIEW: undefined, EVENTS_OF };
 })();
 // #397 b6: the views of a tournament with a participant, as the engine plays it (levels by hands): the host's
 // decision that opens hand 1, which it folds (APPLIED_VIEW: the participant's turn); its decision in hand 2, on an
 // all-in that covers it (NEXT_VIEW); the view its call ends that hand with, the host out and the game going on
 // (OUT_VIEW); the participant's turn in hand 3 (TURN_VIEW), which the host watches; and the view the AI seat's
-// call of its all-in ends the game with, the participant out (OVER_VIEW). #397 b7: STEPS has every step of the
-// engine's in that game, in order, with who acted in it (none: a hand's start): the loop publishes each one's view
-// (playTo, below), none left out.
+// call of its all-in ends the game with, the participant out (OVER_VIEW).
 // SAVED: what the relay reads of the game as it takes each: the state the engine saved with it, the roster its init
 // wrote (engine/game-archive.js:437-454), and each human seat's view (engine/cli.js:346-355).
 const SAVED = new Map();
@@ -1542,17 +1561,15 @@ const SAVED = new Map();
 const ACTION_TIMEOUT_MS = 600_000;
 const SPECTATOR_VIEWS = (() => {
   const hostName = '호스트', participant = { playerId: 'h1', name: '민준', participantId: 'part-1' }, [persona] = generatePersonas(1, { excludeNames: [hostName, participant.name] });
-  const rng = mulberry32(406), EVENTS_OF = new Map(), STEPS = [];
+  const rng = mulberry32(406), play = enginePlay(LOBBY_HOLD);
   let state = lobbyTournament({ totalSeats: 3, participants: [participant], hostName, actionTimeoutSec: ACTION_TIMEOUT_MS / 1000, stack: 5000, levelEvery: 8 },
     { names: [persona.name], button: 2, seatOrder: [HOST_ID, participant.playerId, persona.playerId] });
   const players = [{ playerId: HOST_ID, name: hostName, kind: 'human' }, { ...participant, kind: 'human' }, { ...persona, kind: 'ai' }]
     .map((row) => ({ ...row, seat: state.seats.findIndex(({ playerId }) => playerId === row.playerId) }));
-  const step = (result, by = null) => {
-    state = { ...result.state, stateVersion: result.state.stateVersion + 1 };
-    const view = noteHandOver(state, viewFor(state, HOST_ID));
+  const step = (result, by) => {
+    ({ state } = play.step(result, by));
+    const view = play.shown();
     SAVED.set(view, { state, players, views: { [HOST_ID]: view, [participant.playerId]: viewFor(state, participant.playerId) } });
-    EVENTS_OF.set(view, result.events.filter((event) => event.visibility === 'public'));
-    STEPS.push({ view, by });
     return view;
   };
   const deal = () => step(startHand(state, { rng }));
@@ -1569,7 +1586,7 @@ const SPECTATOR_VIEWS = (() => {
   assert.equal(TURN_VIEW.toAct, 'h1', 'the host watches the participant\'s turn');
   assert.deepEqual([OUT_VIEW, TURN_VIEW, OVER_VIEW].map(({ handNo, handInProgress, gameOver, seats }) => [handNo, handInProgress, gameOver, seats.filter(({ out }) => out).map(({ playerId }) => playerId)]),
     [[2, false, false, [HOST_ID]], [3, true, false, [HOST_ID]], [3, false, true, [HOST_ID, 'h1']]], 'the host goes out of a game that goes on, and then the game ends');
-  return { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW: OUT_VIEW, OUT_VIEW, TURN_VIEW, OVER_VIEW, EVENTS_OF, STEPS };
+  return { FOLD_VIEW, APPLIED_VIEW, NEXT_VIEW, NEXT_APPLIED_VIEW: OUT_VIEW, OUT_VIEW, TURN_VIEW, OVER_VIEW, EVENTS_OF: play.EVENTS_OF };
 })();
 // Late in the session: the fold's decision in hand 19 and the recovered one in hand 20, its last.
 const LATE_VIEWS = journeyViews(1, { policySeed: 1, strictShapes: false, played: 18 });
@@ -1719,12 +1736,11 @@ function heldFrames(frames) {
 }
 const relayOracle = () => (RELAY_ORACLE ??= createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault relay' }));
 // The loop's hold of a hand its step ended (tools/game-loop.js publishEnvelope :4739-4751), from `startAt`: the
-// lobby's four seconds (shared/game-setup.js resultHoldSec), and a step for each street that step ran out.
-const RESULT_HOLD_MS = 4000;
+// seconds the game's setup gives a result, and its pace's step for each street that step ran out (HAND_OVER).
 const resultHoldOf = (view, startAt) => {
-  const events = EVENTS_OF.get(view), { runoutStepMs } = PACE_PRESETS.normal;
+  const events = EVENTS_OF.get(view), { pace, resultHoldSec } = HAND_OVER.get(view), { runoutStepMs } = PACE_PRESETS[pace];
   const runoutStreets = events.some(({ type }) => type === 'showdown' || type === 'pot_award') ? events.filter(({ type }) => type === 'street').length : 0;
-  return { handNo: view.handNo, startAt, until: new Date(Date.parse(startAt) + RESULT_HOLD_MS + runoutStreets * runoutStepMs).toISOString(), runoutStepMs, runoutStreets };
+  return { handNo: view.handNo, startAt, until: new Date(Date.parse(startAt) + resultHoldSec * 1000 + runoutStreets * runoutStepMs).toISOString(), runoutStepMs, runoutStreets };
 };
 // The loop's long poll of the relay for the host's action (tools/game-loop.js waitMs :1101, waitOnlyForUser
 // :8395; with no turn deadline in a solo game it is always this long), and its drain's, which waits for nothing.
@@ -1842,7 +1858,11 @@ function relayRecording(oracle = relayOracle()) {
   // and wrote, and the loop's parked poll, which an accepted action answers.
   const reaches = (seat, request, body) => {
     let action = null;
-    const output = step({ type: 'action', seat, decisionId: request.decisionId ?? null, body }, ({ waitAnswer }) => {
+    // #397 b8: the relay writes the host's stream one record as it accepts an action, whichever seat's: the decision
+    // it held open closes (server/server.js handleAction :1694, clearHintClients); and none as it refuses one.
+    const closes = `event: hint-clear\ndata: ${JSON.stringify({ gameEpoch: GAME_EPOCH, decisionId: openTurn()?.decisionId ?? null })}`;
+    const output = step({ type: 'action', seat, decisionId: request.decisionId ?? null, body }, ({ answer, records: written, waitAnswer }) => {
+      assert.deepEqual(written, answer.status === 200 ? [closes] : [], `what the relay writes as it ${answer.status === 200 ? 'accepts' : 'refuses'} an action`);
       if (!waitAnswer) return;
       action = carried(request.decisionId, waitAnswer, request);
       assert.ok(action !== null, 'the accepted action answers the parked poll');
@@ -1891,11 +1911,13 @@ function relayRecording(oracle = relayOracle()) {
     // buildBody). #397 b2: a view whose step ended a hand (HAND_OVER) goes out with the hold of its result,
     // which starts `at` the publication (resultHoldOf). #397 b7: `at` is the publication's time, also of the clock it
     // carries and of the turn it opens: none comes before the one before it, and a new hand starts once the loop has
-    // held the result of the last (:10136), which nothing ends sooner here but a pause (`cut`).
+    // held the result of the last (:10136), which nothing ends sooner here but a pause (`cut`). #397 b8: `abridged`:
+    // this publication follows the last with the engine's steps between them left out, which the loop publishes too:
+    // the #383 cases and runs go so from the host's fold to its next decision, as they did before the recording.
     // #397 b1: the body as the loop's publisher builds it (buildBody's fields, in its order; the engine's step names the view in `views` as well, engine/cli.js:346-355),
     // and only what it sends: a publication with no view is a side one (`coach` here; checkEnvelope,
     // tools/publish.js:219-229), and a narration comes with a view. The frame the relay committed for it.
-    publish(next, { messages, applied, rejected, levelClock, coach, at: when = levelClock?.at } = {}) {
+    publish(next, { messages, applied, rejected, levelClock, coach, abridged = false, at: when = levelClock?.at } = {}) {
       assert.ok(next !== undefined || coach !== undefined, 'a publication carries a view or a side publication');
       assert.ok(messages === undefined || next !== undefined, 'the loop narrates with a view');
       // #397 b5: each view of a timed level (a tournament whose levels go by no count of hands: engine/hand.js:287)
@@ -1919,7 +1941,10 @@ function relayRecording(oracle = relayOracle()) {
       // turn's end, and of the clock to a spectator, is not worked out here.
       const game = SAVED.get(next);
       // #397 b7: the loop publishes what each of the engine's steps saved, the AI seats' too (runAtomicStepPublish).
-      if (game !== undefined && saved !== undefined && !viewOnly) assert.equal(game.state.stateVersion, saved.state.stateVersion + 1, 'the loop publishes the engine\'s next step, none left out');
+      if (next !== undefined && view !== undefined && next !== view && rejected === undefined && !abridged) {
+        const { steps, at: place } = STEP_OF.get(next);
+        assert.ok(place > 0 && steps[place - 1].view === view, 'the loop publishes the engine\'s next step, none left out');
+      }
       assert.ok(next === undefined ? saved === undefined : game === undefined || !viewOnly && levelClock === undefined, 'a game with a participant publishes each view once, with no side publication and no level\'s clock');
       if (next !== undefined) { body.view = next; body.views = game?.views ?? { [HOST_ID]: next }; }
       const turn = game === undefined ? null : legalFor(game.state);
@@ -2717,7 +2742,7 @@ async function pathOne(order, { note = '', editNote = null, nextNote = null, dro
     assert.ok(rec.receipt().requestId, 'the retry was accepted');
     wait(); app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId })); app.broadcast();
   };
-  const deal = () => { app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); };
+  const deal = () => { app.commit(rec.publish(NEXT_VIEW, { abridged: true })); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // `expected`: the poll's answers after its first, a press of the retry; 'retry' marks another press.
   const { steps, expected, refuse = false, holdReads = false, through = null } = {
@@ -2913,7 +2938,7 @@ async function pathThree(order, { note = '', editNote = null, nextNote = null, d
   // decision, and broadcasts each.
   const { rec } = relay;
   const applied = () => { applyDrained(app, rec); app.broadcast(); };
-  const nextDecision = () => { app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); };
+  const nextDecision = () => { app.commit(rec.publish(NEXT_VIEW, { abridged: true })); app.broadcast(); };
   const reconnect = async () => assert.equal(await app.reconnect(), true, 'the transport was waiting to reconnect');
   // The old view after the retry's STALE_DECISION: the bar up, fold enabled, and the notice shown. The
   // bare predicate the poll used before #383 takes this table as open. A player who presses fold there,
@@ -3332,7 +3357,7 @@ async function runAppOrder(path, stretches) {
     },
     G: () => resumePlay(app, relay.rec),
     T: () => relay.rec.wait(FOLD.decisionId),
-    N: () => app.commit(relay.rec.publish(NEXT_VIEW)),
+    N: () => app.commit(relay.rec.publish(NEXT_VIEW, { abridged: true })),
     D: () => app.broadcast(1),
     // A P before any retry was sent, or after the held answer was let through late, lets nothing through:
     // the run goes on as the same run without P from here, and meets every final check (#396).
@@ -3574,13 +3599,13 @@ async function foldElsewhere(relay, clock) {
   await actElsewhere(relay, clock, 'fold');
   return relay.rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
 }
-// #397 b7: the game of SPECTATOR_VIEWS goes on from the view the relay holds to `to`, the host's own actions apart:
-// the loop publishes the view of each of the engine's steps, and takes the participant's action before the step that
+// #397 b7: the game goes on from the view the relay holds (or from its start) to `to`, the host's own actions apart:
+// the loop publishes the view of each of the engine's steps, and takes a participant's action before the step that
 // plays it. The frames of those publications, in order.
 function playTo(rec, to) {
-  const { STEPS } = SPECTATOR_VIEWS, frames = [];
-  for (let i = STEPS.findIndex(({ view }) => view === rec.view) + 1; rec.view !== to; i += 1) {
-    const { view, by } = STEPS[i], applied = rec.turn?.decisionId;
+  const { steps } = STEP_OF.get(to), frames = [];
+  for (let i = rec.view === undefined ? 0 : STEP_OF.get(rec.view).at + 1; rec.view !== to; i += 1) {
+    const { view, by } = steps[i], applied = rec.turn?.decisionId;
     if (applied !== undefined) { rec.wait(applied); rec.participantActs(by); }
     frames.push(rec.publish(view, { applied }));
   }
@@ -3624,8 +3649,10 @@ test('#403: a read whose paint app.js skips leaves the dock the table shows shut
     // it keeps the frame while the history fits 1 MiB, and drops it once it does not.
     // #397 b4: the decision it left open is the host's to end: the host folds it on another page meanwhile.
     app.drop(); await app.settled();
+    // #397 b8: and the AI seats play the rest of the hand, and the next one up to the host.
     app.commit(await foldElsewhere(relay, clock));
-    const next = rec.publish(NEXT_VIEW); app.commit(next);
+    const played = playTo(rec, NEXT_VIEW), next = played.at(-1);
+    for (const frame of played) app.commit(frame);
     const keeps = () => rec.held().held.some((frame) => frame.record === next.record);
     let n = 1;
     for (; keeps(); n += 1) {
@@ -3787,7 +3814,7 @@ test('#403: entering spectator mode clears the last decision\'s notice, also whe
       const turn = playTo(rec, TURN_VIEW); for (const frame of turn) app.commit(frame);
       app.catchUp(); await app.settled();
       const { resultHold } = frameData(out.record).snapshot, shownMs = Date.parse(resultHold.until) - Date.parse(resultHold.startAt);
-      assert.deepEqual([resultHold.runoutStreets, shownMs], [3, RESULT_HOLD_MS + 3 * PACE_PRESETS.normal.runoutStepMs]);
+      assert.deepEqual([resultHold.runoutStreets, shownMs], [3, 4000 + 3 * PACE_PRESETS.normal.runoutStepMs]);
       const turnDeadline = { decisionId: legalFor(SAVED.get(TURN_VIEW).state).decisionId, at: new Date(Date.parse(resultHold.until) + PUBLICATIONS_APART_MS + ACTION_TIMEOUT_MS).toISOString() };
       assert.deepEqual(frameData(turn.at(-1).record).snapshot.turnDeadline, turnDeadline, 'the end of the turn it watches');
       assert.deepEqual(watchedTable(app), { revision: 9, ...SPECTATORS_TABLE });
@@ -4025,33 +4052,46 @@ test('#397: a fold the engine rejects: the relay\'s status carries the reason, a
   } finally { app.close(); }
 });
 
+// #397 b8: here the table is sent every frame of the steps the #383 cases leave out (`abridged`), and shows each as
+// the loop publishes it: no decision while the AI seats play, and the next one with the frame that opens it.
 test('#397: a stream the relay ends cleanly after a frame: the transport attaches again after that frame, and the relay sends nothing the table has', POLL, async () => {
   const { relay, rec, app } = recordedTable();
   try {
-    app.commit(rec.publish(FOLD_VIEW));
+    // #397 b8: the game from its start, every step of the engine's published: hand 1's deal and the AI seat that acts
+    // before the host; once the host has folded, the rest of the hand; and hand 2's deal, the host's decision.
+    for (const frame of playTo(rec, FOLD_VIEW)) app.commit(frame);
     await app.loading; await app.opened(); await app.settled();
+    assert.deepEqual({ revision: app.revision(), shown: shownDecision(app) }, { revision: 2, shown: FOLD.decisionId });
     rec.wait(FOLD.decisionId);
     const first = await app.pressFold(); await first.sent; await app.settled();
-    app.commit(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId })); app.commit(rec.publish(NEXT_VIEW)); app.broadcast(); await app.settled();
-    assert.deepEqual({ revision: app.revision(), shown: shownDecision(app) }, { revision: 3, shown: NEXT.decisionId });
-    // The relay ends the stream: the end of its body, after the frame of revision 3, with no error.
+    const shows = async (frame) => {
+      app.commit(frame); app.broadcast(); await app.settled();
+      const opens = rec.view === NEXT_VIEW;
+      assert.deepEqual({ revision: app.revision(), view: app.heldView(), dock: pick(app.dock(), ['bar', 'fold']), posts: app.posts.length },
+        { revision: frame.revision, view: JSON.stringify(rec.view), dock: { bar: opens, fold: opens }, posts: 1 }, `the table as the frame of revision ${frame.revision} leaves it`);
+    };
+    await shows(rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId }));
+    while (rec.view !== NEXT_VIEW) await shows(...playTo(rec, viewAfter(rec.view)));
+    const last = rec.revision;
+    assert.equal(frameData(rec.frames.find(({ record }) => Object.hasOwn(frameData(record), 'resultHold')).record).view.handNo, 1, 'the result of hand 1 among them');
+    // The relay ends the stream: the end of its body, after the last frame, with no error.
     app.end(); await app.settled();
     assert.equal(app.connected(), false, 'the table shows the stream ended');
     assert.equal(await app.reconnect(), true, 'the transport attaches again');
     await app.settled();
-    assert.deepEqual(relay.attaches, [0, 3], 'the next attach asks for the frames after the last one the table had');
-    assert.deepEqual(rec.attach(3).records, ['retry: 3000'], 'and the relay writes none: the table has them all');
+    assert.deepEqual(relay.attaches, [0, last], 'the next attach asks for the frames after the last one the table had');
+    assert.deepEqual(rec.attach(last).records, ['retry: 3000'], 'and the relay writes none: the table has them all');
     assert.deepEqual({ connected: app.connected(), revision: app.revision(), shown: shownDecision(app), dock: app.dock() },
-      { connected: true, revision: 3, shown: NEXT.decisionId, dock: { bar: true, shown: true, fold: true } });
+      { connected: true, revision: last, shown: NEXT.decisionId, dock: { bar: true, shown: true, fold: true } });
     // A record with no id moves no cursor: the relay accepts the fold of the next decision, its 'hint-clear'
     // (no id) is the last record on the stream when the stream ends, and the next attach still asks after
-    // revision 3 (app-transport.js keeps the highest id it met).
+    // the last frame's revision (app-transport.js keeps the highest id it met).
     const clears = app.hintClears;
     const { sent } = await app.pressFold(); await sent; await app.settled();
     assert.equal(app.hintClears, clears + 1, 'the relay\'s hint-clear reached the stream');
     app.end(); await app.settled();
     assert.equal(await app.reconnect(), true); await app.settled();
-    assert.deepEqual({ attaches: relay.attaches, connected: app.connected(), revision: app.revision() }, { attaches: [0, 3, 3], connected: true, revision: 3 },
+    assert.deepEqual({ attaches: relay.attaches, connected: app.connected(), revision: app.revision() }, { attaches: [0, last, last], connected: true, revision: last },
       'the attach after a stream that ended on a hint-clear asks after the last frame');
   } finally { app.close(); }
 });
@@ -4447,7 +4487,7 @@ test('#397: an oracle whose worker does not start is made once, and every call o
 // leaves that relay ahead of the history the recording knows: nothing more is recorded from it. #397 b3: nor
 // does the loop's side here (relayRecording) go on as if it had been: the same publication is then the next.
 test('#397: an op that fails once the relay has taken it leaves nothing of it in what is recorded next', POLL, () => {
-  const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault lost frame', recordWaitMs: 2000, fault: { loseFrame: 2 } });
+  const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault lost frame', fault: { loseFrame: 2 } });
   const rec = relayRecording(oracle);
   rec.publish(FOLD_VIEW);
   const first = rec.node;
@@ -4474,7 +4514,7 @@ test('#397: a publication the relay refuses leaves nothing of it in what is reco
   assert.deepEqual({ op: JSON.parse(rec.node.op.body).publishId, parent: rec.node.parent === first, revision: rec.revision, relay: rec.current().revision }, { op: 2, parent: true, revision: 2, relay: 2 });
 });
 // #397 b4: the recording takes no input the loop or the app server does not give the relay (here, in a solo game).
-test('#397: the recording refuses a decision left without the host\'s action, and an action while a resumed session starts', POLL, () => {
+test('#397: the recording refuses a decision left without the host\'s action, a step left out, and an action while a resumed session starts', POLL, () => {
   const rec = relayRecording(), fold = () => ({ endpoint: 'action', forwarded: false, admit: () => {}, body: JSON.stringify({ decisionId: FOLD.decisionId, requestId: randomUUID(), action: 'fold', note: '' }) });
   rec.publish(FOLD_VIEW);
   for (const view of [APPLIED_VIEW, NEXT_VIEW]) assert.throws(() => rec.publish(view), /the loop leaves the decision .* of user only with that seat's action/);
@@ -4483,17 +4523,22 @@ test('#397: the recording refuses a decision left without the host\'s action, an
   assert.equal(rec.drain(), false, 'the relay holds no fold');
   rec.paused();
   assert.equal(rec.action(fold()).answer.status, 409, 'once the pause holds the relay answers it');
+  // #397 b8: hand 1 goes on after the host's fold: the next decision is not the loop's next publication.
+  const played = relayRecording();
+  played.publish(FOLD_VIEW); played.wait(FOLD.decisionId); played.action(fold());
+  played.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
+  assert.throws(() => played.publish(NEXT_VIEW), /the loop publishes the engine's next step, none left out/);
 });
 
 // #397 b7: nor, in a game with a participant, a step that leaves the participant's turn without its action, a step
 // of the engine's left out, a hand that starts while the result of the last is still shown, or a publication from
 // before the last one.
 test('#397: the recording refuses a participant\'s turn left without its action, and a hand started before the last one\'s result has been shown', POLL, () => withViews(SPECTATOR_VIEWS, async () => {
-  const { STEPS } = SPECTATOR_VIEWS, rec = relayRecording(), after = (view, steps) => STEPS[STEPS.findIndex((step) => step.view === view) + steps].view;
+  const rec = relayRecording();
   const fold = () => ({ endpoint: 'action', forwarded: false, admit: () => {}, body: JSON.stringify({ decisionId: FOLD.decisionId, requestId: randomUUID(), action: 'fold', note: '' }) });
   rec.publish(FOLD_VIEW); rec.wait(FOLD.decisionId); rec.action(fold());
   rec.publish(APPLIED_VIEW, { applied: FOLD.decisionId });
-  const folded = after(APPLIED_VIEW, 1), dealt = after(APPLIED_VIEW, 2);
+  const folded = viewAfter(APPLIED_VIEW, 1), dealt = viewAfter(APPLIED_VIEW, 2);
   for (const view of [folded, NEXT_VIEW]) assert.throws(() => rec.publish(view), /the loop leaves the decision .* of h1 only with that seat's action/);
   assert.throws(() => rec.publish(folded, { applied: rec.turn.decisionId }), /the loop took the action of .* it acknowledges/);
   playTo(rec, folded);
@@ -4502,22 +4547,25 @@ test('#397: the recording refuses a participant\'s turn left without its action,
   rec.publish(dealt);
   assert.equal(rec.current().turnDeadline.at, '2026-12-15T00:10:48.000Z', 'hand 2 starts as the hold ends');
   rec.wait(rec.turn.decisionId); rec.participantActs({ playerId: 'h1', action: 'fold' });
-  assert.throws(() => rec.publish(after(APPLIED_VIEW, 3), { applied: rec.turn.decisionId, at: '2026-12-15T00:00:47.000Z' }), /the loop publishes at 2026-12-15T00:00:48.000Z or later/);
+  assert.throws(() => rec.publish(viewAfter(APPLIED_VIEW, 3), { applied: rec.turn.decisionId, at: '2026-12-15T00:00:47.000Z' }), /the loop publishes at 2026-12-15T00:00:48.000Z or later/);
   // The AI seat's turn: its all-in opens the host's decision (NEXT_VIEW), which the host's call ends (OUT_VIEW).
-  rec.publish(after(APPLIED_VIEW, 3), { applied: rec.turn.decisionId });
+  rec.publish(viewAfter(APPLIED_VIEW, 3), { applied: rec.turn.decisionId });
   assert.equal(rec.turn, null);
   assert.throws(() => rec.publish(SPECTATOR_VIEWS.OUT_VIEW), /the loop publishes the engine's next step, none left out/);
 }));
-// #397 b7: the control file the loop was replacing stays unreadable until a write of it is done: one that fails
-// leaves it so, and the recording takes nothing else before the write that follows.
-test('#397: a control file whose replacement failed is still unreadable, until the loop\'s next write of it', POLL, () => {
+// #397 b8: the loop writes the control file beside it and renames that over it (tools/app-files.js
+// writePrivateJson): a write that fails leaves the old one, as readable as it was, and is no step of the recorded
+// history. And the relay meets a replacement only where one is under way: the write that finishes it comes next.
+test('#397: a control file the loop fails to write stays as it was, and one it is replacing is unreadable until the write is done', POLL, () => {
   const oracle = createRelayOracle({ token: 'session-token-383', label: 'lobby-engine-fault failed gate', fault: { failGate: true } }), rec = relayRecording(oracle);
   const gate = () => [rec.playState, rec.receipt().paused];
   rec.publish(FOLD_VIEW);
+  const played = rec.node;
+  assert.throws(() => rec.pausing(), /the control file was not written/);
+  assert.equal(rec.node === played, true, 'the failed write is no step');
+  assert.deepEqual(gate(), ['playing', false], 'and leaves the gate open');
   rec.unreadable();
   assert.deepEqual(gate(), ['playing', null]);
-  assert.throws(() => rec.pausing(), /the control file was not written/);
-  assert.deepEqual(gate(), ['playing', null], 'the failed write leaves it unreadable');
   assert.throws(() => rec.publish(FOLD_VIEW), /the loop's write of the control file that replaces it comes next/);
   rec.pausing();
   assert.deepEqual(gate(), ['pausing', true]);

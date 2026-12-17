@@ -20,7 +20,6 @@
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads';
 import { createOwnedTempDir, registerOwnedServer } from './owned-fixtures.mjs';
 
-const RECORD_WAIT_MS = 20000;
 const CALL_TIMEOUT_MS = 120000;
 
 const keyOf = (value) => JSON.stringify(value);
@@ -28,14 +27,15 @@ const keyOf = (value) => JSON.stringify(value);
 // `fault`: what the recording's own tests make go wrong, once: `{ stall: 'start' }`, the worker never says it
 // is ready; `{ stall: 'call', after: n }`, it answers the first n calls (none by default), however long they
 // take, and none after; `{ loseFrame: n }`, the recording's stream loses the frame of revision n after the
-// relay committed it; `{ failGate: true }`, the loop's first write of the control file fails.
+// relay committed it, and the wait for it runs out then; `{ failGate: true }`, the loop's first write of the control
+// file fails, the file left as it was.
 export function createRelayOracle({ token, label = 'relay-oracle', callTimeoutMs = CALL_TIMEOUT_MS, startTimeoutMs = CALL_TIMEOUT_MS,
-  recordWaitMs = RECORD_WAIT_MS, fault = null }) {
+  fault = null }) {
   const root = createOwnedTempDir('relay-oracle');
   const flag = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL('./relay-oracle-worker.mjs', import.meta.url), {
-    workerData: { relayOracle: true, port: port2, flag, root, token, recordWaitMs, fault },
+    workerData: { relayOracle: true, port: port2, flag, root, token, fault },
     transferList: [port2],
   });
   worker.unref();
