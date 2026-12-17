@@ -8,7 +8,7 @@ import { newDeck } from './cards.js';
 import { initGameDir, isAlive, readLock } from './game-archive.js';
 import { snapshotDecision } from './decision.js';
 import { applyAction, assertRecordOfGame, blindsForLevel, forceDefault, legalFor, startHand } from './hand.js';
-import { resolveInitOptions } from './init-options.js';
+import { resolveNewGame } from './init-options.js';
 import {
   loadState, readHand, readOwnedLock, withMutation, writeHandArchive, writeJsonAtomic,
 } from './state.js';
@@ -18,7 +18,7 @@ import {
   META_FILE_MAX_BYTES, NOTE_MAX_BYTES, NOTE_MAX_CHARS,
   normalizeFreeText, REASON_MAX_BYTES, REASON_MAX_CHARS,
 } from '../shared/free-text.js';
-import { HOST_ID, humanIdsOf, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
+import { HOST_ID, humanIdsOf, isHumanSeat } from '../shared/seat-roles.js';
 
 const BOOL_FLAGS = new Set(['force', 'force-default', 'redacted', 'new-hand', 'replay']);
 const VALUE_FLAGS = new Set([
@@ -101,36 +101,24 @@ function parseIntArg(value, label) {
   return Number(value);
 }
 
-function parseAi(value) {
-  const n = parseIntArg(value, '--ai');
-  if (n < 0 || n > 8) usage('--ai는 0에서 8 사이여야 합니다.');
-  return n;
-}
-
+// The participants file, read as the new-game options take it (engine/init-options.js
+// checks what is in it); an unreadable file or one that is not a regular file is refused here.
 function readParticipantsFile(filePath) {
   let stat;
   try {
-    stat = fs.statSync(filePath);
+    stat = fs.statSync(path.resolve(filePath));
   } catch {
     usage('--participants-file을 읽을 수 없습니다.');
   }
-  if (!stat.isFile() || stat.size > META_FILE_MAX_BYTES) usage('--participants-file이 너무 큽니다.');
-  let parsed;
+  if (!stat.isFile()) usage('--participants-file이 너무 큽니다.');
+  // A file over the limit is refused by its size, unread.
+  if (stat.size > META_FILE_MAX_BYTES) return { text: '', bytes: stat.size };
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return { text: fs.readFileSync(path.resolve(filePath), 'utf8'), bytes: stat.size };
   } catch {
-    usage('--participants-file이 JSON이 아닙니다.');
+    // Read as it was before: a file that cannot be read is not JSON.
+    return { text: '', bytes: stat.size };
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.schemaVersion !== 1
-    || !Array.isArray(parsed.participants)) {
-    usage('--participants-file 형식이 올바르지 않습니다.');
-  }
-  try {
-    validateParticipantList(parsed.participants, { hostName: parsed.hostName });
-  } catch {
-    usage('--participants-file의 참가자 목록이 올바르지 않습니다.');
-  }
-  return parsed;
 }
 
 function parseDeck(value) {
@@ -201,33 +189,25 @@ function rebuildArchive(gameDir, state) {
 }
 
 function cmdInit(gameDir, flags) {
-  if (flags.ai == null) usage('--ai가 필요합니다.');
-  const aiCount = parseAi(flags.ai);
-  let participants;
-  let hostName;
-  if (flags['participants-file'] != null) {
-    const file = readParticipantsFile(path.resolve(flags['participants-file']));
-    participants = file.participants;
-    hostName = file.hostName;
-  }
-  // Issue 406: the new-game options, read as the game loop reads them before it stops or
-  // archives anything (engine/init-options.js); a refusal is a USAGE error, before
-  // initGameDir can move the current game away.
+  // Issues 406, 428: the new-game options are read as the game loop reads them before it
+  // locks, stops or archives anything (engine/init-options.js); a refusal is a USAGE error,
+  // before initGameDir can move the current game away.
   const {
-    mode, ante, payouts, blinds0, startStack, startStackBb, levelEvery, levelMinutes, handLimit,
-  } = resolveInitOptions(flags, { aiCount, participants });
+    aiCount, mode, ante, payouts, blinds0, startStack, startStackBb, levelEvery, levelMinutes, handLimit,
+    opponentRuntime, jevConfig, showdownPolicy, replayReveal, spectatorCards, hints, dealBias, participants, hostName,
+  } = resolveNewGame(flags, { readParticipantsFile, readJevConfig: () => readJevConfig(flags) });
   const result = initGameDir(gameDir, {
     aiCount, startStack, blinds0, levelEvery, levelMinutes, force: flags.force,
     mode,
     startStackBb: mode === 'cash-training' ? startStackBb : undefined,
     handLimit,
-    hints: flags.hints,
-    dealBias: flags['deal-bias'],
-    opponentRuntime: parseOpponentRuntime(flags['opponent-runtime']),
-    jevConfig: readJevConfig(flags),
-    showdownPolicy: parseShowdownPolicy(flags['showdown-policy']),
-    replayReveal: parseReplayReveal(flags['replay-reveal']),
-    spectatorCards: parseSpectatorCards(flags['spectator-cards']),
+    hints,
+    dealBias,
+    opponentRuntime,
+    jevConfig,
+    showdownPolicy,
+    replayReveal,
+    spectatorCards,
     participants,
     hostName,
     ...(ante !== undefined ? { ante } : {}),
@@ -492,30 +472,6 @@ function readJevConfig(flags) {
     return validateJevConfig(JSON.parse(buffer.subarray(0, size).toString('utf8')));
   } catch { usage('invalid JEV config file'); }
   finally { if (fd !== undefined) fs.closeSync(fd); }
-}
-
-function parseOpponentRuntime(value) {
-  if (value == null) return undefined;
-  if (!['llm', 'policy', 'jev'].includes(value)) usage('--opponent-runtime는 llm, policy 또는 jev입니다.');
-  return value;
-}
-
-function parseShowdownPolicy(value) {
-  if (value == null) return undefined;
-  if (value !== 'open' && value !== 'standard') usage('--showdown-policy는 open 또는 standard여야 합니다.');
-  return value;
-}
-
-function parseReplayReveal(value) {
-  if (value == null) return undefined;
-  if (value !== 'all' && value !== 'showdown') usage('--replay-reveal는 all 또는 showdown이어야 합니다.');
-  return value;
-}
-
-function parseSpectatorCards(value) {
-  if (value == null) return undefined;
-  if (value !== 'all' && value !== 'public') usage('--spectator-cards는 all 또는 public이어야 합니다.');
-  return value;
 }
 
 function rejectForceDefaultWithMeta(flags) {
