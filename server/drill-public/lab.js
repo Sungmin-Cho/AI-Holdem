@@ -1076,7 +1076,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // is gone when the page is refreshed.
   const isPfMode = () => state.mode === 'icm' || state.mode === 'pushfold';
   // (a request on its way counts: an answer that comes after the minute is over is not shown, with no earlier content on screen either)
-  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question || state.pf.busy);
+  // Each one counts its own requests (a solve start's answer must not end a calculation's cover): `busy` is the user's asks, `pfFlight`
+  // the reads that can bring content (the solve's look, its result, a node's grid).
+  const pfHas = () => Boolean(state.pf.icm || state.pf.result || state.pf.grid || state.pf.question || state.pf.busy || pfFlight > 0);
+  let pfFlight = 0;
+  let pfAsks = 0;
+  const pfAsking = (delta) => { pfAsks += delta; state.pf.busy = pfAsks > 0; };
+  async function pfRead(path, options) {
+    pfFlight += 1;
+    try { return await ask(path, options); } finally { pfFlight -= 1; }
+  }
   let pfGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
   let pfPickSeq = 0;   // moves with every look at a node: only the latest one's answer is put on screen
   let pfWatch = 0;     // moves whenever the poll of the solve is cancelled
@@ -1141,7 +1150,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!pfUsable() || state.mode !== 'icm') return Promise.resolve();
     clearPfContent();
     const gen = pfGen;
-    state.pf.busy = true;
+    pfAsking(1);
     emit();
     return enqueue(async () => {
       try {
@@ -1152,7 +1161,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (gen !== pfGen || state.mode !== 'icm' || !pfUsable()) return;
         state.pf.icm = answer.icm;
         opened();
-      } finally { if (gen === pfGen) state.pf.busy = false; }
+      } finally { pfAsking(-1); }
     });
   }
   /** Starts a push/fold solve: `{ seats, stacksBb, ante, payouts }`. It replaces the solve this page had. */
@@ -1164,7 +1173,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearPf(true);
     const gen = pfGen;
     const watching = pfWatch;
-    state.pf.busy = true;
+    pfAsking(1);
     state.pf.starting = true;
     emit();
     return enqueue(async () => {
@@ -1189,7 +1198,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         state.pf.solve = answer.pushfold;
         pfHeld = answer.pushfold.id;
         pfSchedule(answer.pushfold.id);
-      } finally { if (watching === pfWatch) { state.pf.busy = false; state.pf.starting = false; } }
+      } finally { pfAsking(-1); if (watching === pfWatch) state.pf.starting = false; }
     });
   }
   function pfSchedule(id) {
@@ -1201,7 +1210,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function pfPoll(id, watching) {
     if (watching !== pfWatch || state.pf.solve?.id !== id) return;
     const gen = pfGen;   // the content this look is for: if it comes off meanwhile, a finished solve is read again, not shown from here
-    const answer = usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
+    const answer = usable(await pfRead(`/api/lab/pushfold-solve?id=${encodeURIComponent(id)}`));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok && pfPageWide(answer.code)) { pfFail(answer.code, pfGen); return; }
     if (watching !== pfWatch) return;
@@ -1228,7 +1237,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const gen = pfGen;
     const pick = (pfPickSeq += 1);
     if (!state.pf.result) {
-      const answer = known ?? usable(await ask(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
+      const answer = known ?? usable(await pfRead(`/api/lab/pushfold-solve?id=${encodeURIComponent(solve.id)}`));
       if (answer.code === 'DISPOSED') return;
       if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, solve.id)) return; pfFail(answer.code, gen); return; }
       if (gen !== pfGen || !pfUsable() || !answer.result) return;
@@ -1240,8 +1249,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   async function pfGrid(key, gen, pick) {
     const id = state.pf.solve?.id;
-    if (!id) return;
-    const answer = usable(await ask('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
+    if (!id || !pfUsable()) return;
+    const answer = usable(await pfRead('/api/lab/pushfold-node', { method: 'POST', body: { id, key } }));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) { if (!pfPageWide(answer.code) && pfGone(answer.code, id)) return; pfFail(answer.code, gen, pick === pfPickSeq); return; }
     if (gen !== pfGen || pick !== pfPickSeq || state.mode !== 'pushfold' || !pfUsable() || state.pf.solve?.id !== id) return;
@@ -2127,7 +2136,7 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     if (tripleBad) {
       const note = el('div', null, 'ui-banner ui-banner--warn');
-      note.append(el('p', `3인 이상 풀이에는 올인 에퀴티 표(${tables.tripleFile})가 필요한데 ${tables.triple === 'wrong-size' ? '크기가 맞지 않습니다' : tables.triple === 'mismatch' ? '저장소에 고정된 값과 다릅니다' : '없습니다'}. 2인(헤즈업)은 지금도 풀 수 있습니다. 표는 아래 명령으로 만들며 몇 시간 걸립니다. 만든 뒤 이 화면을 새로 열어 주세요.`));
+      note.append(el('p', `3인 이상 풀이에는 올인 에퀴티 표(${tables.tripleFile})가 필요한데 ${tables.triple === 'wrong-size' ? '크기가 맞지 않습니다' : tables.triple === 'mismatch' ? '저장소에 고정된 값과 다릅니다' : '없습니다'}. ${pairBad ? '' : '2인(헤즈업)은 지금도 풀 수 있습니다. '}표는 아래 명령으로 만들며 몇 시간 걸립니다. 만든 뒤 이 화면을 새로 열어 주세요.`));
       const commands = el('pre', tables.build.join('\n'));
       note.append(commands);
       lab.append(note);

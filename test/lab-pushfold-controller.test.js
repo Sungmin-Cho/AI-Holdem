@@ -733,3 +733,57 @@ test('a refusal that names the two-seat table marks that table, and the three-se
   await h.controller.settled();
   assert.deepEqual(h.state.presets.pushFold.tables, { pair: 'mismatch', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] });
 });
+
+test('a solve start that settles does not end the cover of a calculation that is still on its way', async () => {
+  const holdStart = deferred(); const holdCalc = deferred();
+  let icmCalls = 0;
+  const h = harness({ script: solveScript({
+    '/api/lab/icm': () => { icmCalls += 1; return icmCalls === 1 ? ICM : holdCalc.promise.then(() => ICM); },
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? holdStart.promise.then(() => RUNNING) : RUNNING),
+    '/api/lab/gate': { ok: false, code: 'GRID_LOCKED' },
+  }) });
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  h.elapse(45_000);
+  await h.controller.setMode('pushfold');
+  const start = h.controller.pfStart(form);
+  await later(() => h.requests.some((r) => r.path === '/api/lab/pushfold-solve'));
+  const away = h.controller.setMode('icm');
+  const calc = h.controller.pfIcm({ stacks: [30, 70], payouts: [6500, 3500] });
+  await later(() => icmCalls === 2);
+  holdStart.resolve();
+  await start;
+  h.elapse(16_000);
+  assert.equal(h.state.veiled, true, 'the start that settled did not take the calculation off the minute');
+  holdCalc.resolve();
+  await away; await calc; await h.controller.settled();
+  assert.equal(h.state.pf.icm, null, 'the late answer is not shown');
+});
+
+test('a result read that is on its way when the minute ends is covered, and neither it nor its grid is shown or asked for', async () => {
+  const hold = deferred();
+  let reads = 0;
+  const h = harness({ script: solveScript({
+    '/api/lab/icm': ICM,
+    '/api/lab/pushfold-solve': (path, options) => { if (options.method === 'POST') return RUNNING; reads += 1; return reads <= 1 ? DONE : hold.promise.then(() => DONE); },
+  }) });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  await h.controller.settled();
+  assert.ok(h.state.pf.result);
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  h.elapse(45_000);
+  const back = h.controller.setMode('pushfold');                // the finished solve is read again
+  await later(() => reads >= 2);
+  h.elapse(16_000);
+  assert.equal(h.state.veiled, true, 'a read on its way is content the minute covers');
+  const gridsBefore = h.posts('/api/lab/pushfold-node').length;
+  hold.resolve();
+  await back; await h.controller.settled();
+  assert.equal(h.state.pf.result, null, 'the late result is not shown');
+  assert.equal(h.posts('/api/lab/pushfold-node').length, gridsBefore, 'no grid is asked for under the expired view');
+});

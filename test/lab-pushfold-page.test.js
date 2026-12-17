@@ -431,3 +431,13 @@ test('a two-seat table that went wrong is said so and stops every solve, while t
   assert.equal(page.$('pf-submit').disabled, true);
   assert.doesNotMatch(page.view(), /allin3-v1\.bin/);
 });
+
+test('with both tables wrong the page does not say that heads-up still works', async (t) => {
+  const presets = { ...PRESETS, pushFold: { tables: { pair: 'missing', triple: 'missing', tripleFile: 'allin3-v1.bin', build: ['node tools/build-allin-tables.js --table 3 --part 1/8'] } } };
+  const page = await open(t, { presets });
+  page.$('tab-pushfold').click();
+  page.$('pf-seats').value = '3'; page.$('pf-seats').dispatch('change');
+  assert.match(page.view(), /allin2-v1\.bin/);
+  assert.match(page.view(), /allin3-v1\.bin/);
+  assert.doesNotMatch(page.view(), /헤즈업\)은 지금도 풀 수 있습니다/);
+});

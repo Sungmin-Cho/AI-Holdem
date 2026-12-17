@@ -163,3 +163,13 @@ test('a calculator answer names the payout structure it was computed with', () =
   assert.equal(icmPayoutLabel({ presetId: 'sng-50-30-20', shares: [5000, 3000, 2000] }), 'sng-50-30-20 (5000/3000/2000)');
   assert.equal(icmPayoutLabel({ presetId: 'custom', shares: [6500, 3500] }), '6500/3500');
 });
+
+test('the grade shows two decimals next to a limit of the mixed range, so the two sides do not read the same', () => {
+  const inside = pfGrade({ kind: 'push', cls: '86o', p: 0.8996 }, 'fold');
+  const outside = pfGrade({ kind: 'push', cls: '86o', p: 0.9 }, 'fold');
+  assert.equal(inside.verdict, 'mixed');
+  assert.equal(outside.verdict, 'wrong');
+  assert.match(inside.text, /89\.96%/);
+  assert.match(outside.text, /90\.00%/);
+  assert.match(pfGrade({ kind: 'push', cls: 'AA', p: 1 }, 'go').text, /100\.0%/);
+});

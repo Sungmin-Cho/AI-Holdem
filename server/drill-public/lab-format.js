@@ -413,7 +413,7 @@ export function trainerHistoryView(summary) {
 // Nothing here says "GTO answer": a gain is the best-response gain inside the model that is named next to it.
 export const PF_HONESTY_KO = '푸시/폴드 풀이는 올인 아니면 폴드만 있는 단순화한 게임의 균형 근사입니다. 위 이득은 이름 붙은 모델 안에서만 재 본 값이고(실제 덱의 최적 대응 이득이 아닙니다), GTO 정답·실제 수익·실력을 증명하지 않습니다. 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고, 기준표를 쓰지도 견주지도 않으며, 아무것도 저장하지 않습니다.';
 export const PF_QUEUE_NOTE_KO = '틀린 칸의 복습 목록은 이 창에만 있습니다. 새로 고치면 사라집니다.';
-export const ICM_NOTE_KO = 'Malmuth–Harville ICM(말콤-해리슨 모형, 칩 비율로 다음 순위가 정해진다는 모형)의 기대 상금 지분입니다. 칸마다 위는 버블 팩터(같은 칩을 걸었을 때 잃는 가치 ÷ 얻는 가치), 아래는 올인에서 필요한 승률 bf/(bf+1)입니다(칩 EV라면 50%). 리스크 프리미엄은 필요한 승률에서 50%를 뺀 값입니다.';
+export const ICM_NOTE_KO = 'Malmuth–Harville ICM 모형(칩 비율로 다음 순위가 정해진다는 모형)의 기대 상금 지분입니다. 칸마다 위는 버블 팩터(같은 칩을 걸었을 때 잃는 가치 ÷ 얻는 가치), 아래는 올인에서 필요한 승률 bf/(bf+1)입니다(칩 EV라면 50%). 리스크 프리미엄은 필요한 승률에서 50%를 뺀 값입니다.';
 export const PF_REAL_DECK_KO = '실제 덱 진단(고정 사례 4·6·9인, 13만 핸드 표본): 한 자리만 전략을 바꿨을 때의 이득 추정이 모두 0.006BB 이하(표준오차 0.004~0.011BB)였습니다. 추정이며 실제 덱의 최적 대응 이득이 아닙니다.';
 const PF_ERRORS = {
   PFLAB_INVALID: '입력을 확인해 주세요(좌석 2~9, 스택 5~25BB, 상금 구조는 좌석 수에 맞아야 합니다).',
@@ -519,9 +519,12 @@ export function pfGrade(question, answer) {
   const best = p >= 0.5 ? 'go' : 'fold';
   const verdict = mixed ? 'mixed' : answer === best ? 'correct' : 'wrong';
   const word = question.kind === 'push' ? '푸시' : '콜';
-  const text = mixed ? `혼합 전략 칸입니다(${word} ${pct(p, 1)}; 10~90%는 어느 쪽도 틀리지 않습니다).`
-    : verdict === 'correct' ? `맞았습니다. 이 칸은 ${best === 'go' ? word : '폴드'}(${word} ${pct(p, 1)})입니다.`
-      : `이 칸은 ${best === 'go' ? word : '폴드'}입니다(${word} ${pct(p, 1)}).`;
+  // near a limit of the mixed range one decimal can read the same on both sides of it: then two decimals say which side it is on
+  const near = Math.abs(p - 0.1) < 0.0005 || Math.abs(p - 0.9) < 0.0005;
+  const pc = (share) => pct(share, near ? 2 : 1);
+  const text = mixed ? `혼합 전략 칸입니다(${word} ${pc(p)}; 푸시 확률이 10%보다 크고 90%보다 작으면 어느 쪽도 틀리지 않습니다).`
+    : verdict === 'correct' ? `맞았습니다. 이 칸은 ${best === 'go' ? word : '폴드'}(${word} ${pc(p)})입니다.`
+      : `이 칸은 ${best === 'go' ? word : '폴드'}입니다(${word} ${pc(p)}).`;
   return { verdict, text, best };
 }
 
