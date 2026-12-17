@@ -38,6 +38,8 @@ test('compactLayout is false without matchMedia and follows it when present', ()
 // #429: the width where the rail no longer fits. A frame must get exactly one of the upright
 // layout, the sideways rail and the desktop table, at every size a phone or a lobby iframe has.
 const matches = (query, width, height) => query.split(',').some((part) => part.split(' and ').every((term) => {
+  const range = /^\s*\(width < (\d+)px\)\s*$/.exec(term);
+  if (range) return width < Number(range[1]);
   const [, name, value] = /^\s*\(([a-z-]+):\s*(\d+|portrait|landscape)(?:px)?\)\s*$/.exec(term) ?? [];
   const number = Number(value);
   switch (name) {
@@ -53,13 +55,13 @@ const matches = (query, width, height) => query.split(',').some((part) => part.s
 // has room for it, the upright layout where it is narrow or upright, the desktop table otherwise.
 const expectedLayout = (width, height) => {
   if (width > height && height <= 500 && width >= 480 && width <= 1023) return 'L';
-  if (width <= 479 || (width <= 600 && (height >= width || height >= 501))) return 'P';
+  if (width < 480 || (width <= 600 && (height >= width || height >= 501))) return 'P';
   return 'D';
 };
 
-test('every frame size from 300x240 to 1100x900 gets exactly one of the upright, sideways and desktop layouts', () => {
+test('every frame size from 300x240 to 1100x900 (half pixels in the width) gets exactly one of the upright, sideways and desktop layouts', () => {
   const wrong = [];
-  for (let width = 300; width <= 1100; width++) {
+  for (let width = 300; width <= 1100; width += 0.5) {
     for (let height = 240; height <= 900; height++) {
       const portrait = matches(PHONE_PORTRAIT_QUERY, width, height), landscape = matches(PHONE_LANDSCAPE_QUERY, width, height);
       const got = portrait && landscape ? 'both' : portrait ? 'P' : landscape ? 'L' : 'D';
@@ -77,14 +79,13 @@ test('a phone held sideways keeps the rail and a narrow frame gets the upright l
   assert.ok(matches(PHONE_PORTRAIT_QUERY, 320, 240) && !matches(PHONE_LANDSCAPE_QUERY, 320, 240));
 });
 
-test('every stylesheet that scopes a rule to the sideways phone uses the same query', () => {
-  for (const name of ['join.css', 'table-mobile.css']) {
-    const css = fs.readFileSync(new URL(`../server/public/${name}`, import.meta.url), 'utf8');
-    const medias = [...css.matchAll(/@media ([^{]+)\{/g)].map((match) => match[1].trim());
-    const landscape = medias.filter((query) => /orientation: landscape/.test(query));
-    assert.ok(landscape.length > 0, name);
-    for (const query of landscape) assert.ok([COMPACT_QUERY, PHONE_LANDSCAPE_QUERY].includes(query), `${name}: ${query}`);
-  }
+test('each phone block of the stylesheets uses the query of its own layout', () => {
+  const queries = (name) => [...fs.readFileSync(new URL(`../server/public/${name}`, import.meta.url), 'utf8').matchAll(/@media ([^{]+)\{/g)]
+    .map((match) => match[1].trim()).filter((query) => !/prefers-reduced-motion/.test(query));
+  // table-mobile.css: the shared shell, the upright block, the sideways block, the fallback list that both share.
+  assert.deepEqual(queries('table-mobile.css'), [COMPACT_QUERY, PHONE_PORTRAIT_QUERY, PHONE_LANDSCAPE_QUERY, COMPACT_QUERY]);
+  // join.css: the pause note beside the rail is the sideways phone's alone.
+  assert.deepEqual(queries('join.css').filter((query) => /orientation|width < /.test(query)), [PHONE_LANDSCAPE_QUERY]);
 });
 
 // #429: a game page lower than its header, table and result bar together scrolls, for every game.

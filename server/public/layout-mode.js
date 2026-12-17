@@ -3,7 +3,7 @@
  * scrolling tablet layout keep their own rules. table-mobile.css uses the same
  * two queries (test/layout-mode.test.js compares the strings). */
 export const PHONE_LANDSCAPE_QUERY = '(orientation: landscape) and (max-height: 500px) and (min-width: 480px) and (max-width: 1023px)';
-export const PHONE_PORTRAIT_QUERY = '(max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (max-width: 479px)';
+export const PHONE_PORTRAIT_QUERY = '(max-width: 600px) and (orientation: portrait), (max-width: 600px) and (min-height: 501px), (width < 480px)';
 export const COMPACT_QUERY = `${PHONE_PORTRAIT_QUERY}, ${PHONE_LANDSCAPE_QUERY}`;
 
 function media(query, win) {

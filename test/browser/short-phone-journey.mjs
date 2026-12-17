@@ -289,14 +289,22 @@ export async function runShortPhoneJourney(outDir, browserFactory = makeBrowser)
       for (const [id, value] of Object.entries(reach)) assert.ok(value === 'ok' || value === 'hidden', `${id} at 844x390 with the observer row open: ${JSON.stringify(reach)}`);
       assert.equal(reach[target], 'ok', `${target} reachable: ${JSON.stringify(reach)}`);
       const count = (await posts()).length;
-      for (let attempt = 0; attempt < 3 && (await posts()).length === count; attempt++) {
-        // With a check available the first press of fold or raise only arms it: press again.
+      // One press sends the action. With a check available the first press of fold or raise only
+      // arms the button (D13): then the very next press sends, and that is the only second one.
+      let presses = 1;
+      await press(host, target, true);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      let armed = null;
+      if ((await posts()).length === count) {
+        armed = JSON.parse(await hostEval(frameState(`return doc.querySelector(${JSON.stringify(target)}).classList.contains('is-armed');`)));
+        assert.equal(armed, true, `the first press of ${target} sent nothing and did not arm it: a press was lost`);
+        presses = 2;
         await press(host, target, true);
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
       const sent = await posts();
-      assert.ok(sent.length > count, `a press of ${target} went out: ${JSON.stringify(sent)}`);
-      observerSteps.push([target, sent.at(-1)]);
+      assert.ok(sent.length === count + 1, `${presses} press(es) of ${target} sent one action: ${JSON.stringify(sent)}`);
+      observerSteps.push([target, sent.at(-1), presses]);
     }
     await host(['screenshot', path.join(outDir, 'observer-row-844x390.png')]);
     check('observer-row-actions', observerSteps);
