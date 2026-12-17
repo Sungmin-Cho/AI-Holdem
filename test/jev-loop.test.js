@@ -58,11 +58,12 @@ function assertRecomputed(dir){
 }
 // budgetMs is the overall wait (the caller's test timeout minus a margin, #454: the fixed 30000 cut a
 // 3-hand mixed game short on slow runners while it was still progressing). stallMs is separate: the
-// loop's stateVersion (bumped by every applied action and hand step) not moving that long is a
-// stuck game, reported as such long before the budget ends.
+// loop's stateVersion (bumped by every applied action and hand step) not moving that long while the
+// game is still being played is a stuck game, reported as such long before the budget ends. After
+// gameOver nothing bumps it (finalization, coach fallback), so only the budget bounds that tail.
 async function drive(dir,loop,{budgetMs=30000,stallMs=20000}={}){const running=loop.run();running.catch(()=>{});const sent=new Set();let seen,since=Date.now();await wait(async()=>{
  const ls=read(dir,'loop-state.json');if(ls.phase==='done')return true;if(ls.pendingDecision?.status==='recovery_required')throw new Error(JSON.stringify(ls.pendingDecision));
- const version=read(dir,'state.json').stateVersion;if(version!==seen){seen=version;since=Date.now();}else if(Date.now()-since>stallMs*SCALE)throw new Error(`drive stalled at stateVersion ${version} for ${stallMs*SCALE}ms`);
+ const st=read(dir,'state.json'),version=st.stateVersion;if(version!==seen||st.gameOver){seen=version;since=Date.now();}else if(Date.now()-since>stallMs*SCALE)throw new Error(`drive stalled at stateVersion ${version} for ${stallMs*SCALE}ms`);
  try { const lock=read(dir,'lock.json');const res=await fetch(`http://127.0.0.1:${lock.port}/api/snapshot?token=${lock.sessionToken}`);const snap=await res.json();const legal=snap.view?.legal;
  if(legal?.toAct==='user'&&!sent.has(legal.decisionId)){sent.add(legal.decisionId);await fetch(`http://127.0.0.1:${lock.port}/api/action?token=${lock.sessionToken}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({decisionId:legal.decisionId,action:legal.canCheck?'check':'call'})});}
  } catch(error) {if(!read(dir,'state.json').gameOver)throw error;await running;return true;}
