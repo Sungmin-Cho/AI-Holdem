@@ -1,7 +1,7 @@
 // #397: the decisions the lobby's own policy brings the host to, and the sweep that found them. The lists
 // below are not written by hand: test/table-display-contract.test.js plays the sweep again and holds them to
 // what it finds, and its failure prints the lists to commit when the policy or the engine changes.
-import { applyAction, createGame, legalFor, startHand } from '../../engine/hand.js';
+import { applyAction, blindsForLevel, createGame, legalFor, startHand } from '../../engine/hand.js';
 import { snapshotDecision } from '../../engine/decision.js';
 import { generatePersonas } from '../../engine/personas.js';
 import { viewFor } from '../../engine/views.js';
@@ -11,8 +11,10 @@ import { PERSONA_ARCHETYPES_V3, personaConfigV3 } from '../../training/policies/
 import { distributionV3 } from '../../training/policies/strategy-v3.js';
 import { mulberry32 } from './fixtures.js';
 
-// The AI seats as the lobby's policy v3 personas: one archetype a seat, rotated by `seed`; each action is
-// sampled from the persona's distribution by a stream of its own, seeded by `stream`. `draw` takes the
+// The AI seats as the lobby's policy v3 personas: one archetype a seat, rotated by `seed`. Each action is one of
+// the persona's distribution at the decision as the loop peeks it (engine/cli.js decision-peek: the blinds of
+// the current level), drawn by a stream of its own, seeded by `stream`, where the loop draws from its policy
+// seed (tools/policy-player.js decide): any action drawn here is one the loop can draw. `draw` takes the
 // stream's next number in [0, 1).
 export function policySeats({ seed, stream, aiCount = 5 }) {
   const next = xorshift32(seedFrom(stream)), draw = () => next() / 2 ** 32;
@@ -20,7 +22,7 @@ export function policySeats({ seed, stream, aiCount = 5 }) {
   return { draw,
     pick(state) {
       const legal = legalFor(state), at = draw();
-      const items = distributionV3(snapshotDecision(state, legal.toAct, null, { blinds: state.config.blinds0, legal }), legal, personas[legal.toAct]);
+      const items = distributionV3(snapshotDecision(state, legal.toAct, null, { blinds: blindsForLevel(state.level, state.config.blinds0), legal }), legal, personas[legal.toAct]);
       let sum = 0;
       const { action, amount } = items.find(({ frequency }) => at < (sum += frequency)) ?? items.at(-1);
       return { action, amount: action === 'raise' ? amount : undefined };

@@ -93,10 +93,15 @@ function newGame({ seed, button, stream = `display:${seed}:${button}`, mode = 'c
   const names = generatePersonas(aiCount, { excludeNames: ['나'] }).map(({ name }) => name);
   let state = createGame({ aiCount, startStack, blinds0: [25, 50], names, mode, showdownPolicy: 'open', replayReveal: 'all', hints: 'off', hostName: '나', button,
     ...(mode === 'tournament' ? { levelEvery: 2 } : { levelEvery: null, startStackBb: startStack / 50, handLimit: 20, dealBias: 'strong' }) });
+  // Init saves the new game once, with the session's token (engine/game-archive.js:455, engine/state.js saveState),
+  // and writes its roster: the host, then the AI seats (engine/game-archive.js:436-454).
+  state = { ...state, sessionToken: TOKEN, stateVersion: state.stateVersion + 1 };
+  const players = state.seats.map(({ playerId, name }, seat) => (playerId === HOST_ID ? { playerId, seat, name: '나', kind: 'human' } : { playerId, seat, name, kind: 'ai' }));
   // Each step the loop saves moves the state's version by one; the public events go out with the view.
   const keep = (result) => { state = { ...result.state, stateVersion: result.state.stateVersion + 1 }; return result.events.filter(({ visibility }) => visibility === 'public'); };
   return {
     get state() { return state; },
+    players,
     draw,
     deal: () => keep(startHand(state, { rng })),
     act: (playerId, action, amount) => keep(applyAction(state, playerId, action, amount)),
@@ -110,9 +115,9 @@ function newGame({ seed, button, stream = `display:${seed}:${button}`, mode = 'c
 }
 
 // The relay (recorded) and the page attached to it.
-async function openTable({ unit = 'bb', parent = null } = {}) {
+async function openTable({ game, unit = 'bb', parent = null }) {
   const oracle = oracleOf();
-  let node = oracle.root, publishId = 0, revision = 0, stream = null, view = null, waiting = null, held = null, late = null, ended = false;
+  let node = oracle.root, publishId = 0, revision = 0, lastHandNo = null, settled = new Map(), stream = null, view = null, waiting = null, held = null, late = null, ended = false;
   const posts = [], log = [], unknown = new Set();
   const enqueue = (record) => stream?.enqueue(new TextEncoder().encode(`${record}\n\n`));
   const write = (records) => { for (const record of records) if (late && stream) late.push(record); else enqueue(record); };
@@ -158,8 +163,19 @@ async function openTable({ unit = 'bb', parent = null } = {}) {
     get revision() { return revision; },
     // The loop publishes `next` with the events of the step that made it, after the host's action it took if
     // there is one (tools/publish.js buildBody), and waits for the host where the view opens a decision.
+    // It saves the step first (engine/state.js saveState), as the relay reads the engine's state from the store;
+    // a step that settled a hand brings its replay trigger (engine/cli.js:184-188, tools/publish.js buildBody), and
+    // one that raised the level its narration (tools/game-loop.js:10145-10150, tools/publish.js:270-274).
     async publish(next, events) {
+      const { state } = game;
+      step({ type: 'save', players: game.players, state });
       const body = { publishId: publishId + 1, view: next, views: { [HOST_ID]: next } };
+      if (state.lastHand && state.lastHand.handNo !== lastHandNo) {
+        lastHandNo = state.lastHand.handNo; body.handReplay = { handNos: [lastHandNo] };
+        settled.set(lastHandNo, { cards: state.lastHand.holes[HOST_ID], board: state.lastHand.board });
+      }
+      const raised = events.find(({ type }) => type === 'level_up');
+      if (raised) body.messages = [{ type: 'narration', code: 'LEVEL_UP', params: { sb: raised.sb, bb: raised.bb } }];
       if (!next.handInProgress && events.some(({ type }) => type === 'pot_award')) {
         const { runoutStepMs } = PACE_PRESETS.normal, startAt = new Date(page.now()).toISOString();
         const runoutStreets = runoutOf(events);
@@ -186,6 +202,12 @@ async function openTable({ unit = 'bb', parent = null } = {}) {
       const { answer } = step({ type: 'publish', body: JSON.stringify({ publishId, coach }) });
       assert.deepEqual([answer.status, JSON.parse(answer.text).revision], [200, revision], 'the relay commits the note');
       await settle();
+      // The note names its hand by the host's own cards and that hand's board, from the hand's replay.
+      const { cards, board } = settled.get(handNo), box = named(page.$('coach-list'), '.coach-note').find((node) => textOf(node.querySelector('.coach-hand')) === `핸드 ${handNo}`);
+      const group = box?.querySelector('.coach-cards');
+      assert.deepEqual(group && [group.getAttribute('aria-label'), named(group, '.mini-card').map((card) => `${card.getAttribute('aria-label')} ${textOf(card)}`)],
+        [[`내 카드 ${cards.map(cardName).join(', ')}`, ...(board.length ? [`보드 ${board.map(cardName).join(', ')}`] : [])].join(' · '), [...cards, ...board].map((code) => `${cardName(code)} ${RANK(code)}`)],
+        `the coach's note of hand ${handNo}`);
     },
     // Another page of the host's plays the open decision.
     async playElsewhere(action, amount) {
@@ -224,10 +246,19 @@ const runoutOf = (events) => (events.some(({ type }) => type === 'showdown') ? e
 
 const textOf = (node) => node.textContent;
 const named = (root, selector) => [...root.querySelectorAll(selector)];
-const cardsIn = (root) => named(root, '.card').map((node) => (node.classList.contains('card--slot') ? 'slot' : node.classList.contains('card--back') ? 'back' : node.getAttribute('aria-label')));
+// A face-up card by what it shows (its rank, its suit's colour class and its two suit glyphs) and by its name to a
+// screen reader; written the same way for the cards a view should show (`faceOf`).
+const cardsIn = (root) => named(root, '.card').map((node) => {
+  if (node.classList.contains('card--slot')) return 'slot';
+  if (node.classList.contains('card--back')) return 'back';
+  const suit = ['s', 'h', 'd', 'c'].filter((key) => node.classList.contains(`suit-${key}`)).join('');
+  const glyphs = [...node.children].filter((child) => child.localName === 'svg').map((child) => child.getAttribute('class')).join(',');
+  return `${node.getAttribute('aria-label')} | ${textOf(node.querySelector('.card-rank') ?? { textContent: '' })} ${suit}${node.classList.contains('is-red') ? ' red' : ''} ${glyphs}`;
+});
+const faceOf = (code) => `${cardName(code)} | ${RANK(code)} ${code[1]}${'hd'.includes(code[1]) ? ' red' : ''} card-suit,card-pip`;
 
 function assertBoard(page, board, where) {
-  assert.deepEqual(cardsIn(page.$('board')), [...board.map(cardName), ...Array(5 - board.length).fill('slot')], `${where}: the board`);
+  assert.deepEqual(cardsIn(page.$('board')), [...board.map(faceOf), ...Array(5 - board.length).fill('slot')], `${where}: the board`);
 }
 function assertPots({ page, unit }, view, where) {
   const box = page.$('pots'), [, bb] = view.blinds, total = view.pots.reduce((sum, { amount }) => sum + amount, 0);
@@ -257,9 +288,10 @@ function seatsExpected({ unit }, view, log) {
         : action ? `${action.word}${action.amount === null ? '' : ` ${both(action.amount, bb, unit)[0]}`}` : '',
       kind: seat.out ? 'is-out' : allIn ? 'is-allin' : seat.folded ? 'is-fold' : turn ? 'is-turn' : action ? 'plate-action' : '',
       position: positions[seat.playerId] ?? '',
-      bet: playing && seat.bet > 0 ? both(seat.bet, bb, unit)[0] : '',
+      // The chips in front, twice: the plate's line and the marker by the seat (the page's width shows one of them).
+      bet: playing && seat.bet > 0 ? both(seat.bet, bb, unit)[0] : '', plateBet: playing && seat.bet > 0 ? `베팅 ${both(seat.bet, bb, unit)[0]}` : '',
       turn, folded: seat.folded && !seat.out, allIn: allIn && !seat.out, out: Boolean(seat.out),
-      cards: host ? view.myCards.map(cardName) : reveal ? reveal.cards.map(cardName) : playing && !seat.folded && !seat.out ? ['back', 'back'] : [],
+      cards: host ? view.myCards.map(faceOf) : reveal ? reveal.cards.map(faceOf) : playing && !seat.folded && !seat.out ? ['back', 'back'] : [],
       muck: !host && !reveal && Boolean(showdown?.mucks?.includes(seat.playerId)),
     };
   });
@@ -268,17 +300,19 @@ function seatsShown(page) {
   return [...page.$('seats').children].map((node) => {
     const of = (selector) => { const found = node.querySelector(selector); return found ? textOf(found) : ''; };
     return {
-      name: of('.plate-name'), stack: of('.plate-stack'), status: of('.plate-status'), kind: ['is-out', 'is-allin', 'is-fold', 'is-turn', 'plate-action'].find((name) => node.querySelector(`.plate-status .${name}`)) ?? '', position: of('.dealer-btn'), bet: of('.bet-amount'),
+      name: of('.plate-name'), stack: of('.plate-stack'), status: of('.plate-status'), kind: ['is-out', 'is-allin', 'is-fold', 'is-turn', 'plate-action'].find((name) => node.querySelector(`.plate-status .${name}`)) ?? '', position: of('.dealer-btn'), bet: of('.bet-amount'), plateBet: of('.seat-bet'),
       turn: node.classList.contains('is-to-act'), folded: node.classList.contains('is-folded'), allIn: node.classList.contains('is-allin'), out: node.classList.contains('is-out'),
       cards: cardsIn(node), muck: named(node, '.seat-cards .plate-tag').some((tag) => textOf(tag) === '머크'),
     };
   });
 }
-// No card the host must not see is face up anywhere in the page. The event log is left out: its rows are the
-// public events, and an earlier hand's showdown may name a card that is another seat's again in this one.
+// No card the host must not see is face up anywhere in the page. The event log and the coach's notes are left
+// out: they name earlier hands' cards (the log its public events, a note the host's own cards and the board of its
+// hand, which `coach` holds to that), and an earlier hand's card may be another seat's again in this one.
 function assertNoSecret({ page }, hidden, where) {
-  const seen = new Set(named(page.document, '[aria-label]').filter((node) => !node.closest('#log-list')).map((node) => node.getAttribute('aria-label')));
-  for (const code of hidden) assert.equal(seen.has(cardName(code)), false, `${where}: the table shows ${code}, another seat's hidden card`);
+  const seen = new Map(named(page.document, '[aria-label]').filter((node) => !node.closest('#log-list') && !node.closest('#coach-list')).map((node) => [node.getAttribute('aria-label'), node]));
+  const place = (node) => { const rows = []; for (let at = node; at?.nodeType === 1; at = at.parentNode) rows.push(at.id ? `#${at.id}` : `${at.localName}.${at.className}`); return rows.join(' < '); };
+  for (const code of hidden) assert.equal(seen.has(cardName(code)), false, `${where}: the table shows ${code}, another seat's hidden card, at ${seen.has(cardName(code)) && place(seen.get(cardName(code)))}`);
 }
 // The dock at the host's decision: what it offers, at what amounts, and whether it takes a press.
 function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view).opening, armed = false } = {}, where = '') {
@@ -286,6 +320,8 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   const shown = (id) => $(id).rendered && { text: textOf($(id)), disabled: $(id).disabled };
   const hero = view.seats.find(({ playerId }) => playerId === HOST_ID), pot = view.pots.reduce((sum, { amount }) => sum + amount, 0);
   assert.equal($('action-bar').hidden, false, `${where}: the dock is there`);
+  // The unit's control says the unit the amounts are in, wherever it was chosen.
+  assert.equal($('display-unit').value, unit, `${where}: the unit's control`);
   assert.deepEqual({ fold: shown('btn-fold'), check: shown('btn-check'), call: shown('btn-call'), raise: shown('btn-raise'), allIn: shown('btn-allin-only') }, {
     fold: { text: armed ? '체크 가능 — 다시 누르면 폴드' : '폴드', disabled: !open },
     check: legal.canCheck && { text: '체크', disabled: !open },
@@ -295,6 +331,8 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   }, `${where}: the dock's buttons`);
   assert.equal(textOf($('action-summary')), `내 스택 ${line(hero.stack, bb, unit)} · 팟 ${line(pot, bb, unit)} · 내 카드 ${view.myCards.map(cardName).join(', ')}`, `${where}: the dock's summary`);
   if (short) { assert.equal($('raise-panel').hidden, true, `${where}: no amount to choose`); return; }
+  // A slider the host can drag, a chip a step (the arrows step half a big blind in big blinds by themselves).
+  assert.deepEqual([$('raise-slider').localName, $('raise-slider').type, $('raise-slider').step], ['input', 'range', '1'], `${where}: a slider`);
   assert.equal(textOf($('raise-range')), `이번 스트리트 총액 · 최소 ${line(legal.minRaiseTo, bb, unit)} · 최대 ${line(legal.maxRaiseTo, bb, unit)}`, `${where}: the range`);
   assert.deepEqual(['min', 'max', 'value', 'disabled'].map((key) => $('raise-slider')[key]), [String(legal.minRaiseTo), String(legal.maxRaiseTo), String(raiseTo), !open || !legal.canRaise], `${where}: the slider`);
   assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label'))],
@@ -368,7 +406,7 @@ function choose(table, game) {
 }
 // Plays `hands` hands through the page, or until `done`; `look` sees the table at each view before the host acts.
 async function play({ seed, button, stream, hands = Infinity, unit, mode, startStack, aiCount, look = () => {}, pick = choose, done = () => false }) {
-  const game = newGame({ seed, button, stream, mode, startStack, aiCount }), table = await openTable({ unit });
+  const game = newGame({ seed, button, stream, mode, startStack, aiCount }), table = await openTable({ game, unit });
   try {
     const view = () => viewFor(game.state, HOST_ID);
     let events = game.deal(), loaded = false;
@@ -508,8 +546,9 @@ for (const unit of ['bb', 'chips']) {
         assert.deepEqual([textOf($('amount-error')), $('raise-amount').getAttribute('aria-invalid')], [complaint, 'true'], `${where}: text that is no amount`);
         page.press($('btn-raise')); await settle();
         assert.deepEqual([table.posts.length, textOf($('amount-error')), $('raise-amount').value], [sent, complaint, '12x'], `${where}: and it is not sent`);
-        // An amount past the stack: brought to the most there is, and sent only after the host has seen that.
-        page.type($('raise-amount'), write(most + 10 * bb));
+        // An amount past the stack: brought to the most there is, and sent only after the host has seen that. The
+        // text that was no amount is not selected for the host when the field takes the focus: the host selects it.
+        page.type($('raise-amount'), write(most + 10 * bb), { all: true });
         assert.equal(textOf($('amount-error')), complaint);
         $('raise-amount').blur();
         assertDock(table, view, { raiseTo: most }, `${where}, an amount past the stack`);
@@ -622,7 +661,7 @@ async function toNextDecision(table, game, events) {
   }
 }
 test('#397 a decision another page has played takes no press here, whichever button was pressed first, until the next one opens', { timeout: 240_000 }, async () => {
-  const first = new Set(), game = newGame({ seed: 61, button: 2 }), table = await openTable({ unit: 'bb' }), { page } = table, { $ } = page;
+  const first = new Set(), game = newGame({ seed: 61, button: 2 }), table = await openTable({ game, unit: 'bb' }), { page } = table, { $ } = page;
   try {
     await toNextDecision(table, game, game.deal());
     await table.load();
@@ -691,7 +730,7 @@ function lobbyAround() {
   };
 }
 test('#397 the lobby\'s header says when the table has lost its connection, and no longer once it is back', { timeout: 240_000 }, async () => {
-  const { lobby, attach, words } = lobbyAround(), game = newGame({ seed: 71, button: 2 }), table = await openTable({ unit: 'bb', parent: lobby }), { page } = table;
+  const { lobby, attach, words } = lobbyAround(), game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'bb', parent: lobby }), { page } = table;
   // The table tells the lobby at most four times a second.
   const told = async () => { page.advance(250); await settle(); };
   try {

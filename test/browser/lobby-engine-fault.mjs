@@ -138,6 +138,13 @@ export async function openStreamGate(target) {
  */
 export const DOCK_SCRIPT = `(()=>{const d=document.querySelector('#table').contentDocument;const shown=(id)=>{const n=d.getElementById(id);if(!n)return null;const r=n.getBoundingClientRect();if(!n.getClientRects().length||!r.width||!r.height)return 'hidden';const at=d.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return (n.disabled?'disabled':'enabled')+(n.contains(at)?'':' covered by '+(at?at.id||at.className||at.tagName:'nothing'));};return JSON.stringify(Object.fromEntries(['btn-fold','btn-check','btn-call','btn-raise','btn-allin-only','action-retry','action-notice'].map((id)=>[id,shown(id)])));})()`;
 
+/**
+ * The table's notice as the host sees it (#397), one evaluation: its words, whether no style of its own or of a
+ * box around it hides it (display, visibility, opacity), whether it is laid out with a size inside the table's
+ * frame, and whether that frame is inside the page.
+ */
+export const NOTICE_SCRIPT = `(()=>{const f=document.querySelector('#table'),w=f?.contentWindow,n=f?.contentDocument?.getElementById('action-notice');if(!n)return JSON.stringify(null);let styled=true;for(let a=n;a&&a.nodeType===1;a=a.parentElement){const s=w.getComputedStyle(a);if(s.display==='none'||s.visibility!=='visible'&&a===n||Number(s.opacity)===0)styled=false;}const r=n.getBoundingClientRect(),o=f.getBoundingClientRect();return JSON.stringify({text:n.textContent,hidden:n.hidden,styled,inFrame:r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight,frameInPage:o.width>0&&o.height>0&&o.right>0&&o.bottom>0&&o.left<innerWidth&&o.top<innerHeight});})()`;
+
 /** The dock the engine's \`legal\` (engine/hand.js legalFor) asks for: the seat folds, checks or calls, and raises where it may. */
 export function dockOf({ canCheck, canRaise, minRaiseTo, maxRaiseTo }) {
   const shortAllIn = minRaiseTo > maxRaiseTo, raise = canRaise ? "enabled" : "disabled";

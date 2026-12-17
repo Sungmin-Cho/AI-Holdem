@@ -9,7 +9,7 @@ import { startAppService } from "../../tools/app-service.js";
 import { shareText } from "../../server/public/final-summary.js";
 import { standingsOf } from "../../shared/tournament-equity.js";
 import { legalFor } from "../../engine/hand.js";
-import { CLOSED_DECISION_NOTICES, DOCK_SCRIPT, HOST_TURN_OPEN, damageEngineState, dockOf, openStreamGate, pollResumedTurn, resumePollScript } from "./lobby-engine-fault.mjs";
+import { CLOSED_DECISION_NOTICES, DOCK_SCRIPT, HOST_TURN_OPEN, NOTICE_SCRIPT, damageEngineState, dockOf, openStreamGate, pollResumedTurn, resumePollScript } from "./lobby-engine-fault.mjs";
 import {
   inspectStudyService,
   stopStudyService,
@@ -356,14 +356,24 @@ export async function runLobbyJourney(outDir) {
     let observed=null;
     await wait(async()=>String(observed=await seen()).startsWith('waiting: notice')).catch(()=>{});
     assert.ok(CLOSED_DECISION_NOTICES.some((notice)=>observed===`waiting: notice ${notice}`),`the tab is connected and says that its decision has closed: ${observed}`);
+    // And the host sees it, in these words.
+    const notice=JSON.parse(await evaluate(NOTICE_SCRIPT));
+    assert.ok(['차례가 바뀌었습니다. 현재 화면을 확인하세요.','이 차례는 이미 끝났습니다. 다음 차례를 기다려 주세요.'].includes(notice?.text)&&observed===`waiting: notice ${notice.text}`,`the notice's words: ${JSON.stringify(notice)}`);
+    assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage},{hidden:false,styled:true,inFrame:true,frameInPage:true},`the notice is there to see: ${JSON.stringify(notice)}`);
     // Its buttons look open, and none of them sends anything more.
     await evaluate("(()=>{const d=document.querySelector('#table').contentDocument;for(const id of ['btn-fold','btn-fold','btn-check','btn-call']){const n=d.getElementById(id);if(!n.hidden)n.click();}})()");
     assert.deepEqual(JSON.parse(await evaluate(POSTS)),['fold'],'a press on the closed decision sends nothing');
     assert.equal(await seen(),observed);
     await browser(["screenshot",path.join(outDir,'closed-decision-notice.png')]);
-    // The first record held is the 'hint-clear' the relay wrote when it took the other client's fold: the page
-    // reads again on it, and the next decision opens without the notice. The frames held behind it change nothing.
-    assert.equal(gate.release()?.kind,'hint-clear');
+    // The relay wrote a 'hint-clear' when it took the other client's fold: the page reads again on it, and the next
+    // decision opens without the notice. A publication of the loop's that came before it (a coach's note, say) is
+    // let through first, and leaves the decision closed. The frames held behind the hint change nothing.
+    for(let record=gate.release();record?.kind!=='hint-clear';record=gate.release()){
+      assert.ok(record,'the gate holds the relay\'s hint-clear');
+      assert.equal(typeof decisionOf(record)==='string'&&decisionOf(record)!==openDecision,false,'no frame of the next decision comes before the hint-clear');
+      await wait(async()=>String(await seen()).startsWith('waiting: notice')).catch(()=>{});
+      assert.equal(await seen(),observed,'a record before the hint-clear leaves the decision closed');
+    }
     await wait(async()=>(await seen())==='open');
     assert.deepEqual(JSON.parse(await evaluate(DOCK_SCRIPT)),dockOf(legalFor(readEngine())),'the next decision\'s dock');
     while(gate.release());

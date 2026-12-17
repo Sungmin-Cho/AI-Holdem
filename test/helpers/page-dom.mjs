@@ -226,7 +226,6 @@ class PageElement extends PageParent {
     this.dispatchEvent(new PageEvent('focus'));
   }
   blur() { const { ownerDocument: doc } = this; if (doc.activeElement !== this) return; doc.activeElement = doc.body; this.dispatchEvent(new PageEvent('blur')); }
-  select() {}
   // Up the tree to the document and the window, as a browser's event goes when it bubbles.
   dispatchEvent(event) {
     event.target ??= this;
@@ -246,8 +245,14 @@ reflected(PageElement, { id: 'id', className: 'class', title: 'title', type: 'ty
 
 class PageField extends PageElement {
   #value = null;
+  // The selected text as [start, end]; null is a caret after the last character, where setting the value puts it.
+  #selection = null;
   get value() { return this.#value ?? this.#clean(this.getAttribute('value') ?? ''); }
-  set value(value) { this.#value = this.#clean(String(value)); }
+  set value(value) { this.#value = this.#clean(String(value)); this.#selection = null; }
+  get selectionStart() { return this.#selection?.[0] ?? this.value.length; }
+  get selectionEnd() { return this.#selection?.[1] ?? this.value.length; }
+  setSelectionRange(start, end) { this.#selection = [start, end]; }
+  select() { this.#selection = [0, this.value.length]; }
   // A range input holds a number within its ends and on its step (HTML, "value sanitization algorithm").
   #clean(value) {
     if (this.type !== 'range') return value;
@@ -410,11 +415,15 @@ export function openPage({ html, url, fetch, session = {}, local = {}, media = (
       node.focus();
       node.click();
     },
-    /** Types `text` in place of what the field holds. */
-    type(node, text) {
+    /** Types `text` in the field as the host does: a field without the focus is clicked at its end first, and
+     * `text` takes the place of what is selected then, or goes in at the caret. With `all`, the host selects
+     * everything in the field before typing. */
+    type(node, text, { all = false } = {}) {
       assert.ok(node.rendered && !node.disabled, `${node.id} can be typed in`);
-      node.focus();
-      node.value = text;
+      if (doc.activeElement !== node) { node.setSelectionRange(node.value.length, node.value.length); node.focus(); }
+      if (all) node.select();
+      const { value, selectionStart: start, selectionEnd: end } = node;
+      node.value = value.slice(0, start) + text + value.slice(end);
       node.dispatchEvent(new PageEvent('input', { bubbles: true }));
     },
     /** Picks `value` in a select, or drags a range input to it. */
@@ -424,7 +433,12 @@ export function openPage({ html, url, fetch, session = {}, local = {}, media = (
       node.value = value;
       node.dispatchEvent(new PageEvent(type, { bubbles: true }));
     },
-    key(node, key) { return node.dispatchEvent(new PageEvent('keydown', { bubbles: true, cancelable: true, key, repeat: false, altKey: false, ctrlKey: false, metaKey: false })); },
+    /** A key pressed on `node`, which has the focus for it. */
+    key(node, key) {
+      node.focus();
+      assert.equal(doc.activeElement, node, `${node.id} has the focus for ${key}`);
+      return node.dispatchEvent(new PageEvent('keydown', { bubbles: true, cancelable: true, key, repeat: false, altKey: false, ctrlKey: false, metaKey: false }));
+    },
     emit: (type, fields) => events.hears(new PageEvent(type, fields)),
     /** Another document of this origin stores `value`: this one holds it and hears of it. */
     store(key, value) { const oldValue = globals.localStorage.getItem(key); globals.localStorage.setItem(key, value); events.hears(new PageEvent('storage', { key, oldValue, newValue: value })); },
