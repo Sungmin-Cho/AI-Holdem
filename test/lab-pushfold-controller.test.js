@@ -34,7 +34,7 @@ function harness({ script = {}, random = () => 0 } = {}) {
   });
   const tick = async () => { const next = timers.shift(); if (next) await next(); await controller.settled(); };
   const elapse = (ms) => { clock.now += ms; for (const handle of [...deadlines]) if (clock.now >= handle.at) { deadlines.delete(handle); handle.fn(); } };
-  return { controller, state: controller.state, requests, timers, tick, elapse, deadlines, posts: (route) => requests.filter((r) => r.path === route && r.method === 'POST') };
+  return { controller, state: controller.state, requests, timers, tick, elapse, clock, deadlines, posts: (route) => requests.filter((r) => r.path === route && r.method === 'POST') };
 }
 
 const RUNNING = { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 3, maxIterations: 500, converged: false, done: false } };
@@ -298,4 +298,53 @@ test('nothing is asked while the page is covered, locked or out of the tab', asy
   h.controller.hide();
   await h.controller.pfIcm({ stacks: [1, 1], payouts: 'winner-take-all' });
   assert.equal(h.requests.length, 0, 'covered');
+});
+
+test('a grid that was on its way when a new solve was started is dropped', async () => {
+  const hold = deferred();
+  let nodeCalls = 0;
+  const h = harness({ script: {
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : DONE),
+    '/api/lab/pushfold-node': (path, options) => { nodeCalls += 1; return hold.promise.then(() => ({ ok: true, grid: gridOf(options.body.key, [1, 0.9, 0.05]) })); },
+  } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  const poll = h.tick();           // the solve is done; its first grid is asked for and held
+  for (let i = 0; i < 100 && nodeCalls === 0; i += 1) await new Promise((resolve) => { setImmediate(resolve); });
+  assert.equal(nodeCalls, 1, 'the grid is on its way');
+  const second = h.controller.pfStart({ ...form, ante: true });
+  hold.resolve();
+  await poll; await second; await h.controller.settled();
+  assert.equal(nodeCalls, 1);
+  assert.equal(h.state.pf.grid, null, 'the grid of the old solve is not shown for the new one');
+  assert.equal(h.state.pf.result, null);
+});
+
+test('a lock takes the solve and its poll off: nothing is asked afterwards and the misses stay for the user to see', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : { ok: false, code: 'GRID_LOCKED' }), '/api/lab/icm': { ok: false, code: 'GRID_LOCKED' } } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.equal(h.state.pf.solve.id, 'abc');
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: 'winner-take-all' });
+  await h.controller.settled();
+  assert.equal(h.state.locked, true);
+  assert.equal(h.state.pf.solve, null, 'the progress of a solve goes with a lock');
+  const before = h.requests.length;
+  await h.tick();
+  assert.equal(h.requests.length, before, 'the poll was cancelled');
+});
+
+test('a gate check that finds the minute over covers the content at once, without waiting for the service\'s answer', async () => {
+  const h = harness({ script: { '/api/lab/icm': ICM, '/api/lab/gate': { ok: true, locked: false } } });
+  await h.controller.setMode('icm');
+  await h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  await h.controller.settled();
+  assert.ok(h.state.pf.icm);
+  h.clock.now += 61_000;       // the minute is over, and its own timer has not fired
+  h.controller.checkGate();
+  assert.equal(h.state.veiled, true);
+  assert.equal(h.state.pf.icm, null);
 });

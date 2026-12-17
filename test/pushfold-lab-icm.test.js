@@ -78,3 +78,11 @@ test('the answer is a plain copy: changing it, or the input afterwards, changes 
   const again = icmCalculator({ stacks: [50, 30, 20], payouts: [5000, 3000, 2000] });
   near(again.seats[0].prizeShare, 1075 / 28 / 100);
 });
+
+test('the refusals that are the calculator\'s own say so: one stack, missing payouts and chips the arithmetic cannot add exactly are ICM_INVALID', () => {
+  for (const input of [{ stacks: [100], payouts: 'winner-take-all' }, { stacks: [100, 100] }, { stacks: [2 ** 52, 5], payouts: 'winner-take-all' }]) {
+    assert.throws(() => icmCalculator(input), (error) => codeOf(error) === 'ICM_INVALID', JSON.stringify(input));
+  }
+  assert.doesNotThrow(() => icmCalculator({ stacks: [1, 1], payouts: 'winner-take-all' }), 'one chip each is a stack');
+  assert.doesNotThrow(() => icmCalculator({ stacks: new Array(9).fill(1), payouts: 'mtt-ft-9' }), 'nine seats are the most');
+});

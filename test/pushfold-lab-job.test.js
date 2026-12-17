@@ -2,7 +2,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { createPushFoldJob, positionNames, modelKindOf, PushFoldLabError } from '../training/pushfold/pf-lab-job.js';
 
 const pairBytes = fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url));
@@ -126,4 +125,81 @@ test('a request is read once: changing it afterwards changes nothing', () => {
   const job = createPushFoldJob(request, tables);
   request.stacksBb[0] = 25; request.seats = 9;
   assert.deepEqual(finish(job).request.stacksBb, [10, 10]);
+});
+
+test('the edges of the range are in: 5 and 25 BB stacks, nine seats; and one more seat or a stack outside is not', () => {
+  assert.doesNotThrow(() => createPushFoldJob(headsUp({ stacksBb: [5, 25] }), tables));
+  assert.doesNotThrow(() => createPushFoldJob(headsUp({ stacksBb: [25, 5] }), tables));
+  const ten = { seats: 10, stacksBb: new Array(10).fill(10), ante: false, payouts: null };
+  assert.throws(() => createPushFoldJob(ten, { ...tables, triple: { bytes: pairBytes, sha256: pairSha } }), (e) => codeOf(e) === 'PFLAB_INVALID');
+});
+
+test('a solve that was stopped early shows its exact gain but makes no claim, even when that gain is already below 0.01', () => {
+  const stopAt = (stacks, n) => {
+    const job = createPushFoldJob(headsUp({ stacksBb: stacks }), tables);
+    for (let i = 0; i < n; i += 1) job.advance({ budgetMs: 0 });
+    job.stop();
+    return job.result();
+  };
+  const early = stopAt([10, 10], 10);
+  assert.equal(early.converged, false);
+  assert.ok(early.maxGain < 0.01, `gain ${early.maxGain}`);
+  assert.equal(early.claim, false, 'a stopped solve has not converged');
+  const loose = stopAt([10, 10], 5);
+  assert.ok(loose.maxGain > 0.01 && loose.maxGain < 0.1);
+  assert.equal(loose.claim, false);
+});
+
+test('stopping a solve that is already done changes nothing: it stays done and keeps its claim', () => {
+  const job = createPushFoldJob(headsUp(), tables);
+  finish(job);
+  assert.equal(job.stop().phase, 'done');
+  const result = job.result();
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claim, true);
+});
+
+test('the reach of a node is the largest share, over the own hand classes, of the deals that get there', () => {
+  const job = createPushFoldJob(headsUp(), tables);
+  const result = finish(job);
+  assert.equal(result.nodes[0].reach, 1);
+  const combos = (cls) => (cls.length === 2 ? 6 : cls.endsWith('s') ? 4 : 12);
+  const pushed = job.grid('0:').rows.flat().reduce((sum, { cls, p }) => sum + combos(cls) * p, 0) / 1326;
+  // the best class is reached at least as often as the average hand (the smallest would be below it), and not by much more
+  assert.ok(result.nodes[1].reach >= pushed - 1e-9, `${result.nodes[1].reach} vs ${pushed}`);
+  assert.ok(result.nodes[1].reach < pushed + 0.1);
+});
+
+// A table the job can read without the 19.65 MB file: every deal possible, the outcome a fixed ordering. Its numbers mean nothing;
+// it is there to run the three-seat and many-seat branches of the job (the real table is in pushfold-lab-real.test.js).
+const synthetic = () => ({
+  samples: 1_000_000,
+  lookup(a, b, c) {
+    const prob = new Array(13).fill(0);
+    prob[(a + 2 * b + 3 * c) % 13] = 1;
+    const possible = !(a === b && b === c);
+    return { possible, combos: possible ? 1 : 0, samples: 1_000_000, prob };
+  },
+});
+const fakeOpen = { open: { triple: () => synthetic() } };
+const triple = { bytes: new Uint8Array(4), sha256: 'f'.repeat(64) };
+
+test('three seats run on the sampled table: 500 iterations at most, the triple table named and the pair table not', () => {
+  const job = createPushFoldJob({ seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null }, { ...tables, triple }, fakeOpen);
+  const view = job.result();
+  assert.equal(view.maxIterations, 500);
+  assert.equal(view.modelKind, 'table-triple');
+  assert.deepEqual(view.model, { name: 'sampled-table', maxIn: 3, tables: { triple: { file: 'allin3-v1.bin', sha256: 'f'.repeat(64) } } });
+  assert.deepEqual(view.positions, ['BTN', 'SB', 'BB']);
+});
+
+test('four seats run in the independent-seats model with a pot of three at most, 100 iterations at most, both tables named', () => {
+  const job = createPushFoldJob({ seats: 4, stacksBb: [10, 10, 10, 10], ante: false, payouts: null }, { ...tables, triple }, fakeOpen);
+  const view = job.result();
+  assert.equal(view.maxIterations, 100);
+  assert.equal(view.modelKind, 'independent-seats');
+  assert.equal(view.model.maxIn, 3);
+  assert.deepEqual(view.model.tables, { pair: { file: 'allin2-v1.bin', sha256: pairSha }, triple: { file: 'allin3-v1.bin', sha256: 'f'.repeat(64) } });
+  job.advance({ budgetMs: 0 });
+  assert.equal(job.progress().phase, 'running');
 });

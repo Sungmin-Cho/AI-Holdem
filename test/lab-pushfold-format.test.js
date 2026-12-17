@@ -110,3 +110,11 @@ test('calculator rows: shares as percentages with the gap to the chip share; bub
   assert.equal(rows[1].cells[0].text, '—');
   assert.match(rows[1].cells[0].note, /상금이 같아/);
 });
+
+test('calculator rows: an equal share is "+0.0%p"; a bubble cell that the service gave no number for says why', () => {
+  const answer = { seats: [{ stack: 1, chipShare: 0.5, prizeShare: 0.5 }], bubble: [[{ status: 'numerical-limit' }]] };
+  assert.equal(icmRows(answer)[0].gap, '+0.0%p');
+  const cell = icmBubbleRows(answer)[0].cells[0];
+  assert.equal(cell.text, '—');
+  assert.match(cell.note, /계산 한계/);
+});

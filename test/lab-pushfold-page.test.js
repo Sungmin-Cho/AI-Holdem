@@ -251,3 +251,32 @@ test('a cover and a measurement run take everything of the tabs off the screen',
   assert.doesNotMatch(page.view(), /allin2-v1/);
   assert.match(page.view(), /확인/);
 });
+
+test('the push/fold form refuses a stack outside 5 to 25 BB before it asks', async (t) => {
+  const page = await open(t);
+  page.$('tab-pushfold').click();
+  page.$('pf-stacks').querySelectorAll('input')[0].value = '4';
+  page.$('pf-form').dispatch('submit');
+  assert.match(page.$('pf-error').textContent, /5~25BB/);
+  assert.equal(page.posts('/api/lab/pushfold-solve').length, 0);
+  page.$('pf-stacks').querySelectorAll('input')[0].value = '26';
+  page.$('pf-form').dispatch('submit');
+  assert.equal(page.posts('/api/lab/pushfold-solve').length, 0);
+});
+
+test('the trainer takes one answer per question: the answer buttons are off once it is graded', async (t) => {
+  const page = await open(t, { script: {
+    '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 500, converged: false, done: false } }
+      : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 500, converged: true, done: true }, result: result() }),
+    '/api/lab/pushfold-node': (path, init) => ({ ok: true, grid: grid(JSON.parse(init.body).key, 0.02) }),
+  } });
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  page.press('이 자리에서 한 문제');
+  const answers = () => [...page.$('lab-view').querySelectorAll('button')].filter((b) => b.textContent === '푸시' || b.textContent === '폴드');
+  assert.equal(answers().length, 2);
+  assert.ok(answers().every((b) => !b.disabled));
+  page.press('폴드');
+  assert.ok(answers().every((b) => b.disabled));
+});
