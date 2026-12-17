@@ -16,6 +16,7 @@ import { answerQuizQuestion, readQuizSpots } from "./drill-cli.js";
 import { playReportReader } from "./play-report-store.js";
 import { trainingProgressOf } from "../training/play-report.js";
 import { rankPlayers } from "../server/public/final-summary.js";
+import { finalStackOf } from "../shared/final-stacks.js";
 import { placementsOf } from "../shared/tournament-equity.js";
 import { quizCandidates } from "../server/public/review-quiz.js";
 import { HOST_ID } from "../shared/seat-roles.js";
@@ -1143,14 +1144,14 @@ export async function startAppServer({
               // A tournament's recorded places are in its state, whether or not a summary is built;
               // when they are incomplete its rows are ranked by chips, as on every final screen.
               const tournament=placementsOf(engine),placed=tournament?.ranking==='recorded';
-              const ranking=rankPlayers({summary:summaries.peek(snap.gameId,engine),tournament,view:{seats:engine.seats,mode:engine.config?.mode,sessionNet:engine.sessionNet}});
+              const ranking=rankPlayers({summary:summaries.peek(snap.gameId,engine),tournament,view:{seats:(engine.seats??[]).map((seat)=>({...seat,stack:finalStackOf(engine,seat)})),mode:engine.config?.mode,sessionNet:engine.sessionNet}});
               const byId=new Map(ranking.map(row=>[row.playerId,row]));
               const rankedSeats=tournament?ranking.map(row=>engine.seats.find(seat=>seat.playerId===row.playerId)):engine.seats ?? [];
               final = {
                 stacks: rankedSeats.map((seat) => ({
                   playerId: seat.playerId,
                   name: seat.name,
-                  stack: seat.stack,
+                  stack: finalStackOf(engine, seat),
                   out: seat.out === true,
                   ...(Number.isSafeInteger(byId.get(seat.playerId)?.net)?{net:byId.get(seat.playerId).net,rank:byId.get(seat.playerId).rank}:{}),
                   ...(tournament?{rank:byId.get(seat.playerId).rank}:{}),

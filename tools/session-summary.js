@@ -4,6 +4,7 @@ import {openContained} from './training-store.js';
 import {isHumanSeat} from '../shared/seat-roles.js';
 import {lstatExact} from '../shared/exact-stat.js';
 import {recordOfGameHolds,rulesOfRecord} from '../shared/hand-replay.js';
+import {finalStackOf} from '../shared/final-stacks.js';
 import {placementsOf} from '../shared/tournament-equity.js';
 import {createHash} from 'node:crypto';
 
@@ -71,10 +72,12 @@ const handCountOf=engine=>{
 };
 // What a summary gives beside its hands, all of it read from the state. A tournament's places
 // and prizes are public; ICM equities are the host's own displays' (tools/host-insights.js).
+// A game ended inside a hand gives the stacks that hand began with (issue 426), null where they cannot be read.
+const finalStackIn=(engine,seat)=>{const stack=finalStackOf(engine,seat);return integer(stack)?stack:null;};
 const headOf=engine=>({mode:engine?.config?.mode??'tournament',handCount:handCountOf(engine),
   startStack:integer(engine?.config?.startStack)?engine.config.startStack:null,
   players:seatsOf(engine).map(seat=>({playerId:seat.playerId,name:seat.name,kind:isHumanSeat(seat)?'human':'ai',net:null,
-    finalStack:integer(seat.stack)?seat.stack:null,out:seat.out===true})),
+    finalStack:finalStackIn(engine,seat),out:seat.out===true})),
   tournament:placementsOf(engine)});
 
 /** Cache only explicitly selected public fields; keep one game, and one build for each state
