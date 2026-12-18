@@ -13,7 +13,7 @@ jobs:
     name: Node ${{ matrix.node-version }} (${{ matrix.os }}, ${{ matrix.partition }})
     # Attempt 1: one leg asks for a runner label that does not exist, so it
     # never gets a runner and is cancelled by hand.
-    runs-on: ${{ (github.run_attempt == 1 && matrix.node-version == '20.x' && matrix.partition == 'loops') && 'ci-407-no-such-runner' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -36,7 +36,7 @@ jobs:
         run: |
           echo "leg $NODE_V $LEG attempt $ATTEMPT"
           sleep 5
-          if [ "$ATTEMPT" = 2 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = rest ]; then echo "failing on purpose"; exit 1; fi
+          if [ "$ATTEMPT" = 1 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = rest ]; then echo "failing on purpose"; exit 1; fi
   linux-suite:
     name: Node ${{ matrix.node-version }} (ubuntu-latest)
     needs: test
@@ -65,7 +65,7 @@ jobs:
   windows:
     name: Node ${{ matrix.node-version }} (windows-latest, ${{ matrix.shard }})
     # Runs on Ubuntu here: the name is what the aggregate sees, not the OS.
-    runs-on: ${{ (github.run_attempt == 1 && matrix.node-version == '20.x' && matrix.shard == 'study-b') && 'ci-407-no-such-runner' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -91,7 +91,7 @@ jobs:
         run: |
           echo "leg $NODE_V $LEG attempt $ATTEMPT"
           sleep 5
-          if [ "$ATTEMPT" = 2 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = learning-b ]; then echo "failing on purpose"; exit 1; fi
+          if [ "$ATTEMPT" = 1 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = learning-b ]; then echo "failing on purpose"; exit 1; fi
   windows-suite:
     name: Windows suite
     needs: windows

@@ -34,11 +34,42 @@ export class AggregateError extends Error {
 
 const sleepFor = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-// Does a Link header advertise a next page? `rel` may be quoted, hold several relation tokens ("last next"),
-// and have blanks around the `=`.
+// Does a Link header advertise a next page? The header is read as RFC 8288 does: link-values split at commas
+// outside `<...>` and quotes, parameters at semicolons outside quotes; only a parameter NAMED `rel` counts (text
+// inside another parameter's quoted value, such as title="rel=next", does not), its value may be quoted, hold
+// several relation tokens ("last next") and have blanks around the `=`.
+function splitOutside(text, separator) {
+  const parts = [];
+  let current = '';
+  let quoted = false;
+  let angle = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quoted) {
+      current += ch;
+      if (ch === '\\' && i + 1 < text.length) { i += 1; current += text[i]; } else if (ch === '"') quoted = false;
+    } else if (angle) {
+      current += ch;
+      if (ch === '>') angle = false;
+    } else if (ch === '"') { quoted = true; current += ch; } else if (ch === '<') { angle = true; current += ch; } else if (ch === separator) { parts.push(current); current = ''; } else current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
 export function advertisesNext(link) {
-  return [...String(link ?? '').matchAll(/\brel\s*=\s*(?:"([^"]*)"|([^\s;,]+))/gi)]
-    .some((match) => (match[1] ?? match[2]).toLowerCase().split(/\s+/).includes('next'));
+  if (link === null || link === undefined) return false;
+  for (const value of splitOutside(String(link), ',')) {
+    const [, ...params] = splitOutside(value, ';');
+    for (const param of params) {
+      const at = param.indexOf('=');
+      if (at < 0 || param.slice(0, at).trim().toLowerCase() !== 'rel') continue;
+      const raw = param.slice(at + 1).trim();
+      const relations = raw.startsWith('"') ? raw.replace(/^"|"$/g, '') : raw;
+      if (relations.toLowerCase().split(/\s+/).includes('next')) return true;
+    }
+  }
+  return false;
 }
 
 // One page of the attempt's jobs, with bounded retries on transient failures.
