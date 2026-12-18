@@ -110,11 +110,12 @@ test('the inventory keeps helper, browser and fixture modules that auto-discover
   for (const name of topNonTests) assert.ok(rest.includes(name), name);
 });
 
-test('services and loops are the NAMED groups LINUX_NAMED_PARTITION gives them, in order, and rest is everything else except PRE_RUN', () => {
+test('services, loops and mixed are the NAMED groups LINUX_NAMED_PARTITION gives them, in order, and rest is everything else except PRE_RUN', () => {
   const files = realInventory();
   assert.deepEqual(linuxPartition(files, 'services'), namedFilesOf('services'));
   assert.deepEqual(linuxPartition(files, 'loops'), namedFilesOf('loops'));
-  assert.deepEqual([...linuxPartition(files, 'services'), ...linuxPartition(files, 'loops')].sort(), [...NAMED_FILES].sort());
+  assert.deepEqual(linuxPartition(files, 'mixed'), namedFilesOf('mixed'));
+  assert.deepEqual([...linuxPartition(files, 'services'), ...linuxPartition(files, 'loops'), ...linuxPartition(files, 'mixed')].sort(), [...NAMED_FILES].sort());
   const expectedRest = files.filter((name) => !PRE_RUN.includes(name) && !NAMED_FILES.includes(name));
   assert.deepEqual(linuxPartition(files, 'rest'), expectedRest);
   // The files Windows spreads over its shards are exactly Linux rest's top-level *.test.js.
@@ -128,7 +129,7 @@ test('future, unknown and nested modules are assigned to rest', () => {
     ...realInventory(), 'future-area.test.js', 'zz-unknown-new.test.js', 'newdir/deep/thing.test.js',
     'helpers/new-helper.mjs', 'fixtures/new-fixture.cjs', 'helpers/study-service.test.js',
   ].sort();
-  const named = [...linuxPartition(files, 'services'), ...linuxPartition(files, 'loops')];
+  const named = [...linuxPartition(files, 'services'), ...linuxPartition(files, 'loops'), ...linuxPartition(files, 'mixed')];
   const rest = linuxPartition(files, 'rest');
   for (const name of ['future-area.test.js', 'zz-unknown-new.test.js', 'newdir/deep/thing.test.js',
     'helpers/new-helper.mjs', 'fixtures/new-fixture.cjs', 'helpers/study-service.test.js']) {
@@ -161,19 +162,27 @@ test('partition rejects unknown names and a named file missing from the inventor
   assert.throws(() => linuxPartition(files, 'shard'), /unknown linux partition/);
   assert.throws(() => linuxPartition(files, undefined), /unknown linux partition/);
   const withoutLoopB = files.filter((name) => name !== NAMED['loop-b'][0]);
-  assert.throws(() => linuxPartition(withoutLoopB, 'loops'), /named test file missing: game-loop-multiplayer\.test\.js/);
+  assert.throws(() => linuxPartition(withoutLoopB, 'mixed'), /named test file missing: game-loop-multiplayer\.test\.js/);
   assert.doesNotThrow(() => linuxPartition(withoutLoopB, 'services'));
+  assert.doesNotThrow(() => linuxPartition(withoutLoopB, 'loops'));
   const withoutStudy = files.filter((name) => name !== NAMED['study-a'][0]);
-  assert.throws(() => linuxPartition(withoutStudy, 'services'), /named test file missing: study-service\.test\.js/);
+  assert.throws(() => linuxPartition(withoutStudy, 'services'), /named test file missing: app-command-store\.test\.js/);
   assert.doesNotThrow(() => linuxPartition(withoutStudy, 'loops'));
+  assert.doesNotThrow(() => linuxPartition(withoutStudy, 'mixed'));
 });
 
 test('every NAMED shard has one named partition and each named partition gets a shard', () => {
+  // The layout of #470 written out on its own: a mapping edited in the helper alone must not slip through the checks below,
+  // which derive their expectations from it (a Linux partition at 36.8 min was one edit away).
+  assert.deepEqual(LINUX_NAMED_PARTITION, {
+    'study-a': 'services', 'study-b': 'mixed', 'learning-a': 'mixed', 'learning-b': 'services',
+    loop: 'loops', 'loop-b': 'mixed', recovery: 'mixed', 'study-c': 'loops',
+  });
   assert.deepEqual(Object.keys(LINUX_NAMED_PARTITION).sort(), Object.keys(NAMED).sort());
   for (const [shard, partition] of Object.entries(LINUX_NAMED_PARTITION)) {
-    assert.ok(['services', 'loops'].includes(partition), `${shard} -> ${partition}`);
+    assert.ok(['services', 'loops', 'mixed'].includes(partition), `${shard} -> ${partition}`);
   }
-  for (const partition of ['services', 'loops']) {
+  for (const partition of ['services', 'loops', 'mixed']) {
     assert.ok(Object.values(LINUX_NAMED_PARTITION).includes(partition), partition);
   }
 });
@@ -193,17 +202,18 @@ function withNamed(edit, fn) {
 test('a file pinned in a NAMED shard runs in the partition of that shard and nowhere else', () => {
   const files = [...realInventory(), 'pinned-study.test.js', 'pinned-recovery.test.js'].sort();
   withNamed((named) => {
-    named['study-b'].push('pinned-study.test.js');
+    named['study-a'].push('pinned-study.test.js');
     named.recovery.push('pinned-recovery.test.js');
   }, () => {
     assert.equal(linuxPartition(files, 'services').includes('pinned-study.test.js'), true);
     assert.equal(linuxPartition(files, 'loops').includes('pinned-study.test.js'), false);
     assert.equal(linuxPartition(files, 'rest').includes('pinned-study.test.js'), false);
-    assert.equal(linuxPartition(files, 'loops').includes('pinned-recovery.test.js'), true);
+    assert.equal(linuxPartition(files, 'mixed').includes('pinned-recovery.test.js'), true);
     assert.equal(linuxPartition(files, 'services').includes('pinned-recovery.test.js'), false);
+    assert.equal(linuxPartition(files, 'loops').includes('pinned-recovery.test.js'), false);
     assert.equal(linuxPartition(files, 'rest').includes('pinned-recovery.test.js'), false);
   });
-  assert.equal(NAMED['study-b'].includes('pinned-study.test.js'), false);
+  assert.equal(NAMED['study-a'].includes('pinned-study.test.js'), false);
   assert.equal(NAMED.recovery.includes('pinned-recovery.test.js'), false);
 });
 
@@ -247,8 +257,8 @@ test('linux per-file timeout matches the existing test:ci budget', () => {
   assert.ok(pkg.scripts['test:ci'].includes(`--test-timeout=${LINUX_FILE_TIMEOUT_MS}`));
 });
 
-test('linux partition names are exactly services, loops and rest', () => {
-  assert.deepEqual(LINUX_PARTITION_NAMES, ['services', 'loops', 'rest']);
+test('linux partition names are exactly services, loops, mixed and rest', () => {
+  assert.deepEqual(LINUX_PARTITION_NAMES, ['services', 'loops', 'mixed', 'rest']);
 });
 
 test('main spawns the partition once with inherited stdio, the repo cwd, and no shell', async () => {

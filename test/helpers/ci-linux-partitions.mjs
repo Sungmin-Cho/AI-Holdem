@@ -4,8 +4,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PRE_RUN, NAMED, repoRootFrom } from './ci-shards.mjs';
 
-// CI-only Linux split. Each Linux Node job runs one of three complete partitions
-// so that none comes near the 40-minute job cap. The inventory is what plain
+// CI-only Linux split. Each Linux Node job runs one of four complete partitions
+// (services, loops, mixed, rest) so that none comes near the 40-minute job cap. The inventory is what plain
 // `node --test` auto-discovery executed under test/: every .js/.mjs/.cjs module,
 // recursively, not only top-level *.test.js. That keeps helper, browser and
 // fixture module executions that the old `npm run test:ci` performed (the real
@@ -17,15 +17,19 @@ import { PRE_RUN, NAMED, repoRootFrom } from './ci-shards.mjs';
 // (#394: Node 20 at 30.1 min median, 35.7 max over 11 runs).
 // `loop` moved from loops to services (#397): with lobby-engine-fault in it (7.0 / 8.2 min) and the solver
 // kernel (#412) in recovery (4.5 / 5.1), loops took 30.7 / 34.7 min on Node 20 / 22 and services 13.2 / 12.2.
-export const LINUX_PARTITION_NAMES = ['services', 'loops', 'rest'];
+// #470: the fourth partition, mixed, takes four Windows shards (study-b, learning-a, loop-b, recovery) and loops took loop and the ninth
+// shard study-c; Linux rest had reached 28.5 / 36.5 min and services 27.3 / 31.6 (median / max over eight samples).
+// The test.yml header has the layout's before and after minutes.
+export const LINUX_PARTITION_NAMES = ['services', 'loops', 'mixed', 'rest'];
 export const LINUX_NAMED_PARTITION = {
   'study-a': 'services',
-  'study-b': 'services',
-  'learning-a': 'services',
+  'study-b': 'mixed',
+  'learning-a': 'mixed',
   'learning-b': 'services',
-  loop: 'services',
-  'loop-b': 'loops',
-  recovery: 'loops',
+  loop: 'loops',
+  'loop-b': 'mixed',
+  recovery: 'mixed',
+  'study-c': 'loops',
 };
 export const LINUX_FILE_TIMEOUT_MS = 900_000;
 const MODULE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
