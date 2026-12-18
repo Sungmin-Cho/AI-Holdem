@@ -113,7 +113,8 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more
  *   utility       a general utility table (kernel-utility.js generalUtility); chip EV when omitted
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
- *   roundTripMs   how long a worker may take to answer one request
+ *   roundTripMs   how long a worker may take to answer one request; Infinity sets no timer (the caller then decides
+ *                 when a request took too long, and closes the solver)
  *   terminateMs   how long to wait for every worker's end when closing
  *   createWorker  (role) => a Worker, or what behaves as one: it does not touch the memory of a message it has sent
  *                 (tests inject faults here)
@@ -125,7 +126,7 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, active = Inf
   roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null } = {}) {
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
   if (!activeOk(active)) throw coded('SOLVER_SPEC_INVALID', 'active');
-  if (!timerOk(roundTripMs) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
+  if (!(roundTripMs === Infinity || timerOk(roundTripMs)) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
   if (signal !== null && abortedNow(signal) === null) throw coded('SOLVER_SPEC_INVALID', 'signal');
   let spot;
   let internal;
@@ -331,7 +332,8 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     return new Promise((resolve, reject) => {
       if (failure) { reject(refusal()); return; }
       seq += 1;
-      const timer = setTimeout(() => { void fail(coded('SOLVER_WORKER_FAILED', `a worker did not answer ${type} in time`)); }, roundTripMs);
+      const timer = roundTripMs === Infinity ? null
+        : setTimeout(() => { void fail(coded('SOLVER_WORKER_FAILED', `a worker did not answer ${type} in time`)); }, roundTripMs);
       record.pending = { seq, type, expect, resolve, reject, timer };
       try {
         record.worker.postMessage({ protocol: PROTOCOL, seq, type, ...body }, transfer);

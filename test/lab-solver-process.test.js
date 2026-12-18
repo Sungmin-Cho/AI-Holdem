@@ -165,6 +165,19 @@ test('messages cross as structured clones: a -0 and an undefined arrive as they 
   assert.deepEqual(echoed.list, [undefined, NaN]);
 });
 
+// r1 (astra): the service sends a notice of threads only once the child said it heard every one before (its progress
+// says how many). Through the real relay and child, each notice reaches the child and is counted there: one lost on the
+// way would leave the counts apart, and no notice from progress would be sent again.
+test('a notice of threads goes through the relay to the child, which says it heard it with its next progress', async (t) => {
+  const { solver, until } = await solverHere(t, { file: undefined });
+  solver.postMessage(START);
+  await until((message) => message.event === 'progress' && message.notices === 0);
+  solver.postMessage({ type: 'threads', active: 1 });
+  await until((message) => message.event === 'progress' && message.notices === 1);
+  solver.postMessage({ type: 'threads', active: 2 });
+  await until((message) => message.event === 'progress' && message.notices === 2);
+});
+
 // Who the child depends on, seen with the parent alive: nothing but the pipe says anything here, on every system (on
 // Windows a child would also end with its parent by the system's own doing).
 for (const [label, body] of [['at rest', 'serve();'], ['with its main thread busy', "serve(); process.on('message', (message) => { if (message.type === 'spin') { const end = Date.now() + 60_000; process.send({ spinning: true }); while (Date.now() < end); } });"]]) {
@@ -839,13 +852,22 @@ test('through the service, a relay lost before its child keeps new solves out (L
 //
 // A run is a sample only when what it is there to show happened: everything the solver said (and its end) was sent well
 // before the hold ended, so it waits for this thread with the timer. The timer is set as the hold begins (1 ms): it comes
-// due during the hold in every place, and in a timer's callback never in the same timers phase as that callback (a
-// runner late to that phase cannot move it). A run that is not a sample is made again, at most DELIVERY_RETRIES times
-// per place and kind; fewer than DELIVERY_RUNS samples fail the test with the times seen. Every sample is compared.
+// due during the hold in every place. A run that is not a sample is made again, at most DELIVERY_RETRIES times per place
+// and kind. Every run, sample or not, must have told each message once, in order (one lost or told twice is a defect, not
+// timing).
+//
+// Where that timer, the test's probe, runs beside what the solver said is the event loop's: on Node 20 (Linux and
+// Windows), held in a timer's callback, it ran first in some runs and last in others, for main's worker as for the relay
+// (d12). So the samples of a place are grouped by where the probe ran, and runs are made, both kinds in turn, until one
+// group has DELIVERY_RUNS of each kind (at most DELIVERY_MORE runs of each more than that). Nothing is left out: without
+// the probe, every sample of the place, of either kind and any group, must be the same order; within a group, every
+// sample is compared with every other whole.
 const DELIVERY_RUNS = 3;
 const DELIVERY_RETRIES = 3;
-// How long before the hold ends what was said must have been sent: over 30 times the longest wait from a solver's end to
-// the service hearing it measured on any platform (9.3 ms, Linux Node 22 on CI).
+const DELIVERY_MORE = 20;
+// How long before the hold ends what was said must have been sent: more than twice the longest wait from a solver's end
+// to the service hearing it measured on any platform (112.9 ms, one of 20 rounds on Linux Node 20 on CI; its median
+// there 4.8 ms, and no other round of two CI runs above 10.4 ms).
 const DELIVERY_MARGIN_MS = 300;
 /** The difference between two orders of delivery, or null. Nothing is left out: 'error', 'exit', every step. */
 function deliveryDifference(worker, relay) {
@@ -880,6 +902,7 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
     const log = [];
     const codes = [];
     const sent = [];
+    const received = [];
     let heldUntil = null;
     const solver = kind === 'worker' ? new Worker(thread, { workerData: { die } }) : startLabSolver({ file: sender(die) });
     solver.on('error', (error) => { log.push('error'); codes.push(error.code ?? null); });
@@ -899,6 +922,7 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
         return;
       }
       log.push(`m${message.n}`);
+      received.push(message.n);
       sent.push(message.at);
       process.nextTick(() => log.push(`m${message.n}.tick`));
       void Promise.resolve().then(() => log.push(`m${message.n}.a`)).then(() => log.push(`m${message.n}.b`)).then(() => process.nextTick(() => log.push(`m${message.n}.c`)));
@@ -911,7 +935,7 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
       await exited;
       // A sample: all three were sent DELIVERY_MARGIN_MS before the hold ended (the end follows the third at once).
       const sample = sent.length === 3 && sent.every((at) => at <= heldUntil - DELIVERY_MARGIN_MS);
-      return { seen, codes, sample, times: { sent: sent.map((at) => Math.round(at)), heldUntil: Math.round(heldUntil) } };
+      return { seen, codes, received, sample, times: { sent: sent.map((at) => Math.round(at)), heldUntil: Math.round(heldUntil) } };
     } finally {
       server?.close();
       // Either kind, the reference worker too, ends with its run, whatever went wrong in it.
@@ -923,24 +947,49 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
     const place = `${die ? 'ended' : 'alive'}, held in ${hold}`;
     const runs = { worker: [], relay: [] };
     const retried = { worker: [], relay: [] };
-    for (let k = 0; k < DELIVERY_RUNS; k += 1) for (const kind of ['worker', 'relay']) {
+    const sample = async (kind) => {
       for (;;) {
-        const { seen, codes, sample, times } = await orderOf(kind, die, hold);
+        const { seen, codes, received, sample: taken, times } = await orderOf(kind, die, hold);
         if (kind === 'relay') assert.deepEqual(codes, die ? ['LAB_CHILD_ENDED'] : [], `${place}: a death told as such, and only a death`);
-        if (sample) { runs[kind].push(seen); break; }
+        assert.deepEqual(received, [1, 2, 3], `${place}, ${kind}: each message told once, in order: ${seen.join(' ')}`);
+        if (taken) { runs[kind].push(seen); return; }
         retried[kind].push(times);
         assert.ok(retried[kind].length <= DELIVERY_RETRIES, `${place}, ${kind}: premise not met (retried ${DELIVERY_RETRIES} times): what was said was not sent ${DELIVERY_MARGIN_MS} ms before the hold ended: ${JSON.stringify(retried[kind])}`);
       }
+    };
+    // The samples by where the probe ran: its index in the order.
+    const grouped = () => {
+      const groups = new Map();
+      for (const kind of ['worker', 'relay']) for (const seen of runs[kind]) {
+        const at = seen.indexOf('timer');
+        if (!groups.has(at)) groups.set(at, { worker: [], relay: [] });
+        groups.get(at)[kind].push(seen);
+      }
+      return groups;
+    };
+    const where = (at, length) => (at === 0 ? 'first' : at === length - 1 ? 'last' : `at ${at}`);
+    const told = () => [...grouped()].map(([at, group]) => `probe ${where(at, (group.worker[0] ?? group.relay[0]).length)}: ${group.worker.length} + ${group.relay.length}`).join(', ');
+    const enough = () => [...grouped().values()].some((group) => group.worker.length >= DELIVERY_RUNS && group.relay.length >= DELIVERY_RUNS);
+    while (!enough()) {
+      assert.ok(runs.worker.length < DELIVERY_RUNS + DELIVERY_MORE, `${place}: no place of the probe had ${DELIVERY_RUNS} samples of each kind in ${runs.worker.length} runs of each (${told()}; worker + relay)`);
+      for (const kind of ['worker', 'relay']) await sample(kind);
     }
-    for (const kind of ['worker', 'relay']) assert.equal(runs[kind].length, DELIVERY_RUNS, `${place}, ${kind}: samples compared`);
-    t.diagnostic(`${place}: ${runs.worker.length} + ${runs.relay.length} samples compared, ${retried.worker.length} + ${retried.relay.length} runs made again (worker + relay)${retried.worker.length + retried.relay.length ? `: ${JSON.stringify(retried)}` : ''}`);
+    t.diagnostic(`${place}: ${runs.worker.length} + ${runs.relay.length} samples compared, ${retried.worker.length} + ${retried.relay.length} runs made again (worker + relay); ${told()}${retried.worker.length + retried.relay.length ? `: ${JSON.stringify(retried)}` : ''}`);
     t.diagnostic(`${place}: ${runs.worker[0].join(' ')}`);
-    for (const kind of ['worker', 'relay']) for (const seen of runs[kind].slice(1)) {
-      const changed = deliveryDifference(runs[kind][0], seen);
-      if (changed) differences.push({ place, [`${kind}, not always the same`]: changed });
+    // Without the probe, one order for the place: every sample, of either kind, in any group.
+    const without = (seen) => seen.filter((step) => step !== 'timer');
+    for (const kind of ['worker', 'relay']) for (const seen of runs[kind]) {
+      const changed = deliveryDifference(without(runs.worker[0]), without(seen));
+      if (changed) differences.push({ place, [`${kind}, without the probe, not always the same`]: changed });
     }
-    const changed = deliveryDifference(runs.worker[0], runs.relay[0]);
-    if (changed) differences.push({ place, ...changed });
+    // Within a group, every sample whole.
+    for (const [at, group] of grouped()) {
+      const all = [...group.worker, ...group.relay];
+      for (const seen of all.slice(1)) {
+        const changed = deliveryDifference(all[0], seen);
+        if (changed) differences.push({ place, [`probe ${where(at, all[0].length)}, not always the same`]: changed });
+      }
+    }
   }
   assert.deepEqual(differences, [], `on ${process.platform}, Node ${process.version}`);
 });

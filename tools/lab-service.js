@@ -367,9 +367,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     entry.lookedAt = performance.now();
     const active = playing() ? 1 : workers;
     if (active === entry.active) return;
+    // Counted only once sent: a notice the worker never had cannot be heard, and would hold back every one after it.
+    try { entry.worker.postMessage({ type: 'threads', active }); } catch { return; /* it is gone: its exit is on its way */ }
     entry.active = active;
     entry.notices += 1;
-    try { entry.worker.postMessage({ type: 'threads', active }); } catch { /* it is gone: its exit is on its way */ }
   }
   function attach(entry) {
     entry.worker.on('message', (message) => {

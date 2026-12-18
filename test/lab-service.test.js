@@ -996,6 +996,38 @@ test('#445: a worker that hears no notice is told one from progress at most, how
   assert.deepEqual(notices(), [1]);
 });
 
+// r1 (sol): a notice whose post throws was never sent. Counted, the worker could never catch up with it, and no notice
+// from progress would follow, whatever games start and end.
+test('#445: a notice that could not be posted is not counted, and the next change is told', async (t) => {
+  const posted = [];
+  let refuse = 1;
+  const worker = new EventEmitter();
+  const status = { iteration: 1, revision: 1, running: true, target: 400 };
+  worker.postMessage = (message) => {
+    if (message.type === 'threads' && refuse > 0) { refuse -= 1; throw new Error('injected: could not be posted'); }
+    posted.push(message);
+    if (message.id !== undefined) queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status } }));
+  };
+  worker.terminate = async () => {};
+  worker.unref = () => {};
+  const store = createOwnedTempDir('lab-service');
+  const lock = path.join(store, 'loop.lock.d');
+  const { service } = lab(t, { store, createWorker: () => worker, threads: () => 4, memory: () => 123, limits: { ...LAB_LIMITS, gameEveryMs: 0 } });
+  const progress = async (notices) => { worker.emit('message', { event: 'progress', status, notices }); await sleep(0); };
+  const notices = () => posted.splice(0).filter((message) => message.type === 'threads').map((message) => message.active);
+  const spot = await service.spot(TURN, () => {});
+  await service.solve({ spotId: spot.spotId, iterations: 400 });
+  fs.mkdirSync(lock);
+  await progress(0);
+  assert.deepEqual(notices(), [], 'the one refused');
+  // The worker heard none, and none was sent: the change is told again.
+  await progress(0);
+  assert.deepEqual(notices(), [1]);
+  fs.rmdirSync(lock);
+  await progress(1);
+  assert.deepEqual(notices(), [4]);
+});
+
 test('#445: while a solve runs, whether a game is under way is looked at once when it starts and on progress no more often than every so often', async (t) => {
   const worker = new EventEmitter();
   const status = { iteration: 1, revision: 1, running: true, target: 400 };

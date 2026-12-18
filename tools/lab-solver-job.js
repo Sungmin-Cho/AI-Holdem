@@ -69,7 +69,10 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
   const unsettle = () => { for (const node of nodes) { node.regret = NONE; node.sum = NONE; } };
   unsettle();
   const threads = workersWithin(kernelSpot, { workers, maxBytes });
-  const kernel = await createWorkerSolver({ kernelSpot, threads, active, ...(createWorker ? { createWorker } : {}) });
+  // No timer of the kernel's own (main's solve computed in its own thread, with none): the service fails a run that has
+  // not ended by its deadline and grace, and ends this process (tools/lab-service.js watch), so a timer here could only
+  // fail a run the service still accepts, such as one whose iteration ends past the deadline.
+  const kernel = await createWorkerSolver({ kernelSpot, threads, active, roundTripMs: Infinity, ...(createWorker ? { createWorker } : {}) });
   return { tree, bytes, size, kernel, solution: createSolution({ spec, tree, solver: view, hands }), unsettle,
     settle: async () => { layStorage(kernelSpot, nodes, await kernel.copyStorage()); } };
 }

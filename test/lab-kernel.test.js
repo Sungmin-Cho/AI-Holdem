@@ -12,7 +12,7 @@ import vm from 'node:vm';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { TRAINER_FILE } from '../tools/lab-trainer-log.js';
 import { CHILD_BYTES, createLabJob, createLabSolve, workersWithin } from '../tools/lab-solver-job.js';
-import { createWorkerSolver } from '../tools/solver-workers.js';
+import { WORKER_LIMITS, createWorkerSolver } from '../tools/solver-workers.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { TREE_PRESETS, presetSpot } from '../training/solver/presets.js';
@@ -301,6 +301,27 @@ test('a solve that cannot start leaves none: the code says why, no event comes, 
   }
   assert.ok(broken.created.length === 3 && broken.created.every((worker) => worker.exited));
   assert.equal((await solvedTo(spec, 1, { makeSolve: made, resources: { workers: 3, maxBytes: limit } })).done.status.iteration, 1, 'at the limit it starts');
+});
+
+test('a lab solve does not fail on a timer of its own while its threads compute: as main, whose solve computed in its own thread, the service decides when it took too long', async (t) => {
+  // The service fails a run that has not ended by its deadline and grace (and ends the child): a timer here would fail
+  // runs it still accepts, such as one whose first iteration ends past the deadline (main: done, stopped at it).
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const held = [];
+  let holding = false;
+  const fakes = fakeWorkers({ tamper: ({ worker, message }) => { if (!holding) return message; held.push({ worker, message }); return null; } });
+  const solve = await createLabSolve(preset('turn', 'standard'), { workers: 2, createWorker: fakes.createWorker });
+  holding = true;
+  const iterating = solve.kernel.iterate().then(() => 'done', (error) => error.code ?? String(error));
+  while (!held.length) await new Promise((resolve) => setImmediate(resolve));
+  // Ten times the round trip the worker pool gives other uses (tools/solver-workers.js).
+  t.mock.timers.tick(10 * WORKER_LIMITS.roundTripMs);
+  for (let turns = 0; turns < 20; turns += 1) await new Promise((resolve) => setImmediate(resolve));
+  holding = false;
+  for (const { worker, message } of held.splice(0)) worker.emit('message', message);
+  assert.equal(await iterating, 'done');
+  assert.equal(solve.kernel.iteration, 1);
+  await solve.kernel.close();
 });
 
 test('a solve takes the threads its memory allows, the copy that is read and the rest of its process included', async () => {

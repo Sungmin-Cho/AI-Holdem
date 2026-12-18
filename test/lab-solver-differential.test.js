@@ -79,14 +79,31 @@ function childWith({ failAt = null, fatal = null }) {
 // With `hold` ({ type, ms }), main's worker is held right before it posts its first answer to a request of that type, and
 // the child's relay once it has read that answer, before it passes it on: the same place on the way to the service.
 // With `fatal.heldMs`, the child's relay is held that long right after it heard the child's end (before it reads the rest
-// of the channel and tells the death), and main's worker dies that much later: its death told as late.
+// of the channel and tells the death), and main's worker dies that much later: its death told as late. With
+// `fatal.heard`, the child's relay is started the same way but not held (mode=real: the same relay and a real child, the
+// moment the relay heard the child's end said on the channel), so that a premise can see when the death came.
 let holds = 0;
-const relaySpawn = (query) => `${RELAY_SPAWN.href}?channel=differential-${process.pid}-${holds += 1}&${query}`;
+// Where a run records when a relay of it heard its child's end ({ exitAt } on the seam's channel), when one is asked.
+let exitsHeard = null;
+// How long a run waits, once it is over, for what its relays said of their child's end.
+const EXIT_HEARD_MS = 2000;
+const relaySpawn = (query) => {
+  const name = `differential-${process.pid}-${holds += 1}`;
+  if (exitsHeard) {
+    const heard = exitsHeard;
+    const channel = new BroadcastChannel(name);
+    channel.unref();
+    channel.onmessage = ({ data }) => { if (data?.exitAt !== undefined) { heard.push(data.exitAt); channel.close(); } };
+    heard.channels.push(channel);
+  }
+  return `${RELAY_SPAWN.href}?channel=${name}&${query}`;
+};
 const heldRelay = ({ type, ms }) => relaySpawn(`mode=held-reply&type=${type}&hold=${ms}`);
 const solvers = {
   old: ({ failAt, fatal, hold = null }) => new Worker(OLD, { execArgv: [], workerData: { failAt, fatal, hold } }),
   child: ({ failAt, fatal, hold = null }) => startLabSolver({ ...(failAt === null && !fatal ? {} : { file: childWith({ failAt, fatal }) }),
-    ...(hold ? { relay: RELAY_ENTRY, spawnModule: heldRelay(hold) } : fatal?.heldMs ? { relay: RELAY_ENTRY, spawnModule: relaySpawn(`mode=held-exit&hold=${fatal.heldMs}`) } : {}) }),
+    ...(hold ? { relay: RELAY_ENTRY, spawnModule: heldRelay(hold) } : fatal?.heldMs ? { relay: RELAY_ENTRY, spawnModule: relaySpawn(`mode=held-exit&hold=${fatal.heldMs}`) }
+      : fatal?.heard ? { relay: RELAY_ENTRY, spawnModule: relaySpawn('mode=real') } : {}) }),
 };
 
 // The helper of a `poll` burst: told a number of ms on a line, it writes a byte back that long after.
@@ -157,8 +174,16 @@ function plain(value, ids, loose = false) {
  * A program may have `fail`, `fatal` and `hold` (the solver's seams, for its `nth` solver), `limits` (the lab's, over
  * LAB_LIMITS) and `loose` (speed is left out of stopped solves too).
  */
-async function run(kind, { bursts, fail = null, fatal = null, hold: held = null, limits = null, loose = false }) {
+// `timing`, when given, is filled with when things happened in the run (epoch ms, not compared): `answered[burst]` its
+// first request's answer, `holds` each hold of this process ([from, to]), `unlocked[burst]` the drill lock's release,
+// `exits` when a held relay heard its child's end, `replies` each answer's iteration and running as the lab gave them,
+// `gates` each call of the drill lock's gate ({ at, refused }: refused while another held the lock).
+async function run(kind, { bursts, fail = null, fatal = null, hold: held = null, limits = null, loose = false }, timing = null) {
   const store = createOwnedTempDir('lab-solver-differential');
+  const stamp = () => performance.timeOrigin + performance.now();
+  const times = timing ?? {};
+  Object.assign(times, { answered: [], holds: [], unlocked: [], exits: Object.assign([], { channels: [] }), replies: [], gates: [] });
+  exitsHeard = times.exits;
   let made = 0;
   let posted = 0;
   let holding = null;
@@ -185,11 +210,15 @@ async function run(kind, { bursts, fail = null, fatal = null, hold: held = null,
     return solver;
   };
   /** A hold of the burst: what it asks for as it begins (fs, poll), then nothing else for `ms`. */
-  const hold = (ms) => { const begin = prelude; prelude = null; begin?.(); block(ms); };
+  const hold = (ms) => { const begin = prelude; prelude = null; begin?.(); const from = stamp(); block(ms); times.holds.push([from, stamp()]); };
   const seams = () => ({ failAt: fail && fail.nth === made ? fail.at : null,
-    fatal: fatal && fatal.nth === made ? { type: fatal.type, count: fatal.count, afterMs: fatal.afterMs ?? 0, heldMs: fatal.heldMs ?? 0 } : null,
+    fatal: fatal && fatal.nth === made ? { type: fatal.type, count: fatal.count, afterMs: fatal.afterMs ?? 0, heldMs: fatal.heldMs ?? 0, heard: fatal.heard ?? false } : null,
     hold: held && held.nth === made ? { type: held.type, ms: held.ms } : null });
-  const gate = (dir, options) => { if (locked) throw Object.assign(new Error('held by another'), { code: 'LOCKED' }); return labGate(dir, options); };
+  const gate = (dir, options) => {
+    times.gates.push({ at: stamp(), refused: locked });
+    if (locked) throw Object.assign(new Error('held by another'), { code: 'LOCKED' });
+    return labGate(dir, options);
+  };
   const service = createLabService({ storeDir: store, threads: () => 1, playing: () => false, dealSeed: () => (seed += 1), gate,
     limits: limits ? { ...LAB_LIMITS, ...limits } : LAB_LIMITS, createWorker: () => { made += 1; return counted(solvers[kind](seams())); } });
   const ids = new Map();
@@ -216,7 +245,7 @@ async function run(kind, { bursts, fail = null, fatal = null, hold: held = null,
       const { ops, block: busy = 0, holdAfter = 0, holdAt = null, delay = 0, after = null, lock, amid: between = null, nowait = false, fs: completion = false, poll = null } = burst;
       if (after) await (after === 'stopped' ? previous.finished : previous.answered);
       if (delay) await sleep(delay);
-      if (lock !== undefined) locked = lock;
+      if (lock !== undefined) { locked = lock; if (!lock) times.unlocked[index] = stamp(); }
       const said = [];
       const order = [];
       const waits = [];
@@ -250,8 +279,15 @@ async function run(kind, { bursts, fail = null, fatal = null, hold: held = null,
           bound = setTimeout(() => reject(Object.assign(new Error('no answer'), { code: 'NO_ANSWER' })), NO_ANSWER_MS);
         })]).finally(() => clearTimeout(bound));
         const settled = answered.then(
-          (value) => { if (solver) { order.push(at); sequence.push(`${index}/${at}`); } said.push([at, { value: op.codeOnly ? 'answered' : plain(value, ids, loose), sent }]); if (op.op === 'solve') last = value.solveId; if (op.op === 'deal') questions.push(value.question); },
-          (error) => { if (solver) { order.push(at); sequence.push(`${index}/${at}`); } said.push([at, { code: error.code ?? String(error), solve: op.codeOnly ? undefined : plain(error.solve, ids, loose), sent }]); });
+          (value) => {
+            if (at === '0') times.answered[index] = stamp();
+            times.replies.push({ burst: index, at, iteration: value?.iteration ?? null, running: value?.running ?? null });
+            if (solver) { order.push(at); sequence.push(`${index}/${at}`); } said.push([at, { value: op.codeOnly ? 'answered' : plain(value, ids, loose), sent }]); if (op.op === 'solve') last = value.solveId; if (op.op === 'deal') questions.push(value.question);
+          },
+          (error) => {
+            if (at === '0') times.answered[index] = stamp();
+            if (solver) { order.push(at); sequence.push(`${index}/${at}`); } said.push([at, { code: error.code ?? String(error), solve: op.codeOnly ? undefined : plain(error.solve, ids, loose), sent }]);
+          });
         waits.push(settled);
         if (at === '0') first = settled;
       };
@@ -311,7 +347,15 @@ async function run(kind, { bursts, fail = null, fatal = null, hold: held = null,
     for (const [index, done] of deferred) log[index] = await done;
   } finally {
     // The helper ends even when the lab's end could not be confirmed.
-    try { await service.dispose(); } finally { if (source) { source.helper.kill(); await source.gone; } }
+    exitsHeard = null;
+    try { await service.dispose(); } finally {
+      // What a relay said of its child's end comes on a channel of its own, read in a later turn than the relay's own
+      // messages: a run that ends right after the death was heard would close the channel first. It is waited for, a
+      // while (every relay here ends its child before it ends, and says so), before the channels close.
+      for (const until = performance.now() + EXIT_HEARD_MS; times.exits.length < times.exits.channels.length && performance.now() < until;) await sleep(5);
+      for (const channel of times.exits.channels) channel.close();
+      if (source) { source.helper.kill(); await source.gone; }
+    }
   }
   const read = (name) => { try { return plain(JSON.parse(fs.readFileSync(path.join(store, '.training', name), 'utf8')), ids, loose); } catch (error) { return error.code; } };
   return { log, sequence, trainer: read('lab-trainer.json'), ledger: read('grid-exposure-log.json'), recent: read('grid-exposures.json'), made };
@@ -335,20 +379,28 @@ function parting(a, b, at = '') {
 }
 
 async function same(label, program) {
-  const old = await run('old', program);
-  const child = await run('child', program);
+  const timing = { old: {}, child: {} };
+  const old = await run('old', program, timing.old);
+  const child = await run('child', program, timing.child);
   assert.deepEqual(child, old, label);
   // The same on both sides is not enough there: such a program says nothing.
   assert.equal(unanswered(old), false, `${label}: something was not answered`);
-  return old;
+  // When things happened, on each side, for a premise to look at (never compared).
+  return { ...old, timing };
 }
 
 // A program of a test below is there to show one order (its premise, asserted of main's run). Whether that order comes
 // about is a matter of speed: on a slow machine a timer can be late, a solver slower than a hold. Every run is compared
 // (`same`: a difference fails at once); a run where the premise did not come about is made again, at most
 // PREMISE_RETRIES times, and never coming about fails the test with what each run showed instead.
+//
+// Where main itself comes to one of two outcomes by the platform (d12: which of a timer that came due during a hold, a
+// solver's end, and what the solver said meanwhile the service hears first is the event loop's, and differs by OS and
+// Node version for main's worker as for the relay), the premise is the timing alone, and `outcomes` names the two:
+// ① what the solver said is read first, ② the timer or the end that came due during the hold is. A run whose premise
+// came about and whose outcome is neither fails at once: a third outcome is not made again until it goes away.
 const PREMISE_RETRIES = 3;
-async function sameWhere(t, label, program, premise) {
+async function sameWhere(t, label, program, premise, outcomes = null) {
   const missed = [];
   for (;;) {
     const seen = await same(label, program);
@@ -360,9 +412,26 @@ async function sameWhere(t, label, program, premise) {
       assert.ok(missed.length <= PREMISE_RETRIES, `${label}: premise not met (retried ${PREMISE_RETRIES} times):\n${missed.join('\n---\n')}`);
       continue;
     }
-    t.diagnostic(`${label}: ${missed.length + 1} run(s) compared, ${missed.length} made again${missed.length ? `:\n${missed.join('\n---\n')}` : ''}`);
+    let came = null;
+    if (outcomes) {
+      const unlike = [];
+      for (const [name, outcome] of Object.entries(outcomes)) {
+        try { outcome(seen); came = name; break; } catch (error) {
+          if (!(error instanceof assert.AssertionError)) throw error;
+          unlike.push(`${name}: ${error.message}`);
+        }
+      }
+      assert.ok(came !== null, `${label}: the premise came about, and the outcome is neither of the two main comes to:\n${unlike.join('\n---\n')}`);
+    }
+    t.diagnostic(`${label}: ${missed.length + 1} run(s) compared, ${missed.length} made again${came ? `; outcome ${came}` : ''}${missed.length ? `:\n${missed.join('\n---\n')}` : ''}`);
     return seen;
   }
+}
+
+/** The next try of an answer the drill lock held up: due `lockRetryMs` after its last refusal before `from`. */
+function retryDue(timing, from, lockRetryMs) {
+  const refused = timing.gates.filter((call) => call.refused && call.at < from).map((call) => call.at);
+  return refused.length ? Math.max(...refused) + lockRetryMs : NaN;
 }
 
 // ---- the orders a review found -------------------------------------------------------------------------------------
@@ -407,9 +476,10 @@ test('two questions dealt and a request to go on, read in one go: as before', as
 
 // ---- the orders of round 6: a timer, a request or a death beside what was read in one go ----------------------------
 // These are held from a timer or right where the requests go out (not from the check phase): the solver's answers are
-// then read after the hold, in the same turn as timers that came due during it.
+// then read after the hold, beside timers that came due during it. Which of the two the service hears first is the event
+// loop's, and differs by OS and Node version for main's worker as for the relay (d12): those rows name both outcomes.
 
-test('a grade held up by the drill lock and tried again while two replies read in one go wait: the later answer is the one recorded, as before', async (t) => {
+test('a grade held up by the drill lock and tried again while two replies read in one go wait: one answer is recorded, as main records it', async (t) => {
   // The first answer is refused by the lock (its grade back within 200 ms) and tried again every 400 ms. The burst is made
   // from a timer 200 ms on and held 400 ms: the retry comes due during the hold, and is not yet due when that timer's
   // phase begins unless the phase is 200 ms late or more (with the lab's 100 ms and a 40 ms delay, 60 ms late was enough
@@ -420,7 +490,23 @@ test('a grade held up by the drill lock and tried again while two replies read i
     { lock: true, nowait: true, ops: [{ op: 'answer', question: -1, action: 0 }] },
     { delay: 200, lock: false, holdAfter: 2, block: 400, ops: [{ op: 'deal' }, { op: 'answer', question: -1, action: 1 }] },
   ] }, (seen) => {
-    assert.deepEqual([seen.log[2].said[0][1].code, seen.log[3].said[1][1].code ?? null], ['LAB_ANSWERED', null]);
+    // The retry came due during the hold, on both sides.
+    for (const side of ['old', 'child']) {
+      const [from, to] = seen.timing[side].holds[0] ?? [NaN, NaN];
+      const due = retryDue(seen.timing[side], from, 400);
+      assert.ok(due > from && due < to, `${side}: the retry due ${Math.round(due - from)} ms into a hold of ${Math.round(to - from)} ms`);
+    }
+  }, {
+    // ① The replies read first: the later answer is recorded, and the one tried again finds the question answered.
+    '①': (seen) => {
+      assert.deepEqual([seen.log[2].said[0][1].code ?? null, seen.log[3].said[1][1].code ?? null], ['LAB_ANSWERED', null]);
+      assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [1]);
+    },
+    // ② The retry first (Node 20, Linux and Windows, on CI): the answer tried again is recorded, the later one refused.
+    '②': (seen) => {
+      assert.deepEqual([seen.log[2].said[0][1].code ?? null, seen.log[3].said[1][1].code ?? null], [null, 'LAB_ANSWERED']);
+      assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [0]);
+    },
   });
 });
 
@@ -436,18 +522,27 @@ test('a request to go on made while two replies already read wait: the question 
   });
 });
 
-test('two replies read in one go once their deadline has passed: both are answered, as before', async (t) => {
+test('two replies read in one go once their deadline has passed: both answered or both failed, as main does', async (t) => {
   // The deadline (2 s) is longer than a solver takes to start: a child's start includes making its process and loading its
   // modules (over 250 ms on CI runners); the hold (2.5 s) is longer than the deadline, so both replies are read past it.
   await sameWhere(t, 'replies past their deadline', { limits: { replyMs: 2000 }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { delay: 1, holdAfter: 2, block: 2500, ops: [{ op: 'stop' }, { op: 'deal' }] },
   ] }, (seen) => {
-    assert.deepEqual(seen.log[1].said.map(([, { code }]) => code ?? null), [null, null]);
+    // Their deadline, set as they went out right before the hold, came due within it.
+    for (const side of ['old', 'child']) {
+      const [from, to] = seen.timing[side].holds[0] ?? [NaN, NaN];
+      assert.ok(to - from > 2000, `${side}: held ${Math.round(to - from)} ms`);
+    }
+  }, {
+    // ① The replies read first: both answered.
+    '①': (seen) => { assert.deepEqual(seen.log[1].said.map(([, { code }]) => code ?? null), [null, null]); },
+    // ② Their deadline first (Node 20, Linux and Windows, on CI): the solver is taken for gone, and both fail.
+    '②': (seen) => { assert.deepEqual(seen.log[1].said.map(([, { code }]) => code ?? null), ['LAB_FAILED', 'LAB_FAILED']); },
   });
 });
 
-test('a solve that ends while this process is held past its watchdog, its progress and its end read in one go: it is done, as before', async (t) => {
+test('a solve that ends while this process is held past its watchdog, its progress and its end read in one go: done at its deadline or failed by the watchdog, as main does', async (t) => {
   // The grace (1 s) is longer than an iteration takes on a slow machine (100 ms was not, on CI: the watchdog failed the
   // solve on both sides), so the solve stops at its deadline by itself; the hold ends past the watchdog.
   await sameWhere(t, 'an end past the watchdog', { loose: true, limits: { deadlineMs: 600, runGraceMs: 1000, goalShare: 0, maxIterations: 1e8 }, bursts: [
@@ -456,8 +551,24 @@ test('a solve that ends while this process is held past its watchdog, its progre
     // A question asked of the strategy it stopped at (how many iterations that was is a matter of speed).
     { ops: [{ op: 'node', path: [], current: true, codeOnly: true }] },
   ] }, (seen) => {
-    assert.deepEqual([seen.log[0].settled.state, seen.log[0].settled.stopped, seen.log[0].settled.revisionIsIteration], ['done', 'deadline', true]);
-    assert.deepEqual(seen.log[1].said[0][1], { value: 'answered', sent: ['sent'] });
+    // The hold began before the deadline and ended past the watchdog, counted from the solve's answer (the child's clock
+    // and the watchdog both start before it; 100 ms is left for that).
+    for (const side of ['old', 'child']) {
+      const { answered: [taken], holds: [held] } = seen.timing[side];
+      const [from, to] = (held ?? [NaN, NaN]).map((at) => Math.round(at - taken));
+      assert.ok(from <= 500 && to >= 1600, `${side}: ${held ? `held from ${from} to ${to} ms after the solve was taken` : 'never held'}`);
+    }
+  }, {
+    // ① Its end read first: done at its deadline, and asked of afterwards.
+    '①': (seen) => {
+      assert.deepEqual([seen.log[0].settled.state, seen.log[0].settled.stopped, seen.log[0].settled.revisionIsIteration], ['done', 'deadline', true]);
+      assert.deepEqual(seen.log[1].said[0][1], { value: 'answered', sent: ['sent'] });
+    },
+    // ② The watchdog first (Node 20, Linux and Windows, on CI): the solve failed, and a question of it is refused.
+    '②': (seen) => {
+      assert.deepEqual([seen.log[0].settled.state, seen.log[0].settled.stopped, seen.log[0].settled.revisionIsIteration], ['failed', null, true]);
+      assert.deepEqual(seen.log[1].said[0][1], { code: 'LAB_FAILED', sent: [], solve: undefined });
+    },
   });
 });
 
@@ -477,16 +588,29 @@ test('a solver that dies right after its start was answered, both read in one go
   });
 });
 
-test('a solver that dies right after answering three stops, all read in one go: each stop says the solve failed, as before', async (t) => {
-  // The hold (1.5 s) is longer than the solver takes to read three stops between two iterations, answer them and die on a
-  // slow machine (200 ms was not, on CI: the answers were read before the death, on both sides).
-  await sameWhere(t, 'a death after three stops', { fatal: { nth: 1, type: 'stop', count: 3 }, bursts: [
+test('a solver that dies right after answering three stops, all read in one go: each stop says the solve failed, or that it was done, as main says', async (t) => {
+  // Each burst waits for its solve to stop, so the stops find it done (d12: not a solve still running, as d11 had it).
+  // The hold (1.5 s) is longer than the solver takes to answer three stops and die on a slow machine (200 ms was not, on
+  // CI: the answers were read before the death, on both sides).
+  await sameWhere(t, 'a death after three stops', { fatal: { nth: 1, type: 'stop', count: 3, heard: true }, bursts: [
     { ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
     { delay: 1, holdAfter: 3, block: 1500, ops: [{ op: 'stop' }, { op: 'stop' }, { op: 'stop' }] },
   ] }, (seen) => {
-    // Each says the solve failed: in its state (the death heard after the answers), or refused for it (heard first).
-    const said = seen.log[1].said.map(([, { value, code }]) => value?.state ?? code);
-    assert.equal(said.length === 3 && said.every((one) => one === 'failed' || one === 'LAB_FAILED'), true, String(said));
+    // The child's end came within the hold (its relay heard it then): it was read in one go with the answers.
+    const [from, to] = seen.timing.child.holds[0] ?? [NaN, NaN];
+    const { exits: [heard] } = seen.timing.child;
+    assert.ok(heard > from && heard < to, `the child's end heard ${heard === undefined ? 'never' : `${Math.round(heard - from)} ms into a hold of ${Math.round(to - from)} ms`}`);
+  }, {
+    // ① The end heard before the answers go on (as their promises do, or before the answers themselves on Linux under
+    // Node 20): each says the solve failed, in its state or refused for it.
+    '①': (seen) => {
+      const said = seen.log[1].said.map(([, { value, code }]) => value?.state ?? code);
+      assert.equal(said.length === 3 && said.every((one) => one === 'failed' || one === 'LAB_FAILED'), true, String(said));
+    },
+    // ② Each answer told whole before the end (Windows, held in the timer phase, on CI): each says the solve was done.
+    '②': (seen) => {
+      assert.deepEqual(seen.log[1].said.map(([, { value, code }]) => value?.state ?? code), ['done', 'done', 'done']);
+    },
   });
 });
 
@@ -516,6 +640,10 @@ test('a solver that dies while a node waits for the drill lock, its death told l
     { after: 'answered', ops: [{ op: 'status' }, { op: 'solve', spot: 'A', iterations: 40 }, { op: 'solve', spot: 'B' }] },
     { delay: 2500, ops: [{ op: 'status' }] },
   ] }, (seen) => {
+    // The child had died, and its relay heard it, before the drill lock was let go (r1, astra: a kill late enough lets the
+    // node go out while the child lives, with the same answers).
+    const { exits: [heard], unlocked } = seen.timing.child;
+    assert.ok(heard < unlocked[2], `the child's end heard ${heard === undefined ? 'never' : `${Math.round(heard - unlocked[2])} ms after the lock was let go`}`);
     const said = (index) => seen.log[index].said.map(([at, { code, value, sent }]) => [at, code ?? value?.state ?? null, value?.solveId ?? null, sent.length]);
     assert.deepEqual(said(1), [['0', null, null, 1]], 'the node went out');
     const first = seen.log[0].said[0][1].value.solveId;
@@ -549,11 +677,26 @@ test('eight questions waiting, a thread-pool completion ready first, another sou
     { delay: 200, lock: false, holdAfter: 8, block: 600, fs: true, poll: { after: 300, op: { op: 'deal' } },
       ops: [stop, { op: 'answer', question: -1, action: 1 }, stop, stop, stop, stop, stop, stop] },
   ] }, (seen) => {
-    // main's own answer: the replies free the slots before the other source's question is asked, which is dealt; the
+    // The retry came due during the hold, on both sides.
+    for (const side of ['old', 'child']) {
+      const [from, to] = seen.timing[side].holds[0] ?? [NaN, NaN];
+      const due = retryDue(seen.timing[side], from, 400);
+      assert.ok(due > from && due < to, `${side}: the retry due ${Math.round(due - from)} ms into a hold of ${Math.round(to - from)} ms`);
+    }
+  }, {
+    // ① The replies read first: they free the slots before the other source's question is asked, which is dealt; the
     // answer read with them is recorded, and the one tried again finds the question answered.
-    assert.deepEqual([seen.log[2].said[0][1].code, seen.log[3].said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok'])],
-      ['LAB_ANSWERED', [['0', 'done'], ['1', 'ok'], ['2', 'done'], ['3', 'done'], ['4', 'done'], ['5', 'done'], ['6', 'done'], ['7', 'done'], ['poll', 'ok']]]);
-    assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [1]);
+    '①': (seen) => {
+      assert.deepEqual([seen.log[2].said[0][1].code ?? null, seen.log[3].said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok'])],
+        ['LAB_ANSWERED', [['0', 'done'], ['1', 'ok'], ['2', 'done'], ['3', 'done'], ['4', 'done'], ['5', 'done'], ['6', 'done'], ['7', 'done'], ['poll', 'ok']]]);
+      assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [1]);
+    },
+    // ② The retry first (Node 20, Linux and Windows, on CI): the answer tried again is recorded, the later one refused.
+    '②': (seen) => {
+      assert.deepEqual([seen.log[2].said[0][1].code ?? null, seen.log[3].said.map(([at, { code, value }]) => [at, code ?? value?.state ?? 'ok'])],
+        [null, [['0', 'done'], ['1', 'LAB_ANSWERED'], ['2', 'done'], ['3', 'done'], ['4', 'done'], ['5', 'done'], ['6', 'done'], ['7', 'done'], ['poll', 'ok']]]);
+      assert.deepEqual(seen.trainer.rows.map((row) => row.answer.action), [0]);
+    },
   });
 });
 
@@ -565,6 +708,12 @@ test('a higher target that comes while the solve runs, and one that comes once i
       { nowait: true, ops: [{ op: 'solve', spot: 'A', iterations: 40 }] },
       { after, ops: [{ op: 'solve', spot: 'A', iterations: 80 }] },
     ] }, (seen) => {
+      // Taken while the first run was under way, or once it had stopped at its target (r1, both seats: both arms could
+      // otherwise be taken after the first run ended and still end at 80).
+      for (const side of ['old', 'child']) {
+        const taken = seen.timing[side].replies.find((reply) => reply.burst === 1 && reply.at === '0');
+        assert.equal(after === 'answered' ? taken.iteration < 40 : taken.iteration === 40, true, `${side}: taken at iteration ${taken.iteration}`);
+      }
       assert.deepEqual([seen.log[1].settled.state, seen.log[1].settled.iteration], ['done', 80]);
     });
   }
@@ -661,13 +810,18 @@ function drawProgram(seed) {
 const PROGRAMS = Number(process.env.LAB_DIFFERENTIAL_PROGRAMS ?? 120);
 const FIRST = Number(process.env.LAB_DIFFERENTIAL_FIRST ?? 1);
 test(`${PROGRAMS} orders drawn from seeds ${FIRST} on: as before`, async () => {
+  // A count or a seed that is not a whole number would compare nothing and pass.
+  assert.ok(Number.isSafeInteger(PROGRAMS) && PROGRAMS > 0 && Number.isSafeInteger(FIRST), `programs ${PROGRAMS}, first seed ${FIRST}`);
   const differ = [];
+  let compared = 0;
   for (let seed = FIRST; seed < FIRST + PROGRAMS; seed += 1) {
+    compared += 1;
     const program = drawProgram(seed);
     const old = await run('old', program);
     const child = await run('child', program);
     const where = parting(old, child) ?? (unanswered(old) || unanswered(child) ? '(something was not answered)' : null);
     if (where) differ.push(`seed ${seed}: ${where} | ${JSON.stringify(program)}`);
   }
+  assert.equal(compared, PROGRAMS);
   assert.deepEqual(differ, []);
 });
