@@ -52,7 +52,17 @@ concurrency:
 # test/helpers/game-loop-fixtures.mjs. If either file exceeds 36 min on Windows,
 # split it again by topic.
 # Track app-recovery-exit against its 22.1 min baseline separately (#211).
-# Eight shards x Node 20/22 include the multiplayer loop partition.
+# #470: nine Windows shards (study-c is the ninth) and four Linux partitions (mixed is the fourth).
+# Each file's minutes in four runs (main 84a32ed and f0c3e1f, PR 463 de32104, PR 468 9ff1519; Node 20 and 22
+# each, so eight samples) were summed per sample for the layout under test, median/max minutes:
+#   before  Windows study-a 21.6/28.1 study-b 27.0/28.6 learning-a 30.3/38.4 learning-b 29.8/30.8
+#           loop 30.9/36.0 loop-b 26.7/28.9 recovery 36.2/37.0 rest 34.6/36.8   Linux services 28.9/31.3 loops 16.9/19.6 rest 29.0/36.5
+#   after   Windows study-a 28.4/32.6 study-b 31.5/32.8 learning-a 27.7/32.3 learning-b 29.8/30.8 loop 24.2/30.5
+#           loop-b 31.8/32.7 recovery 31.2/31.9 study-c 23.7/24.6 rest 28.3/30.1   Linux services 22.0/23.7 loops 20.6/25.1 mixed 24.4/25.3 rest 24.7/26.2
+# "after" includes table-display-contract (PR 463, about 8 min on Windows, 6.5 on Linux, in study-a) and two lab files
+# (PR 464, about 8 and 4.5 min each, one in loop-b and one in study-c) that are not in the tree yet: they are the
+# room this layout keeps. Cost: the 20-job concurrency limit now holds 18 Windows + 8 Linux jobs of one run, so the
+# last jobs of a run wait for a slot (before: 16 + 6); Windows minutes grow by the new shard's setup (about 2.5 min per Node version).
 # npm ci skips the audit request: on main ae74aaa a stalled bulk advisory call
 # held every install for up to 5 min (npm's fetch-timeout) and cancelled two jobs.
 jobs:
@@ -144,8 +154,8 @@ jobs:
         run: node test/helpers/windows-privacy-probe.mjs
       - name: Verify publisher exit on the reported Node version
         run: node --test --test-name-pattern="publish shutdown:" test/publish.test.js
-  # Linux runs the full suite as three complete partitions (services, loops,
-  # rest) per Node version, each under the 40 minute job cap. A partition with
+  # Linux runs the full suite as four complete partitions (services, loops,
+  # mixed, rest) per Node version, each under the 40 minute job cap. A partition with
   # a file list is run by test/helpers/ci-linux-partitions.mjs; GATE runs first.
   test:
     name: Node ${{ matrix.node-version }} (${{ matrix.os }}, ${{ matrix.partition }})
@@ -162,6 +172,7 @@ jobs:
         partition:
           - services
           - loops
+          - mixed
           - rest
     steps:
       - name: Check out repository
@@ -231,6 +242,7 @@ jobs:
           - loop
           - loop-b
           - recovery
+          - study-c
           - rest
     steps:
       - name: Check out repository
