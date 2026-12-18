@@ -1,6 +1,6 @@
 name: Test
 
-# THROWAWAY EXPERIMENT (issue 407 probe). Test steps are echo only; job names,
+# THROWAWAY EXPERIMENT (issue 407, re-measure of the real aggregate). Test steps are echo only; job names,
 # matrices and aggregate wiring match main. Delete this branch when done.
 on:
   pull_request:
@@ -37,12 +37,12 @@ jobs:
           echo "leg $NODE_V $LEG attempt $ATTEMPT"
           sleep 5
           if [ "$ATTEMPT" = 2 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = rest ]; then echo "failing on purpose"; exit 1; fi
-          if [ "$ATTEMPT" = 4 ] && [ "$NODE_V" = 20.x ] && [ "$LEG" = services ]; then echo "failing on purpose"; exit 1; fi
   linux-suite:
     name: Node ${{ matrix.node-version }} (ubuntu-latest)
     needs: test
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read
@@ -53,18 +53,15 @@ jobs:
           - 20.x
           - 22.x
     steps:
-      - name: Dump jobs API
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Require every Linux partition
         env:
-          GH_TOKEN: ${{ github.token }}
-          PARTITION_RESULT: ${{ needs.test.result }}
-          ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          echo "needs.test.result=$PARTITION_RESULT run_attempt=$ATTEMPT"
-          for q in "jobs?filter=latest" "jobs?filter=all" "attempts/$ATTEMPT/jobs"; do
-            echo "== $q  (id, run_attempt, name, status, conclusion, started, completed, steps, runner)"
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/$q" --paginate -f per_page=100 --jq '.jobs[] | [.id, .run_attempt, .name, .status, .conclusion, .started_at, .completed_at, (.steps|length), .runner_name] | @tsv'
-          done
-          test "$PARTITION_RESULT" = "success"
+          NEEDS_RESULT: ${{ needs.test.result }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node test/helpers/ci-aggregate.mjs test
   windows:
     name: Node ${{ matrix.node-version }} (windows-latest, ${{ matrix.shard }})
     # Runs on Ubuntu here: the name is what the aggregate sees, not the OS.
@@ -95,25 +92,22 @@ jobs:
           echo "leg $NODE_V $LEG attempt $ATTEMPT"
           sleep 5
           if [ "$ATTEMPT" = 2 ] && [ "$NODE_V" = 22.x ] && [ "$LEG" = learning-b ]; then echo "failing on purpose"; exit 1; fi
-          if [ "$ATTEMPT" = 4 ] && [ "$NODE_V" = 20.x ] && [ "$LEG" = study-a ]; then echo "failing on purpose"; exit 1; fi
   windows-suite:
     name: Windows suite
     needs: windows
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read
     steps:
-      - name: Dump jobs API
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Require every Windows shard
         env:
-          GH_TOKEN: ${{ github.token }}
-          WINDOWS_RESULT: ${{ needs.windows.result }}
-          ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          echo "needs.windows.result=$WINDOWS_RESULT run_attempt=$ATTEMPT"
-          for q in "jobs?filter=latest" "jobs?filter=all" "attempts/$ATTEMPT/jobs"; do
-            echo "== $q  (id, run_attempt, name, status, conclusion, started, completed, steps, runner)"
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/$q" --paginate -f per_page=100 --jq '.jobs[] | [.id, .run_attempt, .name, .status, .conclusion, .started_at, .completed_at, (.steps|length), .runner_name] | @tsv'
-          done
-          test "$WINDOWS_RESULT" = "success"
+          NEEDS_RESULT: ${{ needs.windows.result }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node test/helpers/ci-aggregate.mjs windows
