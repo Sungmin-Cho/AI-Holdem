@@ -164,10 +164,13 @@ const reflected = (Type, strings, flags) => {
   for (const flag of flags) Object.defineProperty(Type.prototype, flag, {
     get() { return this.hasAttribute(flag); }, set(value) { if (value) this.setAttribute(flag, ''); else this.removeAttribute(flag); } });
 };
+const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg';
 class PageElement extends PageParent {
   #attributes = new Map();
-  constructor(doc, localName) {
+  // An element made by createElement is an HTML one, which no browser draws as SVG, whatever its name.
+  constructor(doc, localName, namespaceURI = HTML_NS) {
     super(doc);
+    this.namespaceURI = namespaceURI;
     this.localName = localName;
     this.tagName = localName.toUpperCase();
     const names = () => new Set(this.className.split(/\s+/).filter(Boolean));
@@ -292,7 +295,7 @@ class PageDocument extends PageParent {
   constructor() { super(null); this.ownerDocument = this; this.hidden = false; this.visibilityState = 'visible'; this.activeElement = null; this.defaultView = null; }
   get nodeType() { return 9; }
   createElement(tag) { return new (TYPES[tag] ?? PageElement)(this, tag); }
-  createElementNS(namespace, tag) { assert.equal(namespace, 'http://www.w3.org/2000/svg'); return new PageElement(this, tag); }
+  createElementNS(namespace, tag) { assert.equal(namespace, SVG_NS); return new PageElement(this, tag, SVG_NS); }
   createTextNode(data) { return new PageText(this, data); }
   createFragment(nodes) {
     const fragment = new PageFragment(this);
@@ -328,7 +331,8 @@ function read(doc, parent, html) {
     }
     const tag = /^<([a-zA-Z][\w-]*)((?:\s+[^\s=>/]+(?:="[^"]*")?)*)\s*(\/?)>/.exec(html.slice(at));
     if (!tag) throw new Error(`page-dom: the markup at ${html.slice(at, at + 60)}`);
-    const name = tag[1].toLowerCase(), node = doc.createElement(name);
+    // An <svg> in markup, and what is inside it, are SVG elements, as an HTML parser makes them.
+    const name = tag[1].toLowerCase(), node = name === 'svg' || top().namespaceURI === SVG_NS ? doc.createElementNS(SVG_NS, tag[1]) : doc.createElement(name);
     for (const [, key, value] of tag[2].matchAll(/\s+([^\s=>/]+)(?:="([^"]*)")?/g)) node.setAttribute(key, decode(value ?? ''));
     top().append(node);
     at += tag[0].length;
@@ -441,11 +445,23 @@ export function openPage({ html, url, fetch, session = {}, local = {}, media = (
       node.value = value;
       node.dispatchEvent(new PageEvent(type, { bubbles: true }));
     },
-    /** A key pressed on `node`, which has the focus for it. */
+    /** A key pressed on `node`, which has the focus for it; whether the page let the key do what it does. An arrow
+     * the page lets through moves a range input a step, within its ends, as a browser's does: its value, then
+     * input and change. */
     key(node, key) {
       node.focus();
       assert.equal(doc.activeElement, node, `${node.id} has the focus for ${key}`);
-      return node.dispatchEvent(new PageEvent('keydown', { bubbles: true, cancelable: true, key, repeat: false, altKey: false, ctrlKey: false, metaKey: false }));
+      const through = node.dispatchEvent(new PageEvent('keydown', { bubbles: true, cancelable: true, key, repeat: false, altKey: false, ctrlKey: false, metaKey: false }));
+      const way = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[key];
+      if (through && way && node.localName === 'input' && node.type === 'range') {
+        const step = Number(node.step) || 1, value = Math.min(Number(node.max), Math.max(Number(node.min), Number(node.value) + way * step));
+        if (String(value) !== node.value) {
+          node.value = String(value);
+          node.dispatchEvent(new PageEvent('input', { bubbles: true }));
+          node.dispatchEvent(new PageEvent('change', { bubbles: true }));
+        }
+      }
+      return through;
     },
     emit: (type, fields) => events.hears(new PageEvent(type, fields)),
     /** Another document of this origin stores `value`: this one holds it and hears of it. */

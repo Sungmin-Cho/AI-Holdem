@@ -1,12 +1,15 @@
 // #397: the decisions the lobby's own policy brings the host to, and the sweep that found them. The lists
 // below are not written by hand: test/table-display-contract.test.js plays the sweep again and holds them to
 // what it finds, and its failure prints the lists to commit when the policy or the engine changes.
+import { createHash } from 'node:crypto';
 import { applyAction, blindsForLevel, createGame, legalFor, startHand } from '../../engine/hand.js';
 import { snapshotDecision } from '../../engine/decision.js';
-import { generatePersonas } from '../../engine/personas.js';
+import { PERSONA_PROFILES, generatePersonas } from '../../engine/personas.js';
 import { viewFor } from '../../engine/views.js';
 import { seedFrom, xorshift32 } from '../../shared/poker-eval.js';
+import { gameEpochOf } from '../../publish-contract.js';
 import { HOST_ID } from '../../shared/seat-roles.js';
+import { decide } from '../../tools/policy-player.js';
 import { assignmentFor } from '../../training/policies/catalog.js';
 import { PERSONA_ARCHETYPES_V3, personaConfigV3 } from '../../training/policies/personas-v3.js';
 import { distributionV3 } from '../../training/policies/strategy-v3.js';
@@ -16,10 +19,8 @@ import { mulberry32 } from './fixtures.js';
 // the persona's distribution at the decision as the loop peeks it (engine/cli.js decision-peek: the blinds of
 // the current level), drawn by a stream of its own, seeded by `stream`, where the loop draws from its policy
 // seed (tools/policy-player.js decide): any action drawn here is one the loop can draw. `draw` takes the
-// stream's next number in [0, 1). `archetypes` names each seat's; the policy the lobby assigns to it
-// (training/policies/catalog.js assignmentFor) is the persona's. Each pick carries what the loop hands the engine
-// with the action (tools/game-loop.js decideWithPolicy, --policy-meta): the policy, its version, the probability
-// of what was drawn and its reason.
+// stream's next number in [0, 1). `archetypes` names each seat's (the policy the lobby assigns to it,
+// training/policies/catalog.js assignmentFor, is the persona's).
 export function policySeats({ seed, stream, aiCount = 5 }) {
   const next = xorshift32(seedFrom(stream)), draw = () => next() / 2 ** 32;
   const archetypes = Object.fromEntries(Array.from({ length: aiCount }, (_, i) => [`p${i + 1}`, PERSONA_ARCHETYPES_V3[(i + 1 + seed) % PERSONA_ARCHETYPES_V3.length]]));
@@ -29,11 +30,33 @@ export function policySeats({ seed, stream, aiCount = 5 }) {
       const legal = legalFor(state), at = draw();
       const items = distributionV3(snapshotDecision(state, legal.toAct, null, { blinds: blindsForLevel(state.level, state.config.blinds0), legal }), legal, personas[legal.toAct]);
       let sum = 0;
-      const drawn = items.find(({ frequency }) => at < (sum += frequency)) ?? items.at(-1), { action, amount } = drawn;
-      const { policyId, policyVersion } = assignmentFor(archetypes[legal.toAct]);
-      return { action, amount: action === 'raise' ? amount : undefined,
-        policyMeta: { policyId, policyVersion, sampledProbability: drawn.frequency, reasonCode: drawn.reasonCode ?? 'sampled' } };
+      const { action, amount } = items.find(({ frequency }) => at < (sum += frequency)) ?? items.at(-1);
+      return { action, amount: action === 'raise' ? amount : undefined };
     } };
+}
+
+// A new policy game as init writes it, out of a game `createGame` made: the engine state with the policy runtime,
+// a policy seed (from `stream`, where init draws one) and the session's token (engine/game-archive.js:432-455);
+// and the roster, the host and then each AI seat as the persona of its archetype (engine/personas.js
+// generatePersonas: the speech and personality are the archetype's), with the policy the loop stamps for it
+// before the first hand (tools/policy-player.js stampPlayerPolicies).
+export function policyGame(game, { stream, sessionToken, archetypes, hostName = '나' }) {
+  const state = { ...game, config: { ...game.config, opponentRuntime: 'policy' }, policySeed: createHash('sha256').update(`policy:${stream}`).digest('hex'), sessionToken };
+  const players = state.seats.map(({ playerId, name }, seat) => (playerId === HOST_ID ? { playerId, seat, name: hostName, kind: 'human' }
+    : { playerId, seat, name, agentHandle: `player-${playerId}`, ...PERSONA_PROFILES[archetypes[playerId]], archetype: archetypes[playerId], kind: 'ai',
+      policy: assignmentFor(archetypes[playerId]) }));
+  return { state, players };
+}
+
+// What the loop plays for the AI seat to act in a policy game (tools/game-loop.js decideWithPolicy): the seat's
+// policy decides on the decision as decision-peek gives it, drawn from the game's policy seed and epoch, and the
+// action goes to the engine with the policy's metadata.
+export function loopChoice(state, players) {
+  const legal = legalFor(state), seat = players.find(({ playerId }) => playerId === legal.toAct);
+  const snapshot = snapshotDecision(state, legal.toAct, null, { blinds: blindsForLevel(state.level, state.config.blinds0), legal });
+  const { action, amount, policyId, policyVersion, sampledProbability, reasonCode } = decide({ snapshot, legal, policy: seat.policy, policySeed: state.policySeed,
+    gameEpoch: gameEpochOf(state.sessionToken), derived: {} });
+  return { action, amount: action === 'raise' ? amount : undefined, policyMeta: { policyId, policyVersion, sampledProbability, reasonCode } };
 }
 
 // A decision's shape is what the host's view of the table shows: the host's position, each other seat by its
@@ -67,6 +90,39 @@ export function policyDecisions(button, seed) {
   const fold = untilHost();
   ({ state } = applyAction(state, HOST_ID, 'fold'));
   return [fold, untilHost()];
+}
+
+// The same two decisions of the host's in the lobby's cash game, with the AI seats played as the loop plays them
+// (`policyGame`, `loopChoice`): the decisions test/table-display-contract.test.js meets on its page.
+export function loopDecisions(button, seed, sessionToken) {
+  const rng = mulberry32(seed), stream = `catalogue:${seed}:${button}`, { archetypes } = policySeats({ seed, stream });
+  let { state, players } = policyGame(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names: NAMES, mode: 'cash-training', startStackBb: 100,
+    handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off', dealBias: 'strong', hostName: '나', button }), { stream, sessionToken, archetypes });
+  const untilHost = () => {
+    for (;;) {
+      const toAct = state.hand ? legalFor(state).toAct : null;
+      if (toAct === HOST_ID) return viewFor(state, HOST_ID);
+      if (!toAct) { ({ state } = startHand(state, { rng })); continue; }
+      const { action, amount, policyMeta } = loopChoice(state, players);
+      ({ state } = applyAction(state, toAct, action, amount, { policyMeta }));
+    }
+  };
+  const fold = untilHost();
+  ({ state } = applyAction(state, HOST_ID, 'fold'));
+  return [fold, untilHost()];
+}
+
+// The runs `[button, seed]` of `loopDecisions`, seeds from 1, that show each of `shapes` (the first run to show
+// a shape not shown before is kept), or the shapes not shown by `seeds`.
+export function loopRuns(shapes, sessionToken, seeds = 400) {
+  const left = new Set(shapes), runs = [];
+  for (let seed = 1; seed <= seeds && left.size; seed += 1) {
+    for (let button = 0; button < 6 && left.size; button += 1) {
+      const met = loopDecisions(button, seed, sessionToken).map(tableShape).filter((shape) => left.has(shape));
+      if (met.length) { runs.push([button, seed]); for (const shape of met) left.delete(shape); }
+    }
+  }
+  return { runs, missing: [...left].sort() };
 }
 
 // The runs `[button, seed]`, the button on each seat for each seed up to `seeds`, that first met a shape on
