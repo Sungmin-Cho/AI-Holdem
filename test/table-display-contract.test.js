@@ -20,14 +20,21 @@ import { HOST_ID } from '../shared/seat-roles.js';
 import { dockOf } from './browser/lobby-engine-fault.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { openPage } from './helpers/page-dom.mjs';
-import { POLICY_RUNS, POLICY_SHAPES, SWEPT_SEEDS, loopChoice, loopDecisions, loopRuns, policyGame, policySeats, sweepPolicy, tableShape } from './helpers/policy-shapes.mjs';
+import { POLICY_RUNS, POLICY_SHAPES, SWEPT_SEEDS, loopChoice, loopDecisions, policyGame, policySeats, sweepLoop, sweepPolicy, tableShape } from './helpers/policy-shapes.mjs';
 import { createRelayOracle } from './helpers/relay-oracle.mjs';
 
 const HTML = fs.readFileSync(new URL('../server/public/index.html', import.meta.url), 'utf8');
-const TOKEN = 'session-token-397', EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
+// The session's token as init makes one, 16 random bytes in hex (engine/hand.js createGame): the loop's policy draws
+// from it (the game's epoch).
+const TOKEN = '03970397039703970397039703970397', EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
 // app-transport.js reads the address once, when it is first loaded: every page of this file has the same one.
 const URL_OF_PAGE = `http://127.0.0.1:8877/table.html?appGame=${GAME}&epoch=${EPOCH}`;
 const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
+// The app server's clock runs this far ahead of the host's device. Its responses are dated by it, to the second
+// (Node's http server dates each one), and the loop's times are the server's.
+const SERVER_AHEAD_MS = 7_300;
+// The table looks at its clock four times a second: half a second past a time, it has looked since.
+const LOOK_MS = 500;
 let ORACLE = null, pages = 0;
 const oracleOf = () => (ORACLE ??= createRelayOracle({ token: TOKEN, label: 'table-display relay' }));
 const { setImmediate: nextTurn } = globalThis;
@@ -126,25 +133,34 @@ function newGame({ seed, button, stream = `display:${seed}:${button}`, mode = 'c
 async function openTable({ game, unit = 'bb', parent = null }) {
   const oracle = oracleOf();
   let node = oracle.root, publishId = 0, revision = 0, lastHandNo = null, settled = new Map(), stream = null, view = null, waiting = null, held = null, late = null, ended = false;
+  // What the page reckons the server's clock is ahead of its own, from the Date of the last snapshot it read: the
+  // middle of that second, with no time between the request and its answer (the page's clock stands meanwhile).
+  let reckoned = null;
+  const serverNow = () => page.now() + SERVER_AHEAD_MS;
   const posts = [], log = [], unknown = new Set();
   const enqueue = (record) => stream?.enqueue(new TextEncoder().encode(`${record}\n\n`));
   const write = (records) => { for (const record of records) if (late && stream) late.push(record); else enqueue(record); };
   const step = (op) => { node = oracle.child(node, op); const output = oracle.output(node); write(output.records); return output; };
-  const reply = ({ status, contentType = 'application/json', text }) => new Response(text, { status, headers: { 'content-type': contentType } });
+  const respond = (body, status, contentType = 'application/json') => new Response(body, { status, headers: { 'content-type': contentType, date: new Date(serverNow()).toUTCString() } });
+  const reply = ({ status, contentType, text }) => respond(text, status, contentType);
   const errors = [], { error: realError } = console;
   console.error = (...args) => { errors.push(args.map(String).join(' ')); };
   const page = openPage({ html: HTML, url: URL_OF_PAGE, parent, session: { 'holdem-app-token': 'app-token' }, local: { 'holdem.display-unit.v1': unit },
     fetch: async (path, options = {}) => {
       const url = new URL(path, URL_OF_PAGE), endpoint = url.pathname.replace(`/api/game/${GAME}/`, '');
       // A game the host has ended: the app server has its last snapshot and nothing else (tools/app-server.js:726-748).
-      if (ended && endpoint !== 'snapshot') return new Response(JSON.stringify({ code: 'SESSION_INACTIVE' }), { status: 409, headers: { 'content-type': 'application/json' } });
-      if (endpoint === 'snapshot') return reply(oracle.read(node, { type: 'snapshot' }));
+      if (ended && endpoint !== 'snapshot') return respond(JSON.stringify({ code: 'SESSION_INACTIVE' }), 409);
+      if (endpoint === 'snapshot') {
+        const response = reply(oracle.read(node, { type: 'snapshot' }));
+        if (response.ok) reckoned = Date.parse(response.headers.get('date')) + 500 - page.now();
+        return response;
+      }
       if (endpoint === 'action-status') return reply(oracle.read(node, { type: 'status' }));
       if (endpoint === 'events') {
         const { status, contentType, records } = oracle.read(node, { type: 'attach', after: Number(url.searchParams.get('after')) });
         const body = new ReadableStream({ start(controller) { stream = controller; } });
         write(records);
-        return new Response(body, { status, headers: { 'content-type': contentType } });
+        return respond(body, status, contentType);
       }
       if (endpoint === 'action') {
         // The app server takes an action only with the game's epoch (tools/app-server.js:704).
@@ -159,7 +175,7 @@ async function openTable({ game, unit = 'bb', parent = null }) {
       }
       // The host-only routes beside the table (the HUD and the like) are not part of this contract.
       unknown.add(endpoint);
-      return new Response(JSON.stringify({ code: 'NOT_FOUND' }), { status: 404, headers: { 'content-type': 'application/json' } });
+      return respond(JSON.stringify({ code: 'NOT_FOUND' }), 404);
     } });
   const table = {
     page, posts, log, errors, unknown, unit,
@@ -185,9 +201,9 @@ async function openTable({ game, unit = 'bb', parent = null }) {
       const raised = events.find(({ type }) => type === 'level_up');
       if (raised) body.messages = [{ type: 'narration', code: 'LEVEL_UP', params: { sb: raised.sb, bb: raised.bb } }];
       if (!next.handInProgress && events.some(({ type }) => type === 'pot_award')) {
-        const { runoutStepMs } = PACE_PRESETS.normal, startAt = new Date(page.now()).toISOString();
+        const { runoutStepMs } = PACE_PRESETS.normal, startAt = new Date(serverNow()).toISOString();
         const runoutStreets = runoutOf(events);
-        body.resultHold = { handNo: next.handNo, startAt, until: new Date(page.now() + RESULT_HOLD_MS + runoutStreets * runoutStepMs).toISOString(), runoutStepMs, runoutStreets };
+        body.resultHold = { handNo: next.handNo, startAt, until: new Date(serverNow() + RESULT_HOLD_MS + runoutStreets * runoutStepMs).toISOString(), runoutStepMs, runoutStreets };
       }
       if (waiting) {
         const { gameEpoch, decisionId, requestId, digest } = waiting;
@@ -238,6 +254,12 @@ async function openTable({ game, unit = 'bb', parent = null }) {
     // The stream ends, and the page opens another after its delay (app-transport.js: 1.2 to 1.8 s the first time).
     async drop() { stream.close(); stream = null; await settle(); },
     async reconnect() { page.advance(1800); await settle(40); },
+    // The page's clock runs until the page reckons the server's at `at`.
+    async until(at) {
+      const by = at - (page.now() + reckoned);
+      assert.ok(by >= 0, `the page reckons the server's clock past ${new Date(at).toISOString()} already`);
+      page.advance(by); await settle();
+    },
     end() { ended = true; },
     // The action the loop's wait brought it, once the page has sent one.
     taken: () => waiting,
@@ -263,17 +285,22 @@ const textOf = (node) => node.textContent;
 const named = (root, selector) => [...root.querySelectorAll(selector)];
 // A face-up card by what it shows (its rank, its suit's colour class and its two suit glyphs) and by its name to a
 // screen reader; written the same way for the cards a view should show (`faceOf`).
-// The suit a glyph draws, told by how its outline starts: the spade's point, the heart's dip, the diamond's top
-// corner and the club's top leaf, in a 24-unit box. A glyph is drawn only as an SVG element with an SVG path in
+// The suit a glyph draws, told by its whole outline in a 24-unit box: an outline that starts as a suit's and then
+// draws less (or nothing) is none of them. A glyph is drawn only as an SVG element with an SVG path in
 // it; an element of another kind, or another box, draws nothing or something else.
-const OUTLINE = { s: 'M12 2C9.2 6.6 ', h: 'M12 21.1 10.55 19.78C', d: 'M12 2.2 19.2 12 12 21.8 4.8 12Z', c: 'M12 2.5C10 2.5 8.4 4.1 ' };
+const OUTLINE = {
+  s: 'M12 2C9.2 6.6 4.5 9.3 4.5 13.2 4.5 15.6 6.3 17.2 8.4 17.2 9.6 17.2 10.6 16.7 11.3 15.9 11.1 17.8 10.3 19.3 8.9 20.3L8.9 21.5 15.1 21.5 15.1 20.3C13.7 19.3 12.9 17.8 12.7 15.9 13.4 16.7 14.4 17.2 15.6 17.2 17.7 17.2 19.5 15.6 19.5 13.2 19.5 9.3 14.8 6.6 12 2Z',
+  h: 'M12 21.1 10.55 19.78C5.4 15.11 2 12.03 2 8.25 2 5.17 4.42 2.75 7.5 2.75 9.24 2.75 10.91 3.56 12 4.84 13.09 3.56 14.76 2.75 16.5 2.75 19.58 2.75 22 5.17 22 8.25 22 12.03 18.6 15.11 13.45 19.78L12 21.1Z',
+  d: 'M12 2.2 19.2 12 12 21.8 4.8 12Z',
+  c: 'M12 2.5C10 2.5 8.4 4.1 8.4 6.1 8.4 6.9 8.7 7.7 9.2 8.3 8.8 8.2 8.5 8.1 8.1 8.1 6.1 8.1 4.5 9.7 4.5 11.7 4.5 13.7 6.1 15.3 8.1 15.3 9.4 15.3 10.5 14.7 11.2 13.7 11 16 10.2 18.9 8.9 20.3L8.9 21.5 15.1 21.5 15.1 20.3C13.8 18.9 13 16 12.8 13.7 13.5 14.7 14.6 15.3 15.9 15.3 17.9 15.3 19.5 13.7 19.5 11.7 19.5 9.7 17.9 8.1 15.9 8.1 15.5 8.1 15.2 8.2 14.8 8.3 15.3 7.7 15.6 6.9 15.6 6.1 15.6 4.1 14 2.5 12 2.5Z',
+};
 const SVG = 'http://www.w3.org/2000/svg', BOX = '0 0 24 24';
 const glyphOf = (svg) => {
   const path = [...svg.children].find(({ localName }) => localName === 'path'), d = String(path?.getAttribute('d'));
   if (svg.namespaceURI !== SVG || path?.namespaceURI !== SVG || svg.getAttribute('viewBox') !== BOX) {
     return `not drawn (${svg.namespaceURI} ${path?.namespaceURI} ${svg.getAttribute('viewBox')})`;
   }
-  return Object.keys(OUTLINE).find((suit) => d.startsWith(OUTLINE[suit])) ?? `unknown ${d}`;
+  return Object.keys(OUTLINE).find((suit) => d === OUTLINE[suit]) ?? `unknown ${d}`;
 };
 const cardsIn = (root) => named(root, '.card').map((node) => {
   if (node.classList.contains('card--slot')) return 'slot';
@@ -475,13 +502,12 @@ async function play({ seed, button, stream, hands = Infinity, unit, mode, startS
       if (!loaded) { await table.load(); loaded = true; }
       const where = `seed ${seed}, button ${button}, revision ${table.revision}`;
       note(table.view, events);
-      // A hand that ran out is laid out street by street, then the whole table stands.
-      // The table looks at its clock four times a second.
-      if (hold?.runoutStreets) { table.page.advance(250); await settle(); }
-      for (let street = 0; street < (hold?.runoutStreets ?? 0); street += 1) {
+      // A hand that ran out is laid out street by street, by the server's clock, then the whole table stands.
+      for (let street = 0; street <= (hold?.runoutStreets || -1); street += 1) {
+        await table.until(Date.parse(hold.startAt) + street * hold.runoutStepMs + LOOK_MS);
+        if (street === hold.runoutStreets) break;
         const shown = table.view.board.length - (hold.runoutStreets - street === 3 ? 5 : hold.runoutStreets - street);
         assertBoard(table.page, table.view.board.slice(0, shown), `${where}, the board before street ${street + 1} of ${hold.runoutStreets} run out`);
-        table.page.advance(hold.runoutStepMs); await settle();
       }
       assertTable(table, game, where);
       await look(table, game, where);
@@ -501,7 +527,7 @@ async function play({ seed, button, stream, hands = Infinity, unit, mode, startS
         // The coach's note of the hand just settled, before anything of the host's has made the page read a
         // snapshot again: the hand's replay is what the settling frame brought.
         if (coached) await table.coach(table.view.handNo);
-        if (hold) { table.page.advance(RESULT_HOLD_MS); await settle(); }
+        if (hold) await table.until(Date.parse(hold.until) + LOOK_MS);
         hand += 1;
         if (game.state.gameOver) break;
         if (hand <= hands) events = game.deal();
@@ -526,38 +552,72 @@ test('#397 the games above meet each kind of view', () => {
     'a raise answered all-in only', 'a seat that is out', 'a seat that is out between the button and the big blind', 'a showdown', 'a side pot', 'an all-in the host cannot raise over', 'an amount of big blinds that two decimals do not hold', 'no raise to make though the host has the chips for one', 'two seats in play'].sort());
 });
 
-// The decisions the lobby's policy brings the host to, whatever the games above met: the list is the sweep's,
-// and the table is held to each shape on it.
+// The decisions the lobby's policy brings the host to, whatever the games above met. The sampler's sweep is the
+// list test/lobby-engine-fault.test.js reads; the table is held to the loop's, the decisions of the lobby's cash
+// game as the loop plays it (`loopDecisions`, with this file's session token).
 test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the lobby's policy meet, the button on each seat`, { timeout: 900_000 }, () => {
   const { runs, shapes } = sweepPolicy(SWEPT_SEEDS);
   assert.deepEqual({ runs, shapes }, { runs: POLICY_RUNS, shapes: POLICY_SHAPES },
     `test/helpers/policy-shapes.mjs holds another sweep's lists; this one's:\nPOLICY_RUNS = ${JSON.stringify(runs)}\nPOLICY_SHAPES = ${JSON.stringify(shapes)}`);
 });
-// The table shows each shape on that list in a game the loop plays (`loopDecisions`): the runs below show them
-// all, the first to show each kept (helpers/policy-shapes.mjs loopRuns, with this file's session token).
-const LOOP_RUNS = [[0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [3, 2], [4, 2], [0, 3], [3, 4], [1, 5], [2, 5], [3, 8], [0, 10], [1, 10], [3, 10], [4, 12], [5, 12], [3, 17],
-  [4, 19], [4, 40], [3, 42], [0, 60], [0, 66], [2, 113], [3, 113], [2, 148], [4, 163], [4, 241], [5, 311], [0, 371], [2, 473], [3, 505]];
-const shapesShown = new Set(), planned = new Set();
-for (const [button, seed] of LOOP_RUNS) {
-  // A run whose two shapes the runs before it have shown adds nothing here.
-  const shapes = loopDecisions(button, seed, TOKEN).map(tableShape), added = shapes.filter((shape) => !planned.has(shape));
-  if (!added.length) continue;
-  for (const shape of shapes) planned.add(shape);
-  const unit = planned.size % 2 ? 'bb' : 'chips';
-  test(`#397 the table shows the decision ${[...new Set(added)].map((shape) => `"${shape}"`).join(' and ')} (seed ${seed}, the button on seat ${button}, in ${unit === 'bb' ? 'big blinds' : 'chips'})`, { timeout: 60_000 }, async () => {
+const LOOP_RUNS = [
+  [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [4, 2], [0, 3], [3, 4], [1, 5], [2, 5], [3, 5], [4, 6], [3, 7], [0, 10], [3, 12], [4, 12], [3, 17],
+  [4, 19], [0, 22], [5, 23], [4, 32], [2, 48], [0, 60], [3, 76], [5, 78], [3, 113], [4, 113], [3, 188], [2, 244], [0, 515], [4, 834], [5, 834]];
+const LOOP_SHAPES = [
+  "BB | all-in,below-max,below-max,folded,folded | canRaise=false short=true",
+  "BB | bb,bb,bb,folded,folded | canRaise=true short=false",
+  "BB | bb,bb,folded,folded,folded | canRaise=true short=false",
+  "BB | bb,folded,folded,folded,folded | canRaise=true short=false",
+  "BB | bb,folded,folded,folded,max | canRaise=true short=false",
+  "BB | below-max,folded,folded,folded,max | canRaise=true short=false",
+  "BB | folded,folded,folded,folded,max | canRaise=true short=false",
+  "BB | folded,folded,folded,max,max | canRaise=true short=false",
+  "BB | folded,folded,max,max,max | canRaise=true short=false",
+  "SB | bb,bb,bb,bb,folded | canRaise=true short=false",
+  "SB | bb,bb,bb,folded,folded | canRaise=true short=false",
+  "SB | bb,bb,folded,folded,folded | canRaise=true short=false",
+  "SB | bb,below-max,folded,folded,max | canRaise=true short=false",
+  "SB | bb,folded,folded,folded,folded | canRaise=true short=false",
+  "SB | bb,folded,folded,folded,max | canRaise=true short=false",
+  "SB | bb,folded,folded,max,max | canRaise=true short=false",
+  "SB | bb,folded,max,max,max | canRaise=true short=false",
+  "none | 0,0,0,bb,sb | canRaise=true short=false",
+  "none | 0,0,bb,bb,sb | canRaise=true short=false",
+  "none | 0,0,bb,folded,sb | canRaise=true short=false",
+  "none | 0,0,bb,max,sb | canRaise=true short=false",
+  "none | 0,bb,bb,bb,sb | canRaise=true short=false",
+  "none | 0,bb,bb,folded,sb | canRaise=true short=false",
+  "none | 0,bb,below-max,max,sb | canRaise=true short=false",
+  "none | 0,bb,folded,folded,sb | canRaise=true short=false",
+  "none | 0,bb,folded,max,sb | canRaise=true short=false",
+  "none | 0,bb,max,max,sb | canRaise=true short=false",
+  "none | bb,bb,bb,bb,sb | canRaise=true short=false",
+  "none | bb,bb,bb,folded,sb | canRaise=true short=false",
+  "none | bb,bb,folded,folded,sb | canRaise=true short=false",
+  "none | bb,below-max,folded,max,sb | canRaise=true short=false",
+  "none | bb,folded,folded,folded,sb | canRaise=true short=false",
+  "none | bb,folded,folded,max,sb | canRaise=true short=false",
+  "none | bb,folded,max,max,sb | canRaise=true short=false",
+];
+test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the loop's play meet, the button on each seat`, { timeout: 900_000 }, () => {
+  const { runs, shapes } = sweepLoop(SWEPT_SEEDS, TOKEN);
+  assert.deepEqual({ runs, shapes }, { runs: LOOP_RUNS, shapes: LOOP_SHAPES },
+    `this file holds another sweep's lists; this one's:\nLOOP_RUNS = ${JSON.stringify(runs)}\nLOOP_SHAPES = ${JSON.stringify(shapes, null, 2)}`);
+});
+// The table shows each shape on that list: each run of the sweep, in the page.
+const shapesShown = new Set();
+LOOP_RUNS.forEach(([button, seed], index) => {
+  const shapes = loopDecisions(button, seed, TOKEN).map(tableShape), unit = index % 2 ? 'chips' : 'bb';
+  test(`#397 the table shows the decisions ${[...new Set(shapes)].map((shape) => `"${shape}"`).join(' and ')} (seed ${seed}, the button on seat ${button}, in ${unit === 'bb' ? 'big blinds' : 'chips'})`, { timeout: 60_000 }, async () => {
     const seen = [];
     await play({ seed, button, stream: `catalogue:${seed}:${button}`, unit,
       look: ({ view }) => { if (view.legal) seen.push(tableShape(view)); }, done: () => seen.length === 2, pick: ({ view }) => ({ action: 'fold', press: view.legal.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold'] }) });
     assert.deepEqual(seen, shapes);
     for (const shape of seen) shapesShown.add(shape);
   });
-}
-test('#397 the cases above show each shape on the list', { timeout: 300_000 }, () => {
-  const shown = [...shapesShown].sort(), listed = POLICY_SHAPES.map(([, shape]) => shape).sort();
-  if (JSON.stringify(shown) !== JSON.stringify(listed)) {
-    const { runs, missing } = loopRuns(listed, TOKEN, 1000);
-    assert.deepEqual(shown, listed, `the runs that show the list: LOOP_RUNS = ${JSON.stringify(runs)}${missing.length ? `; no run up to seed 1000 shows ${JSON.stringify(missing)}` : ''}`);
-  }
+});
+test('#397 the cases above show each shape on the list', () => {
+  assert.deepEqual([...shapesShown].sort(), LOOP_SHAPES);
 });
 
 // The raise panel at every decision of a game that lets the host raise: each way to choose an amount, what the
@@ -654,7 +714,7 @@ for (const unit of ['bb', 'chips']) {
 test('#397 while an action is on its way and until the next decision, the dock keeps its words and takes no press', { timeout: 240_000 }, async () => {
   const seen = new Set();
   let turns = 0;
-  await play({ seed: 44, button: 3, unit: 'bb', hands: 8,
+  await play({ seed: 2, button: 3, unit: 'bb', hands: 8,
     async look(table, game, where) {
       const { page, view } = table, { $ } = page;
       if (!view.legal) return;

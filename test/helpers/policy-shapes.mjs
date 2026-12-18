@@ -112,17 +112,19 @@ export function loopDecisions(button, seed, sessionToken) {
   return [fold, untilHost()];
 }
 
-// The runs `[button, seed]` of `loopDecisions`, seeds from 1, that show each of `shapes` (the first run to show
-// a shape not shown before is kept), or the shapes not shown by `seeds`.
-export function loopRuns(shapes, sessionToken, seeds = 400) {
-  const left = new Set(shapes), runs = [];
-  for (let seed = 1; seed <= seeds && left.size; seed += 1) {
-    for (let button = 0; button < 6 && left.size; button += 1) {
-      const met = loopDecisions(button, seed, sessionToken).map(tableShape).filter((shape) => left.has(shape));
-      if (met.length) { runs.push([button, seed]); for (const shape of met) left.delete(shape); }
+// The shapes of the decisions `loopDecisions` meets, the button on each seat for each seed up to `seeds`, and the
+// runs `[button, seed]` that first met one: the decisions the table meets in the lobby's cash game, as the loop
+// plays it with `sessionToken`.
+export function sweepLoop(seeds, sessionToken) {
+  const met = new Set(), runs = [];
+  for (let seed = 1; seed <= seeds; seed += 1) {
+    for (let button = 0; button < 6; button += 1) {
+      const before = met.size;
+      for (const shape of loopDecisions(button, seed, sessionToken).map(tableShape)) met.add(shape);
+      if (met.size > before) runs.push([button, seed]);
     }
   }
-  return { runs, missing: [...left].sort() };
+  return { runs, shapes: [...met].sort() };
 }
 
 // The runs `[button, seed]`, the button on each seat for each seed up to `seeds`, that first met a shape on
