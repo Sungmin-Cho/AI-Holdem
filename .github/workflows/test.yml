@@ -181,12 +181,22 @@ jobs:
       - name: Run tests
         run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}
   # Keep the existing required status-check names. Both succeed only after
-  # every Linux Node/version partition succeeds, including on retry/cancellation.
+  # every Linux Node/version partition succeeded in this attempt (#407): a leg
+  # cancelled before it got a runner has no steps, and needs.<job>.result alone
+  # has reported success for such a run. test/helpers/ci-aggregate.mjs therefore
+  # also reads this attempt's jobs from the API and wants every leg this
+  # matrix expands to completed with conclusion success; it fails when the API
+  # cannot be read. The job holds actions: read for that and nothing else but
+  # contents: read for the checkout.
   linux-suite:
     name: Node ${{ matrix.node-version }} (ubuntu-latest)
     needs: test
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -194,10 +204,15 @@ jobs:
           - 20.x
           - 22.x
     steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Require every Linux partition
         env:
-          PARTITION_RESULT: ${{ needs.test.result }}
-        run: test "$PARTITION_RESULT" = "success"
+          NEEDS_RESULT: ${{ needs.test.result }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node test/helpers/ci-aggregate.mjs test
   windows:
     name: Node ${{ matrix.node-version }} (windows-latest, ${{ matrix.shard }})
     runs-on: windows-latest
@@ -274,11 +289,24 @@ jobs:
           retention-days: 14
           # A re-run attempt uploads under the same name.
           overwrite: true
+  # Same check for the Windows shards (#407): the shards this job's matrix expands to
+  # must each have succeeded in this attempt, and needs.windows.result must be success.
   windows-suite:
     name: Windows suite
     needs: windows
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Require every Windows shard
-        run: test "${{ needs.windows.result }}" = "success"
+        env:
+          NEEDS_RESULT: ${{ needs.windows.result }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node test/helpers/ci-aggregate.mjs windows
