@@ -29,14 +29,28 @@ function onlyReclaimName(reclaimer) {
 }
 
 // The waiter: its rounds counted through the sleep between them; inside the lock it reports what the directory holds.
-async function enter(root, { timeoutMs = 300 } = {}) {
+// #410: the wait runs on a clock this file advances, not on the real one. The sleep between rounds is replaced by a
+// step of the wait's monotonic clock (hooks.monotonic) that is a WAIT_ROUNDS-th of the whole wait, so the wait ends
+// after WAIT_ROUNDS rounds without the lock — as many on a loaded Windows runner as on an idle one. The wall-clock
+// deadline of the same wait is REAL_DEADLINE_MS real milliseconds, far past anything these tests spend.
+const WAIT_ROUNDS = 3;
+const REAL_DEADLINE_MS = 60_000;
+async function enter(root, { judgeRead } = {}) {
   let sleeps = 0;
   let inside = null;
+  let virtualNow = 0;
   const outcome = await withNamedLock(root, 'held.lock.d', () => {
     const dir = path.join(root, 'held.lock.d');
     inside = { names: fs.readdirSync(dir), pid: fs.readFileSync(path.join(dir, 'pid'), 'utf8') };
     return 'entered';
-  }, { timeoutMs, hooks: { sleep: () => { sleeps += 1; } } }).then((value) => value, (error) => error);
+  }, {
+    timeoutMs: REAL_DEADLINE_MS,
+    hooks: {
+      ...(judgeRead ? { platform: 'win32', judgeRead } : {}),
+      monotonic: () => virtualNow,
+      sleep: () => { sleeps += 1; virtualNow += REAL_DEADLINE_MS / WAIT_ROUNDS; },
+    },
+  }).then((value) => value, (error) => error);
   return { outcome, sleeps, inside };
 }
 
@@ -75,4 +89,25 @@ test('#388 (9): a dead reclaimer\'s name held by another program fails the waite
   const { outcome, inside } = await enter(root);
   assert.equal(outcome, 'entered');
   assert.deepEqual(inside, { names: ['pid'], pid: String(process.pid) });
+});
+
+// #410: the wait above no longer depends on how long a round takes. A Windows judging read that meets a name
+// pending deletion (EPERM) leaves the lock unjudged for that round, and a round that stalls for longer than the
+// 300 ms real deadline the wait used to have still ends in the lock taken, not in the error it met.
+test('#410: a judging read that stalls past the old real-clock deadline does not decide the wait', async () => {
+  const { root, dir } = onlyReclaimName(DEAD);
+  const STALL_MS = 400;
+  let refusals = 0;
+  const { outcome, sleeps, inside } = await enter(root, {
+    judgeRead: (stage) => {
+      if (stage !== 'present' || ++refusals > 1) return;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, STALL_MS);
+      throw Object.assign(new Error('refused (EPERM)'), { code: 'EPERM', syscall: 'stat' });
+    },
+  });
+  assert.equal(refusals, 2, 'the first round was refused, the second looked');
+  assert.equal(outcome, 'entered');
+  assert.equal(sleeps, 1, 'one round waited');
+  assert.deepEqual(inside, { names: ['pid'], pid: String(process.pid) });
+  assert.equal(fs.existsSync(dir), false, 'released');
 });
