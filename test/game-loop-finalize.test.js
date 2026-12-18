@@ -69,6 +69,7 @@ import {
   startRun,
   stopRun,
   startExternalServer,
+  EXTERNAL_SERVER_HEALTHY_MS,
   terminateIfAlive,
   injectCurrentHandCard,
   decisionIdOfMessage,
@@ -435,7 +436,7 @@ test('종료: 마지막 핸드 코치를 재-reserve하지 않고 finalizing 체
   assert.equal(flagValue(cutoff[0], '--completed'), '1');
 });
 
-test('Task 7A r1: cutoff 커밋 뒤 crash-resume은 pending Q를 owner 교대 중 게시하지 않고 새 deadline으로만 drain한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A r1: cutoff 커밋 뒤 crash-resume은 pending Q를 owner 교대 중 게시하지 않고 새 deadline으로만 drain한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -1479,7 +1480,7 @@ test('#255 Windows: an owned coach is terminated through its process handle', {
     .find((row) => row.generation === 1)?.cleanupState, 'released');
 });
 
-test('Task 7A full review: stale coach authority epoch의 live pid에는 signal 없이 durable recovery로 중단한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A full review: stale coach authority epoch의 live pid에는 signal 없이 durable recovery로 중단한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -1498,8 +1499,8 @@ test('Task 7A full review: stale coach authority epoch의 live pid에는 signal 
     upper,
     stateOverrides: { port: external.lock.port },
     loopOpts: {
-      finalizeBudgetMs: 1_500,
-      finalizeCutoffLeadMs: 1_000,
+      finalizeBudgetMs: 10_000 * WIN32_SCALE + 10_000 * WIN32_SCALE,
+      finalizeCutoffLeadMs: 10_000 * WIN32_SCALE,
       orphanTerminateGraceMs: 20,
       orphanTerminateKillWaitMs: 20,
       signalProcess: (pid, signal) => {
@@ -1532,8 +1533,9 @@ test('Task 7A full review: finalize 직전 authority epoch 오염도 tracked wor
   const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper,
     loopOpts: {
-      finalizeBudgetMs: 1_200 * WIN32_SCALE,
-      finalizeCutoffLeadMs: 800 * WIN32_SCALE,
+      // #410: nothing here waits for a cutoff; the budget is wide so a loaded runner cannot spend it first.
+      finalizeBudgetMs: 10_000 * WIN32_SCALE + 10_000 * WIN32_SCALE,
+      finalizeCutoffLeadMs: 10_000 * WIN32_SCALE,
       signalProcess: (pid, signal) => { signals.push({ pid, signal }); },
     },
   });
@@ -1806,7 +1808,7 @@ test('Task 7A full review: result-wait heartbeat는 cutoff에서 끝나고 남�
   assert.equal(upper.starts.length, 0, 'cutoff를 넘긴 heartbeat 뒤 replacement를 시작했다');
 });
 
-test('Task 7A r2: finalizing resume은 stale COACH_RECONCILE_PENDING halt를 지우고 cutoff drain에서 Q를 다시 증명한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A r2: finalizing resume은 stale COACH_RECONCILE_PENDING halt를 지우고 cutoff drain에서 Q를 다시 증명한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -1898,15 +1900,58 @@ test('Task 7A r2: expired deadline의 rejected terminate도 관찰되어 unhandl
   assert.equal(readJson(path.join(gameDir, 'loop-state.json')).finalization.cutoff.reason, 'deadline_exceeded');
 });
 
-test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 20_000 }, async (t) => {
+// #460: startExternalServer's health wait is an arrival bound with the file's platform scale, and a wait that
+// runs out says what it last saw instead of a bare "did not become healthy". The children are gated: the test, not
+// the runner's speed, decides when a relay starts.
+test('startExternalServer waits for a relay that starts after its first polls and reports where a late one was stuck', async (t) => {
+  assert.equal(EXTERNAL_SERVER_HEALTHY_MS, 3_000 * WIN32_SCALE);
+  const slowDir = tmpGame();
+  const slowInit = await seedFinishedGame(slowDir);
+  const slowGate = path.join(createOwnedTempDir('holdem-external-gate'), 'go');
+  const opened = setTimeout(() => fs.writeFileSync(slowGate, 'go'), 400);
+  t.after(() => clearTimeout(opened));
+  const slow = await startExternalServer(slowDir, slowInit.sessionToken, { startGate: slowGate });
+  t.after(() => terminateIfAlive(slow.child));
+  assert.equal(slow.lock.serverPid, slow.child.pid);
+
+  const lateDir = tmpGame();
+  const lateInit = await seedFinishedGame(lateDir);
+  fs.rmSync(path.join(lateDir, 'lock.json'), { force: true });
+  const lateGate = path.join(createOwnedTempDir('holdem-external-gate'), 'never');
+  await assert.rejects(
+    startExternalServer(lateDir, lateInit.sessionToken, { startGate: lateGate, healthyMs: 250 }),
+    (error) => {
+      assert.match(error.message, /did not become healthy within 250 ms/);
+      assert.match(error.message, /child still running/);
+      assert.match(error.message, /lock\.json (was not written yet|was never readable)/);
+      assert.match(error.message, /no \/api\/health request was answered/);
+      return true;
+    },
+  );
+});
+
+// #410: the stop must land inside the finalization budget, and "inside" was a race between the runner and a
+// 1 s result wait on the real clock (FINALIZATION_ABORTED on a loaded Windows runner). The loop's own monotonic
+// clock is held still, so the budget cannot run out while the stop is on its way, whatever the runner does. The
+// budgets stay at the platform defaults — a small one would also cap every real child the loop starts under the
+// finalization deadline (a child's timeout is the time left on that clock). The stall is real time that passes
+// between the start of finalization and the stop: longer than the 2 s / 1 s budgets this test used to run on, which
+// on the real clock put the stop after the result-wait cutoff and the deadline, as a loaded runner did by itself.
+const STOP_STALL_MS = 2_500;
+// The heartbeat child that precedes the settle stage is bounded by the loop (its child timeout), not by this test:
+// the wait for the stage is as long as that, and the test's own timeout bounds the whole.
+const STOP_SETTLE_WAIT_MS = 30_000 * WIN32_SCALE;
+
+test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', { timeout: 45_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const upper = makeCoachAdapter({
     rounds: [{ gate: new Promise(() => {}), raw: JSON.stringify({ handNo: 1, text: '정지 대기' }) }],
   });
+  const heldNs = process.hrtime.bigint();
   const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper,
-    loopOpts: { finalizeBudgetMs: 2_000, finalizeCutoffLeadMs: 1_000 },
+    loopOpts: { monotonicNs: () => heldNs },
   });
   await loop.resume();
   const running = loop.run();
@@ -1914,6 +1959,17 @@ test('finalizing 중 requestStop은 BAD_LOOP_PHASE 없이 정상 정리된다', 
     () => readLoopLog(gameDir).some((entry) => entry.event === 'finalize-start'),
     'finalize가 시작되지 않았다',
   );
+  // Finalization has left the heartbeat step and is waiting for the parked coach round (the stage that logs
+  // `training-settle-start`): the stop lands there, whatever the runner's speed, not on an earlier step.
+  await waitFor(
+    () => {
+      const events = readLoopLog(gameDir).map((entry) => entry.event);
+      return events.indexOf('training-settle-start', events.indexOf('finalize-start')) !== -1;
+    },
+    'finalization이 코치 settle 단계에 들어가지 않았다',
+    STOP_SETTLE_WAIT_MS,
+  );
+  await new Promise((resolve) => setTimeout(resolve, STOP_STALL_MS));
   const stopping = loop.requestStop();
   const result = await running;
   await stopping;
@@ -1967,7 +2023,7 @@ test('Task 7A r2: persisted identity unknown은 deadline까지 재조회하고 �
   await waitUntilDead(orphan.pid);
 });
 
-test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff에서 polling을 끝내고 durable recovery를 남긴다', { timeout: 15_000, concurrency: false }, async (t) => {
+test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff에서 polling을 끝내고 durable recovery를 남긴다', { timeout: 15_000 * WIN32_SCALE, concurrency: false }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -1980,15 +2036,24 @@ test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff�
   t.after(() => { try { fs.unlinkSync(countPath); } catch { /* absent */ } });
   const signals = [];
   const upper = makeCoachAdapter();
+  // #410: the result-wait cutoff is crossed by a clock jump after the identity has been polled a few times, not by
+  // the wall clock: a slow runner that spent the cutoff before the first poll used to end this with 'deadline_exceeded'.
+  const clock = createJumpClock();
+  const resultWaitMs = 10_000 * WIN32_SCALE;
+  const leadMs = 10_000 * WIN32_SCALE;
   const { loop, calls } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper,
     stateOverrides: { port: external.lock.port },
     loopOpts: {
-      finalizeBudgetMs: 2_200,
-      finalizeCutoffLeadMs: 1_100,
+      finalizeBudgetMs: resultWaitMs + leadMs,
+      finalizeCutoffLeadMs: leadMs,
+      monotonicNs: clock.monotonicNs,
       processStartTime: (pid) => {
         if (pid === orphan.pid) {
-          fs.writeFileSync(countPath, String(Number(fs.readFileSync(countPath, 'utf8')) + 1));
+          const polls = Number(fs.readFileSync(countPath, 'utf8')) + 1;
+          fs.writeFileSync(countPath, String(polls));
+          // The first read is taken before the poll loop starts: jump at the third, once the loop has slept at least once.
+          if (polls === 3) clock.jumpBy(resultWaitMs);
           return null;
         }
         return processStartTime(pid);
@@ -2002,7 +2067,7 @@ test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff�
 
   await assert.rejects(loop.resume(), (error) => error.code === 'FINALIZATION_ABORTED');
 
-  assert.equal(Number(fs.readFileSync(countPath, 'utf8')) > 1, true);
+  assert.equal(Number(fs.readFileSync(countPath, 'utf8')) >= 3, true, 'the identity was polled past the loop\'s first sleep');
   assert.deepEqual(signals, []);
   assert.equal(coachInvocations(calls, 'fence').length, 1);
   assert.equal(coachInvocations(calls, 'cleanup-result').length, 1);
@@ -2017,7 +2082,7 @@ test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff�
   assert.equal(upper.starts.length, 0);
 });
 
-test('Task 7A full review: handle-less persisted generation은 owner 교대 전에 recovery argv와 함께 abort되고 released 뒤 재개된다', { timeout: 30_000 }, async (t) => {
+test('Task 7A full review: handle-less persisted generation은 owner 교대 전에 recovery argv와 함께 abort되고 released 뒤 재개된다', { timeout: 30_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -2078,7 +2143,7 @@ test('Task 7A full review: handle-less persisted generation은 owner 교대 전�
   assert.equal(coachInvocations(secondCalls, 'begin-owner').length, 1);
 });
 
-test('Task 7A: non-deadline coach-control child failure는 raw 탈출 없이 durable recovery halt로 수렴한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A: non-deadline coach-control child failure는 raw 탈출 없이 durable recovery halt로 수렴한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -2089,7 +2154,7 @@ test('Task 7A: non-deadline coach-control child failure는 raw 탈출 없이 dur
   const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper: makeCoachAdapter(),
     stateOverrides: { port: external.lock.port },
-    loopOpts: { childTimeoutMs: 100, finalizeBudgetMs: 5_000, finalizeCutoffLeadMs: 1_000 },
+    loopOpts: { childTimeoutMs: 100, finalizeBudgetMs: 5_000 * WIN32_SCALE, finalizeCutoffLeadMs: 1_000 * WIN32_SCALE },
   });
 
   await assert.rejects(loop.resume(), (error) => error.code === 'FINALIZATION_ABORTED');
@@ -2100,7 +2165,7 @@ test('Task 7A: non-deadline coach-control child failure는 raw 탈출 없이 dur
   assert.deepEqual(state.halt.recovery.commands, []);
 });
 
-test('Task 7A r2: persisted authority fence/cleanup은 shared deadline 아래 hand별로 동시에 시작한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A r2: persisted authority fence/cleanup은 shared deadline 아래 hand별로 동시에 시작한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -2136,7 +2201,7 @@ test('Task 7A r2: persisted authority fence/cleanup은 shared deadline 아래 ha
   assert.equal((await loop.run()).phase, 'done');
 });
 
-test('Task 7A r3: Q로 이미 봉인되고 pid가 죽은 retired attempt는 cleanup released를 durable 기록한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A r3: Q로 이미 봉인되고 pid가 죽은 retired attempt는 cleanup released를 durable 기록한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const external = await startExternalServer(gameDir, init.sessionToken);
@@ -2279,7 +2344,7 @@ test('Task 7A r2: open review gate는 cutoff deadline을 해제하고 독립 300
   assert.equal(state.finalization.reviewGenerationTimeoutMs, 300_000);
 });
 
-test('Task 7A full review: terminal engine lastHand.handNo가 없으면 stats sample로 대체하지 않고 fail closed한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A full review: terminal engine lastHand.handNo가 없으면 stats sample로 대체하지 않고 fail closed한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const enginePath = path.join(gameDir, 'state.json');
@@ -2301,7 +2366,7 @@ test('Task 7A full review: terminal engine lastHand.handNo가 없으면 stats sa
   assert.equal(upper.evaluatorStarts.length + upper.synthesizerStarts.length, 0);
 });
 
-test('Task 7A full review: engine lastHand.handNo와 stats user.sample 불일치는 fail closed한다', { timeout: 20_000 }, async (t) => {
+test('Task 7A full review: engine lastHand.handNo와 stats user.sample 불일치는 fail closed한다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
   const gameDir = tmpGame();
   const init = await seedFinishedGame(gameDir);
   const enginePath = path.join(gameDir, 'state.json');
@@ -4875,13 +4940,25 @@ test('#192 S2b 분류자 10: stamp, live orphan의 authority handle이지만 pro
   });
   const signals = [];
   const upper = makeCoachAdapter();
+  // #410: same as the Task 7A r3 test: the cutoff is crossed by a clock jump after a few polls.
+  const clock = createJumpClock();
+  const resultWaitMs = 10_000 * WIN32_SCALE;
+  const leadMs = 10_000 * WIN32_SCALE;
+  let polls = 0;
   const { loop } = finalizingLoop(t, gameDir, init.sessionToken, {
     upper,
     stateOverrides: { port: external.lock.port },
     loopOpts: {
-      finalizeBudgetMs: 2_200,
-      finalizeCutoffLeadMs: 1_100,
-      processStartTime: (pid) => (pid === orphan.pid ? null : processStartTime(pid)),
+      finalizeBudgetMs: resultWaitMs + leadMs,
+      finalizeCutoffLeadMs: leadMs,
+      monotonicNs: clock.monotonicNs,
+      processStartTime: (pid) => {
+        if (pid !== orphan.pid) return processStartTime(pid);
+        polls += 1;
+        // The first read is taken before the poll loop starts: jump at the third, once the loop has slept at least once.
+        if (polls === 3) clock.jumpBy(resultWaitMs);
+        return null;
+      },
       signalProcess: (pid, signal) => {
         if (pid === orphan.pid) signals.push(signal);
         process.kill(pid, signal);
@@ -4891,6 +4968,7 @@ test('#192 S2b 분류자 10: stamp, live orphan의 authority handle이지만 pro
 
   await assert.rejects(loop.resume(), (error) => error.code === 'FINALIZATION_ABORTED');
 
+  assert.ok(polls >= 3, 'the identity was polled past the loop\'s first sleep');
   assert.deepEqual(signals, [], '해소되지 않는 identity의 orphan에 signal을 보냈다');
   const state = readJson(path.join(gameDir, 'loop-state.json'));
   const row = state.halt.recovery.attempts.find((entry) => entry.handNo === 1);
