@@ -93,9 +93,10 @@ export function policyDecisions(button, seed) {
 }
 
 // The same two decisions of the host's in the lobby's cash game, with the AI seats played as the loop plays them
-// (`policyGame`, `loopChoice`): the decisions test/table-display-contract.test.js meets on its page.
-export function loopDecisions(button, seed, sessionToken) {
-  const rng = mulberry32(seed), stream = `catalogue:${seed}:${button}`, { archetypes } = policySeats({ seed, stream });
+// (`policyGame`, `loopChoice`, the policy seed from `stream`): the decisions test/table-display-contract.test.js
+// meets on its page.
+export function loopDecisions(button, seed, sessionToken, stream = `catalogue:${seed}:${button}`) {
+  const rng = mulberry32(seed), { archetypes } = policySeats({ seed, stream });
   let { state, players } = policyGame(createGame({ aiCount: 5, startStack: 5000, blinds0: [25, 50], levelEvery: null, names: NAMES, mode: 'cash-training', startStackBb: 100,
     handLimit: 20, showdownPolicy: 'open', replayReveal: 'all', hints: 'off', dealBias: 'strong', hostName: '나', button }), { stream, sessionToken, archetypes });
   const untilHost = () => {

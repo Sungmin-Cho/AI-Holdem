@@ -33,8 +33,10 @@ const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
 // The app server's clock runs this far ahead of the host's device. Its responses are dated by it, to the second
 // (Node's http server dates each one), and the loop's times are the server's.
 const SERVER_AHEAD_MS = 7_300;
-// The table looks at its clock four times a second: half a second past a time, it has looked since.
-const LOOK_MS = 500;
+// The table looks at its clock four times a second: a quarter of a second past a time, it has looked once since.
+// Just after a hold is published the page may reckon the server's clock up to half a second ahead (the Date gives
+// only the second): there, and at the hold's end, half a second past.
+const LOOK_MS = 250, SETTLE_MS = 500;
 let ORACLE = null, pages = 0;
 const oracleOf = () => (ORACLE ??= createRelayOracle({ token: TOKEN, label: 'table-display relay' }));
 const { setImmediate: nextTurn } = globalThis;
@@ -504,7 +506,7 @@ async function play({ seed, button, stream, hands = Infinity, unit, mode, startS
       note(table.view, events);
       // A hand that ran out is laid out street by street, by the server's clock, then the whole table stands.
       for (let street = 0; street <= (hold?.runoutStreets || -1); street += 1) {
-        await table.until(Date.parse(hold.startAt) + street * hold.runoutStepMs + LOOK_MS);
+        await table.until(Date.parse(hold.startAt) + street * hold.runoutStepMs + (street ? LOOK_MS : SETTLE_MS));
         if (street === hold.runoutStreets) break;
         const shown = table.view.board.length - (hold.runoutStreets - street === 3 ? 5 : hold.runoutStreets - street);
         assertBoard(table.page, table.view.board.slice(0, shown), `${where}, the board before street ${street + 1} of ${hold.runoutStreets} run out`);
@@ -527,7 +529,7 @@ async function play({ seed, button, stream, hands = Infinity, unit, mode, startS
         // The coach's note of the hand just settled, before anything of the host's has made the page read a
         // snapshot again: the hand's replay is what the settling frame brought.
         if (coached) await table.coach(table.view.handNo);
-        if (hold) await table.until(Date.parse(hold.until) + LOOK_MS);
+        if (hold) await table.until(Date.parse(hold.until) + SETTLE_MS);
         hand += 1;
         if (game.state.gameOver) break;
         if (hand <= hands) events = game.deal();
@@ -604,20 +606,22 @@ test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the
   assert.deepEqual({ runs, shapes }, { runs: LOOP_RUNS, shapes: LOOP_SHAPES },
     `this file holds another sweep's lists; this one's:\nLOOP_RUNS = ${JSON.stringify(runs)}\nLOOP_SHAPES = ${JSON.stringify(shapes, null, 2)}`);
 });
-// The table shows each shape on that list: each run of the sweep, in the page.
+// The sampler's shapes the loop's sweep does not meet: the loop meets each with another policy seed.
+const MORE_RUNS = [[2, 113, 'catalogue:113:2:1'], [4, 163, 'catalogue:163:4:1']];
+// The table shows each shape on both lists: each run of the sweep and those above, in the page.
 const shapesShown = new Set();
-LOOP_RUNS.forEach(([button, seed], index) => {
-  const shapes = loopDecisions(button, seed, TOKEN).map(tableShape), unit = index % 2 ? 'chips' : 'bb';
-  test(`#397 the table shows the decisions ${[...new Set(shapes)].map((shape) => `"${shape}"`).join(' and ')} (seed ${seed}, the button on seat ${button}, in ${unit === 'bb' ? 'big blinds' : 'chips'})`, { timeout: 60_000 }, async () => {
+[...LOOP_RUNS.map(([button, seed]) => [button, seed, `catalogue:${seed}:${button}`]), ...MORE_RUNS].forEach(([button, seed, stream], index) => {
+  const shapes = loopDecisions(button, seed, TOKEN, stream).map(tableShape), unit = index % 2 ? 'chips' : 'bb';
+  test(`#397 the table shows the decisions ${[...new Set(shapes)].map((shape) => `"${shape}"`).join(' and ')} (seed ${seed}, the button on seat ${button}, stream ${stream}, in ${unit === 'bb' ? 'big blinds' : 'chips'})`, { timeout: 60_000 }, async () => {
     const seen = [];
-    await play({ seed, button, stream: `catalogue:${seed}:${button}`, unit,
+    await play({ seed, button, stream, unit,
       look: ({ view }) => { if (view.legal) seen.push(tableShape(view)); }, done: () => seen.length === 2, pick: ({ view }) => ({ action: 'fold', press: view.legal.canCheck ? ['btn-fold', 'btn-fold'] : ['btn-fold'] }) });
     assert.deepEqual(seen, shapes);
     for (const shape of seen) shapesShown.add(shape);
   });
 });
-test('#397 the cases above show each shape on the list', () => {
-  assert.deepEqual([...shapesShown].sort(), LOOP_SHAPES);
+test('#397 the cases above show each shape on both lists', () => {
+  assert.deepEqual([...shapesShown].sort(), [...new Set([...LOOP_SHAPES, ...POLICY_SHAPES.map(([, shape]) => shape)])].sort());
 });
 
 // The raise panel at every decision of a game that lets the host raise: each way to choose an amount, what the
@@ -714,7 +718,7 @@ for (const unit of ['bb', 'chips']) {
 test('#397 while an action is on its way and until the next decision, the dock keeps its words and takes no press', { timeout: 240_000 }, async () => {
   const seen = new Set();
   let turns = 0;
-  await play({ seed: 2, button: 3, unit: 'bb', hands: 8,
+  await play({ seed: 14, button: 3, unit: 'bb', hands: 8,
     async look(table, game, where) {
       const { page, view } = table, { $ } = page;
       if (!view.legal) return;
@@ -746,11 +750,12 @@ test('#397 while an action is on its way and until the next decision, the dock k
       locked('접수된 액션을 처리하는 중입니다. 다시 누르지 않아도 됩니다.', false);
       assert.equal(table.posts.at(-1).decisionId, decisionId);
       seen.add(`${action}${armed ? ' with the fold armed' : ''}`);
+      if (legal.minRaiseTo > legal.maxRaiseTo) seen.add('an all-in the host cannot raise over');
     },
     // The decision is made: `play` goes on from the action the loop took.
     pick: (table) => { const { action, amount } = table.posts.at(-1); return { action, amount, press: [] }; },
   });
-  assert.deepEqual([...seen].sort(), ['call', 'check with the fold armed', 'fold', 'fold with the fold armed', 'raise'].sort());
+  assert.deepEqual([...seen].sort(), ['an all-in the host cannot raise over', 'call', 'check with the fold armed', 'fold', 'fold with the fold armed', 'raise'].sort());
 });
 
 test('#397 the table shows the same decision in the other unit when the host picks it, the amount kept', { timeout: 240_000 }, async () => {
