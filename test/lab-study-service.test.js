@@ -112,6 +112,11 @@ const TRAINER_CPU_MS = 150;
 // CPU read and stops before the second, so the CPU interval is the wall one plus two clock reads (microseconds), and
 // the wall time is rounded to the millisecond like the CPU time, which the budget's size makes immaterial. The CPU
 // clock's coarse tick on Windows (about 15.6 ms) can only lower the CPU reading, never the bound's claim.
+// What it guarantees and what it does not: an upper bound cannot tell a call that used 180 ms of its own thread from a
+// call that used 30 ms of it while other threads used 150 ms in the same 200 ms, so a sample fails only when both
+// readings are over the budget (a real overrun always is), and a sample can pass only when one reading says the
+// thread cannot have used more. A call over the budget by less than the rounding of the two readings (under 1 ms) is
+// not told from one at the budget; the budget is a design size, not a measurement threshold at that grain.
 const trainerCpuBound = (event) => Math.min(event.trainerCpuMs, event.trainerMs);
 // What the user waits on: a drill operation, or another release of the lab, waits about this long for the drill lock
 // (the shorter of the two: LAB_LIMITS, tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS,
