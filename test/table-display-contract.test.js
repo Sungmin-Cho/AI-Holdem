@@ -273,6 +273,10 @@ async function openTable({ game, unit = 'bb', parent = null }) {
   return Object.assign(table, {
     async load() {
       pages += 1;
+      // The page's controller imports uuid.js once the page has its snapshot (app.js:2430), and the page is connected
+      // only after that (app.js:2521-2526). Imported here first, the module is in the cache and the page's import
+      // reads nothing from disk, so the page has connected in its turns however long a first read takes.
+      await import('../server/public/uuid.js');
       await import(`../server/public/app.js?case=${pages}`);
       await settle(40);
       assert.equal(page.$('conn-text').textContent, '연결됨');
