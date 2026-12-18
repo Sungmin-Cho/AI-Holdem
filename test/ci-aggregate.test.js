@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  expectedLegNames, fetchAttemptJobs, judgeLegs, main, verdictLine, MAX_ATTEMPTS, PER_PAGE,
+  advertisesNext, expectedLegNames, fetchAttemptJobs, judgeLegs, main, verdictLine, MAX_ATTEMPTS, PER_PAGE,
 } from './helpers/ci-aggregate.mjs';
 import { repoRootFrom } from './helpers/ci-shards.mjs';
 
@@ -183,7 +183,12 @@ test('only a complete 200 answer counts: 206 and others fail, and an advertised 
     await assert.rejects(fetchJobs(scriptedFetch([withHeaders(status)]).fetchFn, { sleep: noSleep().sleep }), /not 200|HTTP/, String(status));
   }
   await assert.rejects(fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=2>; rel="last"')]).fetchFn, { sleep: noSleep().sleep }), /next page is advertised/);
+  for (const link of ['<https://api.github.com/x?page=2>; rel="last next"', '<https://api.github.com/x?page=2>; rel = "next"', '<https://api.github.com/x?page=2>; REL=NEXT', '<https://api.github.com/x?page=1>; rel="prev", <https://api.github.com/x?page=2>; rel="next"']) {
+    await assert.rejects(fetchJobs(scriptedFetch([withHeaders(200, link)]).fetchFn, { sleep: noSleep().sleep }), /next page is advertised/, link);
+  }
   assert.equal((await fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=1>; rel="prev"')]).fetchFn)).length, 6);
+  assert.equal(advertisesNext('<u>; rel="first prev"'), false);
+  assert.equal(advertisesNext(null), false);
   assert.equal((await fetchJobs(scriptedFetch([withHeaders(200)]).fetchFn)).length, 6);
 });
 

@@ -190,15 +190,28 @@ export const checkFreshRetry = check('fresh-retry', (wf, testDir) => {
   const runAt = steps.findIndex((other) => other.run?.includes('test:ci:windows'));
   const at = steps.indexOf(step);
   assert.ok(runAt > at && at >= 0, 'the fresh-retry step must run before the shard run');
-  // And after the Windows preparation (the private directory and its ACL probe are set up first, not under the pre-step's timeout).
-  for (const before of ['Prepare Windows diagnostics directory', 'Prepare cold Windows privacy dependencies', 'Verify Windows private directory creation', 'Verify the Windows child environment can prove privacy']) {
-    assert.ok(steps.findIndex((other) => other.name === before) >= 0 && steps.findIndex((other) => other.name === before) < at, `the fresh-retry step must come after "${before}"`);
+  // And after the Windows preparation: each prerequisite is one step, found once by its name, with exactly the pinned
+  // command and no condition (a placeholder under the real name, or the real step moved below, is not accepted).
+  const prerequisites = [
+    ['Prepare Windows diagnostics directory', null],
+    ['Prepare cold Windows privacy dependencies', 'node test/helpers/windows-privacy-probe.mjs --cold-start'],
+    ['Verify Windows private directory creation', 'node test/helpers/windows-privacy-probe.mjs'],
+    ['Verify the Windows child environment can prove privacy', 'node test/helpers/windows-child-environment-probe.mjs'],
+  ];
+  for (const [name, command] of prerequisites) {
+    const found = steps.filter((other) => other.name === name);
+    assert.equal(found.length, 1, `"${name}" must be one step`);
+    assert.deepEqual(keysOf(found[0]).filter((key) => key !== 'timeout-minutes'), ['name', 'run'], `"${name}": keys (no if, shell, env)`);
+    if (command) assert.equal(found[0].run, command, `"${name}": command`);
+    else assert.match(found[0].run, /holdem-diag[\s\S]*GITHUB_ENV/, `"${name}": command`);
+    assert.ok(steps.indexOf(found[0]) < at, `the fresh-retry step must come after "${name}"`);
   }
-  // Titles inside comments do not count.
+  // Titles and comments do not count. The block of the matching test (up to the next top-level test) must hold no
+  // skip, todo or only, whether in its options (also on later lines) or called as t.skip() inside.
   const source = fs.readFileSync(path.join(testDir, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  const tests = [...source.matchAll(/^\s*(?:test|it)\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1([^\n]*)/gm)].map((match) => ({ title: match[2], rest: match[3] }));
-  // A test that is skipped, todo or the only one does not count as run.
-  const picked = tests.filter(({ title, rest }) => new RegExp(pattern).test(title) && !/\b(?:skip|todo|only)\b/.test(rest));
+  const starts = [...source.matchAll(/^(?:test|it)\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/gm)];
+  const tests = starts.map((match, index) => ({ title: match[2], block: source.slice(match.index, starts[index + 1]?.index ?? source.length) }));
+  const picked = tests.filter(({ title, block }) => new RegExp(pattern).test(title) && !/(?:\b(?:skip|todo|only)\s*:|[{,]\s*(?:skip|todo|only)\s*[,}]|\.(?:skip|todo|only)\b)/.test(block));
   assert.ok(picked.length >= 1, `--test-name-pattern="${pattern}" picks no test of ${file}`);
 });
 
@@ -248,6 +261,8 @@ export const checkAggregates = check('aggregate', (wf) => {
   // Nothing set for the whole workflow can reach the aggregate command: no env (NODE_TEST_CONTEXT, NODE_OPTIONS ...), no defaults (shell).
   assert.deepEqual(keysOf(wf), ['concurrency', 'jobs', 'name', 'on', 'permissions'], 'workflow-level keys');
   for (const id of Object.keys(wf.jobs)) {
+    assert.equal(hasKeyDeep(jobOf(wf, id), 'continue-on-error'), false, `${id}: continue-on-error`);
+    if (id !== 'linux-suite' && id !== 'windows-suite') assert.equal(jobOf(wf, id).if, undefined, `${id}: a job-level if would silently disable it`);
     assert.equal(jobOf(wf, id).defaults, undefined, `${id}: job-level defaults`);
     if (id !== 'ui-browser') assert.equal(jobOf(wf, id).env, undefined, `${id}: job-level env`);
   }

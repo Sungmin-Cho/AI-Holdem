@@ -177,3 +177,9 @@ test('a non-breaking or other Unicode space and any tab are refused: YAML does n
   }
   assert.deepEqual(parseWorkflowYaml('a: x # c\n'), { a: 'x' });
 });
+
+test('a blank line before a literal block\'s content may not be indented more than the content', () => {
+  assert.throws(() => parseWorkflowYaml('k: |\n          \n    run\n'), /indented more than the content/);
+  assert.deepEqual(parseWorkflowYaml('k: |\n  \n  run\n'), { k: '\nrun\n' });
+  assert.deepEqual(parseWorkflowYaml('k: |\n\n  run\n'), { k: '\nrun\n' });
+});

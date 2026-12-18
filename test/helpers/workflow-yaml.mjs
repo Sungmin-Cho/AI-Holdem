@@ -172,10 +172,12 @@ class Reader {
     if (!match) throw new WorkflowYamlError(`unsupported block scalar header "${header}" (only | and |- are supported)`, line);
     const collected = [];
     let blockIndent = null;
+    let leadingBlank = 0;
     while (this.i < this.lines.length) {
       const raw = this.lines[this.i];
       if (raw.trim() === '') {
         // A blank line inside the block keeps the spaces beyond the block's indentation.
+        if (blockIndent === null) leadingBlank = Math.max(leadingBlank, raw.length);
         collected.push(blockIndent !== null && raw.length > blockIndent ? raw.slice(blockIndent) : '');
         this.i += 1;
         continue;
@@ -184,6 +186,8 @@ class Reader {
       if (blockIndent === null) {
         if (indent <= parentIndent) break;
         blockIndent = indent;
+        // YAML: a leading blank line indented more than the first content line is an error.
+        if (leadingBlank > blockIndent) throw new WorkflowYamlError('a blank line before the block scalar content is indented more than the content', this.i);
       }
       if (indent < blockIndent) break;
       collected.push(raw.slice(blockIndent));

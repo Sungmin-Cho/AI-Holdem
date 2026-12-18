@@ -90,6 +90,12 @@ test('a condition is evaluated for the leg: matrix equality, always(), and nothi
   assert.equal(evaluateCondition("matrix.shard == 'REST'", combo), true);
   assert.equal(evaluateCondition("matrix.shard != 'REST'", combo), false);
   for (const odd of [['always()'], 1, true, null, { a: 1 }]) assert.throws(() => evaluateCondition(odd, combo), /workflow matrix/, JSON.stringify(odd));
+  // An expression inside a condition literal is not text; an axis or reference name must start with a letter or _.
+  for (const text of ["matrix.shard == '${{ matrix.shard }}'", "${{ matrix.shard == '${{ x }}' }}", "matrix.1v == 'x'"]) {
+    assert.throws(() => evaluateCondition(text, { shard: 'rest', '1v': 'x' }), /workflow matrix/, text);
+  }
+  assert.throws(() => substituteMatrix('Node ${{ matrix.1v }}', { '1v': 'foo' }), /expression other than/);
+  assert.throws(() => expandMatrix({ matrix: { '1v': ['foo'] } }), /axis name/);
   for (const text of ["matrix.nope == 'x'", 'github.event_name == 1', "matrix.shard == 'rest' && true", 'failure()']) {
     assert.throws(() => evaluateCondition(text, combo), /workflow matrix/, text);
   }
@@ -157,6 +163,10 @@ const MUTATIONS = [
   ['a non-breaking space hides || true on the Linux partition command', 'reader', [['ci-linux-partitions.mjs run ${{ matrix.partition }}\n', 'ci-linux-partitions.mjs run ${{ matrix.partition }}\u00A0# || true\n']]],
   ['a tab separates a key from its value', 'reader', [['      - name: Require every Windows shard\n', '      - name:\tRequire every Windows shard\n']]],
   ['the fresh-retry step moves right after npm ci, before the Windows preparation', 'freshRetry', [[FRESH, ''], ['      - name: Prepare Windows diagnostics directory\n', `${FRESH}      - name: Prepare Windows diagnostics directory\n`]]],
+  ['the Windows child-environment probe is a placeholder and the real step runs below the shard run', 'freshRetry', [['      - name: Verify the Windows child environment can prove privacy\n        run: node test/helpers/windows-child-environment-probe.mjs\n', '      - name: Verify the Windows child environment can prove privacy\n        run: echo checking\n'], [WIN_RUN, `${WIN_RUN}      - name: Verify the Windows child environment can prove privacy\n        run: node test/helpers/windows-child-environment-probe.mjs\n`]]],
+  ['a preparation step is given an if', 'freshRetry', [['        run: node test/helpers/windows-child-environment-probe.mjs\n', "        run: node test/helpers/windows-child-environment-probe.mjs\n        if: matrix.shard != 'study-a'\n"]]],
+  ['windows-publisher gets a job-level if: false', 'aggregates', [['  windows-publisher:\n', '  windows-publisher:\n    if: false\n']]],
+  ['ui-browser gets continue-on-error', 'aggregates', [['  ui-browser:\n', '  ui-browser:\n    continue-on-error: true\n']]],
   ['a workflow-level env sets NODE_TEST_CONTEXT', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', "permissions:\n  contents: read\n\nenv:\n  NODE_TEST_CONTEXT: '1'\n\n# A Windows run"]]],
   ['workflow-level defaults set another shell', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', 'permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: bash\n\n# A Windows run']]],
   ['the aggregate checkout keeps the credential', 'aggregates', [['        with:\n          persist-credentials: false\n      - name: Require every Linux partition', '      - name: Require every Linux partition']]],
@@ -267,6 +277,16 @@ test('the fresh-retry check does not count a skipped, todo or only test', (t) =>
   for (const name of fs.readdirSync(TEST_DIR).filter((file) => file.endsWith('.test.js'))) fs.writeFileSync(path.join(dir, name), '');
   const source = fs.readFileSync(path.join(TEST_DIR, 'app-command-store.test.js'), 'utf8');
   const line = /^.*test\('fresh retry command forwards[^\n]*$/m.exec(source)[0];
+  const full = (marker) => source.replace(line, line.replace(/, (async )?\(/, `, ${marker}, $1(`));
+  // Options on later lines, and t.skip() inside the callback, are skipped tests too.
+  const own = source.replace(/(test\('fresh retry command forwards[^\n]*\{ timeout:[^\n]*\}), (async \(t\) => \{)\n/, '$1, $2\n  if (process.platform === \'win32\') return t.skip(\'Windows\');\n');
+  assert.notEqual(own, source);
+  fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), own);
+  assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/, 't.skip() inside');
+  const multiline = source.replace(/(test\('fresh retry command forwards[^\n]*?)\{ timeout:/, "$1{\n    skip: true,\n    timeout:");
+  assert.notEqual(multiline, source);
+  fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), multiline);
+  assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/, 'skip: true on its own line');
   for (const marker of ['{ skip: true }', '{ todo: true }', '{ only: true }']) {
     fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), source.replace(line, line.replace(/, (async )?\(/, `, ${marker}, $1(`)));
     assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/, marker);

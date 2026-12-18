@@ -43,6 +43,7 @@ export function expandMatrix(strategy) {
   const { include = [], exclude = [], ...axes } = matrix;
   const keys = Object.keys(axes);
   for (const key of keys) {
+    if (!new RegExp(`^${NAME}$`).test(key)) throw new WorkflowMatrixError(`axis name "${key}" is not a property name Actions accepts`);
     if (!Array.isArray(axes[key]) || !axes[key].length || !axes[key].every(isScalar)) {
       throw new WorkflowMatrixError(`axis "${key}" must be a non-empty list of plain values without an expression or a typed (number, boolean, null) value (an expression-valued axis is not supported)`);
     }
@@ -69,7 +70,9 @@ export function expandMatrix(strategy) {
   return [...combos, ...extra];
 }
 
-const MATRIX_REFERENCE = /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g;
+// Actions property names start with a letter or an underscore.
+const NAME = '[A-Za-z_][A-Za-z0-9_-]*';
+const MATRIX_REFERENCE = new RegExp(`\\$\\{\\{\\s*matrix\\.(${NAME})\\s*\\}\\}`, 'g');
 
 // Replaces `${{ matrix.<key> }}`; any other expression, or a key the combination does not define, throws.
 export function substituteMatrix(template, combo, where = 'template') {
@@ -111,7 +114,8 @@ export function evaluateCondition(condition, combo) {
   const text = condition.trim().replace(/^\$\{\{\s*(.*?)\s*\}\}$/, '$1');
   if (text === 'always()' || text === 'success()' || text === 'true') return true;
   if (text === 'false') return false;
-  const match = /^matrix\.([A-Za-z0-9_-]+)\s*(==|!=)\s*'([^']*)'$/.exec(text);
+  if (text.includes('${{')) throw new WorkflowMatrixError(`unsupported condition (an expression inside a condition): ${condition}`);
+  const match = new RegExp(`^matrix\\.(${NAME})\\s*(==|!=)\\s*'([^']*)'$`).exec(text);
   if (match) {
     if (!Object.hasOwn(combo, match[1])) throw new WorkflowMatrixError(`condition uses matrix.${match[1]}, which the matrix does not define: ${condition}`);
     // Actions compares strings without regard to case.

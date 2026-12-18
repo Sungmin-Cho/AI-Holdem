@@ -34,6 +34,13 @@ export class AggregateError extends Error {
 
 const sleepFor = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+// Does a Link header advertise a next page? `rel` may be quoted, hold several relation tokens ("last next"),
+// and have blanks around the `=`.
+export function advertisesNext(link) {
+  return [...String(link ?? '').matchAll(/\brel\s*=\s*(?:"([^"]*)"|([^\s;,]+))/gi)]
+    .some((match) => (match[1] ?? match[2]).toLowerCase().split(/\s+/).includes('next'));
+}
+
 // One page of the attempt's jobs, with bounded retries on transient failures.
 async function fetchPage({ url, token, fetchFn, sleep, now, deadline, requestBudgetMs, totalBudgetMs }) {
   let lastTransient = 'no attempt was made';
@@ -66,7 +73,7 @@ async function fetchPage({ url, token, fetchFn, sleep, now, deadline, requestBud
         if (body === null || typeof body !== 'object' || !Array.isArray(body.jobs) || !Number.isSafeInteger(body.total_count) || body.total_count < 0) {
           throw new AggregateError('jobs API answered a body without a jobs list and a non-negative integer total_count');
         }
-        return { ...body, next: /rel="?next"?/i.test(response.headers?.get?.('link') ?? '') };
+        return { ...body, next: advertisesNext(response.headers?.get?.('link')) };
       }
     } catch (error) {
       if (error instanceof AggregateError) throw error;
