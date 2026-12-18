@@ -9,24 +9,33 @@ const GIB = 1024 ** 3;
 
 /**
  * A promise of the performance cores of a Mac, null when it does not say (another system, an Intel Mac, no answer
- * within `timeoutMs`, or `signal` aborted). The thread is not held while `sysctl` answers. A helper that has not ended
- * in time, or whose lookup was aborted, is killed through its own handle with SIGKILL, which also ends one that is
- * stopped. `platform`, `program`, `args` and `spawned` (given the helper's ChildProcess) are seams for tests.
+ * within `timeoutMs`, or `signal` aborted, whatever the helper wrote). The thread is not held while `sysctl` answers. A
+ * helper that has not ended in time, or whose lookup was aborted, is killed through its own handle with SIGKILL, which
+ * also ends one that is stopped. `platform`, `program`, `args` and `spawned` (given the helper's ChildProcess) are seams
+ * for tests.
  */
 export function performanceCores({ platform = process.platform, program = '/usr/sbin/sysctl', args = ['-n', 'hw.perflevel0.physicalcpu'],
   timeoutMs = 1000, signal = undefined, spawned = null } = {}) {
   if (platform !== 'darwin' || signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
-    // Aborted, it is killed here (execFile's own `signal` would send SIGTERM, which a stopped process does not act on);
-    // the answer comes as it exits.
+    // Aborted, it is killed here (execFile's own `signal` would send SIGTERM, which a stopped process does not act on),
+    // and what it said no longer counts; the answer comes as it exits.
     let onAbort = null;
     try {
       const helper = execFile(program, args, childSpawnOptions({ encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' }), (error, stdout) => {
         if (onAbort) signal.removeEventListener('abort', onAbort);
         const count = Number(stdout);
-        resolve(!error && Number.isSafeInteger(count) && count >= 1 ? count : null);
+        resolve(!error && !signal?.aborted && Number.isSafeInteger(count) && count >= 1 ? count : null);
       });
-      if (signal) { onAbort = () => { helper.kill('SIGKILL'); }; signal.addEventListener('abort', onAbort, { once: true }); }
+      if (signal) {
+        // From the check phase, as the solver relay ends its child (DESIGN §2.1, D4-5): an abort can come from another
+        // child's exit callback, in the batch where libuv collected this helper too but has not announced it, and its pid
+        // can then be another process's. By the check phase it has been announced; one never made has no pid.
+        onAbort = () => {
+          setImmediate(() => { if (helper.pid > 0 && helper.exitCode === null && helper.signalCode === null) helper.kill('SIGKILL'); });
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       spawned?.(helper);
     } catch {
       if (onAbort) signal.removeEventListener('abort', onAbort);

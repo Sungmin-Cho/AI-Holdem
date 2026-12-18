@@ -921,16 +921,30 @@ test('#445: the cores are asked of the system once, as the service is made, and 
     worker.posted.push(message);
     if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 400 } } }));
   };
-  const { service } = lab(t, { createWorker: () => worker, threads: ({ signal }) => { asked.push(signal); return new Promise((resolve) => { answer = resolve; }); } });
+  let playing = false;
+  const { service } = lab(t, { createWorker: () => worker, playing: () => playing, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
+    threads: ({ signal }) => { asked.push(signal); return new Promise((resolve) => { answer = resolve; }); } });
   assert.equal(asked.length, 1, 'asked as the service is made');
   const spot = await service.spot(RIVER, () => {});
   const first = await service.solve({ spotId: spot.spotId, iterations: 400 });
-  answer(2);
+  // The answer, another count, does not change the solve under way (r4, both seats): a game, then none, tells it its
+  // own count back.
+  const later = solverThreads() + 3;
+  answer(later);
   await sleep(0);
+  const status = { iteration: 1, revision: 1, running: true, target: 400 };
+  let heard = 0;
+  for (const game of [true, false]) {
+    playing = game;
+    worker.emit('message', { event: 'progress', status, notices: heard });
+    await sleep(0);
+    heard += 1;
+  }
+  assert.deepEqual(worker.posted.filter((message) => message.type === 'threads').map((message) => message.active), [1, solverThreads()]);
   const other = await service.spot(TURN, () => {});
   await service.solve({ spotId: other.spotId, iterations: 400, replace: first.solveId });
   const starts = worker.posted.filter((message) => message.type === 'start').map(({ workers, active }) => [workers, active]);
-  assert.deepEqual(starts, [[solverThreads(), solverThreads()], [2, 2]]);
+  assert.deepEqual(starts, [[solverThreads(), solverThreads()], [later, later]]);
   assert.equal(asked.length, 1, 'once');
   assert.equal(asked[0].aborted, false);
   await service.dispose();
@@ -942,13 +956,15 @@ test('#445: a lookup of the cores that never answers holds nothing: the start go
   // failure (LAB_FAILED), not LAB_NOT_FOUND.
   for (const ending of ['deadline', 'close']) {
     const worker = silentWorker();
-    const { service } = lab(t, { createWorker: () => worker, threads: () => new Promise(() => {}), limits: { ...LAB_LIMITS, replyMs: ending === 'deadline' ? 100 : 60_000 } });
+    let lookup = null;
+    const { service } = lab(t, { createWorker: () => worker, threads: ({ signal }) => { lookup = signal; return new Promise(() => {}); }, limits: { ...LAB_LIMITS, replyMs: ending === 'deadline' ? 100 : 60_000 } });
     const spot = await service.spot(RIVER, () => {});
     const from = performance.now();
     const starting = codeOf(service.solve({ spotId: spot.spotId, iterations: 400 }));
     for (let k = 0; k < 100 && !worker.posted.length; k += 1) await sleep(1);
     assert.deepEqual(worker.posted.map(({ type, workers }) => [type, workers]), [['start', solverThreads()]], ending);
-    if (ending === 'close') await service.dispose();
+    assert.equal(lookup.aborted, false, ending);
+    if (ending === 'close') { await service.dispose(); assert.equal(lookup.aborted, true, 'a lookup still unanswered is aborted as the service closes'); }
     assert.equal(await starting, 'LAB_FAILED', ending);
     if (ending === 'deadline') assert.ok(performance.now() - from < 1000, `${ending}: failed ${(performance.now() - from).toFixed(0)} ms on`);
     assert.equal(worker.terminated, 1, ending);
@@ -1312,11 +1328,14 @@ test('#445: a solve retired while an answer waits at the gate lets nothing out, 
   assert.deepEqual([hold, sink.sent.length, trainerRows(store).length, service.status(started.solveId).state], [null, 0, 0, 'failed']);
 });
 
-test('a solver that cannot be started at all is a failed solve, and the next one is tried', async (t) => {
+test('a solver that cannot be made throws what its constructor threw, as main\'s did, and the next one is tried', async (t) => {
+  // r4, astra: main let the error of `createWorker()` through, and the route answered it as an internal error (500
+  // ERROR); a service that turned it into LAB_FAILED answered 500 LAB_FAILED.
   let calls = 0;
-  const { service } = lab(t, { createWorker: () => { calls += 1; if (calls === 1) throw Object.assign(new Error('injected'), { code: 'EAGAIN' }); return startLabSolver(); } });
+  const thrown = Object.assign(new Error('injected'), { code: 'ERR_WORKER_INIT_FAILED' });
+  const { service } = lab(t, { createWorker: () => { calls += 1; if (calls === 1) throw thrown; return startLabSolver(); } });
   const spot = await service.spot(RIVER, () => {});
-  assert.equal(await codeOf(service.solve({ spotId: spot.spotId, iterations: 5 })), 'LAB_FAILED');
+  await assert.rejects(service.solve({ spotId: spot.spotId, iterations: 5 }), (error) => error === thrown);
   assert.equal((await solved(service, spot.spotId, { iterations: 5 })).state, 'done');
 });
 

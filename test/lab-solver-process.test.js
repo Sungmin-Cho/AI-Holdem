@@ -974,6 +974,9 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
       // Bounded: a relay lost while it ends hands out a promise that never settles (LabSolver), and fails the run here.
       if (!die) assert.ok(await within(solver.terminate()), `${kind}, ${die ? 'ended' : 'alive'}, held in ${hold}: its end was not confirmed`);
       assert.ok(await within(exited), `${kind}, ${die ? 'ended' : 'alive'}, held in ${hold}: it did not exit`);
+      // One end, the one asked for too (r4, astra: an end told twice as it was asked for).
+      await sleep(20);
+      assert.equal(log.filter((entry) => entry === 'exit').length, 1, `${kind}, ${die ? 'ended' : 'alive'}, held in ${hold}: its end told once`);
       // A sample: all three were sent DELIVERY_MARGIN_MS before the hold ended (the end follows the third at once).
       const sample = sent.length === 3 && sent.every((at) => at <= heldUntil - DELIVERY_MARGIN_MS);
       return { seen, codes, received, sample, times: { sent: sent.map((at) => Math.round(at)), heldUntil: Math.round(heldUntil) } };

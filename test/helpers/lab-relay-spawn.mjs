@@ -25,10 +25,11 @@
 // nobody handles. Told `kill`, the child's handle signals it (SIGKILL), which the relay did not ask for: a death.
 //   refuse=<type>    a write of a message of that type is refused, as an allocation refused before a byte left
 //   stderr=1         a real child's standard error is a pipe, and its last 4,096 characters are said on the channel
-//                    ({ stderr, bytes, complete }: at most every 100 ms, and once more when the pipe is read to its end)
+//                    ({ stderr, bytes, complete }: at most every 100 ms, at its exit, and when the pipe is read to its end)
 // Whatever the relay asks of spawn is said on the channel first ({ spawned }).
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { StringDecoder } from 'node:string_decoder';
 
 const options = new URL(import.meta.url).searchParams;
 const channel = new BroadcastChannel(options.get('channel'));
@@ -69,17 +70,20 @@ export function spawnChild(program, args, spawnOptions) {
   const child = spawn(program, args, stderr ? { ...spawnOptions, stdio: spawnOptions.stdio.map((io, at) => (at === 2 ? 'pipe' : io)) } : spawnOptions);
   if (stderr) {
     // A bounded tail (r3, both seats): a child that writes without end neither grows this thread nor floods the channel.
+    // Its bytes are counted as they come, before they are decoded (a character split across chunks is decoded whole).
+    const decoder = new StringDecoder('utf8');
     let tail = '';
     let bytes = 0;
     let due = null;
-    const tell = (complete) => { due = null; say({ stderr: tail, bytes, complete }); };
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (text) => {
-      bytes += Buffer.byteLength(text);
-      tail = (tail + text).slice(-4096);
+    const tell = (complete) => { if (due) clearTimeout(due); due = null; say({ stderr: tail, bytes, complete }); };
+    child.stderr.on('data', (chunk) => {
+      bytes += chunk.length;
+      tail = (tail + decoder.write(chunk)).slice(-4096);
       if (!due) { due = setTimeout(() => tell(false), 100); due.unref(); }
     });
-    child.stderr.on('end', () => { if (due) clearTimeout(due); tell(true); });
+    child.stderr.on('end', () => { tail = (tail + decoder.end()).slice(-4096); tell(true); });
+    // Said at its exit as well (r4, astra): a relay that quits on the exit may not stay for the pipe's end.
+    child.prependOnceListener('exit', () => tell(false));
   }
   if (mode === 'thread-ends') { say({ pid: child.pid }); process.exit(1); }
   child.prependOnceListener('exit', () => { say({ exitAt: performance.timeOrigin + performance.now() }); });

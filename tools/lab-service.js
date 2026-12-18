@@ -370,7 +370,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   const lookup = new AbortController();
   try {
     const counted = threads({ signal: lookup.signal });
-    const take = (count) => { if (Number.isSafeInteger(count) && count >= 1) workers = count; };
+    const take = (count) => { if (!closed && Number.isSafeInteger(count) && count >= 1) workers = count; };
     if (typeof counted?.then === 'function') counted.then(take, () => {}); else take(counted);
   } catch { /* the formula's count, then */ }
   function share(entry) {
@@ -637,8 +637,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         open();
         // The id first, as in main: nothing that can still fail comes between making a solver and owning it.
         const solveId = id();
-        let worker;
-        try { worker = createWorker(); } catch { throw coded('LAB_FAILED', 'the solver could not be started'); }
+        // A solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
+        const worker = createWorker();
         const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
           exited: false, moving: false, entry, questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now() };
         owned.add(fresh);

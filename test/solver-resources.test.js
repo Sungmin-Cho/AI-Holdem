@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { gameRunning, lookUpSolverThreads, performanceCores, solverMemory, solverThreads } from '../tools/solver-resources.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
@@ -84,6 +85,71 @@ test('a lookup that is aborted answers at once, its helper killed, a stopped one
   let made = 0;
   assert.equal(await performanceCores({ platform: 'darwin', program: process.execPath, signal: abort.signal, spawned: () => { made += 1; } }), null);
   assert.equal(made, 0);
+});
+
+/** Blocks this thread for `ms` (children end meanwhile, and are collected together once it is free). */
+const blockFor = (ms) => { const start = performance.now(); while (performance.now() - start < ms); };
+/** Whether no process has that pid now (signal 0 sends nothing). */
+const goneAtOS = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+
+// (No pids are reused across this on Windows, where a process is held by its handle.)
+test('an abort from another child\'s exit, in the batch where libuv collected the helper too, signals nothing: its pid may be another process\'s by then', { skip: process.platform === 'win32' }, async () => {
+  // r4, both seats: libuv collects every ended child of a batch before it announces any. An abort from the first one's
+  // exit callback (a microtask after it too) finds the helper collected but not announced: no exit on its handle, and its
+  // pid free for another process. The kill decision waits for the check phase, by when the helper's end is known.
+  const dir = createOwnedTempDir('solver-resources');
+  const says = path.join(dir, 'says.mjs');
+  fs.writeFileSync(says, `process.stdout.write('5');`);
+  const runs = [];
+  for (let run = 1; run <= 3; run += 1) {
+    const abort = new AbortController();
+    const kills = [];
+    let helper = null;
+    let premise = null;
+    // The sibling first: libuv announces a batch in the order the children were made.
+    const sibling = execFile(process.execPath, ['-e', ''], { windowsHide: true });
+    // Its own bound past the hold below: what the lookup's timer would kill is not what this test is about.
+    const looking = performanceCores({ platform: 'darwin', program: process.execPath, args: [says], timeoutMs: 10_000, signal: abort.signal, spawned: (child) => {
+      helper = child;
+      // Recorded, never sent: in the window the pid may be another process's.
+      child.kill = (signal) => { kills.push({ signal, gone: goneAtOS(child.pid), exitCode: child.exitCode, signalCode: child.signalCode }); return false; };
+    } });
+    const siblingEnded = new Promise((resolve) => { sibling.once('exit', () => {
+      premise = helper.exitCode === null && helper.signalCode === null && goneAtOS(helper.pid);
+      abort.abort();
+      resolve();
+    }); });
+    // Both end while this thread is held, and are collected in one batch when it is free.
+    blockFor(1500);
+    let bound;
+    const cores = await Promise.race([looking, new Promise((resolve) => { bound = setTimeout(() => resolve('no answer within 10 s'), 10_000); })]);
+    clearTimeout(bound);
+    await siblingEnded;
+    runs.push({ run, premise, cores, kills });
+    if (!premise) continue;
+    assert.deepEqual(kills, [], `run ${run}: nothing was signalled`);
+    assert.equal(cores, null, `run ${run}: aborted, what the helper said does not count`);
+    assert.deepEqual([helper.exitCode, helper.signalCode], [0, null], `run ${run}: it ended of itself`);
+    return;
+  }
+  assert.fail(`premise not met (retried 3 times): the helper was not collected unannounced in the sibling's batch: ${JSON.stringify(runs)}`);
+});
+
+test('an abort of a lookup whose helper was never made signals nothing', async () => {
+  const dir = createOwnedTempDir('solver-resources');
+  const abort = new AbortController();
+  const kills = [];
+  let helper = null;
+  const looking = performanceCores({ platform: 'darwin', program: path.join(dir, 'missing'), signal: abort.signal, spawned: (child) => {
+    helper = child;
+    child.kill = (signal) => { kills.push({ signal, pid: child.pid }); return false; };
+  } });
+  // At once, before Node has told the helper's failure.
+  abort.abort();
+  assert.equal(await looking, null);
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.equal(helper.pid, undefined);
+  assert.deepEqual(kills, []);
 });
 
 test('memory: 40% of the machine, at most 16 GiB', () => {
