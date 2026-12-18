@@ -61,8 +61,8 @@ concurrency:
 #   after   Windows study-a 25.8/30.5 study-b 31.5/32.8 learning-a 27.6/32.3 learning-b 28.3/30.8 loop 24.0/30.5
 #           loop-b 31.7/32.7 recovery 29.6/30.4 study-c 26.4/28.0 rest 28.0/30.1   Linux services 19.4/21.7 loops 22.1/27.2 mixed 24.1/25.0 rest 23.9/26.2
 # (median = mean of the two middle samples.) tap-file-timing names a few app-command-store tests app-recovery-exit; they are counted back
-# in the data (docs/ci-capacity-470-review/fixattr.mjs), and the model then matches the real Windows jobs of a run with main's layout
-# within 1.1 test minutes and 1.7 whole job minutes.
+# in the data, and the model then matches the real Windows jobs of a run with main's layout within 1.1 test minutes and 1.7 whole job
+# minutes (the analysis scripts and the per-file data are kept with the author of #470, not in the repository).
 # "after" includes table-display-contract (PR 463, about 8 min on Windows, 6.5 on Linux, in study-a) and two lab files
 # (PR 464, about 8 and 4.5 min each, one in loop-b and one in study-c) that are not in the tree yet: they are the
 # room this layout keeps. Cost: a run has 18 Windows + 8 Linux matrix jobs (before: 16 + 6), plus UI browser and Publisher
