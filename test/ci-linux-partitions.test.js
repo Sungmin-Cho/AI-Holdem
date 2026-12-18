@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GATE, PRE_RUN, NAMED, unnamedFiles, repoRootFrom } from './helpers/ci-shards.mjs';
+import { readWorkflow, checkLegMatrices, checkLegSteps, checkLinuxPartitionRun, checkAggregates } from './helpers/workflow-contract.mjs';
 import {
   LINUX_FILE_TIMEOUT_MS, LINUX_NAMED_PARTITION, LINUX_PARTITION_NAMES, linuxFiles, linuxPartition, linuxRunArgv, main, testInventory,
 } from './helpers/ci-linux-partitions.mjs';
@@ -52,6 +53,20 @@ function cliEnv() {
   return env;
 }
 
+// The stubs are `.js` files under a temporary root: modules because the root's package.json says so, not
+// because Node guesses from `import` (that guess needs Node 20.19+ or 22.7+; #408). Where Node can switch
+// the guess off, it is off.
+function writeEsmStubRoot(root) {
+  fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}\n');
+}
+function noDetectEnv() {
+  const env = cliEnv();
+  if (process.allowedNodeEnvironmentFlags.has('--no-experimental-detect-module')) {
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --no-experimental-detect-module`.trim();
+  }
+  return env;
+}
+
 // Records spawn calls and emits one scripted child outcome per call.
 function fakeSpawn(outcome = {}) {
   const calls = [];
@@ -70,13 +85,6 @@ function fakeSpawn(outcome = {}) {
 function quietStderr() {
   const chunks = [];
   return { chunks, write: (text) => chunks.push(text) };
-}
-
-function linuxJob() {
-  const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
-  const body = workflow.split('\n  test:\n')[1]?.split(/\n  [a-z-]+:\n/)[0];
-  assert.ok(body, 'Linux test job missing');
-  return body;
 }
 
 test('linux partitions cover the full recursive inventory exactly once with PRE_RUN outside them', () => {
@@ -320,11 +328,12 @@ test('the CLI exits with the status of the partition it ran', (t) => {
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const helpers = path.join(root, 'test', 'helpers');
     fs.mkdirSync(helpers, { recursive: true });
+    writeEsmStubRoot(root);
     fs.copyFileSync(HELPER, path.join(helpers, 'ci-linux-partitions.mjs'));
     fs.copyFileSync(path.join(path.dirname(HELPER), 'ci-shards.mjs'), path.join(helpers, 'ci-shards.mjs'));
     // An unnamed file runs in rest, alongside the two helper modules (which define no tests).
     fs.writeFileSync(path.join(root, 'test', 'cli-status.test.js'), body);
-    const run = spawnSync(process.execPath, [path.join(helpers, 'ci-linux-partitions.mjs'), 'run', 'rest'], { cwd: root, encoding: 'utf8', env: cliEnv() });
+    const run = spawnSync(process.execPath, [path.join(helpers, 'ci-linux-partitions.mjs'), 'run', 'rest'], { cwd: root, encoding: 'utf8', env: noDetectEnv() });
     if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
     else assert.equal(run.status, 1, `${label}: ${run.stdout}${run.stderr}`);
   }
@@ -339,24 +348,25 @@ test('the CLI rejects bad input and a foreign cwd without running any test', () 
 });
 
 test('linux workflow job has the three partitions, unchanged Node versions, and the 40 minute cap', () => {
-  const job = linuxJob();
-  assert.match(job, /^    timeout-minutes: 40$/m);
-  const partitions = [...job.match(/^\s+partition:\r?\n((?:[ \t]+- [a-z-]+\r?\n)+)/m)[1].matchAll(/- ([a-z-]+)/g)].map((m) => m[1]);
-  assert.deepEqual(partitions, LINUX_PARTITION_NAMES);
-  assert.doesNotMatch(job, /^\s+shard:/m);
-  const nodes = [...job.match(/^\s+node-version:\r?\n((?:[ \t]+- [0-9.x]+\r?\n)+)/m)[1].matchAll(/- ([0-9.x]+)/g)].map((m) => m[1]);
-  assert.deepEqual(nodes, ['20.x', '22.x']);
+  const wf = readWorkflow(ROOT);
+  checkLegMatrices(wf);
+  const job = wf.jobs.test;
+  assert.equal(job['timeout-minutes'], '40');
+  assert.deepEqual(job.strategy.matrix.partition, LINUX_PARTITION_NAMES);
+  assert.equal(Object.hasOwn(job.strategy.matrix, 'shard'), false);
+  assert.deepEqual(job.strategy.matrix['node-version'], ['20.x', '22.x']);
 });
 
 test('linux workflow runs the platform gate before the partition run', () => {
-  const job = linuxJob();
+  const wf = readWorkflow(ROOT);
   // Whole `run:` commands, so a suffix such as `|| true` cannot hide a failing partition.
-  const commands = job.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
+  checkLinuxPartitionRun(wf);
+  checkLegSteps(wf);
+  const commands = wf.jobs.test.steps.map((step) => step.run).filter(Boolean);
   const gate = commands.indexOf(`node --test --test-concurrency=1 test/${GATE}`);
   const run = commands.indexOf('node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}');
   assert.ok(gate >= 0 && run > gate, 'gate must precede partition run');
   assert.equal(commands.filter((command) => command.includes('ci-linux-partitions.mjs')).length, 1);
-  assert.equal(job.match(/ci-linux-partitions\.mjs run/g).length, 1);
 });
 
 test('main gives each Linux partition its own modules, and the partitions together run every module once', async () => {
@@ -376,33 +386,18 @@ test('main gives each Linux partition its own modules, and the partitions togeth
   assert.deepEqual([...ran, ...PRE_RUN].sort(), inventory);
 });
 
-test('Linux aggregate preserves both required check names and fails unless every partition succeeds', () => {
-  const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
-  const body = workflow.split('\n  linux-suite:\n')[1]?.split(/\n  [a-z-]+:\n/)[0];
-  assert.ok(body, 'Linux required-check aggregate missing');
-  assert.match(body, /^    name: Node \$\{\{ matrix.node-version \}\} \(ubuntu-latest\)$/m);
-  assert.match(body, /^    needs: test$/m);
-  assert.match(body, /^    if: always\(\)$/m);
+test('Linux aggregate preserves both required check names and passes only through the aggregate script', () => {
+  const wf = readWorkflow(ROOT);
+  checkLegMatrices(wf);
+  checkAggregates(wf);
+  const suite = wf.jobs['linux-suite'];
   // The node-version axis renders exactly the two required check names.
-  const versions = [...body.match(/^\s+node-version:\r?\n((?:[ \t]+- [0-9.x]+\r?\n)+)/m)[1].matchAll(/- ([0-9.x]+)/g)].map((m) => m[1]);
-  assert.deepEqual(versions, ['20.x', '22.x']);
-  const nameTemplate = body.match(/^    name: (.*?)\r?$/m)[1];
-  assert.deepEqual(versions.map((version) => nameTemplate.replaceAll('${{ matrix.node-version }}', version)),
+  assert.deepEqual(suite.strategy.matrix['node-version'], ['20.x', '22.x']);
+  assert.deepEqual(suite.strategy.matrix['node-version'].map((version) => suite.name.replaceAll('${{ matrix.node-version }}', version)),
     ['Node 20.x (ubuntu-latest)', 'Node 22.x (ubuntu-latest)']);
-  // The whole value, so a suffix cannot turn every result into one the command rejects or accepts.
-  const values = [...body.matchAll(/^\s+PARTITION_RESULT: (.*?)\r?$/gm)].map((match) => match[1]);
-  assert.deepEqual(values, ['${{ needs.test.result }}']);
-  assert.match(body, /run: test "\$PARTITION_RESULT" = "success"/);
-  // The command the workflow runs, not a copy of it.
-  const commands = body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
-  assert.equal(commands.length, 1);
-  // The aggregate itself runs on Ubuntu; Windows still checks its workflow
-  // contract above without requiring a POSIX shell in the Windows test shard.
-  if (process.platform === 'win32') return;
-  for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
-    const check = spawnSync('sh', ['-c', commands[0]], {
-      env: { ...process.env, PARTITION_RESULT: values[0].replaceAll('${{ needs.test.result }}', result) },
-    });
-    assert.equal(check.status === 0, result === 'success', `aggregate accepted ${result}`);
-  }
+  assert.equal(suite.needs, 'test');
+  assert.equal(suite.if, 'always()');
+  // The command the workflow runs, with the two inputs it judges by: the needs result and the token.
+  assert.equal(suite.steps.at(-1).run, 'node test/helpers/ci-aggregate.mjs test');
+  assert.deepEqual(suite.steps.at(-1).env, { NEEDS_RESULT: '${{ needs.test.result }}', GITHUB_TOKEN: '${{ github.token }}' });
 });
