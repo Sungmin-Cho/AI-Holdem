@@ -96,6 +96,8 @@ test('a condition is evaluated for the leg: matrix equality, always(), and nothi
   }
   assert.throws(() => substituteMatrix('Node ${{ matrix.1v }}', { '1v': 'foo' }), /expression other than/);
   assert.throws(() => expandMatrix({ matrix: { '1v': ['foo'] } }), /axis name/);
+  assert.throws(() => expandMatrix({ matrix: { a: ['x'], include: [{ '1v': 'x' }] } }), /property name/);
+  assert.throws(() => expandMatrix({ matrix: { a: ['x'], exclude: [{ '1v': 'x' }] } }), /property name/);
   for (const text of ["matrix.nope == 'x'", 'github.event_name == 1', "matrix.shard == 'rest' && true", 'failure()']) {
     assert.throws(() => evaluateCondition(text, combo), /workflow matrix/, text);
   }
@@ -167,6 +169,7 @@ const MUTATIONS = [
   ['a preparation step is given an if', 'freshRetry', [['        run: node test/helpers/windows-child-environment-probe.mjs\n', "        run: node test/helpers/windows-child-environment-probe.mjs\n        if: matrix.shard != 'study-a'\n"]]],
   ['windows-publisher gets a job-level if: false', 'aggregates', [['  windows-publisher:\n', '  windows-publisher:\n    if: false\n']]],
   ['ui-browser gets continue-on-error', 'aggregates', [['  ui-browser:\n', '  ui-browser:\n    continue-on-error: true\n']]],
+  ['the diagnostics preparation is a placeholder and the real one runs below the shard run under another name', 'freshRetry', [['      - name: Prepare Windows diagnostics directory\n        run: |\n          $dir = Join-Path $env:RUNNER_TEMP \'holdem-diag\'\n          New-Item -ItemType Directory -Force -Path $dir | Out-Null\n          echo "AI_HOLDEM_PLATFORM_DIAGNOSTICS=$dir" >> $env:GITHUB_ENV\n', "      - name: Prepare Windows diagnostics directory\n        run: echo 'holdem-diag GITHUB_ENV'\n"], [WIN_RUN, `${WIN_RUN}      - name: Prepare it for real\n        run: |\n          $dir = Join-Path $env:RUNNER_TEMP 'holdem-diag'\n`]]],
   ['a workflow-level env sets NODE_TEST_CONTEXT', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', "permissions:\n  contents: read\n\nenv:\n  NODE_TEST_CONTEXT: '1'\n\n# A Windows run"]]],
   ['workflow-level defaults set another shell', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', 'permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: bash\n\n# A Windows run']]],
   ['the aggregate checkout keeps the credential', 'aggregates', [['        with:\n          persist-credentials: false\n      - name: Require every Linux partition', '      - name: Require every Linux partition']]],
@@ -283,6 +286,13 @@ test('the fresh-retry check does not count a skipped, todo or only test', (t) =>
   assert.notEqual(own, source);
   fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), own);
   assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/, 't.skip() inside');
+  // Quoted option keys are options too.
+  for (const key of ['"skip": true', "'skip': true", '"todo": true', "'only': true"]) {
+    const quoted = source.replace(/(test\('fresh retry command forwards[^\n]*?)\{ timeout:/, `$1{ ${key}, timeout:`);
+    assert.notEqual(quoted, source);
+    fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), quoted);
+    assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/, key);
+  }
   const multiline = source.replace(/(test\('fresh retry command forwards[^\n]*?)\{ timeout:/, "$1{\n    skip: true,\n    timeout:");
   assert.notEqual(multiline, source);
   fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), multiline);

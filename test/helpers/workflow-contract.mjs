@@ -13,6 +13,12 @@ export const NODE_VERSIONS = ['20.x', '22.x'];
 export const CHECKOUT_USES = /^actions\/checkout@[0-9a-f]{40}$/;
 const GATE_RUN = `node --test --test-concurrency=1 test/${GATE}`;
 const RELAY_RUN = `node --test --test-concurrency=1 ${RELAY_GATE.map((name) => `test/${name}`).join(' ')}`;
+const DIAGNOSTICS_RUN = [
+  "$dir = Join-Path $env:RUNNER_TEMP 'holdem-diag'",
+  'New-Item -ItemType Directory -Force -Path $dir | Out-Null',
+  'echo "AI_HOLDEM_PLATFORM_DIAGNOSTICS=$dir" >> $env:GITHUB_ENV',
+  '',
+].join('\n');
 const FRESH_RETRY_RUN = 'node --test --test-name-pattern="fresh retry command forwards" test/app-command-store.test.js';
 const LINUX_RUN = 'node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}';
 const WINDOWS_RUN = 'npm run test:ci:windows -- ${{ matrix.shard }}';
@@ -203,7 +209,7 @@ export const checkFreshRetry = check('fresh-retry', (wf, testDir) => {
     assert.equal(found.length, 1, `"${name}" must be one step`);
     assert.deepEqual(keysOf(found[0]).filter((key) => key !== 'timeout-minutes'), ['name', 'run'], `"${name}": keys (no if, shell, env)`);
     if (command) assert.equal(found[0].run, command, `"${name}": command`);
-    else assert.match(found[0].run, /holdem-diag[\s\S]*GITHUB_ENV/, `"${name}": command`);
+    else assert.equal(found[0].run, DIAGNOSTICS_RUN, `"${name}": command`);
     assert.ok(steps.indexOf(found[0]) < at, `the fresh-retry step must come after "${name}"`);
   }
   // Titles and comments do not count. The block of the matching test (up to the next top-level test) must hold no
@@ -211,7 +217,7 @@ export const checkFreshRetry = check('fresh-retry', (wf, testDir) => {
   const source = fs.readFileSync(path.join(testDir, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   const starts = [...source.matchAll(/^(?:test|it)\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/gm)];
   const tests = starts.map((match, index) => ({ title: match[2], block: source.slice(match.index, starts[index + 1]?.index ?? source.length) }));
-  const picked = tests.filter(({ title, block }) => new RegExp(pattern).test(title) && !/(?:\b(?:skip|todo|only)\s*:|[{,]\s*(?:skip|todo|only)\s*[,}]|\.(?:skip|todo|only)\b)/.test(block));
+  const picked = tests.filter(({ title, block }) => new RegExp(pattern).test(title) && !/(?:["']?\b(?:skip|todo|only)\b["']?\s*:|[{,]\s*(?:skip|todo|only)\s*[,}]|\.(?:skip|todo|only)\b|\[\s*["'`](?:skip|todo|only)["'`]\s*\])/.test(block));
   assert.ok(picked.length >= 1, `--test-name-pattern="${pattern}" picks no test of ${file}`);
 });
 

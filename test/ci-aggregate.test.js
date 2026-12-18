@@ -187,6 +187,11 @@ test('only a complete 200 answer counts: 206 and others fail, and an advertised 
     await assert.rejects(fetchJobs(scriptedFetch([withHeaders(200, link)]).fetchFn, { sleep: noSleep().sleep }), /next page is advertised/, link);
   }
   assert.equal((await fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=1>; rel="prev"')]).fetchFn)).length, 6);
+  // Only a parameter named rel counts: quoted text of another parameter or of the URI does not.
+  for (const [link, expected] of [
+    ['<u>; title="rel="; rel="next"', true], ['<u>; title="rel=next"; rel="prev"', false], ['<u?rel=next>; rel="prev"', false],
+    ['<a>; rel="prev", <b>; title="x, y"; rel="next"', true], ['<u>; title="a\\"; rel=next"; rel="prev"', false], ['<u>; rel=next', true], ['<u>; rel="first prev"', false],
+  ]) assert.equal(advertisesNext(link), expected, link);
   assert.equal(advertisesNext('<u>; rel="first prev"'), false);
   assert.equal(advertisesNext(null), false);
   assert.equal((await fetchJobs(scriptedFetch([withHeaders(200)]).fetchFn)).length, 6);

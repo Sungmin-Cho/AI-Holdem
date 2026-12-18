@@ -26,6 +26,7 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 function scalarEntries(entry, where) {
   if (!isObject(entry)) throw new WorkflowMatrixError(`${where} must be a mapping of keys to values`);
   for (const [key, value] of Object.entries(entry)) {
+    if (!new RegExp(`^${NAME}$`).test(key)) throw new WorkflowMatrixError(`${where}: "${key}" is not a property name Actions accepts`);
     if (!isScalar(value)) throw new WorkflowMatrixError(`${where}: value of "${key}" must be a plain value without an expression or a typed (number, boolean, null) value`);
   }
   return Object.entries(entry);
