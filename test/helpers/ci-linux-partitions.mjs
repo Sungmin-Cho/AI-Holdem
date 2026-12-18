@@ -18,7 +18,7 @@ import { PRE_RUN, NAMED, repoRootFrom } from './ci-shards.mjs';
 // `loop` moved from loops to services (#397): with lobby-engine-fault in it (7.0 / 8.2 min) and the solver
 // kernel (#412) in recovery (4.5 / 5.1), loops took 30.7 / 34.7 min on Node 20 / 22 and services 13.2 / 12.2.
 // #470: the fourth partition, mixed, takes four Windows shards (study-b, learning-a, loop-b, recovery) and loops took loop and the ninth
-// shard study-c; Linux rest had reached 29.0 / 36.5 min and services 28.9 / 31.3 (median / max over eight samples).
+// shard study-c; Linux rest had reached 28.5 / 36.5 min and services 27.3 / 31.6 (median / max over eight samples).
 // The test.yml header has the layout's before and after minutes.
 export const LINUX_PARTITION_NAMES = ['services', 'loops', 'mixed', 'rest'];
 export const LINUX_NAMED_PARTITION = {

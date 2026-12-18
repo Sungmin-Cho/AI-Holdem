@@ -25,10 +25,10 @@ export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 
 // 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
 // Pin a heavy new file in the NAMED shard with the lowest max in that table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
 export const NAMED = {
-  // #470 emptied study-a of the two files that took it to 29.4 / 36 min once table-display-contract (#397, about 8 min) joined:
-  // participant-api (10.9 / 13.4 min on Windows) went to loop-b and study-service to learning-a. lobby-engine-fault came
-  // here from loop (12.0 / 14.9 min; #383).
-  'study-a': ['app-command-store.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lobby-engine-fault.test.js'],
+  // #470 emptied study-a of four files that took it to 29.4 / 36 min once table-display-contract (#397, about 8 min) joined:
+  // participant-api (10.9 / 13.4 min on Windows) went to loop-b, study-service to learning-a, policy-loop and timed-levels-loop
+  // (1.6 / 2.1 min each) to study-c. lobby-engine-fault came here from loop (12.0 / 14.9 min; #383).
+  'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js'],
   // policy-v3-gates and game-loop-identity-changed were hashed into rest (5.0 and 3.6 min on Windows, 3.3 and 1.0 on Linux): rest sat at 33-35 min (#470).
   'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
@@ -49,7 +49,7 @@ export const NAMED = {
   recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land: lab-solver-process (#445)
   // is meant to be pinned here. lab-service was hashed into study-b (2.5 min on Windows).
-  'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js'],
+  'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;

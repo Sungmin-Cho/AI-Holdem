@@ -52,13 +52,17 @@ concurrency:
 # test/helpers/game-loop-fixtures.mjs. If either file exceeds 36 min on Windows,
 # split it again by topic.
 # Track app-recovery-exit against its 22.1 min baseline separately (#211).
-# #470: nine Windows shards (study-c is the ninth) and four Linux partitions (mixed is the fourth).
+# #470: nine Windows shards (study-c is the ninth) and four Linux partitions (mixed is the fourth); the table at the top of this
+# header is the layout before #470.
 # Each file's minutes in four runs (main 84a32ed and f0c3e1f, PR 463 de32104, PR 468 9ff1519; Node 20 and 22
 # each, so eight samples) were summed per sample for the layout under test, median/max minutes:
-#   before  Windows study-a 21.6/28.1 study-b 27.0/28.6 learning-a 30.3/38.4 learning-b 29.8/30.8
-#           loop 30.9/36.0 loop-b 26.7/28.9 recovery 36.2/37.0 rest 34.6/36.8   Linux services 28.9/31.3 loops 16.9/19.6 rest 29.0/36.5
-#   after   Windows study-a 28.4/32.6 study-b 31.5/32.8 learning-a 27.7/32.3 learning-b 29.8/30.8 loop 24.2/30.5
-#           loop-b 31.8/32.7 recovery 31.2/31.9 study-c 23.7/24.6 rest 28.3/30.1   Linux services 22.0/23.7 loops 20.6/25.1 mixed 24.4/25.3 rest 24.7/26.2
+#   before  Windows study-a 22.8/30.3 study-b 27.0/28.6 learning-a 28.3/38.4 learning-b 28.3/30.8
+#           loop 29.0/36.0 loop-b 26.3/28.9 recovery 34.0/35.6 rest 34.4/36.8   Linux services 27.3/31.6 loops 16.3/19.4 rest 28.5/36.5
+#   after   Windows study-a 25.8/30.5 study-b 31.5/32.8 learning-a 27.6/32.3 learning-b 28.3/30.8 loop 24.0/30.5
+#           loop-b 31.7/32.7 recovery 29.6/30.4 study-c 26.4/28.0 rest 28.0/30.1   Linux services 19.4/21.7 loops 22.1/27.2 mixed 24.1/25.0 rest 23.9/26.2
+# (median = mean of the two middle samples.) tap-file-timing names a few app-command-store tests app-recovery-exit; they are counted back
+# in the data (docs/ci-capacity-470-review/fixattr.mjs), and the model then matches the real Windows jobs of a run with main's layout
+# within 1.1 test minutes and 1.7 whole job minutes.
 # "after" includes table-display-contract (PR 463, about 8 min on Windows, 6.5 on Linux, in study-a) and two lab files
 # (PR 464, about 8 and 4.5 min each, one in loop-b and one in study-c) that are not in the tree yet: they are the
 # room this layout keeps. Cost: a run has 18 Windows + 8 Linux matrix jobs (before: 16 + 6), plus UI browser and Publisher
