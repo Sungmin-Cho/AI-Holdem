@@ -25,12 +25,15 @@ export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 
 // 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
 // Pin a heavy new file in the NAMED shard with the lowest max in that table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
 export const NAMED = {
-  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'timed-levels-loop.test.js'],
-  // table-display-contract (#397): the whole table page on the recorded relay and a 1,000-seed policy sweep, 69 s
-  // on a local M-series core. Its hash sends it to rest, which took 34.2 min on Windows Node 22 at 559116f.
-  // study-b had the lowest Windows job max of the NAMED shards over the three runs before it (29.7 min; recovery
-  // 36.6), and its Linux partition, services, 31.4.
-  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'table-display-contract.test.js'],
+  // table-display-contract (#397): the whole table page on the recorded relay and two 1,000-seed sweeps (the lobby's
+  // policy and the loop's play). Its hash sends it to rest. Pinned first in study-b; with the second sweep it took
+  // 6.9 / 8.9 min there on Windows Node 20 / 22 (run 50232281251, tap-file-timing) and put study-b at 33.8 / 36.3.
+  // Over the five runs on this layout (main f978805, 84a32ed and f0c3e1f, and this PR's 2c6bb3f and de32104),
+  // study-a had the lowest Run tests max of the NAMED shards, 23.5 / 25.0 min (study-b without it 28.6 / 27.3,
+  // loop-b 30.1 / 28.6, the rest 30.0 or more). Its Linux partition is services, as study-b's: 38.6 / 31.9 min with
+  // this file in that run, of which this file 6.8 / 6.0.
+  'study-a': ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'timed-levels-loop.test.js', 'table-display-contract.test.js'],
+  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
