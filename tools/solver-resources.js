@@ -8,21 +8,28 @@ import { childSpawnOptions } from '../shared/child-spawn-options.js';
 const GIB = 1024 ** 3;
 
 /**
- * A promise of the performance cores of a Mac, null when it does not say (another system, an Intel Mac, or no answer
- * within `timeoutMs`). The thread is not held while `sysctl` answers: the study service's listener goes on (a shutdown
- * included). A helper that has not ended in time is killed with SIGKILL, which also ends one that is stopped.
- * `platform`, `program` and `args` are seams for tests.
+ * A promise of the performance cores of a Mac, null when it does not say (another system, an Intel Mac, no answer
+ * within `timeoutMs`, or `signal` aborted). The thread is not held while `sysctl` answers. A helper that has not ended
+ * in time, or whose lookup was aborted, is killed through its own handle with SIGKILL, which also ends one that is
+ * stopped. `platform`, `program`, `args` and `spawned` (given the helper's ChildProcess) are seams for tests.
  */
 export function performanceCores({ platform = process.platform, program = '/usr/sbin/sysctl', args = ['-n', 'hw.perflevel0.physicalcpu'],
-  timeoutMs = 1000 } = {}) {
-  if (platform !== 'darwin') return Promise.resolve(null);
+  timeoutMs = 1000, signal = undefined, spawned = null } = {}) {
+  if (platform !== 'darwin' || signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
+    // Aborted, it is killed here (execFile's own `signal` would send SIGTERM, which a stopped process does not act on);
+    // the answer comes as it exits.
+    let onAbort = null;
     try {
-      execFile(program, args, childSpawnOptions({ encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' }), (error, stdout) => {
+      const helper = execFile(program, args, childSpawnOptions({ encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' }), (error, stdout) => {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
         const count = Number(stdout);
         resolve(!error && Number.isSafeInteger(count) && count >= 1 ? count : null);
       });
+      if (signal) { onAbort = () => { helper.kill('SIGKILL'); }; signal.addEventListener('abort', onAbort, { once: true }); }
+      spawned?.(helper);
     } catch {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
       resolve(null);
     }
   });
@@ -36,7 +43,7 @@ export function solverThreads({ cores = null, logical = os.availableParallelism(
   return cores ?? Math.max(1, Math.floor(logical / 2) - 2);
 }
 /** A promise of how many threads solve on this machine: solverThreads with the performance cores the system names. */
-export const lookUpSolverThreads = async () => solverThreads({ cores: await performanceCores() });
+export const lookUpSolverThreads = async ({ signal } = {}) => solverThreads({ cores: await performanceCores({ signal }) });
 
 /** The memory one solve may take: 40% of the machine's, at most 16 GiB. */
 export const solverMemory = (total = os.totalmem()) => Math.min(Math.floor(total * 0.4), 16 * GIB);

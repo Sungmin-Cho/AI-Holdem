@@ -385,7 +385,13 @@ async function run(kind, { bursts, fail = null, fatal = null, hold: held = null,
       // while (every relay here ends its child before it ends, and says so), before the channels close.
       for (const until = performance.now() + EXIT_HEARD_MS; times.exits.length < times.exits.channels.length && performance.now() < until;) await sleep(5);
       for (const channel of times.exits.channels) channel.close();
-      if (source) { source.helper.kill(); await source.gone; }
+      // Through its handle, with SIGKILL (a stopped helper does not act on SIGTERM), and not waited for without end.
+      if (source) {
+        source.helper.kill('SIGKILL');
+        let bound;
+        await Promise.race([source.gone, new Promise((resolve) => { bound = setTimeout(resolve, 10_000); })]);
+        clearTimeout(bound);
+      }
     }
   }
   const read = (name) => { try { return plain(JSON.parse(fs.readFileSync(path.join(store, '.training', name), 'utf8')), ids, loose); } catch (error) { return error.code; } };

@@ -76,14 +76,17 @@ const goneFor = (solver) => solver.child.exit !== null && !alive(solver.child.pi
 const reported = (parent, ms = MORTAL_MS) => {
   let timer;
   let grace;
+  // Once settled, an end heard later starts no timer of its own (r3, sol: it held a run open 5 s).
+  let settled = false;
   return Promise.race([
     once(parent, 'message'),
     // Its end may be heard before what it wrote just before it (both are ready at once): a while for that, then a failure.
     once(parent, 'exit').then(([code, signal]) => new Promise((resolve, reject) => {
+      if (settled) return;
       grace = setTimeout(() => reject(new Error(`the parent fixture ended before it reported (${code} ${signal})`)), 5000);
     })),
     new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`the parent fixture did not report within ${ms} ms`)), ms); }),
-  ]).finally(() => { clearTimeout(timer); clearTimeout(grace); });
+  ]).finally(() => { settled = true; clearTimeout(timer); clearTimeout(grace); });
 };
 const waitFor = async (seen, ms = BOUND_MS) => { const start = performance.now(); while (!seen()) { assert.ok(performance.now() - start < ms, 'it comes'); await sleep(5); } };
 
@@ -97,10 +100,12 @@ function relayed({ mode = 'real', refuse = null, hold = null, stderr = false } =
   const name = `lab-relay-test-${process.pid}-${channels}`;
   const channel = new BroadcastChannel(name);
   const notes = [];
-  channel.onmessage = ({ data }) => { notes.push(data); };
+  // The child's standard error: only the last tail said is kept (the spawn module bounds it).
+  let errTail = null;
+  channel.onmessage = ({ data }) => { if (typeof data?.stderr === 'string') errTail = data; else notes.push(data); };
   channel.unref();
   const query = new URLSearchParams({ channel: name, mode, ...(refuse ? { refuse } : {}), ...(hold ? { hold: String(hold) } : {}), ...(stderr ? { stderr: '1' } : {}) });
-  return { spawnModule: `${relaySpawn}?${query}`, notes, tell: (what) => { channel.postMessage({ do: what }); }, close: () => { channel.close(); } };
+  return { spawnModule: `${relaySpawn}?${query}`, notes, stderr: () => errTail, tell: (what) => { channel.postMessage({ do: what }); }, close: () => { channel.close(); } };
 }
 /**
  * A child under this process, behind its relay, and what it says. `tell(what)` has the relay's side of the child do
@@ -118,6 +123,9 @@ async function solverHere(t, options = {}) {
   solver.on('message', (message) => { heard.push(message); heardAt.push(performance.now()); });
   solver.on('error', (error) => errors.push(error));
   const exited = new Promise((resolve) => { solver.once('exit', () => resolve(heard.length)); }); // what was heard by then
+  // Every end seen, not the first only (r3, astra: an end told twice).
+  let exits = 0;
+  solver.on('exit', () => { exits += 1; });
   t.after(async () => { await within(solver.terminate()); relay.close(); });
   // What was seen by the time a wait ran out: whether the child ended and how, the solve's end and the last messages
   // (with when they came), the solver's errors, and the last of the child's standard error when it was read.
@@ -126,14 +134,14 @@ async function solverHere(t, options = {}) {
     const brief = (message) => JSON.stringify(message, (key, value) => (key === 'status' || key === 'result' ? undefined : value)).slice(0, 120);
     const last = heard.slice(-3).map((message, at) => `${(heardAt[heardAt.length - Math.min(3, heard.length) + at] - begun).toFixed(0)} ms ${brief(message)}`);
     const ends = heard.filter((message) => message.event && message.event !== 'progress').map((message) => message.event);
-    const err = relay.notes.filter((note) => typeof note.stderr === 'string').map((note) => note.stderr).join('');
+    const err = relay.stderr();
     return [
       `waited ${(now - start).toFixed(0)} ms, ${(now - begun).toFixed(0)} ms since the solver was started`,
       `the child ${solver.child.exit ? `ended (code ${solver.child.exit.code}, signal ${solver.child.exit.signal})` : 'not seen to end'}${solver.child.pid ? `, ${alive(solver.child.pid) ? 'alive' : 'gone'}` : ''}`,
       `the solve's end: ${ends.length ? ends.join(', ') : 'none'}`,
       `${heard.length} messages, the last: ${last.length ? last.join('; ') : 'none'}`,
       `solver errors: ${errors.length ? errors.map((error) => `${error?.code ?? '?'} ${String(error?.message ?? error).slice(0, 120)}`).join('; ') : 'none'}`,
-      ...(stderr ? [`the child's standard error, its end: ${err ? JSON.stringify(err.split('\n').filter(Boolean).slice(-8).join('\n').slice(-1500)) : 'nothing'}`] : []),
+      ...(stderr ? [`the child's standard error${err ? ` (${err.bytes} bytes in all, ${err.complete ? 'read to its end' : 'not read to its end yet'}), its end: ${JSON.stringify(err.stderr.split('\n').filter(Boolean).slice(-8).join('\n').slice(-1500))}` : ': nothing'}`] : []),
     ].join('; ');
   };
   const until = async (seen, ms = BOUND_MS) => {
@@ -145,7 +153,7 @@ async function solverHere(t, options = {}) {
     return heard.find(seen);
   };
   const pid = await solver.childPid;
-  return { solver, pid, heard, errors, exited, until, tell: relay.tell, notes: relay.notes, ended: () => endedItself(solver.child.exit) };
+  return { solver, pid, heard, errors, exited, exits: () => exits, until, tell: relay.tell, notes: relay.notes, ended: () => endedItself(solver.child.exit) };
 }
 test('a child solves in its own process and answers as a worker does', async (t) => {
   const { solver, pid, until, errors, exited } = await solverHere(t, { file: undefined });
@@ -596,7 +604,8 @@ test('a solver thread that runs out of memory is a solve that failed like any ot
       serve();`) });
     solver.postMessage({ ...START, spec: normalizeSpec(presetSpec('turn', 'light')), target: 3 });
     // A wait that runs out says which case it was (r2, sol), beside what was seen meanwhile.
-    const labelled = (waiting) => waiting.catch((error) => { error.message = `${label}: ${error.message}`; throw error; });
+    // (A new assertion: the runner prints the stack, made with the first message.)
+    const labelled = (waiting) => waiting.catch((error) => assert.fail(`${label}: ${error.message}`));
     const failed = await labelled(until((message) => message.event && message.event !== 'progress'));
     assert.deepEqual([failed.event, failed.code, failed.status.iteration, failed.status.stopped], ['failed', 'SOLVER_INTERNAL', 3, 'failed'], label);
     assert.equal(heard.some((message) => message.thread === 'ERR_WORKER_OUT_OF_MEMORY'), label.startsWith('its heap'), label);
@@ -640,7 +649,7 @@ test('through the service a solve that fails is told of whole, and the next solv
 });
 
 test('a child asked to end while what it said is still on its way: its end comes once, after all that was told, and it is gone', async (t) => {
-  const { solver, pid, until, exited, heard, errors } = await solverHere(t, { file: childFile(`${FAILS} serve();`) });
+  const { solver, pid, until, exited, exits, heard, errors } = await solverHere(t, { file: childFile(`${FAILS} serve();`) });
   solver.postMessage({ ...START, workers: 1, active: 1 });
   await until((message) => message.id === 1);
   // This thread does not look for a while: the child fails meanwhile, and its 8 MiB and its failure are on their way.
@@ -650,7 +659,7 @@ test('a child asked to end while what it said is still on its way: its end comes
   const told = await exited;
   await sleep(50);
   assert.equal(heard.length, told, 'nothing after its end');
-  assert.deepEqual([alive(pid), errors], [false, []]);
+  assert.deepEqual([alive(pid), errors, exits()], [false, [], 1], 'gone, no error, one end');
 });
 
 // A child whose solver thread is at its fifth iteration when the child dies of an error nobody caught.
@@ -936,7 +945,8 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
     let heldUntil = null;
     const solver = kind === 'worker' ? new Worker(thread, { workerData: { die } }) : startLabSolver({ file: sender(die) });
     solver.on('error', (error) => { log.push('error'); codes.push(error.code ?? null); });
-    const exited = new Promise((resolve) => { solver.once('exit', () => { log.push('exit'); resolve(); }); });
+    // Every end goes in the order (an end told twice is a difference), the first settles the wait.
+    const exited = new Promise((resolve) => { solver.on('exit', () => { log.push('exit'); resolve(); }); });
     let server = null;
     solver.on('message', (message) => {
       if (message.n === 0) {

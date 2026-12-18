@@ -15,9 +15,6 @@ test('threads: the performance cores where the system names them, else half the 
   assert.ok(Number.isSafeInteger(here) && here >= 1 && here <= 1024);
 });
 
-/** Whether a process of that pid is there. */
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
-
 test('the performance cores are what the system says, and none on another system', async () => {
   const dir = createOwnedTempDir('solver-resources');
   let made = 0;
@@ -28,33 +25,65 @@ test('the performance cores are what the system says, and none on another system
   assert.equal(await performanceCores({ platform: 'linux', program: process.execPath, args: [says('5')] }), null);
 });
 
-// (No signal stops a process on Windows.)
-test('the performance cores are asked without holding the thread, and a helper that does not answer in time ends, a stopped one too', { skip: process.platform === 'win32' }, async () => {
+/**
+ * A lookup with a stand-in `sysctl` that stops itself (SIGSTOP, its own process), raced against a wall-clock bound.
+ * The helper is held through its own ChildProcess handle only: it is never signalled by number (r3, both seats).
+ */
+async function stoppedLookup(options) {
   const dir = createOwnedTempDir('solver-resources');
-  const pidFile = path.join(dir, 'pid');
   const stops = path.join(dir, 'stops.mjs');
-  fs.writeFileSync(stops, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.kill(process.pid, 'SIGSTOP'); process.stdout.write('5');`);
+  fs.writeFileSync(stops, `process.kill(process.pid, 'SIGSTOP'); process.stdout.write('5');`);
+  let helper = null;
   let turns = 0;
   const ticking = setInterval(() => { turns += 1; }, 20);
   const start = performance.now();
   try {
-    // Raced against a wall-clock bound: a lookup that never answers fails here, and the helper is ended below.
     let bound;
-    const cores = await Promise.race([performanceCores({ platform: 'darwin', program: process.execPath, args: [stops], timeoutMs: 500 }),
+    const cores = await Promise.race([performanceCores({ platform: 'darwin', program: process.execPath, args: [stops], spawned: (child) => { helper = child; }, ...options }),
       new Promise((resolve) => { bound = setTimeout(() => resolve('no answer within 10 s'), 10_000); })]);
     clearTimeout(bound);
     const took = performance.now() - start;
-    assert.equal(cores, null);
-    // Its time (500 ms) and the start and end of a Node process, far less than a shutdown waits for the listener (3 s).
-    assert.ok(took < 2500, `answered after ${took.toFixed(0)} ms`);
-    assert.ok(turns >= 5, `the thread went on meanwhile (${turns} turns of a 20 ms timer in ${took.toFixed(0)} ms)`);
-    assert.equal(alive(Number(fs.readFileSync(pidFile, 'utf8'))), false, 'the stopped helper is gone');
+    // An aborted lookup answers as it kills its helper: the end is then seen on the handle, a little later.
+    if (helper && helper.exitCode === null && helper.signalCode === null) {
+      let wait;
+      await Promise.race([new Promise((resolve) => { helper.once('exit', resolve); }), new Promise((resolve) => { wait = setTimeout(resolve, 2000); })]);
+      clearTimeout(wait);
+    }
+    return { cores, took, turns, ended: helper && { code: helper.exitCode, signal: helper.signalCode } };
   } finally {
     clearInterval(ticking);
-    // The helper this test started, if it is still there.
-    const pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, 'utf8')) : 0;
-    if (pid > 0 && alive(pid)) process.kill(pid, 'SIGKILL');
+    // Through its handle, if it has not ended: a handle whose process was reaped signals nothing.
+    if (helper && helper.exitCode === null && helper.signalCode === null) {
+      const exited = new Promise((resolve) => { helper.once('exit', resolve); });
+      helper.kill('SIGKILL');
+      let bound;
+      await Promise.race([exited, new Promise((resolve) => { bound = setTimeout(resolve, 5000); })]);
+      clearTimeout(bound);
+    }
   }
+}
+
+// (No signal stops a process on Windows.)
+test('the performance cores are asked without holding the thread, and a helper that does not answer in time ends, a stopped one too', { skip: process.platform === 'win32' }, async () => {
+  const { cores, took, turns, ended } = await stoppedLookup({ timeoutMs: 500 });
+  assert.equal(cores, null);
+  // Its time (500 ms) and the start and end of a Node process, far less than a shutdown waits for the listener (3 s).
+  assert.ok(took < 2500, `answered after ${took.toFixed(0)} ms`);
+  assert.ok(turns >= 5, `the thread went on meanwhile (${turns} turns of a 20 ms timer in ${took.toFixed(0)} ms)`);
+  assert.deepEqual(ended, { code: null, signal: 'SIGKILL' }, 'the stopped helper was killed, and had ended by the answer');
+});
+
+test('a lookup that is aborted answers at once, its helper killed, a stopped one too', { skip: process.platform === 'win32' }, async () => {
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 200);
+  const { cores, took, ended } = await stoppedLookup({ timeoutMs: 5000, signal: abort.signal });
+  assert.equal(cores, null);
+  assert.ok(took < 2500, `answered after ${took.toFixed(0)} ms, its own bound 5 s`);
+  assert.deepEqual(ended, { code: null, signal: 'SIGKILL' });
+  // Already aborted: no helper at all.
+  let made = 0;
+  assert.equal(await performanceCores({ platform: 'darwin', program: process.execPath, signal: abort.signal, spawned: () => { made += 1; } }), null);
+  assert.equal(made, 0);
 });
 
 test('memory: 40% of the machine, at most 16 GiB', () => {

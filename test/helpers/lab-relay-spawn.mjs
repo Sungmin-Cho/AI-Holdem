@@ -24,7 +24,8 @@
 // Told `throw` or `reject` (mode=real), something goes wrong in the relay's thread: an error nobody catches, a promise
 // nobody handles. Told `kill`, the child's handle signals it (SIGKILL), which the relay did not ask for: a death.
 //   refuse=<type>    a write of a message of that type is refused, as an allocation refused before a byte left
-//   stderr=1         a real child's standard error is a pipe, and what it writes is said on the channel ({ stderr })
+//   stderr=1         a real child's standard error is a pipe, and its last 4,096 characters are said on the channel
+//                    ({ stderr, bytes, complete }: at most every 100 ms, and once more when the pipe is read to its end)
 // Whatever the relay asks of spawn is said on the channel first ({ spawned }).
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -66,7 +67,20 @@ export function spawnChild(program, args, spawnOptions) {
   }
   // (What is said as spawned above is what the relay asked for: the standard error of `stderr` is the test's.)
   const child = spawn(program, args, stderr ? { ...spawnOptions, stdio: spawnOptions.stdio.map((io, at) => (at === 2 ? 'pipe' : io)) } : spawnOptions);
-  if (stderr) child.stderr.on('data', (data) => { say({ stderr: String(data) }); });
+  if (stderr) {
+    // A bounded tail (r3, both seats): a child that writes without end neither grows this thread nor floods the channel.
+    let tail = '';
+    let bytes = 0;
+    let due = null;
+    const tell = (complete) => { due = null; say({ stderr: tail, bytes, complete }); };
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (text) => {
+      bytes += Buffer.byteLength(text);
+      tail = (tail + text).slice(-4096);
+      if (!due) { due = setTimeout(() => tell(false), 100); due.unref(); }
+    });
+    child.stderr.on('end', () => { if (due) clearTimeout(due); tell(true); });
+  }
   if (mode === 'thread-ends') { say({ pid: child.pid }); process.exit(1); }
   child.prependOnceListener('exit', () => { say({ exitAt: performance.timeOrigin + performance.now() }); });
   if (mode === 'held') {
