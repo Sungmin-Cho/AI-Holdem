@@ -97,6 +97,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `server/drill-public/` | 학습실(`drill.html`/`drill.js`/`study-format.js`) — 모드 설명, 포지션 다이어그램·핸드 클래스 카드, 기준 빈도 막대. 공용 모듈은 `/public/` 경로로 받는다. |
 | `game/` | gitignore된 runtime store — `loop.lock.d/`와 `.session-store/current.json`; 선택된 `.session-store/sessions/<gameId>/` 아래에 `loop-state.json`, `state.json`, server/publish/coach 파일이 있다. |
 | `test/` | `node --test` 스위트 — 엔진 단위 테스트부터 사이드카 통합(`game-loop.test.js`), 어댑터 계약(`player-runtime.test.js`), step→publish 통합 계약(`turn-contract.test.js`)까지. |
+| `test/helpers/ci-aggregate.mjs`, `workflow-yaml.mjs`, `workflow-matrix.mjs`, `workflow-contract.mjs` | 필수 검사 `linux-suite`·`windows-suite`의 집계 단계(`needs` 결과와 이번 attempt의 jobs API를 함께 보고 matrix가 펼친 다리마다 성공을 요구, API를 못 읽으면 실패 — #407)와 워크플로를 줄·정규식이 아닌 구조로 읽는 YAML 부분집합 판독기·matrix 펼침·계약 점검(지원 밖 구문은 throw — #408). |
 
 ## 3. 아키텍처 불변식
 
