@@ -17,12 +17,14 @@ import { PRE_RUN, NAMED, repoRootFrom } from './ci-shards.mjs';
 // (#394: Node 20 at 30.1 min median, 35.7 max over 11 runs).
 // `loop` moved from loops to services (#397): with lobby-engine-fault in it (7.0 / 8.2 min) and the solver
 // kernel (#412) in recovery (4.5 / 5.1), loops took 30.7 / 34.7 min on Node 20 / 22 and services 13.2 / 12.2.
+// `learning-a` and `learning-b` moved from services to loops (#397): with table-display-contract pinned in study-a,
+// services would reach 39.9 / 32.8 min (max over five runs) and loops 22.7 / 19.6; moved, 34.2 / 28.5 and 28.4 / 23.9.
 export const LINUX_PARTITION_NAMES = ['services', 'loops', 'rest'];
 export const LINUX_NAMED_PARTITION = {
   'study-a': 'services',
   'study-b': 'services',
-  'learning-a': 'services',
-  'learning-b': 'services',
+  'learning-a': 'loops',
+  'learning-b': 'loops',
   loop: 'services',
   'loop-b': 'loops',
   recovery: 'loops',

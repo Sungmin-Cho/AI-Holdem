@@ -170,6 +170,9 @@ test('partition rejects unknown names and a named file missing from the inventor
 
 test('every NAMED shard has one named partition and each named partition gets a shard', () => {
   assert.deepEqual(Object.keys(LINUX_NAMED_PARTITION).sort(), Object.keys(NAMED).sort());
+  assert.deepEqual(LINUX_NAMED_PARTITION, {
+    'study-a': 'services', 'study-b': 'services', 'learning-a': 'loops', 'learning-b': 'loops', loop: 'services', 'loop-b': 'loops', recovery: 'loops',
+  });
   for (const [shard, partition] of Object.entries(LINUX_NAMED_PARTITION)) {
     assert.ok(['services', 'loops'].includes(partition), `${shard} -> ${partition}`);
   }
