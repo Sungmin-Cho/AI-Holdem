@@ -89,13 +89,14 @@ test('run argv includes concurrency 1 and the 45-minute file timeout', () => {
 
 
 test('#206 named partitions reserve headroom for Windows recovery', () => {
-  assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery']));
-  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'lobby-engine-fault.test.js']);
-  assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js', 'game-loop-body-deadline.test.js']);
-  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel.test.js', 'solver-kernel-workers.test.js']);
-  assert.deepEqual(NAMED['study-a'], ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'timed-levels-loop.test.js', 'lab-solver-differential.test.js', 'lab-solver-process.test.js']);
-  assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js']);
-  assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js']);
+  assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'study-c', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery']));
+  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js']);
+  assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'lab-solver-differential.test.js']);
+  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js']);
+  assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js']);
+  assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js']);
+  assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js']);
+  assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js']);
   assert.deepEqual(NAMED['learning-b'], ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js']);
 });
 
@@ -130,6 +131,11 @@ test('unnamed files are stably spread by weighted basename hash', () => {
   const after = partition([...files, 'brand-new.test.js', 'heavy-new.test.js']);
   for (const [name, shard] of Object.entries(before)) assert.ok(after[shard].includes(name), name);
   for (const name of ['brand-new.test.js', 'heavy-new.test.js']) assert.ok(Object.keys(SPREAD).some((shard) => after[shard].includes(name)));
+});
+
+test('the Windows shard list and the spread weights are the ones #470 measured', () => {
+  assert.deepEqual(SHARD_NAMES, ['study-a', 'study-b', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery', 'study-c', 'rest']);
+  assert.deepEqual(Object.entries(SPREAD), [['learning-a', 3], ['study-b', 2], ['learning-b', 2], ['rest', 3]]);
 });
 
 test('spread hash assignments stay fixed', () => {
@@ -295,7 +301,7 @@ test('the CLI exits with the status of the shard it ran', (t) => {
     const helper = path.join(root, 'test', 'helpers', 'ci-shards.mjs');
     fs.copyFileSync(HELPER, helper);
     // `loop` is a NAMED shard with no hash-spread files: each file it lists gets the case's body.
-    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'lobby-engine-fault.test.js']);
+    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js']);
     for (const file of NAMED.loop) fs.writeFileSync(path.join(root, 'test', file), body);
     const run = spawnSync(process.execPath, [helper, 'run', 'loop'], { cwd: root, encoding: 'utf8', env: noDetectEnv() });
     if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);

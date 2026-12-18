@@ -103,10 +103,10 @@ test('a condition is evaluated for the leg: matrix equality, always(), and nothi
   }
 });
 
-test('the real workflow expands to 6 Linux legs, 16 Windows legs and the three required checks', () => {
+test('the real workflow expands to 8 Linux legs, 18 Windows legs and the three required checks', () => {
   const wf = wfOf(TEXT);
-  assert.equal(jobLegs(wf, 'test').length, 6);
-  assert.equal(jobLegs(wf, 'windows').length, 16);
+  assert.equal(jobLegs(wf, 'test').length, 8);
+  assert.equal(jobLegs(wf, 'windows').length, 18);
   assert.deepEqual(jobLegs(wf, 'linux-suite').map((leg) => leg.name), ['Node 20.x (ubuntu-latest)', 'Node 22.x (ubuntu-latest)']);
   assert.deepEqual(jobLegs(wf, 'windows-suite').map((leg) => leg.name), ['Windows suite']);
   // The fresh-retry step runs on one leg of each Node version and the gate pair only on rest.
@@ -156,8 +156,8 @@ const AGG_WINDOWS = '      - name: Require every Windows shard\n        env:\n  
 const FRESH = "      - name: Verify fresh retry recovery before the long study shard\n        if: matrix.shard == 'study-a'\n        run: node --test --test-name-pattern=\"fresh retry command forwards\" test/app-command-store.test.js\n";
 const WIN_RUN = '      - name: Run tests\n        run: npm run test:ci:windows -- ${{ matrix.shard }}\n';
 const LINUX_RUN_STEP = '      - name: Run tests\n        run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}\n';
-const WIN_SHARDS_END = '          - recovery\n          - rest\n    steps:\n';
-const TEST_PARTITIONS = '        partition:\n          - services\n          - loops\n          - rest\n';
+const WIN_SHARDS_END = '          - recovery\n          - study-c\n          - rest\n    steps:\n';
+const TEST_PARTITIONS = '        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n';
 
 const MUTATIONS = [
   // review round 1: workflow-level settings that reach the aggregate command, the checkout's credential, ordering
@@ -179,11 +179,11 @@ const MUTATIONS = [
   // 2: matrix exclude/include and anything else that drops, adds or changes a leg
   ['linux-suite matrix gets an exclude of Node 20', 'matrix', [[LINUX_SUITE_STEPS, `        exclude:\n          - node-version: 20.x\n${LINUX_SUITE_STEPS}`]]],
   ['test matrix gets an exclude of loops on Node 20', 'matrix', [[TEST_PARTITIONS, `${TEST_PARTITIONS}        exclude:\n          - node-version: 20.x\n            partition: loops\n`]]],
-  ['windows matrix gets an exclude of rest on Node 22', 'matrix', [[WIN_SHARDS_END, '          - recovery\n          - rest\n        exclude:\n          - node-version: 22.x\n            shard: rest\n    steps:\n']]],
-  ['windows matrix gets an include of a new shard', 'matrix', [[WIN_SHARDS_END, '          - recovery\n          - rest\n        include:\n          - node-version: 22.x\n            shard: extra\n    steps:\n']]],
-  ['windows matrix gets an include that adds a key to every leg', 'matrix', [[WIN_SHARDS_END, "          - recovery\n          - rest\n        include:\n          - experimental: 'true'\n    steps:\n"]]],
+  ['windows matrix gets an exclude of rest on Node 22', 'matrix', [[WIN_SHARDS_END, '          - recovery\n          - study-c\n          - rest\n        exclude:\n          - node-version: 22.x\n            shard: rest\n    steps:\n']]],
+  ['windows matrix gets an include of a new shard', 'matrix', [[WIN_SHARDS_END, '          - recovery\n          - study-c\n          - rest\n        include:\n          - node-version: 22.x\n            shard: extra\n    steps:\n']]],
+  ['windows matrix gets an include that adds a key to every leg', 'matrix', [[WIN_SHARDS_END, "          - recovery\n          - study-c\n          - rest\n        include:\n          - experimental: canary\n    steps:\n"]]],
   ['test matrix loses Node 22', 'matrix', [['        node-version:\n          - 20.x\n          - 22.x\n        partition:\n', '        node-version:\n          - 20.x\n        partition:\n']]],
-  ['windows shard list loses a shard', 'matrix', [['          - recovery\n          - rest\n    steps:\n', '          - rest\n    steps:\n']]],
+  ['windows shard list loses a shard', 'matrix', [['          - recovery\n          - study-c\n          - rest\n    steps:\n', '          - study-c\n          - rest\n    steps:\n']]],
   ['windows legs get a job-level if', 'matrix', [['    timeout-minutes: 60\n    strategy:\n', "    timeout-minutes: 60\n    if: matrix.shard != 'rest'\n    strategy:\n"]]],
   ['test strategy gets max-parallel', 'matrix', [['      fail-fast: false\n      matrix:\n        os:\n', '      fail-fast: false\n      max-parallel: 1\n      matrix:\n        os:\n']]],
   ['test legs get a job-level env', 'matrix', [['    timeout-minutes: 40\n    strategy:\n', "    timeout-minutes: 40\n    env:\n      CI_SKIP: '1'\n    strategy:\n"]]],
