@@ -46,9 +46,30 @@ test('the reader parses mappings, sequences, `- key: value` items and keeps ever
   });
 });
 
-test('quoted scalars, expressions with colons and hashes, and CRLF line ends read as written', () => {
-  const doc = parseWorkflowYaml("a: 'it''s #1'\r\nb: \"x\\ty\\\\z\" # c\r\nc: ${{ format('{0}: {1}', a, b) }} # tail\r\nd: ~/.npm\r\ne: http://host:80/x\r\nf: ${{ x == '#' }}\r\n");
-  assert.deepEqual(doc, { a: "it's #1", b: 'x\ty\\z', c: "${{ format('{0}: {1}', a, b) }}", d: '~/.npm', e: 'http://host:80/x', f: "${{ x == '#' }}" });
+test('quoted scalars, expressions and CRLF line ends read as written', () => {
+  const doc = parseWorkflowYaml("a: 'it''s #1'\r\nb: \"x\\ty\\\\z\" # c\r\nc: ${{ format('{0}', a) }} # tail\r\nd: ~/.npm\r\ne: http://host:80/x\r\nf: ${{ x == '#' }}\r\n");
+  assert.deepEqual(doc, { a: "it's #1", b: 'x\ty\\z', c: "${{ format('{0}', a) }}", d: '~/.npm', e: 'http://host:80/x', f: "${{ x == '#' }}" });
+});
+
+test('YAML rules hold inside an expression too: a colon-space or a space-hash is not hidden by ${{ }}', () => {
+  assert.throws(() => parseWorkflowYaml("c: ${{ format('{0}: {1}', a, b) }}\n"), WorkflowYamlError);
+  // ` #` starts a comment even inside the braces, exactly as YAML reads it.
+  assert.deepEqual(parseWorkflowYaml("c: ${{ a }} # ${{ b }}\n"), { c: '${{ a }}' });
+  assert.deepEqual(parseWorkflowYaml('c: "${{ format(\'{0}: {1}\', a, b) }}"\n'), { c: "${{ format('{0}: {1}', a, b) }}" });
+});
+
+test('a bare CR, NEL, LS, PS or another control character is refused: a real YAML parser sees a line break there', () => {
+  for (const ch of ['\r', '\u0085', '\u2028', '\u2029', '\u000B', '\u000C', '\u0000', '\u001B', '\u007F']) {
+    assert.throws(() => parseWorkflowYaml(`a: x # note${ch}b: y\n`), WorkflowYamlError, JSON.stringify(ch));
+    assert.throws(() => parseWorkflowYaml(`a:\n  - x${ch}y\n`), WorkflowYamlError, JSON.stringify(ch));
+  }
+  assert.throws(() => parseWorkflowYaml('a: x # note\rif: false\n'), /line 1/);
+  assert.deepEqual(parseWorkflowYaml('a: x\r\nb: y\r\n'), { a: 'x', b: 'y' });
+});
+
+test('a whitespace-only line inside a literal block keeps the spaces beyond the block indentation', () => {
+  assert.deepEqual(parseWorkflowYaml('k: |\n  hello\n    \n  then\n'), { k: 'hello\n  \nthen\n' });
+  assert.deepEqual(parseWorkflowYaml('k: |\n  hello\n\n  then\n'), { k: 'hello\n\nthen\n' });
 });
 
 test('literal block scalars keep their text, relative indentation and clip or strip the final newline', () => {

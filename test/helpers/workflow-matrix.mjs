@@ -15,13 +15,15 @@ export function loadWorkflow(text) {
   return parseWorkflowYaml(text);
 }
 
-const isScalar = (value) => typeof value === 'string';
+// A matrix value is taken as the text it is. An expression in one (`${{ vars.X }}`) would be evaluated by
+// Actions to something else, so it is refused rather than compared as text.
+const isScalar = (value) => typeof value === 'string' && !value.includes('${{');
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function scalarEntries(entry, where) {
   if (!isObject(entry)) throw new WorkflowMatrixError(`${where} must be a mapping of keys to values`);
   for (const [key, value] of Object.entries(entry)) {
-    if (!isScalar(value)) throw new WorkflowMatrixError(`${where}: value of "${key}" must be a plain value`);
+    if (!isScalar(value)) throw new WorkflowMatrixError(`${where}: value of "${key}" must be a plain value without an expression`);
   }
   return Object.entries(entry);
 }
@@ -39,7 +41,7 @@ export function expandMatrix(strategy) {
   const keys = Object.keys(axes);
   for (const key of keys) {
     if (!Array.isArray(axes[key]) || !axes[key].length || !axes[key].every(isScalar)) {
-      throw new WorkflowMatrixError(`axis "${key}" must be a non-empty list of plain values (an expression-valued axis is not supported)`);
+      throw new WorkflowMatrixError(`axis "${key}" must be a non-empty list of plain values without an expression (an expression-valued axis is not supported)`);
     }
   }
   if (!Array.isArray(include) || !Array.isArray(exclude)) throw new WorkflowMatrixError('include and exclude must be lists');
@@ -68,7 +70,7 @@ const MATRIX_REFERENCE = /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g;
 
 // Replaces `${{ matrix.<key> }}`; any other expression, or a key the combination does not define, throws.
 export function substituteMatrix(template, combo, where = 'template') {
-  if (!isScalar(template)) throw new WorkflowMatrixError(`${where} must be a string`);
+  if (typeof template !== 'string') throw new WorkflowMatrixError(`${where} must be a string`);
   const out = template.replace(MATRIX_REFERENCE, (_, key) => {
     if (!Object.hasOwn(combo, key)) throw new WorkflowMatrixError(`${where} uses matrix.${key}, which the matrix does not define`);
     return combo[key];
@@ -102,13 +104,15 @@ export function jobLegs(workflow, jobId) {
 // `matrix.<key> ==|!= '<value>'`, optionally inside `${{ }}`. Anything else throws.
 export function evaluateCondition(condition, combo) {
   if (condition === undefined) return true;
-  const text = String(condition).trim().replace(/^\$\{\{\s*(.*?)\s*\}\}$/, '$1');
+  if (typeof condition !== 'string') throw new WorkflowMatrixError(`unsupported condition (not a string): ${JSON.stringify(condition)}`);
+  const text = condition.trim().replace(/^\$\{\{\s*(.*?)\s*\}\}$/, '$1');
   if (text === 'always()' || text === 'success()' || text === 'true') return true;
   if (text === 'false') return false;
   const match = /^matrix\.([A-Za-z0-9_-]+)\s*(==|!=)\s*'([^']*)'$/.exec(text);
   if (match) {
     if (!Object.hasOwn(combo, match[1])) throw new WorkflowMatrixError(`condition uses matrix.${match[1]}, which the matrix does not define: ${condition}`);
-    return (combo[match[1]] === match[3]) === (match[2] === '==');
+    // Actions compares strings without regard to case.
+    return (combo[match[1]].toLowerCase() === match[3].toLowerCase()) === (match[2] === '==');
   }
   throw new WorkflowMatrixError(`unsupported condition: ${condition}`);
 }

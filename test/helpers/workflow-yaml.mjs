@@ -19,9 +19,6 @@ export class WorkflowYamlError extends Error {
   }
 }
 
-// `${{ ... }}` spans, which may hold `: ` and ` #` that are not YAML syntax.
-const EXPRESSION = /\$\{\{.*?\}\}/g;
-const maskExpressions = (text) => text.replace(EXPRESSION, (span) => '\u0000'.repeat(span.length));
 const KEY = /^([A-Za-z0-9_][A-Za-z0-9_./ -]*?)[ ]*:(?=[ ]|$)/;
 const SPECIAL_START = /^[&*!>%@`[\]{},]/;
 
@@ -71,17 +68,24 @@ function parseScalar(text, line) {
     throw new WorkflowYamlError(`unsupported YAML at the start of a value (anchor, alias, tag, flow collection, folded scalar or reserved indicator): ${text}`, line);
   }
   if (/^[?-](?: |$)/.test(text)) throw new WorkflowYamlError(`unsupported complex key or nested sequence marker: ${text}`, line);
-  const masked = maskExpressions(text);
-  const comment = masked.search(/(?:^|\s)#/);
-  const plainMasked = (comment >= 0 ? masked.slice(0, comment) : masked).trimEnd();
-  const plain = text.slice(0, plainMasked.length);
-  if (/:(?: |$)/.test(plainMasked)) throw new WorkflowYamlError(`a plain scalar cannot contain ': ' (quote it): ${plain}`, line);
+  // YAML's own rules, also inside `${{ ... }}`: ` #` starts a comment and `: ` cannot be in a plain scalar.
+  const comment = text.search(/(?:^|\s)#/);
+  const plain = (comment >= 0 ? text.slice(0, comment) : text).trimEnd();
+  if (/:(?: |$)/.test(plain)) throw new WorkflowYamlError(`a plain scalar cannot contain ': ' (quote it): ${plain}`, line);
   return plain;
 }
 
 class Reader {
   constructor(text) {
     if (text.charCodeAt(0) === 0xFEFF) throw new WorkflowYamlError('byte order mark is not supported', 1);
+    // YAML takes a bare CR, NEL, LS and PS as line breaks too, so a reader that splits on LF and CRLF only
+    // would see one line where a real parser sees two (`name: x # note<CR>if: false`). Refuse them, and
+    // any other control character, instead of guessing.
+    const odd = /\r(?!\n)|[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u2028\u2029]/.exec(text);
+    if (odd) {
+      const line = text.slice(0, odd.index).split('\n').length;
+      throw new WorkflowYamlError(`unsupported control or line-break character U+${odd[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`, line);
+    }
     this.lines = text.split(/\r\n|\n/);
     this.i = 0;
     this.lines.forEach((raw, index) => {
@@ -169,7 +173,12 @@ class Reader {
     let blockIndent = null;
     while (this.i < this.lines.length) {
       const raw = this.lines[this.i];
-      if (raw.trim() === '') { collected.push(''); this.i += 1; continue; }
+      if (raw.trim() === '') {
+        // A blank line inside the block keeps the spaces beyond the block's indentation.
+        collected.push(blockIndent !== null && raw.length > blockIndent ? raw.slice(blockIndent) : '');
+        this.i += 1;
+        continue;
+      }
       const indent = raw.length - raw.trimStart().length;
       if (blockIndent === null) {
         if (indent <= parentIndent) break;

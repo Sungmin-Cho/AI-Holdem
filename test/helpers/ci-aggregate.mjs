@@ -6,7 +6,7 @@ import { loadWorkflow, jobLegs } from './workflow-matrix.mjs';
 
 // #407: the required checks `linux-suite` and `windows-suite` must not pass when a matrix leg never ran.
 // A leg that was cancelled before it got a runner has no steps, and `needs.<job>.result` has been seen to
-// report `success` for such a run (stats-forge/github-stats-forge run 40772040230). So the aggregate
+// report `success` for such a run (reported in issue 407). So the aggregate
 // passes only when BOTH hold:
 //   1. `needs.<job>.result` is `success` (NEEDS_RESULT), and
 //   2. the jobs API of the aggregate's own attempt has, for every leg the workflow's matrix expands to
@@ -59,8 +59,8 @@ async function fetchPage({ url, token, fetchFn, sleep, now, deadline, requestBud
         throw new AggregateError(`jobs API answered HTTP ${status} (a token without actions: read, or a run that is not visible to it, ends here)`);
       } else {
         const body = await budget.settle(response.json());
-        if (body === null || typeof body !== 'object' || !Array.isArray(body.jobs) || !Number.isInteger(body.total_count)) {
-          throw new AggregateError('jobs API answered a body without jobs and total_count');
+        if (body === null || typeof body !== 'object' || !Array.isArray(body.jobs) || !Number.isSafeInteger(body.total_count) || body.total_count < 0) {
+          throw new AggregateError('jobs API answered a body without a jobs list and a non-negative integer total_count');
         }
         return body;
       }
@@ -83,12 +83,27 @@ export async function fetchAttemptJobs({
   const deadline = now() + totalBudgetMs;
   const base = `${apiUrl.replace(/\/+$/, '')}/repos/${repository}/actions/runs/${runId}/attempts/${runAttempt}/jobs`;
   const jobs = [];
+  const ids = new Set();
+  let total = null;
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const body = await fetchPage({
       url: `${base}?per_page=${PER_PAGE}&page=${page}`, token, fetchFn, sleep, now, deadline, requestBudgetMs, totalBudgetMs,
     });
-    jobs.push(...body.jobs);
-    if (jobs.length >= body.total_count) return jobs;
+    if (total !== null && body.total_count !== total) throw new AggregateError(`jobs API: total_count changed between pages (${total}, then ${body.total_count})`);
+    total = body.total_count;
+    for (const job of body.jobs) {
+      // A row is checked before anything is made of it: its id and run_attempt are what the verdict and the log print.
+      if (job === null || typeof job !== 'object' || !Number.isSafeInteger(job.id) || job.id <= 0 || typeof job.name !== 'string'
+        || !Number.isSafeInteger(job.run_attempt) || job.run_attempt <= 0 || typeof job.status !== 'string'
+        || !(job.conclusion === null || typeof job.conclusion === 'string')) {
+        throw new AggregateError('jobs API: a job row has no valid id, name, run_attempt, status and conclusion');
+      }
+      if (ids.has(job.id)) throw new AggregateError(`jobs API: job id ${job.id} listed twice`);
+      ids.add(job.id);
+      jobs.push(job);
+    }
+    if (jobs.length === total) return jobs;
+    if (jobs.length > total) throw new AggregateError(`jobs API: ${jobs.length} jobs listed for a total_count of ${total}`);
     if (!body.jobs.length) break;
   }
   throw new AggregateError('jobs API: fewer jobs were listed than its total_count');
@@ -105,7 +120,7 @@ export function judgeLegs(expectedNames, jobs, runAttempt) {
     Object.assign(verdict, { id: job.id ?? null, runAttempt: job.run_attempt ?? null, status: job.status ?? null, conclusion: job.conclusion ?? null });
     if (job.status !== 'completed') verdict.reason = `status is ${job.status}, not completed`;
     else if (job.conclusion !== 'success') verdict.reason = `conclusion is ${job.conclusion}, not success`;
-    else if (Number(job.run_attempt) !== Number(runAttempt)) verdict.reason = `run_attempt is ${job.run_attempt}, not ${runAttempt}`;
+    else if (job.run_attempt !== Number(runAttempt)) verdict.reason = `run_attempt is ${job.run_attempt}, not ${runAttempt}`;
     else verdict.ok = true;
     return verdict;
   });
@@ -148,13 +163,17 @@ export async function main(argv = process.argv.slice(2), {
   const [jobId] = rest;
   // A message never carries the token, whatever produced it.
   const clean = (text) => (env.GITHUB_TOKEN ? String(text).split(env.GITHUB_TOKEN).join('***') : String(text));
+  const out = { write: (text) => stdout.write(clean(text)) };
+  const err = { write: (text) => stderr.write(clean(text)) };
   const fail = (message) => {
-    stderr.write(`${clean(message)}\n`);
+    err.write(`${message}\n`);
     return 1;
   };
   for (const name of ['GITHUB_TOKEN', 'GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT']) {
     if (!env[name]) return fail(`${name} is not set`);
   }
+  if (!/^[1-9][0-9]*$/.test(env.GITHUB_RUN_ATTEMPT)) return fail('GITHUB_RUN_ATTEMPT is not a positive integer');
+  if (!/^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID)) return fail('GITHUB_RUN_ID is not a positive integer');
   let names;
   try {
     names = expectedLegNames(readFile(path.resolve(root, workflow)), jobId);
@@ -162,7 +181,7 @@ export async function main(argv = process.argv.slice(2), {
     return fail(`cannot work out the legs of job "${jobId}" from ${workflow}: ${error.message}`);
   }
   if (!names.length) return fail(`job "${jobId}" expands to no legs`);
-  stdout.write(`${names.length} legs expected of job "${jobId}", attempt ${env.GITHUB_RUN_ATTEMPT}; needs result: ${env.NEEDS_RESULT || '(not set)'}\n`);
+  out.write(`${names.length} legs expected of job "${jobId}", attempt ${env.GITHUB_RUN_ATTEMPT}; needs result: ${env.NEEDS_RESULT || '(not set)'}\n`);
   let jobs;
   try {
     jobs = await fetchAttemptJobs({
@@ -179,17 +198,19 @@ export async function main(argv = process.argv.slice(2), {
     return fail(`cannot read the jobs of the run: ${error.message}`);
   }
   const verdicts = judgeLegs(names, jobs, env.GITHUB_RUN_ATTEMPT);
-  for (const verdict of verdicts) stdout.write(`${verdictLine(verdict)}\n`);
+  for (const verdict of verdicts) out.write(`${verdictLine(verdict)}\n`);
   const bad = verdicts.filter((verdict) => !verdict.ok);
   const needsOk = env.NEEDS_RESULT === 'success';
-  if (!needsOk) stderr.write(`FAIL needs result of job "${jobId}" is ${env.NEEDS_RESULT ? `"${env.NEEDS_RESULT}"` : 'not set'}, not "success"\n`);
-  if (bad.length) stderr.write(`FAIL ${bad.length} of ${verdicts.length} legs did not succeed: ${bad.map((verdict) => verdict.name).join('; ')}\n`);
+  if (!needsOk) err.write(`FAIL needs result of job "${jobId}" is ${env.NEEDS_RESULT ? `"${env.NEEDS_RESULT}"` : 'not set'}, not "success"\n`);
+  if (bad.length) err.write(`FAIL ${bad.length} of ${verdicts.length} legs did not succeed: ${bad.map((verdict) => verdict.name).join('; ')}\n`);
   if (needsOk && !bad.length) {
-    stdout.write(`all ${verdicts.length} legs succeeded in attempt ${env.GITHUB_RUN_ATTEMPT}\n`);
+    out.write(`all ${verdicts.length} legs succeeded in attempt ${env.GITHUB_RUN_ATTEMPT}\n`);
     return 0;
   }
   return 1;
 }
 
+// Run as a command, always: a variable inherited from the workflow must never turn the check into a no-op.
+// Only a bare `node --test` sweep that picks this file up as a test (no arguments, under the test runner) skips it.
 const direct = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (direct && !process.env.NODE_TEST_CONTEXT) process.exit(await main());
+if (direct && !(process.env.NODE_TEST_CONTEXT && process.argv.length <= 2)) process.exit(await main());

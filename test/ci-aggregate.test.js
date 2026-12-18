@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   expectedLegNames, fetchAttemptJobs, judgeLegs, main, verdictLine, MAX_ATTEMPTS, PER_PAGE,
@@ -19,8 +19,9 @@ const LINUX = expectedLegNames(WORKFLOW_TEXT, 'test');
 const WINDOWS = expectedLegNames(WORKFLOW_TEXT, 'windows');
 
 // A job as the attempt's jobs API lists it.
+let nextId = 1000;
 const job = (name, over = {}) => ({
-  id: 1000 + [...name].reduce((sum, ch) => sum + ch.charCodeAt(0), 0), name, run_attempt: 1, status: 'completed', conclusion: 'success', ...over,
+  id: (nextId += 1), name, run_attempt: 1, status: 'completed', conclusion: 'success', ...over,
 });
 const greenJobs = (names, over = {}) => names.map((name) => job(name, over));
 // Aggregate jobs and other jobs of the run sit in the same list.
@@ -85,7 +86,10 @@ test('a job that did not run in this attempt fails, and a re-run copy that carri
   const stale = judgeLegs(LINUX, greenJobs(LINUX, { run_attempt: 1 }), 2);
   assert.equal(stale.some((verdict) => verdict.ok), false);
   assert.match(stale[0].reason, /run_attempt is 1, not 2/);
-  assert.equal(judgeLegs(LINUX, greenJobs(LINUX, { run_attempt: '3' }), 3).every((verdict) => verdict.ok), true);
+  // A run_attempt that is not the integer itself (a string, a boolean) is never the attempt.
+  for (const odd of ['3', true, 3.5, null]) {
+    assert.equal(judgeLegs(LINUX, greenJobs(LINUX, { run_attempt: odd }), 3).some((verdict) => verdict.ok), false, String(odd));
+  }
 });
 
 test('windows legs are judged the same way', () => {
@@ -149,6 +153,28 @@ test('fewer jobs than total_count, or an empty page before it, is a failure', as
   await assert.rejects(fetchJobs(scriptedFetch([page([job('a')], 5), page([], 5)]).fetchFn), /fewer jobs were listed/);
 });
 
+test('a body that contradicts itself fails: bad counts, changing counts, odd rows, repeated ids', async () => {
+  const six = LINUX.map((name) => job(name));
+  const fails = (steps, pattern, label) => assert.rejects(fetchJobs(scriptedFetch(steps).fetchFn, { sleep: noSleep().sleep }), pattern, label);
+  await fails([page(six, -1)], /body without a jobs list/, 'negative total');
+  await fails([page(six, 1.5)], /body without a jobs list/, 'fractional total');
+  await fails([page(six, 2 ** 60)], /body without a jobs list/, 'unsafe total');
+  await fails([page(six, 0)], /6 jobs listed for a total_count of 0/, 'zero total');
+  await fails([page(six, 3)], /6 jobs listed for a total_count of 3/, 'more rows than total');
+  await fails([page(six, 8), page([], 7), page([job('x')], 7)], /total_count changed between pages/, 'total changes');
+  await fails([page(six, 7), page([], 7)], /fewer jobs were listed/, 'empty page before the total');
+  await fails([page([...six, six[0]], 7)], /listed twice/, 'repeated id');
+  for (const [label, row] of [
+    ['run_attempt true', job('a', { run_attempt: true })], ['run_attempt string', job('a', { run_attempt: '1' })], ['run_attempt zero', job('a', { run_attempt: 0 })],
+    ['no id', { ...job('a'), id: undefined }], ['string id', job('a', { id: '7' })], ['token as id', job('a', { id: TOKEN })], ['negative id', job('a', { id: -3 })],
+    ['no name', { ...job('a'), name: undefined }], ['no status', { ...job('a'), status: undefined }], ['numeric conclusion', job('a', { conclusion: 1 })], ['null row', null],
+  ]) {
+    await fails([page([row])], /no valid id, name, run_attempt, status and conclusion/, label);
+  }
+  // total_count and rows that agree pass, with a null conclusion for an unfinished job.
+  assert.equal((await fetchJobs(scriptedFetch([page([job('a', { status: 'in_progress', conclusion: null })])]).fetchFn)).length, 1);
+});
+
 test('a transient failure is retried a bounded number of times; the sleeps are the retry delays', async () => {
   for (const [label, first] of [
     ['502', response(502, {})],
@@ -201,7 +227,7 @@ test('an answer that is not 2xx or 5xx or 429 fails at once, and a malformed bod
     assert.equal(calls.length, 1, String(status));
   }
   for (const body of [null, {}, { jobs: [] }, { total_count: 1 }, { total_count: 'x', jobs: [] }, { total_count: 0, jobs: {} }]) {
-    await assert.rejects(fetchJobs(scriptedFetch([response(200, body)]).fetchFn, { sleep: noSleep().sleep }), /without jobs and total_count/);
+    await assert.rejects(fetchJobs(scriptedFetch([response(200, body)]).fetchFn, { sleep: noSleep().sleep }), /body without a jobs list/);
   }
 });
 
@@ -362,9 +388,40 @@ test('the command line exits 0 for six green legs and 1 when one was cancelled, 
   assert.ok(!cancelled.out.includes(TOKEN) && !cancelled.err.includes(TOKEN));
 });
 
-test('the command line fails when the server answers 404 or drops the connection', async (t) => {
+test('the command line fails when the server answers 404', async (t) => {
   const notFound = await runCli(t, (req, res) => { res.writeHead(404); res.end('{}'); });
   assert.equal(notFound.code, 1);
   assert.match(notFound.err, /HTTP 404/);
   assert.equal(notFound.requests.length, 1);
+});
+
+test('an inherited NODE_TEST_CONTEXT does not turn the command into a no-op: it still runs and fails without its inputs', async (t) => {
+  const run = await runCli(t, sendJobs(greenJobs(LINUX)), { NODE_TEST_CONTEXT: 'child-v8', NEEDS_RESULT: 'failure', GITHUB_TOKEN: '' });
+  assert.equal(run.code, 1);
+  assert.match(run.err, /GITHUB_TOKEN is not set/);
+  const failing = await runCli(t, sendJobs(greenJobs(LINUX)), { NODE_TEST_CONTEXT: 'child-v8', NEEDS_RESULT: 'failure' });
+  assert.equal(failing.code, 1);
+  assert.match(failing.err, /needs result of job "test" is "failure"/);
+  const green = await runCli(t, sendJobs(greenJobs(LINUX)), { NODE_TEST_CONTEXT: 'child-v8' });
+  assert.equal(green.code, 0, green.err);
+});
+
+test('a bare test sweep that picks the helper up as a test file (no arguments) does not run it', () => {
+  const child = spawnSync(process.execPath, [HELPER], { cwd: ROOT, env: { ...process.env, NODE_TEST_CONTEXT: 'child-v8' }, encoding: 'utf8' });
+  assert.equal(child.status, 0);
+  assert.equal(`${child.stdout}${child.stderr}`, '');
+});
+
+test('the run id and attempt must be positive integers, and every output path hides the token', async () => {
+  for (const [name, value] of [['GITHUB_RUN_ATTEMPT', '1.5'], ['GITHUB_RUN_ATTEMPT', '0'], ['GITHUB_RUN_ID', 'abc'], ['GITHUB_RUN_ID', '9/../x']]) {
+    const run = await runMain({ env: { [name]: value } });
+    assert.equal(run.code, 1, `${name}=${value}`);
+  }
+  // A string the API sends back that happens to hold the token is hidden in the log and the messages.
+  const jobs = greenJobs(LINUX);
+  jobs[0] = { ...jobs[0], status: `x${TOKEN}y`, conclusion: null };
+  const run = await runMain({ fetchFn: scriptedFetch([page(jobs)]).fetchFn });
+  assert.equal(run.code, 1);
+  assert.ok(!run.out.includes(TOKEN) && !run.err.includes(TOKEN), 'token leaked');
+  assert.match(run.out, /status is x\*\*\*y/);
 });

@@ -85,7 +85,7 @@ export const checkLegMatrices = check('matrix', (wf) => {
   assert.deepEqual(jobOf(wf, 'test').strategy.matrix['node-version'], NODE_VERSIONS);
   assert.deepEqual(jobOf(wf, 'test').strategy.matrix.partition, LINUX_PARTITION_NAMES);
   assert.deepEqual(jobOf(wf, 'windows').strategy.matrix['node-version'], NODE_VERSIONS);
-  assert.deepEqual([...jobOf(wf, 'windows').strategy.matrix.shard].sort(), [...SHARD_NAMES].sort());
+  assert.deepEqual(jobOf(wf, 'windows').strategy.matrix.shard, SHARD_NAMES, 'windows: the shard list, in order');
   assert.equal(new Set(jobOf(wf, 'windows').strategy.matrix.shard).size, SHARD_NAMES.length, 'windows: a shard listed twice');
   assert.deepEqual(jobOf(wf, 'linux-suite').strategy.matrix['node-version'], NODE_VERSIONS);
   assert.equal(jobOf(wf, 'test')['runs-on'], '${{ matrix.os }}');
@@ -185,7 +185,12 @@ export const checkFreshRetry = check('fresh-retry', (wf, testDir) => {
   assert.equal(step.run, FRESH_RETRY_RUN);
   const [, pattern, file] = /--test-name-pattern="([^"]+)" test\/([\w.-]+\.test\.js)$/.exec(step.run);
   assert.ok(partition(fs.readdirSync(testDir).filter((name) => name.endsWith('.test.js')))['study-a'].includes(file), `${file} is not in study-a`);
-  const source = fs.readFileSync(path.join(testDir, file), 'utf8');
+  // A failure or a timeout of the long shard must not stop the pre-step from running: it comes first.
+  const steps = stepsOf(jobOf(wf, 'windows'));
+  const runAt = steps.findIndex((other) => other.run?.includes('test:ci:windows'));
+  assert.ok(runAt > steps.indexOf(step) && steps.indexOf(step) >= 0, 'the fresh-retry step must run before the shard run');
+  // Titles inside comments do not count.
+  const source = fs.readFileSync(path.join(testDir, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   const titles = [...source.matchAll(/^\s*(?:test|it)\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/gm)].map((match) => match[2]);
   const picked = titles.filter((title) => new RegExp(pattern).test(title));
   assert.ok(picked.length >= 1, `--test-name-pattern="${pattern}" picks no test of ${file}`);
@@ -226,13 +231,20 @@ export const checkAggregates = check('aggregate', (wf) => {
     assert.deepEqual(job.permissions, { actions: 'read', contents: 'read' }, `${id}: permissions`);
     const steps = stepsOf(job);
     assert.equal(steps.length, 2, `${id}: steps are the checkout and the aggregate, ${steps.length} found`);
-    assert.deepEqual(keysOf(steps[0]), ['name', 'uses'], `${id}: checkout keys`);
+    assert.deepEqual(keysOf(steps[0]), ['name', 'uses', 'with'], `${id}: checkout keys`);
     assert.match(steps[0].uses, CHECKOUT_USES, `${id}: checkout is pinned to a commit`);
+    assert.deepEqual(steps[0].with, { 'persist-credentials': 'false' }, `${id}: the checkout leaves no credential behind and takes no other input`);
     assert.deepEqual(keysOf(steps[1]), ['env', 'name', 'run'], `${id}: aggregate step keys (no if, continue-on-error, shell, with)`);
     assert.deepEqual(steps[1].env, { NEEDS_RESULT: `\${{ needs.${needs}.result }}`, GITHUB_TOKEN: '${{ github.token }}' }, `${id}: aggregate step env`);
     assert.equal(steps[1].run, command, `${id}: aggregate command`);
   }
   assert.deepEqual(wf.permissions, { contents: 'read' }, 'the workflow-level permissions stay contents: read');
+  // Nothing set for the whole workflow can reach the aggregate command: no env (NODE_TEST_CONTEXT, NODE_OPTIONS ...), no defaults (shell).
+  assert.deepEqual(keysOf(wf), ['concurrency', 'jobs', 'name', 'on', 'permissions'], 'workflow-level keys');
+  for (const id of Object.keys(wf.jobs)) {
+    assert.equal(jobOf(wf, id).defaults, undefined, `${id}: job-level defaults`);
+    if (id !== 'ui-browser') assert.equal(jobOf(wf, id).env, undefined, `${id}: job-level env`);
+  }
   for (const id of Object.keys(wf.jobs)) {
     if (id === 'linux-suite' || id === 'windows-suite') continue;
     assert.equal(jobOf(wf, id).permissions, undefined, `${id}: only the aggregates hold a job-level permissions block`);

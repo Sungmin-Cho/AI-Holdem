@@ -53,6 +53,9 @@ test('an expression-valued matrix, axis or entry is not guessed at', () => {
     { matrix: { a: [{ b: 'c' }] } },
     { matrix: { a: ['x'], include: [{ b: ['c'] }] } },
     { matrix: { a: ['x'], exclude: 'a' } },
+    { matrix: { a: ['x'], include: [{ opt: '${{ github.ref }}' }] } },
+    { matrix: { a: ['x', 'y'], exclude: [{ a: '${{ vars.SHARD }}' }] } },
+    { matrix: { a: ['${{ vars.SHARD }}'] } },
   ]) assert.throws(() => expandMatrix(strategy), /workflow matrix/, JSON.stringify(strategy));
 });
 
@@ -79,6 +82,10 @@ test('a condition is evaluated for the leg: matrix equality, always(), and nothi
   assert.equal(evaluateCondition("matrix.shard == 'study-a'", combo), false);
   assert.equal(evaluateCondition("matrix.shard != 'study-a'", combo), true);
   assert.equal(evaluateCondition('false', combo), false);
+  // Actions compares strings without regard to case.
+  assert.equal(evaluateCondition("matrix.shard == 'REST'", combo), true);
+  assert.equal(evaluateCondition("matrix.shard != 'REST'", combo), false);
+  for (const odd of [['always()'], 1, true, null, { a: 1 }]) assert.throws(() => evaluateCondition(odd, combo), /workflow matrix/, JSON.stringify(odd));
   for (const text of ["matrix.nope == 'x'", 'github.event_name == 1', "matrix.shard == 'rest' && true", 'failure()']) {
     assert.throws(() => evaluateCondition(text, combo), /workflow matrix/, text);
   }
@@ -131,7 +138,7 @@ function mutate(text, edits) {
   return out;
 }
 
-const LINUX_SUITE_STEPS = '    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n      - name: Require every Linux partition\n';
+const LINUX_SUITE_STEPS = '    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n        with:\n          persist-credentials: false\n      - name: Require every Linux partition\n';
 const AGG_LINUX = '      - name: Require every Linux partition\n        env:\n          NEEDS_RESULT: ${{ needs.test.result }}\n          GITHUB_TOKEN: ${{ github.token }}\n        run: node test/helpers/ci-aggregate.mjs test\n';
 const AGG_WINDOWS = '      - name: Require every Windows shard\n        env:\n          NEEDS_RESULT: ${{ needs.windows.result }}\n          GITHUB_TOKEN: ${{ github.token }}\n        run: node test/helpers/ci-aggregate.mjs windows\n';
 const FRESH = "      - name: Verify fresh retry recovery before the long study shard\n        if: matrix.shard == 'study-a'\n        run: node --test --test-name-pattern=\"fresh retry command forwards\" test/app-command-store.test.js\n";
@@ -141,6 +148,13 @@ const WIN_SHARDS_END = '          - recovery\n          - rest\n    steps:\n';
 const TEST_PARTITIONS = '        partition:\n          - services\n          - loops\n          - rest\n';
 
 const MUTATIONS = [
+  // review round 1: workflow-level settings that reach the aggregate command, the checkout's credential, ordering
+  ['a workflow-level env sets NODE_TEST_CONTEXT', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', "permissions:\n  contents: read\n\nenv:\n  NODE_TEST_CONTEXT: '1'\n\n# A Windows run"]]],
+  ['workflow-level defaults set another shell', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', 'permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: bash\n\n# A Windows run']]],
+  ['the aggregate checkout keeps the credential', 'aggregates', [['        with:\n          persist-credentials: false\n      - name: Require every Linux partition', '      - name: Require every Linux partition']]],
+  ['a comment line with a bare CR hides if: false', 'reader', [['      - name: Require every Linux partition\n', '      - name: Require every Linux partition # note\r        if: false\n']]],
+  ['the Windows shard list swaps two shards', 'matrix', [['          - study-a\n          - study-b\n', '          - study-b\n          - study-a\n']]],
+  ['the fresh-retry step moves below the shard run', 'freshRetry', [[FRESH, ''], [WIN_RUN, `${WIN_RUN}${FRESH}`]]],
   // 2: matrix exclude/include and anything else that drops, adds or changes a leg
   ['linux-suite matrix gets an exclude of Node 20', 'matrix', [[LINUX_SUITE_STEPS, `        exclude:\n          - node-version: 20.x\n${LINUX_SUITE_STEPS}`]]],
   ['test matrix gets an exclude of loops on Node 20', 'matrix', [[TEST_PARTITIONS, `${TEST_PARTITIONS}        exclude:\n          - node-version: 20.x\n            partition: loops\n`]]],
@@ -196,13 +210,13 @@ const MUTATIONS = [
   ['Linux aggregate command is ended with || true', 'aggregates', [['run: node test/helpers/ci-aggregate.mjs test\n', 'run: node test/helpers/ci-aggregate.mjs test || true\n']]],
   ['Windows aggregate checks the Linux legs', 'aggregates', [['run: node test/helpers/ci-aggregate.mjs windows\n', 'run: node test/helpers/ci-aggregate.mjs test\n']]],
   ['Linux aggregate gets a step after the check', 'aggregates', [[AGG_LINUX, `${AGG_LINUX}      - name: Make it green\n        run: exit 0\n`]]],
-  ['Linux aggregate checkout fetches another ref', 'aggregates', [[LINUX_SUITE_STEPS, '    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n        with:\n          ref: main\n      - name: Require every Linux partition\n']]],
-  ['aggregate checkout is no longer pinned', 'aggregates', [['    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n      - name: Require every Windows shard', '    steps:\n      - name: Check out repository\n        uses: actions/checkout@v5\n      - name: Require every Windows shard']]],
+  ['Linux aggregate checkout fetches another ref', 'aggregates', [[LINUX_SUITE_STEPS, '    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n        with:\n          persist-credentials: false\n          ref: main\n      - name: Require every Linux partition\n']]],
+  ['aggregate checkout is no longer pinned', 'aggregates', [['    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n        with:\n          persist-credentials: false\n      - name: Require every Windows shard', '    steps:\n      - name: Check out repository\n        uses: actions/checkout@v5\n        with:\n          persist-credentials: false\n      - name: Require every Windows shard']]],
   ['Linux aggregate runs only when the tests succeed', 'aggregates', [['    needs: test\n    if: always()\n', '    needs: test\n    if: success()\n']]],
   ['Windows aggregate if is removed', 'aggregates', [['    needs: windows\n    if: always()\n', '    needs: windows\n']]],
   ['Linux aggregate needs another job', 'aggregates', [['    needs: test\n    if: always()\n', '    needs: windows\n    if: always()\n']]],
   ['Linux aggregate loses its permissions', 'aggregates', [['    timeout-minutes: 10\n    permissions:\n      actions: read\n      contents: read\n    strategy:\n', '    timeout-minutes: 10\n    strategy:\n']]],
-  ['Windows aggregate gets write permission', 'aggregates', [['    permissions:\n      actions: read\n      contents: read\n    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n      - name: Require every Windows shard', '    permissions:\n      actions: read\n      contents: write\n    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n      - name: Require every Windows shard']]],
+  ['Windows aggregate gets write permission', 'aggregates', [['    permissions:\n      actions: read\n      contents: read\n    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n        with:\n          persist-credentials: false\n      - name: Require every Windows shard', '    permissions:\n      actions: read\n      contents: write\n    steps:\n      - name: Check out repository\n        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n        with:\n          persist-credentials: false\n      - name: Require every Windows shard']]],
   ['the workflow-level permissions grow', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', 'permissions:\n  contents: read\n  actions: read\n\n# A Windows run']]],
   ['a leg job gets its own permissions', 'aggregates', [['    timeout-minutes: 60\n    strategy:\n', '    timeout-minutes: 60\n    permissions:\n      actions: read\n    strategy:\n']]],
   ['the aggregate timeout is removed', 'aggregates', [['    timeout-minutes: 10\n    permissions:\n      actions: read\n      contents: read\n    steps:\n', '    permissions:\n      actions: read\n      contents: read\n    steps:\n']]],
@@ -210,7 +224,10 @@ const MUTATIONS = [
 
 for (const [label, checkName, edits] of MUTATIONS) {
   test(`mutation: ${label} fails the ${checkName} check`, () => {
-    const wf = wfOf(mutate(TEXT, edits));
+    const text = mutate(TEXT, edits);
+    // A mutation the reader refuses (an unsupported character or syntax) is stopped before any check.
+    if (checkName === 'reader') return assert.throws(() => wfOf(text), /workflow yaml/, label);
+    const wf = wfOf(text);
     assert.throws(() => CHECKS[checkName](wf), (error) => error instanceof assert.AssertionError || error.name === 'WorkflowMatrixError', label);
     assert.throws(() => checkWorkflowContract(wf, TEST_DIR), label);
   });
