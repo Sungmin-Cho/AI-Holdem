@@ -21,7 +21,7 @@ const WINDOWS = expectedLegNames(WORKFLOW_TEXT, 'windows');
 // A job as the attempt's jobs API lists it.
 let nextId = 1000;
 const job = (name, over = {}) => ({
-  id: (nextId += 1), name, run_attempt: 1, status: 'completed', conclusion: 'success', ...over,
+  id: (nextId += 1), name, run_id: 9, run_attempt: 1, status: 'completed', conclusion: 'success', ...over,
 });
 const greenJobs = (names, over = {}) => names.map((name) => job(name, over));
 // Aggregate jobs and other jobs of the run sit in the same list.
@@ -167,12 +167,24 @@ test('a body that contradicts itself fails: bad counts, changing counts, odd row
   for (const [label, row] of [
     ['run_attempt true', job('a', { run_attempt: true })], ['run_attempt string', job('a', { run_attempt: '1' })], ['run_attempt zero', job('a', { run_attempt: 0 })],
     ['no id', { ...job('a'), id: undefined }], ['string id', job('a', { id: '7' })], ['token as id', job('a', { id: TOKEN })], ['negative id', job('a', { id: -3 })],
+    ['row of another run', job('a', { run_id: 8 })], ['no run_id', { ...job('a'), run_id: undefined }], ['string run_id', job('a', { run_id: '9' })],
     ['no name', { ...job('a'), name: undefined }], ['no status', { ...job('a'), status: undefined }], ['numeric conclusion', job('a', { conclusion: 1 })], ['null row', null],
   ]) {
-    await fails([page([row])], /no valid id, name, run_attempt, status and conclusion/, label);
+    await fails([page([row])], /no valid id, name, run_id of this run, run_attempt, status and conclusion/, label);
   }
   // total_count and rows that agree pass, with a null conclusion for an unfinished job.
   assert.equal((await fetchJobs(scriptedFetch([page([job('a', { status: 'in_progress', conclusion: null })])]).fetchFn)).length, 1);
+});
+
+test('only a complete 200 answer counts: 206 and others fail, and an advertised next page contradicts a met total', async () => {
+  const six = LINUX.map((name) => job(name));
+  const withHeaders = (status, link) => ({ ...response(status, { total_count: 6, jobs: six }), headers: { get: (name) => (name.toLowerCase() === 'link' && link ? link : null) } });
+  for (const status of [201, 204, 206, 300]) {
+    await assert.rejects(fetchJobs(scriptedFetch([withHeaders(status)]).fetchFn, { sleep: noSleep().sleep }), /not 200|HTTP/, String(status));
+  }
+  await assert.rejects(fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=2>; rel="last"')]).fetchFn, { sleep: noSleep().sleep }), /next page is advertised/);
+  assert.equal((await fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=1>; rel="prev"')]).fetchFn)).length, 6);
+  assert.equal((await fetchJobs(scriptedFetch([withHeaders(200)]).fetchFn)).length, 6);
 });
 
 test('a transient failure is retried a bounded number of times; the sleeps are the retry delays', async () => {
@@ -396,9 +408,10 @@ test('the command line fails when the server answers 404', async (t) => {
 });
 
 test('an inherited NODE_TEST_CONTEXT does not turn the command into a no-op: it still runs and fails without its inputs', async (t) => {
-  const run = await runCli(t, sendJobs(greenJobs(LINUX)), { NODE_TEST_CONTEXT: 'child-v8', NEEDS_RESULT: 'failure', GITHUB_TOKEN: '' });
-  assert.equal(run.code, 1);
-  assert.match(run.err, /GITHUB_TOKEN is not set/);
+  // No server: the command stops on its inputs before it asks anything.
+  const bare = spawnSync(process.execPath, [HELPER, 'test'], { cwd: ROOT, env: { PATH: process.env.PATH, NODE_TEST_CONTEXT: 'child-v8' }, encoding: 'utf8' });
+  assert.equal(bare.status, 1);
+  assert.match(bare.stderr, /GITHUB_TOKEN is not set/);
   const failing = await runCli(t, sendJobs(greenJobs(LINUX)), { NODE_TEST_CONTEXT: 'child-v8', NEEDS_RESULT: 'failure' });
   assert.equal(failing.code, 1);
   assert.match(failing.err, /needs result of job "test" is "failure"/);

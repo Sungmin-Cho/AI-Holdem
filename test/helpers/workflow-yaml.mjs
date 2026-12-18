@@ -81,17 +81,18 @@ class Reader {
     // YAML takes a bare CR, NEL, LS and PS as line breaks too, so a reader that splits on LF and CRLF only
     // would see one line where a real parser sees two (`name: x # note<CR>if: false`). Refuse them, and
     // any other control character, instead of guessing.
-    const odd = /\r(?!\n)|[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u2028\u2029]/.exec(text);
+    // JS `trim()` also takes NBSP and the other Unicode spaces as blanks, which YAML reads as scalar content, and a tab
+    // separates a key from its value in YAML but not here: refuse them all.
+    const odd = /\r(?!\n)|[\u0000-\u0008\u0009\u000B\u000C\u000E-\u001F\u007F\u0085\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF]/.exec(text);
     if (odd) {
       const line = text.slice(0, odd.index).split('\n').length;
-      throw new WorkflowYamlError(`unsupported control or line-break character U+${odd[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`, line);
+      throw new WorkflowYamlError(`unsupported control, tab, line-break or Unicode space character U+${odd[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`, line);
     }
     this.lines = text.split(/\r\n|\n/);
     this.i = 0;
     this.lines.forEach((raw, index) => {
       if (/^(?:---|\.\.\.)(?:\s|$)/.test(raw)) throw new WorkflowYamlError('document markers and multiple documents are not supported', index + 1);
       if (/^%/.test(raw)) throw new WorkflowYamlError('directives are not supported', index + 1);
-      if (/^[ ]*\t/.test(raw)) throw new WorkflowYamlError('tabs in indentation are not supported', index + 1);
     });
   }
 

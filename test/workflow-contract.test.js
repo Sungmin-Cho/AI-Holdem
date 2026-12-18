@@ -20,17 +20,17 @@ const wfOf = (text) => loadWorkflow(text);
 const matrixOf = (yaml) => expandMatrix(loadWorkflow(`strategy:\n  matrix:\n${yaml.split('\n').map((line) => `    ${line}`).join('\n')}\n`).strategy);
 
 test('a matrix is the product of its axes, in order', () => {
-  assert.deepEqual(matrixOf('a:\n  - x\n  - y\nb:\n  - "1"\n  - "2"'), [
-    { a: 'x', b: '1' }, { a: 'x', b: '2' }, { a: 'y', b: '1' }, { a: 'y', b: '2' },
+  assert.deepEqual(matrixOf('a:\n  - x\n  - y\nb:\n  - "p"\n  - "q"'), [
+    { a: 'x', b: 'p' }, { a: 'x', b: 'q' }, { a: 'y', b: 'p' }, { a: 'y', b: 'q' },
   ]);
   assert.deepEqual(expandMatrix(undefined), [{}]);
   assert.deepEqual(expandMatrix({ 'fail-fast': 'false' }), [{}]);
 });
 
 test('exclude removes every combination all its keys match, and an unknown key matches nothing', () => {
-  const base = 'a:\n  - x\n  - y\nb:\n  - "1"\n  - "2"\n';
-  assert.deepEqual(matrixOf(`${base}exclude:\n  - a: x`), [{ a: 'y', b: '1' }, { a: 'y', b: '2' }]);
-  assert.deepEqual(matrixOf(`${base}exclude:\n  - a: x\n    b: "2"`), [{ a: 'x', b: '1' }, { a: 'y', b: '1' }, { a: 'y', b: '2' }]);
+  const base = 'a:\n  - x\n  - y\nb:\n  - "p"\n  - "q"\n';
+  assert.deepEqual(matrixOf(`${base}exclude:\n  - a: x`), [{ a: 'y', b: 'p' }, { a: 'y', b: 'q' }]);
+  assert.deepEqual(matrixOf(`${base}exclude:\n  - a: x\n    b: "q"`), [{ a: 'x', b: 'p' }, { a: 'y', b: 'p' }, { a: 'y', b: 'q' }]);
   assert.equal(matrixOf(`${base}exclude:\n  - c: z`).length, 4);
 });
 
@@ -56,20 +56,24 @@ test('an expression-valued matrix, axis or entry is not guessed at', () => {
     { matrix: { a: ['x'], include: [{ opt: '${{ github.ref }}' }] } },
     { matrix: { a: ['x', 'y'], exclude: [{ a: '${{ vars.SHARD }}' }] } },
     { matrix: { a: ['${{ vars.SHARD }}'] } },
+    { matrix: { a: ['true', 'x'] } },
+    { matrix: { a: ['1.0'] } },
+    { matrix: { a: ['x'], exclude: [{ a: 'null' }] } },
+    { matrix: { a: ['x'], include: [{ b: '0x10' }] } },
   ]) assert.throws(() => expandMatrix(strategy), /workflow matrix/, JSON.stringify(strategy));
 });
 
 test('a leg name takes matrix values only: any other expression or an unknown key throws', () => {
   assert.equal(substituteMatrix('Node ${{ matrix.v }} (${{matrix.os}})', { v: '20.x', os: 'u' }), 'Node 20.x (u)');
   assert.throws(() => substituteMatrix('${{ github.ref }}', {}), /expression other than/);
-  assert.throws(() => substituteMatrix('${{ matrix.v }} ${{ format(a) }}', { v: '1' }), /expression other than/);
-  assert.throws(() => substituteMatrix('${{ matrix.nope }}', { v: '1' }), /does not define/);
-  const wf = loadWorkflow('jobs:\n  a:\n    name: x ${{ matrix.v }}\n    strategy:\n      matrix:\n        v:\n          - "1"\n          - "2"\n');
-  assert.deepEqual(jobLegs(wf, 'a').map((leg) => leg.name), ['x 1', 'x 2']);
-  assert.throws(() => jobLegs(loadWorkflow('jobs:\n  a:\n    name: same\n    strategy:\n      matrix:\n        v:\n          - "1"\n          - "2"\n'), 'a'), /two legs named "same"/);
-  assert.throws(() => jobLegs(loadWorkflow('jobs:\n  a:\n    strategy:\n      matrix:\n        v:\n          - "1"\n'), 'a'), /no name/);
+  assert.throws(() => substituteMatrix('${{ matrix.v }} ${{ format(a) }}', { v: 'p' }), /expression other than/);
+  assert.throws(() => substituteMatrix('${{ matrix.nope }}', { v: 'p' }), /does not define/);
+  const wf = loadWorkflow('jobs:\n  a:\n    name: x ${{ matrix.v }}\n    strategy:\n      matrix:\n        v:\n          - "p"\n          - "q"\n');
+  assert.deepEqual(jobLegs(wf, 'a').map((leg) => leg.name), ['x p', 'x q']);
+  assert.throws(() => jobLegs(loadWorkflow('jobs:\n  a:\n    name: same\n    strategy:\n      matrix:\n        v:\n          - "p"\n          - "q"\n'), 'a'), /two legs named "same"/);
+  assert.throws(() => jobLegs(loadWorkflow('jobs:\n  a:\n    strategy:\n      matrix:\n        v:\n          - "p"\n'), 'a'), /no name/);
   assert.throws(() => jobLegs(wf, 'b'), /not in the workflow/);
-  assert.throws(() => jobLegs(loadWorkflow('jobs:\n  a:\n    name: x\n    strategy:\n      matrix:\n        v:\n          - "1"\n        exclude:\n          - v: "1"\n'), 'a'), /no legs/);
+  assert.throws(() => jobLegs(loadWorkflow('jobs:\n  a:\n    name: x\n    strategy:\n      matrix:\n        v:\n          - "p"\n        exclude:\n          - v: "p"\n'), 'a'), /no legs/);
   assert.deepEqual(jobLegs(loadWorkflow('jobs:\n  a:\n    steps:\n      - run: x\n'), 'a'), [{ name: 'a', combo: {} }]);
 });
 
@@ -149,6 +153,10 @@ const TEST_PARTITIONS = '        partition:\n          - services\n          - l
 
 const MUTATIONS = [
   // review round 1: workflow-level settings that reach the aggregate command, the checkout's credential, ordering
+  ['a non-breaking space starts a fake comment after the aggregate command', 'reader', [['        run: node test/helpers/ci-aggregate.mjs test\n', '        run: node test/helpers/ci-aggregate.mjs test\n          \u00A0# || true\n']]],
+  ['a non-breaking space hides || true on the Linux partition command', 'reader', [['ci-linux-partitions.mjs run ${{ matrix.partition }}\n', 'ci-linux-partitions.mjs run ${{ matrix.partition }}\u00A0# || true\n']]],
+  ['a tab separates a key from its value', 'reader', [['      - name: Require every Windows shard\n', '      - name:\tRequire every Windows shard\n']]],
+  ['the fresh-retry step moves right after npm ci, before the Windows preparation', 'freshRetry', [[FRESH, ''], ['      - name: Prepare Windows diagnostics directory\n', `${FRESH}      - name: Prepare Windows diagnostics directory\n`]]],
   ['a workflow-level env sets NODE_TEST_CONTEXT', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', "permissions:\n  contents: read\n\nenv:\n  NODE_TEST_CONTEXT: '1'\n\n# A Windows run"]]],
   ['workflow-level defaults set another shell', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', 'permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: bash\n\n# A Windows run']]],
   ['the aggregate checkout keeps the credential', 'aggregates', [['        with:\n          persist-credentials: false\n      - name: Require every Linux partition', '      - name: Require every Linux partition']]],
@@ -251,4 +259,22 @@ test('the fresh-retry check fails when the pattern selects no test of its file',
   assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/);
   fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), '');
   assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/);
+});
+
+test('the fresh-retry check does not count a skipped, todo or only test', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-contract-skip-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const name of fs.readdirSync(TEST_DIR).filter((file) => file.endsWith('.test.js'))) fs.writeFileSync(path.join(dir, name), '');
+  const source = fs.readFileSync(path.join(TEST_DIR, 'app-command-store.test.js'), 'utf8');
+  const line = /^.*test\('fresh retry command forwards[^\n]*$/m.exec(source)[0];
+  for (const marker of ['{ skip: true }', '{ todo: true }', '{ only: true }']) {
+    fs.writeFileSync(path.join(dir, 'app-command-store.test.js'), source.replace(line, line.replace(/, (async )?\(/, `, ${marker}, $1(`)));
+    assert.throws(() => checkFreshRetry(wfOf(TEXT), dir), /picks no test/, marker);
+  }
+});
+
+test('an unquoted typed matrix value is refused, so a comparison cannot differ from what Actions computes', () => {
+  assert.throws(() => expandMatrix(loadWorkflow('strategy:\n  matrix:\n    x:\n      - true\n').strategy), /typed/);
+  assert.throws(() => expandMatrix(loadWorkflow('strategy:\n  matrix:\n    x:\n      - 1.0\n').strategy), /typed/);
+  assert.deepEqual(expandMatrix(loadWorkflow('strategy:\n  matrix:\n    x:\n      - 20.x\n      - ubuntu-latest\n').strategy), [{ x: '20.x' }, { x: 'ubuntu-latest' }]);
 });

@@ -188,11 +188,17 @@ export const checkFreshRetry = check('fresh-retry', (wf, testDir) => {
   // A failure or a timeout of the long shard must not stop the pre-step from running: it comes first.
   const steps = stepsOf(jobOf(wf, 'windows'));
   const runAt = steps.findIndex((other) => other.run?.includes('test:ci:windows'));
-  assert.ok(runAt > steps.indexOf(step) && steps.indexOf(step) >= 0, 'the fresh-retry step must run before the shard run');
+  const at = steps.indexOf(step);
+  assert.ok(runAt > at && at >= 0, 'the fresh-retry step must run before the shard run');
+  // And after the Windows preparation (the private directory and its ACL probe are set up first, not under the pre-step's timeout).
+  for (const before of ['Prepare Windows diagnostics directory', 'Prepare cold Windows privacy dependencies', 'Verify Windows private directory creation', 'Verify the Windows child environment can prove privacy']) {
+    assert.ok(steps.findIndex((other) => other.name === before) >= 0 && steps.findIndex((other) => other.name === before) < at, `the fresh-retry step must come after "${before}"`);
+  }
   // Titles inside comments do not count.
   const source = fs.readFileSync(path.join(testDir, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  const titles = [...source.matchAll(/^\s*(?:test|it)\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/gm)].map((match) => match[2]);
-  const picked = titles.filter((title) => new RegExp(pattern).test(title));
+  const tests = [...source.matchAll(/^\s*(?:test|it)\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1([^\n]*)/gm)].map((match) => ({ title: match[2], rest: match[3] }));
+  // A test that is skipped, todo or the only one does not count as run.
+  const picked = tests.filter(({ title, rest }) => new RegExp(pattern).test(title) && !/\b(?:skip|todo|only)\b/.test(rest));
   assert.ok(picked.length >= 1, `--test-name-pattern="${pattern}" picks no test of ${file}`);
 });
 

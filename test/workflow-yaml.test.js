@@ -168,3 +168,12 @@ test('an unsupported construct anywhere in the real workflow makes the reader th
   copy.splice(keyLines[3].index + 1, 0, keyLines[3].line);
   assert.throws(() => parseWorkflowYaml(copy.join('\n')), WorkflowYamlError);
 });
+
+test('a non-breaking or other Unicode space and any tab are refused: YAML does not read them the way JS trim() does', () => {
+  for (const ch of ['\u00A0', '\u1680', '\u2000', '\u200A', '\u200B', '\u202F', '\u205F', '\u3000', '\uFEFF', '\t']) {
+    assert.throws(() => parseWorkflowYaml(`a: x\n  ${ch}# note || true\n`), WorkflowYamlError, JSON.stringify(ch));
+    assert.throws(() => parseWorkflowYaml(`a:\n  - key:${ch}value\n`), WorkflowYamlError, JSON.stringify(ch));
+    assert.throws(() => parseWorkflowYaml(`a: x${ch}# c\n`), WorkflowYamlError, JSON.stringify(ch));
+  }
+  assert.deepEqual(parseWorkflowYaml('a: x # c\n'), { a: 'x' });
+});

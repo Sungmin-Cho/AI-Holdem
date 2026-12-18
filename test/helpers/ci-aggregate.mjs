@@ -57,12 +57,16 @@ async function fetchPage({ url, token, fetchFn, sleep, now, deadline, requestBud
       } else if (status < 200 || status >= 300) {
         await budget.settle(response.body?.cancel?.()).catch(() => {});
         throw new AggregateError(`jobs API answered HTTP ${status} (a token without actions: read, or a run that is not visible to it, ends here)`);
+      } else if (status !== 200) {
+        // 204, 206 and the like are not the complete list this endpoint answers with.
+        await budget.settle(response.body?.cancel?.()).catch(() => {});
+        throw new AggregateError(`jobs API answered HTTP ${status}, not 200`);
       } else {
         const body = await budget.settle(response.json());
         if (body === null || typeof body !== 'object' || !Array.isArray(body.jobs) || !Number.isSafeInteger(body.total_count) || body.total_count < 0) {
           throw new AggregateError('jobs API answered a body without a jobs list and a non-negative integer total_count');
         }
-        return body;
+        return { ...body, next: /rel="?next"?/i.test(response.headers?.get?.('link') ?? '') };
       }
     } catch (error) {
       if (error instanceof AggregateError) throw error;
@@ -94,15 +98,18 @@ export async function fetchAttemptJobs({
     for (const job of body.jobs) {
       // A row is checked before anything is made of it: its id and run_attempt are what the verdict and the log print.
       if (job === null || typeof job !== 'object' || !Number.isSafeInteger(job.id) || job.id <= 0 || typeof job.name !== 'string'
-        || !Number.isSafeInteger(job.run_attempt) || job.run_attempt <= 0 || typeof job.status !== 'string'
+        || job.run_id !== Number(runId) || !Number.isSafeInteger(job.run_attempt) || job.run_attempt <= 0 || typeof job.status !== 'string'
         || !(job.conclusion === null || typeof job.conclusion === 'string')) {
-        throw new AggregateError('jobs API: a job row has no valid id, name, run_attempt, status and conclusion');
+        throw new AggregateError('jobs API: a job row has no valid id, name, run_id of this run, run_attempt, status and conclusion');
       }
       if (ids.has(job.id)) throw new AggregateError(`jobs API: job id ${job.id} listed twice`);
       ids.add(job.id);
       jobs.push(job);
     }
-    if (jobs.length === total) return jobs;
+    if (jobs.length === total) {
+      if (body.next) throw new AggregateError('jobs API: a next page is advertised although total_count is met');
+      return jobs;
+    }
     if (jobs.length > total) throw new AggregateError(`jobs API: ${jobs.length} jobs listed for a total_count of ${total}`);
     if (!body.jobs.length) break;
   }

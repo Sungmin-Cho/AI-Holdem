@@ -17,13 +17,16 @@ export function loadWorkflow(text) {
 
 // A matrix value is taken as the text it is. An expression in one (`${{ vars.X }}`) would be evaluated by
 // Actions to something else, so it is refused rather than compared as text.
-const isScalar = (value) => typeof value === 'string' && !value.includes('${{');
+// A YAML scalar that is not a string (a boolean, a number, null) would be typed by Actions and compared by its
+// number or boolean value; this reader keeps text only, so a matrix value that looks like one is refused.
+const TYPED_SCALAR = /^(?:|~|null|true|false|[-+]?(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][-+]?\d+)?|0x[0-9a-fA-F]+|0o[0-7]+|[-+]?\.(?:inf|nan))$/i;
+const isScalar = (value) => typeof value === 'string' && !value.includes('${{') && !TYPED_SCALAR.test(value);
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function scalarEntries(entry, where) {
   if (!isObject(entry)) throw new WorkflowMatrixError(`${where} must be a mapping of keys to values`);
   for (const [key, value] of Object.entries(entry)) {
-    if (!isScalar(value)) throw new WorkflowMatrixError(`${where}: value of "${key}" must be a plain value without an expression`);
+    if (!isScalar(value)) throw new WorkflowMatrixError(`${where}: value of "${key}" must be a plain value without an expression or a typed (number, boolean, null) value`);
   }
   return Object.entries(entry);
 }
@@ -41,7 +44,7 @@ export function expandMatrix(strategy) {
   const keys = Object.keys(axes);
   for (const key of keys) {
     if (!Array.isArray(axes[key]) || !axes[key].length || !axes[key].every(isScalar)) {
-      throw new WorkflowMatrixError(`axis "${key}" must be a non-empty list of plain values without an expression (an expression-valued axis is not supported)`);
+      throw new WorkflowMatrixError(`axis "${key}" must be a non-empty list of plain values without an expression or a typed (number, boolean, null) value (an expression-valued axis is not supported)`);
     }
   }
   if (!Array.isArray(include) || !Array.isArray(exclude)) throw new WorkflowMatrixError('include and exclude must be lists');
