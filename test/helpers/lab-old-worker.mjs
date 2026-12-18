@@ -1,7 +1,8 @@
 // main's worker thread of the solver lab (tools/lab-solver-worker.js before #445), kept here as it was for the
 // differential test of the solver child (test/lab-solver-differential.test.js): the service with this worker is the lab
 // as it answered before the child. Only its imports and three seams are new: `workerData.failAt` makes the kernel's
-// iteration of that count throw, as a solver thread that fails there does in the child; `workerData.fatal`
+// iteration of that count throw, as a solver thread that fails there does in the child (`'start'`: an array the kernel
+// makes as it starts cannot be made, a RangeError, as in a solver thread of the child); `workerData.fatal`
 // ({ type, count, afterMs, heldMs }) makes this thread die of an error nobody caught once it has posted its `count`-th
 // answer to a request of `type` (`afterMs` + `heldMs` later, when given: the time the child goes on living, and the time
 // its relay is then held before it tells the death), as a child that dies there does; `workerData.hold` ({ type, ms })
@@ -49,9 +50,13 @@ export function createLabSolve(spec, { solverOver = createSolver } = {}) {
   let kernel;
   try {
     const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
-    // From here the nodes' arrays cannot be replaced: what the view reads is what the kernel writes.
-    kernel = createLocalSolver({ spot: kernelSpot, binding: bindStorage(kernelSpot, tree) }).solver;
     const failAt = workerData?.failAt ?? null;
+    // (The seam `'start'`: typed arrays cannot be filled while the kernel is made.)
+    const typed = Object.getPrototypeOf(Int8Array.prototype);
+    const { fill } = typed;
+    if (failAt === 'start') typed.fill = () => { throw new RangeError('injected: an array cannot be made'); };
+    // From here the nodes' arrays cannot be replaced: what the view reads is what the kernel writes.
+    try { kernel = createLocalSolver({ spot: kernelSpot, binding: bindStorage(kernelSpot, tree) }).solver; } finally { typed.fill = fill; }
     if (failAt !== null) {
       const local = kernel;
       let made = 0;

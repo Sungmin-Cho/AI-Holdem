@@ -24,6 +24,7 @@
 // Told `throw` or `reject` (mode=real), something goes wrong in the relay's thread: an error nobody catches, a promise
 // nobody handles. Told `kill`, the child's handle signals it (SIGKILL), which the relay did not ask for: a death.
 //   refuse=<type>    a write of a message of that type is refused, as an allocation refused before a byte left
+//   stderr=1         a real child's standard error is a pipe, and what it writes is said on the channel ({ stderr })
 // Whatever the relay asks of spawn is said on the channel first ({ spawned }).
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -34,6 +35,7 @@ channel.unref();
 const say = (message) => { channel.postMessage(message); };
 const mode = options.get('mode') ?? 'real';
 const refuse = options.get('refuse');
+const stderr = options.get('stderr') === '1';
 
 function answering() {
   const child = new EventEmitter();
@@ -62,7 +64,9 @@ export function spawnChild(program, args, spawnOptions) {
     process.nextTick(() => { child.emit('error', Object.assign(new Error('injected'), { code: 'ENOENT' })); child.emit('close', -2, null); });
     return child;
   }
-  const child = spawn(program, args, spawnOptions);
+  // (What is said as spawned above is what the relay asked for: the standard error of `stderr` is the test's.)
+  const child = spawn(program, args, stderr ? { ...spawnOptions, stdio: spawnOptions.stdio.map((io, at) => (at === 2 ? 'pipe' : io)) } : spawnOptions);
+  if (stderr) child.stderr.on('data', (data) => { say({ stderr: String(data) }); });
   if (mode === 'thread-ends') { say({ pid: child.pid }); process.exit(1); }
   child.prependOnceListener('exit', () => { say({ exitAt: performance.timeOrigin + performance.now() }); });
   if (mode === 'held') {

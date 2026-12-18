@@ -72,7 +72,15 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
   // No timer of the kernel's own (main's solve computed in its own thread, with none): the service fails a run that has
   // not ended by its deadline and grace, and ends this process (tools/lab-service.js watch), so a timer here could only
   // fail a run the service still accepts, such as one whose iteration ends past the deadline.
-  const kernel = await createWorkerSolver({ kernelSpot, threads, active, roundTripMs: Infinity, ...(createWorker ? { createWorker } : {}) });
+  // Past the admission (prepareSpot, workersWithin), an array the kernel's threads cannot make as they start (a
+  // RangeError, SOLVER_TOO_LARGE there) is not the spot being too large: the solve failed, as main's did (SOLVER_INTERNAL).
+  let kernel;
+  try {
+    kernel = await createWorkerSolver({ kernelSpot, threads, active, roundTripMs: Infinity, ...(createWorker ? { createWorker } : {}) });
+  } catch (error) {
+    if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the kernel started');
+    throw error;
+  }
   return { tree, bytes, size, kernel, solution: createSolution({ spec, tree, solver: view, hands }), unsettle,
     settle: async () => { layStorage(kernelSpot, nodes, await kernel.copyStorage()); } };
 }
@@ -94,8 +102,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   // starts it again, a question that comes during the last measurement is answered from its result.
   let busy = false;
   let held = [];
-  // How many threads notices this child has heard, said with each progress event (beside its status, not in it): the
-  // service tells another from progress only once every one it sent was heard, so no more than one of those waits unread.
+  // How many threads notices this child has heard, said with each progress event and each answer (beside its status or
+  // result, not in them): the service tells another from progress only once every one it sent was heard, so no more than
+  // one of those waits unread, and it sends none while more than its places for questions are unheard.
   let notices = 0;
 
   // `revision` names the strategy an answer was computed from: the iteration count, which only moves while running.
@@ -257,8 +266,8 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
 
   function take(message) {
     const { id, type, ...body } = message ?? {};
-    const answer = (result) => post({ id, ok: true, result });
-    const refuse = (error) => post({ id, ok: false, code: typeof error.code === 'string' ? error.code : 'LAB_FAILED' });
+    const answer = (result) => post({ id, ok: true, result, notices });
+    const refuse = (error) => post({ id, ok: false, code: typeof error.code === 'string' ? error.code : 'LAB_FAILED', notices });
     try {
       if (type === 'start') { start(body, answer, refuse); return; }
       if (!Object.hasOwn(handlers, type)) throw coded('LAB_SPEC_INVALID', 'unknown request');

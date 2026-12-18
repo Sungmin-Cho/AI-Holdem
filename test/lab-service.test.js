@@ -864,6 +864,34 @@ test('a solve that goes quiet past its deadline is stopped from outside, whateve
   assert.equal(service.status(started.solveId).state, 'failed');
 });
 
+test('a solve taken on again that goes quiet is stopped from outside too: its run is watched as a new one', async (t) => {
+  // The kernel has no timer of its own (tools/lab-solver-job.js): what ends a run that never ends is this watchdog.
+  const worker = silentWorker();
+  worker.postMessage = (message) => {
+    worker.posted.push(message);
+    if (message.type === 'start') {
+      queueMicrotask(() => {
+        worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 5 } } });
+        worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5 } });
+      });
+    }
+    if (message.type === 'more') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 5, revision: 5, running: true, target: 10 } } }));
+  };
+  const { service } = lab(t, { createWorker: () => worker, limits: { ...LAB_LIMITS, deadlineMs: 30, runGraceMs: 30 } });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 5 });
+  for (let k = 0; k < 100 && service.status(started.solveId).state !== 'done'; k += 1) await sleep(5);
+  assert.equal(service.status(started.solveId).state, 'done');
+  // Far past its first run's deadline and grace: a finished solve is not stopped.
+  await sleep(150);
+  assert.deepEqual([worker.terminated, service.status(started.solveId).state], [0, 'done']);
+  const more = await service.solve({ spotId: spot.spotId, iterations: 10 });
+  assert.equal(more.solveId, started.solveId);
+  for (let k = 0; k < 20; k += 1) { await sleep(10); try { service.status(started.solveId); } catch { /* gone */ } }
+  assert.equal(worker.terminated, 1);
+  assert.equal(service.status(started.solveId).state, 'failed');
+});
+
 test('the live solve can be continued however many spots were made since, and solve requests do not pile up', async (t) => {
   const worker = silentWorker();
   let starts = [];
@@ -882,6 +910,25 @@ test('the live solve can be continued however many spots were made since, and so
   for (const board of [['Qs', '8d', '3c', '7h', '2s'], ['Js', '8d', '3c', '6h', '2s'], ['Ts', '8d', '3c', '6h', '2s']]) await service.spot({ ...RIVER, board }, () => {});
   assert.equal(await codeOf(service.solve({ spotId: 'c'.repeat(24) })), 'LAB_NOT_FOUND', 'an evicted spot is gone');
   assert.equal((await service.solve({ spotId: first.spotId, iterations: 5 })).solveId, a.solveId, 'the live solve\'s own spot is not');
+});
+
+test('#445: the cores are asked of the system without holding the service: it goes on answering, and closing meanwhile waits for the answer only, with no worker made after', async (t) => {
+  // The lookup's own bound (1 s, its helper then killed, tools/solver-resources.js) bounds how long closing waits.
+  let made = 0;
+  let asked = 0;
+  const { service } = lab(t, { threads: () => { asked += 1; return sleep(300).then(() => 2); }, createWorker: (...args) => { made += 1; return startLabSolver(...args); } });
+  const spot = await service.spot(TURN, () => {});
+  const starting = codeOf(service.solve({ spotId: spot.spotId, iterations: 5 }));
+  for (let k = 0; k < 100 && !asked; k += 1) await sleep(1);
+  assert.equal(asked, 1, 'the cores were asked');
+  // Meanwhile it answers.
+  assert.equal((await service.spot(RIVER, () => {})).spotId.length, 24);
+  const from = performance.now();
+  await service.dispose();
+  const took = performance.now() - from;
+  assert.ok(took >= 200 && took < 2000, `closed after ${took.toFixed(0)} ms`);
+  assert.equal(await starting, 'LAB_NOT_FOUND');
+  assert.equal(made, 0);
 });
 
 test('closing is one operation for every caller', async (t) => {
@@ -1026,6 +1073,71 @@ test('#445: a notice that could not be posted is not counted, and the next chang
   fs.rmdirSync(lock);
   await progress(1);
   assert.deepEqual(notices(), [4]);
+});
+
+test('#445: notices the worker has not said it heard stay within the places for questions, even when the requests they went with could not be posted', async (t) => {
+  // A request to go on that cannot be posted gives its place back, and the notice before it was sent all the same.
+  const posted = [];
+  const worker = new EventEmitter();
+  worker.postMessage = (message) => {
+    if (message.type === 'more') throw new Error('injected: could not be posted');
+    posted.push(message);
+    if (message.type === 'start') {
+      queueMicrotask(() => {
+        worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 5 } } });
+        worker.emit('message', { event: 'done', status: { iteration: 5, revision: 5, running: false, target: 5 } });
+      });
+    }
+  };
+  worker.terminate = async () => {};
+  worker.unref = () => {};
+  let playing = false;
+  const { service } = lab(t, { createWorker: () => worker, threads: () => 4, memory: () => 123, playing: () => playing });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 5 });
+  for (let k = 0; k < 100 && service.status(started.solveId).state !== 'done'; k += 1) await sleep(5);
+  const codes = new Set();
+  for (let k = 0; k < 40; k += 1) {
+    playing = !playing;
+    try { await service.solve({ spotId: spot.spotId, iterations: 10 + k }); codes.add('taken'); } catch (error) { codes.add(error.code); }
+  }
+  assert.deepEqual([...codes], ['LAB_FAILED']);
+  // As many as the places for questions, and one from progress (the write queue's bound, test/lab-solver-process.test.js).
+  assert.equal(posted.filter((message) => message.type === 'threads').length, LAB_LIMITS.pending + 1, 'notices sent, none heard');
+  assert.equal(service.status(started.solveId).state, 'done');
+});
+
+test('#445: a worker that says with its answers how many notices it heard is told every change, however many requests to go on were answered without progress', async (t) => {
+  // Each run ends before it says any progress: only its answers say what it heard.
+  let heard = 0;
+  const posted = [];
+  const worker = new EventEmitter();
+  const done = (target) => ({ iteration: target, revision: target, running: false, target });
+  worker.postMessage = (message) => {
+    posted.push(message);
+    if (message.type === 'threads') { heard += 1; return; }
+    const target = message.target ?? 5;
+    queueMicrotask(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { ...done(target), running: true } }, notices: heard }); });
+    // The end of the run, once its answer was read.
+    setTimeout(() => { worker.emit('message', { event: 'done', status: done(target) }); }, 5);
+  };
+  worker.terminate = async () => {};
+  worker.unref = () => {};
+  let playing = false;
+  const { service } = lab(t, { createWorker: () => worker, threads: () => 4, memory: () => 123, playing: () => playing });
+  const spot = await service.spot(RIVER, () => {});
+  const started = await service.solve({ spotId: spot.spotId, iterations: 5 });
+  const changes = 3 * LAB_LIMITS.pending;
+  const ended = async () => { for (let k = 0; k < 100 && service.status(started.solveId).state !== 'done'; k += 1) await sleep(5); };
+  for (let k = 1; k <= changes; k += 1) {
+    await ended();
+    playing = !playing;
+    await service.solve({ spotId: spot.spotId, iterations: 5 + k });
+  }
+  await ended();
+  assert.equal(service.status(started.solveId).state, 'done');
+  // None at the start (it is told its threads with the request), then one with each change: a game, then none, and so on.
+  assert.deepEqual(posted.filter((message) => message.type === 'threads').map((message) => message.active), Array.from({ length: changes }, (_, k) => (k % 2 ? 4 : 1)));
 });
 
 test('#445: while a solve runs, whether a game is under way is looked at once when it starts and on progress no more often than every so often', async (t) => {

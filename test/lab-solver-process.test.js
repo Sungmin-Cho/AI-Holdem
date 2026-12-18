@@ -92,31 +92,58 @@ const relaySpawn = new URL('./helpers/lab-relay-spawn.mjs', import.meta.url).hre
 // The relay's thread as tests start it: the product's relay, with the spawn of the module named (`spawnModule`).
 const RELAY_ENTRY = new URL('./helpers/lab-relay-entry.mjs', import.meta.url);
 let channels = 0;
-function relayed({ mode = 'real', refuse = null, hold = null } = {}) {
+function relayed({ mode = 'real', refuse = null, hold = null, stderr = false } = {}) {
   channels += 1;
   const name = `lab-relay-test-${process.pid}-${channels}`;
   const channel = new BroadcastChannel(name);
   const notes = [];
   channel.onmessage = ({ data }) => { notes.push(data); };
   channel.unref();
-  const query = new URLSearchParams({ channel: name, mode, ...(refuse ? { refuse } : {}), ...(hold ? { hold: String(hold) } : {}) });
+  const query = new URLSearchParams({ channel: name, mode, ...(refuse ? { refuse } : {}), ...(hold ? { hold: String(hold) } : {}), ...(stderr ? { stderr: '1' } : {}) });
   return { spawnModule: `${relaySpawn}?${query}`, notes, tell: (what) => { channel.postMessage({ do: what }); }, close: () => { channel.close(); } };
 }
 /**
  * A child under this process, behind its relay, and what it says. `tell(what)` has the relay's side of the child do
- * something to it (test/helpers/lab-relay-spawn.mjs); `ended()` says whether it ended itself.
+ * something to it (test/helpers/lab-relay-spawn.mjs); `ended()` says whether it ended itself. With `stderr`, the child's
+ * standard error is read and kept, for what a wait that ran out says.
  */
 async function solverHere(t, options = {}) {
-  const { mode, refuse, ...rest } = options;
-  const relay = relayed({ mode, refuse });
+  const { mode, refuse, stderr = false, ...rest } = options;
+  const relay = relayed({ mode, refuse, stderr });
+  const begun = performance.now();
   const solver = startLabSolver({ file: childFile(), ...rest, relay: RELAY_ENTRY, spawnModule: relay.spawnModule });
   const heard = [];
+  const heardAt = [];
   const errors = [];
-  solver.on('message', (message) => heard.push(message));
+  solver.on('message', (message) => { heard.push(message); heardAt.push(performance.now()); });
   solver.on('error', (error) => errors.push(error));
   const exited = new Promise((resolve) => { solver.once('exit', () => resolve(heard.length)); }); // what was heard by then
   t.after(async () => { await within(solver.terminate()); relay.close(); });
-  const until = async (seen, ms = BOUND_MS) => { const start = performance.now(); while (!heard.some(seen)) { assert.ok(performance.now() - start < ms, 'the child answers'); await sleep(5); } return heard.find(seen); };
+  // What was seen by the time a wait ran out: whether the child ended and how, the solve's end and the last messages
+  // (with when they came), the solver's errors, and the last of the child's standard error when it was read.
+  const seenSoFar = (start) => {
+    const now = performance.now();
+    const brief = (message) => JSON.stringify(message, (key, value) => (key === 'status' || key === 'result' ? undefined : value)).slice(0, 120);
+    const last = heard.slice(-3).map((message, at) => `${(heardAt[heardAt.length - Math.min(3, heard.length) + at] - begun).toFixed(0)} ms ${brief(message)}`);
+    const ends = heard.filter((message) => message.event && message.event !== 'progress').map((message) => message.event);
+    const err = relay.notes.filter((note) => typeof note.stderr === 'string').map((note) => note.stderr).join('');
+    return [
+      `waited ${(now - start).toFixed(0)} ms, ${(now - begun).toFixed(0)} ms since the solver was started`,
+      `the child ${solver.child.exit ? `ended (code ${solver.child.exit.code}, signal ${solver.child.exit.signal})` : 'not seen to end'}${solver.child.pid ? `, ${alive(solver.child.pid) ? 'alive' : 'gone'}` : ''}`,
+      `the solve's end: ${ends.length ? ends.join(', ') : 'none'}`,
+      `${heard.length} messages, the last: ${last.length ? last.join('; ') : 'none'}`,
+      `solver errors: ${errors.length ? errors.map((error) => `${error?.code ?? '?'} ${String(error?.message ?? error).slice(0, 120)}`).join('; ') : 'none'}`,
+      ...(stderr ? [`the child's standard error, its end: ${err ? JSON.stringify(err.split('\n').filter(Boolean).slice(-8).join('\n').slice(-1500)) : 'nothing'}`] : []),
+    ].join('; ');
+  };
+  const until = async (seen, ms = BOUND_MS) => {
+    const start = performance.now();
+    while (!heard.some(seen)) {
+      if (performance.now() - start >= ms) assert.fail(`the child answers (${seenSoFar(start)})`);
+      await sleep(5);
+    }
+    return heard.find(seen);
+  };
   const pid = await solver.childPid;
   return { solver, pid, heard, errors, exited, until, tell: relay.tell, notes: relay.notes, ended: () => endedItself(solver.child.exit) };
 }
@@ -554,7 +581,8 @@ test('a solver thread that runs out of memory is a solve that failed like any ot
       const on = parentPort.on.bind(parentPort);
       parentPort.on = (type, listener) => on(type, (message) => { if (message?.type === 'copy') { ${body} } return listener(message); });
       await import(${JSON.stringify(tool('solver-worker-thread.js'))});`);
-    const { solver, pid, until, heard, exited } = await solverHere(t, { file: childFile(`
+    // (Its standard error is read: what a wait that ran out says, the end of it included.)
+    const { solver, pid, until, heard, exited } = await solverHere(t, { stderr: true, file: childFile(`
       const threads = (await import('node:worker_threads')).default;
       const { Worker } = threads;
       threads.Worker = class extends Worker {
@@ -567,11 +595,13 @@ test('a solver thread that runs out of memory is a solve that failed like any ot
       (await import('node:module')).syncBuiltinESMExports();
       serve();`) });
     solver.postMessage({ ...START, spec: normalizeSpec(presetSpec('turn', 'light')), target: 3 });
-    const failed = await until((message) => message.event && message.event !== 'progress');
+    // A wait that runs out says which case it was (r2, sol), beside what was seen meanwhile.
+    const labelled = (waiting) => waiting.catch((error) => { error.message = `${label}: ${error.message}`; throw error; });
+    const failed = await labelled(until((message) => message.event && message.event !== 'progress'));
     assert.deepEqual([failed.event, failed.code, failed.status.iteration, failed.status.stopped], ['failed', 'SOLVER_INTERNAL', 3, 'failed'], label);
     assert.equal(heard.some((message) => message.thread === 'ERR_WORKER_OUT_OF_MEMORY'), label.startsWith('its heap'), label);
     solver.postMessage({ id: 2, type: 'node', path: [] });
-    assert.equal((await until((message) => message.id === 2)).code, 'LAB_FAILED', label);
+    assert.equal((await labelled(until((message) => message.id === 2))).code, 'LAB_FAILED', label);
     assert.equal(alive(pid), true, label);
     await solver.terminate();
     assert.equal(await within(exited), true, label);
@@ -931,8 +961,9 @@ test('the solver\'s messages and its death are told as a worker\'s are, in every
       await waitFor(() => log.includes('timer') && log.includes('m3.c') && (!die || log.includes('exit')));
       await sleep(50); // nothing more comes
       const seen = [...log];
-      if (!die) await solver.terminate();
-      await exited;
+      // Bounded: a relay lost while it ends hands out a promise that never settles (LabSolver), and fails the run here.
+      if (!die) assert.ok(await within(solver.terminate()), `${kind}, ${die ? 'ended' : 'alive'}, held in ${hold}: its end was not confirmed`);
+      assert.ok(await within(exited), `${kind}, ${die ? 'ended' : 'alive'}, held in ${hold}: it did not exit`);
       // A sample: all three were sent DELIVERY_MARGIN_MS before the hold ended (the end follows the third at once).
       const sample = sent.length === 3 && sent.every((at) => at <= heldUntil - DELIVERY_MARGIN_MS);
       return { seen, codes, received, sample, times: { sent: sent.map((at) => Math.round(at)), heldUntil: Math.round(heldUntil) } };

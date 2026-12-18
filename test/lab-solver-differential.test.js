@@ -34,10 +34,24 @@ const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 const RELAY_SPAWN = new URL('./helpers/lab-relay-spawn.mjs', import.meta.url);
 const RELAY_ENTRY = new URL('./helpers/lab-relay-entry.mjs', import.meta.url);
 const folder = createOwnedTempDir('lab-solver-differential');
+// A solver thread of the child that cannot fill a typed array while it handles its init (the seam `failAt: 'start'`).
+const START_FAILS = pathToFileURL(path.join(folder, 'thread-start-fails.mjs'));
+fs.writeFileSync(START_FAILS, `
+  import { parentPort } from 'node:worker_threads';
+  const on = parentPort.on.bind(parentPort);
+  parentPort.on = (type, listener) => on(type, type !== 'message' ? listener : (message) => {
+    if (message?.type !== 'init') return listener(message);
+    const typed = Object.getPrototypeOf(Int8Array.prototype);
+    const { fill } = typed;
+    typed.fill = () => { throw new RangeError('injected: an array cannot be made'); };
+    try { return listener(message); } finally { typed.fill = fill; }
+  });
+  await import(${JSON.stringify(new URL('../tools/solver-worker-thread.js', import.meta.url).href)});`);
 /**
  * A child with seams: its solver thread fails at its `failAt`-th iteration (the child's own, otherwise), so its solve
- * fails there; with `fatal` ({ type, count, afterMs }) it dies, by its own SIGKILL, once its `count`-th answer to a
- * request of `type` has been written (`afterMs` later, when given).
+ * fails there (`'start'`: its solver threads cannot make an array as they start, a RangeError, as in main's worker);
+ * with `fatal` ({ type, count, afterMs }) it dies, by its own SIGKILL, once its `count`-th answer to a request of `type`
+ * has been written (`afterMs` later, when given).
  */
 function childWith({ failAt = null, fatal = null }) {
   const file = path.join(folder, `child-${failAt}-${fatal ? `${fatal.type}-${fatal.count}-${fatal.afterMs ?? 0}` : 'none'}.mjs`);
@@ -47,7 +61,19 @@ function childWith({ failAt = null, fatal = null }) {
       process.argv.length = 2;
       const failAt = ${JSON.stringify(failAt)};
       const fatal = ${JSON.stringify(fatal)};
-      const { Worker } = await import('node:worker_threads');
+      const threads = (await import('node:worker_threads')).default;
+      const { Worker } = threads;
+      if (failAt === 'start') {
+        // Each solver thread is started from a module that, while it handles its first message (init), cannot fill a
+        // typed array: what the kernel makes as it starts.
+        threads.Worker = class extends Worker {
+          constructor(file, options) {
+            if (!options?.workerData?.role) { super(file, options); return; }
+            super(new URL(${JSON.stringify(START_FAILS.href)}), options);
+          }
+        };
+        (await import('node:module')).syncBuiltinESMExports();
+      }
       const { postMessage } = Worker.prototype;
       let asked = 0;
       Worker.prototype.postMessage = function post(message, transfer) {
@@ -237,7 +263,12 @@ async function run(kind, { bursts, fail = null, fatal = null, hold: held = null,
       const gone = new Promise((resolve) => { helper.once('exit', resolve); });
       source = { helper, gone };
       helper.stdin.write('0\n');
-      await new Promise((resolve) => { helper.stdout.once('data', resolve); });
+      // Its first byte, or its end, or a bound: a helper that ends or does not answer fails the run, which ends it.
+      let bound;
+      const first = await Promise.race([new Promise((resolve) => { helper.stdout.once('data', () => resolve('read')); }),
+        gone.then(() => 'ended'), new Promise((resolve) => { bound = setTimeout(() => resolve('no answer in 10 s'), 10_000); })]);
+      clearTimeout(bound);
+      if (first !== 'read') throw new Error(`the poll helper did not answer its first line (${first})`);
     }
     for (const [name, fields] of Object.entries(SPOTS)) { spots[name] = (await service.spot(fields, () => {})).spotId; ids.set(spots[name], `spot ${name}`); }
     let previous = null;
@@ -443,6 +474,18 @@ test('a solve asked for twice before its start was heard, read in one go with it
   });
 });
 
+test('a kernel that cannot make an array as the solve starts, past the memory admission: the solve failed, as main says, and the next one is solved', async (t) => {
+  // Allocation refused inside the kernel's threads (a RangeError, SOLVER_TOO_LARGE there) is not the admission's
+  // refusal (LAB_TOO_LARGE): main's worker failed the start (SOLVER_INTERNAL, LAB_FAILED).
+  await sameWhere(t, 'an array refused as the kernel starts', { fail: { nth: 1, at: 'start' }, bursts: [
+    { ops: [{ op: 'solve', spot: 'A' }] },
+    { ops: [{ op: 'solve', spot: 'B', iterations: 40 }] },
+  ] }, (seen) => {
+    assert.equal(seen.log[0].said[0][1].code, 'LAB_FAILED', JSON.stringify(seen.log[0]));
+    assert.equal(seen.log[1].settled.state, 'done', JSON.stringify(seen.log[1]));
+  });
+});
+
 test('a solve that fails as it starts, another spot waiting without replacing it: that one is refused, as before', async (t) => {
   await sameWhere(t, 'failed at the first iteration', { fail: { nth: 1, at: 1 }, bursts: [{ ops: [{ op: 'solve', spot: 'A' }, { op: 'solve', spot: 'B' }], block: 400 }] }, (seen) => {
     assert.deepEqual(seen.log[0].said.map(([, { code }]) => code ?? null), [null, 'LAB_OCCUPIED']);
@@ -644,6 +687,11 @@ test('a solver that dies while a node waits for the drill lock, its death told l
     // node go out while the child lives, with the same answers).
     const { exits: [heard], unlocked } = seen.timing.child;
     assert.ok(heard < unlocked[2], `the child's end heard ${heard === undefined ? 'never' : `${Math.round(heard - unlocked[2])} ms after the lock was let go`}`);
+    // And the node did wait for the lock, on both sides: refused before the child's end was heard (r2, astra: with no
+    // lock, the node goes out at once and every answer here is the same).
+    const refused = (side) => seen.timing[side].gates.find((call) => call.refused)?.at;
+    for (const side of ['old', 'child']) assert.ok(refused(side) !== undefined, `${side}: the node never waited for the drill lock`);
+    assert.ok(refused('child') < heard, `the node first refused ${Math.round(refused('child') - heard)} ms after the child's end was heard`);
     const said = (index) => seen.log[index].said.map(([at, { code, value, sent }]) => [at, code ?? value?.state ?? null, value?.solveId ?? null, sent.length]);
     assert.deepEqual(said(1), [['0', null, null, 1]], 'the node went out');
     const first = seen.log[0].said[0][1].value.solveId;
@@ -810,11 +858,14 @@ function drawProgram(seed) {
 const PROGRAMS = Number(process.env.LAB_DIFFERENTIAL_PROGRAMS ?? 120);
 const FIRST = Number(process.env.LAB_DIFFERENTIAL_FIRST ?? 1);
 test(`${PROGRAMS} orders drawn from seeds ${FIRST} on: as before`, async () => {
-  // A count or a seed that is not a whole number would compare nothing and pass.
-  assert.ok(Number.isSafeInteger(PROGRAMS) && PROGRAMS > 0 && Number.isSafeInteger(FIRST), `programs ${PROGRAMS}, first seed ${FIRST}`);
+  // A count or a seed that is not a whole number would compare nothing and pass. The generator takes a seed's 32 bits
+  // (`numbers`): every seed of the run is one of them, each its own.
+  assert.ok(Number.isSafeInteger(PROGRAMS) && PROGRAMS > 0 && Number.isSafeInteger(FIRST) && FIRST >= 0 && FIRST + PROGRAMS <= 2 ** 32,
+    `programs ${PROGRAMS}, first seed ${FIRST}: the seeds are whole numbers from 0 to 2^32 - 1`);
   const differ = [];
   let compared = 0;
-  for (let seed = FIRST; seed < FIRST + PROGRAMS; seed += 1) {
+  for (let offset = 0; offset < PROGRAMS; offset += 1) {
+    const seed = FIRST + offset;
     compared += 1;
     const program = drawProgram(seed);
     const old = await run('old', program);

@@ -18,7 +18,7 @@ import { BOARD_CARDS } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
-import { gameRunning, solverMemory, solverThreads } from './solver-resources.js';
+import { gameRunning, lookUpSolverThreads, solverMemory } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
 // The questions of one solve the lab takes an answer to: the most recent ones (a page asks one at a time).
@@ -157,14 +157,14 @@ function sameRange(a, b) {
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
- * `yieldTurn()` resolves once the listener has had its turn; `threads()`, `memory()` and `playing()` are what a solve may
- * take of the machine, tools/solver-resources.js).
+ * `yieldTurn()` resolves once the listener has had its turn; `threads()` (a number, or a promise of one), `memory()` and
+ * `playing()` are what a solve may take of the machine, tools/solver-resources.js).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
-  createWorker = startLabSolver, threads = solverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
+  createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
@@ -367,6 +367,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     entry.lookedAt = performance.now();
     const active = playing() ? 1 : workers;
     if (active === entry.active) return;
+    // One goes with each request that got a place, and one from progress: no more than that waits unheard, even when a
+    // request it went with could not be posted (its place is given back; the notice was sent). The worker says how many
+    // it has heard with its progress and its answers; until it does, what waits unread for it stays bounded.
+    if (entry.notices - entry.heard > limits.pending) return;
     // Counted only once sent: a notice the worker never had cannot be heard, and would hold back every one after it.
     try { entry.worker.postMessage({ type: 'threads', active }); } catch { return; /* it is gone: its exit is on its way */ }
     entry.active = active;
@@ -375,6 +379,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   function attach(entry) {
     entry.worker.on('message', (message) => {
       if (entry.retired || !message || typeof message !== 'object') return;
+      // How many notices it has heard: never more than were sent.
+      if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {
         if (message.status) entry.status = message.status;
         if (message.event === 'done') { entry.state = 'done'; clearTimeout(entry.watchdog); }
@@ -615,6 +621,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           return progress(live);
         }
         if (live && replace !== live.solveId) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: progress(live) });
+        // How many threads solve here: asked of the system once, without holding this thread (a lookup that does not
+        // answer within its time is ended, tools/solver-resources.js), so the listener goes on meanwhile, a shutdown too.
+        workers ??= await threads();
         solve = null;
         // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
         await clearWorkers('replaced');
@@ -624,11 +633,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         let worker;
         try { worker = createWorker(); } catch { throw coded('LAB_FAILED', 'the solver could not be started'); }
         const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
-          exited: false, moving: false, entry, questions: new Map(), active: null, notices: 0, lookedAt: performance.now() };
+          exited: false, moving: false, entry, questions: new Map(), active: null, notices: 0, heard: 0, lookedAt: performance.now() };
         owned.add(fresh);
         attach(fresh);
         try {
-          workers ??= threads();
           fresh.active = playing() ? 1 : workers;
           await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers, active: fresh.active, maxBytes: memory() });
         } catch (error) {

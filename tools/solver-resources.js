@@ -2,25 +2,41 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
 
 const GIB = 1024 ** 3;
 
-// The performance cores of a Mac, null when it does not say (another system, an Intel Mac).
-function performanceCores() {
-  if (process.platform !== 'darwin') return null;
-  const asked = spawnSync('/usr/sbin/sysctl', ['-n', 'hw.perflevel0.physicalcpu'], childSpawnOptions({ encoding: 'utf8', timeout: 1000 }));
-  const count = Number(asked.stdout);
-  return Number.isSafeInteger(count) && count >= 1 ? count : null;
+/**
+ * A promise of the performance cores of a Mac, null when it does not say (another system, an Intel Mac, or no answer
+ * within `timeoutMs`). The thread is not held while `sysctl` answers: the study service's listener goes on (a shutdown
+ * included). A helper that has not ended in time is killed with SIGKILL, which also ends one that is stopped.
+ * `platform`, `program` and `args` are seams for tests.
+ */
+export function performanceCores({ platform = process.platform, program = '/usr/sbin/sysctl', args = ['-n', 'hw.perflevel0.physicalcpu'],
+  timeoutMs = 1000 } = {}) {
+  if (platform !== 'darwin') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      execFile(program, args, childSpawnOptions({ encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' }), (error, stdout) => {
+        const count = Number(stdout);
+        resolve(!error && Number.isSafeInteger(count) && count >= 1 ? count : null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
 }
 /**
- * How many threads solve: the performance cores where the system names them, or the physical cores less two, at least
- * one. Node counts logical ones: half of them are taken for the physical ones, too few where a core has one thread.
+ * How many threads solve: the performance cores where the system names them (`cores`), or the physical cores less two,
+ * at least one. Node counts logical ones: half of them are taken for the physical ones, too few where a core has one
+ * thread.
  */
-export function solverThreads({ cores = performanceCores(), logical = os.availableParallelism() } = {}) {
+export function solverThreads({ cores = null, logical = os.availableParallelism() } = {}) {
   return cores ?? Math.max(1, Math.floor(logical / 2) - 2);
 }
+/** A promise of how many threads solve on this machine: solverThreads with the performance cores the system names. */
+export const lookUpSolverThreads = async () => solverThreads({ cores: await performanceCores() });
 
 /** The memory one solve may take: 40% of the machine's, at most 16 GiB. */
 export const solverMemory = (total = os.totalmem()) => Math.min(Math.floor(total * 0.4), 16 * GIB);

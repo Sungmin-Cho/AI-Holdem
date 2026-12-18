@@ -40,13 +40,20 @@ function drive({ create = createLabJob, ...options } = {}) {
   const posted = [];
   const events = [];
   const log = [];
+  // The number of threads notices each answer says were heard, by its id, taken off the answer: the old loop's answers
+  // did not say it, and it never reaches the service's callers (#445 r2; progress events keep theirs, as d10 has it).
+  const heard = {};
   let wakes = [];
   const arrived = () => { const waiting = wakes; wakes = []; for (const wake of waiting) wake(); };
-  const job = create({ now: () => 0, ...options, post: (message) => { (message.event ? events : posted).push(message); log.push(spoken(message)); arrived(); } });
+  const job = create({ now: () => 0, ...options, post: (said) => {
+    let message = said;
+    if (!message.event && Object.hasOwn(message, 'notices')) { const { notices, ...answer } = message; heard[answer.id] = notices; message = answer; }
+    (message.event ? events : posted).push(message); log.push(spoken(message)); arrived();
+  } });
   let next = 0;
   let seen = 0;
   return {
-    posted, events, log,
+    posted, events, log, heard,
     async ask(type, body = {}) {
       const id = (next += 1);
       job.handle({ id, type, ...body });
@@ -187,7 +194,7 @@ test('a running solve names the iteration it has finished, and the one its gap w
   assert.deepEqual(named(done), [22, 22, 22, false]);
 });
 
-test('a progress event says, beside its status, how many threads notices the child has heard, a solve or not', async () => {
+test('a progress event and an answer say, beside their status or result, how many threads notices the child has heard, a solve or not', async () => {
   const spec = small({});
   let time = 0;
   const lab = drive({ makeSolve: made, now: () => (time += 405) });
@@ -201,6 +208,14 @@ test('a progress event says, beside its status, how many threads notices the chi
   // The one heard before the start counts from the first event on; the count never goes back.
   assert.ok(said.every(([notices], k) => notices >= 1 && (k === 0 || notices >= said[k - 1][0])), JSON.stringify(said));
   assert.deepEqual(said.at(-1), [3, false]);
+  // An answer too, refused or not, and the notice before the request is heard by then.
+  lab.tell('threads', { active: 2 });
+  const status = await lab.ask('status');
+  assert.deepEqual([status.ok, lab.heard[status.id], Object.hasOwn(status.result, 'notices')], [true, 4, false]);
+  const refused = await lab.ask('no such request');
+  assert.deepEqual([refused.ok, lab.heard[refused.id]], [false, 4]);
+  // Every answer said it.
+  assert.equal(Object.keys(lab.heard).length, lab.posted.length);
 });
 
 const codeOf = async (run) => { try { await run(); return null; } catch (error) { return error.code ?? String(error); } };
@@ -290,6 +305,9 @@ test('a solve that cannot start leaves none: the code says why, no event comes, 
   const cases = {
     'a worker that cannot be made': [{ createWorker: fakeWorkers({ throwAt: 1 }).createWorker }, 'SOLVER_WORKER_FAILED'],
     'a worker that holds something else': [{ createWorker: broken.createWorker }, 'SOLVER_INTERNAL'],
+    // Past the admission: the solve failed, as main's did (r2, sol), not LAB_TOO_LARGE.
+    'a thread that cannot make an array as it starts': [{ createWorker: fakeWorkers({ tamper: ({ worker, message }) => (worker.index === 1 && message.type === 'ready'
+      ? { ...message, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'injected' } : message) }).createWorker }, 'SOLVER_INTERNAL'],
     'more memory than there is for it, even on one thread': [{ maxBytes: limit - 1, createWorker: () => { throw new Error('none is to start'); } }, 'SOLVER_TOO_LARGE'],
   };
   for (const [label, [options, code]] of Object.entries(cases)) {
@@ -307,21 +325,24 @@ test('a lab solve does not fail on a timer of its own while its threads compute:
   // The service fails a run that has not ended by its deadline and grace (and ends the child): a timer here would fail
   // runs it still accepts, such as one whose first iteration ends past the deadline (main: done, stopped at it).
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const held = [];
-  let holding = false;
-  const fakes = fakeWorkers({ tamper: ({ worker, message }) => { if (!holding) return message; held.push({ worker, message }); return null; } });
-  const solve = await createLabSolve(preset('turn', 'standard'), { workers: 2, createWorker: fakes.createWorker });
-  holding = true;
-  const iterating = solve.kernel.iterate().then(() => 'done', (error) => error.code ?? String(error));
-  while (!held.length) await new Promise((resolve) => setImmediate(resolve));
-  // Ten times the round trip the worker pool gives other uses (tools/solver-workers.js).
-  t.mock.timers.tick(10 * WORKER_LIMITS.roundTripMs);
-  for (let turns = 0; turns < 20; turns += 1) await new Promise((resolve) => setImmediate(resolve));
-  holding = false;
-  for (const { worker, message } of held.splice(0)) worker.emit('message', message);
-  assert.equal(await iterating, 'done');
-  assert.equal(solve.kernel.iteration, 1);
-  await solve.kernel.close();
+  // One thread (a kernel without shards) and two (the pool's own requests to shards).
+  for (const workers of [1, 2]) {
+    const held = [];
+    let holding = false;
+    const fakes = fakeWorkers({ tamper: ({ worker, message }) => { if (!holding) return message; held.push({ worker, message }); return null; } });
+    const solve = await createLabSolve(preset('turn', 'standard'), { workers, createWorker: fakes.createWorker });
+    holding = true;
+    const iterating = solve.kernel.iterate().then(() => 'done', (error) => error.code ?? String(error));
+    while (!held.length) await new Promise((resolve) => setImmediate(resolve));
+    // Ten times the round trip the worker pool gives other uses (tools/solver-workers.js).
+    t.mock.timers.tick(10 * WORKER_LIMITS.roundTripMs);
+    for (let turns = 0; turns < 20; turns += 1) await new Promise((resolve) => setImmediate(resolve));
+    holding = false;
+    for (const { worker, message } of held.splice(0)) worker.emit('message', message);
+    assert.equal(await iterating, 'done', `${workers} thread(s)`);
+    assert.equal(solve.kernel.iteration, 1, `${workers} thread(s)`);
+    await solve.kernel.close();
+  }
 });
 
 test('a solve takes the threads its memory allows, the copy that is read and the rest of its process included', async () => {
@@ -455,8 +476,10 @@ test('whatever comes while the solve iterates, measures or copies is answered as
     assert.ok(asked);
     const { result } = await lab.ask('status');
     // Left out, and only that: the number of threads notices heard, which the child's progress events say beside their
-    // status and the old loop's did not (#445 d10; none is told here, so it is 0 throughout: the test below has it).
+    // status and the old loop's did not (#445 d10; its answers say it too, and `drive` takes it off them, r2; none is
+    // told here, so it is 0 throughout: the test below has it).
     const heard = ({ notices, ...message }) => { assert.ok(notices === undefined || notices === 0); return message; };
+    assert.ok(Object.values(lab.heard).every((notices) => notices === 0));
     return [...lab.log.map(heard), await lab.ask('node', { path: [], revision: result.status.iteration })];
   }
   const seen = { compared: 0, progress: 0, failed: 0 };
