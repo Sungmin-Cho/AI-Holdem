@@ -33,9 +33,10 @@ const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
 // The app server's clock runs this far ahead of the host's device. Its responses are dated by it, to the second
 // (Node's http server dates each one), and the loop's times are the server's.
 const SERVER_AHEAD_MS = 7_300;
-// The table looks at its clock four times a second: a quarter of a second past a time, it has looked once since.
-// Just after a hold is published the page may reckon the server's clock up to half a second ahead (the Date gives
-// only the second): there, and at the hold's end, half a second past.
+// The table looks at its clock four times a second: a quarter of a second past a time, it has looked once since,
+// and half a second past, it has looked again before a street 800 ms later: a street laid out late fails the first
+// look, one laid out early the second. Just after a hold is published the page may reckon the server's clock up to
+// half a second ahead (the Date gives only the second): there, and at the hold's end, only half a second past.
 const LOOK_MS = 250, SETTLE_MS = 500;
 let ORACLE = null, pages = 0;
 const oracleOf = () => (ORACLE ??= createRelayOracle({ token: TOKEN, label: 'table-display relay' }));
@@ -505,11 +506,13 @@ async function play({ seed, button, stream, hands = Infinity, unit, mode, startS
       const where = `seed ${seed}, button ${button}, revision ${table.revision}`;
       note(table.view, events);
       // A hand that ran out is laid out street by street, by the server's clock, then the whole table stands.
-      for (let street = 0; street <= (hold?.runoutStreets || -1); street += 1) {
-        await table.until(Date.parse(hold.startAt) + street * hold.runoutStepMs + (street ? LOOK_MS : SETTLE_MS));
-        if (street === hold.runoutStreets) break;
-        const shown = table.view.board.length - (hold.runoutStreets - street === 3 ? 5 : hold.runoutStreets - street);
-        assertBoard(table.page, table.view.board.slice(0, shown), `${where}, the board before street ${street + 1} of ${hold.runoutStreets} run out`);
+      for (let street = 0, streets = hold?.runoutStreets ?? 0; streets && street <= streets; street += 1) {
+        for (const after of street === streets ? [LOOK_MS] : street ? [LOOK_MS, SETTLE_MS] : [SETTLE_MS]) {
+          await table.until(Date.parse(hold.startAt) + street * hold.runoutStepMs + after);
+          if (street === streets) break;
+          const shown = table.view.board.length - (streets - street === 3 ? 5 : streets - street);
+          assertBoard(table.page, table.view.board.slice(0, shown), `${where}, the board before street ${street + 1} of ${streets} run out, ${after} ms after its time`);
+        }
       }
       assertTable(table, game, where);
       await look(table, game, where);
