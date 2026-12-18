@@ -181,7 +181,7 @@ const MUTATIONS = [
   ['test matrix gets an exclude of loops on Node 20', 'matrix', [[TEST_PARTITIONS, `${TEST_PARTITIONS}        exclude:\n          - node-version: 20.x\n            partition: loops\n`]]],
   ['windows matrix gets an exclude of rest on Node 22', 'matrix', [[WIN_SHARDS_END, '          - recovery\n          - study-c\n          - rest\n        exclude:\n          - node-version: 22.x\n            shard: rest\n    steps:\n']]],
   ['windows matrix gets an include of a new shard', 'matrix', [[WIN_SHARDS_END, '          - recovery\n          - study-c\n          - rest\n        include:\n          - node-version: 22.x\n            shard: extra\n    steps:\n']]],
-  ['windows matrix gets an include that adds a key to every leg', 'matrix', [[WIN_SHARDS_END, "          - recovery\n          - rest\n        include:\n          - experimental: 'true'\n    steps:\n"]]],
+  ['windows matrix gets an include that adds a key to every leg', 'matrix', [[WIN_SHARDS_END, "          - recovery\n          - study-c\n          - rest\n        include:\n          - experimental: 'true'\n    steps:\n"]]],
   ['test matrix loses Node 22', 'matrix', [['        node-version:\n          - 20.x\n          - 22.x\n        partition:\n', '        node-version:\n          - 20.x\n        partition:\n']]],
   ['windows shard list loses a shard', 'matrix', [['          - recovery\n          - study-c\n          - rest\n    steps:\n', '          - study-c\n          - rest\n    steps:\n']]],
   ['windows legs get a job-level if', 'matrix', [['    timeout-minutes: 60\n    strategy:\n', "    timeout-minutes: 60\n    if: matrix.shard != 'rest'\n    strategy:\n"]]],

@@ -61,8 +61,10 @@ concurrency:
 #           loop-b 31.8/32.7 recovery 31.2/31.9 study-c 23.7/24.6 rest 28.3/30.1   Linux services 22.0/23.7 loops 20.6/25.1 mixed 24.4/25.3 rest 24.7/26.2
 # "after" includes table-display-contract (PR 463, about 8 min on Windows, 6.5 on Linux, in study-a) and two lab files
 # (PR 464, about 8 and 4.5 min each, one in loop-b and one in study-c) that are not in the tree yet: they are the
-# room this layout keeps. Cost: the 20-job concurrency limit now holds 18 Windows + 8 Linux jobs of one run, so the
-# last jobs of a run wait for a slot (before: 16 + 6); Windows minutes grow by the new shard's setup (about 2.5 min per Node version).
+# room this layout keeps. Cost: a run has 18 Windows + 8 Linux matrix jobs (before: 16 + 6), plus UI browser and Publisher
+# shutdown, against the 20 concurrent jobs of GitHub's Free plan for hosted runners, so more jobs wait for a slot at the start
+# of a run; each added job also spends its own set-up outside the test run (job minutes minus test minutes, 0.6 median / 0.9
+# max over the 64 Windows jobs of the four runs), once per Node version for study-c and once for each Linux mixed leg.
 # npm ci skips the audit request: on main ae74aaa a stalled bulk advisory call
 # held every install for up to 5 min (npm's fetch-timeout) and cancelled two jobs.
 jobs:

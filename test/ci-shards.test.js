@@ -133,6 +133,11 @@ test('unnamed files are stably spread by weighted basename hash', () => {
   for (const name of ['brand-new.test.js', 'heavy-new.test.js']) assert.ok(Object.keys(SPREAD).some((shard) => after[shard].includes(name)));
 });
 
+test('the Windows shard list and the spread weights are the ones #470 measured', () => {
+  assert.deepEqual(SHARD_NAMES, ['study-a', 'study-b', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery', 'study-c', 'rest']);
+  assert.deepEqual(Object.entries(SPREAD), [['learning-a', 3], ['study-b', 2], ['learning-b', 2], ['rest', 3]]);
+});
+
 test('spread hash assignments stay fixed', () => {
   assert.deepEqual(['archive.test.js', 'ui-token-usage.test.js', 'policy-v2.test.js', 'retained-session-resume.test.js'].map((name) => [name, spreadShard(name)]), [
     ['archive.test.js', 'rest'], ['ui-token-usage.test.js', 'study-b'], ['policy-v2.test.js', 'rest'], ['retained-session-resume.test.js', 'learning-a'],
