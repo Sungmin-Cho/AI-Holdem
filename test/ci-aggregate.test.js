@@ -28,20 +28,20 @@ const greenJobs = (names, over = {}) => names.map((name) => job(name, over));
 const noise = () => [job('Node 20.x (ubuntu-latest)', { status: 'in_progress', conclusion: null }), job('Windows suite', { status: 'in_progress', conclusion: null }), job('UI browser')];
 
 test('the aggregate waits for the legs the workflow matrix expands to, with no list of its own', () => {
-  assert.equal(LINUX.length, 6);
-  assert.equal(WINDOWS.length, 16);
+  assert.equal(LINUX.length, 8);
+  assert.equal(WINDOWS.length, 18);
   assert.ok(LINUX.includes('Node 22.x (ubuntu-latest, loops)'));
   assert.ok(WINDOWS.includes('Node 20.x (windows-latest, study-b)'));
   assert.throws(() => expectedLegNames(WORKFLOW_TEXT, 'nope'), /not in the workflow/);
   // An exclude in the workflow shrinks the expectation by itself.
-  const excluded = WORKFLOW_TEXT.replace('        partition:\n          - services\n          - loops\n          - rest\n', '        partition:\n          - services\n          - loops\n          - rest\n        exclude:\n          - node-version: 20.x\n            partition: loops\n');
+  const excluded = WORKFLOW_TEXT.replace('        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n', '        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n        exclude:\n          - node-version: 20.x\n            partition: loops\n');
   assert.notEqual(excluded, WORKFLOW_TEXT);
-  assert.equal(expectedLegNames(excluded, 'test').length, 5);
+  assert.equal(expectedLegNames(excluded, 'test').length, 7);
 });
 
 test('every leg succeeded in this attempt: all ok, noise and other jobs ignored', () => {
   const verdicts = judgeLegs(LINUX, [...greenJobs(LINUX), ...noise()], 1);
-  assert.equal(verdicts.length, 6);
+  assert.equal(verdicts.length, LINUX.length);
   assert.ok(verdicts.every((verdict) => verdict.ok), JSON.stringify(verdicts));
 });
 
@@ -159,11 +159,11 @@ test('a body that contradicts itself fails: bad counts, changing counts, odd row
   await fails([page(six, -1)], /body without a jobs list/, 'negative total');
   await fails([page(six, 1.5)], /body without a jobs list/, 'fractional total');
   await fails([page(six, 2 ** 60)], /body without a jobs list/, 'unsafe total');
-  await fails([page(six, 0)], /6 jobs listed for a total_count of 0/, 'zero total');
-  await fails([page(six, 3)], /6 jobs listed for a total_count of 3/, 'more rows than total');
-  await fails([page(six, 8), page([], 7), page([job('x')], 7)], /total_count changed between pages/, 'total changes');
-  await fails([page(six, 7), page([], 7)], /fewer jobs were listed/, 'empty page before the total');
-  await fails([page([...six, six[0]], 7)], /listed twice/, 'repeated id');
+  await fails([page(six, 0)], /8 jobs listed for a total_count of 0/, 'zero total');
+  await fails([page(six, 3)], /8 jobs listed for a total_count of 3/, 'more rows than total');
+  await fails([page(six, 9), page([], 7), page([job('x')], 7)], /total_count changed between pages/, 'total changes');
+  await fails([page(six, 9), page([], 9)], /fewer jobs were listed/, 'empty page before the total');
+  await fails([page([...six, six[0]], 9)], /listed twice/, 'repeated id');
   for (const [label, row] of [
     ['run_attempt true', job('a', { run_attempt: true })], ['run_attempt string', job('a', { run_attempt: '1' })], ['run_attempt zero', job('a', { run_attempt: 0 })],
     ['no id', { ...job('a'), id: undefined }], ['string id', job('a', { id: '7' })], ['token as id', job('a', { id: TOKEN })], ['negative id', job('a', { id: -3 })],
@@ -178,7 +178,7 @@ test('a body that contradicts itself fails: bad counts, changing counts, odd row
 
 test('only a complete 200 answer counts: 206 and others fail, and an advertised next page contradicts a met total', async () => {
   const six = LINUX.map((name) => job(name));
-  const withHeaders = (status, link) => ({ ...response(status, { total_count: 6, jobs: six }), headers: { get: (name) => (name.toLowerCase() === 'link' && link ? link : null) } });
+  const withHeaders = (status, link) => ({ ...response(status, { total_count: six.length, jobs: six }), headers: { get: (name) => (name.toLowerCase() === 'link' && link ? link : null) } });
   for (const status of [201, 204, 206, 300]) {
     await assert.rejects(fetchJobs(scriptedFetch([withHeaders(status)]).fetchFn, { sleep: noSleep().sleep }), /not 200|HTTP/, String(status));
   }
@@ -186,7 +186,7 @@ test('only a complete 200 answer counts: 206 and others fail, and an advertised 
   for (const link of ['<https://api.github.com/x?page=2>; rel="last next"', '<https://api.github.com/x?page=2>; rel = "next"', '<https://api.github.com/x?page=2>; REL=NEXT', '<https://api.github.com/x?page=1>; rel="prev", <https://api.github.com/x?page=2>; rel="next"']) {
     await assert.rejects(fetchJobs(scriptedFetch([withHeaders(200, link)]).fetchFn, { sleep: noSleep().sleep }), /next page is advertised/, link);
   }
-  assert.equal((await fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=1>; rel="prev"')]).fetchFn)).length, 6);
+  assert.equal((await fetchJobs(scriptedFetch([withHeaders(200, '<https://api.github.com/x?page=1>; rel="prev"')]).fetchFn)).length, six.length);
   // Only a parameter named rel counts: quoted text of another parameter or of the URI does not.
   for (const [link, expected] of [
     ['<u>; title="rel="; rel="next"', true], ['<u>; title="rel=next"; rel="prev"', false], ['<u?rel=next>; rel="prev"', false],
@@ -194,7 +194,7 @@ test('only a complete 200 answer counts: 206 and others fail, and an advertised 
   ]) assert.equal(advertisesNext(link), expected, link);
   assert.equal(advertisesNext('<u>; rel="first prev"'), false);
   assert.equal(advertisesNext(null), false);
-  assert.equal((await fetchJobs(scriptedFetch([withHeaders(200)]).fetchFn)).length, 6);
+  assert.equal((await fetchJobs(scriptedFetch([withHeaders(200)]).fetchFn)).length, six.length);
 });
 
 test('a transient failure is retried a bounded number of times; the sleeps are the retry delays', async () => {
@@ -270,10 +270,10 @@ function runMain(over = {}) {
 test('main passes only when needs is success and every leg is ok, and logs a line per leg', async () => {
   const green = await runMain({ fetchFn: scriptedFetch([page([...greenJobs(LINUX), ...noise()])]).fetchFn });
   assert.equal(green.code, 0, green.err);
-  assert.equal(green.out.split('\n').filter((line) => line.startsWith('ok   ')).length, 6);
+  assert.equal(green.out.split('\n').filter((line) => line.startsWith('ok   ')).length, LINUX.length);
   for (const name of LINUX) assert.ok(green.out.includes(`${name} | id=`), name);
-  assert.match(green.out, /6 legs expected of job "test", attempt 1; needs result: success/);
-  assert.match(green.out, /all 6 legs succeeded in attempt 1/);
+  assert.match(green.out, /8 legs expected of job "test", attempt 1; needs result: success/);
+  assert.match(green.out, /all 8 legs succeeded in attempt 1/);
 });
 
 test('main fails when one leg was cancelled although needs says success', async () => {
@@ -282,7 +282,7 @@ test('main fails when one leg was cancelled although needs says success', async 
   const run = await runMain({ fetchFn: scriptedFetch([page(jobs)]).fetchFn });
   assert.equal(run.code, 1);
   assert.match(run.out, /FAIL Node 20\.x \(ubuntu-latest, loops\) \| id=\d+ run_attempt=1 status=completed conclusion=cancelled/);
-  assert.match(run.err, /1 of 6 legs did not succeed: Node 20\.x \(ubuntu-latest, loops\)/);
+  assert.match(run.err, /1 of 8 legs did not succeed: Node 20\.x \(ubuntu-latest, loops\)/);
 });
 
 test('main fails when a leg is missing from the list', async () => {
@@ -345,7 +345,7 @@ test('main fails on an unreadable or unsupported workflow, an unknown job and mi
 test('main names the windows legs for the windows job id', async () => {
   const run = await runMain({ argv: ['windows'], fetchFn: scriptedFetch([page(greenJobs(WINDOWS))]).fetchFn });
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /16 legs expected of job "windows"/);
+  assert.match(run.out, /18 legs expected of job "windows"/);
 });
 
 // ---- the command line, against a local server ----
@@ -396,14 +396,16 @@ const sendJobs = (jobs) => (req, res) => {
   res.end(body);
 };
 
-test('the command line exits 0 for six green legs and 1 when one was cancelled, ending on its own', async (t) => {
+test('the command line exits 0 for every green leg and 1 when one was cancelled, ending on its own', async (t) => {
   const green = await runCli(t, sendJobs(greenJobs(LINUX)));
   assert.equal(green.code, 0, green.err);
-  assert.match(green.out, /all 6 legs succeeded/);
+  assert.match(green.out, /all 8 legs succeeded/);
   assert.deepEqual(green.requests.map((request) => request.url), [`/repos/o/r/actions/runs/9/attempts/1/jobs?per_page=${PER_PAGE}&page=1`]);
   assert.equal(green.requests[0].auth, `Bearer ${TOKEN}`);
   const jobs = greenJobs(LINUX);
-  jobs[4] = { ...jobs[4], conclusion: 'cancelled' };
+  const target = LINUX.indexOf('Node 22.x (ubuntu-latest, loops)');
+  assert.ok(target >= 0);
+  jobs[target] = { ...jobs[target], conclusion: 'cancelled' };
   const cancelled = await runCli(t, sendJobs(jobs));
   assert.equal(cancelled.code, 1);
   assert.match(cancelled.out, /FAIL Node 22\.x \(ubuntu-latest, loops\) .* conclusion=cancelled/);
