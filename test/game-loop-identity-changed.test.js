@@ -411,6 +411,73 @@ for (const [goneBy, probes, startAnswers, reads] of [
   });
 }
 
+// #409 17: the proof that a relay is gone is named in the failure too. The pid stopped answering while its start time was being
+// read (`unreadable-then-gone`), and then answers again with the recorded start time (a pid that comes back to life): the
+// re-check contradicts the proof, and the failure names it. The signal-0 probes are scripted (`watchProcessSignals`), so no
+// seam of the product is needed.
+test('#409 a resume names the proof that its dead relay was gone when the pid comes back with the recorded start time', { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+  const { gameDir, holder, lockPath, bytes } = await deadRelayFixture(t);
+  const events = ownDiagnosticEvents(t, gameDir);
+  const sent = watchProcessSignals(t, holder.pid, [true, false]);
+  const { read, state } = scriptedStartTimes(holder.pid, [null, null, W1]);
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { ...RETIRE_OPTS, processStartTime: read } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  let thrown = null;
+  await assert.rejects(loop.resume(), (error) => { thrown = error; return error.code === CHANGED; });
+  assert.deepEqual(failureDiagnostic(thrown), { site: 'retire-relay-alive', goneBy: 'unreadable-then-gone', recordedStart: 'win32-v1', observedStart: 'same' });
+  assert.equal(state.reads, 3);
+  assert.deepEqual(fs.readFileSync(lockPath), bytes, 'the lock was not retired');
+  assert.deepEqual(events('server-identity-absorbed'), []);
+  assert.deepEqual(sent, []);
+});
+
+// #409 17: a publish recovery stops its own relay and the pid then answers with a start time that cannot be read. Its own stop
+// is not a proof that the relay is gone (only a first check that found it gone is), so the check before the lock is retired
+// is not relaxed: the recovery refuses to retire the lock, nothing is absorbed and no new relay starts. The pid's answer is
+// scripted at the recovery's own checkpoint after its stop.
+test('#409 a publish recovery does not take its own stop of the relay for a proof that the relay is gone', { timeout: 60_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const init = await seedFinishedGame(gameDir);
+  const events = ownDiagnosticEvents(t, gameDir);
+  const dir = createOwnedTempDir('holdem-409-publish-stop');
+  const shim = path.join(dir, 'publish-shim.cjs');
+  fs.writeFileSync(shim, "process.stdout.write(JSON.stringify({ ok: false, code: 'PUBLISH_FAILED', message: 'relay unreachable' }) + '\\n');\nprocess.exitCode = 1;\n");
+  let relayPid = null;
+  let answering = false;
+  let publishes = 0;
+  const realKill = process.kill;
+  process.kill = function kill(target, signal, ...rest) {
+    if (answering && target === relayPid && signal === 0) return true;
+    return realKill.call(this, target, signal, ...rest);
+  };
+  t.after(() => { process.kill = realKill; });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    if (publishes > 0 && new URL(String(url)).pathname === '/api/health') {
+      return Promise.resolve(new Response('{"ok":false}', { status: 503, headers: { 'content-type': 'application/json' } }));
+    }
+    return realFetch(url, options);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+  const { loop } = finalizingLoop(t, gameDir, init.sessionToken, { upper: makeCoachAdapter(), loopOpts: {
+    publishCliPath: shim,
+    onPublishInvoke: () => { publishes += 1; },
+    d9Checkpoint: (name) => { if (name === 'after-stop-server') answering = true; },
+    processStartTime: (pid) => (answering && pid === relayPid ? null : serverProcessStartTime(pid)),
+  } });
+  await loop.resume();
+  relayPid = loop.serverPid;
+  assert.ok(Number.isInteger(relayPid), 'the loop started its relay');
+  const failed = await loop.run().then(() => null, (error) => error);
+  const wasAnswering = answering;
+  answering = false;
+  assert.ok(wasAnswering, 'the recovery stopped its relay');
+  assert.equal(failed?.code, 'SERVER_STOP_UNCONFIRMED', String(failed?.stack ?? failed));
+  assert.deepEqual(events('server-identity-absorbed'), []);
+  assert.deepEqual(events('server-identity-changed'), []);
+  await waitUntilDead(relayPid, 5_000 * WIN32_SCALE);
+});
+
 // What the relaxation is not: a re-check that reads the recorded start time again (a contradiction), one of another kind, or
 // a value that is not an owned reading is still a relay that may be alive. The lock stays, no relay starts, nothing is
 // absorbed, and the failure names the re-check and what it saw as before.
@@ -710,6 +777,51 @@ test('#395 a new relay ended by a signal after its binding: the check names that
   assert.ok(killed, 'the authenticated snapshot was answered');
   assert.deepEqual(failureDiagnostic(thrown), { site: 'startup-after-binding', changed: 'exited' });
   assert.equal(readsAfterKill, 0, 'no start time was read for the pid of the child that had exited');
+  assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false, 'the failed bootstrap released the loop lock');
+});
+
+// #409 18: the order Windows produces for the test above: the probe sees the process end before the loop's child handle hears of
+// it. The start time after the binding is unreadable and the one probe after it fails (the pid is gone), while the child
+// handle has not recorded an exit: the check names the start time that could not be read and that the pid is gone. Scripted,
+// so it runs on any platform; the probe is answered once and every other probe is real, so the stop ends the child.
+test('#409 a new relay whose start time is unreadable after its binding and whose pid is then gone: the check says so', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const readsOf = new Map();
+  let child = null;
+  let kind = null;
+  let pendingProbe = false;
+  const realKill = process.kill;
+  process.kill = function kill(target, signal, ...rest) {
+    if (pendingProbe && target === child && signal === 0) {
+      pendingProbe = false;
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH', syscall: 'kill', errno: -3 });
+    }
+    return realKill.call(this, target, signal, ...rest);
+  };
+  t.after(() => { process.kill = realKill; });
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: {
+    port: 0, waitMs: 0, scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+    processStartTime: (pid) => {
+      if (pid === process.pid) return serverProcessStartTime(pid);
+      const n = (readsOf.get(pid) ?? 0) + 1;
+      readsOf.set(pid, n);
+      // Its spawn, its health, then its binding: the third read of the relay child, after which one probe says it is gone.
+      if (n === 3) { child = pid; pendingProbe = true; return null; }
+      const real = serverProcessStartTime(pid);
+      if (n === 1 && real !== null) kind = kindOf(real);
+      return real;
+    },
+  } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  let thrown = null;
+  await assert.rejects(loop.bootstrap({ ai: 1, stack: 100 }), (error) => { thrown = error; return error.code === CHANGED; });
+  process.kill = realKill;
+  assert.ok(child, 'the relay child was read a third time');
+  assert.equal(pendingProbe, false, 'the probe after the unreadable start time was made');
+  assert.deepEqual(failureDiagnostic(thrown), {
+    site: 'startup-after-binding', changed: 'start', recordedStart: kind, observedStart: 'unreadable', pidAfter: 'gone',
+  });
+  await waitUntilDead(child, 5_000 * WIN32_SCALE);
   assert.equal(fs.existsSync(path.join(gameDir, 'loop.lock.d')), false, 'the failed bootstrap released the loop lock');
 });
 
@@ -1123,6 +1235,25 @@ for (const [name, makeError, expect] of [
   ['a deadline\'s cause', () => Object.assign(new Error('deadline'), {
     code: 'FINALIZATION_DEADLINE_EXCEEDED', cause: Object.assign(new Error('publish'), { code: 'PUBLISH_FAILED' }),
   }), { code: 'FINALIZATION_DEADLINE_EXCEEDED', thrownCode: 'FINALIZATION_DEADLINE_EXCEEDED', thrownCause: { code: 'PUBLISH_FAILED' } }],
+  // #409 7c: a `toJSON` entry of what the details' own `toJSON` gave is an entry JSON leaves out (a function), not the hook of the
+  // temporary object that carries it (a hook that gave an object with a `toJSON` entry of its own was recorded as that entry).
+  ['an entry named toJSON in what the details\' toJSON gave', () => Object.assign(new Error('close'), {
+    code: 'CHILD_CLOSE_UNCONFIRMED', details: { toJSON: () => ({ keep: 1, toJSON: () => ({ toJSON: 'hooked' }) }) },
+  }), { details: { keep: 1 } }],
+  // #409 8a: a details function whose `toJSON` gives entries a function cannot take (`name`, `length`).
+  ['details that are a function whose toJSON gives name and length', () => Object.assign(new Error('close'), {
+    code: 'PENDING_ANNOTATION_BLOCKED',
+    details: Object.assign(function details() {}, { toJSON: () => ({ name: 'n', length: 3 }), httpStatus: 409, serverCode: 'NONE' }),
+  }), { code: 'PENDING_ANNOTATION_BLOCKED', thrownCode: 'PENDING_ANNOTATION_BLOCKED', recordedDetails: { name: 'n', length: 3 },
+    runError: { code: 'PENDING_ANNOTATION_BLOCKED', rejection: { httpStatus: 409, serverCode: 'NONE' } } }],
+  // #409 9: a message JSON cannot write loses no record.
+  ['a message that JSON cannot write', () => Object.defineProperty(new Error('x'), 'message', {
+    value: { toJSON() { throw new Error('unwritable'); } }, enumerable: true,
+  }), { code: 'ERROR', thrownCode: undefined, message: 'Cleanup failed', thrownMessageIsRaw: true }],
+  // #409 14a: boxed primitives are written as the value they hold.
+  ['details that are a boxed number', () => Object.assign(new Error('close'), {
+    code: 'CHILD_CLOSE_UNCONFIRMED', details: new Number(7),
+  }), { details: 7 }],
   ['a failure that is false', () => false, { thrown: false, code: 'ERROR', message: 'false' }],
   ['a failure that is undefined', () => undefined, { thrownCode: undefined, code: 'ERROR', message: 'undefined', thrownMessage: undefined }],
 ]) {
@@ -1144,7 +1275,7 @@ for (const [name, makeError, expect] of [
     }
     assert.ok(thrown instanceof Error, String(thrown));
     assert.equal(thrown.code, 'thrownCode' in expect ? expect.thrownCode : 'CHILD_CLOSE_UNCONFIRMED');
-    assert.equal(thrown.message, 'thrownMessage' in expect ? expect.thrownMessage : cleanupError.message);
+    if (!expect.thrownMessageIsRaw) assert.equal(thrown.message, 'thrownMessage' in expect ? expect.thrownMessage : cleanupError.message);
     if ('details' in expect) {
       assert.deepEqual(cleanupError.details, expect.details, JSON.stringify(cleanupError));
       assert.deepEqual(thrown.details, expect.details);
@@ -1199,10 +1330,12 @@ test('#395 a finished game whose sessions file cannot be removed records and thr
   const sessionsPath = path.join(gameDir, '.player-sessions.json');
   const realUnlink = fs.unlinkSync;
   let refused = 0;
+  let thrownByRemoval = null;
   fs.unlinkSync = function unlinkSync(target, ...rest) {
     if (path.resolve(String(target)) === path.resolve(sessionsPath)) {
       refused += 1;
-      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      thrownByRemoval = Object.assign(new Error('busy'), { code: 'EBUSY' });
+      throw thrownByRemoval;
     }
     return realUnlink.call(this, target, ...rest);
   };
@@ -1214,8 +1347,38 @@ test('#395 a finished game whose sessions file cannot be removed records and thr
   assert.ok(refused >= 1, 'the removal was tried');
   assert.equal(failed?.code, 'EBUSY', String(failed?.stack ?? failed));
   assert.equal(failed.message, 'busy');
+  // #409 16: the run fails with the reading that was recorded, not with the failure of the removal itself.
+  assert.notEqual(failed, thrownByRemoval, 'the run fails with the reading, not the original failure');
   const { cleanupError } = readJson(path.join(gameDir, 'loop-state.json'));
   assert.equal(cleanupError?.code, 'EBUSY', JSON.stringify(cleanupError));
+  assert.equal(cleanupError.message, 'busy');
+});
+
+// #409 12: the same removal fails with an error whose code cannot be read. The catch does not fail on that read: the failure
+// is recorded without a code (as 'ERROR') and the run fails with it.
+test('#409 a finished game whose sessions file removal fails with an unreadable code still records that failure', { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const init = await seedFinishedGame(gameDir);
+  const sessionsPath = path.join(gameDir, '.player-sessions.json');
+  const realUnlink = fs.unlinkSync;
+  let refused = 0;
+  fs.unlinkSync = function unlinkSync(target, ...rest) {
+    if (path.resolve(String(target)) === path.resolve(sessionsPath)) {
+      refused += 1;
+      throw answersOnce(new Error('busy'), 'code', undefined, { failFirst: true });
+    }
+    return realUnlink.call(this, target, ...rest);
+  };
+  t.after(() => { fs.unlinkSync = realUnlink; });
+  const { loop } = finalizingLoop(t, gameDir, init.sessionToken, { upper: makeCoachAdapter() });
+  await loop.resume();
+  const failed = await loop.run().then(() => null, (error) => error);
+  fs.unlinkSync = realUnlink;
+  assert.ok(refused >= 1, 'the removal was tried');
+  assert.equal(failed?.message, 'busy', String(failed?.stack ?? failed));
+  assert.equal(failed.code, undefined);
+  const { cleanupError } = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.equal(cleanupError?.code, 'ERROR', JSON.stringify(cleanupError));
   assert.equal(cleanupError.message, 'busy');
 });
 
@@ -1239,6 +1402,28 @@ test('#395 a disposal that leaves its adapter unreadable still lets the stop end
   assert.equal(readJson(path.join(gameDir, 'loop-state.json')).cleanupError?.code, 'CHILD_CLOSE_UNCONFIRMED');
   await waitUntilDead(relayPid, 5_000 * WIN32_SCALE);
 });
+
+// #409 16: a coach adapter whose disposal declaration cannot be read (its `disposeConfirmsChildren` getter throws) is one that
+// declared nothing: the stop goes on and succeeds, but no closure receipt is written for it. The control: the same stop of an
+// adapter that declares its disposal does write the receipt.
+for (const [name, declaration, receipt] of [
+  ['declares its disposal', () => makeCoachAdapter(), true],
+  ['has a declaration that cannot be read', () => Object.defineProperty(makeCoachAdapter(), 'disposeConfirmsChildren', {
+    get() { throw Object.assign(new Error('failing read'), { code: 'EIO' }); },
+  }), false],
+]) {
+  test(`#409 a stop of a coach adapter that ${name} ${receipt ? 'writes' : 'does not write'} the closure receipt`, { timeout: 40_000 * WIN32_SCALE }, async (t) => {
+    const gameDir = tmpGame();
+    const init = await seedFinishedGame(gameDir);
+    const { loop } = finalizingLoop(t, gameDir, init.sessionToken, { upper: declaration() });
+    await loop.resume();
+    const owner = readJson(path.join(gameDir, 'loop-state.json')).ownerSessionId;
+    assert.ok(owner, 'the loop issued its owner');
+    await loop.requestStop();
+    const closures = readJson(path.join(gameDir, 'loop-state.json')).coachRuntimeClosures ?? [];
+    assert.equal(closures.some((entry) => entry.ownerSessionId === owner), receipt, JSON.stringify(closures));
+  });
+}
 
 // A bootstrap whose warmup fails stops the loop, and that stop fails: its adapter's disposal rejects. The bootstrap
 // throws the stop's failure with the failure that ended the bootstrap beside it (`runError`) — also for a disposal
@@ -1289,10 +1474,10 @@ for (const [first, second, coach, details, nullish = null] of [
   [CHANGED, 'JEV_REQUEST_CLOSE_UNCONFIRMED', true, null], ['JEV_REQUEST_CLOSE_UNCONFIRMED', CHANGED, false, 'an entry that fails'],
   ['JEV_REQUEST_CLOSE_UNCONFIRMED', CHANGED, false, 'an array with an entry that fails'],
   ['JEV_REQUEST_CLOSE_UNCONFIRMED', CHANGED, false, 'that cannot be read'],
-  ['ERROR', null, false, null, 'first'], [CHANGED, 'JEV_REQUEST_CLOSE_UNCONFIRMED', true, null, 'second'],
+  ['ERROR', null, false, null, 'first'], ['ERROR', null, false, null, 'first-null'], [CHANGED, 'JEV_REQUEST_CLOSE_UNCONFIRMED', true, null, 'second'],
   [CHANGED, 'JEV_REQUEST_CLOSE_UNCONFIRMED', false, 'with an entry that reads the site'],
 ]) test(
-  `#395 a JEV loop's cleanup failure keeps one code for its headline, diagnostic and closure mark (${nullish === 'first' ? 'an undefined failure' : `${first} first`}${coach ? `, then ${nullish === 'second' ? 'an undefined one' : 'an unreadable one'}` : ''}${details ? `, details ${details}` : ''})`,
+  `#395 a JEV loop's cleanup failure keeps one code for its headline, diagnostic and closure mark (${nullish === 'first' ? 'an undefined failure' : nullish === 'first-null' ? 'a null failure' : `${first} first`}${coach ? `, then ${nullish === 'second' ? 'an undefined one' : 'an unreadable one'}` : ''}${details ? `, details ${details}` : ''})`,
   { timeout: 40_000 * WIN32_SCALE }, async (t) => {
   const gameDir = createOwnedTempDir('holdem-395-jev-rewrap');
   let decisions = 0;
@@ -1327,6 +1512,7 @@ for (const [first, second, coach, details, nullish = null] of [
         if (stopping && !failed) {
           failed = true;
           if (nullish === 'first') throw undefined;
+          if (nullish === 'first-null') throw null;
           const error = flippingCodeError(first, second, { site: 'startup-after-binding', changed: 'exited' });
           if (details === 'with an entry that reads the site') answersOnce(error, 'site', 'startup-after-binding');
           if (details) error.details = jevDetails[details](error);
@@ -1361,5 +1547,6 @@ for (const [first, second, coach, details, nullish = null] of [
     assert.deepEqual(spread, kept, 'the entries that could be read are kept');
   }
   assert.deepEqual(storedDiagnostic(cleanupError), first === CHANGED ? { site: 'startup-after-binding', changed: 'exited' } : {});
-  assert.deepEqual(storedDiagnostic(thrown), storedDiagnostic(cleanupError));
+  // #409 11: an error without a code carries no site either (its diagnostic is read from a code, and is null for none).
+  assert.deepEqual(storedDiagnostic(thrown), nullish ? {} : storedDiagnostic(cleanupError));
 });

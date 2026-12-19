@@ -7958,7 +7958,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     try {
       fs.unlinkSync(sessionsPath);
     } catch (error) {
-      if (error.code !== 'ENOENT') throw recordedStopFailure(error);
+      if (stopFailureField(error, 'code') !== 'ENOENT') throw recordedStopFailure(error);
     }
     playerSessions = null;
     restoredPlayerSessions.clear();
@@ -8791,8 +8791,19 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   const definedEntries = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
   // The JSON value of `value` written under `key` — its `toJSON` gets that key, as when the object holding it is
   // written — or undefined when nothing is written there. Throws when it cannot be written.
+  // #409: the holder answers `undefined` to the first read of an entry named `toJSON`, so that entry is not taken for the
+  // holder's own hook; JSON then reads it as the entry it is (a function is left out).
   const jsonEntry = (key, value) => {
-    const written = JSON.parse(JSON.stringify({ [key]: value }));
+    let hookRead = key !== 'toJSON';
+    const holder = Object.defineProperty({}, key, {
+      enumerable: true,
+      get() {
+        if (hookRead) return value;
+        hookRead = true;
+        return undefined;
+      },
+    });
+    const written = JSON.parse(JSON.stringify(holder));
     return Object.hasOwn(written, key) ? written[key] : undefined;
   };
   // `source`'s own enumerable entries, each read once (an entry in `known` was read already) and kept as its JSON
@@ -8829,7 +8840,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     };
     let recorded;
     try {
-      if (!isObjectValue(value)) {
+      if (!isObjectValue(value) || value instanceof Number || value instanceof String || value instanceof Boolean) {
+        // #409: a boxed primitive is written as the value it holds.
         recorded = jsonEntry('details', value);
       } else {
         const toJSON = value.toJSON;
@@ -8911,7 +8923,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     const code = stopFailureField(failure, 'code');
     const message = stopFailureField(failure, 'message');
     let recordMessage;
-    try { recordMessage = message ?? String(failure); } catch { recordMessage = 'Cleanup failed'; }
+    // #409: the message as loop-state writes it (a message JSON cannot write would lose the whole record).
+    try { recordMessage = jsonEntry('message', message ?? String(failure)) ?? String(failure); } catch { recordMessage = 'Cleanup failed'; }
     const rawDetails = stopFailureField(failure, 'details');
     const diagnostic = failureDiagnostic(failure, code ?? 'ERROR') ?? {};
     const tupleInDetails = code === 'PENDING_ANNOTATION_BLOCKED'
@@ -8922,8 +8935,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     if (thrownAsItIs(failure)) return { record, error: failure };
     let details;
     if (tupleInDetails) {
-      details = Object.assign(typeof rawDetails === 'function' ? function details() {} : {},
-        isObjectValue(recorded) ? recorded : {}, { httpStatus: tuple.httpStatus, serverCode: tuple.serverCode });
+      // #409: defined, not assigned — a function's own `name` and `length` take no assignment.
+      details = typeof rawDetails === 'function' ? function details() {} : {};
+      for (const [name, entry] of Object.entries({ ...(isObjectValue(recorded) ? recorded : {}), httpStatus: tuple.httpStatus, serverCode: tuple.serverCode })) {
+        Object.defineProperty(details, name, { value: entry, enumerable: true, writable: true, configurable: true });
+      }
     } else if (recordsDetails) {
       details = recorded;
     }
@@ -9137,7 +9153,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         // had no code (and recorded nothing). It is recorded now, and the stop still throws an error without a code, so
         // a caller falls back as it did.
         const codeless = stopErrors.some((error) => error === null || error === undefined);
-        throw Object.assign(new Error(message), { ...(codeless ? {} : { code: stopCode }), ...diagnostic, details });
+        throw Object.assign(new Error(message), { ...(codeless ? {} : { code: stopCode, ...diagnostic }), details });
       }
 
       // #192 L2: read again after the try/catch settles, to decide whether this attempt must
