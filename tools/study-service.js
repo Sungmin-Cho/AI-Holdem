@@ -546,7 +546,10 @@ function readLock(ctx, parent = false) {
     if (error?.code === 'STUDY_DESCRIPTOR_CORRUPT' && vanishedPath(file, stat, { directory: true })) return null;
     throw error;
   }
-  if (!sameInode(checked, after)) fail();
+  // #437: the lock directory was replaced between the two reads — a reclaim or a start in progress (a dead owner's
+  // lock swapped for the one the child just made). Neither read is used. `lockReplaced` lets the ensure that has
+  // started a child read again (ensureOwned); every other caller fails here as it always did.
+  if (!sameInode(checked, after)) fail('STUDY_DESCRIPTOR_CORRUPT', 'lock:replaced', undefined, { lockReplaced: true });
   if (!pidFile) {
     // #347 C: no pid file, and the only names left are reclaims whose reclaimers are gone — a reclaim
     // that removed the dead owner's file and died before its own name went. Not an owner to wait for:
@@ -679,17 +682,34 @@ async function verified(ctx, descriptor, owner, deadline) {
     || !sameLock(owner, lock) || !descriptorMatches(value, ctx, lock)) fail();
   return value;
 }
+// #437 test seam: the lock reads of `waitForLiveService`'s loop go through `read(ctx, readLock)`, so a test can make
+// the same lock read `alive`, then `unknown`, then `alive` again. Production never sets it.
+let waitLockReader = null;
+export function injectWaitLockReader(read) {
+  const previous = waitLockReader;
+  waitLockReader = read;
+  return () => { waitLockReader = previous; };
+}
+const readLockInWait = (ctx) => (waitLockReader ? waitLockReader(ctx, readLock) : readLock(ctx));
+// #437: the lock `owner` was proved alive on, read again whose start time cannot be looked up just now
+// (`unknown`, which Windows gives for a moment): the same lock, the same pid and the same recorded start time,
+// only the status unproven. That is a read to make again, never a verdict: nothing is adopted, signalled,
+// reclaimed or started on it. A different lock, pid or recorded start time, a dead owner and an absent lock
+// are not this, and end the wait at once as before.
+const unprovenSameOwner = (owner, current) => current?.status === 'unknown' && sameLock(owner, current);
 async function waitForLiveService(ctx, owner, deadline, { expectedInstanceId, staleDescriptor, staleEvidence = null } = {}) {
   if (owner?.status !== 'alive') fail();
+  let unproven = null;
   // Only the already observed live owner may repair this descriptor. None of
   // these reads grants permission to start a process or reclaim its metadata.
   while (platformNow() < deadline) {
-    const { currentOwner, descriptor, awaitingFirstCheckpoint } = await readSettled(() => aclTransaction(ctx, () => {
-      const currentOwner = readLock(ctx);
+    const { currentOwner, descriptor, awaitingFirstCheckpoint, unprovenDetail } = await readSettled(() => aclTransaction(ctx, () => {
+      const currentOwner = readLockInWait(ctx);
+      const observed = currentOwner
+        ? `${currentOwner.status} pid=${currentOwner.pid} recorded=${currentOwner.startTime}`
+        : 'absent';
+      if (unprovenSameOwner(owner, currentOwner)) return { unprovenDetail: observed };
       if (currentOwner?.status !== 'alive' || !sameLock(owner, currentOwner)) {
-        const observed = currentOwner
-          ? `${currentOwner.status} pid=${currentOwner.pid} recorded=${currentOwner.startTime}`
-          : 'absent';
         fail('STUDY_DESCRIPTOR_CORRUPT', `owner ${observed}, expected alive pid=${owner.pid} recorded=${owner.startTime}`);
       }
       const descriptor = readDescriptor(ctx);
@@ -698,6 +718,11 @@ async function waitForLiveService(ctx, owner, deadline, { expectedInstanceId, st
         && identityStatus(staleDescriptor.pid, staleDescriptor.startTime, staleEvidence) === 'dead';
       return { currentOwner, descriptor, awaitingFirstCheckpoint };
     }), deadline);
+    if (unprovenDetail !== undefined) {
+      unproven = unprovenDetail;
+      await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
+      continue;
+    }
     if (descriptor.state === 'valid' && !awaitingFirstCheckpoint) {
       if (expectedInstanceId !== undefined && descriptor.value.instanceId !== expectedInstanceId) {
         fail('STUDY_IDENTITY_MISMATCH');
@@ -710,15 +735,19 @@ async function waitForLiveService(ctx, owner, deadline, { expectedInstanceId, st
         // spawnSync on win32 can reset the socket without unlinking the descriptor.
         // A wrong health *answer* with a valid descriptor stays closed.
         const { afterOwner, descriptorState } = await readSettled(
-          () => ({ afterOwner: readLock(ctx), descriptorState: readDescriptor(ctx).state }), deadline);
-        if (!shouldRetryLiveWait(error, {
+          () => ({ afterOwner: readLockInWait(ctx), descriptorState: readDescriptor(ctx).state }), deadline);
+        // #437: the same lock whose start time cannot be looked up just now is read again by the next turn;
+        // the verification that just failed is not taken for an answer, and nothing is adopted meanwhile.
+        if (unprovenSameOwner(owner, afterOwner)) unproven = `unknown pid=${afterOwner.pid} recorded=${afterOwner.startTime}`;
+        else if (!shouldRetryLiveWait(error, {
           afterOwner, owner, descriptorState, sameOwner: sameLock(owner, afterOwner),
         })) throw error;
       }
     }
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
   }
-  fail();
+  // The deadline ends the wait with the code it always had; the detail names the last unproven read.
+  fail('STUDY_DESCRIPTOR_CORRUPT', unproven === null ? undefined : `owner ${unproven}, expected alive pid=${owner.pid} recorded=${owner.startTime}`);
 }
 // A parent's registration is granted on proof: its lock read alive, with its pid and start time. A stated boundary
 // (#388 (1)): a read that completes without that proof — `unknown` (a start time that cannot be looked up just now, the
@@ -947,8 +976,11 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     // clearing a dead reclaimer's name (#347 C) — until it has ended, that refusal is not final.
     try { owner = await readSettled(() => { assertContext(ctx); return readLock(ctx); }, deadline); }
     catch (error) {
-      if (error?.reclaimOrphaned !== true || !spawnedChild || spawnedChildExited) throw error;
-      owner = null;
+      // #437: the lock replaced between the two reads of one read is the child's reclaim or install in progress
+      // (it has not ended while the deadline lasts, whatever the child does next): read again, use neither read.
+      if (error?.lockReplaced === true && spawnedChild) owner = null;
+      else if (error?.reclaimOrphaned === true && spawnedChild && !spawnedChildExited) owner = null;
+      else throw error;
     }
     if (owner?.status === 'alive') {
       deadline = Math.min(deadline, platformNow() + platformTimeout(WAIT_MS));
