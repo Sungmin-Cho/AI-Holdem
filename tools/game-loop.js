@@ -7952,6 +7952,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         const profile = await store.show();
         writePracticeFocus(storeDir, profile, { events: await store.readEventSnapshot() });
       } catch (error) {
+        // #409 boundary (12): an error of the profile store or an fs error; its `code` is read as the other log lines read it.
         log('practice-focus-error', { code: error.code ?? 'ERROR' });
       }
     }
@@ -8744,6 +8745,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     try {
       return verifyOwnedLock(lockHandle);
     } catch (error) {
+      // #409 boundary (12): an fs error of the lock check.
       log('loop-lock-verify-failed', { code: error?.code ?? null });
       return false;
     }
@@ -8787,6 +8789,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   };
   // The readings below take a field the way the code that later reads it takes it, each value read once, so the error a
   // stop throws answers every later read with the same plain value.
+  // #409 boundary (limits of these readings, none has a producer in the repository — the stop failures come from `codedError`
+  // and its kin, Node fs errors, plain `PENDING_ANNOTATION_BLOCKED` details and plain adapters): a getter that answers
+  // differently on each read or has side effects between fields (7: the details tuple when `toJSON` gives the object itself,
+  // `envelope` against `rejection`, `errorDetail.recheckRejection` against `run`) reads here as the reading's own order says,
+  // not as each original reader would have read it; a JEV re-wrap's details are JSON values (`spreadDetails`; 10).
   const isObjectValue = (value) => value !== null && typeof value === 'object';
   const definedEntries = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
   // The JSON value of `value` written under `key` — its `toJSON` gets that key, as when the object holding it is
@@ -8819,6 +8826,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       // Defined, not assigned: an own `__proto__` entry stays an entry.
       Object.defineProperty(out, key, { value: value === undefined ? null : value, enumerable: true, writable: true, configurable: true });
     }
+    // #409 boundary (14): an array's non-enumerable indices are not listed (`Object.keys`), so JSON's `null` for them is kept as
+    // `null`; reading every index up to `length` would let a sparse array with a huge `length` hold the stop.
     if (array) {
       try {
         const { length } = source;
@@ -8919,6 +8928,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   // `errorDetail`, `cleanupFailure`, an existing `runError`, a deadline's `cause`, and for an object failure the
   // refusal fields (`rejectionFieldsOf` takes none from any other value) — so every reader answers as it did on the
   // failure itself.
+  // #409 boundary (13), intended differences from before #395, each pinned by a test or listed in PR 400: a sealed failure
+  // reaches the bootstrap as its reading (which it can mark, so the cleanup code surfaces), and a JEV failure whose message is a
+  // Symbol is recorded with its code (a CLI exit 3 instead of 5).
   const stopFailureReadingOf = (failure) => {
     const code = stopFailureField(failure, 'code');
     const message = stopFailureField(failure, 'message');
@@ -8927,6 +8939,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     try { recordMessage = jsonEntry('message', message ?? String(failure)) ?? String(failure); } catch { recordMessage = 'Cleanup failed'; }
     const rawDetails = stopFailureField(failure, 'details');
     const diagnostic = failureDiagnostic(failure, code ?? 'ERROR') ?? {};
+    // #409 boundary (8): a function failure with this code and tuple details throws an Error that reports the tuple, which the
+    // original readers (`rejectionOf`, object failures only) would not take from a function.
     const tupleInDetails = code === 'PENDING_ANNOTATION_BLOCKED'
       && (isObjectValue(rawDetails) || typeof rawDetails === 'function');
     const { recorded, tuple } = detailsReadingOf(rawDetails, tupleInDetails);
@@ -9114,6 +9128,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       }
       if (!disposalFailure) adapters.clear();
       for (const canary of [...canaries]) {
+        // #409 boundary (12): an fs error; its `code` is read as the other catches of this loop read it (the sessions-file
+        // removal, which records its failure, reads it guarded).
         try { fs.unlinkSync(canary); } catch (error) {
           if (error.code !== 'ENOENT') {
             stopErrors.push(error);
