@@ -47,7 +47,7 @@ test('report CLI preserves fail-closed output for truncated evidence instead of 
   const env={...process.env};delete env.NODE_TEST_CONTEXT;delete env.GITHUB_STEP_SUMMARY;
   const result=spawnSync(process.execPath,['test/helpers/report-study-benchmark.mjs',root],{encoding:'utf8',env,timeout:5000});
   assert.equal(result.status,1);
-  assert.match(result.stdout,/FAIL \/ incomplete/);assert.match(result.stdout,/unavailable/);
+  assert.match(result.stdout,/Complete measurement: FAIL/);assert.match(result.stdout,/unavailable/);
   assert.equal(result.stderr,'');assert.equal(result.stdout.includes(root),false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,'paired-summary.json'))).passed,false);
 });
