@@ -3,6 +3,10 @@
 // (if it cannot open it, it exits 2 without saying so). Once `go()` has been called it holds the file `holdMs` more,
 // then lets go and exits 0 on its own. Its own stopwatch, started before `held`, bounds its life should `go()` never
 // come: past `gateMs` it lets go and exits 3 — a bound on the holder, not something a test asserts about time.
+// It also says when it saw `go` (`go <epoch ms>`) and when it let go (`closed <epoch ms>`), on the clock the test's
+// `Date.now()` reads, so a test can tell whether the holder let go in time (`times()`): a test that reads the file
+// while it is held is bounded, and the holder is a process of its own that a loaded machine may run late.
+// `goDelayMs` is a seam for that: it makes the holder notice `go` that much late (before it stamps it).
 // `goFile` must be outside the directory under test (it is how the test tells the holder to start counting).
 // With `directory: true` it holds a directory instead, opened for listing without sharing anything (as a backup tool
 // might): Node's listing of it then fails EBUSY, while its metadata and its ACL still read. .NET Framework has no way to
@@ -23,7 +27,7 @@ const DIRECTORY_OPEN = "Add-Type -TypeDefinition 'using System; using System.Run
   + 'public static class HeldDirectory { [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] '
   + "public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); }'; ";
 
-export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000, directory = false }) {
+export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000, directory = false, goDelayMs = 0 }) {
   if (process.platform !== 'win32') throw new Error('holdWithoutSharing needs Windows');
   if (!goFile) throw new TypeError('goFile is required');
   const quoted = (name) => name.replace(/'/g, "''");
@@ -34,7 +38,9 @@ export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_00
   const script = open
     + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
     + `while (-not (Test-Path -LiteralPath '${quoted(goFile)}')) { if ($gate.ElapsedMilliseconds -ge ${gateMs}) { $f.Close(); exit 3 }; Start-Sleep -Milliseconds 20 }; `
-    + `Start-Sleep -Milliseconds ${holdMs}; $f.Close(); [Console]::Out.WriteLine('closed')`;
+    + `${goDelayMs > 0 ? `Start-Sleep -Milliseconds ${Math.ceil(goDelayMs)}; ` : ''}`
+    + `[Console]::Out.WriteLine('go ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); [Console]::Out.Flush(); `
+    + `Start-Sleep -Milliseconds ${holdMs}; $f.Close(); [Console]::Out.WriteLine('closed ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); [Console]::Out.Flush()`;
   const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   // Listen before anything can fail: a launch that fails reports `error` (and no pid).
@@ -53,6 +59,8 @@ export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_00
     held: within(held, 30_000, 'the holder to hold the file'),
     closed,
     output: () => `${out.trim()} ${err.trim()}`.trim(),
+    // When the holder saw `go` and when it let go (epoch ms, as `Date.now()`), null for a moment not (yet) said.
+    times() { return holderTimes(out); },
     // The countdown starts now.
     go() { fs.closeSync(fs.openSync(goFile, 'w')); },
     // Whatever happened, the holder does not outlive the test.
@@ -61,4 +69,10 @@ export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_00
       await within(closed, 10_000, 'the holder to exit').catch(() => {});
     },
   };
+}
+
+// What a holder's output says of when it saw `go` and when it let go.
+export function holderTimes(output) {
+  const at = (word) => { const found = new RegExp(`^${word} (\\d+)\\s*$`, 'm').exec(output); return found ? Number(found[1]) : null; };
+  return { goSeenAt: at('go'), closedAt: at('closed') };
 }
