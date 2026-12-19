@@ -8852,6 +8852,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     try {
       if (!isObjectValue(value) || utilTypes.isNumberObject(value) || utilTypes.isStringObject(value) || utilTypes.isBooleanObject(value)) {
         // #409: a boxed primitive is written as the value it holds.
+        // #409 boundary (14): a boxed primitive with a `toJSON` of its own that gives partly unreadable details loses the readable entries.
         recorded = jsonEntry('details', value);
       } else {
         const toJSON = value.toJSON;
