@@ -28,7 +28,9 @@ export const NAMED = {
   // #470 emptied study-a of four files that took it to 29.4 / 36 min once table-display-contract (#397, about 8 min) joined:
   // participant-api (10.9 / 13.4 min on Windows) went to loop-b, study-service to learning-a, policy-loop and timed-levels-loop
   // (1.6 / 2.1 min each) to study-c. lobby-engine-fault came here from loop (12.0 / 14.9 min; #383).
-  'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js'],
+  // table-display-contract (#397): the table page on the recorded relay and two 1,000-seed sweeps, 6.9 / 8.9 min on
+  // Windows Node 20 / 22 and 6.8 / 6.0 on Linux (PR 463's run 50232281251); #470 kept its place here.
+  'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js'],
   // policy-v3-gates and game-loop-identity-changed were hashed into rest (5.0 and 3.6 min on Windows, 3.3 and 1.0 on Linux): rest sat at 33-35 min (#470).
   'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
