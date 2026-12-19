@@ -1373,12 +1373,12 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
 // once let go reads the dead pid (no holder). A pause
 // past the bound instead answers held — the fail-closed answer — after the whole bound, never at once.
 //
-// #475: the holder is a process of its own, and a loaded machine may run it late: past the reader's bound it answers held,
-// correctly, but that is not this test's case. So a run says whether its premise held — the holder let go within the first
-// half of the bound, and the reader was not itself held up for longer than that between two reads — and a run whose
-// premise did not hold is run again (three runs, then it fails with what each saw, never skipped). A run whose premise
-// held with another answer than "read, not held" fails at once: that is the product.
-const LET_GO_WITHIN_MS = DELETE_PENDING_WAIT_MS / 2;
+// #475: the holder is a process of its own, and a loaded machine may run it late: past the reader's bound the answer is held,
+// correctly, but that is not this test's case. So a run says whether its premise held — the holder let go early enough
+// that, whatever the longest wait of the reader between two of its reads (the call's start and end included: a reader held
+// up between reads is no more the product's than a late holder is), the reader's last read fell after it let go — and a run
+// whose premise did not hold is run again (three runs, then it fails with what each saw, never skipped, a correct answer
+// of such a run included). A run whose premise held fails at once on any other answer than "read, not held": that is the product.
 async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
   const gameDir = createOwnedTempDir('holdem-384-holder-shared');
   const pidFile = path.join(gameDir, LOCK_NAME, 'pid');
@@ -1407,17 +1407,19 @@ async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
     let held;
     try { held = hasLiveLockHolder(gameDir); } catch (error) { held = `threw ${error.code ?? error.message}`; } finally { readSeen.mock.restore(); }
     const elapsed = performance.now() - started;
+    const endedAt = Date.now();
     // The holder's own account (it lets go on its own, 300 ms after it saw go).
     const exit = await within(holder.closed, 10_000, 'the holder did not close');
     const { goSeenAt, closedAt } = holder.times();
     const letGoAfter = closedAt === null ? null : closedAt - startedAt;
-    const gap = readAt.reduce((most, at, index) => (index === 0 ? most : Math.max(most, at - readAt[index - 1])), 0);
+    const marks = [startedAt, ...readAt, endedAt];
+    const gap = marks.reduce((most, at, index) => (index === 0 ? most : Math.max(most, at - marks[index - 1])), 0);
     // The one thing that does not depend on the load: the reader's first read was refused by the sharing violation.
     assert.equal(codes[0], 'EBUSY', `the first read was not refused by the sharing violation: ${codes.join(',') || 'none'}`);
-    const premise = letGoAfter !== null && letGoAfter <= LET_GO_WITHIN_MS && gap <= LET_GO_WITHIN_MS;
+    const premise = letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS;
     const detail = `node ${process.versions.node}: ${held} after ${Math.round(elapsed)} ms, ${codes.length} reads (${codes.at(-1)}), longest gap between reads ${gap} ms; `
       + `holder: go sent ${goAt === null ? '?' : goAt - startedAt} ms, seen ${goSeenAt === null ? '?' : goSeenAt - startedAt} ms, let go ${letGoAfter ?? '?'} ms after the read began `
-      + `(the premise: within ${LET_GO_WITHIN_MS} ms), exit ${exit}; ${holder.output()}`;
+      + `(the premise: that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most), exit ${exit}; ${holder.output()}`;
     return { ok: codes.at(-1) === 'read' && held === false, premise, detail, held, codes, exit, letGoAfter };
   } finally {
     await holder.stop();
@@ -1444,7 +1446,7 @@ test('#475 Windows: a holder that notices go after the reader gave up is a premi
   assert.deepEqual([late.ok, late.premise, late.held, late.codes.at(-1)], [false, false, true, 'EBUSY'], late.detail);
   const outcome = await untilPremiseHolds((run) => readPidFileWhileHeldWithoutSharing(t, { goDelayMs: run === 1 ? DELETE_PENDING_WAIT_MS * 2 : 0 }),
     { what: '#475 a late holder' });
-  assert.deepEqual([outcome.run, outcome.ok, outcome.unmet.length], [2, true, 1], outcome.detail);
+  assert.ok(outcome.run >= 2 && outcome.ok && outcome.unmet.length === outcome.run - 1, outcome.detail);
 });
 
 // #475: what a run whose premise did not hold costs, on any platform.
@@ -1468,9 +1470,10 @@ test('#475 a run whose premise did not hold is run again, a run whose premise he
   seen = script({ ok: false, premise: true, detail: 'held although it was free' }, good);
   outcome = await untilPremiseHolds(seen.attempt, { what: 'x' });
   assert.deepEqual([outcome.run, outcome.ok, outcome.premise, seen.calls], [1, false, true, [1]]);
-  // The wanted answer ends the wait even where the premise could not be shown.
-  seen = script({ ok: true, premise: false, detail: 'fine anyway' }, late);
-  assert.deepEqual([(await untilPremiseHolds(seen.attempt, { what: 'x' })).run, seen.calls], [1, [1]]);
+  // The wanted answer of a run whose premise did not hold is not taken for it: that run is run again too.
+  seen = script({ ok: true, premise: false, detail: 'right, but late' }, good);
+  outcome = await untilPremiseHolds(seen.attempt, { what: 'x' });
+  assert.deepEqual([outcome.run, outcome.unmet, seen.calls], [2, ['run 1: right, but late'], [1, 2]]);
   // A run that breaks is a failure of the test, not a premise that did not hold.
   seen = script(new Error('the harness broke'), good);
   await assert.rejects(untilPremiseHolds(seen.attempt, { what: 'x' }), /the harness broke/);

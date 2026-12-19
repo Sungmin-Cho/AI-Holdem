@@ -181,9 +181,11 @@ const FORBIDDEN=[/0\.4321/,/probabilities/,/classMass/,/selectedKey/,/"selection
 // #475: while a game is played, a read through the app's relay proxy can be refused with 503 RELAY_UNAVAILABLE on any of
 // its channels, host and seated and spectator alike: the proxy re-proves the relay on every request (tools/relay-access.js,
 // #270) and reads the engine's state.json to do it, which the loop replaces (rename) at every step — a request that meets
-// the replacement is refused, and by the proxy's own contract is retryable. That is not what this test is about (what the
-// channels carry), so a read refused so is read again, three reads in all, then the test fails with what each said.
-// Any other answer, a refusal by a game that is no longer played included, is judged at once.
+// the replacement is refused, and by the proxy's own contract is retryable (the cause of the refusal is not told to the
+// client; the reasons of tools/relay-access.js all say the relay could not be proved for this request, and the request
+// may be made again). That is not what this test is about (what the channels carry), so a read refused so — the body is
+// exactly {"code":"RELAY_UNAVAILABLE"} and the game was played before and after — is read again at once, three reads in
+// all, then the test fails with what each said. Any other answer is judged at once.
 async function readLiveOnce({kind,url,headers,fetchFn}){
  if(kind==='snapshot'){const res=await fetchFn(`${url}/snapshot`,{headers});return {status:res.status,text:await res.text()};}
  const ac=new AbortController();
@@ -197,10 +199,12 @@ async function readLiveOnce({kind,url,headers,fetchFn}){
 }
 async function readLive({kind,url,headers,name,state,fetchFn=(...args)=>globalThis.fetch(...args)}){
  const outcome=await untilPremiseHolds(async run=>{
-  if(run>1)await new Promise(r=>setTimeout(r,25));
-  const game=state(),got=await readLiveOnce({kind,url,headers,fetchFn});
-  const refused=got.status===503&&/"code"\s*:\s*"RELAY_UNAVAILABLE"/.test(got.text)&&game==='playing';
-  return {ok:got.status===200,premise:!refused,status:got.status,text:got.text,detail:`${name} ${kind} ${got.status} ${got.status===200?'':got.text.slice(0,120)} while the game was ${game}`};
+  if(run>1)await new Promise(r=>setImmediate(r));
+  const before=state(),got=await readLiveOnce({kind,url,headers,fetchFn}),after=state();
+  // The refusal itself, as the proxy writes it and nothing more (a body that says more is judged), of a game played throughout.
+  let exact=false;try{exact=got.status===503&&assert.deepEqual(JSON.parse(got.text),{code:'RELAY_UNAVAILABLE'})===undefined;}catch{exact=false;}
+  const refused=exact&&before==='playing'&&after==='playing';
+  return {ok:got.status===200,premise:!refused,status:got.status,text:got.text,detail:`${name} ${kind} ${got.status} ${got.status===200?'':got.text.slice(0,120)} while the game was ${before} (then ${after})`};
  },{what:`${name} ${kind}`});
  assert.equal(outcome.status,200,`${outcome.detail}${outcome.unmet.length?` (after ${outcome.unmet.join(' | ')})`:''}`);
  if(kind==='events')assert.match(outcome.text,/(^|\n)data:/,`no SSE frame from ${url}`);
@@ -259,7 +263,7 @@ async function canaryRun(t,{refuseOnce=false}={}){
   try{const got=await readLive({kind:'snapshot',url,headers,name,state});live[`${name}-snapshot`]=got.text;reads[`${name}-snapshot`]=got.reads;}finally{unarm();}
   const sse=await readLive({kind:'events',url,headers,name,state});live[`${name}-events`]=sse.text;
  }
- if(refuseOnce){assert.equal(refusals,1,'the refusal was injected once');assert.equal(reads['spectator-snapshot'],2,'and the refused read was read again');}
+ if(refuseOnce){assert.equal(refusals,1,'the refusal was injected once');assert.ok(reads['spectator-snapshot']>=2,`and the refused read was read again (${reads['spectator-snapshot']} reads)`);}
  else assert.ok(Object.values(reads).every(n=>n>=1));
  const lock=read(path.join(dir,'lock.json'));
  live.relay=await (await fetch(`http://127.0.0.1:${lock.port}/api/snapshot?token=${lock.sessionToken}`)).text();
@@ -301,7 +305,7 @@ test('#475 a live read is read again only for the proxy\'s retryable refusal of 
  await assert.rejects(read(seen),/the premise did not hold in 3 runs \(it is not skipped\).*RELAY_UNAVAILABLE.*while the game was playing/s);
  assert.equal(seen.calls.length,3);
  // Anything else is the product's answer, judged at once: a view that is not ready, a stale game, a refusal of a game that is over.
- for(const [label,step,state] of [['view not ready',answer(503,{code:'VIEW_NOT_READY'}),'playing'],['stale game',answer(409,{code:'STALE_GAME'}),'playing'],['unavailable after the game ended',refused,'finalizing'],['unavailable without a code',answer(503,'down'),'playing']]){
+ for(const [label,step,state] of [['view not ready',answer(503,{code:'VIEW_NOT_READY'}),'playing'],['stale game',answer(409,{code:'STALE_GAME'}),'playing'],['unavailable after the game ended',refused,'finalizing'],['unavailable without a code',answer(503,'down'),'playing'],['unavailable with more than its code',answer(503,{code:'RELAY_UNAVAILABLE',probabilities:[0.4321]}),'playing']]){
   seen=script(step,ok);
   await assert.rejects(read(seen,state),/spectator snapshot (503|409)/,label);
   assert.equal(seen.calls.length,1,`${label}: not read again`);
