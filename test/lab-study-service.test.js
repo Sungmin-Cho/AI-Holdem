@@ -103,6 +103,22 @@ const TRAINER_BOUND = 2 * 1024 * 1024;
 // adds what the disk takes to stage, sync and rename the file, which on some Windows runners is over 150 ms for a
 // one-row file (#378): that is reported with every step, not judged against this budget.
 const TRAINER_CPU_MS = 150;
+// What the budget judges (#467). The service reads process.cpuUsage() just outside the record call, and that counts
+// every thread of the process: libuv's file pool, the collector's helpers, the solver's worker. The share of it that
+// is the record's own is the CPU of the one thread that runs the call, which can exceed neither the process's CPU nor
+// the wall time of the same call. So min(process CPU, wall) is a sound upper bound of that share: work of another
+// thread cannot push a call whose wall time is under the budget over it, while a record call that really spends more than the budget on its own
+// thread makes both values exceed it. The two readings cover the same call: the wall clock starts after the first
+// CPU read and stops before the second, so the CPU interval is the wall one plus two clock reads (microseconds), and
+// the wall time is rounded to the millisecond like the CPU time, which the budget's size makes immaterial. The CPU
+// clock's coarse tick on Windows (about 15.6 ms) can only lower the CPU reading (see the limits below).
+// What it guarantees and what it does not: an upper bound cannot tell a call that used 180 ms of its own thread from a
+// call that used 30 ms of it while other threads used 150 ms in the same 200 ms, so a sample fails only when both
+// readings are over the budget (a real overrun is, up to those grains), and a sample can pass only when one reading says the
+// thread cannot have used more. A call over the budget by less than the rounding of the two readings (under 1 ms) is
+// not told from one at the budget, and where the CPU clock counts in 15.6 ms ticks (Windows) a call over the budget by
+// less than a tick can read under it, as it did before this bound (the old judgment shares that blind spot); the budget is a design size, not a measurement threshold at that grain.
+const trainerCpuBound = (event) => Math.min(event.trainerCpuMs, event.trainerMs);
 // What the user waits on: a drill operation, or another release of the lab, waits about this long for the drill lock
 // (the shorter of the two: LAB_LIMITS, tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS,
 // not exported, for the drill's own operations, checked in the test). Every answer, the ownership proof and the record
@@ -114,6 +130,17 @@ const HOLD_MARGIN_MS = 500;
 const WRITE_STEPS = ['read', 'build', 'stage', 'look', 'publish'];
 const KEPT_STEPS = ['read', 'keep', ...WRITE_STEPS.slice(1)];
 const duration = (value) => Number.isFinite(value) && value >= 0;
+
+test('#467: the trainer CPU budget judges the record call\'s own thread: another thread\'s CPU cannot fail it, the call\'s own overrun still does', () => {
+  // The signature of the Windows Node 20 failure: 156 ms of process CPU over a 70 ms record call.
+  assert.ok(trainerCpuBound({ trainerCpuMs: 156, trainerMs: 70 }) <= TRAINER_CPU_MS);
+  assert.ok(trainerCpuBound({ trainerCpuMs: 4000, trainerMs: 149 }) <= TRAINER_CPU_MS);
+  // A call that spends more than the budget on its own thread: both readings are over it.
+  assert.ok(trainerCpuBound({ trainerCpuMs: 156, trainerMs: 160 }) > TRAINER_CPU_MS);
+  assert.ok(trainerCpuBound({ trainerCpuMs: 400, trainerMs: 410 }) > TRAINER_CPU_MS);
+  // The bound never exceeds either reading.
+  assert.equal(trainerCpuBound({ trainerCpuMs: 20, trainerMs: 300 }), 20);
+});
 
 test('#363: an answer recorded against a full trainer record in a real service: which bound cuts it, and how long the record takes inside the drill lock', { timeout: TRAINER_BUDGET }, async (t) => {
   const { handle, token, rows, storeDir } = await launchWithDiagnostics(t);
@@ -222,7 +249,7 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     + ` || full-record answers whose wall time is over ${TRAINER_CPU_MS} ms (reported, #378): ${all.filter((m) => m.trainerMs > TRAINER_CPU_MS).length} of ${all.length}`);
   // The budget the design set, for every answer measured against a full record, on the work that grows with it.
   const cpu = all.map((m) => m.trainerCpuMs);
-  for (const m of all) assert.ok(m.trainerCpuMs <= TRAINER_CPU_MS, `trainer CPU ms ${cpu.join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
+  for (const m of all) assert.ok(trainerCpuBound(m) <= TRAINER_CPU_MS, `trainer CPU ms ${cpu.join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
   // The CPU clock moved for them: a measure that reads no CPU time at all for six reads and writes of 2 MiB measures
   // nothing. (One answer alone may read 0 where the clock counts in ticks, as Windows does, about 15.6 ms.)
   assert.ok(cpu.reduce((sum, ms) => sum + ms, 0) > 0, `trainer CPU ms ${cpu.join(', ')}`);

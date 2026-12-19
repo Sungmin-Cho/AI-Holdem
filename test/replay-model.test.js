@@ -449,11 +449,14 @@ test('turn order and the showdown follow the engine: no seat acts out of turn, n
   reject(lost, 'a player still in who neither shows nor mucks');
 });
 
-// The first engine hand (seeded, so always the same) that meets a condition.
+// The first engine hand (seeded, button included, so always the same) that meets a condition.
 function findHand(predicate, { tries = 400 } = {}) {
   const random = seeded(7);
   for (let attempt = 0; attempt < tries; attempt += 1) {
-    const game = createGame({ aiCount: 1 + Math.floor(random() * 5), startStack: 2000, levelEvery: 10 });
+    const aiCount = 1 + Math.floor(random() * 5);
+    // createGame draws the first button from crypto randomInt when none is given, which made this
+    // search differ from run to run (#454): the button comes from the same seeded stream.
+    const game = createGame({ aiCount, startStack: 2000, levelEvery: 10, button: Math.floor(random() * (aiCount + 1)) });
     for (const seat of game.seats) seat.stack = 100 + Math.floor(random() * 1900);
     let state = startHand(game, { rng: random }).state;
     while (!legalFor(state).handOver) {

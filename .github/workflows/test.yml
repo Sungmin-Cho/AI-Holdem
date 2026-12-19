@@ -52,7 +52,23 @@ concurrency:
 # test/helpers/game-loop-fixtures.mjs. If either file exceeds 36 min on Windows,
 # split it again by topic.
 # Track app-recovery-exit against its 22.1 min baseline separately (#211).
-# Eight shards x Node 20/22 include the multiplayer loop partition.
+# #470: nine Windows shards (study-c is the ninth) and four Linux partitions (mixed is the fourth); the table at the top of this
+# header is the layout before #470.
+# Each file's minutes in four runs (main 84a32ed and f0c3e1f, PR 463 de32104, PR 468 9ff1519; Node 20 and 22
+# each, so eight samples) were summed per sample for the layout under test, median/max minutes:
+#   before  Windows study-a 22.8/30.3 study-b 27.0/28.6 learning-a 28.3/38.4 learning-b 28.3/30.8
+#           loop 29.0/36.0 loop-b 26.3/28.9 recovery 34.0/35.6 rest 34.4/36.8   Linux services 27.3/31.6 loops 16.3/19.4 rest 28.5/36.5
+#   after   Windows study-a 25.8/30.5 study-b 31.5/32.8 learning-a 27.6/32.3 learning-b 28.3/30.8 loop 24.0/30.5
+#           loop-b 31.7/32.7 recovery 29.6/30.4 study-c 26.4/28.0 rest 28.0/30.1   Linux services 19.4/21.7 loops 22.1/27.2 mixed 24.1/25.0 rest 23.9/26.2
+# (median = mean of the two middle samples.) tap-file-timing names a few app-command-store tests app-recovery-exit; they are counted back
+# in the data, and the model then matches the real Windows jobs of a run with main's layout within 1.1 test minutes and 1.7 whole job
+# minutes (the analysis scripts and the per-file data are kept with the author of #470, not in the repository).
+# "after" includes table-display-contract (PR 463, about 8 min on Windows, 6.5 on Linux, in study-a) and two lab files
+# (PR 464, about 8 and 4.5 min each, one in loop-b and one in study-c) that are not in the tree yet: they are the
+# room this layout keeps. Cost: a run has 18 Windows + 8 Linux matrix jobs (before: 16 + 6), plus UI browser and Publisher
+# shutdown, against the 20 concurrent jobs of GitHub's Free plan for hosted runners, so more jobs wait for a slot at the start
+# of a run; each added job also spends its own set-up outside the test run (job minutes minus test minutes, 0.6 median / 0.9
+# max over the 64 Windows jobs of the four runs), once per Node version for study-c and once for each Linux mixed leg.
 # npm ci skips the audit request: on main ae74aaa a stalled bulk advisory call
 # held every install for up to 5 min (npm's fetch-timeout) and cancelled two jobs.
 jobs:
@@ -144,8 +160,8 @@ jobs:
         run: node test/helpers/windows-privacy-probe.mjs
       - name: Verify publisher exit on the reported Node version
         run: node --test --test-name-pattern="publish shutdown:" test/publish.test.js
-  # Linux runs the full suite as three complete partitions (services, loops,
-  # rest) per Node version, each under the 40 minute job cap. A partition with
+  # Linux runs the full suite as four complete partitions (services, loops,
+  # mixed, rest) per Node version, each under the 40 minute job cap. A partition with
   # a file list is run by test/helpers/ci-linux-partitions.mjs; GATE runs first.
   test:
     name: Node ${{ matrix.node-version }} (${{ matrix.os }}, ${{ matrix.partition }})
@@ -162,6 +178,7 @@ jobs:
         partition:
           - services
           - loops
+          - mixed
           - rest
     steps:
       - name: Check out repository
@@ -181,12 +198,22 @@ jobs:
       - name: Run tests
         run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}
   # Keep the existing required status-check names. Both succeed only after
-  # every Linux Node/version partition succeeds, including on retry/cancellation.
+  # every Linux Node/version partition succeeded in this attempt (#407): a leg
+  # cancelled before it got a runner has no steps, and needs.<job>.result alone
+  # has reported success for such a run. test/helpers/ci-aggregate.mjs therefore
+  # also reads this attempt's jobs from the API and wants every leg this
+  # matrix expands to completed with conclusion success; it fails when the API
+  # cannot be read. The job holds actions: read for that and nothing else but
+  # contents: read for the checkout.
   linux-suite:
     name: Node ${{ matrix.node-version }} (ubuntu-latest)
     needs: test
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -194,10 +221,15 @@ jobs:
           - 20.x
           - 22.x
     steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Require every Linux partition
         env:
-          PARTITION_RESULT: ${{ needs.test.result }}
-        run: test "$PARTITION_RESULT" = "success"
+          NEEDS_RESULT: ${{ needs.test.result }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node test/helpers/ci-aggregate.mjs test
   windows:
     name: Node ${{ matrix.node-version }} (windows-latest, ${{ matrix.shard }})
     runs-on: windows-latest
@@ -216,6 +248,7 @@ jobs:
           - loop
           - loop-b
           - recovery
+          - study-c
           - rest
     steps:
       - name: Check out repository
@@ -274,11 +307,24 @@ jobs:
           retention-days: 14
           # A re-run attempt uploads under the same name.
           overwrite: true
+  # Same check for the Windows shards (#407): the shards this job's matrix expands to
+  # must each have succeeded in this attempt, and needs.windows.result must be success.
   windows-suite:
     name: Windows suite
     needs: windows
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Require every Windows shard
-        run: test "${{ needs.windows.result }}" = "success"
+        env:
+          NEEDS_RESULT: ${{ needs.windows.result }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node test/helpers/ci-aggregate.mjs windows
