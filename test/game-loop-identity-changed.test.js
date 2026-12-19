@@ -1243,13 +1243,16 @@ for (const [name, makeError, expect] of [
   // #409 8a: a details function whose `toJSON` gives entries a function cannot take (`name`, `length`).
   ['details that are a function whose toJSON gives name and length', () => Object.assign(new Error('close'), {
     code: 'PENDING_ANNOTATION_BLOCKED',
-    details: Object.assign(function details() {}, { toJSON: () => ({ name: 'n', length: 3 }), httpStatus: 409, serverCode: 'NONE' }),
-  }), { code: 'PENDING_ANNOTATION_BLOCKED', thrownCode: 'PENDING_ANNOTATION_BLOCKED', recordedDetails: { name: 'n', length: 3 },
+    details: Object.assign(function details() {}, { toJSON: () => ({ name: 'n', length: 3, prototype: {} }), httpStatus: 409, serverCode: 'NONE' }),
+  }), { code: 'PENDING_ANNOTATION_BLOCKED', thrownCode: 'PENDING_ANNOTATION_BLOCKED', recordedDetails: { name: 'n', length: 3, prototype: {} },
     runError: { code: 'PENDING_ANNOTATION_BLOCKED', rejection: { httpStatus: 409, serverCode: 'NONE' } } }],
   // #409 9: a message JSON cannot write loses no record.
   ['a message that JSON cannot write', () => Object.defineProperty(new Error('x'), 'message', {
     value: { toJSON() { throw new Error('unwritable'); } }, enumerable: true,
   }), { code: 'ERROR', thrownCode: undefined, message: 'Cleanup failed', thrownMessageIsRaw: true }],
+  ['a message whose toJSON gives null', () => Object.defineProperty(new Error('x'), 'message', {
+    value: { toJSON() { return null; } }, enumerable: true,
+  }), { code: 'ERROR', thrownCode: undefined, message: null, thrownMessageIsRaw: true }],
   // #409 14a: boxed primitives are written as the value they hold.
   ['details that are a boxed number', () => Object.assign(new Error('close'), {
     code: 'CHILD_CLOSE_UNCONFIRMED', details: new Number(7),
@@ -1275,7 +1278,8 @@ for (const [name, makeError, expect] of [
     }
     assert.ok(thrown instanceof Error, String(thrown));
     assert.equal(thrown.code, 'thrownCode' in expect ? expect.thrownCode : 'CHILD_CLOSE_UNCONFIRMED');
-    if (!expect.thrownMessageIsRaw) assert.equal(thrown.message, 'thrownMessage' in expect ? expect.thrownMessage : cleanupError.message);
+    if (expect.thrownMessageIsRaw) assert.equal(typeof thrown.message, 'object', 'the thrown failure keeps the message it read');
+    else assert.equal(thrown.message, 'thrownMessage' in expect ? expect.thrownMessage : cleanupError.message);
     if ('details' in expect) {
       assert.deepEqual(cleanupError.details, expect.details, JSON.stringify(cleanupError));
       assert.deepEqual(thrown.details, expect.details);

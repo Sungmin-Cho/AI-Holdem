@@ -8936,7 +8936,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     const message = stopFailureField(failure, 'message');
     let recordMessage;
     // #409: the message as loop-state writes it (a message JSON cannot write would lose the whole record).
-    try { recordMessage = jsonEntry('message', message ?? String(failure)) ?? String(failure); } catch { recordMessage = 'Cleanup failed'; }
+    try { const written = jsonEntry('message', message ?? String(failure)); recordMessage = written === undefined ? String(failure) : written; } catch { recordMessage = 'Cleanup failed'; }
     const rawDetails = stopFailureField(failure, 'details');
     const diagnostic = failureDiagnostic(failure, code ?? 'ERROR') ?? {};
     // #409 boundary (8): a function failure with this code and tuple details throws an Error that reports the tuple, which the
@@ -8949,8 +8949,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     if (thrownAsItIs(failure)) return { record, error: failure };
     let details;
     if (tupleInDetails) {
-      // #409: defined, not assigned — a function's own `name` and `length` take no assignment.
-      details = typeof rawDetails === 'function' ? function details() {} : {};
+      // #409: defined, not assigned — a function's own `name` and `length` take no assignment (an arrow function has no `prototype`).
+      details = typeof rawDetails === 'function' ? () => {} : {};
       for (const [name, entry] of Object.entries({ ...(isObjectValue(recorded) ? recorded : {}), httpStatus: tuple.httpStatus, serverCode: tuple.serverCode })) {
         Object.defineProperty(details, name, { value: entry, enumerable: true, writable: true, configurable: true });
       }
