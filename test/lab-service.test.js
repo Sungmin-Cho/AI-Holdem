@@ -3,6 +3,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
@@ -914,41 +915,48 @@ test('the live solve can be continued however many spots were made since, and so
 });
 
 test('#445: the cores are asked of the system once, as the service is made, and nothing waits for the answer: a solve that comes first takes the formula\'s count, and closing aborts the lookup', async (t) => {
-  const asked = [];
-  let answer;
-  const worker = silentWorker();
-  worker.postMessage = (message) => {
-    worker.posted.push(message);
-    if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 400 } } }));
-  };
-  let playing = false;
-  const { service } = lab(t, { createWorker: () => worker, playing: () => playing, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
-    threads: ({ signal }) => { asked.push(signal); return new Promise((resolve) => { answer = resolve; }); } });
-  assert.equal(asked.length, 1, 'asked as the service is made');
-  const spot = await service.spot(RIVER, () => {});
-  const first = await service.solve({ spotId: spot.spotId, iterations: 400 });
-  // The answer, another count, does not change the solve under way (r4, both seats): a game, then none, tells it its
-  // own count back.
-  const later = solverThreads() + 3;
-  answer(later);
-  await sleep(0);
-  const status = { iteration: 1, revision: 1, running: true, target: 400 };
-  let heard = 0;
-  for (const game of [true, false]) {
-    playing = game;
-    worker.emit('message', { event: 'progress', status, notices: heard });
+  // The formula's count on a machine of 16 logical cores and on one of 4 (6 threads and 1): the second is CI's (r5,
+  // astra: with one thread, a game changes nothing a solve is told).
+  for (const logical of [16, 4]) {
+    const parallelism = t.mock.method(os, 'availableParallelism', () => logical);
+    const formula = solverThreads();
+    assert.equal(formula, logical === 16 ? 6 : 1);
+    const asked = [];
+    let answer;
+    const worker = silentWorker();
+    worker.postMessage = (message) => {
+      worker.posted.push(message);
+      if (message.type === 'start') queueMicrotask(() => worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, target: 400 } } }));
+    };
+    const notices = () => worker.posted.filter((message) => message.type === 'threads').map((message) => message.active);
+    let playing = false;
+    const { service } = lab(t, { createWorker: () => worker, playing: () => playing, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
+      threads: ({ signal }) => { asked.push(signal); return new Promise((resolve) => { answer = resolve; }); } });
+    assert.equal(asked.length, 1, 'asked as the service is made');
+    const spot = await service.spot(RIVER, () => {});
+    const first = await service.solve({ spotId: spot.spotId, iterations: 400 });
+    // The answer, another count, does not change the solve under way (r4, both seats): a game, then none, tells it its
+    // own count back. What it heard is what it was told.
+    const later = formula + 3;
+    answer(later);
     await sleep(0);
-    heard += 1;
+    const status = { iteration: 1, revision: 1, running: true, target: 400 };
+    for (const game of [true, false]) {
+      playing = game;
+      worker.emit('message', { event: 'progress', status, notices: notices().length });
+      await sleep(0);
+    }
+    assert.deepEqual(notices(), formula > 1 ? [1, formula] : [], `${logical} logical cores`);
+    const other = await service.spot(TURN, () => {});
+    await service.solve({ spotId: other.spotId, iterations: 400, replace: first.solveId });
+    const starts = worker.posted.filter((message) => message.type === 'start').map(({ workers, active }) => [workers, active]);
+    assert.deepEqual(starts, [[formula, formula], [later, later]]);
+    assert.equal(asked.length, 1, 'once');
+    assert.equal(asked[0].aborted, false);
+    await service.dispose();
+    assert.equal(asked[0].aborted, true, 'aborted as it closes');
+    parallelism.mock.restore();
   }
-  assert.deepEqual(worker.posted.filter((message) => message.type === 'threads').map((message) => message.active), [1, solverThreads()]);
-  const other = await service.spot(TURN, () => {});
-  await service.solve({ spotId: other.spotId, iterations: 400, replace: first.solveId });
-  const starts = worker.posted.filter((message) => message.type === 'start').map(({ workers, active }) => [workers, active]);
-  assert.deepEqual(starts, [[solverThreads(), solverThreads()], [later, later]]);
-  assert.equal(asked.length, 1, 'once');
-  assert.equal(asked[0].aborted, false);
-  await service.dispose();
-  assert.equal(asked[0].aborted, true, 'aborted as it closes');
 });
 
 test('#445: a lookup of the cores that never answers holds nothing: the start goes out at once, its reply deadline runs from it, and closing during it fails the solve, as main\'s did', async (t) => {
@@ -1202,14 +1210,20 @@ test('#445: the job itself says with its answers how many notices it heard: a se
   let playing = false;
   const { service } = lab(t, { createWorker: () => worker, threads: () => 4, playing: () => playing });
   const spot = await service.spot(RIVER, () => {});
-  await solved(service, spot.spotId, { iterations: 2 });
+  const shown = [await solved(service, spot.spotId, { iterations: 2 })];
   const changes = 3 * LAB_LIMITS.pending;
   for (let k = 1; k <= changes; k += 1) {
     playing = !playing;
-    await solved(service, spot.spotId, { iterations: 2 + k });
+    shown.push(await solved(service, spot.spotId, { iterations: 2 + k }));
   }
   assert.equal(events.includes('progress'), false, 'no progress was said');
   assert.deepEqual(sent, Array.from({ length: changes }, (_, k) => (k % 2 ? 4 : 1)));
+  // What the service shows, with notices heard (r5, astra): neither count is in a status, a solve or a node.
+  const { solveId, revision } = shown.at(-1);
+  shown.push(service.status(solveId));
+  await service.node({ solveId, path: [], revision }, (payload) => shown.push(payload));
+  assert.equal(shown.length, changes + 3);
+  assert.equal(/"(notices|heard)"/.test(JSON.stringify(shown)), false, JSON.stringify(shown).slice(0, 300));
 });
 
 test('#445: while a solve runs, whether a game is under way is looked at once when it starts and on progress no more often than every so often', async (t) => {
@@ -1328,14 +1342,27 @@ test('#445: a solve retired while an answer waits at the gate lets nothing out, 
   assert.deepEqual([hold, sink.sent.length, trainerRows(store).length, service.status(started.solveId).state], [null, 0, 0, 'failed']);
 });
 
-test('a solver that cannot be made throws what its constructor threw, as main\'s did, and the next one is tried', async (t) => {
+test('a solver that cannot be made throws what its constructor threw, as main\'s did, over HTTP too, and leaves every place for the next requests', async (t) => {
   // r4, astra: main let the error of `createWorker()` through, and the route answered it as an internal error (500
-  // ERROR); a service that turned it into LAB_FAILED answered 500 LAB_FAILED.
+  // ERROR); a service that turned it into LAB_FAILED answered 500 LAB_FAILED. r5, astra: as many failures in a row as
+  // there are places for solve requests, then a solve: none of them kept its place.
   let calls = 0;
   const thrown = Object.assign(new Error('injected'), { code: 'ERR_WORKER_INIT_FAILED' });
-  const { service } = lab(t, { createWorker: () => { calls += 1; if (calls === 1) throw thrown; return startLabSolver(); } });
+  const fails = LAB_LIMITS.queued;
+  const { service } = lab(t, { createWorker: () => { calls += 1; if (calls <= fails) throw thrown; return startLabSolver(); } });
   const spot = await service.spot(RIVER, () => {});
   await assert.rejects(service.solve({ spotId: spot.spotId, iterations: 5 }), (error) => error === thrown);
+  const TOKEN = 'lab-service-http';
+  const handle = await startDrillServer({ storeDir: createOwnedTempDir('lab-service'), token: TOKEN, labService: service });
+  t.after(() => handle.close());
+  const answers = [];
+  for (let k = 1; k < fails; k += 1) {
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/solve`, { method: 'POST',
+      headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify({ spotId: spot.spotId, iterations: 5 }) });
+    answers.push([response.status, await response.json()]);
+  }
+  assert.deepEqual(answers, Array.from({ length: fails - 1 }, () => [500, { ok: false, code: 'ERROR' }]));
+  assert.equal(calls, fails);
   assert.equal((await solved(service, spot.spotId, { iterations: 5 })).state, 'done');
 });
 

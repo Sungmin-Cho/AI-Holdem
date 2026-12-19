@@ -405,7 +405,11 @@ const unanswered = (result) => /"(NO_ANSWER|DID_NOT_STOP)"/.test(JSON.stringify(
 function parting(a, b, at = '') {
   if (Object.is(a, b)) return null;
   if (a && b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)) {
+    // An array's length and a key that is there on one side only part them too (r5, sol: an empty slot added at the end
+    // of an array, which the route sends as a null, had the same keys).
+    if (Array.isArray(a) && a.length !== b.length) return `${at || '(top)'}: before ${a.length} entries, now ${b.length}`;
     for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      if (Object.hasOwn(a, key) !== Object.hasOwn(b, key)) return `${at}.${key}: there ${Object.hasOwn(a, key) ? 'before only' : 'now only'}`;
       const found = parting(a[key], b[key], `${at}.${key}`);
       if (found) return found;
     }

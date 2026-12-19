@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import v8 from 'node:v8';
 import { MessageChannel, Worker } from 'node:worker_threads';
-import { LAB_REQUEST_BOUNDS } from '../tools/drill-server.js';
+import { LAB_REQUEST_BOUNDS, startDrillServer } from '../tools/drill-server.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { createOutbox, SEND_LIMITS } from '../tools/lab-solver-child.js';
 import { CHILD_FLAG, CHILD_PROTOCOL, END_ASKS, PARENT_PIPE, startLabSolver } from '../tools/lab-solver-process.js';
@@ -575,45 +575,131 @@ test('a write of the failure refused before a byte left gets through when tried 
 
 // The places where a solve asks for large arrays, and a heap that fills up: a solver thread of its own, in which the
 // copy of the storage does not get what it needs.
-test('a solver thread that runs out of memory is a solve that failed like any other', async (t) => {
-  const cases = {
-    'its heap is full (the thread dies)': 'const hoard = []; for (;;) hoard.push([hoard.length]);',
-    // A length no array can have: the RangeError every system throws alike. (One the allocator itself refuses can take
-    // the whole process down in V8 instead: an end with no word before it, which is a failed solve too.)
-    'an array cannot be made (the thread says so)': 'Object.getPrototypeOf(Int8Array.prototype).slice = () => new Float64Array(Number.MAX_SAFE_INTEGER);',
-  };
-  for (const [label, body] of Object.entries(cases)) {
+//
+// A full heap is told by the thread (ERR_WORKER_OUT_OF_MEMORY: outcome ①) or, where V8 cannot turn it into the thread's
+// end, ends the whole child (FatalProcessOutOfMemory, a SIGABRT: outcome ②; seen on Linux Node 22, d14). Both are a failed
+// solve, and the study service goes on. In main, whose solver thread ran in the study service's own process, ② ended the
+// study service. Which outcome came is decided by what comes first, what the child says of the solve's end or the child's
+// end, and said in a diagnostic line; anything else (neither within the bound, another code, the service not answering)
+// fails. The last case has ② on every platform: the child is aborted, by the test, where V8 would end it.
+test('a solver thread that runs out of memory is a solve that failed like any other: the thread says so (①), or V8 ends the whole child for it (②); the study service goes on, and the next solve is a new child\'s', async (t) => {
+  const TOKEN = 'lab-solver-process-http';
+  const TURN = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'turn', flopLine: 'xx', board: ['Ks', '9d', '4c', '7h'], tree: 'light' };
+  const cases = [
+    ['its heap is full', 'const hoard = []; for (;;) hoard.push([hoard.length]);', ['①', '②']],
+    // A length no array can have: the RangeError every system throws alike.
+    ['an array cannot be made (the thread says so)', 'Object.getPrototypeOf(Int8Array.prototype).slice = () => new Float64Array(Number.MAX_SAFE_INTEGER);', ['①']],
+    ['the child is aborted where V8 would end it', 'parentPort.postMessage({ abortChild: true }); return;', ['②']],
+  ];
+  for (const [label, body, outcomes] of cases) {
     // Comes in when the thread is asked for the copy, before the thread's own handler.
     const thread = script(`
       import { parentPort } from 'node:worker_threads';
       const on = parentPort.on.bind(parentPort);
       parentPort.on = (type, listener) => on(type, (message) => { if (message?.type === 'copy') { ${body} } return listener(message); });
       await import(${JSON.stringify(tool('solver-worker-thread.js'))});`);
-    // (Its standard error is read: what a wait that ran out says, the end of it included.)
-    const { solver, pid, until, heard, exited } = await solverHere(t, { stderr: true, file: childFile(`
+    const failing = childFile(`
       const threads = (await import('node:worker_threads')).default;
       const { Worker } = threads;
       threads.Worker = class extends Worker {
         constructor(file, options) {
           if (!options.workerData.role) { super(file, options); return; }
           super(new URL(${JSON.stringify(thread.href)}), { ...options, resourceLimits: { maxOldGenerationSizeMb: 48 } });
+          // Before the child's own listener: what V8 does when it cannot go on.
+          this.on('message', (message) => { if (message?.abortChild) process.abort(); });
           this.on('error', (error) => process.send({ thread: error.code }));
         }
       };
       (await import('node:module')).syncBuiltinESMExports();
-      serve();`) });
-    solver.postMessage({ ...START, spec: normalizeSpec(presetSpec('turn', 'light')), target: 3 });
-    // A wait that runs out says which case it was (r2, sol), beside what was seen meanwhile.
-    // (A new assertion: the runner prints the stack, made with the first message.)
-    const labelled = (waiting) => waiting.catch((error) => assert.fail(`${label}: ${error.message}`));
-    const failed = await labelled(until((message) => message.event && message.event !== 'progress'));
-    assert.deepEqual([failed.event, failed.code, failed.status.iteration, failed.status.stopped], ['failed', 'SOLVER_INTERNAL', 3, 'failed'], label);
-    assert.equal(heard.some((message) => message.thread === 'ERR_WORKER_OUT_OF_MEMORY'), label.startsWith('its heap'), label);
-    solver.postMessage({ id: 2, type: 'node', path: [] });
-    assert.equal((await labelled(until((message) => message.id === 2))).code, 'LAB_FAILED', label);
-    assert.equal(alive(pid), true, label);
-    await solver.terminate();
-    assert.equal(await within(exited), true, label);
+      serve();`);
+    const store = createOwnedTempDir('lab-solver-process');
+    const made = [];
+    const service = createLabService({ storeDir: store, threads: () => 1, limits: { ...LAB_LIMITS, goalShare: 0 },
+      createWorker: () => {
+        assert.ok(made.every(({ solver }) => goneFor(solver)), 'never two at once');
+        // (Its standard error is read: what a wait that ran out says, the end of it included.)
+        const relay = relayed({ stderr: true });
+        const solver = startLabSolver({ file: made.length ? childFile() : failing, relay: RELAY_ENTRY, spawnModule: relay.spawnModule });
+        const one = { solver, relay, heard: [], errors: [], exited: null };
+        one.exited = new Promise((resolve) => { solver.once('exit', resolve); });
+        solver.on('message', (message) => one.heard.push(message));
+        solver.on('error', (error) => one.errors.push(error));
+        made.push(one);
+        return solver;
+      } });
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
+    t.after(async () => {
+      await handle.close();
+      await service.dispose();
+      for (const { solver, relay } of made) { await within(solver.terminate()); relay.close(); }
+    });
+    const http = async (route, body) => {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, body ? { method: 'POST',
+        headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(body) }
+        : { headers: { 'x-drill-token': TOKEN, connection: 'close' } });
+      return [response.status, await response.json()];
+    };
+    /** What was seen of the first child by now, for a failure to say. */
+    const seen = () => {
+      const { solver, heard, errors, relay } = made[0];
+      const err = relay.stderr();
+      return [
+        `the child ${solver.child.exit ? `ended (code ${solver.child.exit.code}, signal ${solver.child.exit.signal})` : 'not seen to end'}`,
+        `${heard.length} messages, the last: ${heard.slice(-2).map((message) => JSON.stringify(message, (key, value) => (key === 'status' ? undefined : value)).slice(0, 120)).join('; ') || 'none'}`,
+        `solver errors: ${errors.map((error) => error?.code).join(', ') || 'none'}`,
+        `the child's standard error${err ? ` (${err.bytes} bytes, ${err.complete ? 'read to its end' : 'not read to its end yet'}): ${JSON.stringify(err.stderr.split('\n').filter(Boolean).slice(-4).join('\n').slice(-600))}` : ': nothing'}`,
+      ].join('; ');
+    };
+    const { spotId } = await service.spot(TURN, () => {});
+    const [posted, first] = await http('solve', { spotId, iterations: 3 });
+    assert.equal(posted, 200, `${label}: ${JSON.stringify(first)}`);
+    const { solveId } = first.solve;
+    const one = made[0];
+    const pid = await one.solver.childPid;
+    const ended = (message) => message.event && message.event !== 'progress';
+    // Whichever comes first: what the child says of the solve's end, or the child's end.
+    let outcome = null;
+    for (const start = performance.now(); !outcome; await sleep(5)) {
+      if (one.heard.some(ended)) outcome = '①';
+      else if (one.errors.length || one.solver.child.exit) outcome = '②';
+      else if (performance.now() - start >= BOUND_MS) assert.fail(`${label}: neither the solve's end nor the child's within ${BOUND_MS} ms (${seen()})`);
+    }
+    assert.ok(outcomes.includes(outcome), `${label}: outcome ${outcome}, not one of ${outcomes.join(' ')} (${seen()})`);
+    if (outcome === '①') {
+      const failed = one.heard.find(ended);
+      assert.deepEqual([failed.event, failed.code, failed.status.iteration, failed.status.stopped], ['failed', 'SOLVER_INTERNAL', 3, 'failed'], `${label} (${seen()})`);
+      assert.equal(one.heard.some((message) => message.thread === 'ERR_WORKER_OUT_OF_MEMORY'), label.startsWith('its heap'), label);
+    } else {
+      // Its end seen, as an end by a signal (on Windows, which has no signals, an exit code other than 0); the solver
+      // says so, as a worker that died does, and nothing of the solve's end was said.
+      assert.equal(await within(one.exited), true, `${label}: the solver ended (${seen()})`);
+      const { code, signal } = one.solver.child.exit;
+      if (process.platform === 'win32') assert.ok(signal === null && Number.isInteger(code) && code !== 0, `${label}: ${code} ${signal}`);
+      else assert.ok(code === null && typeof signal === 'string', `${label}: ${code} ${signal}`);
+      assert.deepEqual(one.errors.map((error) => error?.code), ['LAB_CHILD_ENDED'], `${label} (${seen()})`);
+      assert.equal(one.heard.some(ended), false, `${label}: no end of the solve was said`);
+      assert.notEqual(await goneWithin(pid), null, `${label}: it is gone`);
+    }
+    // The study service goes on, over HTTP: the solve failed, a question of it fails, and the next solve is a new child's.
+    const status = async (id) => {
+      for (const start = performance.now(); ; await sleep(5)) {
+        const [code, answer] = await http(`solve?id=${id}`);
+        assert.equal(code, 200, `${label}: ${JSON.stringify(answer)}`);
+        if (answer.solve.state !== 'running') return answer.solve;
+        assert.ok(performance.now() - start < BOUND_MS, `${label}: the service hears its end (${seen()})`);
+      }
+    };
+    assert.equal((await status(solveId)).state, 'failed', label);
+    assert.deepEqual(await http('node', { solveId, path: [] }), [500, { ok: false, code: 'LAB_FAILED' }], label);
+    assert.deepEqual([one.errors.length > 0, alive(pid)], outcome === '①' ? [false, true] : [true, false], `${label}: the child stays only while it can answer`);
+    const [again, next] = await http('solve', { spotId, iterations: 3 });
+    assert.equal(again, 200, `${label}: ${JSON.stringify(next)}`);
+    const done = await status(next.solve.solveId);
+    assert.deepEqual([done.state, done.iteration, made.length, done.solveId === solveId], ['done', 3, 2, false], label);
+    assert.notEqual(await made[1].solver.childPid, pid, `${label}: another process`);
+    assert.equal(goneFor(one.solver), true, `${label}: the first child is gone`);
+    const how = one.solver.child.exit;
+    t.diagnostic(`out of memory, ${label}: outcome ${outcome}${outcome === '②' ? ` (the child ended: code ${how.code}, signal ${how.signal})` : ''} (${process.platform}, Node ${process.versions.node})`);
   }
 });
 
@@ -1325,11 +1411,17 @@ test('from a solver\'s own end to the lab service hearing it, the child\'s again
     const thread = new Worker(dying, { execArgv: [] });
     const shared = new SharedArrayBuffer(8);
     let heardAt = null;
-    thread.on('error', () => { heardAt ??= performance.timeOrigin + performance.now(); });
+    const errors = [];
+    thread.on('error', (error) => { heardAt ??= performance.timeOrigin + performance.now(); errors.push(error.message); });
     const exited = new Promise((resolve) => { thread.once('exit', resolve); });
     thread.postMessage(shared);
-    await exited;
-    worker.push(heardAt - new Float64Array(shared)[0]);
+    // As the child's half: its death told once, after it died, within the bound (r5, astra: a reference that exited
+    // without its error measured nothing and was taken).
+    assert.equal(await within(exited), true, `main's worker, round ${k}: it ended`);
+    const diedAt = new Float64Array(shared)[0];
+    assert.deepEqual(errors, ['dies'], `main's worker, round ${k}`);
+    assert.ok(diedAt > 0 && heardAt > diedAt, `main's worker, round ${k}: heard after it died`);
+    worker.push(heardAt - diedAt);
   }
   t.diagnostic(`from a solver's own end to the service hearing it (${process.platform}, Node ${process.versions.node}, ${ROUNDS} each): child ${stats(child)}; main's worker ${stats(worker)}`);
 });

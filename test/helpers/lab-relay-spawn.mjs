@@ -75,15 +75,17 @@ export function spawnChild(program, args, spawnOptions) {
     let tail = '';
     let bytes = 0;
     let due = null;
-    const tell = (complete) => { if (due) clearTimeout(due); due = null; say({ stderr: tail, bytes, complete }); };
+    // Once read to its end it stays so, whatever is said after (r5, astra: an exit after the end said `false`).
+    let complete = false;
+    const tell = () => { if (due) clearTimeout(due); due = null; say({ stderr: tail, bytes, complete }); };
     child.stderr.on('data', (chunk) => {
       bytes += chunk.length;
       tail = (tail + decoder.write(chunk)).slice(-4096);
-      if (!due) { due = setTimeout(() => tell(false), 100); due.unref(); }
+      if (!due) { due = setTimeout(tell, 100); due.unref(); }
     });
-    child.stderr.on('end', () => { tail = (tail + decoder.end()).slice(-4096); tell(true); });
+    child.stderr.on('end', () => { tail = (tail + decoder.end()).slice(-4096); complete = true; tell(); });
     // Said at its exit as well (r4, astra): a relay that quits on the exit may not stay for the pipe's end.
-    child.prependOnceListener('exit', () => tell(false));
+    child.prependOnceListener('exit', tell);
   }
   if (mode === 'thread-ends') { say({ pid: child.pid }); process.exit(1); }
   child.prependOnceListener('exit', () => { say({ exitAt: performance.timeOrigin + performance.now() }); });

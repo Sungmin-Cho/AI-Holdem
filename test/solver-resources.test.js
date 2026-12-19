@@ -92,47 +92,84 @@ const blockFor = (ms) => { const start = performance.now(); while (performance.n
 /** Whether no process has that pid now (signal 0 sends nothing). */
 const goneAtOS = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
 
+/** Resolves on the check phase after the next one: what was deferred to it has run. */
+const checkPhase = () => new Promise((resolve) => { setImmediate(() => setImmediate(resolve)); });
+/** Whether an `exit` (or a spawn `error`) of the child comes within `ms`. */
+const ended = (child, ms) => new Promise((resolve) => {
+  if (child.exitCode !== null || child.signalCode !== null) { resolve(true); return; }
+  const timer = setTimeout(() => resolve(false), ms);
+  const done = () => { clearTimeout(timer); resolve(true); };
+  child.once('exit', done);
+  child.once('error', done);
+});
+
 // (No pids are reused across this on Windows, where a process is held by its handle.)
 test('an abort from another child\'s exit, in the batch where libuv collected the helper too, signals nothing: its pid may be another process\'s by then', { skip: process.platform === 'win32' }, async () => {
   // r4, both seats: libuv collects every ended child of a batch before it announces any. An abort from the first one's
   // exit callback (a microtask after it too) finds the helper collected but not announced: no exit on its handle, and its
-  // pid free for another process. The kill decision waits for the check phase, by when the helper's end is known.
+  // pid free for another process. The kill decision waits for the check phase, by when the helper's end is known: an exit
+  // of its own, or a signal (r5, astra).
   const dir = createOwnedTempDir('solver-resources');
-  const says = path.join(dir, 'says.mjs');
-  fs.writeFileSync(says, `process.stdout.write('5');`);
-  const runs = [];
-  for (let run = 1; run <= 3; run += 1) {
-    const abort = new AbortController();
-    const kills = [];
-    let helper = null;
-    let premise = null;
-    // The sibling first: libuv announces a batch in the order the children were made.
-    const sibling = execFile(process.execPath, ['-e', ''], { windowsHide: true });
-    // Its own bound past the hold below: what the lookup's timer would kill is not what this test is about.
-    const looking = performanceCores({ platform: 'darwin', program: process.execPath, args: [says], timeoutMs: 10_000, signal: abort.signal, spawned: (child) => {
-      helper = child;
-      // Recorded, never sent: in the window the pid may be another process's.
-      child.kill = (signal) => { kills.push({ signal, gone: goneAtOS(child.pid), exitCode: child.exitCode, signalCode: child.signalCode }); return false; };
-    } });
-    const siblingEnded = new Promise((resolve) => { sibling.once('exit', () => {
-      premise = helper.exitCode === null && helper.signalCode === null && goneAtOS(helper.pid);
-      abort.abort();
-      resolve();
-    }); });
-    // Both end while this thread is held, and are collected in one batch when it is free.
-    blockFor(1500);
-    let bound;
-    const cores = await Promise.race([looking, new Promise((resolve) => { bound = setTimeout(() => resolve('no answer within 10 s'), 10_000); })]);
-    clearTimeout(bound);
-    await siblingEnded;
-    runs.push({ run, premise, cores, kills });
-    if (!premise) continue;
-    assert.deepEqual(kills, [], `run ${run}: nothing was signalled`);
-    assert.equal(cores, null, `run ${run}: aborted, what the helper said does not count`);
-    assert.deepEqual([helper.exitCode, helper.signalCode], [0, null], `run ${run}: it ended of itself`);
-    return;
+  const programs = {
+    exits: path.join(dir, 'exits.mjs'),
+    killed: path.join(dir, 'killed.mjs'),
+  };
+  fs.writeFileSync(programs.exits, `process.stdout.write('5');`);
+  fs.writeFileSync(programs.killed, `process.stdout.write('5', () => process.kill(process.pid, 'SIGKILL'));`);
+  for (const [how, program] of Object.entries(programs)) {
+    const runs = [];
+    let held = false;
+    for (let run = 1; run <= 3 && !held; run += 1) {
+      const abort = new AbortController();
+      const kills = [];
+      let helper = null;
+      let kill = null;
+      let premise = null;
+      // The sibling first: libuv announces a batch in the order the children were made.
+      const sibling = execFile(process.execPath, ['-e', ''], { windowsHide: true });
+      try {
+        const siblingEnded = new Promise((resolve) => {
+          sibling.once('exit', () => {
+            premise = helper !== null && helper.exitCode === null && helper.signalCode === null && goneAtOS(helper.pid);
+            abort.abort();
+            resolve(true);
+          });
+          sibling.once('error', () => resolve(false));
+        });
+        // Its own bound past the hold below: what the lookup's timer would kill is not what this test is about.
+        const looking = performanceCores({ platform: 'darwin', program: process.execPath, args: [program], timeoutMs: 10_000, signal: abort.signal, spawned: (child) => {
+          helper = child;
+          kill = child.kill.bind(child);
+          // Recorded, never sent: in the window the pid may be another process's.
+          child.kill = (signal) => { kills.push({ signal, gone: goneAtOS(child.pid), exitCode: child.exitCode, signalCode: child.signalCode }); return false; };
+        } });
+        // Both end while this thread is held, and are collected in one batch when it is free.
+        blockFor(1500);
+        let bound;
+        const cores = await Promise.race([looking, new Promise((resolve) => { bound = setTimeout(() => resolve('no answer within 10 s'), 10_000); })]);
+        clearTimeout(bound);
+        let siblingBound;
+        assert.equal(await Promise.race([siblingEnded, new Promise((resolve) => { siblingBound = setTimeout(() => resolve('no end'), 10_000); })]), true, `${how}, run ${run}: the sibling ended`);
+        clearTimeout(siblingBound);
+        // What the abort deferred has run (r5, astra: the answer can come before the check phase).
+        await checkPhase();
+        runs.push({ run, premise, cores, kills });
+        if (!premise) continue;
+        held = true;
+        assert.deepEqual(kills, [], `${how}, run ${run}: nothing was signalled`);
+        assert.equal(cores, null, `${how}, run ${run}: aborted, what the helper said does not count`);
+        assert.deepEqual([helper.exitCode, helper.signalCode], how === 'exits' ? [0, null] : [null, 'SIGKILL'], `${how}, run ${run}: it ended of itself`);
+      } finally {
+        // Through their own handles, from the check phase, if they have not ended (r5, sol): a sibling that failed to
+        // start, a helper whose bound the recorder took.
+        await checkPhase();
+        for (const [child, signal] of [[sibling, (s) => sibling.kill(s)], [helper, kill]]) {
+          if (child && signal && child.pid > 0 && child.exitCode === null && child.signalCode === null) { signal('SIGKILL'); await ended(child, 5000); }
+        }
+      }
+    }
+    assert.ok(held, `${how}: premise not met (retried 3 times): the helper was not collected unannounced in the sibling's batch: ${JSON.stringify(runs)}`);
   }
-  assert.fail(`premise not met (retried 3 times): the helper was not collected unannounced in the sibling's batch: ${JSON.stringify(runs)}`);
 });
 
 test('an abort of a lookup whose helper was never made signals nothing', async () => {
