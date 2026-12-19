@@ -6,6 +6,7 @@ on:
       - 'test/helpers/benchmark-study-lifecycle.mjs'
       - 'test/helpers/study-benchmark-evidence.mjs'
       - 'test/helpers/report-study-benchmark.mjs'
+      - 'test/helpers/run-paired-study-benchmark.mjs'
       - '.github/workflows/study-lifecycle-benchmark.yml'
   workflow_dispatch:
 permissions:
@@ -39,16 +40,7 @@ jobs:
       - name: Bounded cold dependency preparation
         run: node candidate/test/helpers/windows-privacy-probe.mjs --cold-start
       - name: Paired same-runner fresh and warm lifecycle samples
-        run: |
-          $failed = $false
-          for ($rep = 0; $rep -lt 3; $rep++) {
-            $order = if ($rep % 2 -eq 0) { @('baseline','candidate') } else { @('candidate','baseline') }
-            foreach ($revision in $order) {
-              node candidate/test/helpers/benchmark-study-lifecycle.mjs --implementation $revision --label "$revision-$rep" --repeats 1 --warm 10 --out "evidence/$revision-$rep.json"
-              if ($LASTEXITCODE -ne 0) { $failed = $true }
-            }
-          }
-          if ($failed) { exit 1 }
+        run: node candidate/test/helpers/run-paired-study-benchmark.mjs
       - name: Compare paired request and proof measurements
         if: always()
         env:
