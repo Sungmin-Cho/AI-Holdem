@@ -101,7 +101,7 @@ import {createOwnedTempDir} from './helpers/owned-fixtures.mjs';
 function report(records){
   const root=createOwnedTempDir('holdem-benchmark-report-411');
   for(const r of records) fs.writeFileSync(path.join(root,r.label+'.json'),JSON.stringify(r));
-  const env={...process.env};delete env.NODE_TEST_CONTEXT;delete env.GITHUB_STEP_SUMMARY;
+  const env={...process.env,BENCHMARK_CANDIDATE_SHA:'a'.repeat(40)};delete env.NODE_TEST_CONTEXT;delete env.GITHUB_STEP_SUMMARY;
   const out=spawnSync(process.execPath,['test/helpers/report-study-benchmark.mjs',root],{encoding:'utf8',env,timeout:10000});
   return {status:out.status,stdout:out.stdout,summary:JSON.parse(fs.readFileSync(path.join(root,'paired-summary.json')))};
 }
