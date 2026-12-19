@@ -1380,12 +1380,12 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
 // its last read fell after it let go — and a run whose premise did not hold is run again (three runs, then it fails with what
 // each saw, never skipped, a correct answer of such a run included). A run whose premise held fails at once on any other
 // answer than "read, not held": that is the product.
-async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
+async function readPidFileWhileHeldWithoutSharing(t, { goAfterCall = false } = {}) {
   const gameDir = createOwnedTempDir('holdem-384-holder-shared');
   const pidFile = path.join(gameDir, LOCK_NAME, 'pid');
   fs.mkdirSync(path.dirname(pidFile));
   fs.writeFileSync(pidFile, '4194300\n');
-  const holder = holdWithoutSharing(pidFile, { goFile: path.join(createOwnedTempDir('holdem-384-holder-go'), 'go'), holdMs: 300, goDelayMs });
+  const holder = holdWithoutSharing(pidFile, { goFile: path.join(createOwnedTempDir('holdem-384-holder-go'), 'go'), holdMs: 300 });
   try {
     await holder.held;
     const codes = []; // each read of the pid file: its refusal's code, or 'read'
@@ -1398,7 +1398,7 @@ async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
       readAt.push(Date.now());
       try { const text = realRead.call(this, file, ...rest); codes.push('read'); return text; } catch (error) {
         codes.push(error.code);
-        if (error.code === 'EBUSY' && codes.length === 1) { goAt = Date.now(); holder.go(); }
+        if (error.code === 'EBUSY' && codes.length === 1 && !goAfterCall) { goAt = Date.now(); holder.go(); }
         throw error;
       }
     });
@@ -1409,6 +1409,8 @@ async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
     try { held = hasLiveLockHolder(gameDir); } catch (error) { held = `threw ${error.code ?? error.message}`; } finally { readSeen.mock.restore(); }
     const elapsed = performance.now() - started;
     const endedAt = Date.now();
+    // The seam: a holder told to go only once the reader has given up — as late as a holder can be.
+    if (goAfterCall) { goAt = Date.now(); holder.go(); }
     // The holder's own account (it lets go on its own, 300 ms after it saw go).
     const exit = await within(holder.closed, 10_000, 'the holder did not close');
     const { goSeenAt, closedAt } = holder.times();
@@ -1422,7 +1424,7 @@ async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
     const premise = codes.at(-1) === 'read' || (letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS);
     const detail = `node ${process.versions.node}: ${held} after ${Math.round(elapsed)} ms, ${codes.length} reads (${codes.at(-1)}), longest gap between reads ${gap} ms; `
       + `holder: go sent ${goAt === null ? '?' : goAt - startedAt} ms, seen ${goSeenAt === null ? '?' : goSeenAt - startedAt} ms, let go ${letGoAfter ?? '?'} ms after the read began `
-      + `(the premise: that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most), exit ${exit}; ${holder.output()}`;
+      + `(the premise: a served read, or that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most), exit ${exit}; ${holder.output()}`;
     return { ok: codes.at(-1) === 'read' && held === false, premise, detail, held, codes, exit, letGoAfter };
   } finally {
     await holder.stop();
@@ -1440,14 +1442,14 @@ test('#384 Windows: hasLiveLockHolder waits for a program holding the pid file w
   assert.equal(outcome.exit, 0, outcome.detail);
 });
 
-// #475, deterministically: a holder that notices go past the reader's whole bound is what a loaded machine does now and
-// then. The reader's answer is then held — right — and the run says its premise did not hold; the next run, with a holder
+// #475, deterministically: a holder told to go only after the reader gave up is as late as a holder can be (a loaded machine
+// does it now and then, less). The reader's answer is then held — right — and the run says its premise did not hold; the next run, with a holder
 // on time, is the one the test judges.
-test('#475 Windows: a holder that notices go after the reader gave up is a premise that did not hold, and the next run is judged', async (t) => {
+test('#475 Windows: a holder that lets go after the reader gave up is a premise that did not hold, and the next run is judged', async (t) => {
   if (!WIN32) { t.skip('Windows sharing modes'); return; }
-  const late = await readPidFileWhileHeldWithoutSharing(t, { goDelayMs: DELETE_PENDING_WAIT_MS * 2 });
+  const late = await readPidFileWhileHeldWithoutSharing(t, { goAfterCall: true });
   assert.equal(late.premise, false, late.detail);
-  const outcome = await untilPremiseHolds((run) => readPidFileWhileHeldWithoutSharing(t, { goDelayMs: run === 1 ? DELETE_PENDING_WAIT_MS * 2 : 0 }),
+  const outcome = await untilPremiseHolds((run) => readPidFileWhileHeldWithoutSharing(t, { goAfterCall: run === 1 }),
     { what: '#475 a late holder' });
   assert.ok(outcome.run >= 2 && outcome.ok && outcome.unmet.length === outcome.run - 1, outcome.detail);
 });
