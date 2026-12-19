@@ -26,6 +26,7 @@ import { createSessionControl, retryControlWrite } from './session-control.js';
 import { HOST_ID, aiRowsOf, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types as utilTypes } from 'node:util';
 import {
   acquireOwnedLock,
   processStartTime,
@@ -8826,8 +8827,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       // Defined, not assigned: an own `__proto__` entry stays an entry.
       Object.defineProperty(out, key, { value: value === undefined ? null : value, enumerable: true, writable: true, configurable: true });
     }
-    // #409 boundary (14): an array's non-enumerable indices are not listed (`Object.keys`), so JSON's `null` for them is kept as
-    // `null`; reading every index up to `length` would let a sparse array with a huge `length` hold the stop.
+    // #409 boundary (14): an array's non-enumerable indices are not listed (`Object.keys`); JSON writes their values, this reading
+    // writes `null` for them; reading every index up to `length` would let a sparse array with a huge `length` hold the stop.
     if (array) {
       try {
         const { length } = source;
@@ -8849,7 +8850,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     };
     let recorded;
     try {
-      if (!isObjectValue(value) || value instanceof Number || value instanceof String || value instanceof Boolean) {
+      if (!isObjectValue(value) || utilTypes.isNumberObject(value) || utilTypes.isStringObject(value) || utilTypes.isBooleanObject(value)) {
         // #409: a boxed primitive is written as the value it holds.
         recorded = jsonEntry('details', value);
       } else {

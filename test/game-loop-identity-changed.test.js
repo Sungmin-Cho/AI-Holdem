@@ -1253,6 +1253,10 @@ for (const [name, makeError, expect] of [
   ['a message whose toJSON gives null', () => Object.defineProperty(new Error('x'), 'message', {
     value: { toJSON() { return null; } }, enumerable: true,
   }), { code: 'ERROR', thrownCode: undefined, message: null, thrownMessageIsRaw: true }],
+  // #409 r2: a details object whose prototype trap throws (a proxy) is not taken for a boxed primitive, and keeps its entries.
+  ['details that are a proxy whose prototype cannot be read', () => Object.assign(new Error('close'), {
+    code: 'CHILD_CLOSE_UNCONFIRMED', details: new Proxy({ pid: 4242 }, { getPrototypeOf() { throw new Error('no prototype'); } }),
+  }), { details: { pid: 4242 } }],
   // #409 14a: boxed primitives are written as the value they hold.
   ['details that are a boxed number', () => Object.assign(new Error('close'), {
     code: 'CHILD_CLOSE_UNCONFIRMED', details: new Number(7),
