@@ -5,6 +5,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {createOwnedTempDir} from './helpers/owned-fixtures.mjs';
+import {untilPremiseHolds} from './helpers/premise-retry.mjs';
 import {createSessionManager} from '../tools/session-manager.js';
 import {prepareGameSession} from '../tools/game-loop.js';
 import {JEV_CONFIG,JEV_CONFIG_LEGACY} from '../shared/opponent-runtime.js';
@@ -177,13 +178,39 @@ test('current-born JEV and non-JEV stores record no roll-forward on resume', {ti
 });
 const CANARY=0.4321;
 const FORBIDDEN=[/0\.4321/,/probabilities/,/classMass/,/selectedKey/,/"selection"\s*:/,/apiChoice/,/"unit"\s*:/];
-async function readSse(url,headers){
- const ac=new AbortController();const res=await fetch(url,{headers,signal:ac.signal});assert.equal(res.status,200,url);
- const reader=res.body.getReader(),decoder=new TextDecoder();let text='';const deadline=Date.now()+10000;
- while(!/(^|\n)data:.*\n\n/.test(text)&&Date.now()<deadline){const {value,done}=await reader.read();if(done)break;text+=decoder.decode(value,{stream:true});}
- ac.abort();assert.match(text,/(^|\n)data:/,`no SSE frame from ${url}`);return text;
+// #475: while a game is played, a read through the app's relay proxy can be refused with 503 RELAY_UNAVAILABLE on any of
+// its channels, host and seated and spectator alike: the proxy re-proves the relay on every request (tools/relay-access.js,
+// #270) and reads the engine's state.json to do it, which the loop replaces (rename) at every step — a request that meets
+// the replacement can be refused, and by the proxy's own contract is retryable (the cause of the refusal is not told to the
+// client; the reasons of tools/relay-access.js all say the relay could not be proved for this request, and the request
+// may be made again). That is not what this test is about (what the channels carry), so a read refused so — the body is
+// exactly {"code":"RELAY_UNAVAILABLE"} and the game was played before and after — is read again at once, three reads in
+// all, then the test fails with what each said. Any other answer is judged at once.
+async function readLiveOnce({kind,url,headers,fetchFn}){
+ if(kind==='snapshot'){const res=await fetchFn(`${url}/snapshot`,{headers});return {status:res.status,text:await res.text()};}
+ const ac=new AbortController();
+ try{
+  const res=await fetchFn(`${url}/events`,{headers,signal:ac.signal});
+  if(res.status!==200)return {status:res.status,text:await res.text()};
+  const reader=res.body.getReader(),decoder=new TextDecoder();let text='';const deadline=Date.now()+10000;
+  while(!/(^|\n)data:.*\n\n/.test(text)&&Date.now()<deadline){const {value,done}=await reader.read();if(done)break;text+=decoder.decode(value,{stream:true});}
+  return {status:200,text};
+ }finally{ac.abort();}
 }
-test('private JEV values never reach host, participant, spectator, summary, export or replay channels', {timeout:process.platform==='win32'?300000:90000},async t=>{
+async function readLive({kind,url,headers,name,state,fetchFn=(...args)=>globalThis.fetch(...args)}){
+ const outcome=await untilPremiseHolds(async run=>{
+  if(run>1)await new Promise(r=>setImmediate(r));
+  const before=state(),got=await readLiveOnce({kind,url,headers,fetchFn}),after=state();
+  // The refusal itself, as the proxy writes it and nothing more (a body that says more is judged), of a game played throughout.
+  let exact=false;try{exact=got.status===503&&assert.deepEqual(JSON.parse(got.text),{code:'RELAY_UNAVAILABLE'})===undefined;}catch{exact=false;}
+  const refused=exact&&before==='playing'&&after==='playing';
+  return {ok:got.status===200,premise:!refused,status:got.status,text:got.text,detail:`${name} ${kind} ${got.status} ${got.status===200?'':got.text.slice(0,120)} while the game was ${before} (then ${after})`};
+ },{what:`${name} ${kind}`});
+ assert.equal(outcome.status,200,`${outcome.detail}${outcome.unmet.length?` (after ${outcome.unmet.join(' | ')})`:''}`);
+ if(kind==='events')assert.match(outcome.text,/(^|\n)data:/,`no SSE frame from ${url}`);
+ return {text:outcome.text,reads:outcome.run};
+}
+async function canaryRun(t,{refuseOnce=false}={}){
  const {startAppServer}=await import('../tools/app-server.js');
  const TOKEN='c'.repeat(64),oldKey=process.env.TYPESAFE_API_KEY,oldFetch=globalThis.fetch;process.env.TYPESAFE_API_KEY='synthetic';
  globalThis.fetch=async(url,opts)=>{
@@ -220,10 +247,24 @@ test('private JEV values never reach host, participant, spectator, summary, expo
  // Positive first: the canary is stored privately and its decision was accepted.
  await waitMoving(async()=>{await act();return canaryStored()&&ls().metrics.some(x=>x.outcome==='jev_accepted');},moved,'the canary decision');
  const live={admin:JSON.stringify(m.snapshot()),app:await (await fetch(`${app.origin}/api/app`,{headers:host})).text()};
+ const state=()=>m.snapshot().state,reads={};
+ let refusals=0;
+ // The seam (#475): the proxy's read of state.json is refused once, as when the loop replaced it just then.
+ const refuseNextStateRead=()=>{
+  const real=fs.lstatSync;let spent=false;
+  const mocked=t.mock.method(fs,'lstatSync',function lstatSeen(file,...rest){
+   if(!spent&&path.resolve(String(file))===path.join(dir,'state.json')&&new Error().stack.includes('relay-access.js')){spent=true;refusals++;throw Object.assign(new Error('state.json is being replaced'),{code:'EIO'});}
+   return real.call(this,file,...rest);
+  });
+  return ()=>mocked.mock.restore();
+ };
  for(const [name,url,headers] of [['host',`${app.origin}/api/game/${gameId}`,hostGame()],['seated',`${pub}/api/p/game/${gameId}`,as(seated)],['spectator',`${pub}/api/p/game/${gameId}`,as(watcher)]]){
-  const res=await fetch(`${url}/snapshot`,{headers});assert.equal(res.status,200,name);live[`${name}-snapshot`]=await res.text();
-  live[`${name}-events`]=await readSse(`${url}/events`,headers);
+  const unarm=refuseOnce&&name==='spectator'?refuseNextStateRead():()=>{};
+  try{const got=await readLive({kind:'snapshot',url,headers,name,state});live[`${name}-snapshot`]=got.text;reads[`${name}-snapshot`]=got.reads;}finally{unarm();}
+  const sse=await readLive({kind:'events',url,headers,name,state});live[`${name}-events`]=sse.text;
  }
+ if(refuseOnce){assert.equal(refusals,1,'the refusal was injected once');assert.ok(reads['spectator-snapshot']>=2,`and the refused read was read again (${reads['spectator-snapshot']} reads)`);}
+ else assert.ok(Object.values(reads).every(n=>n>=1));
  const lock=read(path.join(dir,'lock.json'));
  live.relay=await (await fetch(`http://127.0.0.1:${lock.port}/api/snapshot?token=${lock.sessionToken}`)).text();
  await waitMoving(async()=>{await act();return ['completed','ended'].includes(m.snapshot().state);},moved,'the end of the game');
@@ -242,6 +283,37 @@ test('private JEV values never reach host, participant, spectator, summary, expo
  const privateText=fs.readFileSync(path.join(dir,'loop-state.json'),'utf8');for(const pattern of FORBIDDEN)assert.match(privateText,pattern);
  for(const [name,text] of Object.entries({...live,...done}))for(const pattern of FORBIDDEN)assert.doesNotMatch(text,pattern,`${name} leaks ${pattern}`);
  const log=fs.readFileSync(path.join(dir,'loop.log'),'utf8');for(const pattern of FORBIDDEN)assert.doesNotMatch(log,pattern,`loop.log leaks ${pattern}`);
+}
+const CANARY_TIMEOUT=process.platform==='win32'?300000:90000;
+test('private JEV values never reach host, participant, spectator, summary, export or replay channels', {timeout:CANARY_TIMEOUT},t=>canaryRun(t));
+// #475, deterministically: the same game with one read of the spectator's snapshot refused as the proxy refuses a request that
+// meets the loop's replacement of state.json. The read is read again and the channels are searched all the same.
+test('#475 a spectator read refused with 503 RELAY_UNAVAILABLE while the game is played is read again, and the channels still carry no private JEV value', {timeout:CANARY_TIMEOUT},t=>canaryRun(t,{refuseOnce:true}));
+
+// #475: what a refused live read costs, on any platform.
+test('#475 a live read is read again only for the proxy\'s retryable refusal of a game that is played, three reads in all', async()=>{
+ const answer=(status,body)=>()=>new Response(typeof body==='string'?body:JSON.stringify(body),{status});
+ const script=(...steps)=>{const calls=[];return {calls,fetchFn:async()=>{const step=steps[calls.length];calls.push(step.name);return step();}};};
+ const refused=Object.assign(answer(503,{code:'RELAY_UNAVAILABLE'}),{});
+ const ok=answer(200,{view:{}});
+ const read=(seen,state='playing')=>readLive({kind:'snapshot',url:'http://x/y',headers:{},name:'spectator',state:()=>state,fetchFn:seen.fetchFn});
+ // Refused once, then served: the second read is the one that counts.
+ let seen=script(refused,ok);
+ assert.equal((await read(seen)).reads,2);assert.equal(seen.calls.length,2);
+ // Refused every time: it fails after three reads, with what they said — not skipped, not passed.
+ seen=script(refused,refused,refused,ok);
+ await assert.rejects(read(seen),/the premise did not hold in 3 runs \(it is not skipped\).*RELAY_UNAVAILABLE.*while the game was playing/s);
+ assert.equal(seen.calls.length,3);
+ // A game that left `playing` while the read was made is not retried, though the read says the same.
+ let states=['playing','finalizing'];seen=script(refused,ok);
+ await assert.rejects(readLive({kind:'snapshot',url:'http://x/y',headers:{},name:'spectator',state:()=>states.shift()??'finalizing',fetchFn:seen.fetchFn}),/spectator snapshot 503/);
+ assert.equal(seen.calls.length,1);
+ // Anything else is the product's answer, judged at once: a view that is not ready, a stale game, a refusal of a game that is over.
+ for(const [label,step,state] of [['view not ready',answer(503,{code:'VIEW_NOT_READY'}),'playing'],['stale game',answer(409,{code:'STALE_GAME'}),'playing'],['unavailable after the game ended',refused,'finalizing'],['unavailable without a code',answer(503,'down'),'playing'],['unavailable with more than its code',answer(503,{code:'RELAY_UNAVAILABLE',probabilities:[0.4321]}),'playing']]){
+  seen=script(step,ok);
+  await assert.rejects(read(seen,state),/spectator snapshot (503|409)/,label);
+  assert.equal(seen.calls.length,1,`${label}: not read again`);
+ }
 });
 
 test('#320 D2: the JEV game wait fails only when nothing moved for its quiet period', async () => {
