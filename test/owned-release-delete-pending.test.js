@@ -1374,11 +1374,12 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
 // past the bound instead answers held — the fail-closed answer — after the whole bound, never at once.
 //
 // #475: the holder is a process of its own, and a loaded machine may run it late: past the reader's bound the answer is held,
-// correctly, but that is not this test's case. So a run says whether its premise held — the holder let go early enough
-// that, whatever the longest wait of the reader between two of its reads (the call's start and end included: a reader held
-// up between reads is no more the product's than a late holder is), the reader's last read fell after it let go — and a run
-// whose premise did not hold is run again (three runs, then it fails with what each saw, never skipped, a correct answer
-// of such a run included). A run whose premise held fails at once on any other answer than "read, not held": that is the product.
+// correctly, but that is not this test's case. So a run says whether its premise held — the reader served its read (the
+// holder had let go), or the holder let go early enough that, whatever the longest wait of the reader between two of its
+// reads (the call's start and end included: a reader held up between reads is no more the product's than a late holder is),
+// its last read fell after it let go — and a run whose premise did not hold is run again (three runs, then it fails with what
+// each saw, never skipped, a correct answer of such a run included). A run whose premise held fails at once on any other
+// answer than "read, not held": that is the product.
 async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
   const gameDir = createOwnedTempDir('holdem-384-holder-shared');
   const pidFile = path.join(gameDir, LOCK_NAME, 'pid');
@@ -1416,7 +1417,9 @@ async function readPidFileWhileHeldWithoutSharing(t, { goDelayMs = 0 } = {}) {
     const gap = marks.reduce((most, at, index) => (index === 0 ? most : Math.max(most, at - marks[index - 1])), 0);
     // The one thing that does not depend on the load: the reader's first read was refused by the sharing violation.
     assert.equal(codes[0], 'EBUSY', `the first read was not refused by the sharing violation: ${codes.join(',') || 'none'}`);
-    const premise = letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS;
+    // A read that was served shows the holder had let go before the reader's last look: whatever the reader did after that is
+    // its own (a wrong answer after a served read is judged at once, however long the reader waited before it).
+    const premise = codes.at(-1) === 'read' || (letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS);
     const detail = `node ${process.versions.node}: ${held} after ${Math.round(elapsed)} ms, ${codes.length} reads (${codes.at(-1)}), longest gap between reads ${gap} ms; `
       + `holder: go sent ${goAt === null ? '?' : goAt - startedAt} ms, seen ${goSeenAt === null ? '?' : goSeenAt - startedAt} ms, let go ${letGoAfter ?? '?'} ms after the read began `
       + `(the premise: that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most), exit ${exit}; ${holder.output()}`;
@@ -1443,7 +1446,7 @@ test('#384 Windows: hasLiveLockHolder waits for a program holding the pid file w
 test('#475 Windows: a holder that notices go after the reader gave up is a premise that did not hold, and the next run is judged', async (t) => {
   if (!WIN32) { t.skip('Windows sharing modes'); return; }
   const late = await readPidFileWhileHeldWithoutSharing(t, { goDelayMs: DELETE_PENDING_WAIT_MS * 2 });
-  assert.deepEqual([late.ok, late.premise, late.held, late.codes.at(-1)], [false, false, true, 'EBUSY'], late.detail);
+  assert.equal(late.premise, false, late.detail);
   const outcome = await untilPremiseHolds((run) => readPidFileWhileHeldWithoutSharing(t, { goDelayMs: run === 1 ? DELETE_PENDING_WAIT_MS * 2 : 0 }),
     { what: '#475 a late holder' });
   assert.ok(outcome.run >= 2 && outcome.ok && outcome.unmet.length === outcome.run - 1, outcome.detail);
