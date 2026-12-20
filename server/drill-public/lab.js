@@ -111,6 +111,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const clicks = new Set();
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
+  // The push/fold solve this page holds (the last one the service accepted): one solve of either kind lives at a time, so a start
+  // of the other kind names this one as the replacement. Moved by whichever kind was accepted last.
+  let pfHeld = null;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
   // would never be cleared).
   // A paint is never interrupted by a refusal: one heard while the page is being painted (by something the paint set
@@ -328,7 +331,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     Object.assign(state, { starting: true, progressError: null });
     emit();
-    const named = replace ?? ownSolveId;
+    const named = replace ?? ownSolveId ?? pfHeld;
     const started = usable(await ask('/api/lab/solve', { method: 'POST', body: { spotId, ...(iterations ? { iterations } : {}), ...(named ? { replace: named } : {}) } }));
     state.starting = false;
     if (started.code === 'DISPOSED') return;
@@ -355,6 +358,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return;
     }
     ownSolveId = started.solve.solveId;
+    pfHeld = null;
     Object.assign(state, { solve: started.solve, occupied: null });
     if (started.solve.state === 'running') watch(0);
     else await show();
@@ -1097,7 +1101,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The id of the solve the service holds for this page (the last one it accepted): a start that is refused must still name it
   // when it is tried again, as the replacement. Only a lock, a lost authorization, leaving the page or the service saying it is
   // gone let it go.
-  let pfHeld = null;
   function clearPf(keepHeld = false) {
     if (!keepHeld) pfHeld = null;
     clearPfContent();
@@ -1165,7 +1168,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!pfUsable() || state.mode !== 'pushfold') return Promise.resolve();
     // One start at a time: while one is on its way (it may have been accepted without the page knowing yet) another cannot be sent.
     if (state.pf.starting) return Promise.resolve();
-    const old = state.pf.solve?.id ?? pfHeld;
+    const old = state.pf.solve?.id ?? pfHeld ?? ownSolveId;
     clearPf(true);
     const gen = pfGen;
     const watching = pfWatch;
@@ -1193,6 +1196,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (watching !== pfWatch) return;
         state.pf.solve = answer.pushfold;
         pfHeld = answer.pushfold.id;
+        ownSolveId = null;
         pfSchedule(answer.pushfold.id);
       } finally { pfAsking(-1); if (watching === pfWatch) state.pf.starting = false; }
     });

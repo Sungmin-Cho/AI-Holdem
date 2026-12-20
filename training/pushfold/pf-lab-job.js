@@ -84,6 +84,18 @@ function requestOf(input) {
   return { seats, stacks, ante, utility };
 }
 
+/** Checks a request as the job does and returns its normalized form ({ seats, stacks (chips), ante, utility }); PFLAB_INVALID when it is not one. */
+export const validatePushFoldRequest = requestOf;
+
+/**
+ * The most heap, in MB, a solve of this (normalized) request takes: the bound the worker thread's heap limit is set from. It
+ * follows from what a request may ask (seats 2 to 9, stacks 5 to 25 BB, at most 500 or 100 iterations, the independent-seats
+ * model's cap on a pot of three), measured at the largest request of each model kind (docs/design, the memory memo).
+ */
+export function labHeapBoundMb(request) {
+  return request.seats === 2 ? 64 : request.seats === 3 ? 128 : 256;
+}
+
 /** The kind of showdown model a solve with this many seats runs in. */
 export const modelKindOf = (seats) => (seats === 2 ? 'exact-pair' : seats === 3 ? 'table-triple' : 'independent-seats');
 
