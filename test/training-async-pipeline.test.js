@@ -12,13 +12,20 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createGameLoop } from '../tools/game-loop.js';
 import { gameEpochOf } from '../publish-contract.js';
 import { evaluationIdOf } from '../training/contracts.js';
 import { createTrainingControl, hasCutoffMarker } from '../tools/training-control.js';
 import { startServer } from '../server/server.js';
 import * as pipeline from '../tools/training-pipeline.js';
+import {
+  seedFinishedGame,
+  seedGameOverSnapshot,
+  writeLoopStateFixture,
+  makeCoachAdapter,
+  TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+} from './helpers/game-loop-fixtures.mjs';
 
 const WIN32_SKIP = process.platform === 'win32'
   ? 'sidecar+server+engine children overrun GHA windows-latest finalize/next-hand budgets'
@@ -221,16 +228,22 @@ function makeExplain({ delayMs = 0, gate = null, calls, text = VALID_EXPLAIN, te
   };
 }
 
-async function playUntil(loop, gameDir, { until, timeoutMs = 20_000, choose = null } = {}) {
+async function playUntil(loop, gameDir, { until, timeoutMs = 20_000, choose = null, observeRun = false } = {}) {
   const running = startRun(loop);
   const sent = new Set();
   const deadline = Date.now() + timeoutMs;
   let reached = false;
+  // A run can end by throwing before any state says done or halt (a turn publish the relay refused
+  // rejects `run()` itself); with `observeRun` that ending is what the driver returns on, so the
+  // caller sees the run's own error and not this driver's deadline.
+  let runSettled = false;
+  if (observeRun) running.then(() => { runSettled = true; }, () => { runSettled = true; });
   while (Date.now() < deadline) {
     let loopState = null;
     try { loopState = readJson(path.join(gameDir, 'loop-state.json')); } catch { /* */ }
     if (loopState && until(loopState, gameDir)) { reached = true; break; }
     if (loopState?.halt) { reached = true; break; }
+    if (runSettled) { reached = true; break; }
     try {
       const { lock, snapshot } = await waitForUserSnapshot(gameDir, 250);
       const legal = snapshot.view.legal;
@@ -540,6 +553,981 @@ test('mid-hand kill → playing resume has the same machine-then-annotation shap
   }, 'resumed explanation missing', 12_000);
   assert.equal(explained.evaluationId, item.evaluationId);
   await resumed.requestStop().catch(() => {});
+});
+
+// #478: the loop swallows a machine publish that failed (it logs, and the rows stay queued), and the
+// pipeline then went on to publish the hand's annotation. A publish the publisher refuses before it
+// records an attempt (LOCK_TIMEOUT, after its wait for publish.lock.d) leaves the machine row queued,
+// so the relay was sent an annotation for a row it did not hold: 409 ANNOTATION_ORPHAN. That refusal
+// is deliberately not retirable, so the attempt it leaves recorded is met by every later publisher
+// (the next turn, the coach drain, the review) and the row can no longer be published behind it.
+// The annotation must wait for its row; a later flush then sends the machine row first, the
+// annotation after.
+//
+// What follows stands in for tools/publish.js: it fails the machine publishes it is told to the way
+// publish.js fails before it records an attempt, and writes down every publish together with the
+// relay's own answer, so a test reads what the relay accepted rather than what was asked of it. A
+// failure is bound to a hand (`failHand`: the first `failTimes` machine publishes whose envelope
+// carries a row of that hand), not to a call number, so which flush it hits cannot depend on how the
+// hands' pipelines interleave. `parkFirstAnnotation` holds the first annotation publish inside the
+// publisher, on the wire, until the test says go. Two options let the relay take a machine row and
+// tell the loop otherwise, the way a publisher that dies after the POST does: `loseReplyAfterCutoff`
+// (the first machine publish after the cutoff is taken, its attempt removed, and the child exits
+// without a word) and `acceptButReportPendingHand` (every first-hand machine publish is taken, and
+// the loop is told ATTEMPT_PENDING). Both record the relay's own answer, `ok`, and what the loop saw. A refused
+// machine publish can also leave the relay's saved state unreadable (`garbleSnapshotOnFailure`, once the
+// finalization has cut training off).
+function writeHoldPublisher(gameDir, {
+  failHand = null, failTimes = 2, failAlways = false, failUntilCutoff = false, leaveAttemptAfterCutoff = false,
+  parkFirstAnnotation = false, loseReplyAfterCutoff = false, acceptButReportPendingHand = null,
+  garbleSnapshotOnFailure = false,
+} = {}) {
+  // Beside the game, not in it: the engine's init clears everything in the game directory it is given.
+  const stateDir = createOwnedTempDir('holdem-478-pub');
+  const files = {
+    wrapper: path.join(stateDir, 'publisher.mjs'),
+    sequence: path.join(stateDir, 'sequence.jsonl'),
+    parked: path.join(stateDir, 'annotation-parked'),
+    go: path.join(stateDir, 'annotation-go'),
+    released: path.join(stateDir, 'released'),
+  };
+  const config = {
+    ...files,
+    gameDir,
+    failHand,
+    failTimes,
+    failAlways,
+    failUntilCutoff,
+    leaveAttemptAfterCutoff,
+    parkFirstAnnotation,
+    loseReplyAfterCutoff,
+    acceptButReportPendingHand,
+    garbleSnapshotOnFailure,
+    counters: path.join(stateDir, 'counter'),
+    realPublisher: pathToFileURL(path.join(ROOT, 'tools', 'publish.js')).href,
+  };
+  fs.writeFileSync(files.wrapper, `
+import fs from 'node:fs';
+import path from 'node:path';
+const CONFIG = ${JSON.stringify(config)};
+const args = process.argv.slice(2);
+const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+const retry = args.includes('--retry');
+// A retry resends the recorded body, whatever envelope it is handed: that body is what was published.
+const recorded = retry ? readJson(path.join(CONFIG.gameDir, '.publish-attempt.json'))?.body ?? null : null;
+const envelope = recorded ?? readJson(args[args.indexOf('--from') + 1]);
+const rows = (value) => (Array.isArray(value) ? value : []);
+const kind = rows(envelope?.training).length ? 'machine' : rows(envelope?.trainingAnnotations).length ? 'annotation' : 'other';
+const ids = kind === 'machine' ? rows(envelope.training).map((row) => row.evaluationId)
+  : kind === 'annotation' ? rows(envelope.trainingAnnotations).map((row) => row.evaluationId) : [];
+const handNos = kind === 'machine' ? rows(envelope.training).map((row) => row.handNo) : [];
+const record = (answer, extra = {}) => {
+  if (kind !== 'other') fs.appendFileSync(CONFIG.sequence, JSON.stringify({ kind, ids, handNos, retry, answer, ...extra }) + '\\n');
+};
+const bump = (name) => {
+  const file = CONFIG.counters + '.' + name;
+  const n = (Number(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : 0) || 0) + 1;
+  fs.writeFileSync(file, String(n));
+  return n;
+};
+// The finalization has cut off training once the loop has written its cutoff.
+const cutoffReached = () => Boolean(readJson(path.join(CONFIG.gameDir, 'loop-state.json'))?.finalization?.cutoff);
+// failAlways lasts until the test calls release(): from then on the publisher takes machine rows.
+const released = () => fs.existsSync(CONFIG.released);
+if (kind === 'machine' && !retry) {
+  const fails = (CONFIG.failAlways && !released())
+    || (CONFIG.failUntilCutoff && !cutoffReached())
+    || (CONFIG.failHand !== null && handNos.includes(CONFIG.failHand) && bump('failed') <= CONFIG.failTimes);
+  if (fails) {
+    // The relay's saved state cannot be read just as this publish is refused (a write cut short, a file replaced).
+    // Only once the finalization has cut training off: the publishes before it (the finalization's own
+    // reconciliation) leave the file as the relay wrote it, so the steps before the one under test are not touched.
+    if (CONFIG.garbleSnapshotOnFailure && cutoffReached()) fs.writeFileSync(path.join(CONFIG.gameDir, 'ui-snapshot.json'), '{"training": [');
+    // What publish.js prints for LOCK_TIMEOUT: it refused before it recorded any attempt.
+    record('LOCK_TIMEOUT');
+    fs.writeSync(1, JSON.stringify({ ok: false, code: 'LOCK_TIMEOUT', message: 'another publisher holds the lock' }) + '\\n');
+    process.exit(1);
+  }
+}
+// The first two machine publishes after the cutoff — the ordinary one and the loop's own bound resend of
+// the attempt it left (executePublish recovers a PUBLISH_FAILED once) — reach the real publisher, which
+// records its attempt, and the relay does not answer: publish.js reports PUBLISH_FAILED and leaves the
+// attempt recorded (the body may or may not have been seen). The third, the settlement's, goes through.
+if (kind === 'machine' && CONFIG.leaveAttemptAfterCutoff && cutoffReached() && bump('left') <= 2) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (url, init) => (String(url).includes('/api/publish')
+    ? Promise.reject(new TypeError('fetch failed')) : realFetch(url, init));
+}
+if (kind === 'annotation' && CONFIG.parkFirstAnnotation && bump('annotation') === 1) {
+  // Written whole, then named: the test reads the file as soon as it exists.
+  fs.writeFileSync(CONFIG.parked + '.part', JSON.stringify(ids));
+  fs.renameSync(CONFIG.parked + '.part', CONFIG.parked);
+  while (!fs.existsSync(CONFIG.go)) await new Promise((resolve) => setTimeout(resolve, 20));
+}
+// What the loop is told instead of the relay's ok, for a machine publish whose publisher the test lets die
+// after the POST: the relay has the row and the attempt is gone, and the loop hears no success.
+const lie = (() => {
+  if (kind !== 'machine' || retry) return null;
+  if (CONFIG.loseReplyAfterCutoff && cutoffReached() && bump('lost') === 1) return { saw: 'SILENCE', print: null };
+  if (CONFIG.acceptButReportPendingHand !== null && handNos.includes(CONFIG.acceptButReportPendingHand)) {
+    return { saw: 'ATTEMPT_PENDING', print: { ok: false, code: 'ATTEMPT_PENDING', message: 'a recorded attempt is pending' } };
+  }
+  return null;
+})();
+const realWrite = fs.writeSync;
+fs.writeSync = function patched(fd, data, ...rest) {
+  if (fd === 1) {
+    let reply = null;
+    try { reply = JSON.parse(String(data).trim()); } catch { /* not JSON */ }
+    const told = lie && reply?.ok ? lie : null;
+    record(reply ? (reply.ok ? 'ok' : reply.code) : 'unparsed', {
+      ...(reply && !reply.ok ? { httpStatus: reply.httpStatus, serverCode: reply.serverCode } : {}),
+      ...(told ? { loopSaw: told.saw } : {}),
+    });
+    if (told) {
+      process.on('exit', () => { process.exitCode = 1; });
+      if (told.print === null) return String(data).length;
+      return realWrite.call(this, fd, JSON.stringify(told.print) + '\\n', ...rest);
+    }
+  }
+  return realWrite.call(this, fd, data, ...rest);
+};
+await import(CONFIG.realPublisher);
+`);
+  return {
+    ...files,
+    entries: () => (fs.existsSync(files.sequence)
+      ? fs.readFileSync(files.sequence, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      : []),
+    // Ends failAlways: the machine publishes after this call are taken.
+    release: () => fs.writeFileSync(files.released, '1'),
+  };
+}
+
+// The engine call that deals hand `handNo` waits here until `release()`. The loop awaits what
+// `onEngineInvoke` returns before it starts the engine child, so no later hand is played, and no
+// later hand's pipeline runs, while the test arranges what an earlier hand's flush finds. A gate that
+// is not opened by what the test names opens by itself after `fallbackMs` — and says so in
+// `openedBy`, which every test that uses one asserts.
+function handGate(handNo, { fallbackMs = 45_000 } = {}) {
+  let dealt = 0;
+  let open;
+  const opened = new Promise((resolve) => { open = resolve; });
+  const gate = { reached: false, openedBy: null };
+  gate.onEngineInvoke = (args) => {
+    if (args[0] !== 'step' || !args.includes('--new-hand')) return undefined;
+    dealt += 1;
+    if (dealt !== handNo) return undefined;
+    gate.reached = true;
+    const timer = setTimeout(() => gate.release('fallback'), fallbackMs);
+    return opened.then(() => clearTimeout(timer));
+  };
+  gate.release = (by = 'test') => {
+    gate.openedBy ??= by;
+    open();
+  };
+  return gate;
+}
+
+const HOLD_EVENTS = new Set(['training-annotation-held', 'publish-refused']);
+
+// The user acts first in every hand: a hand the AI folds away has no decision of the user's, so no
+// training row, and the tests count on one row per hand. The write is atomic: the evaluator reads
+// state.json while the next hand is being dealt.
+function putUserFirstAtomically(gameDir) {
+  const statePath = path.join(gameDir, 'state.json');
+  const state = readJson(statePath);
+  const userIdx = state.seats.findIndex((seat) => seat.playerId === 'user');
+  state.button = (userIdx + state.seats.length - 1) % state.seats.length;
+  const tmp = `${statePath}.${process.pid}.button`;
+  fs.writeFileSync(tmp, JSON.stringify(state));
+  fs.renameSync(tmp, statePath);
+}
+
+function holdLoop(gameDir, { publisher, logs, gates = [], explain, onLog }) {
+  return createGameLoop({
+    gameDir,
+    // The lock is kept apart from the game, as in the app (the store holds the lock and the game lives under it): a loop
+    // that read the training authority from where it keeps its lock would find none, judge nothing owed, and send blind.
+    lockDir: createOwnedTempDir('holdem-478-lock'),
+    resolver: async () => ({ player: null, upper: null, notices: [] }),
+    opts: {
+      port: 0,
+      waitMs: 40,
+      opponentRuntime: 'policy',
+      trainingEnabled: true,
+      // The loop ends a child (the publisher stand-in among them) that has not answered in sixty seconds. These tests'
+      // own timeouts are shorter, so only they end a child that never answers; the loop's limit decides nothing here.
+      childTimeoutMs: 600_000,
+      // Real time decides nothing in these tests. The finalization's result wait ends when the training work
+      // has settled; its cutoff by the clock (ten seconds into the finalization by default) would end it earlier
+      // on a slow machine, and a pipeline still short of its annotation at that moment is sealed by the cutoff
+      // instead of reaching the hold — a test that stands on a hold made before the cutoff would then fail on
+      // the schedule, not on the loop. The budget is longer than any of these tests' own timeouts, so only the
+      // events the tests wait for end the wait; the sole clock a test uses to decide anything is the one it injects (L9).
+      finalizeBudgetMs: 300_000,
+      finalizeCutoffLeadMs: 10_000,
+      publishCliPath: publisher.wrapper,
+      onEngineInvoke: (args) => {
+        if (args[0] === 'step' && args.includes('--new-hand')) putUserFirstAtomically(gameDir);
+        const waits = gates.map((gate) => gate.onEngineInvoke(args)).filter(Boolean);
+        return waits.length ? Promise.all(waits) : undefined;
+      },
+      log: (record) => {
+        logs.push(record);
+        onLog?.(record);
+      },
+      training: {
+        evaluate: makeEvaluate(),
+        explain: explain ?? makeExplain(),
+      },
+    },
+  });
+}
+
+async function startHoldGame(loop, gameDir, hands) {
+  await loop.bootstrap({
+    ai: 1,
+    mode: 'cash-training',
+    stackBb: 100,
+    blinds: '50/100',
+    hands,
+    opponentRuntime: 'policy',
+  });
+  putUserFirstAtomically(gameDir);
+}
+
+const RUN_ENDED = (state) => state.phase === 'done' || Boolean(state.halt);
+
+// The relay refusal first, so a regression reads as what it is rather than as whatever it left behind.
+function assertNoRefusal(logs, outcome) {
+  const refusals = logs.filter((row) => row.event === 'publish-refused')
+    .map((row) => `${row.httpStatus} ${row.serverCode}`);
+  assert.deepEqual(refusals, [], `the relay refused a publish (the run ended ${outcome.error?.code ?? outcome.state?.phase})`);
+  assert.equal(outcome.error, undefined, `the run failed: ${outcome.error?.code} ${outcome.error?.message}`);
+  assert.equal(outcome.state.phase, 'done', JSON.stringify(outcome.state.halt));
+}
+
+// Nothing travels ahead of its row: every annotation the publisher was handed names only rows that an
+// earlier machine publish had the relay accept.
+function assertAnnotationsFollowTheirRows(entries) {
+  const accepted = new Set();
+  for (const row of entries) {
+    if (row.kind === 'machine' && row.answer === 'ok') for (const id of row.ids) accepted.add(id);
+    if (row.kind === 'annotation') {
+      for (const id of row.ids) {
+        assert.ok(accepted.has(id), `an annotation for ${id} was sent before its machine row was accepted: ${JSON.stringify(entries)}`);
+      }
+    }
+  }
+}
+
+function assertEverythingPublished(gameDir) {
+  const auth = createTrainingControl().loadAuthority(gameDir);
+  assert.deepEqual([Object.keys(auth.publishQueue ?? {}).length, Object.keys(auth.annotationQueue ?? {}).length], [0, 0]);
+  const items = Object.values(auth.items);
+  assert.ok(items.length >= 1, 'the session produced training items');
+  const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
+  assert.equal(relay.training.length, items.length, 'the relay holds every machine row');
+  const annotated = JSON.stringify(relay.trainingAnnotations ?? {});
+  for (const item of items) {
+    assert.equal(item.status, 'published');
+    assert.ok(annotated.includes(item.evaluationId), 'the relay holds the annotation of each row');
+  }
+  return items;
+}
+
+// The order the tests of the final flush stand on: the finalization cuts training off, finalize step 5.4's machine
+// flush fails, and the annotation flush that follows holds its annotation back — so what comes after is the final
+// flush's own doing, not a mid-game flush's.
+function assertFinalFlushOrder(logs) {
+  const names = logs.map((row) => row.event);
+  const cutoff = names.indexOf('finalize-cutoff');
+  assert.ok(cutoff >= 0, 'the finalization cut training off');
+  const failed = names.findIndex((name, at) => at > cutoff && name === 'training-publish-error');
+  assert.ok(failed > cutoff, 'finalize step 5.4\'s machine flush failed after the cutoff');
+  assert.ok(names.findIndex((name, at) => at > failed && name === 'training-annotation-held') > failed,
+    'and the annotation flush after it held its annotation back');
+}
+
+const itemsByHand = (gameDir) => new Map(
+  Object.values(createTrainingControl().loadAuthority(gameDir)?.items ?? {}).map((item) => [item.handNo, item]),
+);
+
+const cutoffWritten = (gameDir) => {
+  try { return Boolean(readJson(path.join(gameDir, 'loop-state.json'))?.finalization?.cutoff); } catch { return false; }
+};
+
+// Fails, once, the loop's own mark of a machine row — the write of the authority that turns a row published and
+// takes it off the publish queue — with the EACCES a file held open gives on Windows. "The first authority write
+// after the relay's answer" would not do: a reconciliation or a retry can write the authority in that gap and take
+// the failure meant for the mark. So the staged file about to be renamed into place is read, and so is the file it
+// replaces, and only a write that publishes a row the file on disk still owes is failed. The loop runs in this
+// process, which is why the failure can be injected here; a read-only training/ directory cannot do it, because
+// every write of the authority sets the directory's mode again.
+function failMachineMarkOnce(t, gameDir, { when = () => true } = {}) {
+  const authorityFiles = new Set([
+    path.join(gameDir, 'training', '.training-authority.json'),
+    path.join(fs.realpathSync(gameDir), 'training', '.training-authority.json'),
+  ]);
+  const marksARow = (staged, target) => {
+    try {
+      const next = JSON.parse(fs.readFileSync(staged, 'utf8'));
+      const now = JSON.parse(fs.readFileSync(target, 'utf8'));
+      return Object.entries(next.items ?? {}).some(([id, item]) => item?.status === 'published'
+        && now.items?.[id]?.status !== 'published' && Boolean(now.publishQueue?.[id]) && !next.publishQueue?.[id]);
+    } catch { return false; }
+  };
+  const failure = { injected: 0 };
+  const realRename = fs.renameSync;
+  fs.renameSync = function renameSync(from, to, ...rest) {
+    if (failure.injected === 0 && authorityFiles.has(String(to)) && when() && marksARow(String(from), String(to))) {
+      failure.injected += 1;
+      throw Object.assign(new Error(`EACCES: permission denied, rename '${from}' -> '${to}'`), { code: 'EACCES' });
+    }
+    return realRename.call(this, from, to, ...rest);
+  };
+  t.after(() => { fs.renameSync = realRename; });
+  return failure;
+}
+
+// One read of the training authority fails (EBUSY, the way Windows refuses a file another process has just opened or
+// renamed over): the read the final flush's stop test makes to see whether a machine row is owed. The loop runs in this
+// process, which is why the failure can be injected here. That read is told from the others by the stop test's own frame
+// in the stack: the flush's retirement settlement and its envelope build read the same file, and must succeed, so that a
+// loop that let the flush go on after the failed look would find the file readable and build its envelope.
+function failGuardAuthorityReadOnce(t, gameDir) {
+  const authorityFiles = new Set([
+    path.join(gameDir, 'training', '.training-authority.json'),
+    path.join(fs.realpathSync(gameDir), 'training', '.training-authority.json'),
+  ]);
+  const failure = { injected: 0 };
+  const realOpen = fs.openSync;
+  fs.openSync = function openSync(file, ...rest) {
+    if (failure.injected === 0 && authorityFiles.has(String(file))) {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 60;
+      const stack = new Error('who reads the authority').stack ?? '';
+      Error.stackTraceLimit = limit;
+      if (/\bshouldStop\b/.test(stack)) {
+        failure.injected += 1;
+        throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), { code: 'EBUSY' });
+      }
+    }
+    return realOpen.call(this, file, ...rest);
+  };
+  t.after(() => { fs.openSync = realOpen; });
+  return failure;
+}
+
+test('#478 an annotation waits for its machine row: a machine publish that failed is retried first and never raced by the annotation', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // Hand 1's machine publish fails: the publisher's call and its single LOCK_TIMEOUT retry (publishSideEnvelope).
+  const publisher = writeHoldPublisher(gameDir, { failHand: 1, failTimes: 2 });
+  const logs = [];
+  // Hand 2 is not dealt until hand 1's annotation flush has answered, so hand 2's machine flush
+  // cannot publish hand 1's row first and hide the order this test is about.
+  const secondHand = handGate(2);
+  const loop = holdLoop(gameDir, {
+    publisher,
+    logs,
+    gates: [secondHand],
+    onLog: (record) => { if (HOLD_EVENTS.has(record.event)) secondHand.release(record.event); },
+  });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 2);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  assert.equal(secondHand.reached, true, 'the second hand was held back');
+  assert.equal(secondHand.openedBy, 'training-annotation-held', 'hand 1\'s annotation flush held back its annotation rather than the barrier giving up');
+  const entries = publisher.entries();
+  const machine = entries.filter((row) => row.kind === 'machine');
+  assert.deepEqual(machine.slice(0, 3).map((row) => row.answer), ['LOCK_TIMEOUT', 'LOCK_TIMEOUT', 'ok'],
+    'the first flush failed and a later one published the rows');
+  assert.deepEqual(machine.slice(0, 2).map((row) => row.handNos), [[1], [1]], 'the failed publishes were hand 1\'s alone');
+  assert.ok(machine[2].handNos.includes(1), 'the later flush sent hand 1\'s row, which the first flush could not');
+  assertAnnotationsFollowTheirRows(entries);
+  assert.ok(entries.some((row) => row.kind === 'annotation' && row.answer === 'ok'), 'the annotations held back were published afterwards');
+  assert.deepEqual(logs.filter((row) => row.event === 'training-publish-error').map((row) => row.code), ['LOCK_TIMEOUT']);
+  const held = logs.filter((row) => row.event === 'training-annotation-held');
+  assert.equal(held[0]?.reason, 'MACHINE_ROW_UNPUBLISHED');
+  assert.equal(held[0]?.rows, 1);
+  assert.equal(logs.some((row) => row.event === 'training-annotation-publish-error'), false);
+  assert.equal(fs.existsSync(path.join(gameDir, '.publish-attempt.json')), false, 'no attempt is left recorded');
+  assertEverythingPublished(gameDir);
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  assert.equal(notices.some((text) => /annotation publish held/.test(text)), false, 'nothing was left held at the end of the game');
+});
+
+test('#478 a flush that was already sending still holds an annotation sealed while it was on the wire', { timeout: 150_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // Hand 1's machine row is published. Hand 2's machine flush fails (its call and the retry), so its
+  // row is owed while hand 1's annotation flush is already past its first check, parked inside the
+  // publisher. Hand 2's annotation is sealed during that wait; the flush's next pass would build an
+  // envelope that carries it.
+  const publisher = writeHoldPublisher(gameDir, { failHand: 2, failTimes: 2, parkFirstAnnotation: true });
+  const logs = [];
+  const explainGates = new Map();
+  for (const handNo of [1, 2]) {
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.release = resolve; });
+    explainGates.set(handNo, gate);
+  }
+  // Hand 2 is dealt when hand 1's explainer has been called: by then hand 1's machine flush is over
+  // (the pipeline publishes the machine rows before it explains), so hand 2's row cannot be in an
+  // envelope of hand 1's flush, and the failures below are hand 2's own flush.
+  const secondHand = handGate(2);
+  // Hand 3 is dealt when the test says so, after the flush has answered.
+  const thirdHand = handGate(3);
+  const explain = (evaluation) => {
+    const handNo = Number(/^d-(\d+)-/.exec(evaluation?.decisionId ?? '')?.[1]);
+    if (handNo === 1) secondHand.release('hand-1-explainer');
+    return handleOf(VALID_EXPLAIN, { gate: explainGates.get(handNo)?.promise });
+  };
+  const loop = holdLoop(gameDir, { publisher, logs, gates: [secondHand, thirdHand], explain });
+  t.after(() => {
+    for (const gate of explainGates.values()) gate.release();
+    secondHand.release('cleanup');
+    thirdHand.release('cleanup');
+    fs.writeFileSync(publisher.go, '');
+  });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 3);
+  const playing = playUntil(loop, gameDir, { timeoutMs: 120_000, until: RUN_ENDED, observeRun: true });
+  playing.catch(() => {});
+
+  await waitFor(() => logs.some((row) => row.event === 'training-publish-error'), 'hand 2\'s machine publish failed', 45_000);
+  assert.equal(secondHand.openedBy, 'hand-1-explainer');
+  // Exactly the state the interleaving needs: hand 1's row published, hand 2's owed, and the relay
+  // holding hand 1's row alone.
+  const hands = itemsByHand(gameDir);
+  assert.equal(hands.get(1).status, 'published');
+  assert.notEqual(hands.get(2).status, 'published');
+  assert.ok(createTrainingControl().loadAuthority(gameDir).publishQueue[hands.get(2).evaluationId], 'hand 2\'s row is owed');
+  assert.deepEqual(readJson(path.join(gameDir, 'ui-snapshot.json')).training.map((row) => row.evaluationId), [hands.get(1).evaluationId]);
+  assert.equal(fs.existsSync(publisher.parked), false);
+  explainGates.get(1).release();
+  await waitFor(() => fs.existsSync(publisher.parked), 'hand 1\'s annotation is parked in the publisher', 30_000);
+  assert.deepEqual(JSON.parse(fs.readFileSync(publisher.parked, 'utf8')), [hands.get(1).evaluationId], 'the parked publish carries hand 1\'s annotation alone');
+  explainGates.get(2).release();
+  await waitFor(() => Object.keys(createTrainingControl().loadAuthority(gameDir)?.annotationQueue ?? {}).includes(hands.get(2).evaluationId),
+    'hand 2\'s annotation is sealed while hand 1\'s is on the wire', 30_000);
+  fs.writeFileSync(publisher.go, '');
+  await waitFor(() => logs.some((row) => HOLD_EVENTS.has(row.event)), 'the flush answered its next pass', 30_000);
+  thirdHand.release('test');
+  const { running } = await playing;
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  assert.equal(thirdHand.openedBy, 'test', 'the third hand waited for the flush\'s answer');
+  const entries = publisher.entries();
+  assertAnnotationsFollowTheirRows(entries);
+  const annotations = entries.filter((row) => row.kind === 'annotation');
+  assert.deepEqual(annotations[0].ids, [hands.get(1).evaluationId], 'the parked publish carried hand 1\'s annotation alone');
+  const machine = entries.filter((row) => row.kind === 'machine');
+  assert.deepEqual(machine.slice(0, 3).map((row) => [row.handNos, row.answer]),
+    [[[1], 'ok'], [[2], 'LOCK_TIMEOUT'], [[2], 'LOCK_TIMEOUT']]);
+  const held = logs.filter((row) => row.event === 'training-annotation-held');
+  assert.ok(held.length >= 1, 'the next pass held hand 2\'s annotation back');
+  assert.equal(held[0].rows, 1);
+  assert.equal(fs.existsSync(path.join(gameDir, '.publish-attempt.json')), false, 'no attempt is left recorded');
+  assertEverythingPublished(gameDir);
+});
+
+test('#478 a machine row the relay accepted but the loop could not mark does not strand its annotation: the relay\'s saved state releases the hold', {
+  timeout: 120_000,
+}, async (t) => {
+  const gameDir = tmpGame();
+  // The relay accepts hand 1's machine row, and the loop's own mark of it then fails once (one EACCES from
+  // the write of the authority that marks it): TRAINING_MARK_FAILED, the machine publisher halts, and the
+  // row stays "owed" locally although the relay holds it. Waiting for the mark could never end, and the
+  // unfixed loop delivered the annotation (the relay has the row); so must the fixed one — the relay's own
+  // saved state says it has the row, so nothing is held.
+  const publisher = writeHoldPublisher(gameDir);
+  const failure = failMachineMarkOnce(t, gameDir);
+  const logs = [];
+  const explainGate = {};
+  explainGate.promise = new Promise((resolve) => { explainGate.release = resolve; });
+  const loop = holdLoop(gameDir, { publisher, logs, explain: () => handleOf(VALID_EXPLAIN, { gate: explainGate.promise }) });
+  t.after(() => explainGate.release());
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 1);
+  const playing = playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  playing.catch(() => {});
+  try {
+    await waitFor(() => logs.some((row) => row.event === 'training-publish-error' && row.code === 'TRAINING_MARK_FAILED'),
+      'the loop could not mark the row the relay accepted', 60_000);
+  } catch (error) {
+    const events = logs.filter((row) => /training|publish|finalize/.test(row.event)).map(({ event, code, reason, rows }) => ({ event, code, reason, rows }));
+    error.message += ` ${JSON.stringify({ injected: failure.injected, publisher: publisher.entries(), events })}`;
+    throw error;
+  }
+  // The state this test is about, before the explanation is sealed: the relay holds hand 1's row, the
+  // loop's authority still owes it, and the machine publisher is halted.
+  assert.equal(failure.injected, 1);
+  const heldByRelay = readJson(path.join(gameDir, 'ui-snapshot.json')).training.map((row) => row.evaluationId);
+  assert.equal(heldByRelay.length, 1);
+  const owed = createTrainingControl().loadAuthority(gameDir);
+  assert.notEqual(owed.items[heldByRelay[0]].status, 'published', 'the loop never marked the row the relay holds');
+  assert.ok(owed.publishQueue[heldByRelay[0]], 'and it is still owed locally');
+  explainGate.release();
+  const { running } = await playing;
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  const entries = publisher.entries();
+  const machine = entries.filter((row) => row.kind === 'machine');
+  assert.deepEqual(machine.filter((row) => !row.retry).map((row) => row.answer), ['ok'], 'one ordinary machine publish, which the relay took');
+  // The coach can finish while that publish is on the wire: the finalization's reconciliation then captures the
+  // attempt it recorded and queues a bound resend, which finds nothing recorded by the time it runs. It is a
+  // retry of a publish that already went, never a second row.
+  assert.equal(machine.filter((row) => row.retry).every((row) => row.answer === 'NO_ATTEMPT'), true, JSON.stringify(machine));
+  assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1,
+    'the annotation reached the relay although the loop never marked its row');
+  assertAnnotationsFollowTheirRows(entries);
+  assert.equal(logs.some((row) => row.event === 'training-annotation-held'), false, 'a row the relay holds holds nothing back');
+  const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
+  assert.equal(relay.training.length, 1);
+  assert.ok(JSON.stringify(relay.trainingAnnotations ?? {}).includes(relay.training[0].evaluationId));
+  assert.ok((readJson(path.join(gameDir, 'loop-state.json')).notices ?? []).includes('training machine publish halt: TRAINING_MARK_FAILED'));
+});
+
+test('#478 when machine publishes fail all game long, the game still ends, and says which annotations it held back', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  const publisher = writeHoldPublisher(gameDir, { failAlways: true });
+  const logs = [];
+  const loop = holdLoop(gameDir, { publisher, logs });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 2);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  const entries = publisher.entries();
+  assert.deepEqual(entries.filter((row) => row.kind === 'annotation'), [], 'no annotation went ahead of a row the relay never got');
+  assert.equal(entries.filter((row) => row.kind === 'machine').every((row) => row.answer === 'LOCK_TIMEOUT'), true);
+  assert.ok(logs.some((row) => row.event === 'training-annotation-held'));
+  assert.equal(fs.existsSync(path.join(gameDir, '.publish-attempt.json')), false, 'no attempt is left recorded');
+  const auth = createTrainingControl().loadAuthority(gameDir);
+  const owed = Object.keys(auth.publishQueue ?? {}).length;
+  const queued = Object.keys(auth.annotationQueue ?? {}).length;
+  assert.ok(owed >= 2 && queued >= 2, 'both hands\' rows and their annotations are still queued');
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  const held = notices.find((text) => /^training annotation publish held: MACHINE_ROW_UNPUBLISHED \(\d+\)$/.test(text));
+  assert.ok(held, `the last flush said what it held back: ${JSON.stringify(notices)}`);
+  assert.equal(Number(/\((\d+)\)/.exec(held)[1]), queued);
+  const looks = logs.filter((row) => row.event === 'training-annotation-held');
+  assert.equal(looks.at(-1).rows, queued, 'the last look logged how many rows it found missing, as the authority counts them');
+});
+
+test('#478 a machine attempt the finalization\'s own machine flush leaves recorded is settled before its annotation is given up on', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // Until the finalization cuts training off, every machine publish is refused before the publisher records
+  // anything (as above), so the row is still owed when finalize step 5.4 publishes it. That publish reaches the
+  // real publisher, which records its attempt, and the relay does not answer; neither does it answer the loop's
+  // own resend of that attempt (executePublish recovers a PUBLISH_FAILED once): the attempt stays recorded and
+  // the flush fails. Before the hold, the annotation flush's own publish met that attempt first and resent it;
+  // the hold skips that publish, so the final annotation flush gives the machine side one more flush, which does.
+  const publisher = writeHoldPublisher(gameDir, { failUntilCutoff: true, leaveAttemptAfterCutoff: true });
+  const logs = [];
+  const loop = holdLoop(gameDir, { publisher, logs });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 1);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  const entries = publisher.entries();
+  const machine = entries.filter((row) => row.kind === 'machine');
+  const leftAt = machine.findIndex((row) => row.answer === 'PUBLISH_FAILED');
+  assert.ok(leftAt >= 1, `the finalization's machine publish was left recorded: ${JSON.stringify(machine)}`);
+  assert.equal(machine.slice(0, leftAt).every((row) => row.answer === 'LOCK_TIMEOUT'), true, 'it was the first machine publish after the cutoff');
+  assert.deepEqual(machine.slice(leftAt + 1).map((row) => [row.retry, row.answer]),
+    [[true, 'PUBLISH_FAILED'], [false, 'ATTEMPT_PENDING'], [true, 'ok'], [false, 'ok']],
+    'the loop\'s own resend of the attempt failed too; the final flush\'s machine flush then met the attempt, resent it, and sent its own envelope, which the relay took as well');
+  assertAnnotationsFollowTheirRows(entries);
+  assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1, 'the annotation reached the relay before the game was done');
+  assertFinalFlushOrder(logs);
+  assert.equal(fs.existsSync(path.join(gameDir, '.publish-attempt.json')), false);
+  assertEverythingPublished(gameDir);
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  assert.equal(notices.some((text) => /annotation publish held/.test(text)), false, 'nothing was left held at the end of the game');
+  assert.equal(notices.some((text) => /publish halt/.test(text)), false, 'and no publisher was halted for it');
+});
+
+test('#478 a machine row the relay took whose publisher died before saying so does not hold its annotation back', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // Until the finalization cuts training off, every machine publish is refused before the publisher records
+  // anything. The first machine publish after the cutoff (finalize step 5.4) is taken by the relay, its
+  // attempt removed — and the publisher child dies before it says so. The loop never hears of the row: no
+  // attempt is recorded, the row is still owed locally, and nothing is halted. The unfixed loop sent the
+  // annotation anyway, and the relay, which holds the row, took it. The hold must not turn that into an
+  // annotation held for good: the row is owed here, but the relay's own saved state has it, so nothing waits.
+  const publisher = writeHoldPublisher(gameDir, { failUntilCutoff: true, loseReplyAfterCutoff: true });
+  const logs = [];
+  const loop = holdLoop(gameDir, { publisher, logs });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 1);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  const entries = publisher.entries();
+  const machine = entries.filter((row) => row.kind === 'machine');
+  const lostAt = machine.findIndex((row) => row.loopSaw === 'SILENCE');
+  assert.ok(lostAt >= 1, `a machine publish was taken by the relay and not reported: ${JSON.stringify(machine)}`);
+  assert.equal(machine[lostAt].answer, 'ok');
+  assert.equal(machine.slice(0, lostAt).every((row) => row.answer === 'LOCK_TIMEOUT'), true, 'it was the first machine publish after the cutoff');
+  assert.deepEqual(machine.slice(lostAt + 1), [], 'nothing sent the row again: the annotation did not wait for a row the relay already held');
+  const names = logs.map((row) => row.event);
+  const cutoff = names.indexOf('finalize-cutoff');
+  assert.ok(cutoff >= 0 && names.indexOf('training-publish-error', cutoff) > cutoff, 'finalize step 5.4\'s machine flush failed after the cutoff');
+  assert.ok(names.includes('training-annotation-held'), 'the annotation had been held back while the relay had no row (every publish was refused until the cutoff)');
+  assert.equal(names.indexOf('training-annotation-held', cutoff), -1, 'and the final annotation flush, after the lost reply, found nothing to hold for');
+  assertAnnotationsFollowTheirRows(entries);
+  assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1, 'the annotation reached the relay before the game was done');
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  assert.equal(notices.some((text) => /annotation publish held|publish halt/.test(text)), false, 'nothing was left held or halted at the end of the game');
+  const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
+  assert.equal(relay.training.length, 1);
+  assert.ok(JSON.stringify(relay.trainingAnnotations ?? {}).includes(relay.training[0].evaluationId));
+  const auth = createTrainingControl().loadAuthority(gameDir);
+  assert.equal(Object.keys(auth.annotationQueue ?? {}).length, 0, 'the annotation was marked published');
+  assert.equal(Object.keys(auth.publishQueue ?? {}).length, 1, 'and the row nobody heard the relay take is still owed here, as on the tree without the hold');
+});
+
+test('#478 a final machine flush that cannot mark the row it just sent halts the machine publisher only, and the annotation still goes', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // As the test of the machine attempt left recorded (L5: the relay holds nothing at the first look, so the
+  // final flush settles first), and then the loop's own mark of the row fails once (the write of the authority
+  // that marks it): TRAINING_MARK_FAILED, from the machine flush. The relay took the row, so at the second
+  // look its saved state releases the hold and the annotation goes, as it did on the unfixed loop; and only
+  // the machine publisher is halted — a settlement that halted the annotation publisher too would have
+  // stopped the annotation flush from sending anything.
+  const publisher = writeHoldPublisher(gameDir, { failUntilCutoff: true, leaveAttemptAfterCutoff: true });
+  const failure = failMachineMarkOnce(t, gameDir, { when: () => cutoffWritten(gameDir) });
+  const logs = [];
+  const loop = holdLoop(gameDir, { publisher, logs });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 1);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  assert.equal(failure.injected, 1, 'the mark of the row after the cutoff failed once');
+  // What the game ended with first: the halts, which no other sequence of publishes can stand in for ...
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  assert.ok(notices.includes('training machine publish halt: TRAINING_MARK_FAILED'), JSON.stringify(notices));
+  assert.equal(notices.some((text) => /annotation publish halt|retry publish halt|annotation publish held/.test(text)), false,
+    `only the machine publisher was halted, and nothing was left held: ${JSON.stringify(notices)}`);
+  assert.equal(logs.some((row) => row.event === 'training-annotation-publish-error' || row.event === 'training-attempt-retry-error'), false);
+  // ... then the sequence of publishes that led there.
+  const entries = publisher.entries();
+  const machine = entries.filter((row) => row.kind === 'machine');
+  const leftAt = machine.findIndex((row) => row.answer === 'PUBLISH_FAILED');
+  assert.deepEqual(machine.slice(leftAt + 1).map((row) => [row.retry, row.answer]),
+    [[true, 'PUBLISH_FAILED'], [false, 'ATTEMPT_PENDING'], [true, 'ok'], [false, 'ok']],
+    'the same four publishes as when the mark succeeds: the failure is in what the loop does after the relay took the row');
+  assert.equal(logs.filter((row) => row.event === 'training-publish-error' && row.code === 'TRAINING_MARK_FAILED').length, 1);
+  assertFinalFlushOrder(logs);
+  assertAnnotationsFollowTheirRows(entries);
+  assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1, 'the annotation reached the relay before the game was done');
+  const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
+  assert.equal(relay.training.length, 1);
+  assert.ok(JSON.stringify(relay.trainingAnnotations ?? {}).includes(relay.training[0].evaluationId));
+  const auth = createTrainingControl().loadAuthority(gameDir);
+  assert.equal(Object.keys(auth.annotationQueue ?? {}).length, 0, 'the annotation was marked published');
+  assert.equal(Object.keys(auth.publishQueue ?? {}).length, 1, 'the row the loop could not mark is still owed locally');
+});
+
+test('#478 a flush that made no progress after the relay took the row halts the machine publisher, and the annotation of that row still goes', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // The relay takes hand 1's row every time it is sent, and every time the loop is told a recorded attempt is
+  // pending that is gone by the time it is resent (NO_ATTEMPT): the flush settles, rebuilds and sends again
+  // until it gives up, TRAINING_FLUSH_NO_PROGRESS, and halts the machine publisher. The relay holds this row
+  // (its saved state says so), so the annotation must go, as it did on the unfixed loop.
+  const publisher = writeHoldPublisher(gameDir, { acceptButReportPendingHand: 1 });
+  const logs = [];
+  const loop = holdLoop(gameDir, { publisher, logs });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 1);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  assert.deepEqual(logs.filter((row) => row.event === 'training-publish-error').map((row) => row.code), ['TRAINING_FLUSH_NO_PROGRESS']);
+  const entries = publisher.entries();
+  assert.equal(entries.filter((row) => row.kind === 'machine' && !row.retry).every((row) => row.answer === 'ok' && row.loopSaw === 'ATTEMPT_PENDING'), true,
+    'the relay took the row each time and the loop was told otherwise');
+  assert.equal(entries.filter((row) => row.kind === 'machine' && row.retry).every((row) => row.answer === 'NO_ATTEMPT'), true);
+  assertAnnotationsFollowTheirRows(entries);
+  assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1, 'the annotation reached the relay although the loop never marked its row');
+  assert.equal(logs.some((row) => row.event === 'training-annotation-held'), false, 'a row the relay holds holds nothing back');
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  assert.ok(notices.includes('training machine publish halt: TRAINING_FLUSH_NO_PROGRESS'), JSON.stringify(notices));
+  const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
+  assert.equal(relay.training.length, 1);
+  assert.ok(JSON.stringify(relay.trainingAnnotations ?? {}).includes(relay.training[0].evaluationId));
+});
+
+// A finished game halted in its review stage, settled by the review waiver (#288): the waiver's own publish steps run
+// the same machine and annotation flushes as the finalization. The state the waiver finds: hand 1's machine row owed
+// (every machine publish is refused) and its annotation sealed. `loopOptsOf({ publisher, logs })` gives the options
+// the loop gets beside its usual ones.
+async function waiverWithOwedRow(t, loopOptsOf = () => ({}), publisherOptions = {}) {
+  const gameDir = tmpGame();
+  const init = await seedFinishedGame(gameDir);
+  seedGameOverSnapshot(gameDir);
+  writeLoopStateFixture(gameDir, init.sessionToken, {
+    phase: 'finalizing',
+    handNo: 1,
+    playerRuntime: null,
+    upperRuntime: 'coach-fake',
+    halt: { code: 'FINALIZATION_ABORTED', message: 'the review gate stays closed' },
+    coachRuntimeClosures: [{ ownerSessionId: 'old-owner', confirmedAt: '2026-10-15T00:00:00.000Z' }],
+  });
+  const publisher = writeHoldPublisher(gameDir, { failAlways: true, ...publisherOptions });
+  const logs = [];
+  const loop = createGameLoop({
+    gameDir,
+    lockDir: createOwnedTempDir('holdem-478-lock'),
+    resolver: async () => ({ player: null, upper: makeCoachAdapter(), notices: [] }),
+    opts: {
+      port: 0,
+      waitMs: 0,
+      trainingEnabled: true,
+      // Owned here, as in holdLoop: the loop's sixty-second limit on a child decides nothing in these tests.
+      childTimeoutMs: 600_000,
+      // The budget starts at resume(), before the fixture has seeded its row; a publish that took the rest of it
+      // would stop the final flush before it looked, and the tests below would fail on the schedule. It is longer
+      // than the tests' own timeouts: only a clock a test injects (L9) can run it out.
+      finalizeBudgetMs: 150_000,
+      finalizeCutoffLeadMs: 2_000,
+      publishCliPath: publisher.wrapper,
+      abortUnrecoverable: { operationId: 'waive-478', reason: 'REVIEW_WAIVED' },
+      scanCoachRuntimeProcesses: TEST_DEFAULT_SCAN_COACH_RUNTIME_PROCESSES,
+      log: (record) => logs.push(record),
+      training: { evaluate: makeEvaluate(), explain: makeExplain() },
+      ...loopOptsOf({ publisher, logs }),
+    },
+  });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await loop.resume();
+
+  const tc = createTrainingControl();
+  const gameEpoch = gameEpochOf(init.sessionToken);
+  const owner = readJson(path.join(gameDir, 'loop-state.json')).ownerSessionId;
+  const decision = userDecision(gameDir, 1);
+  assert.ok(decision, 'hand 1 has a decision of the user\'s');
+  const evaluation = cannedEvaluation(decision.decisionId, gameEpoch);
+  await tc.acceptEvaluations(gameDir, { gameEpoch, owner, handNo: 1, evaluations: [evaluation] });
+  assert.equal((await tc.sealAnnotation(gameDir, evaluation.evaluationId, 'explanation', VALID_EXPLAIN)).ok, true);
+  return { gameDir, publisher, logs, loop, tc };
+}
+
+test('#478 the review waiver sends no annotation ahead of a machine row it could not publish, and says what it held back', { timeout: 120_000 }, async (t) => {
+  const { gameDir, publisher, logs, loop, tc } = await waiverWithOwedRow(t);
+
+  await loop.run();
+
+  const final = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.equal(final.phase, 'done');
+  const refusals = logs.filter((row) => row.event === 'publish-refused').map((row) => `${row.httpStatus} ${row.serverCode}`);
+  assert.deepEqual(refusals, [], 'the relay refused nothing');
+  const entries = publisher.entries();
+  assert.ok(entries.some((row) => row.kind === 'machine'), 'the machine row was tried');
+  assert.equal(entries.every((row) => row.kind === 'machine' && row.answer === 'LOCK_TIMEOUT'), true,
+    `nothing but refused machine publishes reached the publisher: ${JSON.stringify(entries)}`);
+  const auth = tc.loadAuthority(gameDir);
+  assert.deepEqual([Object.keys(auth.publishQueue ?? {}).length, Object.keys(auth.annotationQueue ?? {}).length], [1, 1],
+    'the row and its annotation are still queued');
+  assert.ok(final.reviewWaiver.failedSteps.includes('annotations:MACHINE_ROW_UNPUBLISHED'), JSON.stringify(final.reviewWaiver));
+  assert.ok(final.reviewWaiver.leftovers.includes('annotation-queue:1'), JSON.stringify(final.reviewWaiver));
+  assert.ok(final.notices.includes('training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)'),
+    `the waiver says what it held back: ${JSON.stringify(final.notices)}`);
+});
+
+test('#478 when the finalization\'s time runs out during the final flush\'s settlement, it ends there and says what its first look found', { timeout: 120_000 }, async (t) => {
+  // The waiver's 'training' step publishes the row (refused), then its 'annotations' step looks, finds the row owed,
+  // and gives the machine side one more flush. The clock jumps past the finalization's deadline once that flush's
+  // first publish has been answered, so the time is gone when the flush asks again. A second look would only stop at
+  // once without judging anything, and report nothing: the game says the first look's word instead.
+  let skewNs = 0n;
+  let answeredBeforeSettlement = null;
+  const machineAnswers = (publisher) => publisher.entries().filter((row) => row.kind === 'machine').length;
+  const { gameDir, publisher, logs, loop } = await waiverWithOwedRow(t, ({ publisher, logs }) => ({
+    // The fixture's budget is far longer than the test: the jump is what runs it out.
+    monotonicNs: () => {
+      if (skewNs === 0n && logs.some((row) => row.event === 'training-annotation-held')) {
+        answeredBeforeSettlement ??= machineAnswers(publisher);
+        if (machineAnswers(publisher) > answeredBeforeSettlement) skewNs = 3_600_000_000_000n;
+      }
+      return process.hrtime.bigint() + skewNs;
+    },
+  }));
+
+  await loop.run();
+
+  // What the game ended with first (no second look, the first look's word), then that the clock jump is what did it.
+  const final = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.equal(logs.filter((row) => row.event === 'training-annotation-held').length, 1, 'one look, and no second one');
+  assert.ok(final.reviewWaiver.failedSteps.includes('annotations:MACHINE_ROW_UNPUBLISHED'), JSON.stringify(final.reviewWaiver));
+  assert.ok(final.notices.includes('training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)'),
+    `the game says what it held back: ${JSON.stringify(final.notices)}`);
+  assert.deepEqual(publisher.entries().filter((row) => row.kind === 'annotation'), [], 'no annotation went ahead of its row');
+  assert.ok(skewNs > 0n, 'the settlement\'s first publish was answered, and the time ran out after it');
+});
+
+test('#478 a relay state that cannot be read holds the final flush as it is told, and no settlement is made on its account', { timeout: 120_000 }, async (t) => {
+  // The waiver's 'training' step publishes the row, and the publisher refuses it as it garbles the relay's saved state. The
+  // 'annotations' step then cannot judge whether the relay keeps the row. It is not known to be missing, so no publish is
+  // made on its account (the settlement is for a row known to be missing); nothing goes, and the game says why.
+  const entriesAtLook = [];
+  const { gameDir, publisher, logs, loop } = await waiverWithOwedRow(t, ({ publisher, logs }) => ({
+    log: (record) => {
+      logs.push(record);
+      if (record.event === 'training-annotation-held') entriesAtLook.push(publisher.entries().length);
+    },
+  }), { garbleSnapshotOnFailure: true });
+
+  await loop.run();
+
+  const final = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.equal(final.phase, 'done');
+  assert.deepEqual(final.reviewWaiver.failedSteps.filter((step) => /^(training-attempt|game-over-view|coach-queue):/.test(step)), [],
+    'the steps before the one that left the relay\'s state unreadable were not affected by it');
+  assert.deepEqual(logs.filter((row) => row.event === 'training-annotation-held').map(({ reason, rows }) => ({ reason, rows })),
+    [{ reason: 'RELAY_STATE_UNREADABLE', rows: 0 }], 'one look, held for what it could not read');
+  assert.ok(final.reviewWaiver.failedSteps.includes('annotations:RELAY_STATE_UNREADABLE'), JSON.stringify(final.reviewWaiver));
+  assert.ok(final.reviewWaiver.leftovers.includes('annotation-queue:1'), JSON.stringify(final.reviewWaiver));
+  assert.ok(final.notices.includes('training annotation publish held: RELAY_STATE_UNREADABLE'), JSON.stringify(final.notices));
+  assert.equal(publisher.entries().length, entriesAtLook[0], 'nothing was published after the look: no settlement');
+  assert.deepEqual(publisher.entries().filter((row) => row.kind === 'annotation'), [], 'and no annotation went');
+});
+
+test('#478 a stop requested after the final flush\'s first look ends it there: the settlement starts no publisher', { timeout: 120_000 }, async (t) => {
+  // The first look holds the annotation and says so; the stop is requested at that very moment. The settlement is a
+  // machine publish, and a loop that has been told to stop starts no publisher for it.
+  let stop = null;
+  const entriesAtLook = [];
+  // Every publisher the loop starts, whether or not it lives to record an answer.
+  const started = [];
+  const startedAtLook = [];
+  const { publisher, logs, loop } = await waiverWithOwedRow(t, ({ publisher, logs }) => ({
+    onPublishInvoke: (args) => started.push(args),
+    log: (record) => {
+      logs.push(record);
+      if (record.event === 'training-annotation-held') {
+        entriesAtLook.push(publisher.entries().length);
+        startedAtLook.push(started.length);
+        stop?.();
+      }
+    },
+  }));
+  stop = () => { loop.requestStop().catch(() => {}); };
+
+  await loop.run().catch(() => {});
+
+  assert.deepEqual(logs.filter((row) => row.event === 'training-annotation-held').map(({ reason, rows }) => ({ reason, rows })),
+    [{ reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1 }], 'one look, held for the row the relay lacks');
+  assert.equal(entriesAtLook.length, 1);
+  assert.equal(started.length, startedAtLook[0], 'no publisher was started after the stop request: a settlement would have been one');
+  assert.equal(publisher.entries().length, entriesAtLook[0], 'nothing was published after the stop request: no settlement');
+  assert.deepEqual(publisher.entries().filter((row) => row.kind === 'annotation'), [], 'and no annotation went');
+});
+
+test('#478 time left after the result-wait cutoff is time for the final flush: its settlement and second look are not cut short by the cutoff', { timeout: 120_000 }, async (t) => {
+  // The result-wait cutoff ends the wait for training work and admits no new training work; the finalization's deadline,
+  // later, ends publishing. The final flush's settlement is publishing, so it belongs to the time between the two. The
+  // cutoff is placed late in a long budget, a hundred seconds before the deadline, and the clock jumps to just past it
+  // once the first look has held the annotation. The machine publisher refuses every publish until that moment (however
+  // many the steps before the flush made), and takes the row after it: the settlement's publish is the first it takes.
+  let installed = null;
+  let jumped = null;
+  let skewNs = 0n;
+  const answersOf = (publisher) => publisher.entries().map((row) => `${row.kind}:${row.answer}`);
+  const { gameDir, publisher, logs, loop } = await waiverWithOwedRow(t, ({ publisher, logs }) => ({
+    // The cutoff falls 900 s into a 1000 s budget: this test's own timeout ends the run long before real time gets there,
+    // so only the clock the test injects below puts the finalization between the cutoff and the deadline.
+    finalizeBudgetMs: 1_000_000,
+    finalizeCutoffLeadMs: 100_000,
+    onFinalizationDeadline: (marks) => { installed = marks; },
+    monotonicNs: () => process.hrtime.bigint() + skewNs,
+    log: (record) => {
+      logs.push(record);
+      if (jumped === null && record.event === 'training-annotation-held' && installed !== null) {
+        publisher.release();
+        const now = process.hrtime.bigint();
+        const target = installed.resultWaitCutoffNs + 5_000_000_000n;
+        skewNs = target > now ? target - now : 0n;
+        jumped = { cutoffNs: installed.resultWaitCutoffNs, deadlineNs: installed.deadlineNs, atNs: now + skewNs };
+      }
+    },
+  }));
+
+  await loop.run();
+
+  assert.ok(jumped, `the first look held the annotation, and the clock then stood past the cutoff: ${JSON.stringify({
+    cutoffInstalled: installed !== null, events: logs.map((row) => row.event), answers: answersOf(publisher),
+  })}`);
+  assert.ok(jumped.atNs >= jumped.cutoffNs && jumped.atNs < jumped.deadlineNs, 'between the result-wait cutoff and the deadline');
+  const final = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.equal(final.phase, 'done');
+  assert.deepEqual(logs.filter((row) => row.event === 'training-annotation-held').map(({ reason, rows }) => ({ reason, rows })),
+    [{ reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1 }], 'the first look held, the second did not');
+  const answers = answersOf(publisher);
+  assert.deepEqual(answers.slice(-2), ['machine:ok', 'annotation:ok'], `the row went in the settlement, and its annotation after it: ${answers.join(' ')}`);
+  assert.ok(answers.length > 2 && answers.slice(0, -2).every((answer) => answer === 'machine:LOCK_TIMEOUT'),
+    `every publish before the settlement was refused, and there was one: ${answers.join(' ')}`);
+  assert.equal(final.reviewWaiver.failedSteps.some((step) => step.startsWith('annotations:')), false, JSON.stringify(final.reviewWaiver));
+  assert.equal(final.notices.some((text) => text.includes('training annotation publish held')), false, JSON.stringify(final.notices));
+  const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
+  assert.equal(relay.training.length, 1);
+  assert.ok(JSON.stringify(relay.trainingAnnotations ?? {}).includes(relay.training[0].evaluationId), 'the relay holds the row and its annotation');
+});
+
+test('#478 when the finalization\'s time is already gone at the final flush\'s first look, the flush looks at nothing, holds nothing and sends nothing', { timeout: 120_000 }, async (t) => {
+  // The waiver's 'training' step publishes the row (refused); the clock then jumps past the finalization's deadline, so
+  // the 'annotations' step starts with no time left. The flush's stop test asks the deadline first: it ends the flush
+  // before the authority is read, a hold is looked for or an envelope is built. The annotation stays queued, unsaid.
+  let skewNs = 0n;
+  const { gameDir, publisher, logs, loop } = await waiverWithOwedRow(t, ({ logs }) => ({
+    monotonicNs: () => process.hrtime.bigint() + skewNs,
+    log: (record) => {
+      logs.push(record);
+      if (skewNs === 0n && record.event === 'review-waived-step-error' && record.step === 'training') skewNs = 3_600_000_000_000n;
+    },
+  }));
+
+  await loop.run();
+
+  assert.ok(skewNs > 0n, 'the clock jumped once the \'training\' step had failed');
+  const final = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.deepEqual(logs.filter((row) => row.event === 'training-annotation-held'), [], 'no look was taken: the time was gone before it');
+  assert.equal(final.reviewWaiver.failedSteps.some((step) => step.startsWith('annotations:')), false, JSON.stringify(final.reviewWaiver));
+  assert.equal(final.notices.some((text) => text.includes('training annotation publish held')), false, JSON.stringify(final.notices));
+  assert.deepEqual(publisher.entries().filter((row) => row.kind === 'annotation'), [], 'and no annotation went');
+  assert.ok(final.reviewWaiver.leftovers.includes('annotation-queue:1'), JSON.stringify(final.reviewWaiver));
+});
+
+test('#478 an authority that cannot be read when the final flush asks holds the annotation, as the loop is wired to', { timeout: 120_000 }, async (t) => {
+  // The flush's stop test reads the authority to see whether a machine row is owed. That one read fails (a file another
+  // process has just replaced); the read that builds the annotation's envelope, a moment later, would succeed. Nothing may
+  // go on the first read's account: the flush holds, and the game says why.
+  const { gameDir, publisher, logs, loop } = await waiverWithOwedRow(t);
+  const failure = failGuardAuthorityReadOnce(t, gameDir);
+
+  await loop.run();
+
+  const final = readJson(path.join(gameDir, 'loop-state.json'));
+  assert.equal(failure.injected, 1, 'the stop test\'s read of the authority failed once');
+  assert.deepEqual(logs.filter((row) => row.event === 'training-annotation-held').map(({ reason, rows }) => ({ reason, rows })),
+    [{ reason: 'AUTHORITY_UNREADABLE', rows: 0 }], 'one look, held for what it could not read');
+  assert.ok(final.reviewWaiver.failedSteps.includes('annotations:AUTHORITY_UNREADABLE'), JSON.stringify(final.reviewWaiver));
+  assert.ok(final.notices.includes('training annotation publish held: AUTHORITY_UNREADABLE'), JSON.stringify(final.notices));
+  assert.deepEqual(publisher.entries().filter((row) => row.kind === 'annotation'), [], 'no annotation went ahead of its row');
 });
 
 test('coach settle and training settle share result-wait cutoff without REVIEW_GATE_CLOSED', { timeout: 120_000 }, async (t) => {
