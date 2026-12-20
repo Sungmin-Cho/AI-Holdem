@@ -10,11 +10,11 @@
 import { Worker } from 'node:worker_threads';
 import { randomBytes } from 'node:crypto';
 import { labHeapBoundMb, validatePushFoldRequest, PushFoldLabError } from '../training/pushfold/pf-lab-job.js';
-import { pushFoldTablesStatus } from './pushfold-tables.js';
+import { pushFoldTablesStatus, verifyPushFoldTables } from './pushfold-tables.js';
 
 export const PUSHFOLD_LIMITS = Object.freeze({
   // The model of 4 or more seats reads the three-seat table and builds the independent-seats model before it answers.
-  startMs: 90_000,
+  startMs: 30_000,
   // A running solve says something at least this often (its thread posts progress about four times a second).
   silentMs: 120_000,
   // How long a termination may take to answer before the thread counts as not confirmed gone.
@@ -43,9 +43,9 @@ export function startPushFoldWorker({ file = WORKER, heapMb, youngMb = PUSHFOLD_
 
 /**
  * `spawn({ heapMb })` makes the worker (tests give a fake); `tablesDir` is where the three-seat table is looked for (the
- * product: the solver cache folder, tools/solver-cache-dir.js); `statusOf` says what tables there are.
+ * product: the solver cache folder, tools/solver-cache-dir.js); `statusOf` says what tables there are; `verify` reads and hashes the ones a request needs (before any live solve is given up).
  */
-export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = undefined, statusOf = pushFoldTablesStatus, limits = PUSHFOLD_LIMITS } = {}) {
+export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = undefined, statusOf = pushFoldTablesStatus, verify = verifyPushFoldTables, limits = PUSHFOLD_LIMITS } = {}) {
   const owned = new Set();
   let slot = null;
   let idle = null;
@@ -156,6 +156,8 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
         const status = statusOf({ ...(tablesDir === undefined ? {} : { dir: tablesDir }) });
         if (status.triple !== 'present') throw new PushFoldLabError('PFLAB_TABLE_MISSING', 'the three-seat all-in table is not there', 'triple');
       }
+      // What the solve will read is the committed table: a refused start must not cost the live solve, so this is known before it goes.
+      verify({ ...(tablesDir === undefined ? {} : { dir: tablesDir }), seats: checked.seats });
       return { heapBound, heapMb: Math.ceil(heapBound * limits.headroom) };
     },
 

@@ -15,9 +15,9 @@ const HEADS_UP = { seats: 2, stacksBb: [10, 10], ante: false, payouts: null };
 
 async function serve(t, { tripleThere = false } = {}) {
   const storeDir = createOwnedTempDir('pushfold-api');
-  const pushFold = createPushFoldLab({ tablesDir: undefined, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }) });
   // (one empty folder for both the manager and the presets: what a developer's own cache holds does not matter)
   const tablesDir = createOwnedTempDir('pushfold-api-tables');
+  const pushFold = createPushFoldLab({ tablesDir, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), verify: () => {} });
   const labService = createLabService({ storeDir, pushFold, pushFoldTablesDir: tablesDir });
   const handle = await startDrillServer({ storeDir, token: TOKEN, labService });
   t.after(async () => { await handle.close(); });

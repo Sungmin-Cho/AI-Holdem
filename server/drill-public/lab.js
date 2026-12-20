@@ -54,7 +54,7 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
 // What the push/fold and ICM tabs hold. `icm`, `result`, `grid` and `question` are content (they came through the gate and
 // come off the screen with it); `solve` is the progress of the solve; `misses` is this window's own review list.
 function newPf() {
-  return { icm: null, solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false, starting: false, stalled: false, solveError: null, misses: [] };
+  return { icm: null, solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, error: null, busy: false, starting: false, stalled: false, solveError: null, occupied: null, misses: [] };
   // (`misses`: { setup, key, cls, kind, label } — the solve's request it was missed in, the node, the hand class.)
 }
 
@@ -1110,6 +1110,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.pf.stalled = false;
     state.pf.starting = false;
     state.pf.solveError = null;
+    state.pf.occupied = null;
   }
   // A failure of one of these requests. About the whole page whoever asked and whenever the answer comes: a measurement
   // run (the content comes off), a refused authorization; the rest is the tab's own notice.
@@ -1165,12 +1166,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     });
   }
   /** Starts a push/fold solve: `{ seats, stacksBb, ante, payouts }`. It replaces the solve this page had. */
-  function pfStart(input) {
+  function pfStart(input, replace = null) {
     if (!pfUsable() || state.mode !== 'pushfold') return Promise.resolve();
     // One start at a time: while one is on its way (it may have been accepted without the page knowing yet) another cannot be sent.
     if (state.pf.starting) return Promise.resolve();
-    const old = state.pf.solve?.id ?? pfHeld ?? ownSolveId;
+    // (`replace` is the user's own word for a solve that the service says is open and the page does not hold)
+    const old = replace ?? state.pf.solve?.id ?? pfHeld ?? ownSolveId;
     clearPf(true);
+    state.pf.occupied = null;
     const gen = pfGen;
     const watching = pfWatch;
     pfAsking(1);
@@ -1189,6 +1192,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
             const which = answer.table === 'pair' || answer.table === 'triple' ? answer.table : input.seats >= 3 ? 'triple' : 'pair';
             tables[which] = answer.code === 'PFLAB_TABLE_MISSING' ? 'missing' : 'mismatch';
           }
+          // Another solve is open (another tab's, or this page's from before a reload): the page says so and offers to replace it by name.
+          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === pfWatch) state.pf.occupied = { id: answer.solve.solveId, input };
           pfFail(answer.code, gen);
           return;
         }
@@ -2127,6 +2132,10 @@ export function mountLab({ doc = document, location = window.location, history =
     const missing = tripleBad || pairBad;
     $('pf-submit').disabled = pf.busy || pf.starting || !asking || Boolean(missing) || pf.solve?.phase === 'running';
     for (const code of pushfold ? [pf.error, pf.solveError] : [pf.error]) if (code) lab.append(el('p', pfError(code), 'ui-banner ui-banner--warn'));
+    if (pushfold && pf.occupied && asking) {
+      const { id, input } = pf.occupied;
+      lab.append(button('그 풀이를 닫고 풀기', () => { void controller.pfStart(input, id); }, 'ui-btn ui-btn--danger'));
+    }
     if (!pushfold) { paintIcm(lab, asking); return; }
     if (pf.stalled && asking) {
       lab.append(el('p', '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다.', 'ui-muted'), button('진행 상태 다시 보기', () => controller.pfRecheck(), 'ui-btn ui-btn--ghost'));

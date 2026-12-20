@@ -56,9 +56,9 @@ function fakeWorkers() {
   return { made, spawn };
 }
 
-function lab(t, { workers = fakeWorkers(), limits = PUSHFOLD_LIMITS, tripleThere = false, ...rest } = {}) {
+function lab(t, { workers = fakeWorkers(), limits = PUSHFOLD_LIMITS, tripleThere = false, verifyWith = () => {}, ...rest } = {}) {
   const store = createOwnedTempDir('pushfold-lab');
-  const pf = createPushFoldLab({ spawn: workers.spawn, limits, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }) });
+  const pf = createPushFoldLab({ spawn: workers.spawn, limits, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), verify: verifyWith });
   const service = createLabService({ storeDir: store, pushFold: pf, ...rest });
   t.after(() => service.dispose().catch(() => {}));
   return { store, service, pf, workers };
@@ -367,4 +367,37 @@ test('the worker ends a stopped solve with a done event that carries the partial
   const count = port.posted.length;
   await sleep(60);
   assert.equal(port.posted.length, count, 'nothing is posted after the end');
+});
+
+test('a start whose table cannot be verified is refused before the live solve is given up, whatever kind it is', async (t) => {
+  for (const code of ['PFLAB_TABLE_MISMATCH', 'PFLAB_TABLE_MISSING']) {
+    const refuse = () => { throw Object.assign(new Error('x'), { code, table: 'triple' }); };
+    const { service, workers, pf } = lab(t, { tripleThere: true, verifyWith: (request) => { if (request.seats >= 3) refuse(); } });
+    const spot = await service.spot(RIVER, () => {});
+    const cfr = await service.solve({ spotId: spot.spotId, iterations: 5 });
+    const three = { seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null };
+    const refused = await service.pushfoldSolve({ ...three, replace: cfr.solveId }).catch((error) => error);
+    assert.equal(refused.code, code);
+    assert.equal(service.status(cfr.solveId).state !== undefined, true, 'the postflop solve is still there');
+    assert.equal(workers.made.length, 0);
+    // and a live push/fold solve is kept the same way
+    const first = (await service.pushfoldSolve({ ...HEADS_UP, replace: cfr.solveId })).pushfold;
+    assert.equal(await codeOf(service.pushfoldSolve({ ...three, replace: first.id })), code);
+    assert.equal(pf.live().id, first.id);
+    assert.equal(workers.made[0].terminated, 0, 'no thread was ended for a refused start');
+  }
+});
+
+test('an occupancy refusal names the solve that is open, of either kind, so that a page that lost its id can replace it', async (t) => {
+  const { service } = lab(t);
+  const spot = await service.spot(RIVER, () => {});
+  const cfr = await service.solve({ spotId: spot.spotId, iterations: 5 });
+  const first = await service.pushfoldSolve(HEADS_UP).catch((error) => error);
+  assert.equal(first.solve.solveId, cfr.solveId);
+  const pushing = (await service.pushfoldSolve({ ...HEADS_UP, replace: cfr.solveId })).pushfold;
+  const second = await service.solve({ spotId: spot.spotId, iterations: 5 }).catch((error) => error);
+  assert.equal(second.code, 'LAB_OCCUPIED');
+  assert.equal(second.solve.solveId, pushing.id);
+  const third = await service.pushfoldSolve(HEADS_UP).catch((error) => error);
+  assert.equal(third.solve.solveId, pushing.id);
 });

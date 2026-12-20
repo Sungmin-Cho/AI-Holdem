@@ -845,3 +845,47 @@ test('a solve that failed in the service ends there: no more polling, the failur
   assert.equal(h.posts('/api/lab/pushfold-solve').at(-1).body.replace, undefined, 'the failed solve is not named as the replacement');
   assert.equal(h.state.pf.solve.id, 'abc');
 });
+
+test('a start refused because another solve is open offers to replace it by its id, also after a lock or a reload took the id from the page', async () => {
+  let occupied = true;
+  const h = harness({ script: {
+    '/api/lab/pushfold-solve': (path, options) => {
+      if (options.method !== 'POST') return RUNNING;
+      return occupied && !options.body.replace ? { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'f'.repeat(24) } } : RUNNING;
+    },
+    '/api/lab/gate': { ok: true, locked: false },
+  } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.equal(h.state.pf.solveError ?? h.state.pf.error, 'LAB_OCCUPIED');
+  assert.deepEqual(h.state.pf.occupied, { id: 'f'.repeat(24), input: form });
+  assert.equal(h.posts('/api/lab/pushfold-solve')[0].body.replace, undefined, 'the first start did not name anyone');
+  // the user's word for it: the same request again, naming that solve
+  await h.controller.pfStart(form, h.state.pf.occupied.id);
+  await h.controller.settled();
+  assert.equal(h.posts('/api/lab/pushfold-solve').at(-1).body.replace, 'f'.repeat(24));
+  assert.equal(h.state.pf.solve.id, 'abc');
+  assert.equal(h.state.pf.occupied, null);
+});
+
+test('a solve that failed in the service is over for a node read and a stop too', async () => {
+  for (const route of ['node', 'stop']) {
+    const h = harness({ script: {
+      '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : DONE),
+      '/api/lab/pushfold-node': { ok: false, code: 'LAB_FAILED' },
+      '/api/lab/pushfold-stop': { ok: false, code: 'LAB_FAILED' },
+      '/api/lab/gate': { ok: true, locked: false },
+    } });
+    await h.controller.setMode('pushfold');
+    await h.controller.pfStart(form);
+    await h.tick();
+    if (route === 'node') await h.controller.pfPick('1:1'); else await h.controller.pfStop();
+    await h.controller.settled();
+    assert.equal(h.state.pf.solve, null, route);
+    assert.equal(h.state.pf.solveError, 'LAB_FAILED', route);
+    await h.controller.pfStart(form);
+    await h.controller.settled();
+    assert.equal(h.posts('/api/lab/pushfold-solve').at(-1).body.replace, undefined, `${route}: the failed solve is not named`);
+  }
+});

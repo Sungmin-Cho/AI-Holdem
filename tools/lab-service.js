@@ -643,7 +643,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // A push/fold solve of this lab is another tab's solve too: it is not evicted behind its back.
         const pushing = pf.live();
         if (live && replace !== live.solveId) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: progress(live) });
-        if (!live && pushing && replace !== pushing.id) throw coded('LAB_OCCUPIED', 'another solve is open');
+        // (it names the push/fold solve, so that the page can offer to replace it: a page that was reloaded has lost the id)
+        if (!live && pushing && replace !== pushing.id) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: { solveId: pushing.id } });
         solve = null;
         // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
         await clearWorkers('replaced');
@@ -820,7 +821,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         const live = solve && !solve.retired && !solve.failed ? solve : null;
         const pushing = pf.live();
         const occupant = live ? live.solveId : pushing ? pushing.id : null;
-        if (occupant !== null && replace !== occupant) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), live ? { solve: progress(live) } : {});
+        if (occupant !== null && replace !== occupant) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: live ? progress(live) : { solveId: pushing.id } });
         solve = null;
         await clearWorkers('replaced');
         await pf.clear('replaced');

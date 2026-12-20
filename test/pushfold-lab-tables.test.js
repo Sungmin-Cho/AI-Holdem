@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
-import { PAIR_FILE, TRIPLE_BUILD_COMMANDS, TRIPLE_FILE, pushFoldTablesStatus, readPushFoldTables } from '../tools/pushfold-tables.js';
+import { PAIR_FILE, TRIPLE_BUILD_COMMANDS, TRIPLE_FILE, pushFoldTablesStatus, readPushFoldTables, verifyPushFoldTables } from '../tools/pushfold-tables.js';
 
 const TRIPLE_BYTES = HEADER_BYTES + tableSpec(3).cells * tableSpec(3).recordBytes;
 const folder = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pf-tables-'));
@@ -61,4 +61,25 @@ test('a three-seat table that has its size but cannot be read does not take the 
   assert.equal(tables.triple, undefined);
   assert.ok(tables.pair.bytes.length > 0);
   assert.equal(tables.pair.sha256.length, 64);
+});
+
+test('the tables a solve needs are verified by their committed digests, naming the table that is wrong', () => {
+  const dir = folder();
+  try {
+    const refusal = (seats) => { try { verifyPushFoldTables({ dir, seats }); return null; } catch (error) { return [error.code, error.table]; } };
+    assert.equal(refusal(2), null, 'heads-up needs the committed pair table only');
+    assert.deepEqual(refusal(3), ['PFLAB_TABLE_MISSING', 'triple']);
+    // a file of the right size that is not the committed table
+    fs.writeFileSync(path.join(dir, TRIPLE_FILE), Buffer.alloc(TRIPLE_BYTES));
+    assert.deepEqual(refusal(3), ['PFLAB_TABLE_MISMATCH', 'triple']);
+    assert.deepEqual(refusal(9), ['PFLAB_TABLE_MISMATCH', 'triple']);
+    assert.equal(refusal(2), null);
+    // a file of the wrong size
+    fs.writeFileSync(path.join(dir, TRIPLE_FILE), Buffer.alloc(10));
+    assert.deepEqual(refusal(4), ['PFLAB_TABLE_MISMATCH', 'triple']);
+    // an unreadable one (a folder in its place)
+    fs.rmSync(path.join(dir, TRIPLE_FILE));
+    fs.mkdirSync(path.join(dir, TRIPLE_FILE));
+    assert.equal(refusal(3)?.[0] === 'PFLAB_TABLE_MISSING' || refusal(3)?.[0] === 'PFLAB_TABLE_MISMATCH', true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
