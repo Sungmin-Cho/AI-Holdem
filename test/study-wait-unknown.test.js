@@ -117,13 +117,48 @@ test('#437: a lock read `unknown` while the same lock, pid and recorded start ti
     assert.equal(fetched.length, 4, 'two verifications of two requests each');
   });
 
-  await t.test('the lock reading unknown at the end of a verification and then dead fails there, nothing adopted', async () => {
-    const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, status: 'unknown' } : call >= 3 ? { ...real, status: 'dead' } : real));
+  await t.test('the lock reading unknown at the end of a verification and then a verdict ends the wait there, whatever it reads next', async () => {
+    const verdicts = {
+      dead: (real) => ({ ...real, status: 'dead' }),
+      absent: () => null,
+      'another pid': (real) => ({ ...real, pid: real.pid + 1 }),
+    };
+    for (const [name, verdict] of Object.entries(verdicts)) {
+      // Call 2 is the verification's last read (unknown), call 3 the read after it (a verdict); the owner reads alive again after.
+      const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, status: 'unknown' } : call === 3 ? verdict(real) : real));
+      fetched.length = 0;
+      globalThis.fetch = (url, ...rest) => { fetched.push(String(url)); return realFetch(url, ...rest); };
+      let error;
+      try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); globalThis.fetch = realFetch; }
+      assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT', name);
+      assert.equal(calls.length, 3, `${name}: no read after the verdict`);
+      assert.equal(fetched.length, 2, `${name}: one verification, nothing adopted afterwards`);
+    }
+  });
+
+  await t.test('a changed valid descriptor stays refused when the lock reads unknown at the end of the verification', async () => {
+    const file = path.join(storeDir, '.training', 'study-service.json');
+    const original = fs.readFileSync(file, 'utf8');
+    const changed = JSON.stringify({ ...JSON.parse(original), drillToken: 'e'.repeat(64) });
+    // The descriptor on disk becomes another valid one after the verification's health answers, and the lock reads unknown
+    // at its last read (call 2). The original descriptor is back by the next read; it must not make the refused
+    // verification acceptable.
+    const { calls, restore } = await withReader(api, (call, real) => {
+      if (call === 3) fs.writeFileSync(file, original);
+      return call === 2 ? { ...real, status: 'unknown' } : real;
+    });
+    let answers = 0;
+    globalThis.fetch = async (url, ...rest) => {
+      const response = await realFetch(url, ...rest);
+      if (++answers === 2) fs.writeFileSync(file, changed);
+      return response;
+    };
     let error;
-    try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); }
+    try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); globalThis.fetch = realFetch; fs.writeFileSync(file, original); }
     assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
-    assert.match(error.message, /owner dead/);
-    assert.deepEqual(calls, ['real', 'unknown', 'dead', 'dead'], 'the read after the unproven one judged at once');
+    assert.ok(!/owner unknown/.test(error.message), 'the descriptor is what was refused');
+    assert.equal(calls.length, 3);
+    assert.equal((await api.inspectStudyService(storeDir)).instanceId, handle.instanceId, 'the service was left running');
   });
 
   await t.test('a verdict is not read again: dead, another pid, another recorded start time, absent', async () => {

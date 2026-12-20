@@ -678,11 +678,12 @@ async function verified(ctx, descriptor, owner, deadline) {
       + ` identity=${['pid','startTime','instanceId','storeIdentity','port'].filter((key) => health.body?.[key] !== value[key]).join(',') || 'match'}`);
   }
   const { after, lock } = await readSettled(() => aclTransaction(ctx, () => ({ after: readDescriptor(ctx), lock: readLockInWait(ctx) })), deadline);
+  if (after.state !== 'valid' || JSON.stringify(after.value) !== JSON.stringify(value)) fail();
   // #437: the same lock whose start time cannot be looked up just now proves nothing about this answer either way:
-  // the wait reads again and verifies afresh once it reads alive (`ownerUnproven`); it never takes this one.
+  // the wait reads again and verifies afresh once it reads alive (`ownerUnproven`); it never takes this one. After the
+  // descriptor's own check, which it never masks.
   if (unprovenSameOwner(owner, lock)) fail('STUDY_DESCRIPTOR_CORRUPT', `owner unknown pid=${lock.pid} recorded=${lock.startTime}`, undefined, { ownerUnproven: true });
-  if (after.state !== 'valid' || JSON.stringify(after.value) !== JSON.stringify(value)
-    || !sameLock(owner, lock) || !descriptorMatches(value, ctx, lock)) fail();
+  if (!sameLock(owner, lock) || !descriptorMatches(value, ctx, lock)) fail();
   return value;
 }
 // #437 test seam: the lock reads of `waitForLiveService`'s loop go through `read(ctx, readLock)`, so a test can make
@@ -742,11 +743,14 @@ async function waitForLiveService(ctx, owner, deadline, { expectedInstanceId, st
         // #437: the same lock whose start time cannot be looked up just now is read again by the next turn, and
         // nothing is adopted meanwhile. It does not reopen what stays closed: a failure is judged as it would be had
         // the lock read alive (a wrong health answer with a valid descriptor is thrown). A failure that is only the
-        // owner not proved (`ownerUnproven`) is the read to make again: the next turn's read of the lock judges what it
-        // finds at once (a dead, other or absent lock fails there).
+        // owner not proved (`ownerUnproven`) is the read to make again, while the lock this read finds is still the
+        // owner's: alive or unproven. A dead, other or absent lock is a verdict and ends the wait here, whatever the
+        // next read would find.
         const unprovenOwner = unprovenSameOwner(owner, afterOwner);
         if (unprovenOwner) unproven = `unknown pid=${afterOwner.pid} recorded=${afterOwner.startTime}`;
-        const retry = error?.ownerUnproven === true || shouldRetryLiveWait(error, {
+        const retry = error?.ownerUnproven === true
+          ? unprovenOwner || (afterOwner?.status === 'alive' && sameLock(owner, afterOwner))
+          : shouldRetryLiveWait(error, {
           afterOwner: unprovenOwner ? { ...afterOwner, status: 'alive' } : afterOwner, owner, descriptorState, sameOwner: sameLock(owner, afterOwner),
         });
         if (!retry) throw error;
