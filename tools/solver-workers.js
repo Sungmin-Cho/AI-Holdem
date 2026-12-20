@@ -396,6 +396,12 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       reported.forEach(({ blocks, fold, showdown }, k) => lanesSeen.push({ role: names[k], worker: h, forced: lanes, blocks, fold, showdown }));
     });
     if (shards) {
+      // `count` tasks, at most `active` running at a time (as the number stands when each lane takes its next), in order.
+      const inTurns = async (count, run) => {
+        let next = 0;
+        const lane = async () => { while (next < count) { const k = next; next += 1; await run(k); } };
+        await Promise.all(Array.from({ length: Math.min(active, count) }, lane));
+      };
       const spares = records.map(() => [null, null]);
       const limit = [2 * internal.bound * size[1], 2 * internal.bound * size[0]];
       const transport = {
@@ -419,15 +425,18 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
               outs[h] = buffer;
             });
           };
-          let next = 0;
-          const inTurn = async () => { while (next < records.length) { const h = next; next += 1; await evaluate(records[h], h); } };
-          await Promise.all(Array.from({ length: Math.min(active, records.length) }, inTurn));
+          await inTurns(records.length, (h) => evaluate(records[h], h));
           return outs;
         },
         // A query's strategies, holder by holder, and an entry's values: checked here as a worker's answer, as `outs` is
         // above (and again by the order, kernel-split.js, as anything a transport gives it).
-        strategies: ({ groups }) => Promise.all(groups.map(({ holder, addresses, lengths }) => request(records[holder], 'strategy', 'strategies', { addresses })
-          .then(({ answer }) => checkedStrategies(answer.buffers, lengths)))),
+        // At most `active` holders are asked at a time, as `eval` asks them.
+        async strategies({ groups }) {
+          const answers = new Array(groups.length);
+          await inTurns(groups.length, (k) => request(records[groups[k].holder], 'strategy', 'strategies', { addresses: groups[k].addresses })
+            .then(({ answer }) => { answers[k] = checkedStrategies(answer.buffers, groups[k].lengths); }));
+          return answers;
+        },
         values: ({ holder, address, pl, opp, actions }) => request(records[holder], 'values', 'values', { address, pl, opp })
           .then(({ answer }) => checkedValues(answer.buffers, actions, pl)),
       };

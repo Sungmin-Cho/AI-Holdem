@@ -16,8 +16,10 @@
 // more in a message), or answer anything differently, fails here. The second test runs the same program with the child's
 // job in this process and a kernel that tells which of its methods were read: a query that never leaves the coordinator
 // (no thread message) is caught there. The third runs it on the real child again, with the kernel's query primitives
-// (the parts' and the split order's, wherever they are called from in that process) made to throw by a module hook:
-// one called and thrown away still shows. The `presets` step is the one PR-B changes on purpose (new fields, the flop in
+// (the parts' and the split order's, wherever they are called from: the child's main thread and each of its solver
+// threads, which get no module hook of the main thread's and so are given one of their own) made to throw by a module
+// hook: one called and thrown away still shows. Each test counts the solver threads the child starts: the service is
+// given two. The `presets` step is the one PR-B changes on purpose (new fields, the flop in
 // `streets`): PRESETS_ADDED names what it may add, and the step compares what is left once that is taken out.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -73,6 +75,7 @@ function plain(value, ids) {
 const digest = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+const WORKER_ENTRY = new URL('../tools/solver-worker-thread.js', import.meta.url);
 // The query primitives of the kernel (training/solver/kernel.js, a part's; kernel-split.js, the split order's), each
 // as it starts in the source, for the module hook of the third test.
 const PRIMITIVES = Object.freeze({
@@ -80,15 +83,14 @@ const PRIMITIVES = Object.freeze({
   '/training/solver/kernel-split.js': ['  function* strategySteps(found) {', '  function* valuesSteps({ holder, part, actions }, pl, opp) {'],
 });
 /**
- * A module hook (module.register) that makes each primitive tell `ran` it ran (in the child's main thread) and throw, and
- * writes to `loads` each file it changed with the number of primitives it found there.
+ * The source of a function `changed(url, result)` that makes each primitive of a module the hook loads tell
+ * `globalThis.labQueryRan` it ran and throw, and writes to `loads` each file it changed, with `where` (the thread) and the
+ * number of primitives it found there.
  */
-function throwingPrimitives(loads, ran) {
+function primitiveChange(loads, where) {
   return `
-    import fs from 'node:fs';
     const PRIMITIVES = ${JSON.stringify(PRIMITIVES)};
-    export async function load(url, context, nextLoad) {
-      const result = await nextLoad(url, context);
+    function changed(url, result) {
       const file = Object.keys(PRIMITIVES).find((end) => url.endsWith(end));
       if (!file) return result;
       let source = typeof result.source === 'string' ? result.source : new TextDecoder().decode(result.source);
@@ -98,29 +100,78 @@ function throwingPrimitives(loads, ran) {
         found += 1;
         source = source.replace(start, start + " globalThis.labQueryRan?.(" + JSON.stringify(start.trim()) + "); throw new Error('a query primitive ran');");
       }
-      fs.appendFileSync(${JSON.stringify(loads)}, file + ' ' + found + '\\n');
+      fs.appendFileSync(${JSON.stringify(loads)}, ${JSON.stringify(where)} + ' ' + file + ' ' + found + '\\n');
       return { ...result, source };
     }
   `;
 }
+/** A module hook (module.register) of primitiveChange, for the child's main thread. */
+function throwingPrimitives(loads) {
+  return `
+    import fs from 'node:fs';
+    ${primitiveChange(loads, 'main')}
+    export async function load(url, context, nextLoad) { return changed(url, await nextLoad(url, context)); }
+  `;
+}
+/**
+ * The entry of a solver thread with the hook: it registers its own (in the thread with registerHooks where Node has it,
+ * as module.register otherwise), notes in `entered` that it did, then loads the real entry.
+ */
+function throwingWorkerEntry(loads, ran, entered) {
+  const offThread = `import fs from 'node:fs';
+    ${primitiveChange(loads, 'worker')}
+    export async function load(url, context, nextLoad) { return changed(url, await nextLoad(url, context)); }`;
+  return `
+    import fs from 'node:fs';
+    import module from 'node:module';
+    import { workerData } from 'node:worker_threads';
+    globalThis.labQueryRan = (name) => { fs.appendFileSync(${JSON.stringify(ran)}, 'worker ' + name + '\\n'); };
+    ${primitiveChange(loads, 'worker')}
+    if (typeof module.registerHooks === 'function') module.registerHooks({ load: (url, context, nextLoad) => changed(url, nextLoad(url, context)) });
+    else module.register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(offThread)}));
+    fs.appendFileSync(${JSON.stringify(entered)}, String(workerData?.role) + '\\n');
+    await import(${JSON.stringify(WORKER_ENTRY.href)});
+  `;
+}
 
 /**
- * A solver child that writes each message it sends a solver thread to `log` as its kind and keys, a line each; with
- * `hook` (throwingPrimitives), the query primitives throw.
+ * A solver child that writes each message it sends a solver thread to `log` as its kind and keys, a line each, and to
+ * `threads` a line for each solver thread it starts (its process and how many of them it then has); with `hook`, the
+ * query primitives throw in its main thread and in each solver thread.
  */
-function recordingChild(folder, hook = null) {
+function recordingChild(folder, hook = false) {
   const log = path.join(folder, 'thread-messages.txt');
   const file = path.join(folder, 'recording-child.mjs');
   const ran = path.join(folder, 'primitives-ran.txt');
   const loads = path.join(folder, 'primitive-loads.txt');
+  const threads = path.join(folder, 'solver-threads.txt');
+  const entered = path.join(folder, 'worker-entries.txt');
+  const entry = path.join(folder, 'solver-thread-entry.mjs');
+  if (hook) fs.writeFileSync(entry, throwingWorkerEntry(loads, ran, entered));
   fs.writeFileSync(file, `
     setTimeout(() => process.kill(process.pid, 'SIGKILL'), 900_000).unref();
     process.argv.length = 2;
     const fs = await import('node:fs');
+    const module = await import('node:module');
     ${hook ? `
-    globalThis.labQueryRan = (name) => { fs.appendFileSync(${JSON.stringify(ran)}, name + '\\n'); };
-    const { register } = await import('node:module');
-    register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(hook(loads, ran))}));` : ''}
+    globalThis.labQueryRan = (name) => { fs.appendFileSync(${JSON.stringify(ran)}, 'main ' + name + '\\n'); };
+    module.register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(throwingPrimitives(loads))}));` : ''}
+    // The solver threads (tools/solver-workers.js), counted as they start and end; with the hook, started from an entry
+    // that hooks them first.
+    const threads = module.createRequire(import.meta.url)('node:worker_threads');
+    const Original = threads.Worker;
+    let alive = 0;
+    threads.Worker = class extends Original {
+      constructor(target, options) {
+        const solver = String(target) === ${JSON.stringify(WORKER_ENTRY.href)};
+        super(solver && ${JSON.stringify(hook)} ? new URL(${JSON.stringify(pathToFileURL(entry).href)}) : target, options);
+        if (!solver) return;
+        alive += 1;
+        fs.appendFileSync(${JSON.stringify(threads)}, process.pid + ' ' + alive + '\\n');
+        this.once('exit', () => { alive -= 1; });
+      }
+    };
+    module.syncBuiltinESMExports();
     const { Worker } = await import('node:worker_threads');
     const { postMessage } = Worker.prototype;
     Worker.prototype.postMessage = function post(message, transfer) {
@@ -131,12 +182,18 @@ function recordingChild(folder, hook = null) {
     const { serveLabSolver } = await import(${JSON.stringify(CHILD.href)});
     serveLabSolver();
   `);
-  return { file: pathToFileURL(file), log, ran, loads };
+  return { file: pathToFileURL(file), log, ran, loads, threads, entered };
+}
+
+/** The solver threads the children started: how many, and the most one child had at once. */
+function solverThreads(file) {
+  const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
+  return { started: lines.length, most: Math.max(0, ...lines.map((line) => Number(line.split(' ')[1]))) };
 }
 
 const CLOCK = Date.parse('2026-12-20T00:00:00Z');
 function serviceOn(t, store, createWorker) {
-  const service = createLabService({ storeDir: store, createWorker, threads: 2, memory: () => 8 * 2 ** 30, playing: () => false,
+  const service = createLabService({ storeDir: store, createWorker, threads: () => 2, memory: () => 8 * 2 ** 30, playing: () => false,
     dealSeed: () => 11, now: () => CLOCK, limits: { ...LAB_LIMITS, goalShare: 0 } });
   t.after(() => service.dispose());
   return service;
@@ -218,11 +275,14 @@ function sameSteps(observed, wanted) {
 
 test('the lab answers a fixed turn and river program as main did, and sends its solver threads the same messages', { timeout: 900_000 }, async (t) => {
   const store = createOwnedTempDir('lab-turn-river-golden');
-  const { file, log } = recordingChild(store);
+  const { file, log, threads } = recordingChild(store);
   const service = serviceOn(t, store, () => startLabSolver({ file }));
   const steps = await runProgram(service, store);
   const messages = fs.readFileSync(log, 'utf8');
-  const observed = { steps, threadMessages: { count: messages.split('\n').filter(Boolean).length, sha256: digest(messages) } };
+  const started = solverThreads(threads);
+  // The two threads the service was given, and no more at once.
+  assert.equal(started.most, 2, 'two solver threads');
+  const observed = { steps, threadMessages: { count: messages.split('\n').filter(Boolean).length, sha256: digest(messages) }, solverThreads: started };
   if (RECORD) {
     fs.mkdirSync(new URL('.', FIXTURE), { recursive: true });
     fs.writeFileSync(FIXTURE, `${JSON.stringify({ recordedFrom: '1a14f51', node: process.version, ...observed }, null, 1)}\n`);
@@ -231,6 +291,7 @@ test('the lab answers a fixed turn and river program as main did, and sends its 
   const wanted = expected();
   sameSteps(observed.steps, wanted.steps);
   assert.deepEqual(observed.threadMessages, wanted.threadMessages, 'the messages to the solver threads');
+  assert.deepEqual(observed.solverThreads, wanted.solverThreads, 'the solver threads started');
 });
 
 test('the child\'s job reads none of the kernel\'s query operations on a turn or river spot, and answers the program as main did', { skip: RECORD, timeout: 900_000 }, async (t) => {
@@ -271,15 +332,21 @@ test('the child\'s job reads none of the kernel\'s query operations on a turn or
 
 test('with the kernel\'s query primitives made to throw, the real child answers the program as main did', { skip: RECORD, timeout: 900_000 }, async (t) => {
   const store = createOwnedTempDir('lab-turn-river-golden-primitives');
-  const { file, ran, loads } = recordingChild(store, throwingPrimitives);
+  const { file, ran, loads, threads, entered } = recordingChild(store, true);
   const service = serviceOn(t, store, () => startLabSolver({ file }));
   const steps = await runProgram(service, store);
-  // The hook was in: each file the child loaded had all its primitives replaced.
+  // The hook was in, in the child's main thread and in every solver thread it started: each file loaded there had all
+  // its primitives replaced.
   const loaded = fs.readFileSync(loads, 'utf8').split('\n').filter(Boolean);
-  for (const [name, starts] of Object.entries(PRIMITIVES)) {
-    const lines = loaded.filter((line) => line.startsWith(`${name} `));
-    assert.ok(lines.length > 0, `${name} was loaded through the hook`);
-    for (const line of lines) assert.equal(line, `${name} ${starts.length}`, 'every primitive was replaced');
+  const started = solverThreads(threads);
+  assert.equal(started.most, 2, 'two solver threads');
+  assert.equal(fs.readFileSync(entered, 'utf8').split('\n').filter(Boolean).length, started.started, 'every solver thread was hooked');
+  for (const where of ['main', 'worker']) {
+    for (const [name, starts] of Object.entries(PRIMITIVES)) {
+      const lines = loaded.filter((line) => line.startsWith(`${where} ${name} `));
+      assert.ok(lines.length > 0, `${where}: ${name} was loaded through the hook`);
+      for (const line of lines) assert.equal(line, `${where} ${name} ${starts.length}`, 'every primitive was replaced');
+    }
   }
   assert.equal(fs.existsSync(ran), false, 'no query primitive ran');
   sameSteps(steps, expected().steps);

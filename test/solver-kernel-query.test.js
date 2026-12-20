@@ -9,11 +9,12 @@ import assert from 'node:assert/strict';
 import { HAND_CLASSES, cardStr } from '../shared/poker-eval.js';
 import { LANES, createPart, laneChoice } from '../training/solver/kernel.js';
 import { bindStorage, expandTemplates, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { createLocalSolver, planSplit, queryArenaVectors, resolveAddress, sameThreadTransport } from '../training/solver/kernel-split.js';
+import { createLocalSolver, planSplit, queryArenaVectors, queryTableBytes, resolveAddress, sameThreadTransport } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
 import { createSolution } from '../training/solver/solution.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
+import { createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { referenceFor, spec, treeFor } from './helpers/solver-kernel-fixtures.mjs';
 import { createSolver } from '../training/solver/cfr.js';
 import { NODE } from '../training/solver/kernel-base.js';
@@ -133,14 +134,16 @@ test('strategies and values are cfr.js\'s bytes with 0, 1, 2 and 3 threads, lane
 });
 
 test('with shared storage (bindStorage), the queries read the arrays cfr.js reads', () => {
-  for (const lanes of [null, LANES]) {
-    const kernelSpot = prepareKernelSpot(TURN);
-    const tree = treeFor(kernelSpot, TURN);
+  // The flop's river decisions are below an exit of an entry: their arrays are found by the ordinal of each.
+  for (const [description, every] of [[TURN, 1], [FLOP, 211]]) for (const lanes of [null, LANES]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const tree = treeFor(kernelSpot, description);
     const solver = createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
     const local = createLocalSolver({ spot: kernelSpot, lanes, binding: bindStorage(kernelSpot, tree) });
     for (let it = 0; it < 3; it += 1) local.solver.iterate();
     const lazy = lazyTree(kernelSpot);
-    const pairs = decisionPairs(tree.root, lazy.root);
+    const pairs = decisionPairs(tree.root, lazy.root).filter((pair, k) => k % every === 0);
+    if (description === FLOP) for (const layer of ['upper', 'entry', 'below']) assert.ok(pairs.some(({ twin }) => layerOf(lazy.addressOf(twin)) === layer), layer);
     const strategies = local.solver.strategies(pairs.map(({ twin }) => lazy.addressOf(twin)));
     pairs.forEach(({ node, twin, dealt }, k) => {
       assert.ok(exact(strategies[k], solver.averageStrategy(node)), `lanes ${lanes}: strategy ${k}`);
@@ -151,17 +154,30 @@ test('with shared storage (bindStorage), the queries read the arrays cfr.js read
   }
 });
 
-/** The bytes of the Float64Arrays made while `run` runs (test/solver-kernel-workers.test.js madeBy, for one kind). */
-function float64Made(run) {
-  const own = globalThis.Float64Array;
+// The bytes of the typed arrays made while a computation runs, of every kind (test/solver-kernel-workers.test.js
+// madeBy): a view of a buffer that exists already makes nothing.
+const TYPED = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint32Array', 'Int16Array', 'Uint16Array', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray'];
+function counting() {
+  const own = TYPED.map((name) => [name, globalThis[name]]);
   let bytes = 0;
-  globalThis.Float64Array = new Proxy(own, { construct(target, args) {
-    const array = new target(...args);
-    if (!(args[0] instanceof ArrayBuffer)) bytes += array.byteLength;
-    return array;
-  } });
-  try { run(); } finally { globalThis.Float64Array = own; }
-  return bytes;
+  for (const [name, kind] of own) {
+    globalThis[name] = new Proxy(kind, { construct(target, args) {
+      const array = new target(...args);
+      if (!(args[0] instanceof ArrayBuffer || args[0] instanceof SharedArrayBuffer)) bytes += array.byteLength;
+      return array;
+    } });
+  }
+  return { bytes: () => bytes, restore: () => { for (const [name, kind] of own) globalThis[name] = kind; } };
+}
+function typedMade(run) {
+  const count = counting();
+  try { run(); } finally { count.restore(); }
+  return count.bytes();
+}
+async function typedMadeAsync(run) {
+  const count = counting();
+  try { await run(); } finally { count.restore(); }
+  return count.bytes();
 }
 
 test('a query that starts inside a block walks the query arena: what it makes is counted to the byte, once, at no traversal\'s depth', () => {
@@ -191,7 +207,7 @@ test('a query that starts inside a block walks the query arena: what it makes is
       }
     };
     traverse();
-    assert.equal(float64Made(traverse), 0, `${name}: a second traversal makes nothing`);
+    assert.equal(typedMade(traverse), 0, `${name}: a second traversal makes nothing`);
     // Every decision of the blocks: in a shard, those below every exit of two entries for two cards each, so the same
     // river template is met at both of its depths.
     const addresses = [];
@@ -227,15 +243,15 @@ test('a query that starts inside a block walks the query arena: what it makes is
       return results;
     };
     let results = 0;
-    const first = float64Made(() => { results = ask(); });
+    const first = typedMade(() => { results = ask(); });
     const choice = laneChoice(templates, LANES, false);
     const arena = queryArenaVectors(kernelSpot, choice, role === 'shard');
     assert.ok(arena > 0, `${name}: the blocks have levels below their roots`);
-    assert.equal(first - results, arena * maxN * 8, `${name}: the levels the queries made are the arena`);
+    assert.equal(first - results, arena * maxN * 8 + queryTableBytes(kernelSpot), `${name}: what the queries made is the arena and the part's tables`);
     let again = 0;
-    const second = float64Made(() => { again = ask(); });
+    const second = typedMade(() => { again = ask(); });
     assert.equal(second - again, 0, `${name}: asked again, nothing more`);
-    assert.equal(float64Made(traverse), 0, `${name}: and a traversal after them makes nothing either`);
+    assert.equal(typedMade(traverse), 0, `${name}: and a traversal after them makes nothing either`);
   }
 });
 
@@ -262,20 +278,11 @@ test('a river spot is asked for values without a top-down pass: the queries make
       await solver.iterate();
       await solver.iterate();
       // What stays made is what the first round makes and the second does not: the same results and copies both times.
-      const round = async () => {
-        const own = globalThis.Float64Array;
-        let bytes = 0;
-        globalThis.Float64Array = new Proxy(own, { construct(target, args) {
-          const array = new target(...args);
-          if (!(args[0] instanceof ArrayBuffer)) bytes += array.byteLength;
-          return array;
-        } });
-        try { for (const { address, pl, opp } of asks) await solver.valuesBelow(address, pl, opp); } finally { globalThis.Float64Array = own; }
-        return bytes;
-      };
+      const round = () => typedMadeAsync(async () => { for (const { address, pl, opp } of asks) await solver.valuesBelow(address, pl, opp); });
       const first = await round();
       const second = await round();
-      assert.equal(first - second, arena * maxN * 8, `${name}: what the queries keep is the arena`);
+      // Only the upper part is asked (the spot has no entry): its arena and its tables.
+      assert.equal(first - second, arena * maxN * 8 + queryTableBytes(kernelSpot), `${name}: what the queries keep is the arena and the tables`);
       assert.equal(await round(), second, `${name}: and no more`);
     } finally { await solver.close?.(); }
   }
@@ -309,19 +316,14 @@ test('with no lanes, a query below an exit walks at the depth a traversal meets 
     try {
       await solver.iterate();
       await solver.iterate();
-      const round = async () => {
-        const own = globalThis.Float64Array;
-        let bytes = 0;
-        globalThis.Float64Array = new Proxy(own, { construct(target, args) {
-          const array = new target(...args);
-          if (!(args[0] instanceof ArrayBuffer)) bytes += array.byteLength;
-          return array;
-        } });
-        try { for (const { address, pl, opp } of asks) await solver.valuesBelow(address, pl, opp); } finally { globalThis.Float64Array = own; }
-        return bytes;
-      };
+      const round = () => typedMadeAsync(async () => { for (const { address, pl, opp } of asks) await solver.valuesBelow(address, pl, opp); });
       const first = await round();
-      assert.equal(first, await round(), `${name}: the first round keeps nothing the second does not make again`);
+      const second = await round();
+      // Both parts are asked (the root's decisions and the entries'): each keeps its tables, and nothing else. With no
+      // block there is no arena, so neither keeps the deepest-depth table (one integer a template).
+      const tables = queryTableBytes(kernelSpot) - 4 * kernelSpot.templateSet.templates.length;
+      assert.equal(first - second, 2 * tables, `${name}: the first round keeps the two parts' tables and nothing more`);
+      assert.equal(await round(), second, `${name}: and no more`);
     } finally { await solver.close?.(); }
   }
 });
@@ -353,6 +355,7 @@ test('a worker\'s malformed query answer breaks the solve with SOLVER_WORKER_FAI
     ['strategies', '1 and 0 (the range is inclusive)', (m) => { m.buffers[0][0] = 1; m.buffers[0][1] = 0; }, true],
     ['values', 'one child short', (m) => { m.buffers.pop(); }, false],
     ['values', 'a vector one value short', (m) => { m.buffers[0] = m.buffers[0].slice(1); }, false],
+    ['values', 'a Float32Array of the same length', (m) => { m.buffers[0] = Float32Array.from(m.buffers[0]); }, false],
     ['values', 'NaN', (m) => { m.buffers[0][0] = NaN; }, false],
     ['values', 'Infinity', (m) => { m.buffers[0][0] = -Infinity; }, false],
     ['values', 'past the range', (m) => { m.buffers[0][0] = limit * (1 + Number.EPSILON); }, false],
@@ -384,6 +387,216 @@ test('a worker\'s malformed query answer breaks the solve with SOLVER_WORKER_FAI
       } finally { assert.deepEqual(await solver.close(), { confirmed: true }, label); }
     }
   }
+});
+
+test('a worker that ends during a query, or a close, refuses it: nothing is answered, the iteration stays, every worker is ended', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const lazy = lazyTree(kernelSpot);
+  const reference = referenceFor(kernelSpot, TURN);
+  const pairs = decisionPairs(reference.tree.root, lazy.root);
+  const addresses = pairs.map(({ twin }) => lazy.addressOf(twin));
+  const held = pairs.find(({ twin }) => lazy.addressOf(twin).slot >= 0);
+  const ask = {
+    strategies: (solver) => solver.strategies(addresses),
+    values: (solver) => solver.valuesBelow(lazy.addressOf(held.twin), held.node.player, reachFor(kernelSpot, held.node.player, held.dealt, 1)),
+  };
+  for (const threads of [1, 2]) {
+    for (const type of ['strategies', 'values']) {
+      for (const end of ['exit', 'close']) {
+        const label = `threads ${threads}, ${type}, ${end}`;
+        let armed = false;
+        let answered = 0;
+        let solver = null;
+        let closing = null;
+        // The last worker to answer ends (or the solve is closed) in place of its answer: with two shards and a
+        // strategy request to both, the other has answered by then; a values request goes to one holder.
+        const last = type === 'strategies' ? threads : 1;
+        const fakes = fakeWorkers({ tamper: ({ worker, message }) => {
+          if (!armed || message.type !== type) return message;
+          answered += 1;
+          if (answered !== last) return message;
+          if (end === 'exit') worker.exit(1); else closing = solver.close();
+          return null;
+        } });
+        solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300 });
+        try {
+          await solver.iterate();
+          armed = true;
+          const code = await codeOf(() => ask[type](solver));
+          assert.equal(code, end === 'exit' ? 'SOLVER_WORKER_FAILED' : 'SOLVER_CLOSED', label);
+          assert.equal(answered, last, `${label}: the others had answered`);
+          assert.equal(solver.iteration, 1, `${label}: the iteration stays`);
+          assert.notEqual(await codeOf(() => solver.iterate()), null, `${label}: nothing more is done`);
+        } finally {
+          assert.deepEqual(await (closing ?? solver.close()), { confirmed: true }, label);
+          assert.ok(fakes.created.every((worker) => worker.exited), `${label}: every worker ended`);
+        }
+      }
+    }
+  }
+});
+
+test('a part refuses an address outside it, as resolveAddress does, and a query of the other part\'s kind', () => {
+  // A flop spot: an entry's template (the turn) has exits to the river below it.
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const { templates, root } = kernelSpot.templateSet;
+  const utility = chipUtility(kernelSpot);
+  const { entries: [entries] } = planSplit(kernelSpot, { threads: 0 });
+  const shard = createPart({ spot: kernelSpot, utility, lanes: null, role: 'shard', entries });
+  const upper = createPart({ spot: kernelSpot, utility, lanes: null, role: 'upper', entries: [] });
+  const k = entries.findIndex(({ slot }) => templates[templates[root].exitTemplate[slot]].exits > 0);
+  assert.ok(k >= 0);
+  const T = templates[templates[root].exitTemplate[entries[k].slot]];
+  const cardCount = kernelSpot.layout.templates[templates[root].exitTemplate[entries[k].slot]].cardCount;
+  const child = templates[T.exitTemplate[0]];
+  const notDecision = (template) => Array.from(template.kind).findIndex((kind) => kind !== NODE.DECISION);
+  const decision = (template) => Array.from(template.kind).indexOf(NODE.DECISION);
+  // Each is good but for one thing.
+  const good = { entry: k, exit: 0, next: 0, node: decision(child) };
+  assert.ok(good.node >= 0 && shard.averageAt(good).length > 0, 'the good address is answered');
+  const bad = [
+    null, 'an address', { ...good, node: 0.5 }, { entry: k, exit: 0, next: 0 },
+    { ...good, entry: -1 }, { ...good, entry: entries.length },
+    { ...good, exit: -2 }, { ...good, exit: T.exits },
+    { ...good, next: -1 }, { ...good, next: cardCount },
+    { entry: k, exit: -1, next: 0, node: decision(T) },
+    { ...good, node: -1 }, { ...good, node: child.size }, { ...good, node: notDecision(child) },
+  ];
+  for (const [n, address] of bad.entries()) {
+    assert.throws(() => shard.averageAt(address), { code: 'SOLVER_SPEC_INVALID', message: 'address' }, `shard ${n}`);
+  }
+  const top = { entry: -1, exit: -1, next: -1, node: 0 };
+  assert.ok(upper.averageAt(top).length > 0);
+  for (const [n, address] of [{ ...top, entry: 0 }, { ...top, exit: 0 }, { ...top, next: 0 }, { ...top, node: templates[root].size },
+    { ...top, node: notDecision(templates[root]) }].entries()) {
+    assert.throws(() => upper.averageAt(address), { code: 'SOLVER_SPEC_INVALID', message: 'address' }, `upper ${n}`);
+  }
+  // The same address as the public query names it (resolveAddress): refused before any part is asked.
+  const plan = planSplit(kernelSpot, { threads: 0 });
+  const publicGood = { slot: entries[k].slot, deal: entries[k].cardIndex, exit: 0, next: 0, node: good.node };
+  assert.equal(resolveAddress(kernelSpot, plan, publicGood).player, child.player[good.node]);
+  for (const [n, address] of [{ ...publicGood, slot: plan.slots }, { ...publicGood, slot: -2 }, { ...publicGood, deal: plan.cards.length },
+    { ...publicGood, exit: T.exits }, { ...publicGood, exit: -2 }, { ...publicGood, next: cardCount }, { ...publicGood, next: -1 },
+    { ...publicGood, exit: -1 }, { ...publicGood, node: child.size }, { slot: -1, deal: 0, exit: -1, next: -1, node: 0 }].entries()) {
+    assert.throws(() => resolveAddress(kernelSpot, plan, address), { code: 'SOLVER_SPEC_INVALID' }, `public ${n}`);
+  }
+  // A query of the other part's kind.
+  const opp = new Float64Array(kernelSpot.hands[1].c1.length);
+  const out = new Float64Array(templates[root].exits * opp.length);
+  assert.throws(() => upper.valuesFrom(top, 0, opp), { code: 'SOLVER_INTERNAL' });
+  assert.throws(() => shard.topDownFrom(good, 0, opp, out), { code: 'SOLVER_INTERNAL' });
+  assert.throws(() => shard.bottomUpFrom(good, 0, opp, out), { code: 'SOLVER_INTERNAL' });
+});
+
+test('a worker refuses a values message whose reach the public query refuses: a shard as a whole worker does', () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const utility = chipUtility(kernelSpot);
+  const { templates, root } = kernelSpot.templateSet;
+  const { entries } = planSplit(kernelSpot, { threads: 2 });
+  // An entry's root decision, below a river card a hand of the opponent's holds.
+  const holders = (pl, card) => { const { c1, c2 } = kernelSpot.hands[1 - pl]; return Array.from(c1.keys()).filter((j) => c1[j] === card || c2[j] === card); };
+  const templateOf = ({ slot }) => templates[templates[root].exitTemplate[slot]];
+  const playerOf = (entry) => templateOf(entry).player[0];
+  const k = entries[0].findIndex((entry) => templateOf(entry).kind[0] === NODE.DECISION && holders(playerOf(entry), entry.card).length > 0);
+  assert.ok(k >= 0);
+  const entry = entries[0][k];
+  const pl = playerOf(entry);
+  const holding = holders(pl, entry.card)[0];
+  const good = reachFor(kernelSpot, pl, [entry.card], 1);
+  const addresses = { shard: { entry: k, exit: -1, next: -1, node: 0 }, whole: { slot: entry.slot, deal: entry.cardIndex, exit: -1, next: -1, node: 0 } };
+  const init = { shard: { type: 'init', spot: kernelSpot, utility, entries: entries[0] }, whole: { type: 'init', spot: kernelSpot, utility } };
+  const bad = [
+    ['the dealt card', good.map((value, j) => (j === holding ? 0.5 : value))],
+    ['NaN', good.map((value, j) => (j === 0 ? Number.NaN : value))],
+    ['past 1', good.map((value, j) => (j === 0 ? 1.5 : value))],
+    ['below 0', good.map((value, j) => (j === 0 ? -0.1 : value))],
+    ['a value short', good.slice(1)],
+    ['a list', Array.from(good)],
+  ];
+  for (const role of ['shard', 'whole']) {
+    const answers = [];
+    const handle = createWorkerHandler(role, (message) => answers.push(message));
+    let seq = 0;
+    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+    assert.equal(say(init[role]).type, 'ready');
+    if (role === 'whole') assert.equal(say({ type: 'iterate' }).type, 'done');
+    for (const [name, opp] of bad) {
+      const answer = say({ type: 'values', address: addresses[role], pl, opp });
+      assert.deepEqual([answer.type, answer.code], ['error', 'SOLVER_SPEC_INVALID'], `${role}: ${name}`);
+    }
+    assert.equal(say({ type: 'values', address: addresses[role], pl, opp: good }).type, 'values', `${role}: a good reach is answered`);
+  }
+});
+
+test('a query\'s strategies ask at most the active number of shard workers at a time, and answer the same whatever it is', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const lazy = lazyTree(kernelSpot);
+  const reference = referenceFor(kernelSpot, TURN);
+  const addresses = decisionPairs(reference.tree.root, lazy.root).map(({ twin }) => lazy.addressOf(twin));
+  let busy = 0;
+  let most = 0;
+  const holders = new Set();
+  const fakes = fakeWorkers({ tamper: ({ message }) => { if (message.type === 'strategies') busy -= 1; return message; } });
+  const createWorker = (role) => {
+    const worker = fakes.createWorker(role);
+    const post = worker.postMessage.bind(worker);
+    worker.postMessage = (message, transfer) => {
+      if (message.type === 'strategy') { busy += 1; most = Math.max(most, busy); holders.add(worker.index); }
+      post(message, transfer);
+    };
+    return worker;
+  };
+  const solver = await createWorkerSolver({ kernelSpot, threads: 5, active: 2, createWorker, terminateMs: 300 });
+  try {
+    await solver.iterate();
+    const ask = async () => { most = 0; holders.clear(); const got = await solver.strategies(addresses); return { got, most, holders: holders.size }; };
+    const first = await ask();
+    assert.ok(first.holders > 2, 'more holders than may be asked at once');
+    assert.equal(first.most, 2);
+    solver.setActive(1);
+    const one = await ask();
+    assert.equal(one.most, 1);
+    solver.setActive(100);
+    const all = await ask();
+    assert.equal(all.most, all.holders, 'all there are');
+    for (const other of [one, all]) other.got.forEach((strategy, k) => assert.ok(exact(strategy, first.got[k])));
+  } finally { assert.deepEqual(await solver.close(), { confirmed: true }); }
+});
+
+test('the values of a decision of the upper part evaluate only the slots below it: the shard workers are told which', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const { templates, root } = kernelSpot.templateSet;
+  const T = templates[root];
+  const lazy = lazyTree(kernelSpot);
+  const reference = referenceFor(kernelSpot, TURN);
+  // The root template's exits below a node of it, in order.
+  const below = (start) => {
+    const out = [];
+    (function visit(node) {
+      if (T.kind[node] === NODE.EXIT) { out.push(T.exitIndex[node]); return; }
+      if (T.kind[node] !== NODE.DECISION) return;
+      for (let a = 0; a < T.childCount[node]; a += 1) visit(T.kids[T.childStart[node] + a]);
+    })(start);
+    return out.sort((x, y) => x - y);
+  };
+  const upper = decisionPairs(reference.tree.root, lazy.root).filter(({ twin }) => lazy.addressOf(twin).slot === -1);
+  const some = upper.find(({ twin }) => { const n = below(lazy.addressOf(twin).node).length; return n > 0 && n < T.exits; });
+  assert.ok(some, 'a decision of the upper part with some of the exits below it');
+  const fakes = fakeWorkers();
+  const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, terminateMs: 300 });
+  try {
+    await solver.iterate();
+    for (const pair of [upper[0], some]) {
+      const address = lazy.addressOf(pair.twin);
+      const want = below(address.node);
+      const from = fakes.created.map((worker) => worker.received.length);
+      const opp = reachFor(kernelSpot, pair.node.player, [], 2);
+      await solver.valuesBelow(address, pair.node.player, opp);
+      const evals = fakes.created.flatMap((worker, w) => worker.received.slice(from[w]).filter((message) => message.type === 'eval'));
+      assert.ok(evals.length > 0);
+      for (const message of evals) assert.deepEqual(message.slots, want, `node ${address.node}: the slots below it`);
+    }
+  } finally { assert.deepEqual(await solver.close(), { confirmed: true }); }
 });
 
 test('queries between iterations change nothing: the storage and the gaps are those of a solve never asked', async () => {
@@ -418,13 +631,11 @@ test('queries between iterations change nothing: the storage and the gaps are th
 });
 
 test('a refused query (address, player, reach) leaves the solve as it was: it iterates and answers on', async () => {
-  for (const threads of [0, 2]) {
+  for (const threads of [0, 1, 2]) {
     const kernelSpot = prepareKernelSpot(TURN);
     const solver = await createWorkerSolver({ kernelSpot, threads });
     const control = await createWorkerSolver({ kernelSpot, threads });
     try {
-      await solver.iterate();
-      await control.iterate();
       const lazy = lazyTree(kernelSpot);
       const reference = referenceFor(kernelSpot, TURN);
       const pairs = decisionPairs(reference.tree.root, lazy.root);
@@ -469,7 +680,11 @@ test('a refused query (address, player, reach) leaves the solve as it was: it it
           return solver.valuesBelow(good, pl, reach.map((value, j) => (j === holding ? 0.5 : value)));
         },
       ];
-      for (const [k, refuse] of refusals.entries()) assert.equal(await codeOf(refuse), 'SOLVER_SPEC_INVALID', `threads ${threads}: refusal ${k}`);
+      // Before the first iteration and after it.
+      for (const when of ['before', 'after']) {
+        for (const [k, refuse] of refusals.entries()) assert.equal(await codeOf(refuse), 'SOLVER_SPEC_INVALID', `threads ${threads}, ${when}: refusal ${k}`);
+        if (when === 'before') { await solver.iterate(); await control.iterate(); }
+      }
       // It goes on as a solve that was never asked.
       await solver.iterate();
       await control.iterate();
@@ -531,6 +746,27 @@ test('a tree whose first street ends in more than 32 ways is queried as cfr.js r
     const covered = await compareQueries({ ...solved, every: 7, label: 'many slots' });
     assert.ok(covered.layers.has('upper') && covered.layers.has('entry'));
   } finally { await solved.solver.close(); }
+});
+
+test('the lazy tree makes a node only when it is reached: its structure and addresses make none', () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const lazy = lazyTree(kernelSpot);
+  assert.equal(lazy.nodes, 1, 'the root alone');
+  for (const p of [0, 1]) { lazy.structure.opponentDecides(lazy.root, p); lazy.structure.deepest(p); }
+  lazy.addressOf(lazy.root);
+  assert.equal(lazy.parentOf(lazy.root), null);
+  assert.equal(lazy.nodes, 1, 'the structure and the address read no node');
+  const children = lazy.root.children;
+  assert.equal(lazy.nodes, 1 + children.length, 'the root\'s children, once reached');
+  assert.equal(lazy.root.children, children);
+  for (const child of children) { lazy.structure.opponentDecides(child, 0); lazy.parentOf(child); }
+  assert.equal(lazy.nodes, 1 + children.length, 'and nothing below them');
+  // A line down to the river makes the nodes on it and their siblings, no more.
+  let node = lazy.root;
+  let expected = 1;
+  while (node.children) { expected += node.children.length; node = node.children[node.children.length - 1]; }
+  assert.equal(lazy.nodes, expected);
+  assert.ok(expected < 200, 'a line, not the tree');
 });
 
 test('the lazy tree is expandTemplates\' tree node for node, and its structure is the tree\'s', () => {
@@ -617,11 +853,12 @@ test('the lab\'s answers read through the lazy tree and the view are those of th
   } finally { await kernel.close(); }
 });
 
-// A kernel that answers from a cfr.js solver, counting what it was asked.
+// A kernel that answers from a cfr.js solver, counting what it was asked; its iteration is the solver's.
 function fakeKernel(reference, lazy, byAddress) {
   const asked = { strategies: [], values: [] };
   return {
     asked,
+    iteration: 0,
     async strategies(addresses) { asked.strategies.push(addresses.length); return addresses.map((address) => reference.solver.averageStrategy(byAddress(address).node)); },
     async valuesBelow(address, pl, opp) {
       asked.values.push(Float64Array.from(opp));
@@ -634,6 +871,8 @@ function fakeKernel(reference, lazy, byAddress) {
 test('the view: values asked in a pass that missed a strategy are dropped, an answer is never made of placeholders, and nothing outlives an answer', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const reference = referenceFor(kernelSpot, TURN);
+  // Iterated, so a strategy is not the placeholder (uniform) the first pass reads in its place.
+  for (let it = 0; it < 3; it += 1) reference.solver.iterate();
   const lazy = lazyTree(kernelSpot);
   const pairs = decisionPairs(reference.tree.root, lazy.root);
   const byKey = new Map(pairs.map(({ node, twin, dealt }) => [JSON.stringify(lazy.addressOf(twin)), { node, dealt }]));
@@ -649,19 +888,26 @@ test('the view: values asked in a pass that missed a strategy are dropped, an an
   // A decision two down: its reach comes from the strategies above it, which the first pass does not have.
   const path = [0, 1];
   let passes = 0;
-  const got = await answer(() => { passes += 1; reads = []; return solution.node(path, { detail: 'QQ' }); });
+  const firstReads = [];
+  const got = await answer(() => { passes += 1; reads = []; const made = solution.node(path, { detail: 'QQ' }); if (passes === 1) firstReads.push(...reads); return made; });
   assert.deepEqual(got, whole.node(path, { detail: 'QQ' }));
   assert.equal(passes, 3, 'strategies, then values, then the answer');
   assert.equal(checks, passes - 1, 'checked between passes');
   assert.ok(kernel.asked.values.length > 0);
-  // Every reach the kernel was asked values with is one the last pass read with (none came from placeholders).
+  // The first pass asked values with a reach made of placeholders, which is not the true one, and it was dropped:
+  // every reach the kernel was asked values with is one the last pass read with.
+  assert.ok(firstReads.length > 0 && firstReads.every((entry) => !reads.some((last) => exact(last.opp, entry.opp))), 'the first pass\'s reaches are not the answer\'s');
   for (const opp of kernel.asked.values) assert.ok(reads.some((entry) => exact(entry.opp, opp)), 'a reach of the last pass');
-  // Fetched for one answer only: the next asks again.
+  // Fetched for one answer only: the next asks again, and after further iterations reads the new strategies.
+  for (let it = 0; it < 2; it += 1) reference.solver.iterate();
+  kernel.iteration += 2;
   const before = kernel.asked.strategies.length;
   passes = 0;
-  await answer(() => { passes += 1; reads = []; return solution.node(path, { detail: 'QQ' }); });
+  const again = await answer(() => { passes += 1; reads = []; return solution.node(path, { detail: 'QQ' }); });
   assert.equal(passes, 3);
   assert.ok(kernel.asked.strategies.length > before);
+  assert.deepEqual(again, whole.node(path, { detail: 'QQ' }));
+  assert.notDeepEqual(again, got, 'the answer after more iterations is another');
   // A check that throws stops the answer there.
   const stopping = createKernelView({ lazy, kernel, spot: kernelSpot, check: () => { throw Object.assign(new Error('gone'), { code: 'LAB_FAILED' }); } });
   const stopped = createSolution({ spec: TURN, tree: { root: lazy.root }, solver: stopping.view, hands: kernelSpot.hands, structure: lazy.structure });
@@ -673,4 +919,92 @@ test('the view: values asked in a pass that missed a strategy are dropped, an an
   assert.equal(tries, VIEW_LIMITS.passes);
   // Read outside an answer: refused.
   assert.throws(() => view.averageStrategy(lazy.root), { code: 'SOLVER_INTERNAL' });
+});
+
+test('the view: an answer is of one iteration, keeps the values of one decision for one reach and a path\'s strategies, and asks the kernel for nothing more', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const reference = referenceFor(kernelSpot, TURN);
+  for (let it = 0; it < 3; it += 1) reference.solver.iterate();
+  const lazy = lazyTree(kernelSpot);
+  const pairs = decisionPairs(reference.tree.root, lazy.root);
+  const byKey = new Map(pairs.map(({ node, twin, dealt }) => [JSON.stringify(lazy.addressOf(twin)), { node, dealt }]));
+  const kernel = fakeKernel(reference, lazy, (address) => byKey.get(JSON.stringify(address)));
+  const asked = () => kernel.asked.strategies.length + kernel.asked.values.length;
+  const fresh = () => createKernelView({ lazy, kernel, spot: kernelSpot });
+
+  // The solve iterates between two passes: the answer fails before the next pass is computed.
+  {
+    const { view, answer } = fresh();
+    let passes = 0;
+    const code = await codeOf(() => answer(() => { passes += 1; if (passes === 1) kernel.iteration += 1; return view.averageStrategy(pairs[0].twin); }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(passes, 1);
+    // Unchanged, the same read settles in two passes.
+    passes = 0;
+    assert.ok(exact(await answer(() => { passes += 1; return view.averageStrategy(pairs[0].twin); }), reference.solver.averageStrategy(pairs[0].node)));
+    assert.equal(passes, 2);
+  }
+
+  // A decision's values asked again with another reach: SOLVER_INTERNAL, in a later pass (here -0 for +0, which is
+  // another reach to the byte) and within one pass (before any value is fetched).
+  const { node, twin, dealt } = pairs.find((pair) => pair.node.children.length > 1 && pair.dealt.length === 0);
+  const opp = reachFor(kernelSpot, node.player, dealt, 3);
+  const zero = opp.findIndex((r) => Object.is(r, 0));
+  assert.ok(zero >= 0);
+  const signed = Float64Array.from(opp);
+  signed[zero] = -0;
+  {
+    const { view, answer } = fresh();
+    let passes = 0;
+    const code = await codeOf(() => answer(() => { passes += 1; return view.valuesAt(twin.children[0], node.player, passes === 1 ? opp : signed); }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(passes, 2, 'fetched once, then refused');
+    // The same reach (copied) is the values fetched.
+    passes = 0;
+    const got = await answer(() => { passes += 1; return view.valuesAt(twin.children[1], node.player, Float64Array.from(opp)); });
+    assert.ok(exact(got, reference.solver.valuesAt(node.children[1], node.player, opp, dealt)));
+  }
+  {
+    const { view, answer } = fresh();
+    const before = asked();
+    const code = await codeOf(() => answer(() => { view.valuesAt(twin.children[0], node.player, opp); return view.valuesAt(twin.children[1], node.player, signed); }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(asked(), before, 'nothing was fetched');
+  }
+
+  // The values of a second decision in one answer: SOLVER_INTERNAL, before anything is fetched.
+  const second = pairs.find((pair) => pair.node !== node && pair.node.player === node.player && pair.dealt.length === 0);
+  {
+    const { view, answer } = fresh();
+    const before = asked();
+    const code = await codeOf(() => answer(() => {
+      view.valuesAt(twin.children[0], node.player, opp);
+      return view.valuesAt(second.twin.children[0], node.player, reachFor(kernelSpot, node.player, [], 5));
+    }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(asked(), before, 'nothing was fetched');
+  }
+
+  // A path's strategies and the node's own are kept; one more fails the answer even when the computation catches the
+  // error, and nothing of that pass is fetched.
+  assert.ok(pairs.length > VIEW_LIMITS.strategies);
+  {
+    const { view, answer } = fresh();
+    const most = pairs.slice(0, VIEW_LIMITS.strategies);
+    const got = await answer(() => most.map(({ twin: decision }) => view.averageStrategy(decision)));
+    got.forEach((strategy, k) => assert.ok(exact(strategy, reference.solver.averageStrategy(most[k].node))));
+  }
+  {
+    const { view, answer } = fresh();
+    const before = asked();
+    let passes = 0;
+    const code = await codeOf(() => answer(() => {
+      passes += 1;
+      for (const { twin: decision } of pairs.slice(0, VIEW_LIMITS.strategies + 1)) { try { view.averageStrategy(decision); } catch { /* the computation goes on */ } }
+      return null;
+    }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(passes, 1);
+    assert.equal(asked(), before, 'nothing was fetched');
+  }
 });

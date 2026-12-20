@@ -565,6 +565,17 @@ export function queryArenaVectors(spot, choice, shard) {
 }
 
 /**
+ * The tables a part makes the first time it answers a query (kernel.js depths and queryBase), in bytes: for every
+ * template of the spot, each node's depth under the template's root and the node of each exit (kept), and the deepest a
+ * traversal goes below each template (made once, in a part with a lane block, which has an arena). 4-byte integers. The
+ * same for every part that answers queries (a whole worker has two).
+ */
+export function queryTableBytes(spot) {
+  const { templates } = spot.templateSet;
+  return 4 * templates.reduce((sum, T) => sum + T.size + T.exits + 1, 0);
+}
+
+/**
  * What one solve holds at once, from preparation to the export of its storage, for `threads` (0: this thread, 1: one
  * whole worker, 2+: shard workers). The storage, the strength tables and the scratch memory are exact (the bytes the
  * parts allocate); messages and templates are estimates; the fixed base of a process and of a worker is measured.

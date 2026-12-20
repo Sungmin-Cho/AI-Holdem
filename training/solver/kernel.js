@@ -973,7 +973,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   function queryBase() {
     if (arenaBase >= 0) return arenaBase;
     const all = depths();
-    const deepest = templates.map(() => -1);
+    const deepest = new Int32Array(templates.length).fill(-1);
     const from = (t) => {
       if (deepest[t] >= 0) return deepest[t];
       const T = templates[t];
@@ -1039,10 +1039,22 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   }
   // The values of player `pl` (who acts at the decision) at each of its children, both players on their average strategies
   // (mode 2): what cfr.js valuesAt gives for each child, from the opponent's reach `opp` at the decision.
+  // A query's player and opponent reach, as kernel-split.js valuesQuery checks them before anything runs: checked again
+  // here, where a part takes them (a worker's message included). Each reach is in [0, 1], and 0 for a hand holding a card
+  // dealt since the root (the kernel's showdowns count on it, cfr.js's do not).
+  function checkQuery(at, pl, opp) {
+    if ((pl !== 0 && pl !== 1) || templates[at.t].player[at.node] !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
+    if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
+    const { c1, c2 } = hands[1 - pl];
+    for (let j = 0; j < opp.length; j += 1) {
+      const r = opp[j];
+      if (!(r >= 0 && r <= 1)) throw coded('SOLVER_SPEC_INVALID', 'reach');
+      if (r !== 0 && (at.cards.includes(c1[j]) || at.cards.includes(c2[j]))) throw coded('SOLVER_SPEC_INVALID', 'reach for a hand holding a dealt card');
+    }
+  }
   function childValues(at, pl, opp) {
     const T = templates[at.t];
-    if ((pl !== 0 && pl !== 1) || T.player[at.node] !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
-    if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
+    checkQuery(at, pl, opp);
     const first = T.childStart[at.node];
     // A traversal makes no levels inside a block (walkBlock has its arenas), and meets one template's block at as many
     // depths as lines lead to it. A query that starts inside one walks below every level a traversal makes, at the depth
@@ -1168,8 +1180,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     topDownFrom(address, pl, opp, out) {
       if (!external) throw coded('SOLVER_INTERNAL', 'topDownFrom on a shard');
       const at = instanceOf(address);
-      if ((pl !== 0 && pl !== 1) || templates[at.t].player[at.node] !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
-      if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
+      checkQuery(at, pl, opp);
       reachOut = out;
       try { collect(at.node, upperR, upperS, pl, opp, at.depth, 2); } finally { reachOut = null; }
       return slotsBelow(at.node);

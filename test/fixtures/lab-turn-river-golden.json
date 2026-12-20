@@ -1,6 +1,6 @@
 {
  "recordedFrom": "1a14f51",
- "node": "v26.0.0",
+ "node": "v22.23.2",
  "steps": [
   [
    "presets",
@@ -324,7 +324,11 @@
   ]
  ],
  "threadMessages": {
-  "count": 1111,
-  "sha256": "1732f6fceff7d3c1e2edb237fc579ead177a5306e4b07d44a15ee53cc7073a52"
+  "count": 523,
+  "sha256": "0d67949aecc43a35340bb517915300d17b0e10a5ca3ced98d8a621bd42ac7f1c"
+ },
+ "solverThreads": {
+  "started": 6,
+  "most": 2
  }
 }
