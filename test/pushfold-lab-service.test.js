@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import { createLabService } from '../tools/lab-service.js';
 import { createPushFoldLab, PUSHFOLD_LIMITS, startPushFoldWorker } from '../tools/pushfold-lab-service.js';
 import { servePushFoldLab } from '../tools/pushfold-lab-worker.js';
-import { labHeapBoundMb, validatePushFoldRequest } from '../training/pushfold/pf-lab-job.js';
+import { labHeapBoundMb, labMemoryBoundMb, LAB_MEMORY_BOUNDS_MB, validatePushFoldRequest } from '../training/pushfold/pf-lab-job.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
 
@@ -66,10 +66,10 @@ function lab(t, { workers = fakeWorkers(), limits = PUSHFOLD_LIMITS, tripleThere
 const collector = () => { const sent = []; return { sent, send: (payload) => sent.push(payload) }; };
 
 test('a request is checked before anything is spawned: its shape, the memory of its solve and the tables it needs', async (t) => {
-  const { service, workers } = lab(t, { limits: { ...PUSHFOLD_LIMITS, capMb: 400 } });
+  const { service, workers } = lab(t, { limits: { ...PUSHFOLD_LIMITS, capMb: 200 } });
   assert.equal(await codeOf(service.pushfoldSolve({ ...HEADS_UP, stacksBb: [10, 99] })), 'PFLAB_INVALID');
   assert.equal(await codeOf(service.pushfoldSolve({ ...HEADS_UP, payouts: 'no-such-structure' })), 'PFLAB_INVALID');
-  // A six-seat solve's bound is above this lab's cap (400 MB with room to double): refused with its reason, nothing spawned.
+  // A six-seat solve's bound is above this lab's cap (200 MB with room to double): refused with its reason, nothing spawned.
   assert.equal(await codeOf(service.pushfoldSolve({ seats: 6, stacksBb: [10, 10, 10, 10, 10, 10], ante: false, payouts: null })), 'PFLAB_TOO_LARGE');
   // Three seats need the three-seat table, and the refusal says which table.
   const refusal = await service.pushfoldSolve({ seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null }).catch((error) => error);
@@ -303,4 +303,48 @@ test('a real thread solves a heads-up spot end to end and is gone when the lab i
   await service.dispose();
   await exited;
   assert.equal(real.length, 1);
+});
+
+// ---- the memory bound ------------------------------------------------------------------------------------------------
+
+// Measured peaks of one full solve with every grid read (heap total / typed arrays outside the heap, in MB), at the largest request of
+// each model kind, in a process with a large heap (the design memo, "memory bound"). 4 to 9 seats are the same model and hold the same arrays.
+const MEASURED_MB = { 2: { heap: 15.3, external: 21.9 }, 3: { heap: 64.2, external: 385.3 }, 4: { heap: 51.1, external: 594.7 }, 6: { heap: 51.4, external: 595.2 },
+  '9': { heap: 53.6, external: 596.9 }, 'icm9': { heap: 72.4, external: 598.6 } };
+const sizeOf = (seats) => ({ seats, stacksBb: Array(seats).fill(25), ante: true, payouts: null });
+
+test('the memory bound of every request that may be asked is above what was measured, and the thread\'s limit fits its cap', () => {
+  const kinds = { 2: 2, 3: 3, 4: 4, 6: 6, 9: 9, icm9: 9 };
+  for (const [name, seats] of Object.entries(kinds)) {
+    const bound = labMemoryBoundMb(validatePushFoldRequest(sizeOf(seats)));
+    assert.ok(bound.heap >= MEASURED_MB[name].heap * 1.25, `${name}: the heap bound has room over the measured peak`);
+    assert.ok(bound.external >= MEASURED_MB[name].external * 1.2, `${name}: the typed-array bound has room over the measured peak`);
+  }
+  // Every seat count a request may name has a bound, and its thread's limit (two times the bound) is below the cap: nothing allowed is refused as too large.
+  for (let seats = 2; seats <= 9; seats += 1) {
+    const heap = labHeapBoundMb(validatePushFoldRequest(sizeOf(seats)));
+    assert.ok(Number.isFinite(heap) && heap > 0);
+    assert.ok(heap * PUSHFOLD_LIMITS.headroom <= PUSHFOLD_LIMITS.capMb, `${seats} seats`);
+  }
+  assert.ok(Object.values(LAB_MEMORY_BOUNDS_MB).every((bound) => bound.external >= bound.heap));
+  // The bound follows the request's kind, not its stacks or ante.
+  assert.equal(labHeapBoundMb(validatePushFoldRequest({ seats: 6, stacksBb: [5, 6, 7, 8, 9, 25], ante: false, payouts: 'sng-50-30-20' })), labHeapBoundMb(validatePushFoldRequest(sizeOf(6))));
+});
+
+test('the real thread of a heads-up solve stays within the bound it was given, and says how much heap it took', async (t) => {
+  const real = [];
+  const spawn = (options) => { const worker = startPushFoldWorker(options); real.push(worker); return worker; };
+  const store = createOwnedTempDir('pushfold-lab-heap');
+  const pf = createPushFoldLab({ spawn });
+  const service = createLabService({ storeDir: store, pushFold: pf });
+  t.after(() => service.dispose().catch(() => {}));
+  const request = { seats: 2, stacksBb: [25, 25], ante: true, payouts: null };
+  const started = (await service.pushfoldSolve(request)).pushfold;
+  for (let k = 0; k < 600; k += 1) { const sink = collector(); await service.pushfoldStatus(started.id, sink.send); if (sink.sent[0].pushfold.done) break; await sleep(50); }
+  const entry = pf.entryOf(started.id);
+  assert.equal(entry.state, 'done');
+  const bound = labHeapBoundMb(validatePushFoldRequest(request));
+  assert.ok(entry.heapPeakMb > 0, 'the thread reports its peak');
+  assert.ok(entry.heapPeakMb <= bound, `peak ${entry.heapPeakMb} MB is within the bound ${bound} MB`);
+  assert.equal(real[0].resourceLimits.maxOldGenerationSizeMb, Math.ceil(bound * PUSHFOLD_LIMITS.headroom));
 });

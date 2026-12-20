@@ -106,7 +106,7 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
     entry.worker.on('message', (message) => {
       if (entry.retired || !message || typeof message !== 'object') return;
       if (message.event === 'progress') { entry.progress = message.progress; watch(entry); return; }
-      if (message.event === 'done') { entry.progress = message.progress; entry.result = message.result; entry.state = 'done'; clearTimeout(entry.watchdog); return; }
+      if (message.event === 'done') { entry.progress = message.progress; entry.result = message.result; entry.heapPeakMb = message.heapPeakMb ?? null; entry.state = 'done'; clearTimeout(entry.watchdog); return; }
       if (message.event === 'failed') { entry.state = 'failed'; entry.failed = 'LAB_FAILED'; clearTimeout(entry.watchdog); return; }
       const waiter = entry.pending.get(message.id);
       if (!waiter) return;
@@ -163,7 +163,7 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
       const { heapBound, heapMb } = this.check(request);
       if (owned.size > 0) throw coded('LAB_STUCK', 'a solver has not been confirmed gone');
       const entry = { id: id(), worker: spawn({ heapMb }), pending: new Map(), next: 0, state: 'running', progress: null, result: null, failed: null,
-        retired: false, gone: null, exited: false, heapMb, heapBound };
+        retired: false, gone: null, exited: false, heapMb, heapBound, heapPeakMb: null };
       owned.add(entry);
       attach(entry);
       try {

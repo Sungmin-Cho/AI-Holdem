@@ -8,8 +8,10 @@
 //                       { id, type: 'grid', key }                    answered { id, ok: true, result: { grid } }
 //                       { type: 'stop' }                             no answer: the solve says 'done' once it stopped
 //   thread -> service   { event: 'progress', progress }  at most every PROGRESS_MS while it runs
-//                       { event: 'done', progress, result }          once, when the solve is over (converged, at its cap, or stopped)
+//                       { event: 'done', progress, result, heapPeakMb }   once, when the solve is over (converged, at its cap, or stopped);
+//                                                                   the most heap this thread had taken at any turn, in MB
 //                       { event: 'failed', code }                    the solve broke; the thread stays until it is ended
+import v8 from 'node:v8';
 import { parentPort, workerData } from 'node:worker_threads';
 import { createPushFoldJob, PushFoldLabError } from '../training/pushfold/pf-lab-job.js';
 import { readPushFoldTables } from './pushfold-tables.js';
@@ -28,6 +30,8 @@ export function servePushFoldLab({ port = parentPort, readTables = readPushFoldT
   let job = null;
   let starting = false;
   let stopAsked = false;
+  let peak = 0;
+  const heapMb = () => { const stats = v8.getHeapStatistics(); return stats.total_heap_size / 1048576; };
   const refuse = (id, error) => port.postMessage({ id, ok: false, code: codeOf(error), message: String(error?.message ?? ''), table: error instanceof PushFoldLabError ? error.table : null });
 
   async function run() {
@@ -36,11 +40,14 @@ export function servePushFoldLab({ port = parentPort, readTables = readPushFoldT
       while (!job.progress().done) {
         if (stopAsked) { job.stop(); stopAsked = false; }
         job.advance({ budgetMs: TURN_MS });
+        peak = Math.max(peak, heapMb());
         if (job.progress().done) break;
         if (now() - posted >= PROGRESS_MS) { posted = now(); port.postMessage({ event: 'progress', progress: job.progress() }); }
         await turn();
       }
-      port.postMessage({ event: 'done', progress: job.progress(), result: job.result() });
+      const result = job.result();
+      peak = Math.max(peak, heapMb());
+      port.postMessage({ event: 'done', progress: job.progress(), result, heapPeakMb: Math.round(peak * 10) / 10 });
     } catch (error) {
       port.postMessage({ event: 'failed', code: codeOf(error) });
     }

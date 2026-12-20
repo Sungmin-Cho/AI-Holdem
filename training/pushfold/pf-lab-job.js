@@ -88,12 +88,29 @@ function requestOf(input) {
 export const validatePushFoldRequest = requestOf;
 
 /**
- * The most heap, in MB, a solve of this (normalized) request takes: the bound the worker thread's heap limit is set from. It
- * follows from what a request may ask (seats 2 to 9, stacks 5 to 25 BB, at most 500 or 100 iterations, the independent-seats
- * model's cap on a pot of three), measured at the largest request of each model kind (docs/design, the memory memo).
+ * What a solve of this (normalized) request may take, in MB, from what a request is allowed to ask: seats 2 to 9, stacks 5 to
+ * 25 BB (at most 500 iterations up to three seats and 100 above, none of which keeps anything per iteration), the pot cap
+ * of three of the independent-seats model, and the three result views (a node grid is 13 x 13 numbers, at most 128 nodes).
+ *
+ * `heap` is the V8 heap of the solve's thread (what its `resourceLimits` are set from: two times this). `external` is the
+ * typed arrays the model holds (the all-in tables and what is built from them): they are outside the V8 heap, so a thread's
+ * heap limit does not cap them; they follow from the table sizes and the model's pot cap alone and do not grow with the
+ * request's stacks or iterations. The figures are the measured peaks of the largest request of each model kind (the design
+ * memo, "memory bound"), rounded up with room: heads-up 15.3 / 21.9 MB, three seats 64.2 / 385.3, four to nine seats 72.4 / 598.6.
  */
+export const LAB_MEMORY_BOUNDS_MB = Object.freeze({
+  pair: Object.freeze({ heap: 32, external: 64 }),
+  triple: Object.freeze({ heap: 96, external: 512 }),
+  independent: Object.freeze({ heap: 128, external: 768 }),
+});
+
+export function labMemoryBoundMb(request) {
+  return request.seats === 2 ? LAB_MEMORY_BOUNDS_MB.pair : request.seats === 3 ? LAB_MEMORY_BOUNDS_MB.triple : LAB_MEMORY_BOUNDS_MB.independent;
+}
+
+/** The V8 heap bound of a solve, in MB: the part a thread's `resourceLimits` follow. */
 export function labHeapBoundMb(request) {
-  return request.seats === 2 ? 64 : request.seats === 3 ? 128 : 256;
+  return labMemoryBoundMb(request).heap;
 }
 
 /** The kind of showdown model a solve with this many seats runs in. */
