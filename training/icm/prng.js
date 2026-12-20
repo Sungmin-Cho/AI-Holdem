@@ -44,10 +44,27 @@ function splitmix32(state) {
 export function createRng(seed) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) throw new RangeError('the seed is a whole number from 0 to 2^32 - 1');
   const seeding = { value: seed | 0 };
-  let s0 = splitmix32(seeding) | 0;
-  let s1 = splitmix32(seeding) | 0;
-  let s2 = splitmix32(seeding) | 0;
-  let s3 = splitmix32(seeding) | 0;
+  return makeRng(splitmix32(seeding) | 0, splitmix32(seeding) | 0, splitmix32(seeding) | 0, splitmix32(seeding) | 0);
+}
+
+/**
+ * The same generator with its whole 128-bit state given as four 32-bit words (a SHA-256 digest cut in four): streams
+ * keyed by long tuples cannot collide the way 32-bit seeds do. An all-zero state (not a valid xoshiro state) becomes the
+ * state whose first word is 1.
+ */
+export function createRngFromWords(words) {
+  if (!Array.isArray(words) || words.length !== 4) throw new RangeError('the state is four 32-bit words');
+  for (let i = 0; i < 4; i += 1) {
+    if (!Number.isInteger(words[i]) || words[i] < 0 || words[i] > 0xffffffff) throw new RangeError('the state is four 32-bit words');
+  }
+  return makeRng(words[0] | 0, words[1] | 0, words[2] | 0, words[3] | 0);
+}
+
+function makeRng(first, second, third, fourth) {
+  let s0 = first;
+  let s1 = second;
+  let s2 = third;
+  let s3 = fourth;
   if ((s0 | s1 | s2 | s3) === 0) s0 = 1;
   const rotl = (x, k) => (x << k) | (x >>> (32 - k));
   const word = () => {

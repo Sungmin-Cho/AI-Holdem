@@ -853,7 +853,8 @@ function optionsForChild(options) {
   // writes `<file>.<pid>.reached` and waits until the file exists, so a test can stop it there.
   const { reclaimHoldFile, clearHoldFile } = testOptions;
   // #359 test seam (`closeFailure`): the listener's close rejects once the listener is closed, as it does when the
-  // solver lab cannot confirm its worker gone, so a test can see the stop clean up after it all the same.
+  // solver lab has not seen its solver child end, so a test can see the stop clean up after it all the same. The child
+  // itself ends with this process (tools/lab-solver-watch.js; test/lab-solver-process.test.js).
   const closeFailure = testOptions.closeFailure ?? false;
   if (closeFailure !== false && closeFailure !== true) throw new TypeError('invalid study lifetime');
   // #384 test seam (`noteParents`): the child says on its stderr when a registered parent's lock reads start throwing
@@ -1389,8 +1390,9 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   const stop = async (reason = 'requested') => {
     if (stopping) return; stopping = true; clearTimeout(timer);
     try { process.stderr.write(`STUDY_CHILD_STOPPED ${reason} pid=${own.pid} instance=${instanceId ?? 'none'}\n`); } catch { /* closed stdio */ }
-    // The listener is closed either way; a solver lab worker that could not be confirmed gone is a thread of this
-    // process and ends with it. Say so and go on: the descriptor and the lock must not be left behind for that.
+    // The listener is closed either way; a solver child of the lab that could not be confirmed gone does not outlive
+    // this process (tools/lab-solver-watch.js) and does not hold it. Say so and go on: the descriptor and the lock must
+    // not be left behind for that.
     try { await server?.close(); } catch (error) {
       try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'} pid=${own.pid}\n`); } catch { /* closed stdio */ }
     }

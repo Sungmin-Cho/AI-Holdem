@@ -154,6 +154,36 @@ export function bindStorage(given, tree) {
 }
 
 /**
+ * Puts a solve's storage (canonical pages, as tools/solver-workers.js copies or exports them) under the decisions of a
+ * JS tree: `nodes` are its decisions by kernel ordinal (bindTree), and each gets its `regret` and `sum` as views of
+ * the pages. The canonical order is the order of the ordinals (kernel-spot.js layoutOf counts cells and decisions in
+ * one recursion) and a decision is in one page. Pages that do not come out even are SOLVER_INTERNAL, and then no
+ * decision has been given anything.
+ */
+export function layStorage(given, nodes, pages) {
+  const cells = decisionCells(ownSpot(given));
+  const bad = () => coded('SOLVER_INTERNAL', 'the storage is not that of the spot');
+  if (nodes.length !== cells.length) throw bad();
+  const cut = (list) => {
+    const out = new Array(cells.length);
+    let page = 0;
+    let at = 0;
+    for (let k = 0; k < cells.length; k += 1) {
+      while (page < list.length && at === list[page].length) { page += 1; at = 0; }
+      if (page === list.length || at + cells[k] > list[page].length) throw bad();
+      out[k] = list[page].subarray(at, at + cells[k]);
+      at += cells[k];
+    }
+    while (page < list.length && at === list[page].length) { page += 1; at = 0; }
+    if (page !== list.length) throw bad();
+    return out;
+  };
+  const regret = cut(pages.regrets);
+  const sum = cut(pages.sums);
+  nodes.forEach((node, k) => { node.regret = regret[k]; node.sum = sum[k]; });
+}
+
+/**
  * The terminals of every template, for a utility table (kernel-utility.js): per template, in preorder, the node,
  * whether it is a fold or a showdown, who folded, and what each player has in.
  */
