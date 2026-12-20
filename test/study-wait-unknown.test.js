@@ -87,6 +87,45 @@ test('#437: a lock read `unknown` while the same lock, pid and recorded start ti
     assert.ok(fetched.slice(1).every(([seen]) => seen >= 3), `no request while the lock read unknown: ${JSON.stringify(fetched)}`);
   });
 
+  await t.test('a wrong health answer with a valid descriptor stays closed when the lock then reads unknown', async () => {
+    const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, status: 'unknown' } : real));
+    fetched.length = 0;
+    globalThis.fetch = (url, init, ...rest) => {
+      fetched.push(String(url));
+      // The probe with the wrong token is answered for real; the real health request is answered as another instance.
+      if (init?.headers?.['x-drill-token'] === 'invalid-study-health-probe') return realFetch(url, init, ...rest);
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, protocolVersion: 1, capabilities: { study: true }, pid: handle.pid + 1 }), { status: 200 }));
+    };
+    let error;
+    try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); globalThis.fetch = realFetch; }
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.match(error.message, /health answer/, 'the answer that was refused is the failure');
+    assert.deepEqual(calls.slice(0, 2), ['real', 'unknown']);
+    assert.equal(fetched.length, 2, 'one verification, not a second');
+  });
+
+  await t.test('the lock reading unknown at the end of a verification is read again and verified afresh', async () => {
+    // Call 1 is the loop's read, call 2 the verification's last read of the lock: unknown. Nothing is taken from that
+    // verification; the same lock reads alive on the next turn and the whole verification is made again.
+    const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, status: 'unknown' } : real));
+    fetched.length = 0;
+    globalThis.fetch = (url, ...rest) => { fetched.push(String(url)); return realFetch(url, ...rest); };
+    try {
+      assert.equal((await api.inspectStudyService(storeDir)).instanceId, handle.instanceId);
+    } finally { restore(); globalThis.fetch = realFetch; }
+    assert.deepEqual(calls.slice(0, 4), ['real', 'unknown', 'real', 'real']);
+    assert.equal(fetched.length, 4, 'two verifications of two requests each');
+  });
+
+  await t.test('the lock reading unknown at the end of a verification and then dead fails there, nothing adopted', async () => {
+    const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, status: 'unknown' } : call >= 3 ? { ...real, status: 'dead' } : real));
+    let error;
+    try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); }
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.match(error.message, /owner dead/);
+    assert.deepEqual(calls, ['real', 'unknown', 'dead', 'dead'], 'the read after the unproven one judged at once');
+  });
+
   await t.test('a verdict is not read again: dead, another pid, another recorded start time, absent', async () => {
     const verdicts = {
       dead: (real) => ({ ...real, status: 'dead' }),
@@ -124,12 +163,12 @@ async function storeWithDeadLock(t) {
 
 // Replaces the lock directory with an identical one (another inode) right after its pid file is read and closed — between
 // the two directory reads of one `readLock` — once armed, and at most once. Only the dead owner's own record is replaced.
-function replaceLockAfterPidRead(storeDir, { skip = 0 } = {}) {
+function replaceLockAfterPidRead(storeDir, { skip = 0, only } = {}) {
   const lock = lockPath(fs.realpathSync(storeDir)); // the service opens the canonical path
   const pid = path.join(lock, 'pid');
   const realOpen = fs.openSync, realClose = fs.closeSync;
   const tracked = new Set();
-  const state = { armed: false, swapped: false, skipped: 0 };
+  const state = { armed: false, swapped: false, skipped: 0, skippedLive: false };
   fs.openSync = function openSync(file, ...rest) {
     const fd = realOpen.call(this, file, ...rest);
     if (state.armed && !state.swapped && String(file) === pid) tracked.add(fd);
@@ -140,6 +179,8 @@ function replaceLockAfterPidRead(storeDir, { skip = 0 } = {}) {
     if (tracked.delete(fd) && state.armed && !state.swapped && state.skipped++ >= skip) {
       state.swapped = true; // first: the calls below go through these wrappers too
       const text = fs.readFileSync(pid, 'utf8');
+      // Only the record the test left: a lock a started child already made is never swapped from under it.
+      if (only !== undefined && text !== only) { state.skippedLive = true; return result; }
       const aside = `${lock}.replaced-by-test`;
       fs.renameSync(lock, aside);
       fs.mkdirSync(lock, { mode: 0o700 });
@@ -156,7 +197,7 @@ const SKIP_WIN = WIN32 && 'the replacement lock is made with POSIX modes';
 
 test('#437: a lock replaced between the two reads is read again by the ensure that started the child', { timeout: 3 * BUDGET, skip: SKIP_WIN }, async (t) => {
   const { storeDir, api } = await storeWithDeadLock(t);
-  const swap = replaceLockAfterPidRead(storeDir);
+  const swap = replaceLockAfterPidRead(storeDir, { only: fs.readFileSync(path.join(lockPath(storeDir), 'pid'), 'utf8') });
   let handle;
   try {
     handle = await api.ensureStudyService(storeDir, {
@@ -164,13 +205,14 @@ test('#437: a lock replaced between the two reads is read again by the ensure th
     });
   } finally { swap.restore(); }
   t.after(() => api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId }).catch(() => {}));
+  assert.equal(swap.skippedLive, false, 'the child had not yet made its own lock');
   assert.equal(swap.swapped, true, 'the lock was replaced inside the ensure\'s own read');
   assert.equal((await api.inspectStudyService(storeDir)).instanceId, handle.instanceId);
 });
 
 test('#437: a lock replaced between the two reads still fails at once where no child was started', { timeout: 3 * BUDGET, skip: SKIP_WIN }, async (t) => {
   const { storeDir, api } = await storeWithDeadLock(t);
-  const swap = replaceLockAfterPidRead(storeDir);
+  const swap = replaceLockAfterPidRead(storeDir, { only: fs.readFileSync(path.join(lockPath(storeDir), 'pid'), 'utf8') });
   swap.armed = true;
   let error;
   try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { swap.restore(); }

@@ -677,7 +677,10 @@ async function verified(ctx, descriptor, owner, deadline) {
     fail('STUDY_DESCRIPTOR_CORRUPT', `health answer denied=${denied.status} status=${health.status} ok=${health.body?.ok}`
       + ` identity=${['pid','startTime','instanceId','storeIdentity','port'].filter((key) => health.body?.[key] !== value[key]).join(',') || 'match'}`);
   }
-  const { after, lock } = await readSettled(() => aclTransaction(ctx, () => ({ after: readDescriptor(ctx), lock: readLock(ctx) })), deadline);
+  const { after, lock } = await readSettled(() => aclTransaction(ctx, () => ({ after: readDescriptor(ctx), lock: readLockInWait(ctx) })), deadline);
+  // #437: the same lock whose start time cannot be looked up just now proves nothing about this answer either way:
+  // the wait reads again and verifies afresh once it reads alive (`ownerUnproven`); it never takes this one.
+  if (unprovenSameOwner(owner, lock)) fail('STUDY_DESCRIPTOR_CORRUPT', `owner unknown pid=${lock.pid} recorded=${lock.startTime}`, undefined, { ownerUnproven: true });
   if (after.state !== 'valid' || JSON.stringify(after.value) !== JSON.stringify(value)
     || !sameLock(owner, lock) || !descriptorMatches(value, ctx, lock)) fail();
   return value;
@@ -736,12 +739,17 @@ async function waitForLiveService(ctx, owner, deadline, { expectedInstanceId, st
         // A wrong health *answer* with a valid descriptor stays closed.
         const { afterOwner, descriptorState } = await readSettled(
           () => ({ afterOwner: readLockInWait(ctx), descriptorState: readDescriptor(ctx).state }), deadline);
-        // #437: the same lock whose start time cannot be looked up just now is read again by the next turn;
-        // the verification that just failed is not taken for an answer, and nothing is adopted meanwhile.
-        if (unprovenSameOwner(owner, afterOwner)) unproven = `unknown pid=${afterOwner.pid} recorded=${afterOwner.startTime}`;
-        else if (!shouldRetryLiveWait(error, {
-          afterOwner, owner, descriptorState, sameOwner: sameLock(owner, afterOwner),
-        })) throw error;
+        // #437: the same lock whose start time cannot be looked up just now is read again by the next turn, and
+        // nothing is adopted meanwhile. It does not reopen what stays closed: a failure is judged as it would be had
+        // the lock read alive (a wrong health answer with a valid descriptor is thrown). A failure that is only the
+        // owner not proved (`ownerUnproven`) is the read to make again: the next turn's read of the lock judges what it
+        // finds at once (a dead, other or absent lock fails there).
+        const unprovenOwner = unprovenSameOwner(owner, afterOwner);
+        if (unprovenOwner) unproven = `unknown pid=${afterOwner.pid} recorded=${afterOwner.startTime}`;
+        const retry = error?.ownerUnproven === true || shouldRetryLiveWait(error, {
+          afterOwner: unprovenOwner ? { ...afterOwner, status: 'alive' } : afterOwner, owner, descriptorState, sameOwner: sameLock(owner, afterOwner),
+        });
+        if (!retry) throw error;
       }
     }
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
