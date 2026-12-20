@@ -12,7 +12,7 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { NODE, asCoded, listOf, plainTyped } from './kernel-base.js';
+import { NODE, asCoded, isObject, listOf, plainTyped } from './kernel-base.js';
 import { ownSpot } from './kernel-spot.js';
 import { assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, LANES, laneChoice } from './kernel.js';
 import { pairMass } from './cfr.js';
@@ -75,6 +75,76 @@ export function sumSlot(plan, outs, n, s, dst) {
   }
 }
 
+/**
+ * Where the decision at a query's address is held. An address is { slot, deal, exit, next, node }: slot -1 for the root
+ * block (deal, exit and next are -1 then); otherwise an exit of the root block and the deck index of the card dealt
+ * there (deal), and then exit -1 for that card's block, or an exit of that block and the index of the card dealt below
+ * it among the cards left (next). `node` is the decision's node in its template. Returns { holder (-1: the upper part),
+ * part (the address that part reads, kernel.js instanceOf), player, actions, cards (dealt since the root) };
+ * SOLVER_SPEC_INVALID for anything that is not a decision of the spot. Each field is read once.
+ */
+export function resolveAddress(spot, plan, address) {
+  const bad = () => coded('SOLVER_SPEC_INVALID', 'address');
+  if (!isObject(address)) throw bad();
+  const { slot, deal, exit, next, node } = address;
+  if (![slot, deal, exit, next, node].every(Number.isInteger)) throw bad();
+  const { templates, root } = spot.templateSet;
+  let t = root;
+  let holder = -1;
+  let entry = -1;
+  const cards = [];
+  if (slot === -1) {
+    if (deal !== -1 || exit !== -1 || next !== -1) throw bad();
+  } else {
+    if (slot < 0 || slot >= plan.slots || deal < 0 || deal >= plan.cards.length) throw bad();
+    const at = 2 * (slot * plan.cards.length + deal);
+    holder = plan.entryAt[at];
+    entry = plan.entryAt[at + 1];
+    t = templates[root].exitTemplate[slot];
+    cards.push(plan.cards[deal]);
+    if (exit === -1) {
+      if (next !== -1) throw bad();
+    } else {
+      if (exit < 0 || exit >= templates[t].exits || next < 0 || next >= spot.layout.templates[t].cardCount) throw bad();
+      t = templates[t].exitTemplate[exit];
+      // The kernel's deal loop: the deck in order, the cards dealt before left out.
+      cards.push(plan.cards.filter((card) => card !== cards[0])[next]);
+    }
+  }
+  const T = templates[t];
+  if (node < 0 || node >= T.size || T.kind[node] !== NODE.DECISION) throw bad();
+  return { holder, part: { entry, exit, next, node }, player: T.player[node], actions: T.childCount[node], cards };
+}
+
+/**
+ * A strategy query's addresses, checked before anything runs (a refusal leaves a solver as it was): a list of
+ * resolveAddress's answers, or SOLVER_SPEC_INVALID.
+ */
+export function strategyQuery(spot, plan, addresses) {
+  if (!Array.isArray(addresses)) throw coded('SOLVER_SPEC_INVALID', 'addresses');
+  return listOf(addresses, addresses.length).map((address) => resolveAddress(spot, plan, address));
+}
+
+/**
+ * A values query, checked before anything runs: the decision at `address` is player `pl`'s, and `opp` is the
+ * opponent's reach there (a Float64Array of its hands, each in [0, 1], 0 for a hand holding a card dealt since the
+ * root). Returns { at (resolveAddress), opp (a copy) }.
+ */
+export function valuesQuery(spot, plan, address, pl, opp) {
+  const at = resolveAddress(spot, plan, address);
+  if ((pl !== 0 && pl !== 1) || at.player !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
+  if (plainTyped(opp, 'Float64Array')?.length !== spot.hands[1 - pl].c1.length) throw coded('SOLVER_SPEC_INVALID', 'reach');
+  const copy = Float64Array.from(opp);
+  for (let j = 0; j < copy.length; j += 1) if (!(copy[j] >= 0 && copy[j] <= 1)) throw coded('SOLVER_SPEC_INVALID', 'reach');
+  // As cfr.js valuesAt takes it: no reach for a hand holding a card dealt since the root (the kernel's showdowns count on
+  // it, and cfr.js's do not).
+  const { c1, c2 } = spot.hands[1 - pl];
+  for (let j = 0; j < copy.length; j += 1) {
+    if (copy[j] !== 0 && (at.cards.includes(c1[j]) || at.cards.includes(c2[j]))) throw coded('SOLVER_SPEC_INVALID', 'reach for a hand holding a dealt card');
+  }
+  return { at, opp: copy };
+}
+
 /** A transport that evaluates every entry in this thread: one shard part holding them all. */
 export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null }) {
   if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
@@ -84,13 +154,19 @@ export function sameThreadTransport({ spot, plan, utility, lanes = null, binding
   return {
     sync: true,
     shard,
-    eval({ previous, pl, mode, reach }) {
+    eval({ previous, pl, mode, reach, slots = null }) {
       shard.begin(previous);
-      shard.evaluate(pl, mode, reach, outs[pl]);
+      shard.evaluate(pl, mode, reach, outs[pl], slots);
       return [outs[pl]];
     },
+    strategies: ({ groups }) => groups.map(({ addresses }) => addresses.map((address) => shard.averageAt(address))),
+    values: ({ address, pl, opp }) => shard.valuesFrom(address, pl, opp),
   };
 }
+
+// A request of the order to its transport: an evaluation of the entries, or a query's strategies or values.
+const ask = (transport, request) => (request.kind === 'strategies' ? transport.strategies(request)
+  : request.kind === 'values' ? transport.values(request) : transport.eval(request));
 
 // `stop()` throws once the solver is broken: checked after every answer (and, asynchronously, after every wait), a
 // failure that lands while a traversal is out (a close over the last answer) ends it there, before the upper part or
@@ -98,7 +174,7 @@ export function sameThreadTransport({ spot, plan, utility, lanes = null, binding
 function runSync(steps, transport, stop) {
   let step = steps.next();
   while (!step.done) {
-    const answer = transport.eval(step.value);
+    const answer = ask(transport, step.value);
     stop();
     step = steps.next(answer);
   }
@@ -108,7 +184,7 @@ function runSync(steps, transport, stop) {
 async function runAsync(steps, transport, stop) {
   let step = steps.next();
   while (!step.done) {
-    const answer = await transport.eval(step.value);
+    const answer = await ask(transport, step.value);
     stop();
     step = steps.next(answer);
   }
@@ -129,7 +205,8 @@ async function runAsync(steps, transport, stop) {
  * taken nothing else runs. `plan`, `upper` and `transport` are its caller's own, who hands none of them out.
  */
 export function createSplitSolver({ spot, plan, upper, transport, utility, intact = null }) {
-  const { hands } = ownSpot(spot);
+  const own = ownSpot(spot);
+  const { hands } = own;
   const size = [hands[0].c1.length, hands[1].c1.length];
   const { slots } = plan;
   const reach = [new Float64Array(slots * size[1]), new Float64Array(slots * size[0])];
@@ -194,6 +271,61 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
     return { gains };
   }
 
+  // ---- queries: of a stopped solve, nothing written
+  // A strategy as a holder answered it: actions x n probabilities.
+  function checkStrategy(value, { player, actions }) {
+    const typed = plainTyped(value, 'Float64Array');
+    if (typed?.length !== actions * size[player]) throw coded('SOLVER_INTERNAL', 'a strategy of the wrong shape');
+    for (let i = 0; i < typed.length; i += 1) if (!(value[i] >= 0 && value[i] <= 1)) throw coded('SOLVER_INTERNAL', 'a strategy is out of range');
+    return value;
+  }
+  function* strategySteps(found) {
+    const out = new Array(found.length);
+    const groups = [];
+    const byHolder = new Map();
+    found.forEach(({ holder, part, player, actions }, k) => {
+      if (holder === -1) { out[k] = upper.averageAt(part); return; }
+      let group = byHolder.get(holder);
+      if (!group) { byHolder.set(holder, group = { holder, addresses: [], lengths: [], at: [] }); groups.push(group); }
+      group.addresses.push(part);
+      group.lengths.push(actions * size[player]);
+      group.at.push(k);
+    });
+    if (groups.length > 0) {
+      // `lengths` for a transport that checks what its workers answer (tools/solver-workers.js); not sent to them.
+      const answers = listOf(yield { kind: 'strategies', groups: groups.map(({ holder, addresses, lengths }) => ({ holder, addresses, lengths })) }, groups.length);
+      if (answers === null) throw coded('SOLVER_INTERNAL', 'strategies');
+      groups.forEach((group, g) => {
+        const list = listOf(answers[g], group.at.length);
+        if (list === null) throw coded('SOLVER_INTERNAL', 'strategies');
+        group.at.forEach((k, x) => { out[k] = checkStrategy(list[x], found[k]); });
+      });
+    }
+    return out;
+  }
+  // Player `pl`'s values at each child of its decision: the upper part's from the exits below it (only those slots
+  // are evaluated), an entry's by its holder. A traversal of the order (slot sums from 0 in card order), so the numbers
+  // are cfr.js's whatever the thread count.
+  function* valuesSteps({ holder, part, actions }, pl, opp) {
+    if (holder === -1) {
+      // With no exit at all (a river spot) there is nothing to bring down, as in a traversal: collect is not walked, so a
+      // query makes no level a traversal does not.
+      const below = slots > 0 ? upper.topDownFrom(part, pl, opp, reach[pl]) : [];
+      if (below.length > 0) {
+        const outs = checkOuts(yield { previous: iteration, pl, mode: 2, reach: reach[pl], slots: below }, pl);
+        for (const s of below) sumSlot(plan, outs, size[pl], s, sums[pl]);
+      }
+      return upper.bottomUpFrom(part, pl, opp, sums[pl]);
+    }
+    const answer = listOf(yield { kind: 'values', holder, address: part, pl, opp, actions }, actions);
+    if (answer === null) throw coded('SOLVER_INTERNAL', 'values');
+    return answer.map((value) => {
+      const typed = plainTyped(value, 'Float64Array');
+      if (typed?.length !== size[pl]) throw coded('SOLVER_INTERNAL', 'values of the wrong shape');
+      for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(value[i]) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a value is out of range');
+      return value;
+    });
+  }
   // The first failure stays (breakWith may have come first). Whatever was thrown becomes a coded error without
   // converting it to text (asCoded), so a failure is always recorded; an allocation that fails inside a traversal
   // (a RangeError) is SOLVER_TOO_LARGE, as everywhere in the kernel.
@@ -236,6 +368,21 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
     gameValue(pl) {
       if (pl !== 0 && pl !== 1) throw coded('SOLVER_SPEC_INVALID', 'player');
       return run((function* value() { return (yield* traversal(pl, 2, iteration)) / pairs; })(), (value) => value);
+    },
+    /**
+     * The average strategies of the decisions at `addresses` (resolveAddress), each as cfr.js averageStrategy gives it.
+     * Nothing is written. Refused, as the others are, while another operation runs or once the solver is broken.
+     */
+    strategies(addresses) {
+      return run(strategySteps(strategyQuery(own, plan, addresses)), (value) => value);
+    },
+    /**
+     * Player `pl`'s values at each child of its decision at `address`, from the opponent's reach `opp` there (a
+     * Float64Array of the opponent's hands, each in [0, 1]): what cfr.js valuesAt gives for each child. Nothing is written.
+     */
+    valuesBelow(address, pl, opp) {
+      const query = valuesQuery(own, plan, address, pl, opp);
+      return run(valuesSteps(query.at, pl, query.opp), (value) => value);
     },
     /** Marks the solver broken from outside (a coordinator that lost a worker). */
     breakWith(error) { if (!broken) broken = asCoded(error); },
@@ -393,6 +540,27 @@ function levelVectors(spot, choice, shard) {
   };
   if (!shard) enter(root, 0);
   else for (const t of templates[root].exitTemplate) { take(0, 2); enter(t, 1); }
+  return vectors.reduce((sum, count) => sum + count, 0);
+}
+
+/**
+ * The vectors of a part's query arena (kernel.js childValues): a query that starts inside a block walks the rest of it on
+ * levels of its own, one for each depth under the block's root, shared by every block of the part and kept once made.
+ * Counted as levelVectors counts (a decision two vectors an action) from the root's children down, the largest of each
+ * depth over the blocks the part walks (the upper part the root's, if it is one; a shard the others).
+ */
+export function queryArenaVectors(spot, choice, shard) {
+  const { root, templates } = spot.templateSet;
+  const vectors = []; // of each depth under a block's root
+  templates.forEach((T, t) => {
+    if (!choice[t] || (t === root) === shard) return;
+    const below = new Uint16Array(T.size); // a node comes after its parent
+    for (let node = 0; node < T.size; node += 1) {
+      if (T.kind[node] !== NODE.DECISION) continue;
+      if (below[node] > 0) vectors[below[node]] = Math.max(vectors[below[node]] ?? 0, 2 * T.childCount[node]);
+      for (let a = 0; a < T.childCount[node]; a += 1) below[T.kids[T.childStart[node] + a]] = below[node] + 1;
+    }
+  });
   return vectors.reduce((sum, count) => sum + count, 0);
 }
 

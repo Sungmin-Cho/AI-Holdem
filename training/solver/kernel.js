@@ -847,7 +847,9 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   // strategy (values only). (R, S, off) is the page and offset of the instance, `ord` its first decision's ordinal.
   let slotSums = null;
   function walk(t, node, R, S, off, ord, pl, opp, out, depth, mode) {
-    if (blocks[t]) { walkBlock(t, R, S, off, ord, pl, opp, out, mode); return; }
+    // A block in three passes starts at its root. A query that starts inside one (below) walks the rest of it here, with
+    // the same arithmetic: lanes 0 and LANES give the same bytes.
+    if (blocks[t] && node === 0) { walkBlock(t, R, S, off, ord, pl, opp, out, mode); return; }
     const T = templates[t];
     const kind = T.kind[node];
     if (kind === FOLD) { foldValue(t, node, pl, opp, out); return; }
@@ -940,6 +942,136 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     for (let a = 0; a < actions; a += 1) collect(T.kids[first + a], R, S, pl, reaches[a], depth + 1, mode);
   }
 
+  // ------------------------------------------------------------ queries (of a stopped solve: nothing is written)
+  // A decision of this part by address { entry, exit, next, node }: in the upper part's root block (entry -1); in an
+  // entry's block (exit -1); or in the block below exit `exit` of an entry's block for the `next`-th card left once the
+  // entry's card is out. Its template, node, storage (page, offset, ordinal) and the cards dealt since the root.
+  // SOLVER_SPEC_INVALID for anything else: what is read of the address is read once, as whole numbers. `depth` is where
+  // a traversal of this part meets the decision (the root block's root at 0, an entry's at 1, the block below an exit one
+  // past the exit): a query walks from there, so each level of scratch vectors is asked for no more than a traversal asks.
+  const exitTemplates = templates[rootTemplate].exitTemplate;
+  // Per template: each node's depth below the template's root, and the node of each exit.
+  let depthsOf = null;
+  function depths() {
+    if (depthsOf) return depthsOf;
+    depthsOf = templates.map((T) => {
+      const below = new Int32Array(T.size);
+      const exitNode = new Int32Array(T.exits);
+      // A node comes after its parent in a template.
+      for (let x = 0; x < T.size; x += 1) {
+        if (T.kind[x] === EXIT) exitNode[T.exitIndex[x]] = x;
+        if (T.kind[x] !== DECISION) continue;
+        for (let a = 0; a < T.childCount[x]; a += 1) below[T.kids[T.childStart[x] + a]] = below[x] + 1;
+      }
+      return { below, exitNode };
+    });
+    return depthsOf;
+  }
+  // The first level of the query arena: one past the deepest a traversal of this part goes (the levels of an exit's
+  // child template start one past the exit; a shard meets its entries no deeper than the whole tree does).
+  let arenaBase = -1;
+  function queryBase() {
+    if (arenaBase >= 0) return arenaBase;
+    const all = depths();
+    const deepest = templates.map(() => -1);
+    const from = (t) => {
+      if (deepest[t] >= 0) return deepest[t];
+      const T = templates[t];
+      const { below } = all[t];
+      let most = 0;
+      for (let x = 0; x < T.size; x += 1) {
+        most = Math.max(most, below[x]);
+        if (T.kind[x] === EXIT) most = Math.max(most, below[x] + 1 + from(T.exitTemplate[T.exitIndex[x]]));
+      }
+      deepest[t] = most;
+      return most;
+    };
+    arenaBase = from(rootTemplate) + 1;
+    return arenaBase;
+  }
+  function instanceOf(address) {
+    const bad = () => coded('SOLVER_SPEC_INVALID', 'address');
+    if (!isObject(address)) throw bad();
+    const { entry, exit, next, node } = address;
+    if (![entry, exit, next, node].every(Number.isInteger)) throw bad();
+    let t = rootTemplate;
+    let R = null;
+    let S = null;
+    let off = 0;
+    let ord = 0;
+    let depth = 0;
+    const cards = [];
+    if (external) {
+      if (entry !== -1 || exit !== -1 || next !== -1) throw bad();
+      R = upperR;
+      S = upperS;
+    } else {
+      if (entry < 0 || entry >= entries.length) throw bad();
+      const { slot, card, ord: first } = entries[entry];
+      t = exitTemplates[slot];
+      if (!binding) { R = regretPages[entry]; S = sumPages[entry]; }
+      ord = first;
+      cards.push(card);
+      depth = 1;
+      if (exit === -1) {
+        if (next !== -1) throw bad();
+      } else {
+        const T = templates[t];
+        const L = Ls[t];
+        if (exit < 0 || exit >= T.exits || next < 0 || next >= L.cardCount) throw bad();
+        const child = T.exitTemplate[exit];
+        off = L.exitBase[exit] + next * Ls[child].size;
+        ord += L.exitDBase[exit] + next * Ls[child].dsize;
+        const { below, exitNode } = depths()[t];
+        depth += below[exitNode[exit]] + 1;
+        // The card of walk's deal loop: the deck in order, the entry's card left out.
+        let k = 0;
+        for (const other of deck) {
+          if (other === card) continue;
+          if (k === next) { cards.push(other); break; }
+          k += 1;
+        }
+        t = child;
+      }
+    }
+    if (node < 0 || node >= templates[t].size || templates[t].kind[node] !== DECISION) throw bad();
+    return { t, node, R, S, off, ord, cards, depth: depth + depths()[t].below[node] };
+  }
+  // The values of player `pl` (who acts at the decision) at each of its children, both players on their average strategies
+  // (mode 2): what cfr.js valuesAt gives for each child, from the opponent's reach `opp` at the decision.
+  function childValues(at, pl, opp) {
+    const T = templates[at.t];
+    if ((pl !== 0 && pl !== 1) || T.player[at.node] !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
+    if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
+    const first = T.childStart[at.node];
+    // A traversal makes no levels inside a block (walkBlock has its arenas), and meets one template's block at as many
+    // depths as lines lead to it. A query that starts inside one walks below every level a traversal makes, at the depth
+    // of each node under the block's root, wherever the block was met: the query arena (kernel-split.js
+    // queryArenaVectors counts it).
+    const depth = blocks[at.t] ? queryBase() + depths()[at.t].below[at.node] : at.depth;
+    const outs = [];
+    for (const card of at.cards) dealt.push(card);
+    try {
+      for (let a = 0; a < T.childCount[at.node]; a += 1) {
+        const out = new Float64Array(size[pl]);
+        walk(at.t, T.kids[first + a], at.R, at.S, at.off, at.ord, pl, opp, out, depth + 1, 2);
+        outs.push(out);
+      }
+    } finally { for (let k = 0; k < at.cards.length; k += 1) dealt.pop(); }
+    return outs;
+  }
+  // The root block's exits below a node of it, in order.
+  function slotsBelow(start) {
+    const T = templates[rootTemplate];
+    const out = [];
+    (function visit(node) {
+      if (T.kind[node] === EXIT) { out.push(T.exitIndex[node]); return; }
+      if (T.kind[node] !== DECISION) return;
+      for (let a = 0; a < T.childCount[node]; a += 1) visit(T.kids[T.childStart[node] + a]);
+    })(start);
+    return out.sort((x, y) => x - y);
+  }
+
   const rootReach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
   const rootOut = [new Float64Array(size[0]), new Float64Array(size[1])];
   const upperR = external ? (binding ? null : regretPages[0]) : null;
@@ -985,7 +1117,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
      * Shard: the child vector of every entry into `outs` (entry e at e x n), as the chance loop of cfr.js computes it
      * for that card, from the opponent's reach at the entry's exit (`reach`, slot s at s x m).
      */
-    evaluate(pl, mode, reach, outs) {
+    evaluate(pl, mode, reach, outs, slots = null) {
       if (external) throw coded('SOLVER_INTERNAL', 'evaluate on the upper part');
       checkMode(mode);
       const n = size[pl];
@@ -993,8 +1125,10 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       const opp = scratch(0, 1);
       const child = scratch(0, 0);
       const exits = templates[rootTemplate].exitTemplate;
+      const wanted = slots === null ? null : new Set(slots);
       for (let e = 0; e < entries.length; e += 1) {
         const { slot, card, ord } = entries[e];
+        if (wanted !== null && !wanted.has(slot)) { outs.fill(0, e * n, (e + 1) * n); continue; }
         for (let j = 0; j < m; j += 1) opp[j] = reach[slot * m + j];
         const blockedOpp = withCard[1 - pl][card];
         for (let b = 0; b < blockedOpp.length; b += 1) opp[blockedOpp[b]] = 0;
@@ -1009,5 +1143,42 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     },
     /** The pages (the arrays themselves): { regrets, sums }, null with shared storage. */
     pages() { return binding ? null : { regrets: regretPages, sums: sumPages }; },
+    /** The average strategy of the decision at `address` (see instanceOf), as cfr.js averageStrategy gives it. */
+    averageAt(address) {
+      const at = instanceOf(address);
+      const T = templates[at.t];
+      let regret = at.R;
+      let sum = at.S;
+      let base = at.off + Ls[at.t].cellOffset[at.node];
+      if (binding) { const k = at.ord + T.decisionIndex[at.node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
+      const actions = T.childCount[at.node];
+      const n = size[T.player[at.node]];
+      return averageStrategy(regret, sum, base, actions, n, new Float64Array(actions * n));
+    },
+    /** Shard: player `pl`'s values at each child of its decision at `address`, from the opponent's reach `opp` there. */
+    valuesFrom(address, pl, opp) {
+      if (external) throw coded('SOLVER_INTERNAL', 'valuesFrom on the upper part');
+      return childValues(instanceOf(address), pl, opp);
+    },
+    /**
+     * Upper part, a query's top-down pass from player `pl`'s decision at `address` (opponent's reach `opp` there): the
+     * opponent's reach at every exit below it into `out` (slot e at e x m). Returns those slots, in order; the others are
+     * not written.
+     */
+    topDownFrom(address, pl, opp, out) {
+      if (!external) throw coded('SOLVER_INTERNAL', 'topDownFrom on a shard');
+      const at = instanceOf(address);
+      if ((pl !== 0 && pl !== 1) || templates[at.t].player[at.node] !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
+      if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
+      reachOut = out;
+      try { collect(at.node, upperR, upperS, pl, opp, at.depth, 2); } finally { reachOut = null; }
+      return slotsBelow(at.node);
+    },
+    /** Upper part: the values at each child of that decision, with the exits' child sums (slot e at e x n) below it. */
+    bottomUpFrom(address, pl, opp, sums) {
+      if (!external) throw coded('SOLVER_INTERNAL', 'bottomUpFrom on a shard');
+      slotSums = sums;
+      try { return childValues(instanceOf(address), pl, opp); } finally { slotSums = null; }
+    },
   };
 }

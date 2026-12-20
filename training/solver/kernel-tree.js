@@ -55,6 +55,115 @@ export function expandTemplates(set) {
 }
 
 /**
+ * The tree the templates stand for, made as it is read: a node is made the first time it is reached, with the keys and
+ * values expandTemplates gives it (no `id`: buildTree's depth-first numbers need the whole tree), and its children the
+ * first time they are read (the same array from then on). Nothing is solved with it: a query reads the kernel's storage by
+ * a decision's address. Returns:
+ *   root               the root node
+ *   addressOf(node)    a decision's address for kernel-split.js resolveAddress: { slot, deal, exit, next, node }
+ *   parentOf(node)     { node, index }: the node it is a child of and its place there, or null for the root
+ *   structure          what solution.js would otherwise walk the whole tree for, by template (the betting does not
+ *                      depend on the cards dealt): opponentDecides(node, p) and deepest(p)
+ *   nodes              how many nodes have been made
+ * A spot whose third street deals again (none of the lab's) is SOLVER_INTERNAL where that deal is reached.
+ */
+export function lazyTree(given) {
+  const spot = ownSpot(given);
+  const { templates, deck: cardsOfDeck, root: rootTemplate } = spot.templateSet;
+  const deck = Array.from(cardsOfDeck);
+  const where = new WeakMap();
+  const parents = new WeakMap();
+  let made = 0;
+  const lazyChildren = (out, build) => {
+    Object.defineProperty(out, 'children', { enumerable: true, configurable: true, get() {
+      const list = build();
+      Object.defineProperty(out, 'children', { value: list, enumerable: true, writable: false, configurable: false });
+      return list;
+    } });
+  };
+  function make(t, x, at, parent, index) {
+    const T = templates[t];
+    const kind = T.kind[x];
+    let out;
+    if (kind === FOLD) out = { type: 'fold', folder: T.player[x], amount: T.amount[x] };
+    else if (kind === SHOWDOWN) out = { type: 'showdown', amount: T.amount[x] };
+    else if (kind === EXIT) {
+      const e = T.exitIndex[x];
+      const child = T.exitTemplate[e];
+      out = { type: 'chance', street: STREETS[T.street + 1], cards: deck.filter((card) => !at.dealt.includes(card)), children: null };
+      lazyChildren(out, () => out.cards.map((card, k) => {
+        let below;
+        if (at.slot === -1) below = { slot: e, deal: deck.indexOf(card), exit: -1, next: -1 };
+        else if (at.exit === -1) below = { slot: at.slot, deal: at.deal, exit: e, next: k };
+        else throw coded('SOLVER_INTERNAL', 'a deal below the third street');
+        return make(child, 0, { ...below, dealt: [...at.dealt, card] }, out, k);
+      }));
+    } else {
+      const meta = T.meta[T.decisionIndex[x]];
+      out = { type: 'decision', player: T.player[x], street: STREETS[T.street], actions: meta.actions.map((action) => ({ kind: action.kind, to: action.to })),
+        children: null, pot: meta.pot, toCall: meta.toCall, commit: [meta.commit[0], meta.commit[1]], base: meta.base };
+      lazyChildren(out, () => Array.from({ length: T.childCount[x] }, (_, a) => make(t, T.kids[T.childStart[x] + a], at, out, a)));
+    }
+    made += 1;
+    where.set(out, { t, x, at });
+    if (parent) parents.set(out, { node: parent, index });
+    return out;
+  }
+  // Per template and node, for each player p: whether p's opponent still decides from there on (the node included), and
+  // the most decisions p meets down any line. A template's exits lead to the next street's, which are done first.
+  const decides = new Array(templates.length);
+  const deepest = new Array(templates.length);
+  const order = [...templates.keys()].sort((a, b) => templates[b].street - templates[a].street);
+  for (const t of order) {
+    const T = templates[t];
+    const d = new Uint8Array(2 * T.size);
+    const m = new Int32Array(2 * T.size);
+    // A node comes after its parent in a template: from the last one back, every child is done before its parent.
+    for (let x = T.size - 1; x >= 0; x -= 1) {
+      for (let p = 0; p < 2; p += 1) {
+        if (T.kind[x] === EXIT) {
+          const child = T.exitTemplate[T.exitIndex[x]];
+          d[2 * x + p] = decides[child][p];
+          m[2 * x + p] = deepest[child][p];
+        } else if (T.kind[x] === NODE.DECISION) {
+          let any = T.player[x] !== p ? 1 : 0;
+          let most = 0;
+          for (let a = 0; a < T.childCount[x]; a += 1) {
+            const kid = T.kids[T.childStart[x] + a];
+            any |= d[2 * kid + p];
+            most = Math.max(most, m[2 * kid + p]);
+          }
+          d[2 * x + p] = any;
+          m[2 * x + p] = (T.player[x] === p ? 1 : 0) + most;
+        }
+      }
+    }
+    decides[t] = d;
+    deepest[t] = m;
+  }
+  const root = make(rootTemplate, 0, { slot: -1, deal: -1, exit: -1, next: -1, dealt: [] }, null, -1);
+  return {
+    root,
+    addressOf(node) {
+      const found = where.get(node);
+      if (!found || templates[found.t].kind[found.x] !== NODE.DECISION) throw coded('SOLVER_INTERNAL', 'not a decision of this tree');
+      const { slot, deal, exit, next } = found.at;
+      return { slot, deal, exit, next, node: found.x };
+    },
+    parentOf: (node) => parents.get(node) ?? null,
+    structure: Object.freeze({
+      opponentDecides(node, p) {
+        const found = where.get(node);
+        if (!found) throw coded('SOLVER_INTERNAL', 'not a node of this tree');
+        return decides[found.t][2 * found.x + p] === 1;
+      },
+      deepest: (p) => Math.max(1, deepest[rootTemplate][p]),
+    }),
+    get nodes() { return made; },
+  };
+}
+
+/**
  * Everything the kernel needs to solve a spot, from a spot description (the lab's format, any postflop street).
  * Checks it with the lab's own checks (spot.js normalizeSpotFields and focusOf), so a spot the lab refuses is refused
  * here with the same code (except an action whose amount rounds to 0: SOLVER_SPEC_INVALID here, SOLVER_LINE_INVALID in

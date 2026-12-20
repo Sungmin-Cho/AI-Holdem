@@ -20,7 +20,7 @@ import { Worker } from 'node:worker_threads';
 import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf } from '../training/solver/kernel-base.js';
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createPart } from '../training/solver/kernel.js';
-import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
+import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
 import { chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
 
@@ -202,6 +202,15 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
     diagnostics: { lanes: [lanesOf(local.parts.upper, 'upper'), lanesOf(local.parts.shard, 'shard')] },
     iterate: () => operate(() => local.solver.iterate()),
     exploitability: () => operate(() => local.solver.exploitability()),
+    // Queries (kernel-split.js): checked before the operation, so a refusal leaves the solve as it was.
+    strategies(addresses) {
+      try { strategyQuery(spot, local.plan, addresses); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => local.solver.strategies(addresses));
+    },
+    valuesBelow(address, pl, opp) {
+      try { valuesQuery(spot, local.plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => local.solver.valuesBelow(address, pl, opp));
+    },
     /**
      * A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. Refused
      * by pages() as an operation would be: end() breaks the solve below with the same failure.
@@ -391,13 +400,13 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       const limit = [2 * internal.bound * size[1], 2 * internal.bound * size[0]];
       const transport = {
         sync: false,
-        async eval({ previous, pl, mode, reach }) {
+        async eval({ previous, pl, mode, reach, slots = null }) {
           // At most `active` workers have a request at a time, as the number stands now: the rest wait for theirs, in
           // order. What comes back is summed in the order of the plan, whenever it came.
           const outs = new Array(records.length);
           const evaluate = (record, h) => {
             const spare = spares[h][pl];
-            const body = spare ? { previous, pl, mode, reach, spare } : { previous, pl, mode, reach };
+            const body = { previous, pl, mode, reach, ...(spare ? { spare } : {}), ...(slots === null ? {} : { slots }) };
             return request(record, 'eval', 'outs', body, spare ? [spare.buffer] : []).then(({ answer }) => {
               const buffer = answer.buffer;
               const typed = plainTyped(buffer, 'Float64Array');
@@ -415,6 +424,12 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
           await Promise.all(Array.from({ length: Math.min(active, records.length) }, inTurn));
           return outs;
         },
+        // A query's strategies, holder by holder, and an entry's values: checked here as a worker's answer, as `outs` is
+        // above (and again by the order, kernel-split.js, as anything a transport gives it).
+        strategies: ({ groups }) => Promise.all(groups.map(({ holder, addresses, lengths }) => request(records[holder], 'strategy', 'strategies', { addresses })
+          .then(({ answer }) => checkedStrategies(answer.buffers, lengths)))),
+        values: ({ holder, address, pl, opp, actions }) => request(records[holder], 'values', 'values', { address, pl, opp })
+          .then(({ answer }) => checkedValues(answer.buffers, actions, pl)),
       };
       split = createSplitSolver({ spot, plan, upper, transport, utility: internal });
     }
@@ -452,6 +467,30 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     }
     state = 'ready';
     return value;
+  }
+
+  // A worker's query answers (a whole worker's or a holder's), checked as kernel-split.js checks what a transport gives
+  // it: their shape and range. `lengths` are the strategies' (actions x hands of the player), in order.
+  function checkedStrategies(buffers, lengths) {
+    const list = listOf(buffers, lengths.length);
+    if (list === null) throw coded('SOLVER_WORKER_FAILED', 'strategies');
+    return list.map((value, k) => {
+      const typed = plainTyped(value, 'Float64Array');
+      if (typed?.length !== lengths[k]) throw coded('SOLVER_WORKER_FAILED', 'a strategy of the wrong shape');
+      for (let i = 0; i < typed.length; i += 1) if (!(value[i] >= 0 && value[i] <= 1)) throw coded('SOLVER_WORKER_FAILED', 'a strategy is out of range');
+      return value;
+    });
+  }
+  function checkedValues(buffers, actions, pl) {
+    const list = listOf(buffers, actions);
+    if (list === null) throw coded('SOLVER_WORKER_FAILED', 'values');
+    const limit = 2 * internal.bound * size[1 - pl];
+    return list.map((value) => {
+      const typed = plainTyped(value, 'Float64Array');
+      if (typed?.length !== size[pl]) throw coded('SOLVER_WORKER_FAILED', 'values of the wrong shape');
+      for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(value[i]) <= limit)) throw coded('SOLVER_WORKER_FAILED', 'a value is out of range');
+      return value;
+    });
   }
 
   // A worker's exploitability answer: the gap (chip EV) or two gains, each value read once.
@@ -498,6 +537,23 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     },
     exploitability() {
       return operate(() => (shards ? split.exploitability() : request(whole, 'exploitability', 'value').then(valueOf)), (value) => value);
+    },
+    /**
+     * The average strategies of the decisions at `addresses` (kernel-split.js resolveAddress), as cfr.js gives them.
+     * Checked before anything is asked of a worker: a refusal leaves the solve as it was. Nothing is written.
+     */
+    strategies(addresses) {
+      let found;
+      try { found = strategyQuery(spot, plan, addresses); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => (shards ? split.strategies(addresses)
+        : request(whole, 'strategy', 'strategies', { addresses }).then(({ answer }) => checkedStrategies(answer.buffers, found.map(({ actions, player }) => actions * size[player])))), (value) => value);
+    },
+    /** Player `pl`'s values at each child of its decision at `address`, from the opponent's reach `opp` (as cfr.js valuesAt). */
+    valuesBelow(address, pl, opp) {
+      let query;
+      try { query = valuesQuery(spot, plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => (shards ? split.valuesBelow(address, pl, opp)
+        : request(whole, 'values', 'values', { address, pl, opp: query.opp }).then(({ answer }) => checkedValues(answer.buffers, query.at.actions, pl))), (value) => value);
     },
     /** A copy of the storage in canonical order. The workers keep theirs and the solve can go on. */
     copyStorage() {
