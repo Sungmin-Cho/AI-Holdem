@@ -358,6 +358,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return;
     }
     ownSolveId = started.solve.solveId;
+    // (a push/fold solve this page held was replaced by this start: its poll, its content and its id go with it)
+    if (pfHeld !== null || state.pf.solve) clearPf();
     pfHeld = null;
     Object.assign(state, { solve: started.solve, occupied: null });
     if (started.solve.state === 'running') watch(0);
@@ -1202,6 +1204,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (watching !== pfWatch) return;
         state.pf.solve = answer.pushfold;
         pfHeld = answer.pushfold.id;
+        // (a postflop solve this page held was replaced by this start: its poll, its content and its id go with it)
+        if (ownSolveId !== null || state.solve) { unwatch(); staleRuns = 0; state.stalled = false; clearContent(); Object.assign(state, { solve: null, occupied: null, progressError: null }); }
         ownSolveId = null;
         pfSchedule(answer.pushfold.id);
       } finally { pfAsking(-1); if (watching === pfWatch) state.pf.starting = false; }
@@ -2133,8 +2137,9 @@ export function mountLab({ doc = document, location = window.location, history =
     $('pf-submit').disabled = pf.busy || pf.starting || !asking || Boolean(missing) || pf.solve?.phase === 'running';
     for (const code of pushfold ? [pf.error, pf.solveError] : [pf.error]) if (code) lab.append(el('p', pfError(code), 'ui-banner ui-banner--warn'));
     if (pushfold && pf.occupied && asking) {
-      const { id, input } = pf.occupied;
-      lab.append(button('그 풀이를 닫고 풀기', () => { void controller.pfStart(input, id); }, 'ui-btn ui-btn--danger'));
+      const { id } = pf.occupied;
+      // (the form as it is now, not as it was when the start was refused)
+      lab.append(button('그 풀이를 닫고 풀기', () => { const current = readPf(); if (current) void controller.pfStart(current, id); }, 'ui-btn ui-btn--danger'));
     }
     if (!pushfold) { paintIcm(lab, asking); return; }
     if (pf.stalled && asking) {

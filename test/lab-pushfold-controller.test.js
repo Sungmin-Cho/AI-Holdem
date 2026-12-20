@@ -889,3 +889,20 @@ test('a solve that failed in the service is over for a node read and a stop too'
     assert.equal(h.posts('/api/lab/pushfold-solve').at(-1).body.replace, undefined, `${route}: the failed solve is not named`);
   }
 });
+
+test('a solve of one kind that replaced the other\'s takes the other\'s state and poll with it', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': RUNNING, '/api/lab/spot': SPOT, '/api/lab/solve': CFR_RUNNING } });
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.ok(h.state.solve);
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.equal(h.state.solve, null, 'the postflop solve is gone from the page with its replacement');
+  assert.equal(h.state.pf.solve.id, 'abc');
+  await h.controller.setMode('postflop');
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.equal(h.state.pf.solve, null, 'the push/fold solve is gone from the page with its replacement');
+  assert.ok(h.state.solve);
+});

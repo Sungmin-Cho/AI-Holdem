@@ -178,3 +178,8 @@ test('the claim lists each position\'s gain beside the largest', () => {
   const view = pfClaimView({ gains: [0.004, 0.0042], maxGain: 0.0042, positions: ['SB', 'BB'], claim: true, phase: 'done', iterations: 25, maxIterations: 500, modelKind: 'exact-pair', model: { name: 'exact-table', maxIn: 2, tables: {} }, request: { seats: 2, stacksBb: [10, 10], ante: false, payouts: null } });
   assert.match(view.gain, /최대 이득 0\.0042BB\/핸드 \(SB 0\.0040 · BB 0\.0042\)/);
 });
+
+test('the mixed-strategy note names the action of the node: a call node says call, a push node says push', () => {
+  assert.match(pfGrade({ kind: 'call', p: 0.88 }, 'go').text, /콜 확률이 10%보다 크고 90%보다 작으면/);
+  assert.match(pfGrade({ kind: 'push', p: 0.5 }, 'go').text, /푸시 확률이 10%보다 크고 90%보다 작으면/);
+});

@@ -526,7 +526,7 @@ export function pfGrade(question, answer) {
   // near a limit of the mixed range one decimal can read the same on both sides of it: then two decimals say which side it is on
   const near = Math.abs(p - 0.1) < 0.0005 || Math.abs(p - 0.9) < 0.0005;
   const pc = (share) => pct(share, near ? 2 : 1);
-  const text = mixed ? `혼합 전략 칸입니다(${word} ${pc(p)}; 푸시 확률이 10%보다 크고 90%보다 작으면 어느 쪽도 틀리지 않습니다).`
+  const text = mixed ? `혼합 전략 칸입니다(${word} ${pc(p)}; ${word} 확률이 10%보다 크고 90%보다 작으면 어느 쪽도 틀리지 않습니다).`
     : verdict === 'correct' ? `맞았습니다. 이 칸은 ${best === 'go' ? word : '폴드'}(${word} ${pc(p)})입니다.`
       : `이 칸은 ${best === 'go' ? word : '폴드'}입니다(${word} ${pc(p)}).`;
   return { verdict, text, best };
