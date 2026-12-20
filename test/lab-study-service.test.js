@@ -1,12 +1,13 @@
-// The solver lab inside a real study service child: what the service's stop does when the lab cannot confirm its
-// worker gone (#359), and how long one content release holds the drill lock there, the in-lock ownership proof
-// included (#361; on Windows that proof is PowerShell children, so this is where the number means something).
+// The solver lab inside a real study service child: what the service's stop does when the lab has not seen its solver
+// child end (#359), and how long one content release holds the drill lock there, the in-lock ownership proof included
+// (#361; on Windows that proof is PowerShell children, so this is where the number means something).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
-import { studyBudget } from './helpers/platform.js';
+import { skipOnWin32, studyBudget } from './helpers/platform.js';
 import { descriptorPath, lockPath, launch, request } from './helpers/study-service-fixtures.mjs';
 import { LAB_LIMITS } from '../tools/lab-service.js';
 
@@ -35,8 +36,8 @@ async function launchWithDiagnostics(t, options = {}) {
 }
 
 test('#359: a stop whose listener close rejects still removes the descriptor and the lock, says why, and the next start succeeds', { timeout: STOP_BUDGET }, async (t) => {
-  // The seam makes the listener's close reject after the listener is closed, as it does when the lab's worker could
-  // not be confirmed gone.
+  // The seam makes the listener's close reject after the listener is closed, as it does when the lab has not
+  // seen its solver child end.
   const { storeDir, handle, api, appended } = await launchWithDiagnostics(t, { testOptions: { closeFailure: true } });
   const result = await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
   assert.deepEqual(result, { stopped: true, alreadyStopped: false });
@@ -47,6 +48,62 @@ test('#359: a stop whose listener close rejects still removes the descriptor and
   // Nothing of it stands in the way of the next service.
   const second = await launch(t, {}, storeDir);
   assert.notEqual(second.handle.instanceId, handle.instanceId);
+});
+
+test('#445: a service stopped in the middle of a solve ends as it does without one, and the next one of the store solves', { timeout: STOP_BUDGET }, async (t) => {
+  const { storeDir, handle, token, api, appended } = await launchWithDiagnostics(t);
+  const lab = (service, secret) => async (method, route, body) => {
+    const answer = await request(Number(new URL(service.studyUrl).port), secret, route, { method, body, headers: body ? { 'content-type': 'application/json' } : {} });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  const call = lab(handle, token);
+  const { spotId } = await call('POST', '/api/lab/spot', { ...RIVER, street: 'turn', turnLine: undefined, board: RIVER.board.slice(0, 4), tree: 'big' });
+  const { solve } = await call('POST', '/api/lab/solve', { spotId, iterations: 1000 });
+  assert.equal(solve.state, 'running');
+  assert.deepEqual(await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId }), { stopped: true, alreadyStopped: false });
+  assert.deepEqual([absent(descriptorPath(storeDir)), absent(lockPath(storeDir))], [true, true]);
+  // The process itself goes too: nothing of the solver holds its event loop.
+  const gone = () => { try { process.kill(handle.pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+  for (const until = performance.now() + 20_000; !gone(); await new Promise((resolve) => { setTimeout(resolve, 20); })) assert.ok(performance.now() < until, 'the service process is still there');
+  assert.ok(!appended('log').includes('STUDY_CHILD_CLOSE'), 'its solver child was seen to end');
+  const second = await launch(t, {}, storeDir);
+  const next = lab(second.handle, second.token);
+  const river = await next('POST', '/api/lab/spot', RIVER);
+  let again = (await next('POST', '/api/lab/solve', { spotId: river.spotId, iterations: 3 })).solve;
+  while (again.state === 'running') { await new Promise((resolve) => { setTimeout(resolve, 20); }); again = (await next('GET', `/api/lab/solve?id=${again.solveId}`)).solve; }
+  assert.equal(again.state, 'done');
+});
+
+test('#445: a service killed in the middle of a solve leaves no solver behind, and the next one of the store solves', { timeout: STOP_BUDGET }, async (t) => {
+  if (skipOnWin32(t, 'a killed service leaves its lock directory delete-pending (as in REQ-010); the child ends with its parent on Windows in lab-solver-process')) return;
+  const { storeDir, handle, children, token } = await launch(t);
+  const lab = (service, secret) => async (method, route, body) => {
+    const answer = await request(Number(new URL(service.studyUrl).port), secret, route, { method, body, headers: body ? { 'content-type': 'application/json' } : {} });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  const call = lab(handle, token);
+  const { spotId } = await call('POST', '/api/lab/spot', { ...RIVER, street: 'turn', turnLine: undefined, board: RIVER.board.slice(0, 4), tree: 'big' });
+  const { solve } = await call('POST', '/api/lab/solve', { spotId, iterations: 1000 });
+  assert.equal(solve.state, 'running');
+  // Which process is its solver, read from the process table: it is only ever asked whether it is there, never signalled.
+  const solversOf = (parent) => execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' }).split('\n')
+    .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter((row) => row && Number(row[2]) === parent && row[3].includes('--lab-solver')).map((row) => Number(row[1]));
+  let solvers = solversOf(handle.pid);
+  for (const until = performance.now() + 10_000; solvers.length === 0 && performance.now() < until; solvers = solversOf(handle.pid)) await new Promise((resolve) => { setTimeout(resolve, 20); });
+  assert.equal(solvers.length, 1, 'its solver runs in a child of its own');
+  children[0].kill('SIGKILL');
+  const there = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
+  for (const until = performance.now() + 20_000; children[0].signalCode === null || there(solvers[0]); await new Promise((resolve) => { setTimeout(resolve, 20); })) {
+    assert.ok(performance.now() < until, 'the service and its solver are gone');
+  }
+  const second = await launch(t, {}, storeDir);
+  const next = lab(second.handle, second.token);
+  const river = await next('POST', '/api/lab/spot', RIVER);
+  let again = (await next('POST', '/api/lab/solve', { spotId: river.spotId, iterations: 3 })).solve;
+  while (again.state === 'running') { await new Promise((resolve) => { setTimeout(resolve, 20); }); again = (await next('GET', `/api/lab/solve?id=${again.solveId}`)).solve; }
+  assert.equal(again.state, 'done');
 });
 
 test('#361: a lab content release in a real service holds the drill lock for the ownership proof and the record, and says how long', { timeout: READ_BUDGET }, async (t) => {

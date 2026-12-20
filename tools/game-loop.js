@@ -26,6 +26,7 @@ import { createSessionControl, retryControlWrite } from './session-control.js';
 import { HOST_ID, aiRowsOf, isHumanSeat, validateParticipantList } from '../shared/seat-roles.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types as utilTypes } from 'node:util';
 import {
   acquireOwnedLock,
   processStartTime,
@@ -8104,13 +8105,14 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         const profile = await store.show();
         writePracticeFocus(storeDir, profile, { events: await store.readEventSnapshot() });
       } catch (error) {
+        // #409 boundary (12): an error of the profile store or an fs error; its `code` is read as the other log lines read it.
         log('practice-focus-error', { code: error.code ?? 'ERROR' });
       }
     }
     try {
       fs.unlinkSync(sessionsPath);
     } catch (error) {
-      if (error.code !== 'ENOENT') throw recordedStopFailure(error);
+      if (stopFailureField(error, 'code') !== 'ENOENT') throw recordedStopFailure(error);
     }
     playerSessions = null;
     restoredPlayerSessions.clear();
@@ -8896,6 +8898,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     try {
       return verifyOwnedLock(lockHandle);
     } catch (error) {
+      // #409 boundary (12): an fs error of the lock check.
       log('loop-lock-verify-failed', { code: error?.code ?? null });
       return false;
     }
@@ -8939,12 +8942,28 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   };
   // The readings below take a field the way the code that later reads it takes it, each value read once, so the error a
   // stop throws answers every later read with the same plain value.
+  // #409 boundary (limits of these readings, none has a producer in the repository — the stop failures come from `codedError`
+  // and its kin, Node fs errors, plain `PENDING_ANNOTATION_BLOCKED` details and plain adapters): a getter that answers
+  // differently on each read or has side effects between fields (7: the details tuple when `toJSON` gives the object itself,
+  // `envelope` against `rejection`, `errorDetail.recheckRejection` against `run`) reads here as the reading's own order says,
+  // not as each original reader would have read it; a JEV re-wrap's details are JSON values (`spreadDetails`; 10).
   const isObjectValue = (value) => value !== null && typeof value === 'object';
   const definedEntries = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
   // The JSON value of `value` written under `key` — its `toJSON` gets that key, as when the object holding it is
   // written — or undefined when nothing is written there. Throws when it cannot be written.
+  // #409: the holder answers `undefined` to the first read of an entry named `toJSON`, so that entry is not taken for the
+  // holder's own hook; JSON then reads it as the entry it is (a function is left out).
   const jsonEntry = (key, value) => {
-    const written = JSON.parse(JSON.stringify({ [key]: value }));
+    let hookRead = key !== 'toJSON';
+    const holder = Object.defineProperty({}, key, {
+      enumerable: true,
+      get() {
+        if (hookRead) return value;
+        hookRead = true;
+        return undefined;
+      },
+    });
+    const written = JSON.parse(JSON.stringify(holder));
     return Object.hasOwn(written, key) ? written[key] : undefined;
   };
   // `source`'s own enumerable entries, each read once (an entry in `known` was read already) and kept as its JSON
@@ -8960,6 +8979,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       // Defined, not assigned: an own `__proto__` entry stays an entry.
       Object.defineProperty(out, key, { value: value === undefined ? null : value, enumerable: true, writable: true, configurable: true });
     }
+    // #409 boundary (14): an array's non-enumerable indices are not listed (`Object.keys`); JSON writes their values, this reading
+    // writes `null` for them; reading every index up to `length` would let a sparse array with a huge `length` hold the stop.
     if (array) {
       try {
         const { length } = source;
@@ -8981,7 +9002,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     };
     let recorded;
     try {
-      if (!isObjectValue(value)) {
+      if (!isObjectValue(value) || utilTypes.isNumberObject(value) || utilTypes.isStringObject(value) || utilTypes.isBooleanObject(value)) {
+        // #409: a boxed primitive is written as the value it holds.
+        // #409 boundary (14): a boxed primitive with a `toJSON` of its own that gives partly unreadable details loses the readable entries.
         recorded = jsonEntry('details', value);
       } else {
         const toJSON = value.toJSON;
@@ -9059,13 +9082,19 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   // `errorDetail`, `cleanupFailure`, an existing `runError`, a deadline's `cause`, and for an object failure the
   // refusal fields (`rejectionFieldsOf` takes none from any other value) — so every reader answers as it did on the
   // failure itself.
+  // #409 boundary (13), intended differences from before #395, each pinned by a test or listed in PR 400: a sealed failure
+  // reaches the bootstrap as its reading (which it can mark, so the cleanup code surfaces), and a JEV failure whose message is a
+  // Symbol is recorded with its code (a CLI exit 3 instead of 5).
   const stopFailureReadingOf = (failure) => {
     const code = stopFailureField(failure, 'code');
     const message = stopFailureField(failure, 'message');
     let recordMessage;
-    try { recordMessage = message ?? String(failure); } catch { recordMessage = 'Cleanup failed'; }
+    // #409: the message as loop-state writes it (a message JSON cannot write would lose the whole record).
+    try { const written = jsonEntry('message', message ?? String(failure)); recordMessage = written === undefined ? String(failure) : written; } catch { recordMessage = 'Cleanup failed'; }
     const rawDetails = stopFailureField(failure, 'details');
     const diagnostic = failureDiagnostic(failure, code ?? 'ERROR') ?? {};
+    // #409 boundary (8): a function failure with this code and tuple details throws an Error that reports the tuple, which the
+    // original readers (`rejectionOf`, object failures only) would not take from a function.
     const tupleInDetails = code === 'PENDING_ANNOTATION_BLOCKED'
       && (isObjectValue(rawDetails) || typeof rawDetails === 'function');
     const { recorded, tuple } = detailsReadingOf(rawDetails, tupleInDetails);
@@ -9074,8 +9103,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     if (thrownAsItIs(failure)) return { record, error: failure };
     let details;
     if (tupleInDetails) {
-      details = Object.assign(typeof rawDetails === 'function' ? function details() {} : {},
-        isObjectValue(recorded) ? recorded : {}, { httpStatus: tuple.httpStatus, serverCode: tuple.serverCode });
+      // #409: defined, not assigned — a function's own `name` and `length` take no assignment (an arrow function has no `prototype`).
+      details = typeof rawDetails === 'function' ? () => {} : {};
+      for (const [name, entry] of Object.entries({ ...(isObjectValue(recorded) ? recorded : {}), httpStatus: tuple.httpStatus, serverCode: tuple.serverCode })) {
+        Object.defineProperty(details, name, { value: entry, enumerable: true, writable: true, configurable: true });
+      }
     } else if (recordsDetails) {
       details = recorded;
     }
@@ -9250,6 +9282,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       }
       if (!disposalFailure) adapters.clear();
       for (const canary of [...canaries]) {
+        // #409 boundary (12): an fs error; its `code` is read as the other catches of this loop read it (the sessions-file
+        // removal, which records its failure, reads it guarded).
         try { fs.unlinkSync(canary); } catch (error) {
           if (error.code !== 'ENOENT') {
             stopErrors.push(error);
@@ -9289,7 +9323,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         // had no code (and recorded nothing). It is recorded now, and the stop still throws an error without a code, so
         // a caller falls back as it did.
         const codeless = stopErrors.some((error) => error === null || error === undefined);
-        throw Object.assign(new Error(message), { ...(codeless ? {} : { code: stopCode }), ...diagnostic, details });
+        throw Object.assign(new Error(message), { ...(codeless ? {} : { code: stopCode, ...diagnostic }), details });
       }
 
       // #192 L2: read again after the try/catch settles, to decide whether this attempt must
