@@ -3,7 +3,7 @@
 // short turns so that a stop or a question is heard between them, and says what the service shows. It writes no file, opens
 // no socket and starts no process.
 //
-//   service -> thread   { id, type: 'start', request, tablesDir }   answered { id, ok: true, result: { progress } } once the model
+//   service -> thread   { id, type: 'start', request, tables, tablesDir }   answered { id, ok: true, result: { progress } } once the model
 //                                                                   stands, or { id, ok: false, code, message, table }
 //                       { id, type: 'grid', key }                    answered { id, ok: true, result: { grid } }
 //                       { type: 'stop' }                             no answer: the solve says 'done' once it stopped
@@ -61,7 +61,8 @@ export function servePushFoldLab({ port = parentPort, readTables = readPushFoldT
       if (job || starting) { refuse(message.id, Object.assign(new Error('this thread already holds a solve'), { code: 'LAB_BUSY' })); return; }
       starting = true;
       try {
-        job = makeJob(message.request, readTables({ dir: message.tablesDir }));
+        // (the tables the service already verified come with the request; reading them here is for a thread started without)
+        job = makeJob(message.request, message.tables ?? readTables({ dir: message.tablesDir }));
       } catch (error) { starting = false; refuse(message.id, error); return; }
       starting = false;
       port.postMessage({ id: message.id, ok: true, result: { progress: job.progress() } });

@@ -56,9 +56,9 @@ function fakeWorkers() {
   return { made, spawn };
 }
 
-function lab(t, { workers = fakeWorkers(), limits = PUSHFOLD_LIMITS, tripleThere = false, verifyWith = () => {}, ...rest } = {}) {
+function lab(t, { workers = fakeWorkers(), limits = PUSHFOLD_LIMITS, tripleThere = false, loadWith = () => undefined, ...rest } = {}) {
   const store = createOwnedTempDir('pushfold-lab');
-  const pf = createPushFoldLab({ spawn: workers.spawn, limits, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), verify: verifyWith });
+  const pf = createPushFoldLab({ spawn: workers.spawn, limits, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), load: loadWith });
   const service = createLabService({ storeDir: store, pushFold: pf, ...rest });
   t.after(() => service.dispose().catch(() => {}));
   return { store, service, pf, workers };
@@ -372,7 +372,7 @@ test('the worker ends a stopped solve with a done event that carries the partial
 test('a start whose table cannot be verified is refused before the live solve is given up, whatever kind it is', async (t) => {
   for (const code of ['PFLAB_TABLE_MISMATCH', 'PFLAB_TABLE_MISSING']) {
     const refuse = () => { throw Object.assign(new Error('x'), { code, table: 'triple' }); };
-    const { service, workers, pf } = lab(t, { tripleThere: true, verifyWith: (request) => { if (request.seats >= 3) refuse(); } });
+    const { service, workers, pf } = lab(t, { tripleThere: true, loadWith: (request) => { if (request.seats >= 3) refuse(); } });
     const spot = await service.spot(RIVER, () => {});
     const cfr = await service.solve({ spotId: spot.spotId, iterations: 5 });
     const three = { seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null };
@@ -400,4 +400,22 @@ test('an occupancy refusal names the solve that is open, of either kind, so that
   assert.equal(second.solve.solveId, pushing.id);
   const third = await service.pushfoldSolve(HEADS_UP).catch((error) => error);
   assert.equal(third.solve.solveId, pushing.id);
+});
+
+test('the bytes that were verified before the live solve was given up are the ones the thread solves on', async (t) => {
+  const bytes = Buffer.alloc(16, 7);
+  const { service, workers } = lab(t, { loadWith: () => ({ pair: { bytes, sha256: 'a'.repeat(64) } }) });
+  await service.pushfoldSolve(HEADS_UP);
+  const sent = workers.made[0].sent[0];
+  assert.equal(sent.type, 'start');
+  assert.equal(sent.tables.pair.sha256, 'a'.repeat(64));
+  assert.equal(sent.tables.pair.bytes.length, 16);
+  // a thread told the tables does not read them again
+  const port = Object.assign(new EventEmitter(), { posted: [], postMessage(message) { this.posted.push(message); } });
+  let read = 0; let made = null;
+  servePushFoldLab({ port, readTables: () => { read += 1; return {}; }, makeJob: (request, tables) => { made = tables; return { progress: () => ({ phase: 'done', done: true }), advance() {}, stop() {}, result: () => ({}), grid() {} }; }, turn: () => Promise.resolve() });
+  port.emit('message', { id: 1, type: 'start', request: HEADS_UP, tables: { pair: { sha256: 'b' } } });
+  await sleep(10);
+  assert.equal(read, 0);
+  assert.equal(made.pair.sha256, 'b');
 });

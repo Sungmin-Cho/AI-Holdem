@@ -4,8 +4,8 @@
 // variable for this: tests hand a folder in.
 //
 //   pushFoldTablesStatus({ dir })  cheap, for the page: what is there (a size check, nothing is read or hashed)
-//   verifyPushFoldTables({ dir, seats })  reads and hashes the tables a solve of that many seats needs and throws PFLAB_TABLE_MISSING or
-//                                  PFLAB_TABLE_MISMATCH (naming the table): what the service asks before it lets go of a live solve
+//   loadVerifiedPushFoldTables({ dir, seats })  reads and hashes the tables a solve of that many seats needs (PFLAB_TABLE_MISSING or
+//                                  PFLAB_TABLE_MISMATCH, naming the table): what the service asks before it lets go of a live solve
 //   readPushFoldTables({ dir })    the bytes and the committed digests, for the solve job (which verifies the digests before it
 //                                  trusts a byte); the three-seat table is left out when it is not there
 import fs from 'node:fs';
@@ -64,25 +64,23 @@ export function readPushFoldTables({ dir = solverCacheDir(), fsApi = fs } = {}) 
   return out;
 }
 
-// A table already shown to have its committed digest is not read again while its file (path, size, mtime, inode) is the same: the
-// solve job verifies the bytes it uses itself, this is only the check made before another solve is given up.
-const verified = new Map();
-
-/** Throws PFLAB_TABLE_MISSING (cannot be read) or PFLAB_TABLE_MISMATCH (not the committed bytes), naming the table; nothing otherwise. */
-export function verifyPushFoldTables({ dir = solverCacheDir(), fsApi = fs, seats }) {
+/**
+ * The tables a solve of that many seats needs, read and checked against their committed digests: `{ pair: { bytes, sha256 }, triple?: ... }`.
+ * Throws PFLAB_TABLE_MISSING (cannot be read) or PFLAB_TABLE_MISMATCH (not the committed bytes), naming the table. The service asks
+ * this before it lets go of a live solve and hands these very bytes to the solve's thread: what was verified is what is solved on.
+ */
+export function loadVerifiedPushFoldTables({ dir = solverCacheDir(), fsApi = fs, seats }) {
   const needed = [['pair', path.join(DATA, PAIR_FILE), 'allin2-v1.sha256', 2]];
   if (seats >= 3) needed.push(['triple', path.join(dir, TRIPLE_FILE), 'allin3-v1.sha256', 3]);
+  const out = {};
   for (const [key, file, digestFile, table] of needed) {
-    let stat;
-    try { stat = fsApi.statSync(file); } catch { throw new PushFoldLabError('PFLAB_TABLE_MISSING', `the ${table}-seat all-in table is not there`, key); }
-    const mark = `${file}|${stat.size}|${stat.mtimeMs}|${stat.ino}`;
-    const committed = digestOf(digestFile);
-    if (verified.get(file) === `${mark}|${committed}`) continue;
     let bytes;
-    try { bytes = fsApi.readFileSync(file); } catch { throw new PushFoldLabError('PFLAB_TABLE_MISSING', `the ${table}-seat all-in table cannot be read`, key); }
+    try { bytes = fsApi.readFileSync(file); } catch { throw new PushFoldLabError('PFLAB_TABLE_MISSING', `the ${table}-seat all-in table is not there or cannot be read`, key); }
+    const committed = digestOf(digestFile);
     if (bytes.length !== expectedBytes(table) || crypto.createHash('sha256').update(bytes).digest('hex') !== committed) {
       throw new PushFoldLabError('PFLAB_TABLE_MISMATCH', `the ${table}-seat all-in table is not the committed one`, key);
     }
-    verified.set(file, `${mark}|${committed}`);
+    out[key] = { bytes, sha256: committed };
   }
+  return out;
 }

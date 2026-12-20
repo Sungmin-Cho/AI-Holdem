@@ -10,7 +10,7 @@
 import { Worker } from 'node:worker_threads';
 import { randomBytes } from 'node:crypto';
 import { labHeapBoundMb, validatePushFoldRequest, PushFoldLabError } from '../training/pushfold/pf-lab-job.js';
-import { pushFoldTablesStatus, verifyPushFoldTables } from './pushfold-tables.js';
+import { pushFoldTablesStatus, loadVerifiedPushFoldTables } from './pushfold-tables.js';
 
 export const PUSHFOLD_LIMITS = Object.freeze({
   // The model of 4 or more seats reads the three-seat table and builds the independent-seats model before it answers.
@@ -43,9 +43,9 @@ export function startPushFoldWorker({ file = WORKER, heapMb, youngMb = PUSHFOLD_
 
 /**
  * `spawn({ heapMb })` makes the worker (tests give a fake); `tablesDir` is where the three-seat table is looked for (the
- * product: the solver cache folder, tools/solver-cache-dir.js); `statusOf` says what tables there are; `verify` reads and hashes the ones a request needs (before any live solve is given up).
+ * product: the solver cache folder, tools/solver-cache-dir.js); `statusOf` says what tables there are; `load` reads and verifies the ones a request needs (before any live solve is given up) and returns their bytes.
  */
-export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = undefined, statusOf = pushFoldTablesStatus, verify = verifyPushFoldTables, limits = PUSHFOLD_LIMITS } = {}) {
+export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = undefined, statusOf = pushFoldTablesStatus, load = loadVerifiedPushFoldTables, limits = PUSHFOLD_LIMITS } = {}) {
   const owned = new Set();
   let slot = null;
   let idle = null;
@@ -75,7 +75,17 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
     return entry.gone;
   }
 
-  function ask(entry, type, body = {}, ms = limits.gridMs) {
+  // The table bytes go to the thread by transfer (no copy); a view on a shared pool is copied first.
+  function transferOf(tables) {
+    const list = [];
+    for (const table of Object.values(tables)) {
+      if (table.bytes.byteOffset !== 0 || table.bytes.byteLength !== table.bytes.buffer.byteLength) table.bytes = Buffer.from(table.bytes);
+      list.push(table.bytes.buffer);
+    }
+    return list;
+  }
+
+  function ask(entry, type, body = {}, ms = limits.gridMs, transfer = []) {
     if (entry.retired) return Promise.reject(coded('LAB_NOT_FOUND', 'the solve is gone'));
     if (entry.pending.size >= limits.pending) return Promise.reject(coded('LAB_BUSY', 'too many questions are waiting for this solve'));
     const requestId = entry.next += 1;
@@ -83,7 +93,7 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
       const timer = setTimeout(() => { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver stopped answering'); }, ms);
       timer.unref?.();
       entry.pending.set(requestId, { resolve, reject, timer });
-      try { entry.worker.postMessage({ id: requestId, type, ...body }); } catch {
+      try { entry.worker.postMessage({ id: requestId, type, ...body }, transfer); } catch {
         clearTimeout(timer);
         entry.pending.delete(requestId);
         reject(coded('LAB_FAILED', 'the solver could not be reached'));
@@ -156,20 +166,20 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
         const status = statusOf({ ...(tablesDir === undefined ? {} : { dir: tablesDir }) });
         if (status.triple !== 'present') throw new PushFoldLabError('PFLAB_TABLE_MISSING', 'the three-seat all-in table is not there', 'triple');
       }
-      // What the solve will read is the committed table: a refused start must not cost the live solve, so this is known before it goes.
-      verify({ ...(tablesDir === undefined ? {} : { dir: tablesDir }), seats: checked.seats });
-      return { heapBound, heapMb: Math.ceil(heapBound * limits.headroom) };
+      // What the solve will read is the committed table, and it is these very bytes: a refused start must not cost the live solve.
+      const tables = load({ ...(tablesDir === undefined ? {} : { dir: tablesDir }), seats: checked.seats });
+      return { heapBound, heapMb: Math.ceil(heapBound * limits.headroom), tables };
     },
 
-    async start(request) {
-      const { heapBound, heapMb } = this.check(request);
+    async start(request, prepared = this.check(request)) {
+      const { heapBound, heapMb, tables } = prepared;
       if (owned.size > 0) throw coded('LAB_STUCK', 'a solver has not been confirmed gone');
       const entry = { id: id(), worker: spawn({ heapMb }), pending: new Map(), next: 0, state: 'running', progress: null, result: null, failed: null,
         retired: false, gone: null, exited: false, heapMb, heapBound, heapPeakMb: null };
       owned.add(entry);
       attach(entry);
       try {
-        const answered = await ask(entry, 'start', { request, tablesDir }, limits.startMs);
+        const answered = await ask(entry, 'start', { request, tables: tables ?? null, tablesDir }, limits.startMs, tables ? transferOf(tables) : []);
         entry.progress = answered.progress;
       } catch (error) {
         await retire(entry, 'failed to start');

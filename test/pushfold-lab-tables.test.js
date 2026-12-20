@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
-import { PAIR_FILE, TRIPLE_BUILD_COMMANDS, TRIPLE_FILE, pushFoldTablesStatus, readPushFoldTables, verifyPushFoldTables } from '../tools/pushfold-tables.js';
+import { PAIR_FILE, TRIPLE_BUILD_COMMANDS, TRIPLE_FILE, pushFoldTablesStatus, readPushFoldTables, loadVerifiedPushFoldTables } from '../tools/pushfold-tables.js';
 
 const TRIPLE_BYTES = HEADER_BYTES + tableSpec(3).cells * tableSpec(3).recordBytes;
 const folder = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pf-tables-'));
@@ -66,7 +66,7 @@ test('a three-seat table that has its size but cannot be read does not take the 
 test('the tables a solve needs are verified by their committed digests, naming the table that is wrong', () => {
   const dir = folder();
   try {
-    const refusal = (seats) => { try { verifyPushFoldTables({ dir, seats }); return null; } catch (error) { return [error.code, error.table]; } };
+    const refusal = (seats) => { try { loadVerifiedPushFoldTables({ dir, seats }); return null; } catch (error) { return [error.code, error.table]; } };
     assert.equal(refusal(2), null, 'heads-up needs the committed pair table only');
     assert.deepEqual(refusal(3), ['PFLAB_TABLE_MISSING', 'triple']);
     // a file of the right size that is not the committed table

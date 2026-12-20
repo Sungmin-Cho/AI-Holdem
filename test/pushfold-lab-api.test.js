@@ -17,7 +17,7 @@ async function serve(t, { tripleThere = false } = {}) {
   const storeDir = createOwnedTempDir('pushfold-api');
   // (one empty folder for both the manager and the presets: what a developer's own cache holds does not matter)
   const tablesDir = createOwnedTempDir('pushfold-api-tables');
-  const pushFold = createPushFoldLab({ tablesDir, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), verify: () => {} });
+  const pushFold = createPushFoldLab({ tablesDir, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), load: () => undefined });
   const labService = createLabService({ storeDir, pushFold, pushFoldTablesDir: tablesDir });
   const handle = await startDrillServer({ storeDir, token: TOKEN, labService });
   t.after(async () => { await handle.close(); });
@@ -48,7 +48,8 @@ test('the calculator answers over HTTP and refuses what it cannot compute', asyn
   const ok = await call('POST', '/api/lab/icm', { stacks: [70, 30], payouts: [6500, 3500] });
   assert.equal(ok.status, 200);
   assert.equal(ok.icm.seats.length, 2);
-  assert.equal((await call('POST', '/api/lab/icm', { stacks: [70, 30], payouts: [6500, 3500, 100] })).code, 'PFLAB_INVALID');
+  assert.equal((await call('POST', '/api/lab/icm', { stacks: [70, 30], payouts: [6500, 3500, 100] })).code, 'PAYOUTS_INVALID');
+  assert.equal((await call('POST', '/api/lab/icm', { stacks: [70.5, 30], payouts: [6500, 3500] })).code, 'ICM_INVALID');
   assert.equal((await call('POST', '/api/lab/icm', { stacks: [70], payouts: 'winner-take-all' })).code, 'USAGE');
   assert.equal((await call('POST', '/api/lab/icm', { stacks: [70, 30], payouts: 'x', extra: 1 })).code, 'USAGE');
   assert.equal((await call('POST', '/api/lab/icm', { stacks: [70, 30] })).code, 'USAGE');

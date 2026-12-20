@@ -800,7 +800,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     async icm(body, send) {
       open();
       let answer;
-      try { answer = icmCalculator({ stacks: body.stacks, payouts: body.payouts }); } catch (error) { throw coded('PFLAB_INVALID', String(error?.message ?? 'the calculation is not valid')); }
+      try { answer = icmCalculator({ stacks: body.stacks, payouts: body.payouts }); } catch (error) { throw coded(error?.code === 'ICM_INVALID' || error?.code === 'PAYOUTS_INVALID' ? error.code : 'PFLAB_INVALID', String(error?.message ?? 'the calculation is not valid')); }
       const payload = { icm: answer };
       await release([], handing(send, () => send(payload)));
       return payload;
@@ -817,7 +817,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       queued += 1;
       const turn = chain.then(async () => {
         open();
-        pf.check(request);
+        const prepared = pf.check(request);
         const live = solve && !solve.retired && !solve.failed ? solve : null;
         const pushing = pf.live();
         const occupant = live ? live.solveId : pushing ? pushing.id : null;
@@ -826,7 +826,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         await clearWorkers('replaced');
         await pf.clear('replaced');
         open();
-        return { pushfold: await pf.start(request) };
+        return { pushfold: await pf.start(request, prepared) };
       }).finally(() => { queued -= 1; });
       chain = turn.catch(() => {});
       return turn;
