@@ -716,6 +716,8 @@ test('#392 wait-action: a stop while a pause\'s drain is stalled leaves the drai
     const pausing = loop.pause();
     pausing.catch(() => {});
     await reached(stalls, 'the drain\'s body', SLACK_MS);
+    // #409: the drain is still pending when the stop arrives, so one that had expired first cannot pass for a stop during the stall.
+    assert.equal(stalls[0].abortedAt, null, 'the drain was still pending when the stop was requested');
     loop.requestStop().catch(() => {});
     await waitFor(() => stalls[0].abortedAt != null, 'the drain never ended', 10_000 + 2 * SLACK_MS);
   } finally {
