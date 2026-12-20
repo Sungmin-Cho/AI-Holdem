@@ -770,3 +770,34 @@ test('a missed hand is kept as a key; reviewing it asks the service for the node
   assert.equal(h.posts('/api/lab/pushfold-node').length, before + 1, 'the node is asked again');
   assert.equal(h.state.pf.question.p, 0.5, 'and the question is the fresh answer, not what was held');
 });
+
+// ---- one solve of either kind at a time -----------------------------------------------------------------------------
+
+const SPOT = { ok: true, spotId: 'spot1', spec: {}, context: {} };
+const CFR_RUNNING = { ok: true, solve: { solveId: 'c'.repeat(24), state: 'running', revision: 1, iterations: 5 } };
+
+test('a postflop solve started while the page holds a push/fold solve names it as the replacement', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': RUNNING, '/api/lab/spot': SPOT, '/api/lab/solve': CFR_RUNNING } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  await h.controller.setMode('postflop');
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.deepEqual(h.posts('/api/lab/solve').map((r) => r.body.replace), ['abc']);
+});
+
+test('a push/fold solve started while the page holds a postflop solve names it as the replacement', async () => {
+  const h = harness({ script: { '/api/lab/pushfold-solve': RUNNING, '/api/lab/spot': SPOT, '/api/lab/solve': CFR_RUNNING } });
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.equal(h.posts('/api/lab/pushfold-solve')[0].body.replace, 'c'.repeat(24));
+  // Once the push/fold solve is the one held, the next postflop start names it, not the replaced one.
+  await h.controller.setMode('postflop');
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.equal(h.posts('/api/lab/solve').at(-1).body.replace, 'abc');
+});
