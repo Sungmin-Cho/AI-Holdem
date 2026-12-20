@@ -72,7 +72,7 @@ const CLIENT_ERRORS = new Map([
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
-  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
+  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -147,8 +147,12 @@ const CARD = (value) => typeof value === 'string' && /^[2-9TJQKA][shdc]$/.test(v
 const cards = (min, max) => (value) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(CARD);
 const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
 const side = (value) => value === 0 || value === 1;
-const revision = (value) => Number.isInteger(value) && value >= 1 && value <= 1_000_000;
-const labPath = (value) => Array.isArray(value) && value.length <= 24 && value.every((step) => CARD(step) || (Number.isInteger(step) && step >= 0 && step < 16));
+// The largest a lab request's path and revision can be. What the lab can have waiting on its solver's channel is counted
+// from these (test/lab-solver-process.test.js, the write queue's bound): changing one changes that count.
+export const LAB_REQUEST_BOUNDS = Object.freeze({ pathSteps: 24, revision: 1_000_000 });
+const revision = (value) => Number.isInteger(value) && value >= 1 && value <= LAB_REQUEST_BOUNDS.revision;
+const labPath = (value) => Array.isArray(value) && value.length <= LAB_REQUEST_BOUNDS.pathSteps
+  && value.every((step) => CARD(step) || (Number.isInteger(step) && step >= 0 && step < 16));
 // A starting range as the range editor sends it: hand class -> weight, a class at most once.
 const labRange = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length <= 169
   && Object.entries(value).every(([cls, weight]) => Object.hasOwn(HAND_CLASS_INDEX, cls) && typeof weight === 'number' && Number.isFinite(weight) && weight >= 0 && weight <= 1);

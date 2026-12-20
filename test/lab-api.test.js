@@ -170,6 +170,37 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
   assert.deepEqual([busy.status, busy.code], [409, 'STUDY_BUSY']);
 });
 
+test('#445: a new solve while a solver\'s end cannot be confirmed is a 503 LAB_STUCK over HTTP, until that end is seen', async (t) => {
+  const storeDir = createOwnedTempDir('lab-api');
+  const { EventEmitter } = await import('node:events');
+  // Solvers that answer; the first one's end is not seen until the test says so.
+  let gone = () => {};
+  let made = 0;
+  const createWorker = () => {
+    made += 1;
+    const stuck = made === 1;
+    const worker = new EventEmitter();
+    worker.postMessage = (message) => {
+      if (message.type !== 'start') return;
+      setImmediate(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); worker.emit('message', { event: 'done', status: { iteration: 3, revision: 3, running: false } }); });
+    };
+    worker.terminate = () => (stuck ? new Promise((resolve) => { gone = () => { resolve(); worker.emit('exit', 0); }; }) : Promise.resolve().then(() => { worker.emit('exit', 0); }));
+    worker.unref = () => {};
+    return worker;
+  };
+  const labService = createLabService({ storeDir, createWorker, limits: { ...LAB_LIMITS, terminateMs: 50 } });
+  const { call } = await serve(t, { storeDir, labService });
+  const first = await call('POST', '/api/lab/spot', RIVER);
+  const second = await call('POST', '/api/lab/spot', { ...RIVER, board: ['Qs', '8d', '3c', '7h', '2s'] });
+  const a = (await call('POST', '/api/lab/solve', { spotId: first.spotId })).solve;
+  const stuck = await call('POST', '/api/lab/solve', { spotId: second.spotId, replace: a.solveId });
+  assert.deepEqual([stuck.status, stuck.ok, stuck.code], [503, false, 'LAB_STUCK']);
+  assert.deepEqual([(await call('POST', '/api/lab/solve', { spotId: second.spotId })).status, (await call('POST', '/api/lab/solve', { spotId: second.spotId })).code], [503, 'LAB_STUCK']);
+  gone();
+  await sleep(10);
+  assert.equal((await call('POST', '/api/lab/solve', { spotId: second.spotId })).status, 200, 'its end seen, a new solve is taken');
+});
+
 test('#359: a deal whose draw finds no decision is a 409 LAB_NO_QUESTION over HTTP, records nothing, and leaves the solve readable', async (t) => {
   // A spot with no chips behind: the river is checked down to the showdown with nobody to decide, so the real worker's
   // draw runs out of tries. The presets never make one; the lab service's preset seam does.

@@ -609,7 +609,7 @@ test('a close that lands while the last answer of an iteration is on its way: re
 
 test('timeouts a Node timer cannot keep are refused: past 2^31 - 1 ms a timer fires at once', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
-  for (const options of [{ roundTripMs: 2 ** 31 }, { terminateMs: 2 ** 31 }, { roundTripMs: Infinity }, { terminateMs: Infinity }, { roundTripMs: '1000' }, { terminateMs: 0 }]) {
+  for (const options of [{ roundTripMs: 2 ** 31 }, { terminateMs: 2 ** 31 }, { terminateMs: Infinity }, { roundTripMs: '1000' }, { roundTripMs: -Infinity }, { terminateMs: 0 }]) {
     await assert.rejects(createWorkerSolver({ kernelSpot, threads: 1, createWorker: fakeWorkers().createWorker, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
   }
   // Any time above none is one: less than a millisecond too (no worker, so nothing has to answer in it).
@@ -619,6 +619,10 @@ test('timeouts a Node timer cannot keep are refused: past 2^31 - 1 ms a timer fi
   const solver = await createWorkerSolver({ kernelSpot, threads: 1, createWorker: fakes.createWorker, roundTripMs: 2 ** 31 - 1, terminateMs: 2 ** 31 - 1 });
   assert.equal(await solver.iterate(), 1);
   assert.deepEqual(await solver.close(), { confirmed: true });
+  // A round trip of Infinity is no timer at all (the lab's solve, whose service decides: tools/lab-solver-job.js).
+  const untimed = await createWorkerSolver({ kernelSpot, threads: 1, createWorker: fakeWorkers().createWorker, roundTripMs: Infinity });
+  assert.equal(await untimed.iterate(), 1);
+  assert.deepEqual(await untimed.close(), { confirmed: true });
 });
 
 test('the coordinator own failure (outside any worker) breaks the solve the same way', async () => {
