@@ -348,3 +348,23 @@ test('the real thread of a heads-up solve stays within the bound it was given, a
   assert.ok(entry.heapPeakMb <= bound, `peak ${entry.heapPeakMb} MB is within the bound ${bound} MB`);
   assert.equal(real[0].resourceLimits.maxOldGenerationSizeMb, Math.ceil(bound * PUSHFOLD_LIMITS.headroom));
 });
+
+test('the worker ends a stopped solve with a done event that carries the partial result, and then sends nothing more', async () => {
+  const { createPushFoldJob } = await import('../training/pushfold/pf-lab-job.js');
+  const { readPushFoldTables } = await import('../tools/pushfold-tables.js');
+  const port = Object.assign(new EventEmitter(), { posted: [], postMessage(message) { this.posted.push(message); } });
+  let turns = 0;
+  // One iteration per turn: the solve cannot finish in the two turns this test allows, so it is stopped while it runs.
+  servePushFoldLab({ port, readTables: readPushFoldTables, makeJob: (request, tables) => { const job = createPushFoldJob(request, tables); return { ...job, advance: () => job.advance({ budgetMs: 0 }) }; }, now: (() => { let n = 0; return () => (n += 300); })(),
+    turn: async () => { turns += 1; if (turns === 2) port.emit('message', { type: 'stop' }); } });
+  port.emit('message', { id: 1, type: 'start', request: { seats: 2, stacksBb: [25, 25], ante: true, payouts: null } });
+  for (let k = 0; k < 400 && !port.posted.some((m) => m.event === 'done' || m.event === 'failed'); k += 1) await sleep(5);
+  const end = port.posted.find((m) => m.event === 'done' || m.event === 'failed');
+  assert.equal(end?.event, 'done', JSON.stringify(end));
+  assert.equal(end.progress.phase, 'stopped');
+  assert.equal(end.result.phase, 'stopped');
+  assert.equal(end.result.claim, false, 'a stopped solve claims nothing');
+  const count = port.posted.length;
+  await sleep(60);
+  assert.equal(port.posted.length, count, 'nothing is posted after the end');
+});

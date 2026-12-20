@@ -21,9 +21,9 @@ async function solved(t, request) {
   const started = (await service.pushfoldSolve(request)).pushfold;
   let last;
   for (let k = 0; k < 6000; k += 1) {
-    const sink = { sent: [], send(payload) { this.sent.push(payload); } };
-    await service.pushfoldStatus(started.id, sink.send);
-    last = sink.sent[0];
+    const sent = [];
+    await service.pushfoldStatus(started.id, (payload) => sent.push(payload));
+    last = sent[0];
     if (last.pushfold.done) break;
     await sleep(100);
   }

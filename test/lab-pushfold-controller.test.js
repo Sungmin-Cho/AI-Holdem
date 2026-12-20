@@ -801,3 +801,47 @@ test('a push/fold solve started while the page holds a postflop solve names it a
   await h.controller.settled();
   assert.equal(h.posts('/api/lab/solve').at(-1).body.replace, 'abc');
 });
+
+// ---- found by the final review (c9) --------------------------------------------------------------------------------------
+
+test('a review of a miss on the node that is on screen asks the service for the node again and grades from that answer', async () => {
+  let frequency = 1;
+  const h = harness({ script: {
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : DONE),
+    '/api/lab/pushfold-node': (path, options) => ({ ok: true, grid: gridOf(options.body.key, [frequency, 0.5, 0.02]) }),
+    '/api/lab/gate': { ok: true, locked: false },
+  } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  h.controller.pfAsk(); h.controller.pfAnswer('fold');
+  assert.equal(h.state.pf.graded.verdict, 'wrong');
+  const nodeReads = () => h.posts('/api/lab/pushfold-node').length;
+  const before = nodeReads();
+  for (let k = 0; k < 4; k += 1) { h.elapse(20_000); await h.controller.checkGate(); await h.controller.settled(); }   // the gate keeps saying open
+  frequency = 0;     // what the service says now
+  await h.controller.pfReview(0);
+  await h.controller.settled();
+  assert.equal(nodeReads(), before + 1, 'the node is asked again, not taken from the screen');
+  assert.equal(h.state.pf.question.p, 0, 'the question is the new answer\'s');
+});
+
+test('a solve that failed in the service ends there: no more polling, the failure is shown, and a new solve can be started', async () => {
+  let failing = false;
+  const h = harness({ script: {
+    '/api/lab/pushfold-solve': (path, options) => (options.method === 'POST' ? RUNNING : (failing ? { ok: false, code: 'LAB_FAILED' } : RUNNING)),
+    '/api/lab/gate': { ok: true, locked: false },
+  } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(form);
+  await h.tick();
+  failing = true;
+  await h.tick();
+  assert.equal(h.state.pf.solve, null, 'the solve is over');
+  assert.equal(h.state.pf.solveError, 'LAB_FAILED');
+  assert.equal(h.timers.length, 0, 'nothing is polled any more');
+  await h.controller.pfStart(form);
+  await h.controller.settled();
+  assert.equal(h.posts('/api/lab/pushfold-solve').at(-1).body.replace, undefined, 'the failed solve is not named as the replacement');
+  assert.equal(h.state.pf.solve.id, 'abc');
+});

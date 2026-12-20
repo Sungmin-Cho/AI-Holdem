@@ -1128,12 +1128,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // A refusal that says the solve is gone, for the solve the page holds: only what belongs to it goes (a newer solve or the
   // calculator's answer is not touched: the ids must be the same).
   function pfGone(code, id) {
-    if (code !== 'LAB_NOT_FOUND' || state.pf.solve?.id !== id) return false;
-    pfDropSolve();
+    // (a solve the service says it lost, or that failed there, is over: the slot is free and its id is no longer anyone's)
+    if ((code !== 'LAB_NOT_FOUND' && code !== 'LAB_FAILED') || state.pf.solve?.id !== id) return false;
+    pfDropSolve(code);
     return true;
   }
   // The solve is gone from the service (it let it go, or the page's token changed): only what belongs to it goes.
-  function pfDropSolve() {
+  function pfDropSolve(code = 'LAB_NOT_FOUND') {
     pfWatch += 1;
     pfHeld = null;
     if (pfPoller) { clearTimer(pfPoller); pfPoller = null; }
@@ -1141,7 +1142,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     pfPickSeq += 1;
     if (state.pf.result || state.pf.grid || state.pf.question) offScreen('tab');
     Object.assign(state.pf, { solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, stalled: false, starting: false,
-      solveError: 'LAB_NOT_FOUND' });
+      solveError: code });
   }
   const pfUsable = () => !state.veiled && !state.locked && !disposed && !authLost();
   /** The calculator: stacks (whole chips) and a payout preset id or share list. */
@@ -1215,7 +1216,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!answer.ok && pfPageWide(answer.code)) { pfFail(answer.code, pfGen); return; }
     if (watching !== pfWatch) return;
     if (!answer.ok) {
-      if (answer.code === 'LAB_NOT_FOUND') { pfDropSolve(); return; }
+      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'LAB_FAILED') { pfDropSolve(answer.code); return; }
       pfFail(answer.code, pfGen, true, 'solve');
       // The connection is gone: the page stops asking by itself ("look again" is the user's), like the postflop solve's.
       if (serviceLost(answer.code)) { state.pf.stalled = true; return; }
@@ -1336,7 +1337,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       state.pf.question = { key: miss.key, seat: state.pf.grid.seat, kind: miss.kind, cls: miss.cls, p: cell.p };
       state.pf.graded = null;
     };
-    if (state.pf.grid?.key === miss.key) { again(); emit(); return Promise.resolve(); }
     const gen = pfGen;
     const pick = (pfPickSeq += 1);
     state.pf.nodeKey = miss.key;

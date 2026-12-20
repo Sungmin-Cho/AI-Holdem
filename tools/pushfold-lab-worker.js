@@ -37,11 +37,12 @@ export function servePushFoldLab({ port = parentPort, readTables = readPushFoldT
   async function run() {
     let posted = 0;
     try {
-      while (!job.progress().done) {
+      // (a stopped solve is over too: its `done` stays false, its phase says why)
+      while (job.progress().phase === 'running') {
         if (stopAsked) { job.stop(); stopAsked = false; }
         job.advance({ budgetMs: TURN_MS });
         peak = Math.max(peak, heapMb());
-        if (job.progress().done) break;
+        if (job.progress().phase !== 'running') break;
         if (now() - posted >= PROGRESS_MS) { posted = now(); port.postMessage({ event: 'progress', progress: job.progress() }); }
         await turn();
       }
