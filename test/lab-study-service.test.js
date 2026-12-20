@@ -1,12 +1,13 @@
-// The solver lab inside a real study service child: what the service's stop does when the lab cannot confirm its
-// worker gone (#359), and how long one content release holds the drill lock there, the in-lock ownership proof
-// included (#361; on Windows that proof is PowerShell children, so this is where the number means something).
+// The solver lab inside a real study service child: what the service's stop does when the lab has not seen its solver
+// child end (#359), and how long one content release holds the drill lock there, the in-lock ownership proof included
+// (#361; on Windows that proof is PowerShell children, so this is where the number means something).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
-import { studyBudget } from './helpers/platform.js';
+import { skipOnWin32, studyBudget } from './helpers/platform.js';
 import { descriptorPath, lockPath, launch, request } from './helpers/study-service-fixtures.mjs';
 import { LAB_LIMITS } from '../tools/lab-service.js';
 
@@ -35,8 +36,8 @@ async function launchWithDiagnostics(t, options = {}) {
 }
 
 test('#359: a stop whose listener close rejects still removes the descriptor and the lock, says why, and the next start succeeds', { timeout: STOP_BUDGET }, async (t) => {
-  // The seam makes the listener's close reject after the listener is closed, as it does when the lab's worker could
-  // not be confirmed gone.
+  // The seam makes the listener's close reject after the listener is closed, as it does when the lab has not
+  // seen its solver child end.
   const { storeDir, handle, api, appended } = await launchWithDiagnostics(t, { testOptions: { closeFailure: true } });
   const result = await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
   assert.deepEqual(result, { stopped: true, alreadyStopped: false });
@@ -47,6 +48,62 @@ test('#359: a stop whose listener close rejects still removes the descriptor and
   // Nothing of it stands in the way of the next service.
   const second = await launch(t, {}, storeDir);
   assert.notEqual(second.handle.instanceId, handle.instanceId);
+});
+
+test('#445: a service stopped in the middle of a solve ends as it does without one, and the next one of the store solves', { timeout: STOP_BUDGET }, async (t) => {
+  const { storeDir, handle, token, api, appended } = await launchWithDiagnostics(t);
+  const lab = (service, secret) => async (method, route, body) => {
+    const answer = await request(Number(new URL(service.studyUrl).port), secret, route, { method, body, headers: body ? { 'content-type': 'application/json' } : {} });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  const call = lab(handle, token);
+  const { spotId } = await call('POST', '/api/lab/spot', { ...RIVER, street: 'turn', turnLine: undefined, board: RIVER.board.slice(0, 4), tree: 'big' });
+  const { solve } = await call('POST', '/api/lab/solve', { spotId, iterations: 1000 });
+  assert.equal(solve.state, 'running');
+  assert.deepEqual(await api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId }), { stopped: true, alreadyStopped: false });
+  assert.deepEqual([absent(descriptorPath(storeDir)), absent(lockPath(storeDir))], [true, true]);
+  // The process itself goes too: nothing of the solver holds its event loop.
+  const gone = () => { try { process.kill(handle.pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+  for (const until = performance.now() + 20_000; !gone(); await new Promise((resolve) => { setTimeout(resolve, 20); })) assert.ok(performance.now() < until, 'the service process is still there');
+  assert.ok(!appended('log').includes('STUDY_CHILD_CLOSE'), 'its solver child was seen to end');
+  const second = await launch(t, {}, storeDir);
+  const next = lab(second.handle, second.token);
+  const river = await next('POST', '/api/lab/spot', RIVER);
+  let again = (await next('POST', '/api/lab/solve', { spotId: river.spotId, iterations: 3 })).solve;
+  while (again.state === 'running') { await new Promise((resolve) => { setTimeout(resolve, 20); }); again = (await next('GET', `/api/lab/solve?id=${again.solveId}`)).solve; }
+  assert.equal(again.state, 'done');
+});
+
+test('#445: a service killed in the middle of a solve leaves no solver behind, and the next one of the store solves', { timeout: STOP_BUDGET }, async (t) => {
+  if (skipOnWin32(t, 'a killed service leaves its lock directory delete-pending (as in REQ-010); the child ends with its parent on Windows in lab-solver-process')) return;
+  const { storeDir, handle, children, token } = await launch(t);
+  const lab = (service, secret) => async (method, route, body) => {
+    const answer = await request(Number(new URL(service.studyUrl).port), secret, route, { method, body, headers: body ? { 'content-type': 'application/json' } : {} });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  const call = lab(handle, token);
+  const { spotId } = await call('POST', '/api/lab/spot', { ...RIVER, street: 'turn', turnLine: undefined, board: RIVER.board.slice(0, 4), tree: 'big' });
+  const { solve } = await call('POST', '/api/lab/solve', { spotId, iterations: 1000 });
+  assert.equal(solve.state, 'running');
+  // Which process is its solver, read from the process table: it is only ever asked whether it is there, never signalled.
+  const solversOf = (parent) => execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' }).split('\n')
+    .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter((row) => row && Number(row[2]) === parent && row[3].includes('--lab-solver')).map((row) => Number(row[1]));
+  let solvers = solversOf(handle.pid);
+  for (const until = performance.now() + 10_000; solvers.length === 0 && performance.now() < until; solvers = solversOf(handle.pid)) await new Promise((resolve) => { setTimeout(resolve, 20); });
+  assert.equal(solvers.length, 1, 'its solver runs in a child of its own');
+  children[0].kill('SIGKILL');
+  const there = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
+  for (const until = performance.now() + 20_000; children[0].signalCode === null || there(solvers[0]); await new Promise((resolve) => { setTimeout(resolve, 20); })) {
+    assert.ok(performance.now() < until, 'the service and its solver are gone');
+  }
+  const second = await launch(t, {}, storeDir);
+  const next = lab(second.handle, second.token);
+  const river = await next('POST', '/api/lab/spot', RIVER);
+  let again = (await next('POST', '/api/lab/solve', { spotId: river.spotId, iterations: 3 })).solve;
+  while (again.state === 'running') { await new Promise((resolve) => { setTimeout(resolve, 20); }); again = (await next('GET', `/api/lab/solve?id=${again.solveId}`)).solve; }
+  assert.equal(again.state, 'done');
 });
 
 test('#361: a lab content release in a real service holds the drill lock for the ownership proof and the record, and says how long', { timeout: READ_BUDGET }, async (t) => {
@@ -103,6 +160,22 @@ const TRAINER_BOUND = 2 * 1024 * 1024;
 // adds what the disk takes to stage, sync and rename the file, which on some Windows runners is over 150 ms for a
 // one-row file (#378): that is reported with every step, not judged against this budget.
 const TRAINER_CPU_MS = 150;
+// What the budget judges (#467). The service reads process.cpuUsage() just outside the record call, and that counts
+// every thread of the process: libuv's file pool, the collector's helpers, the solver's worker. The share of it that
+// is the record's own is the CPU of the one thread that runs the call, which can exceed neither the process's CPU nor
+// the wall time of the same call. So min(process CPU, wall) is a sound upper bound of that share: work of another
+// thread cannot push a call whose wall time is under the budget over it, while a record call that really spends more than the budget on its own
+// thread makes both values exceed it. The two readings cover the same call: the wall clock starts after the first
+// CPU read and stops before the second, so the CPU interval is the wall one plus two clock reads (microseconds), and
+// the wall time is rounded to the millisecond like the CPU time, which the budget's size makes immaterial. The CPU
+// clock's coarse tick on Windows (about 15.6 ms) can only lower the CPU reading (see the limits below).
+// What it guarantees and what it does not: an upper bound cannot tell a call that used 180 ms of its own thread from a
+// call that used 30 ms of it while other threads used 150 ms in the same 200 ms, so a sample fails only when both
+// readings are over the budget (a real overrun is, up to those grains), and a sample can pass only when one reading says the
+// thread cannot have used more. A call over the budget by less than the rounding of the two readings (under 1 ms) is
+// not told from one at the budget, and where the CPU clock counts in 15.6 ms ticks (Windows) a call over the budget by
+// less than a tick can read under it, as it did before this bound (the old judgment shares that blind spot); the budget is a design size, not a measurement threshold at that grain.
+const trainerCpuBound = (event) => Math.min(event.trainerCpuMs, event.trainerMs);
 // What the user waits on: a drill operation, or another release of the lab, waits about this long for the drill lock
 // (the shorter of the two: LAB_LIMITS, tried every lockRetryMs, lockRetries times; engine/state.js MUTEX_TIMEOUT_MS,
 // not exported, for the drill's own operations, checked in the test). Every answer, the ownership proof and the record
@@ -114,6 +187,17 @@ const HOLD_MARGIN_MS = 500;
 const WRITE_STEPS = ['read', 'build', 'stage', 'look', 'publish'];
 const KEPT_STEPS = ['read', 'keep', ...WRITE_STEPS.slice(1)];
 const duration = (value) => Number.isFinite(value) && value >= 0;
+
+test('#467: the trainer CPU budget judges the record call\'s own thread: another thread\'s CPU cannot fail it, the call\'s own overrun still does', () => {
+  // The signature of the Windows Node 20 failure: 156 ms of process CPU over a 70 ms record call.
+  assert.ok(trainerCpuBound({ trainerCpuMs: 156, trainerMs: 70 }) <= TRAINER_CPU_MS);
+  assert.ok(trainerCpuBound({ trainerCpuMs: 4000, trainerMs: 149 }) <= TRAINER_CPU_MS);
+  // A call that spends more than the budget on its own thread: both readings are over it.
+  assert.ok(trainerCpuBound({ trainerCpuMs: 156, trainerMs: 160 }) > TRAINER_CPU_MS);
+  assert.ok(trainerCpuBound({ trainerCpuMs: 400, trainerMs: 410 }) > TRAINER_CPU_MS);
+  // The bound never exceeds either reading.
+  assert.equal(trainerCpuBound({ trainerCpuMs: 20, trainerMs: 300 }), 20);
+});
 
 test('#363: an answer recorded against a full trainer record in a real service: which bound cuts it, and how long the record takes inside the drill lock', { timeout: TRAINER_BUDGET }, async (t) => {
   const { handle, token, rows, storeDir } = await launchWithDiagnostics(t);
@@ -222,7 +306,7 @@ test('#363: an answer recorded against a full trainer record in a real service: 
     + ` || full-record answers whose wall time is over ${TRAINER_CPU_MS} ms (reported, #378): ${all.filter((m) => m.trainerMs > TRAINER_CPU_MS).length} of ${all.length}`);
   // The budget the design set, for every answer measured against a full record, on the work that grows with it.
   const cpu = all.map((m) => m.trainerCpuMs);
-  for (const m of all) assert.ok(m.trainerCpuMs <= TRAINER_CPU_MS, `trainer CPU ms ${cpu.join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
+  for (const m of all) assert.ok(trainerCpuBound(m) <= TRAINER_CPU_MS, `trainer CPU ms ${cpu.join(', ')} (wall ${all.map((each) => each.trainerMs).join(', ')})`);
   // The CPU clock moved for them: a measure that reads no CPU time at all for six reads and writes of 2 MiB measures
   // nothing. (One answer alone may read 0 where the clock counts in ticks, as Windows does, about 15.6 ms.)
   assert.ok(cpu.reduce((sum, ms) => sum + ms, 0) > 0, `trainer CPU ms ${cpu.join(', ')}`);

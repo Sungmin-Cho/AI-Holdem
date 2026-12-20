@@ -136,8 +136,8 @@ export function normalizeSetup(input = {}) {
     if (value.stack === undefined) value.stackBb ??= 100;
     value.hands ??= 20;
   } else {
-    if (value.stackBb !== undefined || value.hands !== undefined)
-      throw setupError("hands");
+    if (value.stackBb !== undefined) throw setupError("stackBb");
+    if (value.hands !== undefined) throw setupError("hands");
     value.stack ??= 5000;
     // Lobby tournaments level up by time unless a hand period is chosen; the
     // CLI keeps its own default of eight hands (cliModeDefaults adds none).
@@ -151,12 +151,13 @@ export function normalizeSetup(input = {}) {
   const [sb, bb] = value.blinds.split("/").map(Number);
   if (![sb, bb].every((n) => Number.isSafeInteger(n) && n > 0) || sb > bb)
     throw setupError("blinds");
-  if (
-    !Number.isSafeInteger(
-      (value.stack ?? value.stackBb * bb) * (value.aiCount + 1),
-    )
-  )
-    throw setupError("stack");
+  // Issue 428: the chip total is judged over the seats the setup ends up with (below), not
+  // over the AI count it had before the room's seats were known (five when it said none).
+  // What this version read is still read: a setup is refused only when it is unsafe over
+  // both, so reading a saved setup never refuses one it read (a new game's strict check is
+  // the game loop's assertNewGameRules, over the seats it really starts with).
+  const chipsEach = value.stack ?? value.stackBb * bb;
+  const readBefore = Number.isSafeInteger(chipsEach * (value.aiCount + 1));
   const selfCount = Number(value.mirrorSelf) + Number(value.exploitSelf);
   if (
     selfCount &&
@@ -175,7 +176,8 @@ export function normalizeSetup(input = {}) {
     if (aiCount < 0 || aiCount > 8) throw setupError("aiCount");
     value.aiCount = aiCount;
     if (k >= 1) {
-      if (value.hints !== "off" || value.dealBias !== "off") throw setupError("hints");
+      if (value.hints !== "off") throw setupError("hints");
+      if (value.dealBias !== "off") throw setupError("dealBias");
       if (aiCount === 0 && (value.mirrorSelf || value.exploitSelf)) throw setupError("mirrorSelf");
       if (value.actionTimeoutSec === 0) throw setupError("actionTimeoutSec");
       value.actionTimeoutSec ??= 60;
@@ -199,9 +201,12 @@ export function normalizeSetup(input = {}) {
     }
     value.aiCount = value.totalSeats - 1;
   }
-  // The chip total over the resolved roster (participants sit too) is checked where a
-  // new game starts (the game loop's assertNewGameRules, the engine), not here: a saved
+  // The chip total over the resolved roster (participants sit too) is checked strictly where
+  // a new game starts (the game loop's assertNewGameRules, the engine), not here: a saved
   // setup is read back through this function on resume and must read as it did.
+  if (!readBefore && !Number.isSafeInteger(chipsEach * (1 + value.aiCount + (Array.isArray(value.participants) ? value.participants.length : 0)))) {
+    throw setupError("stack");
+  }
   tournamentRules(value);
   return value;
 }

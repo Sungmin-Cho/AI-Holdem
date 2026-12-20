@@ -154,6 +154,8 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
   let posting = false;
   let stopping = false;
   let stoppedOn = null;
+  let heldOn = null; // the open user decision a tick last saw with `control.holdUser` on, and left unanswered
+  const attempted = new Set(); // decisions a POST was started for whose delivery is not ruled out
   const timer = setInterval(async () => {
     if (posting || stopping) return;
     posting = true;
@@ -164,10 +166,17 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
       const legal = snap.view?.legal;
       if (openUserTurn(snap) && loop.playState !== 'paused' && !control.holdUser) {
         const lock = readJson(root, 'lock.json');
+        const earlier = attempted.has(legal.decisionId); // an earlier POST of this decision may still have been delivered
+        attempted.add(legal.decisionId);
         const response = await fetch(`http://127.0.0.1:${lock.port}/api/action`, {method: 'POST', headers: {'content-type': 'application/json'},
           body: JSON.stringify({token: lock.sessionToken, decisionId: legal.decisionId, requestId: randomUUID(), action: legal.canCheck ? 'check' : 'fold'})});
         if (response.ok) sent.add(legal.decisionId);
-      }
+        // A refusal (4xx, or the relay's 503 CONTROL_*) of the FIRST POST accepted nothing: the decision stays
+        // open and is answered later, so it is no longer "attempted". A refusal of a later POST (409
+        // ACTION_ALREADY_RECEIVED) proves nothing about an earlier one whose reply was lost, and a reply that
+        // never came, or any other status, may still have been delivered: those stay attempted.
+        else if (!earlier && ((response.status >= 400 && response.status < 500) || response.status === 503)) attempted.delete(legal.decisionId);
+      } else if (openUserTurn(snap) && control.holdUser) heldOn = legal.decisionId;
     } catch { /* the relay may be between states */ } finally { posting = false; }
   }, 20);
   const clear = () => clearInterval(timer);
@@ -184,7 +193,54 @@ function userTurnDriver(root, loop, {stopAtHand = Infinity, control = {holdUser:
     await loop.requestStop().catch(() => {});
     throw new Error(`the loop reached no open user turn to stop at within ${waitMs}ms`);
   };
-  return {clear, stop, stoppedOn: () => stoppedOn};
+  // What `holdUserTurn` waits on: no answer in flight, which decisions a POST was started for (one
+  // whose reply was lost may still have been delivered), and the decision a tick saw held.
+  return {clear, stop, stoppedOn: () => stoppedOn, answering: () => posting, heldOn: () => heldOn,
+    forgetHeld: () => { heldOn = null; }, attempted: (decisionId) => attempted.has(decisionId)};
+}
+
+// Waits for `minHand`, turns `holdUser` on, then waits until the user's turn is really held: the driver
+// has no answer in flight (an answer still on its way publishes after the hold, and the snapshot still
+// shows the turn it answers), the snapshot's open user decision is one the driver has no POST of that may still
+// have been delivered (a POST whose reply was lost, or any non-refusal answer, counts as maybe delivered), a driver tick after the hold saw that
+// very decision and left it unanswered, and no coach or training task is still running for the hand
+// before (it publishes on its own time: #436 logged a coach envelope publish). With today's driver (a
+// tick sets `posting` before any await) the in-flight check and the tick check each cover an answer on
+// its way; both stay so that an await added before the driver's fetch cannot reopen the window. The wait
+// ends when the turn is held; at `waitMs` it fails with the state it saw, it never passes quietly.
+async function holdUserTurn(f, {minHand = 1, minHandMs = 60_000, waitMs = 75_000} = {}) {
+  const {driver, control, root} = f;
+  const handNo = () => peekJson(root, 'state.json')?.handNo ?? 0;
+  // The driver keeps playing until the hand the test needs: holding earlier would stop the game short of it.
+  const handDeadline = Date.now() + minHandMs;
+  while (handNo() < minHand && Date.now() < handDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  const reached = handNo();
+  assert.ok(reached >= minHand, `hand ${minHand} did not start within ${minHandMs}ms: hand ${reached}`);
+  // Its own budget, longer than the loop's 60s child timeout: a coach child of the hand before may run that long.
+  const deadline = Date.now() + waitMs;
+  driver.forgetHeld();
+  control.holdUser = true;
+  const state = () => {
+    const snap = peekJson(root, 'ui-snapshot.json');
+    const decisionId = snap?.view?.legal?.decisionId ?? null;
+    return {
+      handNo: handNo(),
+      answering: driver.answering(),
+      openUser: snap?.view?.toAct === 'user' && decisionId !== null,
+      decisionId,
+      attempted: decisionId !== null && driver.attempted(decisionId),
+      seenHeld: decisionId !== null && driver.heldOn() === decisionId,
+      background: f.loop.pauseProgress.coach + f.loop.pauseProgress.training + f.loop.pauseProgress.other,
+      publishes: f.publishes.length,
+    };
+  };
+  const held = (s) => !s.answering && s.openUser && !s.attempted && s.seenHeld && s.background === 0;
+  let s = state();
+  while (!held(s) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    s = state();
+  }
+  assert.ok(held(s), `the user's turn was not held within ${waitMs}ms: ${JSON.stringify(s)}`);
 }
 
 // A timed tournament against one policy AI. Each publish moves the play clock
@@ -252,7 +308,7 @@ async function timedFixture(t, {managed = false, stepMs = 20_000.6, stopAtHand =
     if (entries.length) t.diagnostic(`#347 relay diagnostics: ${JSON.stringify(entries)}`);
   });
   const stop = () => driver.stop();
-  return {root, loop, clock, control, publishes, attempts, injected, recovery, transport, stop, stoppedOn: driver.stoppedOn};
+  return {root, loop, clock, control, driver, publishes, attempts, injected, recovery, transport, stop, stoppedOn: driver.stoppedOn};
 }
 
 test('CLI and setup carry the level minutes to a tournament', () => {
@@ -419,23 +475,20 @@ test('#347 a snapshot replacement refused past the cap is the PERSIST_FAILED ref
   assertResendsCarryNoFreshClock(f);
 });
 
-test('paused time does not count toward the level and the clock resumes after the park', {timeout: 120000}, async (t) => {
+test('paused time does not count toward the level and the clock resumes after the park', {timeout: 200000}, async (t) => {
   let pauseAt = null;
   const f = await timedFixture(t, {managed: true, stepMs: 1000, stopAtHand: 99});
   const running = f.loop.run();
   running.catch(() => {});
-  // Wait for hand 2, then pause and spend ten minutes parked.
-  for (let i = 0; i < 400 && !(peekJson(f.root, 'state.json')?.handNo >= 2); i++) await new Promise((r) => setTimeout(r, 25));
+  // Hold the user's turn in hand 2, then pause and spend ten minutes parked.
   // While the clock runs, checkpoints follow it without any publish: hold the
   // user's turn so the loop only waits, then move the clock.
-  f.control.holdUser = true;
-  for (let i = 0; i < 400 && peekJson(f.root, 'ui-snapshot.json')?.view?.toAct !== 'user'; i++) await new Promise((r) => setTimeout(r, 10));
-  await new Promise((r) => setTimeout(r, 50));
+  await holdUserTurn(f, {minHand: 2});
   const quietPublishes = f.publishes.length;
   const beforeTick = readJson(f.root, 'loop-state.json').playClockMs;
   f.clock.play += 7_000;
   for (let i = 0; i < 200 && !(readJson(f.root, 'loop-state.json').playClockMs >= beforeTick + 7_000); i++) await new Promise((r) => setTimeout(r, 10));
-  assert.equal(f.publishes.length, quietPublishes, 'no publish happened while the user held the turn');
+  assert.equal(f.publishes.length, quietPublishes, `no publish happened while the user held the turn: ${JSON.stringify(f.publishes.slice(quietPublishes))}`);
   assert.ok(readJson(f.root, 'loop-state.json').playClockMs >= beforeTick + 7_000, 'the running clock is checkpointed by its timer');
   const paused = await f.loop.pause();
   assert.equal(paused.state, 'paused');
@@ -463,14 +516,12 @@ test('paused time does not count toward the level and the clock resumes after th
   assert.ok(readJson(f.root, 'loop-state.json').playClockMs >= engine.levelClock.playMs);
 });
 
-test('a loop whose lock was replaced writes no play time, by timer or by stop', {timeout: 120000}, async (t) => {
+test('a loop whose lock was replaced writes no play time, by timer or by stop', {timeout: 200000}, async (t) => {
   const f = await timedFixture(t, {managed: true, stepMs: 1000, stopAtHand: 99});
   const running = f.loop.run();
   running.catch(() => {});
   // Hold the user's turn so nothing but the checkpoint timer could write.
-  f.control.holdUser = true;
-  for (let i = 0; i < 400 && !(peekJson(f.root, 'state.json')?.handNo >= 1 && peekJson(f.root, 'ui-snapshot.json')?.view?.toAct === 'user'); i++) await new Promise((r) => setTimeout(r, 10));
-  await new Promise((r) => setTimeout(r, 50));
+  await holdUserTurn(f);
   const before = readJson(f.root, 'loop-state.json').playClockMs;
   assert.ok(Number.isSafeInteger(before));
   // Another owner takes the game: the lock directory is replaced.

@@ -10,6 +10,9 @@ import {
   GATE, RELAY_GATE, PRE_RUN, NAMED, SPREAD, SHARD_NAMES, SHARD_WARN_MINUTES, DEFAULT_FILE_TIMEOUT_MS, partition, shardFiles, runArgv, repoRootFrom, unnamedFiles, spreadShard, main,
 } from './helpers/ci-shards.mjs';
 import { LINUX_PARTITION_NAMES, linuxPartition, testInventory } from './helpers/ci-linux-partitions.mjs';
+import {
+  readWorkflow, checkLegMatrices, checkNoContinueOnError, checkLegSteps, checkPreRunSteps, checkWindowsNamedFiles, checkSetupNode, checkAggregates, checkNpmAndUi,
+} from './helpers/workflow-contract.mjs';
 
 const ROOT = repoRootFrom();
 const TEST_DIR = path.join(ROOT, 'test');
@@ -18,6 +21,21 @@ const HELPER = fileURLToPath(new URL('./helpers/ci-shards.mjs', import.meta.url)
 function cliEnv() {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
+  return env;
+}
+
+// The stub test files are `.js` files written under a temporary root; they are ES modules because the
+// root says so, not because the Node version guesses from `import` (#408: that guess needs Node 20.19+ or 22.7+).
+function writeEsmStubRoot(root) {
+  fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}\n');
+}
+
+// cliEnv, and where Node can switch the guess off, with it off: the stubs must run on their package.json alone.
+function noDetectEnv() {
+  const env = cliEnv();
+  if (process.allowedNodeEnvironmentFlags.has('--no-experimental-detect-module')) {
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --no-experimental-detect-module`.trim();
+  }
   return env;
 }
 
@@ -71,21 +89,25 @@ test('run argv includes concurrency 1 and the 45-minute file timeout', () => {
 
 
 test('#206 named partitions reserve headroom for Windows recovery', () => {
-  assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery']));
-  assert.deepEqual(NAMED.loop, ['game-loop.test.js']);
-  assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-finalize.test.js', 'game-loop-body-deadline.test.js']);
-  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel.test.js', 'solver-kernel-workers.test.js']);
-  assert.deepEqual(NAMED['study-a'], ['study-service.test.js', 'app-command-store.test.js', 'policy-loop.test.js', 'participant-api.test.js', 'lobby-engine-fault.test.js', 'timed-levels-loop.test.js']);
-  assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js']);
-  assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js']);
+  assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'study-c', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery']));
+  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js']);
+  assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'lab-solver-differential.test.js']);
+  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js']);
+  assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js']);
+  assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js']);
+  assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js']);
+  assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js']);
   assert.deepEqual(NAMED['learning-b'], ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js']);
 });
 
+// The workflow is read as a structure (helpers/workflow-yaml.mjs), so a key inserted into a step, an
+// `exclude:` or `include:` in a matrix, or a moved line cannot slip past a line or regex match (#408).
+const workflow = () => readWorkflow(ROOT);
+
 test('#206 Windows workflow matrix includes every shard exactly once', () => {
-  const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
-  const block = workflow.match(/^\s+shard:\r?\n((?:[ \t]+- [a-z-]+\r?\n)+)/m);
-  assert.ok(block, 'Windows matrix.shard block missing');
-  const names = [...block[1].matchAll(/- ([a-z-]+)/g)].map((match) => match[1]);
+  const wf = workflow();
+  checkLegMatrices(wf);
+  const names = wf.jobs.windows.strategy.matrix.shard;
   assert.deepEqual(new Set(names), new Set(SHARD_NAMES));
   assert.equal(names.length, SHARD_NAMES.length);
 });
@@ -109,6 +131,11 @@ test('unnamed files are stably spread by weighted basename hash', () => {
   const after = partition([...files, 'brand-new.test.js', 'heavy-new.test.js']);
   for (const [name, shard] of Object.entries(before)) assert.ok(after[shard].includes(name), name);
   for (const name of ['brand-new.test.js', 'heavy-new.test.js']) assert.ok(Object.keys(SPREAD).some((shard) => after[shard].includes(name)));
+});
+
+test('the Windows shard list and the spread weights are the ones #470 measured', () => {
+  assert.deepEqual(SHARD_NAMES, ['study-a', 'study-b', 'learning-a', 'learning-b', 'loop', 'loop-b', 'recovery', 'study-c', 'rest']);
+  assert.deepEqual(Object.entries(SPREAD), [['learning-a', 3], ['study-b', 2], ['learning-b', 2], ['rest', 3]]);
 });
 
 test('spread hash assignments stay fixed', () => {
@@ -172,14 +199,6 @@ test('run warns only over 35 minutes on Actions and preserves child outcomes', a
   assert.equal(exitThenError.output.split('\n').filter(Boolean).length, 1);
 });
 
-// Workflow job body and its steps, split on `      - ` step starts.
-function workflowJob(name) {
-  const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
-  const body = workflow.split(new RegExp(`\\n  ${name}:\\r?\\n`))[1]?.split(/\n  [a-z-]+:\r?\n/)[0];
-  assert.ok(body, `${name} job missing`);
-  return { body, steps: body.split(/\n      - /).slice(1) };
-}
-
 test('run hands the child the 45-minute file timeout unless --test-timeout overrides it', async () => {
   const calls = [];
   const spawnFn = (command, args, options) => {
@@ -226,77 +245,50 @@ test('run gives each Windows shard its own files, and the shards together run ev
   assert.deepEqual([...ran, ...PRE_RUN].sort(), inventory);
 });
 
-// The single `run:` command of a job, as the workflow spells it.
-function runCommands(body) {
-  return body.split(/\r?\n/).filter((line) => /^\s+run: /.test(line)).map((line) => line.trim().slice('run: '.length));
-}
-
 test('each Windows job runs its own matrix shard under the 60-minute cap', () => {
-  const windows = workflowJob('windows');
-  assert.match(windows.body, /^    name: Node \$\{\{ matrix\.node-version \}\} \(windows-latest, \$\{\{ matrix\.shard \}\}\)\r?$/m);
-  assert.match(windows.body, /^    timeout-minutes: 60\r?$/m);
-  const shardRuns = runCommands(windows.body).filter((command) => command.includes('test:ci:windows'));
-  assert.deepEqual(shardRuns, ['npm run test:ci:windows -- ${{ matrix.shard }}']);
+  const wf = workflow();
+  checkLegMatrices(wf);
+  checkLegSteps(wf);
+  const windows = wf.jobs.windows;
+  assert.equal(windows.name, 'Node ${{ matrix.node-version }} (windows-latest, ${{ matrix.shard }})');
+  assert.equal(windows['timeout-minutes'], '60');
+  assert.deepEqual(windows.steps.filter((step) => step.run?.includes('test:ci:windows')).map((step) => step.run), ['npm run test:ci:windows -- ${{ matrix.shard }}']);
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts['test:ci:windows'], 'node test/helpers/ci-shards.mjs run');
 });
 
 test('Linux and Windows jobs run on their matrix OS and set up the matrix Node version first', () => {
-  const linux = workflowJob('test');
-  const windows = workflowJob('windows');
-  assert.match(linux.body, /^    runs-on: \$\{\{ matrix\.os \}\}\r?$/m);
-  const oses = [...linux.body.match(/^\s+os:\r?\n((?:[ \t]+- [a-z0-9.-]+\r?\n)+)/m)[1].matchAll(/- ([a-z0-9.-]+)/g)].map((m) => m[1]);
-  assert.deepEqual(oses, ['ubuntu-latest']);
-  assert.match(windows.body, /^    runs-on: windows-latest\r?$/m);
-  const nodes = [...windows.body.match(/^\s+node-version:\r?\n((?:[ \t]+- [0-9.x]+\r?\n)+)/m)[1].matchAll(/- ([0-9.x]+)/g)].map((m) => m[1]);
-  assert.deepEqual(nodes, ['20.x', '22.x']);
-  for (const [label, job] of [['Linux', linux], ['Windows', windows]]) {
-    const setups = job.steps.map((step, index) => ({ step, index })).filter(({ step }) => /^\s*uses: actions\/setup-node@/m.test(step));
-    assert.equal(setups.length, 1, `${label}: one setup-node step`);
-    const [{ step, index }] = setups;
-    const lines = step.split(/\r?\n/);
-    const inputs = lines.filter((line) => /^\s+node-version[a-z-]*:/.test(line)).map((line) => line.trim());
-    assert.deepEqual(inputs, ['node-version: ${{ matrix.node-version }}'], label);
-    // The input sits under the step's `with:`, so setup-node receives it (an `env:` entry would not).
-    const indent = (line) => line.length - line.trimStart().length;
-    const withAt = lines.findIndex((line) => line.trim() === 'with:');
-    assert.ok(withAt >= 0, `${label}: setup-node has a with: block`);
-    const withInputs = [];
-    for (const line of lines.slice(withAt + 1)) {
-      if (!line.trim()) continue;
-      if (indent(line) <= indent(lines[withAt])) break;
-      withInputs.push(line.trim());
-    }
-    assert.ok(withInputs.includes('node-version: ${{ matrix.node-version }}'), `${label}: ${withInputs.join(' | ')}`);
-    const firstRun = job.steps.findIndex((other) => /^\s*run: /m.test(other));
-    assert.ok(firstRun > index, `${label}: Node is set up before the first run step`);
-  }
-  for (const name of ['test', 'linux-suite', 'windows', 'windows-suite']) {
-    assert.doesNotMatch(workflowJob(name).body, /continue-on-error/, name);
-  }
+  const wf = workflow();
+  checkLegMatrices(wf);
+  checkSetupNode(wf);
+  assert.equal(wf.jobs.test['runs-on'], '${{ matrix.os }}');
+  assert.deepEqual(wf.jobs.test.strategy.matrix.os, ['ubuntu-latest']);
+  assert.equal(wf.jobs.windows['runs-on'], 'windows-latest');
+  assert.deepEqual(wf.jobs.windows.strategy.matrix['node-version'], ['20.x', '22.x']);
+  // No continue-on-error at any depth of the four jobs the required checks wait for.
+  checkNoContinueOnError(wf);
 });
 
 test('a Windows step that runs a named test file runs in the shard that owns it', () => {
-  const windows = workflowJob('windows');
-  const parts = partition(fs.readdirSync(TEST_DIR).filter((name) => name.endsWith('.test.js')));
-  const owner = (file) => Object.entries(parts).find(([, files]) => files.includes(file))?.[0];
-  let checked = 0;
-  for (const step of windows.steps) {
-    const run = step.split(/\r?\n/).find((line) => /^\s*run: /.test(line))?.trim().slice('run: '.length);
-    if (!run || run.includes('test:ci:windows')) continue;
-    const files = [...run.matchAll(/test\/([\w.-]+\.test\.js)/g)].map((match) => match[1]);
-    if (!files.length) continue;
-    const shard = step.match(/^\s+if: matrix\.shard == '([a-z-]+)'\r?$/m)?.[1];
-    for (const file of files) {
-      // PRE_RUN files are in no shard and run before rest; any other file runs with its own shard.
-      assert.equal(shard, PRE_RUN.includes(file) ? 'rest' : owner(file), `${file}: ${run}`);
-      checked += 1;
-    }
-  }
-  assert.ok(checked > PRE_RUN.length, `only ${checked} targeted files checked`);
+  checkWindowsNamedFiles(workflow(), TEST_DIR);
 });
 
 // The process exit status is the shard run's, so a failing shard fails the workflow step.
+// The package.json is what makes the stubs modules: without it, where Node can switch its guess off, the
+// same passing stub does not run (so deleting writeEsmStubRoot fails the CLI tests below).
+test('the stub root needs its package.json: without it and without the guess a passing stub fails', (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--no-experimental-detect-module')) return t.skip('this Node has no module-syntax detection to switch off');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-shards-stub-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test', 'helpers'), { recursive: true });
+  fs.copyFileSync(HELPER, path.join(root, 'test', 'helpers', 'ci-shards.mjs'));
+  for (const file of NAMED.loop) fs.writeFileSync(path.join(root, 'test', file), "import test from 'node:test';\ntest('passes', () => {});\n");
+  const run = (env) => spawnSync(process.execPath, [path.join(root, 'test', 'helpers', 'ci-shards.mjs'), 'run', 'loop'], { cwd: root, encoding: 'utf8', env });
+  assert.notEqual(run(noDetectEnv()).status, 0, 'a stub with no package.json must not run as a module');
+  writeEsmStubRoot(root);
+  assert.equal(run(noDetectEnv()).status, 0);
+});
+
 test('the CLI exits with the status of the shard it ran', (t) => {
   for (const [label, body, ok] of [
     ['passing', "import test from 'node:test';\ntest('passes', () => {});\n", true],
@@ -305,51 +297,39 @@ test('the CLI exits with the status of the shard it ran', (t) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-shards-cli-')));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     fs.mkdirSync(path.join(root, 'test', 'helpers'), { recursive: true });
+    writeEsmStubRoot(root);
     const helper = path.join(root, 'test', 'helpers', 'ci-shards.mjs');
     fs.copyFileSync(HELPER, helper);
-    // `loop` is the one NAMED shard with a single file and no hash-spread files.
-    assert.deepEqual(NAMED.loop, ['game-loop.test.js']);
-    fs.writeFileSync(path.join(root, 'test', 'game-loop.test.js'), body);
-    const run = spawnSync(process.execPath, [helper, 'run', 'loop'], { cwd: root, encoding: 'utf8', env: cliEnv() });
+    // `loop` is a NAMED shard with no hash-spread files: each file it lists gets the case's body.
+    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js']);
+    for (const file of NAMED.loop) fs.writeFileSync(path.join(root, 'test', file), body);
+    const run = spawnSync(process.execPath, [helper, 'run', 'loop'], { cwd: root, encoding: 'utf8', env: noDetectEnv() });
     if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
     else assert.equal(run.status, 1, `${label}: ${run.stdout}${run.stderr}`);
   }
 });
 
-test('Windows suite keeps its required name and fails unless every Windows shard succeeds', () => {
-  const suite = workflowJob('windows-suite');
-  assert.match(suite.body, /^    name: Windows suite\r?$/m);
-  assert.match(suite.body, /^    needs: windows\r?$/m);
-  assert.match(suite.body, /^    if: always\(\)\r?$/m);
-  const commands = runCommands(suite.body);
-  assert.equal(commands.length, 1);
-  assert.ok(commands[0].includes('${{ needs.windows.result }}'), commands[0]);
-  // The aggregate runs on Ubuntu; Windows checks the shape above without a POSIX shell.
-  if (process.platform === 'win32') return;
-  for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
-    const check = spawnSync('sh', ['-c', commands[0].replaceAll('${{ needs.windows.result }}', result)]);
-    assert.equal(check.status === 0, result === 'success', `Windows suite accepted ${JSON.stringify(result)}`);
-  }
+test('Windows suite keeps its required name and passes only through the aggregate script', () => {
+  const wf = workflow();
+  checkLegMatrices(wf);
+  checkAggregates(wf);
+  const suite = wf.jobs['windows-suite'];
+  assert.equal(suite.name, 'Windows suite');
+  assert.equal(suite.needs, 'windows');
+  assert.equal(suite.if, 'always()');
+  assert.equal(suite.steps.at(-1).run, 'node test/helpers/ci-aggregate.mjs windows');
+  assert.equal(suite.steps.at(-1).env.NEEDS_RESULT, '${{ needs.windows.result }}');
 });
 
 test('workflow runs every PRE_RUN file once per Linux partition job and once in Windows rest', () => {
-  const gateRun = `run: node --test --test-concurrency=1 test/${GATE}`;
-  const relayRun = `run: node --test --test-concurrency=1 ${RELAY_GATE.map((name) => `test/${name}`).join(' ')}`;
-  const linux = workflowJob('test');
-  const windows = workflowJob('windows');
-  for (const command of [gateRun, relayRun]) {
-    const linuxSteps = linux.steps.filter((step) => step.split(/\r?\n/).some((line) => line.trim() === command));
-    assert.equal(linuxSteps.length, 1, `Linux: ${command}`);
-    assert.doesNotMatch(linuxSteps[0], /\bif:/, `Linux pre-step must run in every partition: ${command}`);
-    const windowsSteps = windows.steps.filter((step) => step.split(/\r?\n/).some((line) => line.trim() === command));
-    assert.equal(windowsSteps.length, 1, `Windows: ${command}`);
-    assert.match(windowsSteps[0], /^\s+if: matrix\.shard == 'rest'\r?$/m, `Windows: ${command}`);
-  }
+  const wf = workflow();
+  checkPreRunSteps(wf);
   assert.equal(SHARD_NAMES.includes('rest'), true);
   // Nothing else in either job names a PRE_RUN file, so the pre-steps are the only runs.
   for (const name of PRE_RUN) {
-    assert.equal(linux.body.split(`test/${name}`).length - 1, 1, `Linux mentions ${name}`);
-    assert.equal(windows.body.split(`test/${name}`).length - 1, 1, `Windows mentions ${name}`);
+    for (const id of ['test', 'windows']) {
+      assert.equal(wf.jobs[id].steps.filter((step) => step.run?.includes(`test/${name}`)).length, 1, `${id} mentions ${name}`);
+    }
   }
   // The pre-step files are exactly PRE_RUN, and none of them is listed again by a shard or partition.
   assert.deepEqual(PRE_RUN, [GATE, ...RELAY_GATE]);
@@ -363,26 +343,5 @@ test('workflow runs every PRE_RUN file once per Linux partition job and once in 
 });
 
 test('workflow installs without audit and pins UI npm cache contract', () => {
-  const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
-  const ciLines = workflow.match(/^\s+run: npm ci.*$/gm) ?? [];
-  assert.ok(ciLines.length > 0);
-  for (const line of ciLines) assert.match(line, /npm ci --no-audit --no-fund/);
-  const ui = workflow.split(/\n  ui-browser:\r?\n/)[1]?.split(/\n  [a-z-]+:\r?\n/)[0];
-  assert.ok(ui);
-  assert.match(ui, /timeout-minutes: 30/);
-  for (const [key, value] of Object.entries({ npm_config_audit: "'false'", npm_config_fund: "'false'", npm_config_prefer_offline: "'true'" })) {
-    assert.match(ui, new RegExp(`^      ${key}: ${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
-  }
-  assert.match(ui, /uses: actions\/cache@caa296126883cff596d87d8935842f9db880ef25/);
-  assert.match(ui, /path: ~\/\.npm/);
-  assert.match(ui, /key: ui-browser-npm-\$\{\{ runner\.os \}\}-agent-browser-0\.36\.0-\$\{\{ hashFiles\('package-lock\.json'\) \}\}/);
-  assert.ok(ui.indexOf('actions/setup-node@') < ui.indexOf('actions/cache@'));
-  assert.ok(ui.indexOf('actions/cache@') < ui.indexOf('run: npm ci'));
-  assert.match(ui, /npx --yes agent-browser@0\.36\.0 install --with-deps/);
-  // The cache key must follow the installed agent-browser version.
-  const keyVersion = ui.match(/key: ui-browser-npm-\$\{\{ runner\.os \}\}-agent-browser-([0-9.]+)-/)?.[1];
-  const installVersions = [...ui.matchAll(/npx --yes agent-browser@([0-9.]+) install/g)].map((match) => match[1]);
-  assert.ok(keyVersion);
-  assert.deepEqual(installVersions, [keyVersion]);
-  assert.doesNotMatch(ui, /path: .*\.agent-browser/);
+  checkNpmAndUi(workflow());
 });
