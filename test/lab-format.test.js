@@ -120,12 +120,17 @@ test('spots, lines, reasons and errors have words; unknown codes fall back to a 
     'BB 체크 → BTN 벳 3 → BB 레이즈 10까지 → BTN 콜 7 → 7h 딜 → BB 올인 50');
   for (const reason of ['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence']) assert.ok(reasonText(reason).length > 8, reason);
   assert.equal(reasonText('something-new'), reasonText('evidence'));
-  for (const code of ['LAB_SPEC_INVALID', 'LAB_RANGE_EMPTY', 'LAB_TOO_LARGE', 'LAB_BUSY', 'LAB_NOT_FOUND', 'LAB_NOT_READY', 'LAB_STALE', 'LAB_OCCUPIED', 'LAB_FAILED', 'LAB_RECORD_FAILED', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED',
+  for (const code of ['LAB_SPEC_INVALID', 'LAB_RANGE_EMPTY', 'LAB_TOO_LARGE', 'LAB_BUSY', 'LAB_NOT_FOUND', 'LAB_NOT_READY', 'LAB_STALE', 'LAB_OCCUPIED', 'LAB_FAILED', 'LAB_STUCK', 'LAB_RECORD_FAILED', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED',
     'USAGE', 'NOT_FOUND', 'UNAUTHORIZED', 'FORBIDDEN', 'CONNECTION', 'REPLAY_NOT_FOUND']) assert.notEqual(labError(code), labError('SOMETHING_ELSE'), code);
   assert.deepEqual(['GRID_LOCKED', 'STUDY_BUSY', 'LAB_BUSY'].map(hidesContent), [true, true, false]);
   assert.deepEqual(['CONNECTION', 'UNAUTHORIZED', 'LAB_NOT_FOUND'].map(serviceLost), [true, true, false]);
   assert.deepEqual(['LOCKED', 'LAB_BUSY', 'LAB_RECORD_FAILED', 'LAB_NO_QUESTION', 'LAB_STALE', 'GRID_LOCKED'].map(retryable), [true, true, true, true, false, false]);
   assert.notEqual(labError('LAB_NO_QUESTION'), labError('SOMETHING_ELSE'));
+  // A solver whose end was not confirmed: what ends it is the end of the study service, and the page says how.
+  assert.match(labError('LAB_STUCK'), /학습 서비스를 다시 시작하면 풀립니다/);
+  // Both commands as they are run (the store's absolute path, a placeholder here), and the idle way, with what it needs.
+  assert.match(labError('LAB_STUCK'), /npm run study:stop -- <store 절대 경로>.*npm run study -- <store 절대 경로>/);
+  assert.match(labError('LAB_STUCK'), /학습실 페이지를 모두 닫고 그 store에서 게임이 돌지 않는 채로 10분/);
   // A bet beyond what the shorter stack can call: the all-in of the model, with what was recorded beside it.
   assert.equal(stepLabel({ kind: 'allin', to: 27.5, raw: 40 }), '올인 27.5까지(기록 40)');
   assert.match(LAB_HONESTY_KO, /GTO 정답·실제 수익·실력을 증명하지 않으며/);

@@ -1,8 +1,8 @@
 // A worker thread of the solver kernel (tools/solver-workers.js is the coordinator). Two roles:
 //   whole  the whole split solver of training/solver/kernel-split.js in this thread (one worker, threads: 1, or a
-//          spot with no street to split at): iterate, exploitability and export, one message pair per operation
+//          spot with no street to split at): iterate, exploitability, copy and export, one message pair per operation
 //   shard  the entries the coordinator gives it (one child block per (slot, card)): evaluated on request, for the
-//          coordinator's upper part
+//          coordinator's upper part; copy and export
 // Every message carries `protocol` and the coordinator's `seq`; a failure inside is answered as { type: 'error',
 // code } (kernel-base.js asCoded: a RangeError, a failed allocation, as SOLVER_TOO_LARGE; an error without a kernel code,
 // as those thrown here, as SOLVER_INTERNAL). The handler is exported so that tests can run it in the main thread
@@ -36,6 +36,11 @@ export function createWorkerHandler(role, post) {
     return { type: 'pages', body: { regrets: pages.regrets, sums: pages.sums },
       transfer: [...pages.regrets, ...pages.sums].map((array) => array.buffer) };
   };
+  // A copy leaves and the storage stays.
+  const copied = (pages) => {
+    const [regrets, sums] = [pages.regrets, pages.sums].map((list) => list.map((page) => page.slice()));
+    return { type: 'pages', body: { regrets, sums }, transfer: [...regrets, ...sums].map((array) => array.buffer) };
+  };
   const shard = {
     __proto__: null,
     init({ spot: given, utility, lanes, entries }) {
@@ -53,6 +58,7 @@ export function createWorkerHandler(role, post) {
       part.evaluate(pl, mode, reach, outs);
       return { type: 'outs', body: { buffer: outs }, transfer: [outs.buffer] };
     },
+    copy: () => copied(held.part.pages()),
     export: () => exported(held.part.pages()),
   };
   const whole = {
@@ -69,6 +75,7 @@ export function createWorkerHandler(role, post) {
       const value = held.solver.exploitability();
       return { type: 'value', body: typeof value === 'number' ? { gap: value } : { gains: value.gains } };
     },
+    copy: () => copied(held.pages()),
     export: () => exported(held.pages()),
   };
   const handlers = role === 'shard' ? shard : whole;
