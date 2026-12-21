@@ -1190,6 +1190,17 @@ export function annotationHoldCheck({ loadAuthority, loadRelayRows }) {
   };
 }
 
+// The check as the loop wires it. The authority is the game directory's own — the one the machine flush owes its rows
+// from, not the store's and not the lock directory's — and the relay's state is the whole training list of the file the
+// relay saves in that directory before it answers a publish (the coach's snapshot file, `coachSnapshotPath`). `storeDir`
+// only opens the control.
+export function annotationHoldFor({ root, storeDir }) {
+  return annotationHoldCheck({
+    loadAuthority: () => createTrainingControl({ storeDir }).loadAuthority(root),
+    loadRelayRows: () => relaySavedTraining(path.join(root, 'ui-snapshot.json')),
+  });
+}
+
 // The flush's stop test (#478), asked at the top of every pass, after the flush has its place in
 // the shared publish queue and right before it builds its envelope: the finalization deadline
 // first (it never reads the authority), then the hold. `held()` is what the last pass was held for.
@@ -1235,6 +1246,19 @@ export function annotationFlushAtFinalization({ flush, settle, stopped = () => f
     }
     return outcome;
   };
+}
+
+// The training work that closes a finalization, in the one order it runs in (the finalize drain and the review waiver both
+// run this list): the machine rows, then the annotations that follow their rows, then the consumers. The consumers come
+// last on purpose. They have no stop test of their own — a pass takes the training lock and rewrites the authority once
+// per item — so run in front of the flushes they would spend the time those flushes need, while a pass run after them
+// only ever spends what is left. (Everything per-hand consumption already took makes that last pass a rewrite.)
+export function trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow }) {
+  return [
+    ['training', flushTrainingPublish],
+    ['annotations', flushAnnotationPublishFinal],
+    ['training-consume', consumeTrainingNow],
+  ];
 }
 
 export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle = null, resolver = createProductionResolver({ preferred: null }), opts = {} }) {
@@ -4111,10 +4135,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   // A machine flush that failed is swallowed above (logged, its rows stay queued), so the annotation
   // flush must not send an annotation ahead of its own row (#478). The annotations stay queued; the
   // next flush that finds the row published (the next hand's pipeline, the finalize drain) sends them.
-  const annotationHold = annotationHoldCheck({
-    loadAuthority: () => createTrainingControl({ storeDir }).loadAuthority(root),
-    loadRelayRows: () => relaySavedTraining(coachSnapshotPath),
-  });
+  const annotationHold = annotationHoldFor({ root, storeDir });
 
   const flushAnnotationPublish = async () => {
     if (!trainingOn) return null;
@@ -8281,9 +8302,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         ['training-attempt', retryUnresolvedTrainingAttempt],
         ['game-over-view', ensureGameOverViewPublished],
         ['coach-queue', drainQueuedCoachPublications],
-        ['training', flushTrainingPublish],
-        ['annotations', flushAnnotationPublishFinal],
-        ['training-consume', consumeTrainingNow],
+        ...trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow }),
       ]) {
         let outcome = null;
         try {
@@ -8504,9 +8523,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       await retryUnresolvedTrainingAttempt();
       await ensureGameOverViewPublished();
       await drainQueuedCoachPublications();
-      await flushTrainingPublish();
-      await flushAnnotationPublishFinal();
-      await consumeTrainingNow();
+      for (const [, settle] of trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow })) {
+        await settle();
+      }
     } catch (error) {
       if (error.code === 'COACH_RECONCILE_PENDING') {
         writeLoopState({

@@ -744,7 +744,7 @@ function putUserFirstAtomically(gameDir) {
   fs.renameSync(tmp, statePath);
 }
 
-function holdLoop(gameDir, { publisher, logs, gates = [], explain, onLog }) {
+function holdLoop(gameDir, { publisher, logs, gates = [], explain, onLog, storeDir = null }) {
   return createGameLoop({
     gameDir,
     // The lock is kept apart from the game, as in the app (the store holds the lock and the game lives under it): a loop
@@ -756,6 +756,9 @@ function holdLoop(gameDir, { publisher, logs, gates = [], explain, onLog }) {
       waitMs: 40,
       opponentRuntime: 'policy',
       trainingEnabled: true,
+      // The app's loop has a profile store (a third directory, beside the lock and the game); most of these tests run without
+      // one, and a test that is about where the loop looks for its authority passes one.
+      ...(storeDir ? { storeDir } : {}),
       // The loop ends a child (the publisher stand-in among them) that has not answered in sixty seconds. These tests'
       // own timeouts are shorter, so only they end a child that never answers; the loop's limit decides nothing here.
       childTimeoutMs: 600_000,
@@ -1098,7 +1101,22 @@ test('#478 when machine publishes fail all game long, the game still ends, and s
   const gameDir = tmpGame();
   const publisher = writeHoldPublisher(gameDir, { failAlways: true });
   const logs = [];
-  const loop = holdLoop(gameDir, { publisher, logs });
+  // The final flush's first look is the first hold after finalize step 5.4's machine flush failed (the order
+  // assertFinalFlushOrder stands on); the machine publishes the publisher is handed after it are the settlement's.
+  let afterCutoff = false;
+  let afterMachineFailure = false;
+  let machineAtFirstLook = null;
+  const loop = holdLoop(gameDir, {
+    publisher,
+    logs,
+    onLog: (record) => {
+      if (record.event === 'finalize-cutoff') afterCutoff = true;
+      else if (afterCutoff && record.event === 'training-publish-error') afterMachineFailure = true;
+      else if (afterMachineFailure && machineAtFirstLook === null && record.event === 'training-annotation-held') {
+        machineAtFirstLook = publisher.entries().filter((row) => row.kind === 'machine').length;
+      }
+    },
+  });
   t.after(() => loop.requestStop().catch(() => {}));
   await startHoldGame(loop, gameDir, 2);
   const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
@@ -1108,6 +1126,9 @@ test('#478 when machine publishes fail all game long, the game still ends, and s
   const entries = publisher.entries();
   assert.deepEqual(entries.filter((row) => row.kind === 'annotation'), [], 'no annotation went ahead of a row the relay never got');
   assert.equal(entries.filter((row) => row.kind === 'machine').every((row) => row.answer === 'LOCK_TIMEOUT'), true);
+  assert.notEqual(machineAtFirstLook, null, 'the final flush looked, and held the annotations back');
+  assert.deepEqual(entries.filter((row) => row.kind === 'machine').slice(machineAtFirstLook).map((row) => row.answer), ['LOCK_TIMEOUT', 'LOCK_TIMEOUT'],
+    'one settlement after the first look — one ordinary machine flush, its publish and its one retry, both refused — and nothing after the second');
   assert.ok(logs.some((row) => row.event === 'training-annotation-held'));
   assert.equal(fs.existsSync(path.join(gameDir, '.publish-attempt.json')), false, 'no attempt is left recorded');
   const auth = createTrainingControl().loadAuthority(gameDir);
@@ -1120,6 +1141,42 @@ test('#478 when machine publishes fail all game long, the game still ends, and s
   assert.equal(Number(/\((\d+)\)/.exec(held)[1]), queued);
   const looks = logs.filter((row) => row.event === 'training-annotation-held');
   assert.equal(looks.at(-1).rows, queued, 'the last look logged how many rows it found missing, as the authority counts them');
+});
+
+test('#478 a loop that has a profile store holds an annotation for its row as well: the hold asks the game\'s own authority, not the store\'s', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // The app's loop has a profile store, a directory of its own beside the game's (and the lock's): it consumes the game's
+  // items into it. The authority the machine flush owes its rows from is the game's. A hold that asked the store's would find
+  // nothing owed and send the annotation ahead of its row, which the relay refuses (409, ANNOTATION_ORPHAN). Until the
+  // finalization cuts training off every machine publish is refused, so the hand's own flush holds the annotation, and the
+  // final flush delivers it after the row.
+  const storeDir = createOwnedTempDir('holdem-478-store');
+  const publisher = writeHoldPublisher(gameDir, { failUntilCutoff: true });
+  const logs = [];
+  const loop = holdLoop(gameDir, { publisher, logs, storeDir });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 1);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  const entries = publisher.entries();
+  const machine = entries.filter((row) => row.kind === 'machine');
+  const takenAt = machine.findIndex((row) => row.answer === 'ok');
+  assert.ok(takenAt >= 1 && machine.slice(0, takenAt).every((row) => row.answer === 'LOCK_TIMEOUT'),
+    `the relay took the row only after the cutoff: ${JSON.stringify(machine)}`);
+  assertAnnotationsFollowTheirRows(entries);
+  assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1, 'the annotation reached the relay');
+  const names = logs.map((row) => row.event);
+  const heldAt = names.indexOf('training-annotation-held');
+  assert.ok(heldAt >= 0 && heldAt < names.indexOf('finalize-cutoff'), 'the hand\'s own flush held the annotation back, before the cutoff');
+  assert.equal(logs[heldAt].rows, 1);
+  assertEverythingPublished(gameDir);
+  const items = Object.values(createTrainingControl().loadAuthority(gameDir).items);
+  assert.ok(items.every((item) => item.consumers.profiled === true || item.consumers.banked === true || item.consumers.lastError !== undefined),
+    'the loop ran with its store: it tried to consume every item of the game into it');
+  const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
+  assert.equal(notices.some((text) => /annotation publish held/.test(text)), false, 'nothing was left held at the end of the game');
 });
 
 test('#478 a machine attempt the finalization\'s own machine flush leaves recorded is settled before its annotation is given up on', { timeout: 120_000 }, async (t) => {

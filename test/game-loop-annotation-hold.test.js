@@ -11,9 +11,11 @@ import {
   annotationFlushAtFinalization,
   annotationFlushGuard,
   annotationHoldCheck,
+  annotationHoldFor,
   annotationRowsOwed,
   relaySavedRowProves,
   relaySavedTraining,
+  trainingFinalSteps,
 } from '../tools/game-loop.js';
 import { createTrainingControl } from '../tools/training-control.js';
 import * as pipeline from '../tools/training-pipeline.js';
@@ -158,9 +160,11 @@ test('#478 a saved state that cannot be read is an error, not an empty list', (t
 
 // An item the authority owes, and the row the relay keeps for it: the summary the machine flush sends, as the
 // relay's own projection stores it. Their digests are the one the annotation will carry.
-const owedItem = (n, over = {}, decision = 'preflop') => {
+const owedItem = (n, over = {}, decision = 'preflop', parts = {}) => {
   const summary = projectTrainingSummary({
-    evaluationId: evaluationIdOf({ gameEpoch: EPOCH, decisionId: `d-1-${decision}-${n}`, providerId: 'local-preflop-baseline', providerVersion: '1.0.0' }),
+    evaluationId: evaluationIdOf({
+      gameEpoch: EPOCH, decisionId: `d-1-${decision}-${n}`, providerId: 'local-preflop-baseline', providerVersion: '1.0.0', ...parts,
+    }),
     handNo: n,
     status: 'supported',
   });
@@ -194,6 +198,26 @@ test('#478 the proof reads a row by its id: the other decision of the same hand 
   assert.equal(relaySavedRowProves([savedRow(A), savedRow(flop)], A), true, 'the other decision\'s row does not make the id ambiguous');
   assert.equal(relaySavedRowProves([savedRow(A), savedRow(flop)], flop), true);
   assert.equal(relaySavedRowProves([savedRow(flop)], A), false, 'a row of the same hand is not the item\'s row');
+});
+
+test('#478 the proof reads a row by the whole id: a row that differs only in the game, the provider or its version is another item\'s row', () => {
+  // The id is `<game>:<decision>:<provider>@<version>` and the relay keeps one row per id: the rows of one decision under two
+  // versions of its provider (the provider moved on in the middle of a game) are two rows, each the proof of its own item.
+  const sameDecision = (parts) => owedItem(A.handNo, {}, 'preflop', parts);
+  const variants = {
+    'the provider\'s version': sameDecision({ providerVersion: '1.0.1' }),
+    'a version that the other id starts with': sameDecision({ providerVersion: '1.0.10' }),
+    'the provider': sameDecision({ providerId: 'local-postflop-baseline' }),
+    'the game': sameDecision({ gameEpoch: gameEpochOf('another-token') }),
+  };
+  for (const [differsIn, variant] of Object.entries(variants)) {
+    assert.notEqual(variant.evaluationId, A.evaluationId, differsIn);
+    assert.equal(variant.handNo, A.handNo, differsIn);
+    assert.equal(relaySavedRowProves([savedRow(A), savedRow(variant)], A), true, `a row that differs in ${differsIn} does not make the id ambiguous`);
+    assert.equal(relaySavedRowProves([savedRow(A), savedRow(variant)], variant), true, `and proves its own item: ${differsIn}`);
+    assert.equal(relaySavedRowProves([savedRow(variant)], A), false, `it is not the item's row: ${differsIn}`);
+    assert.equal(relaySavedRowProves([savedRow(A)], variant), false, `nor is the item's row the variant's: ${differsIn}`);
+  }
 });
 
 test('#478 a row listed twice is no proof: a reloading relay drops both', () => {
@@ -268,6 +292,16 @@ test('#478 a row the saved state lists without proving it holds the flush: the r
   assert.deepEqual(check({ saved: [savedRow(A), savedRow(A)] })(), hold, 'listed twice');
   assert.deepEqual(check({ saved: [savedRow(A), savedRow(A, { payloadSha256: 'f'.repeat(64) })] })(), hold, 'listed twice under two digests');
   assert.deepEqual(check({ saved: [savedRow(A, { handNo: 99 })] })(), hold, 'listed with fields that do not project to its digest');
+});
+
+test('#478 the check judges a row against the digest the authority holds for the item: the one its annotation will carry', () => {
+  // The envelope carries the item's own digest and the relay refuses an annotation whose digest is not its row's. A saved row
+  // that is intact (its summary projects to the digest it stores) but is not the item's digest is no row for that annotation,
+  // although the item's own summary still matches it — so what is judged is the item, not the summary inside it.
+  const moved = { ...A, payloadSha256: 'f'.repeat(64) };
+  assert.equal(moved.summary.payloadSha256, savedRow(A).payloadSha256, 'the summary the item holds is the saved row\'s');
+  assert.deepEqual(check({ auth: owedAuthority(moved), saved: [savedRow(A)] })(), { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1 });
+  assert.equal(check({ auth: owedAuthority(A), saved: [savedRow(A)] })(), null, 'the same saved row proves the item whose digest it is');
 });
 
 test('#478 the relay\'s state is read only when a row is owed', () => {
@@ -385,6 +419,53 @@ test('#478 a flush queued behind a machine flush in flight asks the hold only af
   assert.deepEqual(events.slice(0, 4), ['machine-start', 'machine-end', 'go', 'annotation:2'],
     'the row was published first, then the hold said go, then both annotations went in one envelope');
   assert.equal(events.includes('hold'), false);
+});
+
+// The loop builds its hold with `annotationHoldFor`: these are the rules of that wiring, on real directories — the game's
+// own authority (the store and the lock directory beside it hold none), and the whole training list of the relay's saved
+// file in the game directory, wherever in the list a row stands.
+test('#478 the hold as the loop wires it reads the game\'s own authority and every row of the relay\'s saved list', async (t) => {
+  const dir = createOwnedTempDir('holdem-478-wired-');
+  writeSecurityFixtures(dir, { gameOver: true });
+  const tc = createTrainingControl();
+  const evaluations = [0, 1, 2].map((n) => q3Evaluation(EPOCH, `d-1-preflop-${n}`));
+  await tc.acceptEvaluations(dir, { gameEpoch: EPOCH, owner: OWNER, handNo: 1, evaluations });
+  for (const evaluation of evaluations) {
+    assert.equal((await tc.sealAnnotation(dir, evaluation.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
+  }
+  const rowOf = (evaluation) => tc.loadAuthority(dir).items[evaluation.evaluationId].summary;
+  const [first, middle, last] = evaluations.map(rowOf);
+  const store = createOwnedTempDir('holdem-478-store');
+  const hold = (training, storeDir = store) => {
+    if (training === undefined) fs.rmSync(path.join(dir, 'ui-snapshot.json'), { force: true });
+    else fs.writeFileSync(path.join(dir, 'ui-snapshot.json'), typeof training === 'string' ? training : JSON.stringify({ training }));
+    return annotationHoldFor({ root: dir, storeDir })();
+  };
+  const missing = (rows) => ({ reason: 'MACHINE_ROW_UNPUBLISHED', rows });
+
+  assert.equal(hold([first, middle, last]), null, 'the relay keeps every row');
+  assert.deepEqual(hold([middle, last]), missing(1), 'the first is the row it lacks');
+  assert.deepEqual(hold([first, last]), missing(1), 'the middle one');
+  assert.deepEqual(hold([first, middle]), missing(1), 'the last one');
+  assert.deepEqual(hold([first]), missing(2));
+  assert.deepEqual(hold([last]), missing(2));
+  assert.deepEqual(hold([]), missing(3));
+  assert.deepEqual(hold(undefined), missing(3), 'a relay that has saved nothing yet keeps none');
+  assert.deepEqual(hold('{"training": ['), { reason: 'RELAY_STATE_UNREADABLE', rows: 0 }, 'a saved file that cannot be read holds the flush');
+  assert.equal(hold([first, middle, last], null), null, 'a loop without a store reads the same game');
+  assert.deepEqual(hold([middle, last], null), missing(1), 'and holds for the same row');
+});
+
+// The closing steps of a finalization (the finalize drain and the review waiver run the same list): the machine rows, then the
+// annotations that follow their rows, then the consumers — which have no stop test, so they come last and spend only what is left.
+test('#478 the training work that closes a finalization runs the machine rows first, then the annotations, then the consumers', () => {
+  const machine = async () => {};
+  const annotations = async () => {};
+  const consume = async () => {};
+  const steps = trainingFinalSteps({ flushTrainingPublish: machine, flushAnnotationPublishFinal: annotations, consumeTrainingNow: consume });
+  assert.deepEqual(steps.map(([name]) => name), ['training', 'annotations', 'training-consume'], 'the order, by the names the waiver reports');
+  assert.deepEqual(steps.map(([, run]) => run), [machine, annotations, consume], 'each name runs its own step (the waiver names its failures by them)');
+  assert.equal(steps.length, 3, 'and there is nothing else in the list');
 });
 
 // The flush's stop test: the finalization deadline first (it never reads the authority), then the hold.
