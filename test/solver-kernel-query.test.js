@@ -12,7 +12,7 @@ import { bindStorage, expandTemplates, layStorage, lazyTree, prepareKernelSpot }
 import { createLocalSolver, createSplitSolver, planSplit, queryArenaVectors, queryTableBytes, resolveAddress, sameThreadTransport, valuesQuery } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
-import { createSolution } from '../training/solver/solution.js';
+import { SOLUTION_LIMITS, createSolution } from '../training/solver/solution.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
 import { createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { referenceFor, spec, treeFor } from './helpers/solver-kernel-fixtures.mjs';
@@ -836,6 +836,32 @@ test('a worker refuses a values message whose reach the public query refuses: a 
   }
 });
 
+test('a shard worker refuses slots that are not distinct exits, and addresses that are no list, by name, and answers on', () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot, { threads: 2 });
+  const entries = plan.entries[0];
+  const answers = [];
+  const handle = createWorkerHandler('shard', (message) => answers.push(message));
+  let seq = 0;
+  const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+  assert.equal(say({ type: 'init', spot: kernelSpot, utility, entries }).type, 'ready');
+  const reach = new Float64Array(plan.slots * kernelSpot.hands[1].c1.length).fill(0.5);
+  const evaluate = (slots) => say({ type: 'eval', previous: 0, pl: 0, mode: 2, reach, slots });
+  const whole = Float64Array.from(evaluate(null).buffer);
+  for (const [name, slots] of [['a number', 0], ['text', '0'], ['a typed array', new Int32Array(1)], ['past the last', [plan.slots]], ['below the first', [-1]], ['a fraction', [0.5]],
+    ['a slot as text', ['0']], ['one twice', [0, 0]], ['a list with a hole', new Array(1)]]) {
+    const answer = evaluate(slots);
+    assert.deepEqual([answer.type, answer.code, answer.message], ['error', 'SOLVER_SPEC_INVALID', 'slots'], name);
+  }
+  for (const [name, addresses] of [['nothing', undefined], ['one address, no list', { entry: 0, exit: -1, next: -1, node: 0 }], ['text', '0']]) {
+    const answer = say({ type: 'strategy', addresses });
+    assert.deepEqual([answer.type, answer.code, answer.message], ['error', 'SOLVER_SPEC_INVALID', 'addresses'], name);
+  }
+  assert.ok(exact(evaluate(null).buffer, whole), 'it evaluates as before');
+  assert.equal(say({ type: 'strategy', addresses: [] }).type, 'strategies');
+});
+
 test('a reach for a hand holding a card dealt since the root is refused, whichever of its cards and whichever card dealt: by the public query, before a worker is asked, and by the part', async () => {
   // The flop: a decision below an exit of an entry has two cards dealt since the root (the turn's and the river's).
   const kernelSpot = prepareKernelSpot(FLOP);
@@ -1161,6 +1187,40 @@ test('the lazy tree makes a node only when it is reached: its structure and addr
   assert.ok(expected < 200, 'a line, not the tree');
 });
 
+test('an answer over a lazy tree makes the nodes of its path and the children of each, no more: what solution.js would walk the tree for, the structure tells', () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const lazy = lazyTree(kernelSpot);
+  const base = createSolver({ tree: { root: { type: 'showdown', amount: 0 }, decisions: [] }, board: kernelSpot.board, hands: kernelSpot.hands });
+  // The players bet, and fold to a bet, almost always. A call that goes on to the turn is then too seldom taken for its value
+  // to be told on its own: solution.js asks whether the opponent still decides below it, a card deal and the streets after.
+  const solver = {
+    size: base.size,
+    compatibleExact: base.compatibleExact,
+    averageStrategy(node) {
+      const n = base.size[node.player];
+      const often = node.toCall > 0 ? 0 : node.actions.length - 1;
+      return Float64Array.from({ length: node.actions.length * n }, (_, k) => (Math.floor(k / n) === often ? 1 - 1e-6 * (node.actions.length - 1) : 1e-6));
+    },
+    valuesAt: (child, p) => new Float64Array(base.size[p]),
+  };
+  const solution = createSolution({ spec: FLOP, tree: { root: lazy.root }, solver, hands: kernelSpot.hands, structure: lazy.structure });
+  assert.equal(lazy.nodes, 1, 'the root alone, once the solution is made');
+  const read = new Set();
+  let seldom = 0;
+  const card = cardStr(kernelSpot.templateSet.deck[0]);
+  for (const path of [[], [1], [0], [0, 1], [1, 1, card], [1, 1, card, 0]]) {
+    solution.node(path, { detail: null });
+    const made = lazy.nodes;
+    let node = lazy.root;
+    read.add(node);
+    for (const step of path) { node = node.children[node.type === 'chance' ? node.cards.findIndex((c) => cardStr(c) === step) : step]; read.add(node); }
+    assert.equal(node.type, 'decision');
+    if (node.toCall > 0 && node.children[1].type === 'chance') seldom += 1;
+    assert.equal(made, [...read].reduce((sum, { children }) => sum + children.length, 1), `${JSON.stringify(path)}: the path's nodes and their children`);
+  }
+  assert.ok(seldom >= 2, 'calls that go on to the turn were asked about');
+});
+
 test('the lazy tree is expandTemplates\' tree node for node, and its structure is the tree\'s', () => {
   for (const description of [FLOP, TURN]) {
     const kernelSpot = prepareKernelSpot(description);
@@ -1419,6 +1479,7 @@ test('the view: an answer is of one iteration, keeps the values of one decision 
 
   // A path's strategies and the node's own are kept; one more fails the answer even when the computation catches the
   // error, and nothing of that pass is fetched.
+  assert.equal(VIEW_LIMITS.strategies, SOLUTION_LIMITS.maxPath + 1, 'the longest path solution.js follows, and the node at its end');
   assert.ok(pairs.length > VIEW_LIMITS.strategies);
   {
     const { view, answer } = fresh();
@@ -1583,6 +1644,23 @@ test('a values query copies its reach where it is checked, and nowhere else: thi
           assert.equal(await copies(opp, () => answer(() => twin.children.map((child) => view.valuesAt(child, pl, opp)))), 3, `the view, ${layer}`);
         }
       }
+    } finally { await solver.close(); }
+  }
+  // A reach that is a view inside a larger buffer: a worker is sent the reach alone, not the buffer it lies in (a
+  // structured clone of a view takes the whole of its buffer).
+  for (const threads of [1, 2]) {
+    const fakes = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300 });
+    try {
+      await solver.iterate();
+      const { address, pl, opp } = asks[1];
+      const large = new Float64Array(3 + opp.length + (1 << 12));
+      large.set(opp, 3);
+      const want = await solver.valuesBelow(address, pl, opp);
+      const got = await solver.valuesBelow(address, pl, large.subarray(3, 3 + opp.length));
+      got.forEach((vector, a) => assert.ok(exact(vector, want[a]), `threads ${threads}: child ${a}`));
+      const sent = fakes.created.flatMap(({ received }) => received.filter(({ type }) => type === 'values'));
+      assert.deepEqual(sent.map((message) => message.opp.buffer.byteLength), [opp.byteLength, opp.byteLength], `threads ${threads}: what a worker was sent`);
     } finally { await solver.close(); }
   }
   // What is checked is what runs: a reach changed once the query was asked, while it waits on the shards' evaluation (the
