@@ -772,11 +772,12 @@ test('a flop solve that was stopped is shown as the answer says it stands, befor
   assert.match(page.line(), /멈추는 중/);
   const since = sinceNow(page);
   held.go();
-  await node.reached;
-  await turnOver();
+  // (Said before the node is waited for: a page that waits for its next look would keep this test waiting with it.)
+  for (let k = 0; k < 5; k += 1) await turnOver();
   assert.match(page.line(), /중지함 · 반복 41 · 균형까지 팟의 0\.41%/);
   assert.equal(svc.sent('/api/lab/solve', 'GET').length, looks);
   assert.deepEqual(since.line().filter((text) => /반복 40/.test(text)), []);
+  await node.reached;
   node.go();
   await page.settled();
   assert.match(page.view(), /팟 41001BB/);
