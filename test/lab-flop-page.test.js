@@ -192,7 +192,7 @@ async function open(t, { svc = service(), search = '' } = {}) {
     breakPaint: () => {
       const lookup = doc.getElementById;
       doc.getElementById = (id) => { if (id === 'solve-line') throw new Error('a paint that fails'); return lookup.call(doc, id); };
-      return () => { doc.getElementById = lookup; assert.ok(paintErrors.length > 0, 'a paint did fail'); paintErrors.length = 0; controller.repaint(); };
+      return ({ paint = true } = {}) => { doc.getElementById = lookup; assert.ok(paintErrors.length > 0, 'a paint did fail'); paintErrors.length = 0; if (paint) controller.repaint(); };
     } };
   return page;
 }
@@ -1044,6 +1044,58 @@ test('a paint that fails leaves nothing of a flop on the screen, whatever the pa
     mend();
     await page.settled();
     if (line) assert.match(page.line(), line);
+  });
+});
+
+test('a paint that failed is made good by the next look at the solve, though that brings nothing new', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  const mend = page.breakPaint();
+  page.controller.repaint();
+  assert.doesNotMatch(`${page.view()}${page.line()}`, NODE);
+  mend({ paint: false });
+  assert.doesNotMatch(page.line(), MEASURED);
+  await page.poll();
+  assert.match(page.line(), /중지함 · 반복 40/);
+  assert.match(page.view(), NODE);
+  // (And the look after that one, which finds it as it is drawn, draws nothing.)
+  const painted = page.views.length;
+  await page.poll();
+  assert.equal(page.views.length, painted);
+});
+
+test('a flop solve the page gave up asking about: what was known of it goes, and nothing but the way to look again is left', async (t) => {
+  const refused = async (page, times) => { for (let k = 0; k < times; k += 1) { page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'CONNECTION' }; await page.poll(); } };
+  const nothing = (page, what) => {
+    assert.doesNotMatch(page.view(), NODE, what);
+    assert.doesNotMatch(`${page.line()}${page.$('solve-note').textContent}`, MEASURED, what);
+    assert.equal(page.estimate(), '', what);
+    assert.deepEqual([page.controller.state.node, page.controller.state.flop.estimate, page.$('solve-recheck').hidden, page.live().length], [null, null, false, 0], what);
+    assert.match(page.view(), /진행 상태 다시 보기/, what);
+  };
+  const ways = {
+    'one that stands': [stoppedFlop, (page) => refused(page, 5), '연결'],
+    'one that runs': [runningFlop, (page) => refused(page, 5), '연결'],
+    // (Its node is said to be of an earlier iteration time after time.)
+    'one that is always further than its node': [stoppedFlop, async (page) => { page.svc.refusals = new Proxy({ '/api/lab/node': { ok: false, code: 'LAB_STALE' } }, { deleteProperty: () => true }); page.after('체크'); await page.settled(); }, null],
+  };
+  for (const [what, [from, giveUp, notice]] of Object.entries(ways)) for (const then of ['it is there', 'another took its place']) await t.test(`${what}, ${then}`, async (tt) => {
+    const page = await open(tt);
+    await from(page);
+    await giveUp(page);
+    assert.equal(page.controller.state.stalled, true);
+    nothing(page, 'given up');
+    if (notice) assert.match(page.status(), new RegExp(notice), 'why is said');
+    if (then === 'another took its place') page.svc.solve = null; // (what the service says of the one the page asks about)
+    // The minute is renewed by every check of the gate: that shows nothing of it again, and asks nothing.
+    const asked = page.svc.requests.length;
+    for (let k = 0; k < 3; k += 1) { page.checkGate(); await page.settled(); page.controller.repaint(); nothing(page, `check ${k + 1}`); }
+    assert.deepEqual(page.svc.requests.slice(asked).map(({ route }) => route).filter((route) => route !== '/api/lab/gate'), []);
+    page.svc.refusals = {};
+    page.$('solve-recheck').click();
+    await page.settled();
+    assert.equal(page.$('solve-recheck').hidden, true);
+    if (then === 'it is there') { assert.match(page.line(), /반복 40/); if (from === stoppedFlop) assert.match(page.view(), NODE); assert.equal(page.live().length, 1); } else { assert.doesNotMatch(page.view(), NODE); assert.deepEqual([page.controller.state.solve, page.controller.state.error], [null, 'FLOP_GONE']); }
   });
 });
 

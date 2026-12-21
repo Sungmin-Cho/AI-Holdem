@@ -5,7 +5,7 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
+  LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STALLED_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
   LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
@@ -145,11 +145,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // off) is held until that paint is over, and takes effect at the first of the next request, the next answer looked
   // at, or the microtask after — before the browser can show anything, and before anything is sent.
   let painting = 0;
+  let unpainted = false; // whether the last paint failed
   let heldRefusal = null;
   const emit = () => {
     if (disposed) return;
     painting += 1;
-    try { onState(state); } catch (error) { onPaintError(error); } finally { painting -= 1; }
+    try { onState(state); unpainted = false; } catch (error) { unpainted = true; onPaintError(error); } finally { painting -= 1; }
   };
   function takeHeldRefusal() {
     if (painting || heldRefusal === null) return;
@@ -239,9 +240,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const unwatch = () => { watching += 1; if (poller) { clearTimer(poller); poller = null; } };
   // The page stops asking about the solve by itself (progress could not be read, or its reads keep being answered
   // "the solve moved on"): no poll, no automatic read, until the user says "look again" or the solve is replaced.
+  // (Of a flop solve nothing it was told stays: it asks no more, so nothing would tell it that this is not so any more. Why
+  // it stopped stays said, and the way to look again.)
   function stall() {
     unwatch();
-    state.stalled = true;
+    const { readError, progressError } = state;
+    if (isFlop()) unseeFlop();
+    Object.assign(state, { stalled: true, readError, progressError });
   }
   // A measurement run is open (or the drill's state cannot be read): everything comes off the screen.
   function lockScreen(code) {
@@ -661,7 +666,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return false;
     }
     // Standing still as it stood, with all there is to show of it on screen.
-    if (flop && current && answer.solve.state === 'done' && JSON.stringify(answer.solve) === JSON.stringify(state.solve) && state.node
+    // (A paint that failed since left less there than that.)
+    if (flop && !unpainted && current && answer.solve.state === 'done' && JSON.stringify(answer.solve) === JSON.stringify(state.solve) && state.node
       && !noticed && (state.flop.estimate || state.flop.error)) return NOTHING_NEW;
     return stands(answer.solve, { current, thenShow });
   }
@@ -2623,7 +2629,8 @@ export function mountLab({ doc = document, location = window.location, history =
     const measured = !flop || solve?.state === 'running' || solve?.state === 'done';
     const stopping = Boolean(solve) && state.stopping === solve.solveId;
     $('solve-line').textContent = !solve ? '' : flop && state.locked && state.error !== 'STUDY_BUSY' && !stopping ? LAB_FLOP_LOCKED_KO
-      : flop && state.mode !== 'spot' && !stopping ? LAB_FLOP_ELSEWHERE_KO : flop && state.starting && !stopping ? solveLine({ state: 'starting' }) : solveLine(solve, { stopping });
+      : flop && state.mode !== 'spot' && !stopping ? LAB_FLOP_ELSEWHERE_KO : flop && state.starting && !stopping ? solveLine({ state: 'starting' })
+        : flop && state.stalled && !stopping ? LAB_FLOP_STALLED_KO : solveLine(solve, { stopping });
     $('solve-note').textContent = solve && measured ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = !(solve?.state === 'running' || solve?.state === 'starting' || solve?.runs);
     $('solve-stop').disabled = !asking || stopping;
