@@ -6,6 +6,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { createLabService, icmReservedBytes } from '../tools/lab-service.js';
 import { fgsRequest, fieldRequest } from '../tools/lab-icm-input.js';
@@ -198,6 +199,18 @@ const post = async (handle, route, body) => {
   const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(body) });
   return [response.status, await response.json()];
 };
+
+// A body past the cap is refused from its declared length, before it is read: the request declares the size and sends none,
+// as the drill server's own 413 test does (a client that writes the whole body races the server closing the socket, and fails on Windows).
+const declaredPost = (handle, route, length) => new Promise((resolve, reject) => {
+  const request = http.request({ hostname: '127.0.0.1', port: handle.port, method: 'POST', path: `/api/lab/${route}`, headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', 'content-length': String(length), connection: 'close' } }, (incoming) => {
+    const chunks = [];
+    incoming.on('data', (chunk) => chunks.push(chunk));
+    incoming.on('end', () => resolve([incoming.statusCode, JSON.parse(Buffer.concat(chunks).toString('utf8'))]));
+  });
+  request.on('error', reject);
+  request.end();
+});
 
 test('over HTTP: the routes answer with the real child, refuse shapes, and map the codes', async (t) => {
   const store = createOwnedTempDir('lab-icm-service-http');
@@ -392,7 +405,7 @@ test('over HTTP the body of a longest prize list passes, a body past the cap is 
   assert.equal((await post(handle, 'fgs', { ...FGS, stacks: [] }))[1].code, 'USAGE');
   assert.equal((await post(handle, 'fgs', { ...FGS, stacks: Array.from({ length: 10 }, () => 1000) }))[1].code, 'USAGE');
   const calls = slot.calls.length;
-  const [big, refused] = await post(handle, 'field-icm', { ...FIELD, prizes: Array.from({ length: 10000 }, (_, i) => 1e15 + i + 0.5) });
+  const [big, refused] = await declaredPost(handle, 'field-icm', 200 * 1024);
   assert.deepEqual([big, refused.code], [413, 'PAYLOAD_TOO_LARGE']);
   assert.equal(slot.calls.length, calls, 'the slot was not asked');
   // sizes and kinds the shape check refuses before anything is read (USAGE), a meaning it leaves to the service
