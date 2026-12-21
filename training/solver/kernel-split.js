@@ -127,21 +127,16 @@ export function strategyQuery(spot, plan, addresses) {
   return listOf(addresses, addresses.length).map((address) => resolveAddress(spot, plan, address));
 }
 
-// The reaches valuesQuery has copied. One is held only by the solver's code that asked (the coordinator, the order),
-// never by a caller of the solver, so when it is checked again (the order checks what it is given) it is checked where it
-// is: one copy for a query in a thread, however many layers check it.
-const checkedReaches = new WeakSet();
-
 /**
  * A values query, checked before anything runs: the decision at `address` is player `pl`'s, and `opp` is the
  * opponent's reach there (a Float64Array of its hands, each in [0, 1], 0 for a hand holding a card dealt since the
- * root). Returns { at (resolveAddress), opp (a copy, or `opp` itself if it is a copy this made and checks again) }.
+ * root). Returns { at (resolveAddress), opp (a copy: what is checked is what runs, whatever the caller does with `opp`) }.
  */
 export function valuesQuery(spot, plan, address, pl, opp) {
   const at = resolveAddress(spot, plan, address);
   if ((pl !== 0 && pl !== 1) || at.player !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
   if (plainTyped(opp, 'Float64Array')?.length !== spot.hands[1 - pl].c1.length) throw coded('SOLVER_SPEC_INVALID', 'reach');
-  const copy = checkedReaches.has(opp) ? opp : Float64Array.from(opp);
+  const copy = Float64Array.from(opp);
   for (let j = 0; j < copy.length; j += 1) if (!(copy[j] >= 0 && copy[j] <= 1)) throw coded('SOLVER_SPEC_INVALID', 'reach');
   // As cfr.js valuesAt takes it: no reach for a hand holding a card dealt since the root (the kernel's showdowns count on
   // it, and cfr.js's do not).
@@ -149,7 +144,6 @@ export function valuesQuery(spot, plan, address, pl, opp) {
   for (let j = 0; j < copy.length; j += 1) {
     if (copy[j] !== 0 && (at.cards.includes(c1[j]) || at.cards.includes(c2[j]))) throw coded('SOLVER_SPEC_INVALID', 'reach for a hand holding a dealt card');
   }
-  checkedReaches.add(copy);
   return { at, opp: copy };
 }
 

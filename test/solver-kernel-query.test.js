@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { HAND_CLASSES, cardStr } from '../shared/poker-eval.js';
 import { LANES, createPart, laneChoice } from '../training/solver/kernel.js';
 import { bindStorage, expandTemplates, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { createLocalSolver, createSplitSolver, planSplit, queryArenaVectors, queryTableBytes, resolveAddress, sameThreadTransport } from '../training/solver/kernel-split.js';
+import { createLocalSolver, createSplitSolver, planSplit, queryArenaVectors, queryTableBytes, resolveAddress, sameThreadTransport, valuesQuery } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
 import { createSolution } from '../training/solver/solution.js';
@@ -1503,21 +1503,21 @@ test('the view hands out what the answer holds: a decision read again makes noth
     assert.equal(once.code, 'SOLVER_INTERNAL');
     assert.deepEqual(await refusedAfter(200, held), once, `${held ? 'after' : 'before'} the values were fetched: the same refusal, the same bytes`);
   }
-  // A decision that is not the tree's (here with many actions) ends the answer before a placeholder is made for it,
+  // A decision object that is not the tree's (here with many actions) ends the answer before a placeholder is made for it,
   // whatever the computation does with the error; the kernel is asked nothing.
-  const forged = { type: 'decision', player: p, actions: Array.from({ length: 1 << 16 }, () => root.actions[0]) };
+  const stranger = { type: 'decision', player: p, actions: Array.from({ length: 1 << 16 }, () => root.actions[0]) };
   const asked = kernel.asked;
   for (const swallow of [false, true]) {
     let code;
     const bytes = await typedMadeAsync(async () => {
-      code = await codeOf(() => answer(() => { try { return view.averageStrategy(forged); } catch (error) { if (!swallow) throw error; return null; } }));
+      code = await codeOf(() => answer(() => { try { return view.averageStrategy(stranger); } catch (error) { if (!swallow) throw error; return null; } }));
     });
     assert.deepEqual({ code, bytes }, { code: 'SOLVER_INTERNAL', bytes: 0 }, `a decision not of the tree${swallow ? ', the error swallowed' : ''}`);
   }
   assert.equal(kernel.asked, asked);
 });
 
-test('a values query copies its reach once in the thread that checks it, however many layers check it again: this thread, a whole worker, shard workers and the view', async () => {
+test('a values query copies its reach where it is checked, and nowhere else: this thread, a whole worker, shard workers and the view', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const lazy = lazyTree(kernelSpot);
   const reference = referenceFor(kernelSpot, TURN);
@@ -1539,9 +1539,10 @@ test('a values query copies its reach once in the thread that checks it, however
     try { await run(); } finally { if (own) Object.defineProperty(Float64Array, 'from', own); else delete Float64Array.from; }
     return count;
   };
-  // A whole worker checks what it was sent again, in its own thread: the copy it makes there is its own (here, the
-  // fake worker runs in this thread, so it is counted with the coordinator's).
-  for (const [threads, expected] of [[0, 1], [1, 2], [2, 1]]) {
+  // Each check copies what it checks, so what it checked is what runs whatever its caller does next: the public query's,
+  // and the order's (in this thread at 0 threads and with shards; in its own thread for a whole worker, which runs in
+  // this thread in the test, so it is counted here). A shard's part checks the message it was sent, in place.
+  for (const [threads, expected] of [[0, 2], [1, 2], [2, 2]]) {
     const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakeWorkers().createWorker, terminateMs: 300 });
     try {
       await solver.iterate();
@@ -1554,9 +1555,37 @@ test('a values query copies its reach once in the thread that checks it, however
       if (threads === 2) {
         const { view, answer } = createKernelView({ lazy, kernel: solver, spot: kernelSpot });
         for (const { layer, twin, pl, opp } of asks) {
-          assert.equal(await copies(opp, () => answer(() => twin.children.map((child) => view.valuesAt(child, pl, opp)))), 2, `the view, ${layer}`);
+          assert.equal(await copies(opp, () => answer(() => twin.children.map((child) => view.valuesAt(child, pl, opp)))), 3, `the view, ${layer}`);
         }
       }
     } finally { await solver.close(); }
+  }
+  // What is checked is what runs: a reach changed once the query was asked, while it waits on the shards' evaluation (the
+  // values are finished after it, from the reach), is answered as it was when asked — the caller's own vector, and the
+  // copy a check gave (valuesQuery returns it).
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot, { threads: 0 });
+  const { address, pl, opp } = asks[0];
+  const plain = createSplitSolver({ spot: kernelSpot, plan, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }), transport: sameThreadTransport({ spot: kernelSpot, plan, utility }), utility });
+  plain.iterate();
+  const want = plain.valuesBelow(address, pl, opp);
+  for (const kind of ['the caller\'s', 'a checked copy']) {
+    const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+    let hold = Promise.resolve();
+    let evaluations = 0;
+    const transport = { ...inner, sync: false, async eval(order) { evaluations += 1; await hold; return inner.eval(order); } };
+    const split = createSplitSolver({ spot: kernelSpot, plan, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }), transport, utility });
+    await split.iterate();
+    let resume;
+    hold = new Promise((resolve) => { resume = resolve; });
+    evaluations = 0;
+    const reach = kind === 'a checked copy' ? valuesQuery(kernelSpot, plan, address, pl, opp).opp : Float64Array.from(opp);
+    const query = split.valuesBelow(address, pl, reach);
+    for (let k = 0; k < 20 && evaluations === 0; k += 1) await null;
+    assert.equal(evaluations, 1, `${kind}: the evaluation is waiting`);
+    reach.fill(1);
+    resume();
+    const got = await query;
+    got.forEach((vector, a) => assert.ok(exact(vector, want[a]), `${kind}: child ${a}`));
   }
 });
