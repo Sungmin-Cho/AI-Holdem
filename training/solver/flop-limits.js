@@ -53,7 +53,9 @@ export function flopShape({ pot, stack, tree, depth }) {
 
 /**
  * What the solver child of a flop solve holds besides its solver and its queries: node itself, the watching thread, the
- * tree as far as it was read (tools/lab-solver-job.js FLOP_LAZY_NODES), the tables of the hands and the answers it keeps.
+ * tree as far as it was read (tools/lab-solver-job.js FLOP_LAZY_NODES: 107 MiB at that many nodes), the tables of the hands
+ * and the answers it keeps. Measured (#445, Node 22 and 26, one to five threads, 5BB to 100BB): at its largest, with six
+ * questions answered and so little of the tree read, a child took 229 to 294 MiB less than flopBytes says.
  */
 export const FLOP_CHILD_BYTES = 256 * 1024 ** 2;
 
@@ -96,9 +98,11 @@ export function admitFlop(kernelSpot, { threads, limit }) {
 }
 
 // An iteration's time on this project's reference machine (an Apple M-series with five performance cores; #445): the
-// nanoseconds a cell takes on one thread, and how many times faster more threads are.
-const NS_PER_CELL = 20;
-const SPEEDUP = Object.freeze([1, 1.9, 2.7, 3.5, 4.2]);
+// nanoseconds a cell takes on one thread, and how many times faster more threads are. Between what Node 26 and Node 22 took
+// for the light tree at 40BB and 100BB and the standard one at 20BB, the measurement every twentieth iteration included: on one
+// thread 10.3 to 17.1 ns a cell, on five 2.2 to 3.2. (A tree of ten million cells takes twice as long a cell.)
+const NS_PER_CELL = 12.5;
+const SPEEDUP = Object.freeze([1, 2, 2.9, 3.6, 4.4]);
 /** About how long one iteration over `cells` cells lasts on `threads` threads, in ms: an order of magnitude, not a promise. */
 export function perIterationMs(cells, threads) {
   const at = Math.min(threads, SPEEDUP.length) - 1;

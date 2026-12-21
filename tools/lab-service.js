@@ -83,8 +83,10 @@ export const LAB_LIMITS = Object.freeze({
   // While a solve runs, whether a game has begun or ended is looked at this often.
   gameEveryMs: 2000,
   // The flop's own, for the names above (a turn or river solve has those): an iteration lasts seconds. A question waits
-  // for the iteration and the measurement under way and for every question before it. The two bounds are twice what that
-  // takes the largest spot (flop-limits.js) on one thread, as while a game is played, measured (#445).
+  // for the iteration and the measurement under way and for every question before it. On one thread, as while a game is played,
+  // a cell takes 14 ns of an iteration, 13 of a measurement and 12 of a question about the root (#445, Node 22): the largest
+  // spot there can be (flop-limits.js FLOP_MAX_ACTIONS, every hand in both ranges: 4.2e9 cells) 60 s, 55 s and 50 s. So eight
+  // questions, all there may be, are answered within 600 s, and one that goes quiet for 300 s is not at work.
   flop: Object.freeze({ deadlineMs: 30 * 60_000, defaultIterations: 300, maxIterations: 1000, replyMs: 600_000, runGraceMs: 300_000 }),
   // How long a request to solve waits for the ones before it: as long as one of those may take to be answered.
   queueMs: 600_000,
