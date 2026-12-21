@@ -627,6 +627,31 @@ test('the order keeps no answer a transport gives on a larger buffer than its ow
   }
 });
 
+test('a list of no decision, of one, and of the same one twice is answered: a repeated decision has a vector of its own each time', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const lazy = lazyTree(kernelSpot);
+  const pairs = decisionPairs(referenceFor(kernelSpot, TURN).tree.root, lazy.root);
+  const addresses = ['upper', 'entry'].map((layer) => lazy.addressOf(pairs.find(({ twin }) => layerOf(lazy.addressOf(twin)) === layer).twin));
+  for (const threads of [0, 1, 2, 3]) {
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakeWorkers().createWorker, terminateMs: 300 });
+    try {
+      await solver.iterate();
+      assert.deepEqual(await solver.strategies([]), [], `threads ${threads}: none`);
+      const alone = [];
+      for (const address of addresses) {
+        const got = await solver.strategies([address]);
+        assert.equal(got.length, 1, `threads ${threads}: one`);
+        alone.push(got[0]);
+      }
+      const [upper, entry] = addresses;
+      const got = await solver.strategies([upper, entry, entry, upper]);
+      [0, 1, 1, 0].forEach((k, at) => assert.ok(exact(got[at], alone[k]), `threads ${threads}: ${at}`));
+      assert.equal(new Set(got.map((vector) => vector.buffer)).size, got.length, `threads ${threads}: each its own`);
+      assert.equal(await solver.iterate(), 2, `threads ${threads}: the solve goes on`);
+    } finally { await solver.close(); }
+  }
+});
+
 test('a worker that ends during a query, or a close, refuses it: nothing is answered, the iteration stays, every worker is ended', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const lazy = lazyTree(kernelSpot);
