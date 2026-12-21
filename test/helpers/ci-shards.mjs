@@ -57,7 +57,7 @@ export const NAMED = {
   // lab-turn-river-golden (#445 PR-B): the lab's turn and river program, with a real solver child (twice: once with the
   // kernel's query primitives made to throw, in its main thread and its solver threads) and with its job in the test's
   // process (18 s on the dev machine). solver-kernel-query (#445 PR-B): queries of solves on up to five worker threads
-  // (15 s on the dev machine). Both are new and run worker threads or a child: pinned with the
+  // (33 s on the dev machine). Both are new and run worker threads or a child: pinned with the
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
     'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js'],

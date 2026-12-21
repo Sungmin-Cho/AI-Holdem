@@ -1181,9 +1181,13 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       if (!external) throw coded('SOLVER_INTERNAL', 'topDownFrom on a shard');
       const at = instanceOf(address);
       checkQuery(at, pl, opp);
+      // No exit below it (none at all in a river spot, whose traversal never walks collect): there is nothing to bring
+      // down, and collect is not walked, so a query makes no level of it that a traversal does not.
+      const slots = slotsBelow(at.node);
+      if (slots.length === 0) return slots;
       reachOut = out;
       try { collect(at.node, upperR, upperS, pl, opp, at.depth, 2); } finally { reachOut = null; }
-      return slotsBelow(at.node);
+      return slots;
     },
     /** Upper part: the values at each child of that decision, with the exits' child sums (slot e at e x n) below it. */
     bottomUpFrom(address, pl, opp, sums) {

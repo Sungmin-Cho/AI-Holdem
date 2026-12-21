@@ -12,7 +12,7 @@
 //
 // The order is a generator: the same steps drive a transport in the same thread (synchronously) or worker threads
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
-import { NODE, asCoded, isObject, listOf, plainTyped } from './kernel-base.js';
+import { NODE, asCoded, isObject, listOf, plainTyped, wholeTyped } from './kernel-base.js';
 import { ownSpot } from './kernel-spot.js';
 import { assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, LANES, laneChoice } from './kernel.js';
 import { pairMass } from './cfr.js';
@@ -80,8 +80,9 @@ export function sumSlot(plan, outs, n, s, dst) {
  * block (deal, exit and next are -1 then); otherwise an exit of the root block and the deck index of the card dealt
  * there (deal), and then exit -1 for that card's block, or an exit of that block and the index of the card dealt below
  * it among the cards left (next). `node` is the decision's node in its template. Returns { holder (-1: the upper part),
- * part (the address that part reads, kernel.js instanceOf), player, actions, cards (dealt since the root) };
- * SOLVER_SPEC_INVALID for anything that is not a decision of the spot. Each field is read once.
+ * part (the address that part reads, kernel.js instanceOf), player, actions, cards (dealt since the root), address (a
+ * plain copy of the fields read: what is passed on, so that a field is read once and a worker is sent the same numbers) };
+ * SOLVER_SPEC_INVALID for anything that is not a decision of the spot.
  */
 export function resolveAddress(spot, plan, address) {
   const bad = () => coded('SOLVER_SPEC_INVALID', 'address');
@@ -113,7 +114,8 @@ export function resolveAddress(spot, plan, address) {
   }
   const T = templates[t];
   if (node < 0 || node >= T.size || T.kind[node] !== NODE.DECISION) throw bad();
-  return { holder, part: { entry, exit, next, node }, player: T.player[node], actions: T.childCount[node], cards };
+  return { holder, part: { entry, exit, next, node }, player: T.player[node], actions: T.childCount[node], cards,
+    address: { slot, deal, exit, next, node } };
 }
 
 /**
@@ -272,10 +274,10 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   }
 
   // ---- queries: of a stopped solve, nothing written
-  // A strategy as a holder answered it: actions x n probabilities.
+  // A strategy as a holder answered it: actions x n probabilities, the whole of its buffer (an answer is kept as it came).
   function checkStrategy(value, { player, actions }) {
-    const typed = plainTyped(value, 'Float64Array');
-    if (typed?.length !== actions * size[player]) throw coded('SOLVER_INTERNAL', 'a strategy of the wrong shape');
+    const typed = wholeTyped(value, 'Float64Array', actions * size[player]);
+    if (!typed) throw coded('SOLVER_INTERNAL', 'a strategy of the wrong shape');
     for (let i = 0; i < typed.length; i += 1) if (!(value[i] >= 0 && value[i] <= 1)) throw coded('SOLVER_INTERNAL', 'a strategy is out of range');
     return value;
   }
@@ -308,9 +310,8 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   // are cfr.js's whatever the thread count.
   function* valuesSteps({ holder, part, actions }, pl, opp) {
     if (holder === -1) {
-      // With no exit at all (a river spot) there is nothing to bring down, as in a traversal: collect is not walked, so a
-      // query makes no level a traversal does not.
-      const below = slots > 0 ? upper.topDownFrom(part, pl, opp, reach[pl]) : [];
+      // No slot below the decision (a river spot has none at all): nothing is brought down (kernel.js topDownFrom).
+      const below = upper.topDownFrom(part, pl, opp, reach[pl]);
       if (below.length > 0) {
         const outs = checkOuts(yield { previous: iteration, pl, mode: 2, reach: reach[pl], slots: below }, pl);
         for (const s of below) sumSlot(plan, outs, size[pl], s, sums[pl]);
@@ -320,8 +321,8 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
     const answer = listOf(yield { kind: 'values', holder, address: part, pl, opp, actions }, actions);
     if (answer === null) throw coded('SOLVER_INTERNAL', 'values');
     return answer.map((value) => {
-      const typed = plainTyped(value, 'Float64Array');
-      if (typed?.length !== size[pl]) throw coded('SOLVER_INTERNAL', 'values of the wrong shape');
+      const typed = wholeTyped(value, 'Float64Array', size[pl]);
+      if (!typed) throw coded('SOLVER_INTERNAL', 'values of the wrong shape');
       for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(value[i]) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a value is out of range');
       return value;
     });

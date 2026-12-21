@@ -14,8 +14,10 @@
 //   - one answer keeps the strategies of at most a path's decisions and the node's own, and the values below one decision
 //     for one opponent reach (what the lab's query share counts): a pass that asks for more strategies fails the answer
 //     before anything is fetched, and so does a pass that had every strategy and asks for the values of another decision,
-//     or of the same one with another reach.
+//     or of the same one with another reach. A reach that is not a Float64Array of the opponent's hands fails it before
+//     anything is copied.
 import { createSolver } from './cfr.js';
+import { plainTyped } from './kernel-base.js';
 import { SOLUTION_LIMITS } from './solution.js';
 
 export const VIEW_LIMITS = Object.freeze({ passes: 4, strategies: SOLUTION_LIMITS.maxPath + 1, valueDecisions: 1 });
@@ -70,6 +72,8 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
       if (!pass) throw coded('SOLVER_INTERNAL', 'read outside an answer');
       const parent = lazy.parentOf(child);
       if (!parent || parent.node.type !== 'decision' || parent.node.player !== p) throw coded('SOLVER_INTERNAL', 'values of a node that is not a child of the player\'s decision');
+      // Placeholders have the true shapes, so a reach of another shape is no placeholder's: it ends the answer.
+      if (plainTyped(opp, 'Float64Array')?.length !== size[1 - p]) throw fatal('reach');
       // Noted, not thrown: a pass that missed a strategy drops what it asked of values, whatever it was (its reaches came
       // from placeholders); one that missed none ends the answer on it (below).
       const known = pass.values.get(parent.node);

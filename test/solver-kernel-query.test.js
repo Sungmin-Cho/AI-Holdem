@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { HAND_CLASSES, cardStr } from '../shared/poker-eval.js';
 import { LANES, createPart, laneChoice } from '../training/solver/kernel.js';
 import { bindStorage, expandTemplates, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { createLocalSolver, planSplit, queryArenaVectors, queryTableBytes, resolveAddress, sameThreadTransport } from '../training/solver/kernel-split.js';
+import { createLocalSolver, createSplitSolver, planSplit, queryArenaVectors, queryTableBytes, resolveAddress, sameThreadTransport } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
 import { createSolution } from '../training/solver/solution.js';
@@ -135,7 +135,7 @@ test('strategies and values are cfr.js\'s bytes with 0, 1, 2 and 3 threads, lane
 
 test('with shared storage (bindStorage), the queries read the arrays cfr.js reads', () => {
   // The flop's river decisions are below an exit of an entry: their arrays are found by the ordinal of each.
-  for (const [description, every] of [[TURN, 1], [FLOP, 211]]) for (const lanes of [null, LANES]) {
+  for (const [description, every] of [[TURN, 1], [FLOP, 211]]) for (const lanes of [0, null, LANES]) {
     const kernelSpot = prepareKernelSpot(description);
     const tree = treeFor(kernelSpot, description);
     const solver = createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
@@ -157,17 +157,29 @@ test('with shared storage (bindStorage), the queries read the arrays cfr.js read
 // The bytes of the typed arrays made while a computation runs, of every kind (test/solver-kernel-workers.test.js
 // madeBy): a view of a buffer that exists already makes nothing.
 const TYPED = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint32Array', 'Int16Array', 'Uint16Array', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray'];
+const { ArrayBuffer: PlainBuffer, SharedArrayBuffer: SharedBuffer } = globalThis;
+// Typed arrays made by their constructors (from and of included) and by the methods that make one of their own kind
+// (slice, map, filter: they read `constructor`), and buffers made by themselves.
 function counting() {
   const own = TYPED.map((name) => [name, globalThis[name]]);
+  const buffers = [['ArrayBuffer', PlainBuffer], ['SharedArrayBuffer', SharedBuffer]];
   let bytes = 0;
   for (const [name, kind] of own) {
-    globalThis[name] = new Proxy(kind, { construct(target, args) {
+    const counted = new Proxy(kind, { construct(target, args) {
       const array = new target(...args);
-      if (!(args[0] instanceof ArrayBuffer || args[0] instanceof SharedArrayBuffer)) bytes += array.byteLength;
+      if (!(args[0] instanceof PlainBuffer || args[0] instanceof SharedBuffer)) bytes += array.byteLength;
       return array;
     } });
+    globalThis[name] = counted;
+    kind.prototype.constructor = counted;
   }
-  return { bytes: () => bytes, restore: () => { for (const [name, kind] of own) globalThis[name] = kind; } };
+  for (const [name, kind] of buffers) {
+    globalThis[name] = new Proxy(kind, { construct(target, args) { const buffer = new target(...args); bytes += buffer.byteLength; return buffer; } });
+  }
+  return { bytes: () => bytes, restore: () => {
+    for (const [name, kind] of own) { globalThis[name] = kind; kind.prototype.constructor = kind; }
+    for (const [name, kind] of buffers) globalThis[name] = kind;
+  } };
 }
 function typedMade(run) {
   const count = counting();
@@ -328,6 +340,173 @@ test('with no lanes, a query below an exit walks at the depth a traversal meets 
   }
 });
 
+const RIVER = spec({ street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 6, stack: 20,
+  ranges: [{ AA: 1, KQs: 1 }, { QQ: 1, '98s': 1 }], tree: { bet: [0.5, 1], raise: [0.6], maxRaises: 2 } });
+const TWICE = { ...FLOP, pot: 10, stack: 80, ranges: [{ KK: 1, AQs: 1 }, { 99: 1, JTs: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0, allInMaxSpr: 3 } };
+
+test('every query operation of a part, asked of it directly for each decision, keeps the counted arena and tables and nothing more, whatever the lanes', () => {
+  // A river spot (an upper part with no exit: a traversal never walks collect there), a turn and a flop (an upper part
+  // with exits, and a shard below them), with lanes off, chosen and forced. Each part is warmed by a traversal of each
+  // player in each mode, as a solve's are; then each operation a query asks of it, for each of its decisions (every
+  // seventh in the flop), twice.
+  for (const [name, description, every] of [['river', RIVER, 1], ['turn', TURN, 1], ['flop', TWICE, 7]]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const { templates } = kernelSpot.templateSet;
+    const utility = chipUtility(kernelSpot);
+    const plan = planSplit(kernelSpot, { threads: 0 });
+    const { slots, entries: [entries] } = plan;
+    const n = kernelSpot.hands.map(({ c1 }) => c1.length);
+    const maxN = Math.max(...n);
+    const lazy = lazyTree(kernelSpot);
+    const found = decisionPairs(treeFor(kernelSpot, description).root, lazy.root).filter((pair, k) => k % every === 0)
+      .map(({ twin }, k) => ({ ...resolveAddress(kernelSpot, plan, lazy.addressOf(twin)), k }));
+    for (const lanes of [0, null, LANES]) {
+      for (const role of slots > 0 ? ['upper', 'shard'] : ['upper']) {
+        const label = `${name}, lanes ${lanes}, ${role}`;
+        const part = createPart({ spot: kernelSpot, utility, lanes, role, entries: role === 'shard' ? entries : [] });
+        const mine = found.filter(({ holder }) => (role === 'upper') === (holder === -1));
+        assert.ok(mine.length > 0, label);
+        const io = [0, 1].map((pl) => ({ reach: new Float64Array(slots * n[1 - pl]), outs: new Float64Array(entries.length * n[pl]), sums: new Float64Array(slots * n[pl]) }));
+        part.begin(0);
+        const traverse = () => {
+          for (const mode of [0, 1, 2]) {
+            for (const pl of [0, 1]) {
+              if (role === 'shard') part.evaluate(pl, mode, io[pl].reach, io[pl].outs);
+              else {
+                if (slots > 0) part.topDown(pl, mode, io[pl].reach);
+                part.bottomUp(pl, mode, io[pl].sums);
+              }
+            }
+          }
+        };
+        traverse();
+        assert.equal(typedMade(traverse), 0, `${label}: a second traversal makes nothing`);
+        const opps = mine.map(({ player, cards, k }) => reachFor(kernelSpot, player, cards, k));
+        // The bytes of the results (made for each query and handed out) are left out of what the queries made.
+        const ask = () => {
+          let results = 0;
+          mine.forEach(({ part: address, player: pl }, x) => {
+            const made = [part.averageAt(address)];
+            if (role === 'shard') made.push(...part.valuesFrom(address, pl, opps[x]));
+            else {
+              part.topDownFrom(address, pl, opps[x], io[pl].reach);
+              made.push(...part.bottomUpFrom(address, pl, opps[x], io[pl].sums));
+            }
+            results += made.reduce((sum, out) => sum + out.byteLength, 0);
+          });
+          return results;
+        };
+        let results = 0;
+        const first = typedMade(() => { results = ask(); });
+        const arena = queryArenaVectors(kernelSpot, laneChoice(templates, lanes, false), role === 'shard');
+        // The depth and exit tables, and the table of deepest levels only in a part with a block (its arena's base).
+        const tables = queryTableBytes(kernelSpot) - (part.lanes.blocks > 0 ? 0 : 4 * templates.length);
+        assert.equal(first - results, arena * maxN * 8 + tables, `${label}: what the queries made is the arena and the tables`);
+        let again = 0;
+        const second = typedMade(() => { again = ask(); });
+        assert.equal(second - again, 0, `${label}: asked again, nothing more`);
+        assert.equal(typedMade(traverse), 0, `${label}: and a traversal after them makes nothing`);
+      }
+    }
+  }
+});
+
+test('a reach of the wrong kind or length is refused before anything is made: by a part, a public query, a worker and the view', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot, { threads: 0 });
+  const lazy = lazyTree(kernelSpot);
+  const reference = referenceFor(kernelSpot, TURN);
+  for (let it = 0; it < 2; it += 1) reference.solver.iterate();
+  const pairs = decisionPairs(reference.tree.root, lazy.root);
+  const at = (layer) => {
+    const pair = pairs.find(({ twin }) => layerOf(lazy.addressOf(twin)) === layer);
+    return { ...pair, address: lazy.addressOf(pair.twin), found: resolveAddress(kernelSpot, plan, lazy.addressOf(pair.twin)) };
+  };
+  const upper = at('upper');
+  const entry = at('entry');
+  const wrong = (pl) => {
+    const m = kernelSpot.hands[1 - pl].c1.length;
+    return [
+      ['a vector far too long', new Float64Array(1 << 18)],
+      ['a vector one too long', new Float64Array(m + 1)],
+      ['a list of the right length', Array.from({ length: m }, () => 0.5)],
+      ['a Float32Array of the right length', new Float32Array(m)],
+    ];
+  };
+  const refusedSync = (run) => { let code = null; const bytes = typedMade(() => { try { run(); } catch (error) { code = error.code; } }); return { code, bytes }; };
+  const refused = async (run) => { let code = null; const bytes = await typedMadeAsync(async () => { code = await codeOf(run); }); return { code, bytes }; };
+
+  // The parts, asked directly (once rightly first: the tables a part keeps are made by its first query).
+  const parts = { upper: createPart({ spot: kernelSpot, utility, role: 'upper' }), shard: createPart({ spot: kernelSpot, utility, role: 'shard', entries: plan.entries[0] }) };
+  const n = kernelSpot.hands.map(({ c1 }) => c1.length);
+  const out = [0, 1].map((pl) => ({ reach: new Float64Array(plan.slots * n[1 - pl]), sums: new Float64Array(plan.slots * n[pl]) }));
+  {
+    const pl = upper.node.player;
+    const good = reachFor(kernelSpot, pl, upper.dealt, 1);
+    parts.upper.topDownFrom(upper.found.part, pl, good, out[pl].reach);
+    parts.upper.bottomUpFrom(upper.found.part, pl, good, out[pl].sums);
+    for (const [name, opp] of wrong(pl)) {
+      for (const [op, run] of [['topDownFrom', () => parts.upper.topDownFrom(upper.found.part, pl, opp, out[pl].reach)],
+        ['bottomUpFrom', () => parts.upper.bottomUpFrom(upper.found.part, pl, opp, out[pl].sums)]]) {
+        assert.deepEqual(refusedSync(run), { code: 'SOLVER_SPEC_INVALID', bytes: 0 }, `upper ${op}: ${name}`);
+      }
+    }
+  }
+  {
+    const pl = entry.node.player;
+    parts.shard.valuesFrom(entry.found.part, pl, reachFor(kernelSpot, pl, entry.dealt, 1));
+    for (const [name, opp] of wrong(pl)) {
+      assert.deepEqual(refusedSync(() => parts.shard.valuesFrom(entry.found.part, pl, opp)), { code: 'SOLVER_SPEC_INVALID', bytes: 0 }, `shard valuesFrom: ${name}`);
+    }
+  }
+  // A public query: refused before a worker is asked anything, and the solve answers on.
+  for (const threads of [0, 1, 2]) {
+    const fakes = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300 });
+    try {
+      await solver.iterate();
+      for (const { node, address } of [upper, entry]) {
+        for (const [name, opp] of wrong(node.player)) {
+          const posted = fakes.created.map((worker) => worker.received.length);
+          assert.deepEqual(await refused(() => solver.valuesBelow(address, node.player, opp)), { code: 'SOLVER_SPEC_INVALID', bytes: 0 }, `threads ${threads}: ${name}`);
+          assert.deepEqual(fakes.created.map((worker) => worker.received.length), posted, `threads ${threads}: ${name}: no worker was asked`);
+        }
+      }
+      assert.equal(await solver.iterate(), 2, `threads ${threads}: it iterates on`);
+    } finally { assert.deepEqual(await solver.close(), { confirmed: true }); }
+  }
+  // A worker sent such a reach (as a faulty coordinator would): refused before anything is made.
+  for (const role of ['shard', 'whole']) {
+    const answers = [];
+    const handle = createWorkerHandler(role, (message) => answers.push(message));
+    let seq = 0;
+    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+    say(role === 'shard' ? { type: 'init', spot: kernelSpot, utility, entries: plan.entries[0] } : { type: 'init', spot: kernelSpot, utility });
+    if (role === 'whole') say({ type: 'iterate' });
+    const address = role === 'shard' ? entry.found.part : entry.address;
+    const pl = entry.node.player;
+    assert.equal(say({ type: 'values', address, pl, opp: reachFor(kernelSpot, pl, entry.dealt, 1) }).type, 'values', role);
+    for (const [name, opp] of wrong(pl)) {
+      let answer = null;
+      const bytes = typedMade(() => { answer = say({ type: 'values', address, pl, opp }); });
+      assert.deepEqual([answer.type, answer.code, bytes], ['error', 'SOLVER_SPEC_INVALID', 0], `${role} worker: ${name}`);
+    }
+  }
+  // The view: the answer ends on it, whatever the computation does with the error, and nothing is copied or fetched.
+  const byKey = new Map(pairs.map(({ node, twin, dealt }) => [JSON.stringify(lazy.addressOf(twin)), { node, dealt }]));
+  const kernel = fakeKernel(reference, lazy, (address) => byKey.get(JSON.stringify(address)));
+  for (const { node, twin } of [upper, entry]) {
+    for (const [name, opp] of wrong(node.player)) {
+      const { view, answer } = createKernelView({ lazy, kernel, spot: kernelSpot });
+      const asked = kernel.asked.values.length;
+      const run = () => answer(() => { try { view.valuesAt(twin.children[0], node.player, opp); } catch { /* the computation goes on */ } return null; });
+      assert.deepEqual(await refused(run), { code: 'SOLVER_INTERNAL', bytes: 0 }, `the view: ${name}`);
+      assert.equal(kernel.asked.values.length, asked, `the view: ${name}: nothing was fetched`);
+    }
+  }
+});
+
 test('a worker\'s malformed query answer breaks the solve with SOLVER_WORKER_FAILED, and nothing is answered', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const lazy = lazyTree(kernelSpot);
@@ -342,7 +521,11 @@ test('a worker\'s malformed query answer breaks the solve with SOLVER_WORKER_FAI
   const ask = {
     strategies: (solver) => solver.strategies(addresses),
     values: (solver) => solver.valuesBelow(lazy.addressOf(held.twin), pl, opp),
+    // A shard worker's child vectors: kept as the next request's spare.
+    outs: (solver) => solver.iterate(),
   };
+  // The same values in a larger buffer (from `offset`): an answer is kept as it came, and would keep that buffer.
+  const within = (vector, offset) => { const large = new Float64Array(offset + vector.length + (1 << 16)); large.set(vector, offset); return large.subarray(offset, offset + vector.length); };
   // [the answer it changes, what it does, taken]
   const cases = [
     ['strategies', 'one strategy short', (m) => { m.buffers.pop(); }, false],
@@ -360,9 +543,16 @@ test('a worker\'s malformed query answer breaks the solve with SOLVER_WORKER_FAI
     ['values', 'Infinity', (m) => { m.buffers[0][0] = -Infinity; }, false],
     ['values', 'past the range', (m) => { m.buffers[0][0] = limit * (1 + Number.EPSILON); }, false],
     ['values', 'at the end of the range', (m) => { m.buffers[0][0] = -limit; }, true],
+    ['strategies', 'the start of a larger buffer', (m) => { m.buffers[0] = within(m.buffers[0], 0); }, false],
+    ['strategies', 'a view inside a larger buffer', (m) => { m.buffers[0] = within(m.buffers[0], 3); }, false],
+    ['values', 'the start of a larger buffer', (m) => { m.buffers[0] = within(m.buffers[0], 0); }, false],
+    ['values', 'a view inside a larger buffer', (m) => { m.buffers[0] = within(m.buffers[0], 3); }, false],
+    ['outs', 'the start of a larger buffer', (m) => { m.buffer = within(m.buffer, 0); }, false],
+    ['outs', 'a view inside a larger buffer', (m) => { m.buffer = within(m.buffer, 3); }, false],
   ];
   for (const threads of [1, 2]) {
     for (const [type, name, change, taken] of cases) {
+      if (type === 'outs' && threads === 1) continue; // a whole worker answers no child vectors
       const label = `threads ${threads}, ${type}: ${name}`;
       let armed = false;
       let changed = 0;
@@ -389,6 +579,36 @@ test('a worker\'s malformed query answer breaks the solve with SOLVER_WORKER_FAI
   }
 });
 
+test('the order keeps no answer a transport gives on a larger buffer than its own: a strategy or the values of an entry', () => {
+  // kernel-split.js checks what a transport gives it, whoever the transport is (tools/solver-workers.js checks its workers
+  // as well, above): here a transport of this thread whose answers are moved into larger buffers.
+  const kernelSpot = prepareKernelSpot(TURN);
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot, { threads: 0 });
+  const lazy = lazyTree(kernelSpot);
+  const reference = referenceFor(kernelSpot, TURN);
+  const pairs = decisionPairs(reference.tree.root, lazy.root);
+  const held = pairs.find(({ twin }) => layerOf(lazy.addressOf(twin)) === 'entry');
+  const pl = held.node.player;
+  const opp = reachFor(kernelSpot, pl, held.dealt, 1);
+  const within = (vector, offset) => { const large = new Float64Array(offset + vector.length + (1 << 16)); large.set(vector, offset); return large.subarray(offset, offset + vector.length); };
+  for (const kind of ['strategies', 'values']) {
+    for (const offset of [null, 0, 3]) {
+      const label = `${kind}, ${offset === null ? 'as made' : `moved to ${offset}`}`;
+      const inner = sameThreadTransport({ spot: kernelSpot, plan, utility });
+      const move = (list) => (offset === null ? list : [within(list[0], offset), ...list.slice(1)]);
+      const transport = { ...inner,
+        strategies: (request) => inner.strategies(request).map((list) => (kind === 'strategies' ? move(list) : list)),
+        values: (request) => (kind === 'values' ? move(inner.values(request)) : inner.values(request)) };
+      const split = createSplitSolver({ spot: kernelSpot, plan, upper: createPart({ spot: kernelSpot, utility, role: 'upper' }), transport, utility });
+      split.iterate();
+      const run = () => (kind === 'strategies' ? split.strategies([lazy.addressOf(held.twin)]) : split.valuesBelow(lazy.addressOf(held.twin), pl, opp));
+      if (offset === null) { assert.ok(run().length > 0, label); continue; }
+      assert.throws(run, { code: 'SOLVER_INTERNAL' }, label);
+    }
+  }
+});
+
 test('a worker that ends during a query, or a close, refuses it: nothing is answered, the iteration stays, every worker is ended', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const lazy = lazyTree(kernelSpot);
@@ -399,32 +619,41 @@ test('a worker that ends during a query, or a close, refuses it: nothing is answ
   const ask = {
     strategies: (solver) => solver.strategies(addresses),
     values: (solver) => solver.valuesBelow(lazy.addressOf(held.twin), held.node.player, reachFor(kernelSpot, held.node.player, held.dealt, 1)),
+    // The root's values: with shards, every shard worker evaluates the slots below it.
+    'upper values': (solver) => solver.valuesBelow(lazy.addressOf(lazy.root), reference.tree.root.player, reachFor(kernelSpot, reference.tree.root.player, [], 1)),
   };
   for (const threads of [1, 2]) {
-    for (const type of ['strategies', 'values']) {
+    for (const type of ['strategies', 'values', 'upper values']) {
       for (const end of ['exit', 'close']) {
         const label = `threads ${threads}, ${type}, ${end}`;
+        // What a worker answers to that query, and how many workers answer it: the last to answer ends (or the solve is
+        // closed) in place of its answer, once the others' answers have reached the coordinator.
+        const answer = type === 'upper values' && threads === 2 ? 'outs' : type === 'upper values' ? 'values' : type;
+        const last = type === 'values' ? 1 : threads;
         let armed = false;
-        let answered = 0;
+        let formed = 0;
+        let delivered = 0;
+        let ending = null;
         let solver = null;
         let closing = null;
-        // The last worker to answer ends (or the solve is closed) in place of its answer: with two shards and a
-        // strategy request to both, the other has answered by then; a values request goes to one holder.
-        const last = type === 'strategies' ? threads : 1;
+        const release = () => { if (ending && delivered === last - 1) { const run = ending; ending = null; setImmediate(run); } };
         const fakes = fakeWorkers({ tamper: ({ worker, message }) => {
-          if (!armed || message.type !== type) return message;
-          answered += 1;
-          if (answered !== last) return message;
-          if (end === 'exit') worker.exit(1); else closing = solver.close();
+          if (!armed || message.type !== answer) return message;
+          formed += 1;
+          if (formed !== last) return message;
+          ending = () => { if (end === 'exit') worker.exit(1); else closing = solver.close(); };
+          release();
           return null;
         } });
         solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300 });
+        // Listening after the coordinator: an answer counted here has been handed to it.
+        for (const worker of fakes.created) worker.on('message', (message) => { if (armed && message.type === answer) { delivered += 1; release(); } });
         try {
           await solver.iterate();
           armed = true;
           const code = await codeOf(() => ask[type](solver));
           assert.equal(code, end === 'exit' ? 'SOLVER_WORKER_FAILED' : 'SOLVER_CLOSED', label);
-          assert.equal(answered, last, `${label}: the others had answered`);
+          assert.deepEqual([formed, delivered], [last, last - 1], `${label}: the others' answers had reached the coordinator`);
           assert.equal(solver.iteration, 1, `${label}: the iteration stays`);
           assert.notEqual(await codeOf(() => solver.iterate()), null, `${label}: nothing more is done`);
         } finally {
@@ -433,6 +662,42 @@ test('a worker that ends during a query, or a close, refuses it: nothing is answ
         }
       }
     }
+  }
+});
+
+test('an address is read once, and what was read is what is passed on: a field a clone leaves out is answered as the plain one', async () => {
+  const kernelSpot = prepareKernelSpot(TURN);
+  const lazy = lazyTree(kernelSpot);
+  const reference = referenceFor(kernelSpot, TURN);
+  const pairs = decisionPairs(reference.tree.root, lazy.root);
+  const picked = ['upper', 'entry'].map((layer) => pairs.find(({ twin }) => layerOf(lazy.addressOf(twin)) === layer));
+  for (const threads of [0, 1, 2]) {
+    const fakes = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300 });
+    try {
+      await solver.iterate();
+      for (const { node, twin, dealt } of picked) {
+        const plain = lazy.addressOf(twin);
+        const label = `threads ${threads}, ${layerOf(plain)}`;
+        // Its fields read through getters, counted; `node` not enumerable (a structured clone leaves it out).
+        let reads = 0;
+        const odd = {};
+        for (const key of ['slot', 'deal', 'exit', 'next', 'node']) {
+          Object.defineProperty(odd, key, { enumerable: key !== 'node', get() { reads += 1; return plain[key]; } });
+        }
+        const [want] = await solver.strategies([plain]);
+        const [got] = await solver.strategies([odd]);
+        assert.ok(exact(got, want), `${label}: the strategy`);
+        assert.equal(reads, 5, `${label}: each field read once`);
+        reads = 0;
+        const opp = reachFor(kernelSpot, node.player, dealt, 3);
+        const wanted = await solver.valuesBelow(plain, node.player, opp);
+        const values = await solver.valuesBelow(odd, node.player, opp);
+        wanted.forEach((vector, a) => assert.ok(exact(values[a], vector), `${label}: values ${a}`));
+        assert.equal(reads, 5, `${label}: each field read once`);
+      }
+      assert.equal(await solver.iterate(), 2, `threads ${threads}: it iterates on`);
+    } finally { assert.deepEqual(await solver.close(), { confirmed: true }); }
   }
 });
 
@@ -528,6 +793,65 @@ test('a worker refuses a values message whose reach the public query refuses: a 
   }
 });
 
+test('a reach for a hand holding a card dealt since the root is refused, whichever of its cards and whichever card dealt: by the public query, before a worker is asked, and by the part', async () => {
+  // The flop: a decision below an exit of an entry has two cards dealt since the root (the turn's and the river's).
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const utility = chipUtility(kernelSpot);
+  const plan = planSplit(kernelSpot, { threads: 0 });
+  const lazy = lazyTree(kernelSpot);
+  const pairs = decisionPairs(treeFor(kernelSpot, FLOP).root, lazy.root);
+  // For each card dealt (first, second) and each card of a hand (first, second): a decision and an opponent's hand that
+  // holds that dealt card there, and no other.
+  const cases = [];
+  for (const pair of pairs) {
+    const { c1, c2 } = kernelSpot.hands[1 - pair.node.player];
+    pair.dealt.forEach((card, d) => {
+      for (const [side, list] of [['first', c1], ['second', c2]]) {
+        if (cases.some((one) => one.d === d && one.side === side)) continue;
+        const j = Array.from(list.keys()).find((x) => list[x] === card && pair.dealt.every((other) => other === card || (c1[x] !== other && c2[x] !== other)));
+        if (j !== undefined) cases.push({ ...pair, d, side, j });
+      }
+    });
+  }
+  assert.deepEqual(cases.map(({ d, side }) => `${d} ${side}`).sort(), ['0 first', '0 second', '1 first', '1 second']);
+  const oppOf = ({ node, dealt, j }) => { const opp = reachFor(kernelSpot, node.player, dealt, 1); opp[j] = 0.5; return opp; };
+  for (const threads of [1, 2]) {
+    const fakes = fakeWorkers();
+    const solver = await createWorkerSolver({ kernelSpot, threads, createWorker: fakes.createWorker, terminateMs: 300 });
+    try {
+      await solver.iterate();
+      for (const one of cases) {
+        const label = `threads ${threads}: dealt card ${one.d}, the hand's ${one.side} card`;
+        const posted = fakes.created.map((worker) => worker.received.length);
+        assert.equal(await codeOf(() => solver.valuesBelow(lazy.addressOf(one.twin), one.node.player, oppOf(one))), 'SOLVER_SPEC_INVALID', label);
+        assert.deepEqual(fakes.created.map((worker) => worker.received.length), posted, `${label}: no worker was asked`);
+      }
+      assert.equal(await solver.iterate(), 2, `threads ${threads}: it iterates on`);
+    } finally { assert.deepEqual(await solver.close(), { confirmed: true }); }
+  }
+  const shard = createPart({ spot: kernelSpot, utility, role: 'shard', entries: plan.entries[0] });
+  for (const one of cases) {
+    const { part } = resolveAddress(kernelSpot, plan, lazy.addressOf(one.twin));
+    assert.throws(() => shard.valuesFrom(part, one.node.player, oppOf(one)), { code: 'SOLVER_SPEC_INVALID' }, `the part: dealt card ${one.d}, the hand's ${one.side} card`);
+    shard.valuesFrom(part, one.node.player, reachFor(kernelSpot, one.node.player, one.dealt, 1));
+  }
+  // The upper part's decisions have no card dealt since the root: its own reach checks, directly.
+  const upper = createPart({ spot: kernelSpot, utility, role: 'upper' });
+  const top = pairs.find(({ twin }) => layerOf(lazy.addressOf(twin)) === 'upper');
+  const { part: address } = resolveAddress(kernelSpot, plan, lazy.addressOf(top.twin));
+  const pl = top.node.player;
+  const good = reachFor(kernelSpot, pl, [], 1);
+  const n = kernelSpot.hands.map(({ c1 }) => c1.length);
+  const out = new Float64Array(plan.slots * n[1 - pl]);
+  const sums = new Float64Array(plan.slots * n[pl]);
+  for (const [name, opp, player] of [['NaN', good.map((r, j) => (j === 0 ? Number.NaN : r)), pl], ['past 1', good.map((r, j) => (j === 0 ? 1.5 : r)), pl],
+    ['below 0', good.map((r, j) => (j === 0 ? -0.1 : r)), pl], ['the other player', good, 1 - pl]]) {
+    assert.throws(() => upper.topDownFrom(address, player, opp, out), { code: 'SOLVER_SPEC_INVALID' }, `topDownFrom: ${name}`);
+    assert.throws(() => upper.bottomUpFrom(address, player, opp, sums), { code: 'SOLVER_SPEC_INVALID' }, `bottomUpFrom: ${name}`);
+  }
+  assert.ok(upper.topDownFrom(address, pl, good, out).length > 0);
+});
+
 test('a query\'s strategies ask at most the active number of shard workers at a time, and answer the same whatever it is', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   const lazy = lazyTree(kernelSpot);
@@ -599,34 +923,37 @@ test('the values of a decision of the upper part evaluate only the slots below i
   } finally { assert.deepEqual(await solver.close(), { confirmed: true }); }
 });
 
-test('queries between iterations change nothing: the storage and the gaps are those of a solve never asked', async () => {
-  for (const threads of [0, 2]) {
-    const kernelSpot = prepareKernelSpot(TURN);
-    const asked = await createWorkerSolver({ kernelSpot, threads });
-    const plain = await createWorkerSolver({ kernelSpot, threads });
-    try {
-      const lazy = lazyTree(kernelSpot);
-      const reference = referenceFor(kernelSpot, TURN);
-      const pairs = decisionPairs(reference.tree.root, lazy.root);
-      const gaps = [[], []];
-      for (let it = 0; it < 4; it += 1) {
-        await asked.iterate();
-        await plain.iterate();
-        // Strategies of every decision, values of some, in every layer.
-        await asked.strategies(pairs.map(({ twin }) => lazy.addressOf(twin)));
-        for (let k = it; k < pairs.length; k += 17) {
-          const { node, twin, dealt } = pairs[k];
-          await asked.valuesBelow(lazy.addressOf(twin), node.player, reachFor(kernelSpot, node.player, dealt, k));
-        }
-        gaps[0].push(await asked.exploitability());
-        gaps[1].push(await plain.exploitability());
+test('queries between iterations change nothing: at each iteration the count, the gap and the storage are those of a solve never asked', async () => {
+  for (const [name, description, every] of [['turn', TURN, 17], ['flop', FLOP, 211]]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const lazy = lazyTree(kernelSpot);
+    const pairs = decisionPairs(treeFor(kernelSpot, description).root, lazy.root);
+    for (const threads of [0, 1, 2]) {
+      for (const lanes of [0, null, LANES]) {
+        const label = `${name}, threads ${threads}, lanes ${lanes}`;
+        const asked = await createWorkerSolver({ kernelSpot, threads, lanes, createWorker: fakeWorkers().createWorker, terminateMs: 300 });
+        const plain = await createWorkerSolver({ kernelSpot, threads, lanes, createWorker: fakeWorkers().createWorker, terminateMs: 300 });
+        try {
+          const layers = new Set();
+          for (let it = 0; it < 3; it += 1) {
+            await asked.iterate();
+            await plain.iterate();
+            // Strategies and values of some decisions, in every layer.
+            const some = pairs.filter((pair, k) => k % every === it);
+            await asked.strategies(some.map(({ twin }) => lazy.addressOf(twin)));
+            for (const { node, twin, dealt } of some) {
+              layers.add(layerOf(lazy.addressOf(twin)));
+              await asked.valuesBelow(lazy.addressOf(twin), node.player, reachFor(kernelSpot, node.player, dealt, it));
+            }
+            assert.deepEqual([asked.iteration, plain.iteration], [it + 1, it + 1], `${label}: the count after ${it + 1}`);
+            assert.equal(await asked.exploitability(), await plain.exploitability(), `${label}: the gap after ${it + 1}`);
+            const [one, two] = [await asked.copyStorage(), await plain.copyStorage()];
+            for (const key of ['regrets', 'sums']) one[key].forEach((page, k) => assert.ok(exact(page, two[key][k]), `${label}: ${key} page ${k} after ${it + 1}`));
+          }
+          assert.deepEqual([...layers].sort(), name === 'flop' ? ['below', 'entry', 'upper'] : ['entry', 'upper'], `${label}: the layers asked`);
+        } finally { await asked.close(); await plain.close(); }
       }
-      assert.deepEqual(gaps[0], gaps[1], `threads ${threads}: the gaps`);
-      const [one, two] = [await asked.copyStorage(), await plain.copyStorage()];
-      for (const key of ['regrets', 'sums']) {
-        one[key].forEach((page, k) => assert.ok(exact(page, two[key][k]), `threads ${threads}: ${key} page ${k}`));
-      }
-    } finally { await asked.close(); await plain.close(); }
+    }
   }
 });
 
@@ -697,7 +1024,7 @@ test('a refused query (address, player, reach) leaves the solve as it was: it it
   }
 });
 
-test('an evaluation of some slots fills theirs and zeroes the rest of a vector that held another evaluation', () => {
+test('an evaluation of some slots fills theirs and zeroes the rest of a vector that held another evaluation, in this thread and in a shard worker', () => {
   const kernelSpot = prepareKernelSpot(FLOP);
   const plan = planSplit(kernelSpot, { threads: 0 });
   const utility = chipUtility(kernelSpot);
@@ -731,6 +1058,28 @@ test('an evaluation of some slots fills theirs and zeroes the rest of a vector t
     entries.forEach(({ slot }, e) => {
       const want = slots.includes(slot) ? full[e] : new Float32Array(full[e].length);
       assert.ok(exact(regrets[e], want), `slots ${slots}: the regrets of entry ${e} (slot ${slot})`);
+    });
+  }
+  // The same through a shard worker's handler (what a shard worker runs): the vectors it answers, and what an update
+  // it was told the slots of walked (its pages, copied).
+  for (const slots of [[a], [c, b]]) {
+    const answers = [];
+    const handle = createWorkerHandler('shard', (message) => answers.push(message));
+    let seq = 0;
+    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+    assert.equal(say({ type: 'init', spot: kernelSpot, utility, entries }).type, 'ready');
+    const out = say({ type: 'eval', previous: 0, pl, mode: 2, reach, slots });
+    assert.equal(out.type, 'outs');
+    entries.forEach(({ slot }, e) => {
+      const want = slots.includes(slot) ? whole.subarray(e * n, (e + 1) * n) : new Float64Array(n);
+      assert.ok(exact(out.buffer.subarray(e * n, (e + 1) * n), want), `a shard worker, slots ${slots}: entry ${e} (slot ${slot})`);
+    });
+    assert.equal(say({ type: 'eval', previous: 0, pl, mode: 0, reach, slots }).type, 'outs');
+    const pages = say({ type: 'copy' });
+    assert.equal(pages.type, 'pages');
+    entries.forEach(({ slot }, e) => {
+      const want = slots.includes(slot) ? full[e] : new Float32Array(full[e].length);
+      assert.ok(exact(pages.regrets[e], want), `a shard worker, slots ${slots}: the regrets of entry ${e} (slot ${slot})`);
     });
   }
 });
@@ -787,6 +1136,11 @@ test('the lazy tree is expandTemplates\' tree node for node, and its structure i
       // The children are made once: the same list, the same nodes.
       if (one.children) {
         assert.equal(two.children, two.children);
+        // Once read, the list stays where it was found, as fixed as the full tree's: the same keys, in order.
+        const held = Object.getOwnPropertyDescriptor(two, 'children');
+        assert.equal(held.value, two.children);
+        assert.deepEqual([held.writable, held.enumerable, held.configurable], [false, true, false]);
+        assert.deepEqual(Object.keys(two), Object.keys(one).filter((key) => key !== 'id'));
         parents.push(two);
         one.children.forEach((child, k) => walk(child, two.children[k], two, k));
       }
@@ -816,14 +1170,18 @@ test('the lab\'s answers read through the lazy tree and the view are those of th
     let seed = 7;
     const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
     const classes = (p) => [...new Set(Array.from(kernelSpot.hands[p].cls))].map((k) => HAND_CLASSES[k]);
+    const kinds = new Set();
+    let comparable = 0;
     for (let trial = 0; trial < 120; trial += 1) {
       if (trial === 60) read = make();
       const path = [];
+      const dealt = [];
       let node = reference.tree.root;
       let twin = read.lazy.root;
       for (let d = Math.floor(random() * 8); d > 0 && node.children; d -= 1) {
         const k = Math.floor(random() * node.children.length);
         path.push(node.type === 'chance' ? cardStr(node.cards[k]) : k);
+        if (node.type === 'chance') dealt.push(node.cards[k]);
         node = node.children[k];
         twin = twin.children[k];
       }
@@ -836,20 +1194,37 @@ test('the lab\'s answers read through the lazy tree and the view are those of th
       if (node.type === 'decision') {
         const strategy = await read.answer(() => read.view.averageStrategy(twin));
         assert.ok(exact(strategy, reference.solver.averageStrategy(node)), 'a strategy');
-        const parent = read.lazy.parentOf(twin);
-        if (parent?.node.type === 'decision') {
-          const above = reference.tree.root;
-          const owner = path.slice(0, -1).reduce((at, step) => at.children[typeof step === 'number' ? step : at.cards.map(cardStr).indexOf(step)], above);
-          const opp = new Float64Array(reference.solver.size[1 - owner.player]).fill(0.25);
-          const dealt = [];
-          path.slice(0, -1).reduce((at, step) => { if (at.type === 'chance') dealt.push(at.cards[at.cards.map(cardStr).indexOf(step)]); return at.children[typeof step === 'number' ? step : at.cards.map(cardStr).indexOf(step)]; }, above);
-          const { c1, c2 } = kernelSpot.hands[1 - owner.player];
-          for (let j = 0; j < opp.length; j += 1) if (dealt.includes(c1[j]) || dealt.includes(c2[j])) opp[j] = 0;
-          const values = await read.answer(() => read.view.valuesAt(twin, owner.player, opp));
-          assert.ok(exact(values, reference.solver.valuesAt(node, owner.player, opp, dealt)), 'a value vector');
-        }
+        // The values below it, child by child, whatever the child (a fold, a showdown, a card, a decision).
+        const opp = reachFor(kernelSpot, node.player, dealt, trial);
+        const values = await read.answer(() => twin.children.map((child) => read.view.valuesAt(child, node.player, opp)));
+        node.children.forEach((child, a) => {
+          kinds.add(child.type);
+          assert.ok(exact(values[a], reference.solver.valuesAt(child, node.player, opp, dealt)), `${JSON.stringify(path)}: the values of child ${a} (${child.type})`);
+        });
+        // A grade of a hand of the acting player, the unrounded share (exact.gapShare) included.
+        const { c1, c2 } = kernelSpot.hands[node.player];
+        const j = Math.floor(random() * c1.length);
+        const options = { side: node.player, hand: [cardStr(c1[j]), cardStr(c2[j])], action: Math.floor(random() * node.actions.length), converged: random() < 0.5 };
+        const graded = async (run) => { try { return await run(); } catch (error) { return { error: error.code }; } };
+        const want = await graded(() => whole.grade(path, options));
+        assert.deepEqual(await graded(() => read.answer(() => read.solution.grade(path, options))), want, `${JSON.stringify(path)}: a grade`);
+        if (want.comparable) comparable += 1;
       }
     }
+    // A walk this short seldom reaches the river: decisions with a showdown below them, sampled from the whole tree.
+    const showdowns = decisionPairs(reference.tree.root, read.lazy.root).filter(({ node }) => node.children.some((child) => child.type === 'showdown'));
+    assert.ok(showdowns.length > 6);
+    for (let k = 0; k < showdowns.length; k += Math.floor(showdowns.length / 6)) {
+      const { node, twin, dealt } = showdowns[k];
+      const opp = reachFor(kernelSpot, node.player, dealt, k);
+      const values = await read.answer(() => twin.children.map((child) => read.view.valuesAt(child, node.player, opp)));
+      node.children.forEach((child, a) => {
+        kinds.add(child.type);
+        assert.ok(exact(values[a], reference.solver.valuesAt(child, node.player, opp, dealt)), `showdown decision ${k}: the values of child ${a} (${child.type})`);
+      });
+    }
+    assert.deepEqual([...kinds].sort(), ['chance', 'decision', 'fold', 'showdown'], 'every kind of child');
+    assert.ok(comparable >= 10, `${comparable} grades compared`);
   } finally { await kernel.close(); }
 });
 
@@ -1006,5 +1381,35 @@ test('the view: an answer is of one iteration, keeps the values of one decision 
     assert.equal(code, 'SOLVER_INTERNAL');
     assert.equal(passes, 1);
     assert.equal(asked(), before, 'nothing was fetched');
+  }
+
+  // What an earlier pass fetched counts toward what a later one may ask: a path's strategies but one, then two more.
+  {
+    const { view, answer } = fresh();
+    const before = kernel.asked.strategies.length;
+    let passes = 0;
+    const first = pairs.slice(0, VIEW_LIMITS.strategies - 1);
+    const more = pairs.slice(VIEW_LIMITS.strategies - 1, VIEW_LIMITS.strategies + 1);
+    const code = await codeOf(() => answer(() => {
+      passes += 1;
+      for (const { twin: decision } of passes === 1 ? first : [...first, ...more]) view.averageStrategy(decision);
+      return null;
+    }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(passes, 2);
+    assert.deepEqual(kernel.asked.strategies.slice(before), [first.length], 'the first pass\'s only');
+  }
+  // And the values of one decision, then of another in the next pass.
+  {
+    const { view, answer } = fresh();
+    const before = kernel.asked.values.length;
+    let passes = 0;
+    const code = await codeOf(() => answer(() => {
+      passes += 1;
+      return passes === 1 ? view.valuesAt(twin.children[0], node.player, opp) : view.valuesAt(second.twin.children[0], node.player, reachFor(kernelSpot, node.player, [], 5));
+    }));
+    assert.equal(code, 'SOLVER_INTERNAL');
+    assert.equal(passes, 2);
+    assert.equal(kernel.asked.values.length - before, 1, 'the first decision\'s only');
   }
 });
