@@ -1042,6 +1042,12 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   // A query's player and opponent reach, as kernel-split.js valuesQuery checks them before anything runs: checked again
   // here, where a part takes them (a worker's message included). Each reach is in [0, 1], and 0 for a hand holding a card
   // dealt since the root (the kernel's showdowns count on it, cfr.js's do not).
+  // A reach of the wrong kind or length, or a player who is neither, is refused before anything is looked up: the first
+  // query of a part makes its depth tables (instanceOf), and a refused one makes nothing.
+  function checkShape(pl, opp) {
+    if (pl !== 0 && pl !== 1) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
+    if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
+  }
   function checkQuery(at, pl, opp) {
     if ((pl !== 0 && pl !== 1) || templates[at.t].player[at.node] !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
     if (plainTyped(opp, 'Float64Array')?.length !== size[1 - pl]) throw coded('SOLVER_SPEC_INVALID', 'reach');
@@ -1170,6 +1176,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     /** Shard: player `pl`'s values at each child of its decision at `address`, from the opponent's reach `opp` there. */
     valuesFrom(address, pl, opp) {
       if (external) throw coded('SOLVER_INTERNAL', 'valuesFrom on the upper part');
+      checkShape(pl, opp);
       return childValues(instanceOf(address), pl, opp);
     },
     /**
@@ -1179,6 +1186,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
      */
     topDownFrom(address, pl, opp, out) {
       if (!external) throw coded('SOLVER_INTERNAL', 'topDownFrom on a shard');
+      checkShape(pl, opp);
       const at = instanceOf(address);
       checkQuery(at, pl, opp);
       // No exit below it (none at all in a river spot, whose traversal never walks collect): there is nothing to bring
@@ -1192,6 +1200,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     /** Upper part: the values at each child of that decision, with the exits' child sums (slot e at e x n) below it. */
     bottomUpFrom(address, pl, opp, sums) {
       if (!external) throw coded('SOLVER_INTERNAL', 'bottomUpFrom on a shard');
+      checkShape(pl, opp);
       slotSums = sums;
       try { return childValues(instanceOf(address), pl, opp); } finally { slotSums = null; }
     },

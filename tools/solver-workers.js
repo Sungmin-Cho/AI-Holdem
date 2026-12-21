@@ -481,28 +481,32 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   }
 
   // A worker's query answers (a whole worker's or a holder's), checked as kernel-split.js checks what a transport gives
-  // it: their shape and range, each the whole of its buffer (they are kept as they came). `lengths` are the strategies'
-  // (actions x hands of the player), in order.
+  // it: their shape and range, each the whole of its buffer (they are kept as they came), no two in one buffer (each is
+  // the answer for its own decision or child). `lengths` are the strategies' (actions x hands of the player), in order.
+  const apart = (list, what) => {
+    if (new Set(list.map((value) => value.buffer)).size !== list.length) throw coded('SOLVER_WORKER_FAILED', `${what} share a buffer`);
+    return list;
+  };
   function checkedStrategies(buffers, lengths) {
     const list = listOf(buffers, lengths.length);
     if (list === null) throw coded('SOLVER_WORKER_FAILED', 'strategies');
-    return list.map((value, k) => {
+    return apart(list.map((value, k) => {
       const typed = wholeTyped(value, 'Float64Array', lengths[k]);
       if (!typed) throw coded('SOLVER_WORKER_FAILED', 'a strategy of the wrong shape');
       for (let i = 0; i < typed.length; i += 1) if (!(value[i] >= 0 && value[i] <= 1)) throw coded('SOLVER_WORKER_FAILED', 'a strategy is out of range');
       return value;
-    });
+    }), 'strategies');
   }
   function checkedValues(buffers, actions, pl) {
     const list = listOf(buffers, actions);
     if (list === null) throw coded('SOLVER_WORKER_FAILED', 'values');
     const limit = 2 * internal.bound * size[1 - pl];
-    return list.map((value) => {
+    return apart(list.map((value) => {
       const typed = wholeTyped(value, 'Float64Array', size[pl]);
       if (!typed) throw coded('SOLVER_WORKER_FAILED', 'values of the wrong shape');
       for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(value[i]) <= limit)) throw coded('SOLVER_WORKER_FAILED', 'a value is out of range');
       return value;
-    });
+    }), 'values');
   }
 
   // A worker's exploitability answer: the gap (chip EV) or two gains, each value read once.

@@ -127,16 +127,21 @@ export function strategyQuery(spot, plan, addresses) {
   return listOf(addresses, addresses.length).map((address) => resolveAddress(spot, plan, address));
 }
 
+// The reaches valuesQuery has copied. One is held only by the solver's code that asked (the coordinator, the order),
+// never by a caller of the solver, so when it is checked again (the order checks what it is given) it is checked where it
+// is: one copy for a query in a thread, however many layers check it.
+const checkedReaches = new WeakSet();
+
 /**
  * A values query, checked before anything runs: the decision at `address` is player `pl`'s, and `opp` is the
  * opponent's reach there (a Float64Array of its hands, each in [0, 1], 0 for a hand holding a card dealt since the
- * root). Returns { at (resolveAddress), opp (a copy) }.
+ * root). Returns { at (resolveAddress), opp (a copy, or `opp` itself if it is a copy this made and checks again) }.
  */
 export function valuesQuery(spot, plan, address, pl, opp) {
   const at = resolveAddress(spot, plan, address);
   if ((pl !== 0 && pl !== 1) || at.player !== pl) throw coded('SOLVER_SPEC_INVALID', 'the player does not act there');
   if (plainTyped(opp, 'Float64Array')?.length !== spot.hands[1 - pl].c1.length) throw coded('SOLVER_SPEC_INVALID', 'reach');
-  const copy = Float64Array.from(opp);
+  const copy = checkedReaches.has(opp) ? opp : Float64Array.from(opp);
   for (let j = 0; j < copy.length; j += 1) if (!(copy[j] >= 0 && copy[j] <= 1)) throw coded('SOLVER_SPEC_INVALID', 'reach');
   // As cfr.js valuesAt takes it: no reach for a hand holding a card dealt since the root (the kernel's showdowns count on
   // it, and cfr.js's do not).
@@ -144,6 +149,7 @@ export function valuesQuery(spot, plan, address, pl, opp) {
   for (let j = 0; j < copy.length; j += 1) {
     if (copy[j] !== 0 && (at.cards.includes(c1[j]) || at.cards.includes(c2[j]))) throw coded('SOLVER_SPEC_INVALID', 'reach for a hand holding a dealt card');
   }
+  checkedReaches.add(copy);
   return { at, opp: copy };
 }
 
@@ -275,6 +281,11 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
 
   // ---- queries: of a stopped solve, nothing written
   // A strategy as a holder answered it: actions x n probabilities, the whole of its buffer (an answer is kept as it came).
+  // Each answer is that of its own decision or child: no two in one buffer.
+  const apart = (list, what) => {
+    if (new Set(list.map((value) => value.buffer)).size !== list.length) throw coded('SOLVER_INTERNAL', `${what} share a buffer`);
+    return list;
+  };
   function checkStrategy(value, { player, actions }) {
     const typed = wholeTyped(value, 'Float64Array', actions * size[player]);
     if (!typed) throw coded('SOLVER_INTERNAL', 'a strategy of the wrong shape');
@@ -303,7 +314,7 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
         group.at.forEach((k, x) => { out[k] = checkStrategy(list[x], found[k]); });
       });
     }
-    return out;
+    return apart(out, 'strategies');
   }
   // Player `pl`'s values at each child of its decision: the upper part's from the exits below it (only those slots
   // are evaluated), an entry's by its holder. A traversal of the order (slot sums from 0 in card order), so the numbers
@@ -320,12 +331,12 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
     }
     const answer = listOf(yield { kind: 'values', holder, address: part, pl, opp, actions }, actions);
     if (answer === null) throw coded('SOLVER_INTERNAL', 'values');
-    return answer.map((value) => {
+    return apart(answer.map((value) => {
       const typed = wholeTyped(value, 'Float64Array', size[pl]);
       if (!typed) throw coded('SOLVER_INTERNAL', 'values of the wrong shape');
       for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(value[i]) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a value is out of range');
       return value;
-    });
+    }), 'values');
   }
   // The first failure stays (breakWith may have come first). Whatever was thrown becomes a coded error without
   // converting it to text (asCoded), so a failure is always recorded; an allocation that fails inside a traversal

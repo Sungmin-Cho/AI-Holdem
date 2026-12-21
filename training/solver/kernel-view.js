@@ -16,6 +16,9 @@
 //     before anything is fetched, and so does a pass that had every strategy and asks for the values of another decision,
 //     or of the same one with another reach. A reach that is not a Float64Array of the opponent's hands fails it before
 //     anything is copied.
+// What a read is given is what the answer holds: a fetched vector itself, a strategy placeholder made once for its
+// decision in the pass, a zero vector made once for each player in the answer. solution.js only reads what it is given,
+// so reading a decision again makes nothing.
 import { createSolver } from './cfr.js';
 import { plainTyped } from './kernel-base.js';
 import { SOLUTION_LIMITS } from './solution.js';
@@ -59,14 +62,15 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
     compatibleExact: (p, opp, out) => base.compatibleExact(p, opp, out),
     averageStrategy(node) {
       if (!pass) throw coded('SOLVER_INTERNAL', 'read outside an answer');
-      const found = pass.strategies.get(node);
-      if (found) return Float64Array.from(found);
-      if (!pass.missedStrategies.has(node) && pass.strategies.size + pass.missedStrategies.size >= VIEW_LIMITS.strategies) {
-        throw fatal('strategies of too many decisions');
-      }
-      pass.missedStrategies.add(node);
+      const found = pass.strategies.get(node) ?? pass.missedStrategies.get(node);
+      if (found) return found;
+      if (pass.strategies.size + pass.missedStrategies.size >= VIEW_LIMITS.strategies) throw fatal('strategies of too many decisions');
+      // Only a decision of the tree has a placeholder (its shape is the tree's): anything else ends the answer first.
+      try { lazy.addressOf(node); } catch { throw fatal('not a decision of the tree'); }
       const actions = node.actions.length;
-      return new Float64Array(actions * size[node.player]).fill(1 / actions);
+      const placeholder = new Float64Array(actions * size[node.player]).fill(1 / actions);
+      pass.missedStrategies.set(node, placeholder);
+      return placeholder;
     },
     valuesAt(child, p, opp) {
       if (!pass) throw coded('SOLVER_INTERNAL', 'read outside an answer');
@@ -78,9 +82,9 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
       // from placeholders); one that missed none ends the answer on it (below).
       const known = pass.values.get(parent.node);
       if (known) {
-        if (sameBytes(known.opp, opp)) return Float64Array.from(known.list[parent.index]);
+        if (sameBytes(known.opp, opp)) return known.list[parent.index];
         pass.wrong ??= 'values asked again with another reach';
-        return new Float64Array(size[p]);
+        return pass.zero(p);
       }
       const missed = pass.missedValues.find((entry) => entry.node === parent.node);
       if (missed) {
@@ -88,19 +92,21 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
       } else if (pass.values.size + pass.missedValues.length >= VIEW_LIMITS.valueDecisions) {
         pass.wrong ??= 'values of too many decisions';
       } else pass.missedValues.push({ node: parent.node, p, opp: Float64Array.from(opp) });
-      return new Float64Array(size[p]);
+      return pass.zero(p);
     },
   };
 
   async function answer(run) {
     const strategies = new Map();
     const values = new Map();
+    const zeros = [null, null];
+    const zero = (p) => (zeros[p] ??= new Float64Array(size[p]));
     // Everything an answer is made of comes from the strategy of this iteration.
     const iteration = kernel.iteration;
     const same = () => { if (kernel.iteration !== iteration) throw coded('SOLVER_INTERNAL', 'the solve iterated during an answer'); };
     for (let n = 0; n < VIEW_LIMITS.passes; n += 1) {
       if (n > 0) { check(); same(); }
-      pass = { strategies, values, missedStrategies: new Set(), missedValues: [] };
+      pass = { strategies, values, zero, missedStrategies: new Map(), missedValues: [] };
       let result;
       let failure = null;
       try { result = run(); } catch (error) { failure = error; } finally { pass.done = true; }
@@ -109,7 +115,7 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
       if (ended) throw ended;
       if (missedStrategies.size > 0) {
         // The reaches of this pass came from placeholders: what it asked for values with is not what the next pass asks.
-        const nodes = [...missedStrategies];
+        const nodes = [...missedStrategies.keys()];
         const fetched = await kernel.strategies(nodes.map((node) => lazy.addressOf(node)));
         nodes.forEach((node, k) => strategies.set(node, fetched[k]));
         continue;
