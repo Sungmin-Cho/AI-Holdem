@@ -76,6 +76,8 @@ test('#486 the lobby attaches the table once the game epoch is known, and keeps 
   poll('two',null);assert.equal(table.getAttribute('src'),null,`${state}: the other game's table does not stay in its place`);
   poll('two','next');
   assert.deepEqual(loads.slice(1),[`/table?appGame=two&epoch=next${terminal}`],`${state}: another game waits for its own epoch`);
+  poll('one',null);poll('two','next');
+  assert.deepEqual(loads.slice(2),[`/table?appGame=two&epoch=next${terminal}`],`${state}: a table that was taken away is attached again`);
  }
 });
 test('#486 the record button leaves the table to the next poll while the game epoch is unknown',()=>{
