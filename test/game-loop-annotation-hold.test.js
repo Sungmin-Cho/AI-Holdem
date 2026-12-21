@@ -64,6 +64,21 @@ test('#478 an annotation whose machine row is already published is not held', ()
   assert.deepEqual(annotationRowsOwed(stale), []);
 });
 
+test('#478 only the exact status "published" ends a row being owed: the machine flush compares the status whole', () => {
+  // unpublishedEnvelope keeps every item whose status is not exactly 'published' (item.status !== 'published'). The writers
+  // put only 'evaluated' or 'published' there, but the authority reader takes any value, and an annotation that was sealed
+  // earlier stays queued whatever the item's status says now. The machine flush would publish such a row, so the annotation
+  // waits for it — whatever the word begins with, contains, goes on to, or is made of once it is cut at a character, lowered,
+  // trimmed or turned into a string.
+  const ask = (status) => annotationRowsOwed(authority({ items: [item('e1', { status })], queue: 'all', annotations: { e1: note() } }));
+  assert.deepEqual(ask('published'), []);
+  assert.deepEqual(ask('evaluated'), ['e1']);
+  for (const status of ['published@pending', 'published:pending', 'unpublished', 'publishedX', 'Published', ' published', 'published ',
+    'pub', '', undefined, null, 1, true, {}, ['published']]) {
+    assert.deepEqual(ask(status), ['e1'], `status ${JSON.stringify(status) ?? String(status)}`);
+  }
+});
+
 test('#478 a row the machine flush no longer owes (no queue entry, e.g. applied by a migrated attempt) does not hold', () => {
   const auth = authority({ items: [item('e1')], queue: {}, annotations: { e1: note() } });
   assert.deepEqual(annotationRowsOwed(auth), []);
