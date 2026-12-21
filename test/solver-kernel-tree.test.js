@@ -17,13 +17,15 @@ import { scanModule } from './helpers/module-scan.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // Every node in traversal order with all its fields in their order (`children` stands as its length, in its own place),
-// the children below it, and the result's counts and keys.
+// the children below it, and the result's counts and keys. JSON writes -0 as 0: a -0 is written as its own value, so a
+// change of sign at zero (a pot or an amount computed differently) changes the digest.
+const signed = (key, value) => (Object.is(value, -0) ? { negativeZero: true } : value);
 function treeDigest(tree) {
   const hash = createHash('sha256');
   (function visit(node) {
     const own = {};
     for (const key of Object.keys(node)) own[key] = key === 'children' ? `children:${node.children.length}` : node[key];
-    hash.update(JSON.stringify(own));
+    hash.update(JSON.stringify(own, signed));
     hash.update('\n');
     if (node.children) {
       hash.update(`[${node.children.length}\n`);
@@ -60,7 +62,8 @@ function fixtures() {
   return list;
 }
 
-// buildTree's output at main dbc64e0, before the block builder was extracted: [digest, decision count].
+// buildTree's output at main dbc64e0, before the block builder was extracted: [digest, decision count]. Made by running
+// treeDigest above over dbc64e0's own buildTree (a `git archive` of that commit), so -0 is pinned as it built it.
 const PINNED = {
   'river-light-s100': ['3ed859623f349905d4569243e82636e48539c62704e4389adeec51bc7cfad3e9', 6],
   'turn-light-s100': ['67234ade1dea5a28156c91fd230be187b3a5c6e10d3df0f9607edac971568e9c', 1830],
@@ -93,6 +96,12 @@ const PINNED = {
   'flop-light-s5': ['c08ddfd821a0e487b49851eed594796dbe1efc7ac96d8af8691a90ad9eca269a', 57240],
   'flop-light-s0': ['b70767cd58786e5bc4a9d5a37aa074651256a0603f645a225f322d078f1f4a3c', 0],
 };
+
+test('the tree digest tells -0 from 0', () => {
+  const tree = (amount) => ({ root: { type: 'showdown', amount }, decisions: [], terminals: 1, chances: 0 });
+  assert.notEqual(treeDigest(tree(-0)), treeDigest(tree(0)));
+  assert.equal(treeDigest(tree(0)), treeDigest(tree(0)));
+});
 
 test('buildTree builds exactly the trees it built before the block builder was extracted', () => {
   const list = fixtures();
@@ -175,7 +184,7 @@ test('the templates of one street are shared: a template stands for every block 
 test('the kernel files import nothing from node: or tools/ (pure, like the rest of training/)', () => {
   const dir = path.join(ROOT, 'training/solver');
   const files = fs.readdirSync(dir).filter((name) => /^kernel.*\.js$/.test(name));
-  assert.deepEqual(files.sort(), ['kernel-base.js', 'kernel-split.js', 'kernel-spot.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel.js']);
+  assert.deepEqual(files.sort(), ['kernel-base.js', 'kernel-split.js', 'kernel-spot.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel-view.js', 'kernel.js']);
   for (const name of files) {
     const scan = scanModule(fs.readFileSync(path.join(dir, name), 'utf8'));
     assert.deepEqual(scan.unresolved, [], `${name}: every load is a literal`);
