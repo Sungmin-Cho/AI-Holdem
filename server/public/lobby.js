@@ -261,13 +261,17 @@ function render() {
   for (const id of ["resume", "restart", "modes", "end"])
     $(id).disabled = busy || !paused;
   if (!paused && !stopping) $("pause-dialog").close();
-  // #486: a poll without an epoch attaches nothing. A frame is attached once per game, and one attached with a
-  // null epoch would be refused for good; the next poll brings the epoch.
   if (!snapshot.gameId || (selecting && terminal)) {
     frameId=null;$("table").removeAttribute('src');
-  } else if (snapshot.gameEpoch && frameId!==snapshot.gameId && ['playing','paused','pausing','stopping','finalizing','completed','ended'].includes(s)) {
-    frameId=snapshot.gameId;
-    $("table").src=`/table?${new URLSearchParams({appGame:snapshot.gameId,epoch:snapshot.gameEpoch,...(terminal?{terminal:'1'}:{})})}`;
+  } else if (frameId!==snapshot.gameId && ['playing','paused','pausing','stopping','finalizing','completed','ended'].includes(s)) {
+    // #486: a frame is attached once per game, and one attached with a null epoch would be refused for good. A poll
+    // without an epoch only takes another game's table away; the next poll brings the epoch.
+    if (snapshot.gameEpoch) {
+      frameId=snapshot.gameId;
+      $("table").src=`/table?${new URLSearchParams({appGame:snapshot.gameId,epoch:snapshot.gameEpoch,...(terminal?{terminal:'1'}:{})})}`;
+    } else {
+      frameId=null;$("table").removeAttribute('src');
+    }
   }
   // Shell extras live outside render(): tests run this function alone in a VM.
   if (typeof paintShell === "function") paintShell();

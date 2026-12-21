@@ -116,7 +116,10 @@ test('#486 a private JSON read refuses a file over its size at once, also one th
   // The opened file is over the size and its name has moved on: the size decides, not the replacement.
   assertRefused(duringOpens(large.file, [() => replaceFile(large.file, { n: 1 })], () => readPrivateJson(large.file, 100)), 1, 'opened and replaced');
   const small = fixture();
-  assertRefused(duringOpens(small.file, [() => replaceFile(small.file, big(1))], () => readPrivateJson(small.file, 100)), 2, 'the replacement');
+  assertRefused(duringOpens(small.file, [() => replaceFile(small.file, big(1))], () => readPrivateJson(small.file, 100)), 1, 'the replacement');
+  const later = fixture();
+  assertRefused(duringOpens(later.file, [() => replaceFile(later.file, { n: 1 }), () => replaceFile(later.file, big(2))],
+    () => readPrivateJson(later.file, 100)), 2, 'the replacement of a replacement');
 });
 
 test('#486 a private JSON read refuses a second link, a symbolic link and a directory that were there before it', () => {
@@ -147,13 +150,32 @@ test('#486 a missing file and one deleted under the read keep their own error', 
   assert.deepEqual({ opens: gone.seen.opens, left: gone.seen.open.size }, { opens: 1, left: 0 });
 });
 
-// What the name gives, as the stat of it reads: `nlink` links, and another file's ID when `other`.
-function nameReads(file, { nlink, other = false }, run) {
+// On Windows an open fails while another process renames over the name.
+test('#486 an open that fails after a replacement keeps its own error and leaves nothing open', () => {
+  const { file } = fixture();
+  const original = fs.openSync;
+  const { value, error, seen } = duringOpens(file, [() => {
+    replaceFile(file, { n: 1 });
+    const counted = fs.openSync;
+    fs.openSync = function (target, ...rest) {
+      if (target === file) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+      return counted.call(fs, target, ...rest);
+    };
+  }], () => readPrivateJson(file));
+  assert.equal(fs.openSync, original);
+  assert.equal(value, undefined);
+  assert.equal(error?.code, 'EPERM');
+  assert.deepEqual({ opens: seen.opens, left: seen.open.size }, { opens: 1, left: 0 });
+});
+
+// What the name gives, as the stat of it reads: `nlink` links, and another file's ID when `other` names its field.
+const readsAs = (stat, fields) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, fields);
+function nameReads(file, { nlink = 1n, other = null }, run) {
   const original = fs.lstatSync;
   fs.lstatSync = function (target, ...rest) {
     const stat = original.call(fs, target, ...rest);
     if (target !== file) return stat;
-    return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { nlink }, other ? { ino: stat.ino + 1n } : {});
+    return readsAs(stat, { nlink, ...(other ? { [other]: stat[other] + 1n } : {}) });
   };
   try { return run(); } finally { fs.lstatSync = original; }
 }
@@ -162,7 +184,28 @@ function nameReads(file, { nlink, other = false }, run) {
 test('#486 a name that still gives the opened file without a link is that file, and another one without a link is refused', () => {
   const { file } = fixture();
   assert.deepEqual(nameReads(file, { nlink: 0n }, () => readPrivateJson(file)), { n: 0 });
-  assertRefused(nameReads(file, { nlink: 0n, other: true }, () => duringOpens(file, [], () => readPrivateJson(file))), 1, 'another file');
+  assertRefused(nameReads(file, { nlink: 0n, other: 'ino' }, () => duringOpens(file, [], () => readPrivateJson(file))), 1, 'another file');
+});
+
+test('#486 a file of the same number on another device is another file', () => {
+  const { file } = fixture();
+  assertRefused(nameReads(file, { other: 'dev' }, () => duringOpens(file, [], () => readPrivateJson(file))), ATTEMPTS, 'another device');
+});
+
+test('#486 an opened file that has lost its link is not read, even if the name still gives its ID', () => {
+  const { file } = fixture();
+  const original = fs.fstatSync;
+  let looks = 0;
+  fs.fstatSync = function (fd, ...rest) {
+    const stat = original.call(fs, fd, ...rest);
+    looks += 1;
+    return looks === 1 ? readsAs(stat, { nlink: 0n }) : stat;
+  };
+  try {
+    const { value, error, seen } = duringOpens(file, [], () => readPrivateJson(file));
+    assert.ifError(error);
+    assert.deepEqual({ value, opens: seen.opens, reads: seen.reads }, { value: { n: 0 }, opens: 2, reads: 1 });
+  } finally { fs.fstatSync = original; }
 });
 
 test('#486 a second link made between the two looks at the opened file is refused', () => {

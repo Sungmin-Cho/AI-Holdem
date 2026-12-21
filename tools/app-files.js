@@ -47,7 +47,8 @@ export function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
         stat.nlink <= 1 &&
         stat.size <= maxBytes &&
         current.isFile() && // lstat: a symbolic link is not one
-        current.nlink <= 1;
+        current.nlink <= 1 &&
+        current.size <= maxBytes;
       const same = current.dev === stat.dev && current.ino === stat.ino;
       // Mid-rename the name can still give the opened file with its link gone: it is that file all the same.
       if (safe && same && stat.nlink === 1)

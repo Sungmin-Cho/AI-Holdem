@@ -73,7 +73,8 @@ test('#486 the lobby attaches the table once the game epoch is known, and keeps 
   poll('one',null);assert.deepEqual(loads,[],`${state}: no frame without an epoch`);
   poll('one','epoch');poll('one',null);poll('one','epoch');
   assert.deepEqual(loads,[`/table?appGame=one&epoch=epoch${terminal}`],`${state}: one frame, with the epoch`);
-  poll('two',null);poll('two','next');
+  poll('two',null);assert.equal(table.getAttribute('src'),null,`${state}: the other game's table does not stay in its place`);
+  poll('two','next');
   assert.deepEqual(loads.slice(1),[`/table?appGame=two&epoch=next${terminal}`],`${state}: another game waits for its own epoch`);
  }
 });
