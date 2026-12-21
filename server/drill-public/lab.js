@@ -293,7 +293,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { lose(code); withdraw(); state[slot] = code; return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
-    if (code === 'LAB_NOT_FOUND') {
+    if (code === 'LAB_NOT_FOUND' || code === 'FLOP_GONE') {
       unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error';
       // (What solving a flop spot again takes is asked for, if that is not known any more.)
       if (isFlop()) void enqueue(show);
@@ -301,6 +301,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state[slot] = code;
     if (serviceLost(code)) lose(code);
   }
+  // What a request about the solve on the page heard: that it is gone. A flop's spot is still there, and is solved again as it
+  // is (one that is gone too says so as what it takes is asked for, `flopSpotGone`).
+  const goneAs = (code) => (code === 'LAB_NOT_FOUND' && isFlop() ? 'FLOP_GONE' : code);
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
   function refuse(code, again, valid = () => true, about = 'spot') {
     if (retryable(code)) { state.error = code; state.retry = { again, valid, about }; } else failure(code);
@@ -415,7 +418,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The service does not know that flop spot any more. It always knows the spot of the solve it has: so the solve is gone too,
   // whatever is still on the screen of it, and whichever request heard of it.
   function flopSpotGone(spotId) {
-    if (isFlop() && state.spot.spotId === spotId && state.solve) failure('LAB_NOT_FOUND');
+    if (!isFlop() || state.spot.spotId !== spotId) return;
+    if (state.solve) failure('LAB_NOT_FOUND');
+    for (const slot of ['error', 'readError']) if (state[slot] === 'FLOP_GONE') state[slot] = 'LAB_NOT_FOUND';
   }
   /** What a solve of the flop spot takes with the settings as they are: asked for whenever it is not known. */
   async function estimateNow() {
@@ -619,7 +624,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (state.stopping === id) state.stopping = null;
         if (stopped.ok) { if (flop && state.solve?.solveId === id) await stands(stopped.solve, { current }); return; }
         if (flop && stopped.code === 'LAB_FAILED' && state.solve?.solveId === id) { flopFailed(); return; }
-        failure(stopped.code, 'readError');
+        failure(goneAs(stopped.code), 'readError');
       } finally { if (state.stopping === id) state.stopping = null; }
     });
   }
@@ -648,7 +653,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (answer.code === 'DISPOSED') return false;
     if (flop && answer.code === 'LAB_FAILED') { flopFailed(); return false; }
     if (!answer.ok) {
-      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(answer.code, 'progressError'); return false; }
+      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(goneAs(answer.code), 'progressError'); return false; }
       // A look made on the side (for a read nobody waits for) says nothing when it fails; the next read will.
       if (quiet) return false;
       state.progressError = answer.code;
@@ -754,7 +759,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     };
     if (!answer.ok) {
       // A failure that is about the whole page is acted on whoever asked.
-      if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(answer.code, 'readError'); return null; }
+      if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(goneAs(answer.code), 'readError'); return null; }
       // A flop solve that failed: nothing read of it holds any more, whoever asked for this and however long ago.
       if (answer.code === 'LAB_FAILED' && flop && body.solveId === state.solve?.solveId) { flopFailed(); emit(); return null; }
       // (Of a flop that has left the screen since: what is wanted of it is asked for as it comes back.)

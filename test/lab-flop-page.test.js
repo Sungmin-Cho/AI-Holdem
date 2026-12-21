@@ -829,6 +829,38 @@ test('a flop spot the service does not know any more: its solve is gone too, whi
   });
 });
 
+test('a flop solve that was let go of while it was off the screen: as the page comes back it says so, and that its spot can be solved again as it is', async (t) => {
+  const ways = {
+    'a cover': [(page) => page.controller.hide(), (page) => page.controller.resume()],
+    'another tab': [(page) => page.controller.setMode('trainer'), (page) => page.controller.setMode('spot')],
+  };
+  for (const [what, [leave, back]] of Object.entries(ways)) for (const state of ['done', 'running']) for (const spot of ['kept', 'gone too']) await t.test(`${what}, ${state}, its spot ${spot}`, async (tt) => {
+    const page = await open(tt);
+    if (state === 'done') await stoppedFlop(page); else await runningFlop(page);
+    const { svc } = page;
+    await leave(page);
+    await page.settled();
+    // Nobody asked about it for a quarter of an hour.
+    svc.solve = null;
+    if (spot === 'gone too') svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
+    const since = sinceNow(page);
+    await back(page);
+    await page.settled();
+    since.nothing('as it comes back');
+    assert.deepEqual([page.controller.state.solve, page.line()], [null, '']);
+    if (spot === 'gone too') { assert.equal(page.status(), labError('LAB_NOT_FOUND')); return; }
+    assert.equal(page.status(), labError('FLOP_GONE'));
+    assert.match(page.status(), /내려갔습니다.*스팟은 그대로.*"풀기"/);
+    // And so it is: the same spot, solved anew, with the notice gone.
+    assert.deepEqual([page.$('flop-solve').hidden, page.$('flop-solve').disabled], [false, false]);
+    page.$('flop-solve').click();
+    await page.settled();
+    assert.equal(svc.sent('/api/lab/spot').length, 1, 'the spot was not made again');
+    assert.equal(page.controller.state.solve.spotId, svc.spot.spotId);
+    assert.notEqual(page.status(), labError('FLOP_GONE'));
+  });
+});
+
 test('a look at a flop solve that is due waits for its turn: nothing that ends before it puts it off', async (t) => {
   const page = await open(t);
   await stoppedFlop(page);
