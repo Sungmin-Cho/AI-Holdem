@@ -22,11 +22,13 @@ import { V3_BANDS } from '../../shared/reference-coverage-v3.js';
 import { cardInt, classOfCards } from '../../shared/poker-eval.js';
 import { COACH_RANGE_METHOD, reweightRange } from '../ranges/coach-estimate.js';
 import { BOARD_CARDS, actionIndex } from './tree.js';
-import { SOLVED_STREETS, SPOT_LIMITS, SPOT_SCHEMA_VERSION, normalizeSpec, prepareSpot } from './spot.js';
+import { SPOT_LIMITS, SPOT_SCHEMA_VERSION, normalizeSpec, prepareSpot } from './spot.js';
 import { treePreset } from './presets.js';
 import { preflopSituation, situationKeys } from './preflop.js';
 
 export const HOST_ID = 'user';
+// The streets whose decisions become spots. (The lab solves preset flops too, spot.js SOLVED_STREETS.)
+export const REPLAY_STREETS = Object.freeze(['turn', 'river']);
 // Why a decision cannot be solved.
 //   street            not a turn or river decision
 //   forced            the engine acted for a player at or before the decision
@@ -314,7 +316,7 @@ function preflopLine(prefix, seated, bb) {
 function analyze(prefix, chartOf, tree, memo = null, trace = null) {
   // An ante hand is refused whatever the street: the whole hand is outside the model.
   if (prefix.rulesVersion === 3) return refuse('ante');
-  if (!SOLVED_STREETS.includes(prefix.street)) return refuse('street');
+  if (!REPLAY_STREETS.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');
   if (!prefix.startStacks || !prefix.blinds || !prefix.hole) return refuse('evidence');

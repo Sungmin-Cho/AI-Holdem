@@ -1,0 +1,739 @@
+// The lab service and its HTTP routes for a flop spot (#445). While a measurement run is open, whatever is asked about a
+// flop solve is GRID_LOCKED, to the byte the same for one solve as for another; otherwise it is what a turn or river
+// solve says. And what the flop alone has: settings, an estimate, a queue that does not hold a request for ever, a game
+// that is looked for on a timer, a failed child that is let go of.
+// The solver is the child's own job in this process, on stand-in kernel workers (test/helpers/lab-flop-worker.mjs).
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createLabService, LAB_LIMITS, LIMITS_VERSION } from '../tools/lab-service.js';
+import { createPushFoldLab } from '../tools/pushfold-lab-service.js';
+import { startDrillServer } from '../tools/drill-server.js';
+import { labGate } from '../tools/drill-cli.js';
+import { CHILD_BYTES } from '../tools/lab-solver-job.js';
+import { FLOP_MAX_ACTIONS, flopBytes, perIterationMs } from '../training/solver/flop-limits.js';
+import { estimateKernelBytes } from '../training/solver/kernel-split.js';
+import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
+
+const holdLoop = setInterval(() => {}, 1000);
+after(() => clearInterval(holdLoop));
+const unhandled = [];
+process.on('unhandledRejection', (reason) => { unhandled.push(reason); });
+
+const TOKEN = 'lab-flop-token';
+const FLOP = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', board: ['Ks', '9d', '4c'], tree: 'minimal', depth: 5 };
+const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
+const KEYS = ['6max-100bb-btn-rfi-v3', '6max-100bb-bb-vs-btn-open-v3'];
+// The same spot and tree with ranges that converge within 16 iterations (by the 15th) and with ranges that do not.
+const QUICK = [{ AA: 1 }, { KK: 1 }];
+const SLOW = [{ AA: 1, KQs: 1, T9s: 1, '87s': 1, A5s: 1, QJs: 1 }, { QQ: 1, AKo: 1, JTs: 1, 99: 1, '98s': 1, KJo: 1 }];
+const GIB = 1024 ** 3;
+
+const training = (store, name) => path.join(store, '.training', name);
+const ledger = (store) => (fs.existsSync(training(store, 'grid-exposure-log.json')) ? JSON.parse(fs.readFileSync(training(store, 'grid-exposure-log.json'), 'utf8')).rows : []);
+const session = (store, value) => { fs.mkdirSync(path.join(store, '.training'), { recursive: true }); if (value === null) fs.rmSync(training(store, 'drill-session.json'), { force: true }); else fs.writeFileSync(training(store, 'drill-session.json'), JSON.stringify(value)); };
+const codeOf = async (promise) => { try { await promise; return null; } catch (error) { return error.code ?? String(error); } };
+const errorOf = async (promise) => { try { await promise; } catch (error) { return error; } throw new Error('nothing was refused'); };
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+async function until(found, what = 'it happens') { for (let k = 0; k < 4000; k += 1) { const got = await found(); if (got) return got; await sleep(2); } throw new Error(`not in time: ${what}`); }
+const locked = (store) => fs.existsSync(training(store, 'drill.lock.d'));
+
+/** A lab on a store of its own, its solver in this process. `said` is what it was given to send, as it was given. */
+function lab(t, { workers = {}, ...options } = {}) {
+  const store = options.store ?? createOwnedTempDir('lab-flop');
+  const solver = flopWorkers(workers);
+  const service = createLabService({ storeDir: store, createWorker: solver.createWorker, threads: () => 2, playing: () => false, maxThreads: 8, ...options });
+  t.after(() => service.dispose().catch(() => {}));
+  const said = [];
+  const send = Object.assign((payload) => { said.push({ payload: structuredClone(payload), locked: locked(store) }); },
+    { refuse: (error) => { said.push({ code: error.code, locked: locked(store), error }); } });
+  const spot = async (ranges = QUICK, over = {}) => {
+    const { spotId } = await service.spot({ ...FLOP, ...over }, () => {});
+    return ranges ? (await service.editSpot({ spotId, ranges }, () => {})).spotId : spotId;
+  };
+  /** Solves to the end and gives the last status. */
+  const solved = async (spotId, options = {}) => {
+    const { solveId } = await service.solve({ spotId, ...options });
+    return until(async () => { const status = await service.status(solveId); return status.state === 'running' || status.state === 'starting' ? null : status; }, 'the solve ends');
+  };
+  return { store, service, made: solver.made, said, send, spot, solved };
+}
+/** The same behind the study server; `ask` gives the status and the body's text. */
+async function served(t, options) {
+  const it = lab(t, options);
+  const handle = await startDrillServer({ storeDir: it.store, token: TOKEN, labService: it.service });
+  t.after(() => handle.close());
+  const ask = async (method, route, body) => {
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, { method, headers: { 'x-drill-token': TOKEN, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, type: response.headers.get('content-type'), text: await response.text() };
+  };
+  const json = async (...args) => { const { status, text } = await ask(...args); return { status, ...JSON.parse(text) }; };
+  return { ...it, ask, json, port: handle.port };
+}
+
+// ---------------------------------------------------------------- the measurement run (the design's §6.1)
+test('during a measurement run every flop response is the same bytes for a solve that converged and one that did not', async (t) => {
+  const answered = [];
+  for (const [label, ranges, options] of [['converged', QUICK, {}], ['not converged', SLOW, {}], ['still running', SLOW, { running: true }]]) {
+    const { store, ask, service, made, spot, solved } = await served(t);
+    const river = (await service.spot(RIVER, () => {})).spotId;
+    const spotId = await spot(ranges);
+    let status;
+    if (options.running) {
+      status = await service.solve({ spotId, iterations: 1000 });
+      await until(async () => (await service.status(status.solveId)).state === 'running');
+    } else status = await solved(spotId, { iterations: 16 });
+    if (label === 'converged') assert.deepEqual([status.state, status.converged, status.stopped], ['done', true, 'goal'], label);
+    if (label === 'not converged') assert.deepEqual([status.state, status.converged, status.stopped, status.iteration], ['done', false, 'target', 16], label);
+    const { solveId } = status;
+    const revision = status.revision ?? 7;
+    const posted = made[0].posted.length;
+    const rows = ledger(store).length;
+    session(store, openRun());
+    const node = (more) => ['POST', 'node', { solveId, path: [], ...more }];
+    const asked = [
+      ['GET', `solve?id=${solveId}`], ['POST', 'solve', { spotId, iterations: 1000 }], ['POST', 'solve', { spotId, iterations: 1 }], ['POST', 'solve', { spotId, threads: 1 }],
+      ['POST', 'solve', { spotId, threads: 1, replace: solveId.replace(/./g, 'e') }],
+      node({ revision }), node({ revision: revision + 1 }), node({}), node({ path: [9] }), node({ detail: 'AA' }), node({ side: 0, hand: ['Ah', 'Ad'] }),
+      ['POST', 'deal', { solveId }], ['POST', 'deal', { solveId, side: 1, revision }],
+      ['POST', 'grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision }], ['POST', 'answer', { questionId: 'a'.repeat(24), action: 0 }],
+      ['POST', 'estimate', { spotId }], ['POST', 'estimate', { spotId, threads: 1, memoryShare: 0.5 }], ['POST', 'spot-ranges', { spotId }], ['POST', 'spot-edit', { spotId, ranges }],
+      ['POST', 'spot', FLOP],
+      // Another solve that this one keeps from starting: of a flop solve, only which it is.
+      ['POST', 'solve', { spotId: river }], ['POST', 'pushfold-solve', { seats: 2, stacksBb: [10, 10], ante: false, payouts: null }],
+      ['POST', 'stop', { solveId }], ['GET', `solve?id=${solveId}`], node({ revision }),
+    ];
+    const answers = [];
+    for (const [method, route, body] of asked) {
+      const { status: code, type, text } = await ask(method, route, body);
+      answers.push([`${method} ${route.split('?')[0]}`, code, type, text.replaceAll(solveId, 'SOLVE').replaceAll(spotId, 'SPOT')]);
+    }
+    for (const [route, code, , text] of answers.filter((_, k) => ![20, 21].includes(k))) assert.deepEqual([code, text], [409, '{"ok":false,"code":"GRID_LOCKED"}'], `${label}: ${route}`);
+    for (const k of [20, 21]) assert.deepEqual(answers[k].slice(1, 2).concat(answers[k][3]), [409, '{"ok":false,"code":"LAB_OCCUPIED","solve":{"solveId":"SOLVE","spotId":"SPOT","street":"flop"}}'], `${label}: ${answers[k][0]}`);
+    assert.equal(ledger(store).length, rows, 'nothing is recorded as shown');
+    // What reached the solver: the reads (whose answers did not leave) and the stop; no request to go on.
+    assert.deepEqual([...new Set(made[0].types().slice(posted))].sort(), ['node', 'stop'], label);
+    assert.equal(made.length, 1, 'no other solver was started');
+    answered.push(JSON.stringify(answers));
+  }
+  assert.equal(answered[1], answered[0]);
+  assert.equal(answered[2], answered[0]);
+});
+
+test('during a measurement run stop stops the flop solve', async (t) => {
+  const { store, ask, json, made, spot } = await served(t);
+  const spotId = await spot(SLOW);
+  const { solve: { solveId } } = await json('POST', 'solve', { spotId, iterations: 1000 });
+  await until(async () => ((await json('GET', `solve?id=${solveId}`)).solve.iteration ?? 0) > 0);
+  session(store, openRun());
+  assert.deepEqual(await ask('POST', 'stop', { solveId }).then(({ status, text }) => [status, text]), [409, '{"ok":false,"code":"GRID_LOCKED"}']);
+  await sleep(40);
+  session(store, null);
+  const stopped = (await json('GET', `solve?id=${solveId}`)).solve;
+  assert.deepEqual([stopped.state, stopped.stopped, stopped.running], ['done', 'stopped', false]);
+  assert.ok(stopped.iteration > 0 && stopped.iteration < 1000);
+  await sleep(40);
+  assert.equal((await json('GET', `solve?id=${solveId}`)).solve.iteration, stopped.iteration, 'it does not go on');
+  assert.deepEqual(made[0].types().filter((type) => type === 'stop').length, 1);
+});
+
+test('the first status after a measurement run closes is the full status', async (t) => {
+  const { store, json, service, spot, solved } = await served(t);
+  const river = await solved((await service.spot(RIVER, () => {})).spotId, { iterations: 2 });
+  const spotId = await spot();
+  const before = await solved(spotId, { iterations: 30, replace: river.solveId });
+  for (const mode of ['assessment', 'retest', 'transfer']) {
+    session(store, openRun(mode));
+    assert.equal((await json('GET', `solve?id=${before.solveId}`)).code, 'GRID_LOCKED');
+    session(store, null);
+    const { status, ok, solve } = await json('GET', `solve?id=${before.solveId}`);
+    assert.deepEqual([status, ok, solve], [200, true, before], mode);
+  }
+  assert.deepEqual(Object.keys(before), Object.keys(river), 'the same as a river solve says');
+  assert.deepEqual([before.revision, before.hands], [before.iteration, [6, 3]]);
+});
+
+// ---------------------------------------------------------------- decided where it is written
+test('what a status or a question is told is decided under the lock: the solve failed, or was replaced, while it waited', async (t) => {
+  for (const [what, expected] of [['fails', { status: 'failed', node: 'LAB_FAILED', stop: 'LAB_FAILED' }], ['is replaced', { status: 'LAB_NOT_FOUND', node: 'LAB_NOT_FOUND', stop: 'LAB_NOT_FOUND' }]]) {
+    const { store, service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000 } });
+    const spotId = await spot();
+    const other = await spot(SLOW);
+    const { solveId, revision } = await solved(spotId, { iterations: 5 });
+    // Another process of ours holds the drill lock: everything waits.
+    let let_go;
+    const { withDrillLock } = await import('../tools/drill-cli.js');
+    const holding = withDrillLock(store, () => new Promise((resolve) => { let_go = resolve; }));
+    await until(() => let_go);
+    const status = service.status(solveId).then((solve) => solve.state, (error) => error.code);
+    const node = codeOf(service.node({ solveId, path: [], revision }, () => {}));
+    const stop = codeOf(service.stop(solveId));
+    await until(() => made[0].types().includes('node') && made[0].types().includes('stop'));
+    await sleep(20);
+    if (what === 'fails') made[0].lose();
+    else void codeOf(service.solve({ spotId: other, iterations: 5, replace: solveId }));
+    await until(() => made[0].terminated);
+    let_go();
+    await holding;
+    assert.deepEqual({ status: await status, node: await node, stop: await stop }, expected, what);
+  }
+});
+
+test('a client that hung up while its request waited for the lock is written nothing', async (t) => {
+  const { store, service, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000 } });
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 5 });
+  const { withDrillLock } = await import('../tools/drill-cli.js');
+  for (const asked of [(send) => service.status(solveId, send), (send) => service.stop(solveId, send), (send) => service.node({ solveId, path: [], revision }, send),
+    (send) => service.node({ solveId, path: [], revision: revision + 1 }, send), (send) => service.solve({ spotId, iterations: 9 }, send), (send) => service.estimate({ spotId }, send), (send) => service.deal({ solveId }, send)]) {
+    const written = [];
+    let gone = false;
+    const send = Object.assign((payload) => written.push(payload), { refuse: (error) => written.push(error), gone: () => gone });
+    let let_go;
+    const holding = withDrillLock(store, () => new Promise((resolve) => { let_go = resolve; }));
+    await until(() => let_go);
+    const told = codeOf(asked(send));
+    await sleep(15);
+    gone = true;
+    let_go();
+    await holding;
+    assert.equal(await told, 'CLIENT_GONE');
+    assert.deepEqual(written, []);
+  }
+  assert.equal((await service.status(solveId)).iteration, 5, 'the request to go on was not taken either');
+});
+
+test('every answer and every refusal about a flop solve is written while the drill lock is held', async (t) => {
+  const { service, said, send, spot, solved } = lab(t);
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 5 });
+  await service.status(solveId, send);
+  await service.node({ solveId, path: [], revision }, send);
+  await service.estimate({ spotId }, send);
+  await service.stop(solveId, send);
+  await service.solve({ spotId, iterations: 6 }, send);
+  assert.deepEqual(said.splice(0).map((one) => [one.code, one.locked]), Array.from({ length: 5 }, () => [undefined, true]));
+  await until(async () => (await service.status(solveId)).state === 'done');
+  const refusals = [
+    [() => service.node({ solveId, path: [], revision: 99 }, send), 'LAB_STALE'], [() => service.node({ solveId, path: [9] }, send), 'LAB_SPEC_INVALID'],
+    [() => service.node({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'] }, send), 'LAB_SPEC_INVALID', 'flop-hand'],
+    [() => service.deal({ solveId }, send), 'LAB_SPEC_INVALID', 'flop-trainer'], [() => service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0 }, send), 'LAB_SPEC_INVALID', 'flop-trainer'],
+    [() => service.answer({ questionId: 'a'.repeat(24), action: 0 }, send), 'LAB_QUESTION_GONE'],
+    [() => service.solve({ spotId, threads: 1 }, send), 'LAB_OCCUPIED'], [() => service.solve({ spotId, threads: 99 }, send), 'LAB_SPEC_INVALID'],
+    [() => service.estimate({ spotId, memoryShare: 0.7 }, send), 'LAB_SPEC_INVALID'], [() => service.spot({ ...FLOP, depth: 7 }, send), 'LAB_SPEC_INVALID'],
+    [() => service.spot({ ...FLOP, tree: 'standard', depth: 100 }, send), 'LAB_TOO_LARGE', 'shape'],
+    [() => service.editSpot({ spotId, ranges: [{ KK: 1 }, { KK: 0 }] }, send), 'LAB_RANGE_EMPTY'],
+  ];
+  for (const [ask, code, reason] of refusals) {
+    const error = await errorOf(ask());
+    assert.deepEqual([error.code, error.reason], [code, reason], code);
+    assert.deepEqual(said.splice(0).map((one) => [one.code, one.error.reason, one.locked]), [[code, reason, true]]);
+  }
+});
+
+test('a run that opens between a flop answer and its way out stops it, what was computed and what was refused alike', async (t) => {
+  let arm = false;
+  // The run opens as the gate is asked, after everything before it was worked out.
+  const { store, service, said, send, spot, solved, made } = lab(t, { gate: (dir, hooks) => { if (arm) session(store_(), openRun()); return labGate(dir, hooks); } });
+  function store_() { return store; }
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 5 });
+  for (const ask of [() => service.status(solveId, send), () => service.node({ solveId, path: [], revision }, send), () => service.node({ solveId, path: [], revision: 99 }, send),
+    () => service.estimate({ spotId }, send), () => service.stop(solveId, send), () => service.solve({ spotId, iterations: 9 }, send), () => service.spot(FLOP, send), () => service.spot({ ...FLOP, tree: 'standard', depth: 100 }, send)]) {
+    session(store, null);
+    const rows = ledger(store).length;
+    arm = true;
+    const error = await errorOf(ask());
+    arm = false;
+    assert.deepEqual([error.code, error.reason, said.length, ledger(store).length], ['GRID_LOCKED', undefined, 0, rows]);
+  }
+  session(store, null);
+  assert.equal((await service.status(solveId)).iteration, 5, 'the request to go on was not taken');
+  assert.equal(made[0].types().includes('more'), false);
+});
+
+// ---------------------------------------------------------------- starting
+test('a flop solve is accepted under the lock, before its child stands ready; a run that is open starts none and says nothing of whether it fits', async (t) => {
+  const { store, service, said, send, spot, made } = lab(t);
+  const spotId = await spot();
+  const memory = { value: Infinity };
+  const small = lab(t, { store: createOwnedTempDir('lab-flop'), memory: () => memory.value });
+  const answer = service.solve({ spotId, iterations: 30 }, send);
+  await until(() => said.length === 1);
+  const { payload, locked: held } = said[0];
+  assert.deepEqual([payload, held], [{ solve: { solveId: payload.solve.solveId, spotId, street: 'flop', state: 'starting', target: 30 } }, true]);
+  // In that state, until the child says it stands.
+  const { solveId } = payload.solve;
+  assert.deepEqual(await answer, payload.solve);
+  await until(async () => (await service.status(solveId)).state === 'done');
+  const start = made[0].posted[0];
+  assert.deepEqual(Object.keys(start).sort(), ['active', 'deadlineMs', 'goal', 'id', 'maxBytes', 'spec', 'target', 'type', 'workers']);
+  assert.deepEqual([start.type, start.workers, start.active, start.target, start.goal, start.deadlineMs], ['start', 2, 2, 30, LAB_LIMITS.goalShare, LAB_LIMITS.flop.deadlineMs]);
+
+  // One that does not fit, and one that does, with a run open: the same refusal.
+  const id = await small.spot();
+  for (const value of [Infinity, 1]) {
+    memory.value = value;
+    session(small.store, openRun());
+    const refused = await errorOf(small.service.solve({ spotId: id }, small.send));
+    assert.deepEqual([refused.code, refused.needed, refused.limit, small.said.length, small.made.length], ['GRID_LOCKED', undefined, undefined, 0, 0]);
+    session(small.store, null);
+  }
+  const refused = await errorOf(small.service.solve({ spotId: id }, small.send));
+  assert.deepEqual([refused.code, refused.reason, refused.limit, small.made.length, small.said[0].locked], ['LAB_TOO_LARGE', 'memory', 1, 0, true]);
+  assert.ok(refused.needed > 1);
+  assert.equal(ledger(store).length, ledger(small.store).length, 'a solve records no view of its own');
+});
+
+test('a run that opens while the old solve is being let go of: the new one is not started, and the old one is gone', async (t) => {
+  const { store, service, made, spot, solved } = lab(t);
+  const first = await solved(await spot(), { iterations: 5 });
+  const other = await spot(SLOW);
+  let end;
+  made[0].slowEnd = new Promise((resolve) => { end = resolve; });
+  const asked = codeOf(service.solve({ spotId: other, replace: first.solveId }));
+  await until(() => made[0].terminateCalls);
+  session(store, openRun());
+  end();
+  assert.equal(await asked, 'GRID_LOCKED');
+  assert.equal(made.length, 1);
+  session(store, null);
+  assert.equal(await codeOf(service.status(first.solveId)), 'LAB_NOT_FOUND');
+});
+
+test('what goes wrong as a flop solve is accepted leaves nothing behind: no child nobody owns, no rejection nobody heard', async (t) => {
+  // The start cannot be posted: refused under the lock, and that solver ended.
+  let refuse = true;
+  const broken = lab(t, { workers: { refusePost: (message) => refuse && message.type === 'start' } });
+  const spotId = await broken.spot();
+  const refused = await errorOf(broken.service.solve({ spotId }, broken.send));
+  assert.deepEqual([refused.code, broken.said.map(({ code, locked: held }) => [code, held])], ['LAB_FAILED', [['LAB_FAILED', true]]]);
+  assert.equal(broken.made[0].terminated, true);
+  refuse = false;
+  assert.equal((await broken.solved(spotId, { iterations: 3 })).state, 'done', 'the next one starts');
+
+  // The solver cannot be made.
+  const none = lab(t, { createWorker: () => { throw new TypeError('injected'); } });
+  assert.equal((await errorOf(none.service.solve({ spotId: await none.spot() }, none.send))).message, 'injected');
+
+  // The answer cannot be written, or the lock cannot be let go of: the solve was started, and is the lab's.
+  for (const how of ['write', 'release']) {
+    let fail = false;
+    const it = lab(t, { gate: async (dir, hooks) => { const out = await labGate(dir, hooks); if (fail && how === 'release') throw new Error('injected'); return out; } });
+    const id = await it.spot();
+    fail = true;
+    let solveId;
+    const send = ({ solve }) => { solveId = solve.solveId; if (how === 'write') throw new Error('injected'); };
+    assert.equal(await codeOf(it.service.solve({ spotId: id, iterations: 1000 }, send)), 'LAB_RECORD_FAILED', how);
+    fail = false;
+    assert.equal((await it.service.status(solveId)).state, 'running', how);
+    assert.equal(it.made[0].terminated, false);
+    await it.service.dispose();
+    assert.equal(it.made[0].terminated, true, `${how}: closing ends it`);
+  }
+  await sleep(5);
+  assert.deepEqual(unhandled, []);
+});
+
+test('a flop solve whose child refuses to start, or ends, is a failed one: its status says so, and the next may start', async (t) => {
+  for (const how of ['refused', 'gone']) {
+    const { service, made, spot, said, send } = lab(t, { workers: { wrap: (solve) => { if (how === 'refused' && made.length === 1) throw Object.assign(new Error('injected'), { code: 'SOLVER_INTERNAL' }); return solve; } } });
+    const spotId = await spot();
+    const asked = service.solve({ spotId, iterations: 1000 }, send);
+    await until(() => said.length);
+    if (how === 'gone') made[0].emit('exit', 1);
+    const { solveId } = await asked;
+    assert.equal((await service.status(solveId)).state, 'failed', how);
+    assert.equal(await codeOf(service.node({ solveId, path: [] }, () => {})), 'LAB_FAILED');
+    assert.equal(made[0].terminated, true);
+    const next = await service.solve({ spotId, iterations: 3 });
+    assert.notEqual(next.solveId, solveId);
+  }
+});
+
+test('while a flop solve starts: it is not ready, a stop waits for it, and a game that begins is told once it stands', async (t) => {
+  let playing = false;
+  const { service, made, spot, said, send } = lab(t, { playing: () => playing });
+  const spotId = await spot(SLOW);
+  const asked = service.solve({ spotId, iterations: 1000 }, send);
+  await until(() => said.length);
+  const { solveId } = said[0].payload.solve;
+  const open = made[0].hold();
+  assert.equal((await service.status(solveId)).state, 'starting');
+  assert.equal(await codeOf(service.node({ solveId, path: [] }, () => {})), 'LAB_NOT_READY');
+  const stopped = service.stop(solveId);
+  playing = true;
+  await sleep(10);
+  assert.deepEqual(made[0].types(), ['start']);
+  open();
+  await asked;
+  assert.equal((await stopped).solveId, solveId);
+  await until(async () => (await service.status(solveId)).state === 'done');
+  assert.deepEqual(made[0].posted.slice(1).map(({ type, active }) => [type, active]), [['threads', 1], ['stop', undefined]]);
+});
+
+// ---------------------------------------------------------------- settings, limits, the estimate
+test('the flop\'s limits are its own: what the presets say, and what a solve is given', async (t) => {
+  const { service } = lab(t, { threads: () => 5, maxThreads: 12, totalMemory: () => 48 * GIB, memory: (total, share = null) => (share === null ? 16 * GIB : total * share) });
+  const presets = service.presets();
+  assert.equal(LIMITS_VERSION, 2);
+  assert.equal(presets.limitsVersion, 2);
+  assert.deepEqual(presets.streets, ['flop', 'turn', 'river']);
+  assert.deepEqual(presets.limits.streets, {
+    flop: { deadlineMs: 1_800_000, defaultIterations: 300, maxIterations: 1000, replyMs: LAB_LIMITS.flop.replyMs },
+    turn: { deadlineMs: 120_000, defaultIterations: 120, maxIterations: 1000, replyMs: 30_000 },
+    river: { deadlineMs: 120_000, defaultIterations: 300, maxIterations: 1000, replyMs: 30_000 },
+  });
+  assert.deepEqual(presets.limits.memory, { bytes: 16 * GIB, total: 48 * GIB, defaultShare: 0.4, maxShare: 0.6 });
+  assert.deepEqual(presets.limits.threads, { default: 5, max: 12 });
+  assert.deepEqual(presets.limits.flopShape, { maxActions: FLOP_MAX_ACTIONS, deepFrom: 60 });
+  assert.equal(presets.limits.queueMs, LAB_LIMITS.queueMs);
+  assert.ok(LAB_LIMITS.queueMs >= Math.max(LAB_LIMITS.replyMs, LAB_LIMITS.flop.replyMs));
+});
+
+test('a solve is asked for no more threads than there are, however many a request may name, and only the flop takes settings', async (t) => {
+  let resolve;
+  const { service, made, spot } = lab(t, { threads: () => new Promise((settle) => { resolve = settle; }), maxThreads: 6 });
+  const offered = service.presets().limits.threads;
+  assert.equal(offered.max, 6);
+  const spotId = await spot();
+  // Fewer performance cores than the formula's count come in later: what was offered before is still taken.
+  resolve(1);
+  await sleep(1);
+  const { estimate } = await service.estimate({ spotId, threads: offered.max }, () => {});
+  assert.equal(estimate.threads, 1);
+  const first = await service.solve({ spotId, threads: 6, iterations: 5 });
+  assert.equal(made[0].posted[0].workers, 1);
+  await until(async () => (await service.status(first.solveId)).state === 'done');
+  // The same settings, or none, go on with it; others are another solve.
+  for (const [k, settings] of [{ threads: 6 }, {}, { threads: null, memoryShare: null }].entries()) {
+    assert.equal((await service.solve({ spotId, iterations: 6 + k, ...settings })).solveId, first.solveId);
+    await until(async () => (await service.status(first.solveId)).state === 'done');
+  }
+  for (const settings of [{ threads: 5 }, { memoryShare: 0.5 }, { threads: 6, memoryShare: 0.4 }]) {
+    const refused = await errorOf(service.solve({ spotId, iterations: 20, ...settings }));
+    assert.deepEqual([refused.code, refused.solve], ['LAB_OCCUPIED', { solveId: first.solveId, spotId, street: 'flop' }]);
+  }
+  const other = await service.solve({ spotId, iterations: 5, threads: 5, replace: first.solveId });
+  assert.notEqual(other.solveId, first.solveId);
+  for (const settings of [{ threads: 0 }, { threads: 7 }, { threads: 1.5 }, { memoryShare: 0.39 }, { memoryShare: 0.61 }, { memoryShare: 0.555 }]) {
+    for (const ask of [() => service.solve({ spotId, ...settings }), () => service.estimate({ spotId, ...settings }, () => {})]) {
+      const refused = await errorOf(ask());
+      assert.deepEqual([refused.code, refused.reason], ['LAB_SPEC_INVALID', undefined], JSON.stringify(settings));
+    }
+  }
+  const river = (await service.spot(RIVER, () => {})).spotId;
+  for (const settings of [{ threads: 1 }, { memoryShare: 0.5 }]) for (const ask of [() => service.solve({ spotId: river, ...settings }), () => service.estimate({ spotId: river, ...settings }, () => {})]) {
+    const refused = await errorOf(ask());
+    assert.deepEqual([refused.code, refused.reason], ['LAB_SPEC_INVALID', 'flop-option']);
+  }
+});
+
+test('the memory a flop solve may take is the share asked for; it runs on the threads that fit, and says what it needs when none does', async (t) => {
+  let total = 48 * GIB;
+  const { service, made, spot } = lab(t, { threads: () => 3, totalMemory: () => total, memory: undefined });
+  const spotId = await spot(SLOW);
+  const { spec } = await service.spotRanges({ spotId }, () => {}).then(async ({ ranges }) => ({ spec: { ...(await service.spot(FLOP, () => {})).spec, ranges } }));
+  const kernelSpot = prepareKernelSpot(spec);
+  const ask = async (settings) => (await service.estimate({ spotId, ...settings }, () => {})).estimate;
+  const whole = await ask({});
+  assert.deepEqual(whole, { street: 'flop', actions: 19_216, maxActions: FLOP_MAX_ACTIONS, cells: kernelSpot.layout.cells, bytes: flopBytes(kernelSpot, 3), limit: 16 * GIB, threads: 3, fits: true, perIterationMs: perIterationMs(kernelSpot.layout.cells, 3) });
+  assert.equal((await ask({ memoryShare: 0.6 })).limit, Math.floor(48 * GIB * 0.6));
+  // A machine on which 60% is what two threads take, to the byte, and 40% is not even what one takes.
+  total = Math.ceil(flopBytes(kernelSpot, 2) / 0.6);
+  const two = await ask({ memoryShare: 0.6 });
+  assert.deepEqual([two.fits, two.threads, two.bytes], [true, 2, flopBytes(kernelSpot, 2)]);
+  const none = await ask({});
+  assert.deepEqual([none.fits, none.threads, none.bytes, none.limit], [false, 1, flopBytes(kernelSpot, 1), Math.floor(total * 0.4)]);
+  const refused = await errorOf(service.solve({ spotId }));
+  assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, made.length], ['LAB_TOO_LARGE', 'memory', none.bytes, none.limit, 0]);
+  await service.solve({ spotId, memoryShare: 0.6, iterations: 3 });
+  assert.deepEqual([made[0].posted[0].workers, made[0].posted[0].maxBytes], [2, two.limit], 'the child is told what it was admitted with');
+
+  // A turn or river spot: what its solve is admitted by now, and no time.
+  total = 48 * GIB;
+  const river = await service.spot(RIVER, () => {});
+  const { estimate } = await service.estimate({ spotId: river.spotId }, () => {});
+  const { total: bytes, storage } = estimateKernelBytes(prepareKernelSpot(river.spec), { threads: 3 });
+  assert.deepEqual([estimate.street, estimate.actions, estimate.maxActions, estimate.bytes, estimate.limit, estimate.threads, estimate.fits, estimate.perIterationMs], ['river', null, null, bytes + storage + CHILD_BYTES, 16 * GIB, 3, true, null]);
+});
+
+test('a flop spot comes with its estimate, an edited one too, and its shape is what an edit cannot change', async (t) => {
+  const { store, service } = lab(t);
+  const spot = await service.spot({ ...FLOP, tree: { bet: [0.5, 1], raise: [0.6], maxRaises: 1 }, depth: 10 }, () => {});
+  assert.deepEqual(ledger(store).map((row) => row.spotKey), KEYS);
+  assert.equal(spot.context.tree, 'custom');
+  assert.equal(spot.context.depth, 10);
+  assert.deepEqual(spot.estimate, (await service.estimate({ spotId: spot.spotId }, () => {})).estimate);
+  const edited = await service.editSpot({ spotId: spot.spotId, ranges: SLOW }, () => {});
+  assert.deepEqual([edited.context.edited, edited.context.depth, edited.estimate.actions], [[true, true], 10, spot.estimate.actions]);
+  assert.ok(edited.estimate.cells < spot.estimate.cells);
+  assert.equal(Object.hasOwn(await service.spot(RIVER, () => {}), 'estimate'), false, 'a river spot says what it said');
+});
+
+// ---------------------------------------------------------------- living
+test('a flop solve goes on, stops, and runs out of its own time', async (t) => {
+  let time = 1_000_000;
+  const { service, made, spot, solved } = lab(t, { workers: { now: () => time } });
+  const spotId = await spot(SLOW);
+  const done = await solved(spotId, { iterations: 4 });
+  assert.deepEqual([done.stopped, done.iteration, done.target], ['target', 4, 4]);
+  const root = await service.node({ solveId: done.solveId, path: [], revision: 4 }, () => {});
+  assert.deepEqual([root.node.kind, root.node.player, root.solve.revision], ['decision', 0, 4]);
+  const more = await service.solve({ spotId, iterations: 1000 });
+  assert.equal(more.solveId, done.solveId);
+  assert.deepEqual(made[0].posted.at(-1).deadlineMs, 1_800_000);
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [], revision: 4 }, () => {})), 'LAB_NOT_READY');
+  time += 1_800_001;
+  const late = await until(async () => { const status = await service.status(done.solveId); return status.state === 'done' ? status : null; });
+  assert.equal(late.stopped, 'deadline');
+  assert.equal(await codeOf(service.node({ solveId: done.solveId, path: [], revision: 4 }, () => {})), 'LAB_STALE');
+  // (never more iterations than the limit, whatever is asked)
+  await service.solve({ spotId, iterations: 5000 });
+  assert.equal(made[0].posted.at(-1).target, 1000);
+  await service.stop(done.solveId);
+});
+
+test('a flop solve asks no question and writes no trainer row; a question of the solve before it is gone', async (t) => {
+  const { store, service, solved, spot } = lab(t);
+  const river = await solved((await service.spot(RIVER, () => {})).spotId, { iterations: 5 });
+  const { question } = await service.deal({ solveId: river.solveId }, () => {});
+  const { solveId, revision } = await solved(await spot(), { iterations: 5, replace: river.solveId });
+  assert.equal(await codeOf(service.answer({ questionId: question.questionId, action: 0 }, () => {})), 'LAB_QUESTION_GONE');
+  assert.equal(await codeOf(service.deal({ solveId, revision }, () => {})), 'LAB_SPEC_INVALID');
+  assert.equal(fs.existsSync(training(store, 'lab-trainer.json')), false);
+});
+
+test('a flop solve that failed is let go of as soon as what was asked of it is answered; it is still said to have failed', async (t) => {
+  const { service, made, spot, solved } = lab(t);
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 5 });
+  const asked = [service.node({ solveId, path: [0], revision }, () => {}), service.node({ solveId, path: [1], revision }, () => {})].map(codeOf);
+  await until(() => made[0].types().filter((type) => type === 'node').length === 2);
+  made[0].lose();
+  assert.deepEqual(await Promise.all(asked), ['LAB_FAILED', 'LAB_FAILED']);
+  await until(() => made[0].terminated);
+  const status = await service.status(solveId);
+  assert.deepEqual([status.state, status.stopped], ['failed', 'failed']);
+  assert.equal(await codeOf(service.node({ solveId, path: [], revision }, () => {})), 'LAB_FAILED');
+  // Nothing has to name it to take its place.
+  assert.equal((await solved(spotId, { iterations: 3 })).state, 'done');
+  assert.equal(made.length, 2);
+});
+
+test('while a flop solve lives a game is looked for on a timer, running or not: one word at a time, none after it is gone', async (t) => {
+  let playing = false;
+  let looks = 0;
+  const { service, made, spot, solved } = lab(t, { playing: () => { looks += 1; return playing; }, limits: { ...LAB_LIMITS, gameEveryMs: 5 } });
+  const spotId = await spot(SLOW);
+  const { solveId, revision } = await solved(spotId, { iterations: 3 });
+  const told = () => made[0].posted.filter(({ type }) => type === 'threads').map(({ active }) => active);
+  const heard = () => made[0].said.filter(({ event }) => event === 'heard').length;
+  playing = true;
+  await until(() => told().length === 1, 'told while it stands');
+  await until(() => heard() === 1, 'and it says it heard');
+  // A child that does not say it heard (what it says waits) is told nothing more, whatever changes.
+  const open = made[0].hold();
+  playing = false;
+  await until(() => told().length === 2, 'the game is over');
+  playing = true;
+  await sleep(40);
+  assert.deepEqual(told(), [1, 2], 'the last word is not heard yet');
+  open();
+  await until(() => told().length === 3, 'told once it heard the last word');
+  assert.deepEqual(told(), [1, 2, 1]);
+  assert.equal(made[0].solve.kernel.threads, 2, 'its storage stays where it is');
+  // A question goes with the word it needs, whenever the timer comes round.
+  const quiet = lab(t, { playing: () => playing, limits: { ...LAB_LIMITS, gameEveryMs: 1e6 } });
+  playing = false;
+  const still = await quiet.solved(await quiet.spot(), { iterations: 3 });
+  playing = true;
+  await quiet.service.node({ solveId: still.solveId, path: [], revision: 3 }, () => {});
+  assert.deepEqual(quiet.made[0].posted.slice(1).map(({ type, active }) => [type, active]), [['threads', 1], ['node', undefined]]);
+  // Gone: nobody looks.
+  const river = (await service.spot(RIVER, () => {})).spotId;
+  const { solveId: next } = await service.solve({ spotId: river, iterations: 1, replace: solveId });
+  await until(() => service.status(next).state === 'done', 'the river solve stands');
+  const from = looks;
+  await sleep(40);
+  assert.equal(looks, from, 'a river solve that stands is not watched on a timer');
+  assert.equal(await codeOf(service.node({ solveId, path: [], revision }, () => {})), 'LAB_NOT_FOUND');
+});
+
+test('a flop solve is stopped even while its places for questions are taken, by one request however many ask', async (t) => {
+  const { service, made, spot, solved } = lab(t);
+  const spotId = await spot(SLOW);
+  const { solveId } = await solved(spotId, { iterations: 3 });
+  await service.solve({ spotId, iterations: 1000 });
+  const open = made[0].hold();
+  const nodes = Array.from({ length: LAB_LIMITS.pending }, (_, k) => codeOf(service.node({ solveId, path: [], detail: 'AA', revision: 3 + k }, () => {})));
+  await until(() => made[0].types().filter((type) => type === 'node').length === LAB_LIMITS.pending);
+  assert.equal(await codeOf(service.node({ solveId, path: [] }, () => {})), 'LAB_BUSY');
+  const stops = [service.stop(solveId), service.stop(solveId), service.stop(solveId)];
+  await sleep(10);
+  assert.equal(made[0].types().filter((type) => type === 'stop').length, 1);
+  open();
+  for (const stop of stops) assert.equal((await stop).solveId, solveId);
+  await until(async () => (await service.status(solveId)).state === 'done');
+  assert.equal((await service.status(solveId)).stopped, 'stopped');
+  assert.deepEqual([...new Set(await Promise.all(nodes))], ['LAB_NOT_READY']);
+  // Another time, another request.
+  await service.stop(solveId);
+  assert.equal(made[0].types().filter((type) => type === 'stop').length, 2);
+});
+
+test('a flop question may wait as long as the flop allows, a river one no longer than before', async (t) => {
+  const waits = [];
+  for (const [input, expected] of [[FLOP, 60], [RIVER, 20]]) {
+    const { service, made, solved } = lab(t, { limits: { ...LAB_LIMITS, replyMs: 20, flop: { ...LAB_LIMITS.flop, replyMs: 60 } }, workers: {} });
+    const { spotId } = await service.spot(input, () => {});
+    const edited = await service.editSpot({ spotId, ranges: QUICK }, () => {});
+    const { solveId, revision } = await solved(edited.spotId, { iterations: 2 });
+    made[0].hold();
+    const from = performance.now();
+    assert.equal(await codeOf(service.node({ solveId, path: [], revision }, () => {})), 'LAB_FAILED');
+    waits.push(performance.now() - from);
+    // (a timer of Node's may fire a millisecond early)
+    assert.ok(waits.at(-1) >= expected - 2, `${input.street}: ${waits.at(-1)}`);
+  }
+  assert.ok(waits[1] < waits[0]);
+});
+
+test('a request to solve that has waited its time is told so at once, whatever holds the queue, and changes nothing', async (t) => {
+  const { service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, queueMs: 60, queued: 4 } });
+  const spotId = await spot(SLOW);
+  const other = await spot();
+  const { solveId } = await solved(spotId, { iterations: 3 });
+  const open = made[0].hold();
+  // Two that wait long for the child, one after the other.
+  const first = codeOf(service.solve({ spotId, iterations: 5 }));
+  const second = codeOf(service.solve({ spotId, iterations: 7 }));
+  const from = performance.now();
+  const third = [codeOf(service.solve({ spotId: other, replace: solveId })), codeOf(service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null, replace: solveId }))];
+  assert.equal(await codeOf(service.solve({ spotId: other })), 'LAB_BUSY', 'no place in the queue');
+  assert.deepEqual(await Promise.all(third), ['LAB_BUSY', 'LAB_BUSY']);
+  assert.equal(await second, 'LAB_BUSY');
+  assert.ok(performance.now() - from >= 58);
+  assert.equal(made[0].terminated, false);
+  // The places of those that gave up are free again.
+  const later = codeOf(service.solve({ spotId, iterations: 9 }));
+  open();
+  assert.deepEqual([await first, await later], [null, null]);
+  await until(async () => (await service.status(solveId)).state === 'done');
+  assert.equal((await service.status(solveId)).iteration, 9);
+  assert.deepEqual(made[0].posted.filter(({ type }) => type === 'more').map(({ target }) => target), [5, 9], 'the one that gave up was passed over');
+  assert.equal(made.length, 1);
+});
+
+test('a flop solve nobody asks about is let go of, and asking about it keeps it', async (t) => {
+  const { service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, idleMs: 80 } });
+  const { solveId } = await solved(await spot(), { iterations: 3 });
+  for (let k = 0; k < 6; k += 1) { await sleep(30); assert.equal((await service.status(solveId)).state, 'done'); }
+  assert.equal(made[0].terminated, false);
+  await until(() => made[0].terminated);
+  assert.equal(await codeOf(service.status(solveId)), 'LAB_NOT_FOUND');
+});
+
+test('closing the lab ends a flop solve that is starting, running or answering', async (t) => {
+  for (const when of ['starting', 'running', 'answering']) {
+    const { service, made, spot, solved, said, send } = lab(t);
+    const spotId = await spot(SLOW);
+    let asked;
+    if (when === 'starting') { asked = codeOf(service.solve({ spotId }, send)); await until(() => said.length); made[0].hold(); }
+    if (when === 'running') { await service.solve({ spotId, iterations: 1000 }); asked = Promise.resolve(null); }
+    if (when === 'answering') { const { solveId } = await solved(spotId, { iterations: 2 }); made[0].hold(); asked = codeOf(service.node({ solveId, path: [] }, () => {})); await until(() => made[0].types().includes('node')); }
+    await service.dispose();
+    assert.equal(made[0].terminated, true, when);
+    await asked;
+  }
+  assert.deepEqual(unhandled, []);
+});
+
+test('a push/fold solve that is open keeps a flop from starting, and is let go of only when named; in a measurement run that is not said', async (t) => {
+  // A push/fold lab whose thread takes its solve and says no more.
+  const threads = [];
+  const pushFold = createPushFoldLab({ statusOf: () => ({ pair: 'present', triple: 'missing', tripleFile: '', build: [] }), load: () => undefined, makeThread: () => {
+    const thread = Object.assign(new EventEmitter(), { unref() {}, terminated: false,
+      postMessage: ({ id }) => { setImmediate(() => thread.emit('message', { id, ok: true, result: { progress: { phase: 'running', iterations: 0, maxIterations: 500, converged: false, done: false } } })); },
+      async terminate() { thread.terminated = true; setImmediate(() => thread.emit('exit', 1)); return 1; } });
+    threads.push(thread);
+    return thread;
+  } });
+  const { store, service, made, said, send, spot } = lab(t, { pushFold });
+  const spotId = await spot();
+  const { pushfold } = await service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  const occupied = await errorOf(service.solve({ spotId }, send));
+  assert.deepEqual([occupied.code, occupied.solve, said.splice(0).map((one) => [one.code, one.locked])], ['LAB_OCCUPIED', { solveId: pushfold.id }, [['LAB_OCCUPIED', true]]]);
+  // With a run open what is in the way is not said. (Named, it is let go of before the gate is asked, and does not come back.)
+  session(store, openRun());
+  for (const [replace, gone] of [[undefined, false], [pushfold.id, true]]) {
+    const refused = await errorOf(service.solve({ spotId, replace }, send));
+    assert.deepEqual([refused.code, refused.solve, said.length, made.length, threads[0].terminated], ['GRID_LOCKED', undefined, 0, 0, gone]);
+  }
+  session(store, null);
+  const { pushfold: second } = await service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  assert.equal((await service.solve({ spotId, replace: second.id, iterations: 5 }, send)).state, 'starting');
+  assert.deepEqual([threads.map((thread) => thread.terminated), made.length], [[true, true], 1]);
+  // And the other way round: a push/fold solve is told which flop solve is in its way, and no more of it.
+  const flop = said[0].payload.solve;
+  await until(async () => (await service.status(flop.solveId)).state === 'done');
+  const held = await errorOf(service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null }));
+  assert.deepEqual([held.code, held.solve], ['LAB_OCCUPIED', { solveId: flop.solveId, spotId, street: 'flop' }]);
+});
+
+// ---------------------------------------------------------------- over HTTP
+test('the flop over HTTP: a spot, its estimate, a solve, a node, and refusals that say why in the names they may use', async (t) => {
+  const { store, json, ask } = await served(t);
+  const made = await json('POST', 'spot', { ...FLOP, board: undefined });
+  assert.deepEqual([made.status, made.spec.street, made.spec.board.length, made.estimate.fits], [200, 'flop', 3, true]);
+  const spot = await json('POST', 'spot', { ...FLOP, tree: { bet: [0.5], raise: [], maxRaises: 0 } });
+  const { spotId } = await json('POST', 'spot-edit', { spotId: spot.spotId, ranges: QUICK });
+  const { estimate } = await json('POST', 'estimate', { spotId, threads: 1, memoryShare: 0.5 });
+  assert.deepEqual([estimate.threads, estimate.actions], [1, 19_216]);
+  const accepted = await json('POST', 'solve', { spotId, iterations: 20, threads: 1 });
+  assert.deepEqual(accepted, { status: 200, ok: true, solve: { solveId: accepted.solve.solveId, spotId, street: 'flop', state: 'starting', target: 20 } });
+  const { solveId } = accepted.solve;
+  const done = await until(async () => { const { solve } = await json('GET', `solve?id=${solveId}`); return solve.state === 'done' ? solve : null; });
+  const node = await json('POST', 'node', { solveId, path: [], revision: done.revision, detail: 'AA' });
+  assert.deepEqual([node.status, node.node.kind, node.node.detail.length, node.solve.revision], [200, 'decision', 6, done.revision]);
+  const refused = async (route, body) => { const { status, text } = await ask('POST', route, body); return [status, JSON.parse(text)]; };
+  assert.deepEqual(await refused('node', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'] }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' }]);
+  assert.deepEqual(await refused('deal', { solveId }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-trainer' }]);
+  assert.deepEqual(await refused('grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-trainer' }]);
+  assert.deepEqual(await refused('spot', { ...FLOP, tree: 'standard', depth: 60 }), [413, { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 5_389_756, maxActions: FLOP_MAX_ACTIONS, depth: 60 }]);
+  assert.deepEqual(await refused('spot', { ...RIVER, depth: 100 }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-option' }]);
+  assert.deepEqual(await refused('spot', { ...RIVER, tree: { bet: [0.5], raise: [], maxRaises: 0 } }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-option' }]);
+  const river = await json('POST', 'spot', RIVER);
+  assert.deepEqual(await refused('solve', { spotId: river.spotId, threads: 1 }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-option' }]);
+  assert.deepEqual(await refused('solve', { spotId: river.spotId }), [409, { ok: false, code: 'LAB_OCCUPIED', solve: { solveId, spotId, street: 'flop' } }]);
+  // Their shape is checked at the door, as before: three cards are a flop's, and only the flop has no earlier line.
+  for (const body of [{ ...RIVER, board: ['Ks', '9d', '4c'] }, { ...RIVER, flopLine: undefined }, { ...FLOP, board: ['Ks', '9d'] }, { ...FLOP, depth: '5' }, { ...FLOP, tree: { bet: [0.5] } }, { ...FLOP, tree: { bet: [0.5], raise: [], maxRaises: 0, more: 1 } },
+    { ...FLOP, tree: { bet: ['0.5'], raise: [], maxRaises: 0 } }, { ...FLOP, threads: 1 }]) assert.deepEqual(await refused('spot', body), [400, { ok: false, code: 'USAGE' }], JSON.stringify(body));
+  for (const body of [{ spotId, threads: '1' }, { spotId, memoryShare: '0.5' }, { spotId, memoryShare: 2 }, { spotId, threads: 0 }]) for (const route of ['solve', 'estimate']) assert.deepEqual(await refused(route, body), [400, { ok: false, code: 'USAGE' }]);
+  assert.equal(fs.existsSync(training(store, 'lab-trainer.json')), false);
+});
+
+test('a refusal says no more than the names it may use, whatever a thrown error carries', async (t) => {
+  const store = createOwnedTempDir('lab-flop');
+  let error;
+  const labService = { solve: async () => { throw error; }, dispose: async () => {} };
+  const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService });
+  t.after(() => handle.close());
+  const told = async (fields) => {
+    error = Object.assign(new Error('no'), fields);
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/solve`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ spotId: 'a'.repeat(24) }) });
+    return response.json();
+  };
+  const all = { actions: 1, maxActions: 2, depth: 3, needed: 4, limit: 5, cells: 6, hands: [7, 8], message: 'x' };
+  assert.deepEqual(await told({ code: 'LAB_TOO_LARGE', reason: 'shape', ...all }), { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 1, maxActions: 2, depth: 3 });
+  assert.deepEqual(await told({ code: 'LAB_TOO_LARGE', reason: 'shape', ...all, actions: null }), { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: null, maxActions: 2, depth: 3 });
+  assert.deepEqual(await told({ code: 'LAB_TOO_LARGE', reason: 'memory', ...all }), { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 4, limit: 5 });
+  assert.deepEqual(await told({ code: 'LAB_TOO_LARGE', ...all }), { ok: false, code: 'LAB_TOO_LARGE' }, 'a turn or river refusal, as before');
+  for (const reason of ['constructor', 'range', 5, null]) assert.deepEqual(await told({ code: 'LAB_SPEC_INVALID', reason, ...all }), { ok: false, code: 'LAB_SPEC_INVALID' });
+  assert.deepEqual(await told({ code: 'LAB_SPEC_INVALID', reason: 'flop-hand', ...all }), { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' });
+  assert.deepEqual(await told({ code: 'LAB_STALE', reason: 'shape', ...all }), { ok: false, code: 'LAB_STALE' });
+});

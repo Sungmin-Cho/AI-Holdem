@@ -6,11 +6,17 @@
 // storage. Each time the solve stops, a copy of it is laid under the decisions of a JS tree, where cfr.js's query
 // methods read it; before it goes on, the tree lets go of it. So a question is answered from a strategy that stands
 // still, or not at all.
+//
+// A flop solve is too large for a second storage and for a whole JS tree: its tree is made as it is read, and the workers
+// answer what a question reads (training/solver/kernel-view.js). So an answer of a flop solve comes later than its
+// question, and one whose workers are gone has nothing to answer from.
 import { randomInt } from 'node:crypto';
 import { prepareSpot } from '../training/solver/spot.js';
 import { createSolver } from '../training/solver/cfr.js';
+import { admitFlop } from '../training/solver/flop-limits.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
-import { bindTree, layStorage, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { bindTree, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { createKernelView } from '../training/solver/kernel-view.js';
 import { CONVERGED_SHARE, createSolution } from '../training/solver/solution.js';
 import { xorshift32 } from '../shared/poker-eval.js';
 import { createWorkerSolver } from './solver-workers.js';
@@ -24,6 +30,8 @@ const NONE = new Float32Array(0);
  * and the tables of the query methods (at most 86 MiB in the presets of the lab).
  */
 export const CHILD_BYTES = 128 * 1024 ** 2;
+/** How many nodes the tree of a flop solve may have made before the next question starts another (they are not let go of one by one). */
+export const FLOP_LAZY_NODES = 200_000;
 
 function coded(code, message) {
   const error = new Error(message);
@@ -32,16 +40,23 @@ function coded(code, message) {
 }
 
 /**
- * The most workers, up to `workers`, whose solve fits in `maxBytes` together with everything else its process holds, the
- * copy of the storage that is read once it stops included. SOLVER_TOO_LARGE when one alone does not. (A copy that was
- * let go of is not counted: it is garbage by the time the next one is made.)
+ * Whether a turn or river solve fits in `limit` bytes together with everything else its process holds, the copy of the
+ * storage that is read once it stops included, on the most workers up to `threads` with which it does: { fits, threads,
+ * bytes, limit }, as flop-limits.js admitFlop. (A copy that was let go of is not counted: it is garbage by the time the
+ * next one is made.)
  */
-export function workersWithin(kernelSpot, { workers, maxBytes }) {
-  for (let threads = workers; threads >= 1; threads -= 1) {
-    const { total, storage } = estimateKernelBytes(kernelSpot, { threads });
-    if (total + storage + CHILD_BYTES <= maxBytes) return threads;
+export function admitLab(kernelSpot, { threads, limit }) {
+  for (let count = threads; ; count -= 1) {
+    const { total, storage } = estimateKernelBytes(kernelSpot, { threads: count });
+    const bytes = total + storage + CHILD_BYTES;
+    if (bytes <= limit || count <= 1) return { fits: bytes <= limit, threads: count, bytes, limit };
   }
-  throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
+}
+/** The workers of such a solve; SOLVER_TOO_LARGE when it does not fit on one. */
+export function workersWithin(kernelSpot, { workers, maxBytes }) {
+  const { fits, threads } = admitLab(kernelSpot, { threads: workers, limit: maxBytes });
+  if (!fits) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
+  return threads;
 }
 
 /**
@@ -53,7 +68,8 @@ export function workersWithin(kernelSpot, { workers, maxBytes }) {
  *   solution  the answers (solution.js), read from the tree through cfr.js's query methods
  * `workers` is how many worker threads there may be, `active` how many of them compute at once.
  */
-export async function createLabSolve(spec, { workers = 1, active = workers, maxBytes = Infinity, createWorker } = {}) {
+export async function createLabSolve(spec, { workers = 1, active = workers, maxBytes = Infinity, createWorker, lazyNodes } = {}) {
+  if (spec?.street === 'flop') return createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes });
   const { tree, hands, board, bytes } = prepareSpot(spec);
   // A cfr.js solver makes arrays for every decision it is told of: told of none, it makes none and reads the nodes'.
   const { size, averageStrategy, valuesAt, compatibleExact } = createSolver({ tree: { ...tree, decisions: [] }, board, hands });
@@ -86,6 +102,41 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
 }
 
 /**
+ * A flop solve, as createLabSolve's but for its answers:
+ *   decisions  how many the whole tree has (there is no tree to count them in)
+ *   live       the answers come from the kernel's workers: there is no copy to lay or to let go of
+ *   nodes      how many nodes of the tree are held now
+ *   solution   `node` alone, and what it returns is a promise
+ * The service admitted it (tools/lab-service.js, with the same admitFlop) and says on how many workers; one that is not
+ * admitted here on as many is a defect.
+ */
+async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes = FLOP_LAZY_NODES }) {
+  const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
+  const { fits, threads, bytes } = admitFlop(kernelSpot, { threads: workers, limit: maxBytes });
+  if (!fits || threads !== workers) throw coded('SOLVER_INTERNAL', 'the solve is not the one that was admitted');
+  let kernel;
+  try {
+    kernel = await createWorkerSolver({ kernelSpot, threads, active, roundTripMs: Infinity, ...(createWorker ? { createWorker } : {}) });
+  } catch (error) {
+    if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the kernel started');
+    throw error;
+  }
+  // What reads the solve: the tree, the view of the kernel over it, the solution over both. They go together.
+  const read = () => {
+    const lazy = lazyTree(kernelSpot);
+    const { view, answer } = createKernelView({ lazy, kernel, spot: kernelSpot });
+    return { lazy, answer, solution: createSolution({ spec, tree: lazy, solver: view, hands: kernelSpot.hands, structure: lazy.structure }), size: view.size };
+  };
+  let reader = read();
+  return { decisions: kernelSpot.layout.decisionInstances, bytes, size: reader.size, kernel, live: true, get nodes() { return reader.lazy.nodes; }, settle: async () => {}, unsettle: () => {},
+    solution: { node(path, options) {
+      if (reader.lazy.nodes > lazyNodes) reader = read();
+      const { answer, solution } = reader;
+      return answer(() => solution.node(path, options));
+    } } };
+}
+
+/**
  * The state machine behind the messages, with the clock and the yield
  * injected so it can be driven without a process.
  *   post(message)            sends an event or a reply to the service
@@ -106,6 +157,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   // result, not in them): the service tells another from progress only once every one it sent was heard, so no more than
   // one of those waits unread, and it sends none while more than its places for questions are unheard.
   let notices = 0;
+  // A flop solve says so at once, whatever it is at (its iterations are long, and so may be what waits for them): the
+  // count is used from the next traversal on.
+  const heard = () => { if (job?.live) post({ event: 'heard', notices }); };
 
   // `revision` names the strategy an answer was computed from: the iteration count, which only moves while running.
   function snapshot() {
@@ -114,7 +168,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       // The gap was measured at `measuredAt`; while the solve runs that can be a few iterations behind.
       exploitabilityBb: job.gap, exploitabilityShare: job.gap === null ? null : job.gap / job.spec.pot, measuredAt: job.measuredAt < 0 ? null : job.measuredAt,
       converged: job.gap !== null && job.gap / job.spec.pot <= CONVERGED_SHARE, elapsedMs: job.elapsed + (job.running ? now() - job.since : 0),
-      decisions: job.tree.decisions.length, hands: [...job.size] };
+      decisions: job.decisions, hands: [...job.size] };
   }
 
   async function measure() {
@@ -156,6 +210,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       // one lost after the solve stood ready fails the first iteration, as in main, not this stop.
       if (!job.laid && job.kernel.iteration > 0) { await job.settle(); job.laid = true; }
     } catch { stopped = null; }
+    // A flop solve that lost its workers has no answers left, even when nothing was asked of them since (it was stopped
+    // before its next iteration): it failed.
+    if (job.lost) stopped = null;
     job.elapsed += now() - job.since;
     job.running = false;
     job.halt = false;
@@ -195,12 +252,14 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     if (job || starting) throw coded('LAB_BUSY', 'this job already holds a solve');
     starting = true;
     makeSolve(spec, { workers, active, maxBytes }).then((made) => {
-      job = { ...made, spec, target, goal, deadlineMs, gap: null, measuredAt: -1,
-        running: false, halt: false, stopped: null, failed: null, elapsed: 0, since: 0, posted: 0, cache: new Map(), laid: false };
+      job = { ...made, decisions: made.decisions ?? made.tree.decisions.length, spec, target, goal, deadlineMs, gap: null, measuredAt: -1,
+        running: false, lost: false, halt: false, stopped: null, failed: null, elapsed: 0, since: 0, posted: 0, cache: new Map(), laid: false };
       // A kernel that breaks while the solve runs fails what it was asked for (run). One that breaks while the solve stands
       // still (a thread of it lost) changes nothing that is seen, as main's solve, which stood still in its one thread,
       // never failed by itself: the kernel has ended its threads and let go of their storage, the copy laid under the tree
       // still answers, and the next request to go on fails at its first iteration, as main's did when an iteration threw.
+      // (A flop solve has no copy. It fails then and there, or as its run ends.)
+      if (made.live) void made.kernel.broken.then(() => { if (job.failed) return; job.lost = true; if (!job.running) fail(); });
       begin();
       answer({ bytes: made.bytes, status: snapshot() });
       void run();
@@ -227,16 +286,28 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   // Content is read from a strategy that is standing still, and from the revision the caller saw.
   function ready(revision) {
     need();
-    if (job.failed) throw coded('LAB_FAILED', 'the solve failed');
+    if (job.failed || job.lost) throw coded('LAB_FAILED', 'the solve failed');
     if (job.running || job.kernel.iteration < 1) throw coded('LAB_NOT_READY', 'the solve is still running');
     if (revision !== undefined && revision !== null && revision !== job.kernel.iteration) throw coded('LAB_STALE', 'the solve has moved on');
   }
-  function cached(key, make) {
-    if (job.cache.has(key)) return job.cache.get(key);
-    const value = make();
+  function keep(key, value) {
     if (job.cache.size >= NODE_CACHE) job.cache.delete(job.cache.keys().next().value);
     job.cache.set(key, value);
     return value;
+  }
+  function cached(key, make) {
+    if (job.cache.has(key)) return job.cache.get(key);
+    return keep(key, make());
+  }
+  // A node of a flop solve: kept once it is whole, and told only of a solve that still stands.
+  async function liveNode(key, path, options) {
+    let node;
+    try { node = await job.solution.node(path, options); } catch (error) {
+      if (job.lost || job.failed) throw coded('LAB_FAILED', 'the solve failed');
+      throw error;
+    }
+    if (job.lost || job.failed) throw coded('LAB_FAILED', 'the solve failed');
+    return { node: keep(key, node), status: snapshot() };
   }
 
   const handlers = {
@@ -245,7 +316,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     status() { need(); return { status: snapshot() }; },
     node({ path, side = null, hand = null, detail = null, revision = null }) {
       ready(revision);
-      return { node: cached(JSON.stringify(['node', path, side, hand, detail]), () => job.solution.node(path, { side, hand, detail })), status: snapshot() };
+      const key = JSON.stringify(['node', path, side, hand, detail]);
+      if (job.live && !job.cache.has(key)) return liveNode(key, path, { side, hand, detail });
+      return { node: cached(key, () => job.solution.node(path, { side, hand, detail })), status: snapshot() };
     },
     grade({ path, side, hand, action, revision = null }) {
       ready(revision);
@@ -271,20 +344,28 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     try {
       if (type === 'start') { start(body, answer, refuse); return; }
       if (!Object.hasOwn(handlers, type)) throw coded('LAB_SPEC_INVALID', 'unknown request');
-      answer(handlers[type](body));
+      const result = handlers[type](body);
+      if (typeof result?.then !== 'function') { answer(result); return; }
+      // An answer the workers are asked for: what comes meanwhile waits, as during an iteration.
+      busy = true;
+      result.then(answer).catch(refuse).then(release);
     } catch (error) { refuse(error); }
   }
   function release() {
     busy = false;
     const waiting = held;
     held = [];
-    for (const message of waiting) take(message);
+    while (waiting.length > 0) {
+      take(waiting.shift());
+      // It is being answered: the rest keeps its place, before anything that came since.
+      if (busy) { held = [...waiting, ...held]; return; }
+    }
   }
 
   return {
     handle(message) {
       // How many workers compute at once, from the next traversal on. Not a request: it does not wait and has no answer.
-      if (message?.type === 'threads') { notices += 1; if (job && !job.failed) job.kernel.setActive(message.active); }
+      if (message?.type === 'threads') { notices += 1; if (job && !job.failed) job.kernel.setActive(message.active); heard(); }
       else if (busy) held.push(message);
       else take(message);
     },

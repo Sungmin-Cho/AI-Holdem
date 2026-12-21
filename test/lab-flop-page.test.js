@@ -1,0 +1,738 @@
+// #445 PR-B2: flop solves on the lab page, as the user sees them. The page is mounted on a small DOM built from the elements
+// lab.html gives an id, against a scripted service that says what the real one says of a flop solve (its values are made up).
+// Everything ever put into the view and into the line of the solve is kept, so that a test sees what was on screen at any
+// moment, not only at the end; polls and the gate's minute are the test's to give.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { presetOptions, treePreset } from '../training/solver/presets.js';
+import { createLabController, mountLab } from '../server/drill-public/lab.js';
+import { LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSEEN_KO, LAB_FLOP_UNSOLVED_KO, LAB_HONESTY_KO, bytesLabel, durationLabel, flopEstimateLines, labError, limitLabel, parseSizes,
+  solveLine, spotLines } from '../server/drill-public/lab-format.js';
+import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
+import { createMiniDocument } from './helpers/mini-dom.js';
+
+const TOKEN = 'flop-page-token';
+const HTML = fs.readFileSync(new URL('../server/drill-public/lab.html', import.meta.url), 'utf8');
+const GIB = 1024 ** 3;
+const GAME = '0a1b2c3d-1111-4222-8333-444455556666';
+const REPLY_MS = 600_000;
+const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
+const turnOver = () => new Promise((resolve) => { setImmediate(resolve); });
+async function until(predicate, what) {
+  for (let round = 0; round < 500; round += 1) { if (predicate()) return; await turnOver(); }
+  assert.fail(`never: ${what}`);
+}
+
+const PRESETS = { ok: true, ...presetOptions(), boardCards: { flop: 3, turn: 4, river: 5 }, edit: true, trainerLog: true, replay: true, limitsVersion: 2,
+  limits: { maxIterations: 1000, defaultIterations: { turn: 200, river: 400 }, deadlineMs: 120_000, queueMs: REPLY_MS,
+    streets: { flop: { deadlineMs: 1_800_000, defaultIterations: 300, maxIterations: 800, replyMs: REPLY_MS },
+      turn: { deadlineMs: 120_000, defaultIterations: 200, maxIterations: 1000, replyMs: 30_000 }, river: { deadlineMs: 120_000, defaultIterations: 400, maxIterations: 1000, replyMs: 30_000 } },
+    memory: { bytes: 16 * GIB, total: 64 * GIB, defaultShare: 0.4, maxShare: 0.6 }, threads: { default: 8, max: 12 }, flopShape: { maxActions: 3_583_512, deepFrom: 60 } },
+  pushFold: { tables: { pair: 'present', triple: 'missing', tripleFile: 'allin3-v1.bin', build: ['node a', 'node b'] } } };
+// The same service of before the flop: no streets of its own, no trees by street.
+const OLD_PRESETS = (() => {
+  const { streetTrees: _a, flopTrees: _b, flopDepths: _c, custom: _d, limitsVersion: _e, limits, ...rest } = PRESETS;
+  return { ...rest, streets: ['turn', 'river'], limits: { maxIterations: 1000, defaultIterations: limits.defaultIterations, deadlineMs: 120_000 } };
+})();
+const ESTIMATE = { street: 'flop', actions: 1_234_567, maxActions: 3_583_512, cells: 1, bytes: 5.25 * GIB, limit: 16 * GIB, threads: 8, fits: true, perIterationMs: 420 };
+
+/** A scripted service. `flop` is its flop solve's state; `locked` a measurement run (or the code of another refusal). */
+function service({ presets = PRESETS } = {}) {
+  let made = 0;
+  let solves = 0;
+  const svc = { requests: [], locked: null, failed: false, solve: null, spot: null, nodes: 0, estimate: ESTIMATE, refusals: {}, holds: [] };
+  const no = (code, extra = {}) => ({ ok: false, code, ...extra });
+  const known = () => (svc.failed ? { solveId: svc.solve.solveId, spotId: svc.solve.spotId, state: 'failed' } : svc.solve);
+  // What a flop solve of `iteration` iterations says; the numbers name the iteration they were measured at.
+  svc.at = (iteration, state, extra = {}) => { svc.solve = { solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: 300, running: state === 'running', stopped: state === 'done' ? 'stopped' : null,
+    exploitabilityBb: 0.1, exploitabilityShare: iteration / 10_000, measuredAt: iteration, converged: false, elapsedMs: iteration * 1000, decisions: 9, hands: [100, 100], ...extra }; };
+  const answers = {
+    '/api/lab/presets': () => presets,
+    '/api/lab/gate': () => (svc.locked ? { ok: true, locked: true, code: svc.locked } : { ok: true, locked: false }),
+    '/api/health': () => ({ ok: true }), '/api/replay-heartbeat': () => ({ ok: true }),
+    '/api/lab/spot': (body) => {
+      made += 1;
+      const flop = body.street === 'flop';
+      const tree = typeof body.tree === 'string' ? treePreset(body.tree, body.street) : body.tree;
+      svc.spot = { spotId: `spot-${made}`, street: body.street };
+      return { ok: true, spotId: svc.spot.spotId, spec: { street: body.street, board: ['Ks', '9d', '4c', '7h', '2s'].slice(0, { flop: 3, turn: 4, river: 5 }[body.street]), pot: 5.5, stack: 97.5, tree, iterations: null },
+        context: { origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: flop ? [] : [{ street: 'flop', line: 'xx' }], tree: typeof body.tree === 'string' ? body.tree : 'custom', ...(flop ? { depth: body.depth } : {}) },
+        ...(flop ? { estimate: svc.estimate } : {}) };
+    },
+    '/api/lab/estimate': () => (svc.locked ? no(svc.locked) : { ok: true, estimate: svc.estimate }),
+    '/api/lab/solve': (body) => {
+      if (body === undefined) return svc.locked ? no(svc.locked) : !svc.solve ? no('LAB_NOT_FOUND') : { ok: true, solve: known() };
+      if (svc.locked) return no(svc.locked);
+      const continues = svc.solve && svc.solve.spotId === body.spotId && !svc.failed && body.iterations !== undefined;
+      if (!continues) { solves += 1; svc.failed = false; svc.solve = { solveId: `solve-${solves}`, spotId: body.spotId, state: 'starting' }; } else svc.at(svc.solve.iteration, 'running', { target: body.iterations });
+      return { ok: true, solve: svc.solve };
+    },
+    '/api/lab/stop': () => {
+      if (svc.solve?.state === 'running') svc.at(svc.solve.iteration, 'done');
+      return svc.locked ? no(svc.locked) : svc.failed ? no('LAB_FAILED') : { ok: true, solve: svc.solve };
+    },
+    '/api/lab/node': (body) => {
+      if (svc.locked) return no(svc.locked);
+      if (svc.failed) return no('LAB_FAILED');
+      if (body.revision !== svc.solve.revision) return no('LAB_STALE');
+      svc.nodes += 1;
+      if (body.path.at(-1) === 1) return { ok: true, node: { kind: 'chance', street: 'turn', cards: ['2c', '3c'] } };
+      // (Which answer it is, and of which revision, can be read off the pot it says.)
+      return { ok: true, node: { kind: 'decision', street: 'flop', player: 0, pot: 1000 * svc.solve.revision + svc.nodes, toCall: 0, commit: [0, 0], base: 0, board: ['Ks', '9d', '4c'], reached: true, lineShare: 1,
+        actions: [{ kind: 'check', to: null, supported: true }, { kind: 'bet', to: 2.75, supported: true }], overall: [0.5, 0.5],
+        classes: [{ cls: 'AA', combos: 6, share: 0.5, freq: [0.25, 0.75], ev: [1, 2] }], opponent: [{ cls: 'KK', share: 1 }],
+        ...(body.detail ? { detail: [{ cards: ['As', 'Ad'], share: 0.1, freq: [0.25, 0.75], ev: [1, 2] }] } : {}) } };
+    },
+    '/api/lab/hand': () => ({ ok: true, bigBlind: 100, decisions: [{ decisionId: 'd1', street: 'turn', action: 'check', amount: 0, eligible: true, reason: null }] }),
+    '/api/lab/hand-spot': () => ({ ok: true, eligible: false, reason: 'evidence' }),
+    '/api/lab/pushfold-solve': () => no('LAB_BUSY'),
+  };
+  svc.fetcher = async (pathname, init) => {
+    const route = pathname.split('?')[0];
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    const request = { route, body, method: init.method };
+    svc.requests.push(request);
+    const at = svc.holds.findIndex((hold) => hold.match(route, body));
+    const hold = at < 0 ? null : svc.holds.splice(at, 1)[0];
+    hold?.reached.resolve();
+    // `asked`: the service gets it once it is let go; otherwise it has answered already, and the answer is kept.
+    if (hold && !hold.answered) await hold.go.promise;
+    const refusal = svc.refusals[route];
+    if (refusal) delete svc.refusals[route];
+    const answer = structuredClone(refusal ?? answers[route]?.(body) ?? no('NOT_FOUND'));
+    if (hold?.answered) await hold.go.promise;
+    return { ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer };
+  };
+  /** Keeps the next request `match` picks: its answer (made already) with `answered`, or the request itself. */
+  svc.hold = (match, { answered = true } = {}) => { const entry = { match: typeof match === 'string' ? (route) => route === match : match, answered, go: deferred(), reached: deferred() }; svc.holds.push(entry); return { go: entry.go.resolve, reached: entry.reached.promise }; };
+  svc.sent = (route, method = null) => svc.requests.filter((request) => request.route === route && (method === null || request.method === method));
+  return svc;
+}
+const statusRead = (route, body) => route === '/api/lab/solve' && body === undefined;
+
+function buildPage() {
+  const doc = createMiniDocument();
+  for (const [, tag, attrs] of HTML.matchAll(/<([a-z][a-z0-9]*)\b([^>]*\bid="[^"]+"[^>]*)>/g)) {
+    const node = doc.createElement(tag);
+    node.id = /\bid="([^"]+)"/.exec(attrs)[1];
+    const flag = (name) => new RegExp(`(^|\\s)${name}(\\s|$)`).test(attrs);
+    node.hidden = flag('hidden'); node.checked = flag('checked'); node.disabled = flag('disabled');
+    doc.body.append(node);
+  }
+  const events = (target) => {
+    const handlers = new Map();
+    target.addEventListener = (type, handler) => { if (!handlers.has(type)) handlers.set(type, []); handlers.get(type).push(handler); };
+    target.fire = (type, event = {}) => { for (const handler of [...(handlers.get(type) ?? [])]) handler({ type, ...event }); };
+    return target;
+  };
+  events(doc);
+  doc.visibilityState = 'visible';
+  doc.defaultView = events({});
+  return doc;
+}
+// Everything ever put into a box, as the box read right after it.
+function kept(node) {
+  const log = [];
+  const append = node.append.bind(node);
+  node.append = (...nodes) => { append(...nodes); log.push(node.textContent); };
+  return log;
+}
+
+async function open(t, { svc = service(), search = '' } = {}) {
+  const doc = buildPage();
+  const timers = [];
+  const deadlines = [];
+  const repeats = [];
+  const paintErrors = [];
+  const $ = (id) => doc.getElementById(id);
+  const views = kept($('lab-view'));
+  const lines = kept($('solve-line'));
+  const controller = mountLab({ doc, location: { href: `http://127.0.0.1:1/lab.html${search}#token=${TOKEN}`, reload() {} }, history: { replaceState() {} }, fetcher: svc.fetcher,
+    controllerOptions: { setTimer: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.live = false; },
+      setDeadline: (fn) => { const entry = { fn, live: true }; deadlines.push(entry); return entry; }, clearDeadline: (entry) => { entry.live = false; },
+      onPaintError: (error) => paintErrors.push(error) },
+    every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery() {},
+    heartbeat: (options) => startReplayHeartbeat({ ...options, setInterval: () => 'beat', clearInterval() {} }) });
+  t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
+  t.after(() => assert.deepEqual(paintErrors.map((error) => error.stack), [], 'no paint threw'));
+  await until(() => $('f-seated').children.length > 0, 'the presets arrived');
+  await controller.settled();
+  const page = { svc, doc, $, controller, views, lines, timers,
+    view: () => $('lab-view').textContent, line: () => $('solve-line').textContent, status: () => $('lab-status').textContent,
+    estimate: () => $('flop-estimate').textContent,
+    live: () => timers.filter((timer) => timer.live),
+    // The next look at the solve comes due.
+    poll: async ({ wait = true } = {}) => { const due = page.live(); assert.equal(due.length, 1, 'one look at the solve is due'); due[0].live = false; due[0].fn(); if (wait) await controller.settled(); },
+    hide: () => { doc.visibilityState = 'hidden'; doc.fire('visibilitychange'); },
+    back: () => { doc.visibilityState = 'visible'; doc.fire('visibilitychange'); },
+    endMinute: () => { const live = deadlines.filter((entry) => entry.live); assert.equal(live.length, 1, 'one minute is running'); live[0].live = false; live[0].fn(); },
+    checkGate: () => { for (const fn of repeats) fn(); },
+    pick: (id, value) => { $(id).value = value; $(id).dispatch('change'); },
+    press: (label) => { const b = [...$('lab-view').querySelectorAll('button')].find((node) => node.textContent === label); assert.ok(b, `no "${label}" button on screen`); b.click(); },
+    // Goes on after an action of the node on screen.
+    after: (label) => { const row = [...$('lab-view').querySelectorAll('.lab-action')].find((node) => node.querySelector('.lab-action-label').textContent === label); assert.ok(row, `no "${label}" on screen`); row.querySelector('button').click(); },
+    settled: () => controller.settled() };
+  return page;
+}
+/** A flop spot made from the form. */
+async function flopSpot(page, { depth = '100', tree = 'light' } = {}) {
+  page.pick('f-street', 'flop');
+  page.$('f-depth').value = depth;
+  page.pick('f-tree', tree);
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+}
+/** A flop solve that runs, at iteration 40, its line on screen. */
+async function runningFlop(page) {
+  await flopSpot(page);
+  page.$('flop-solve').click();
+  await page.settled();
+  page.svc.at(40, 'running');
+  await page.poll();
+  assert.match(page.line(), /반복 40\/300 · 균형까지 팟의 0\.40%/);
+}
+/** A flop solve stopped at iteration 40, its first node on screen. */
+async function stoppedFlop(page) {
+  await runningFlop(page);
+  page.svc.at(40, 'done');
+  await page.poll();
+  assert.match(page.line(), /중지함 · 반복 40 · 균형까지 팟의 0\.40%/);
+  assert.match(page.view(), /팟 40001BB/);
+}
+const MEASURED = /반복 \d|균형|덜 풀림|%/;
+const NODE = /팟 4\d{4}BB|레인지와 전략|이 라인이 나오는 비율/;
+/** What was put on screen since now: nothing of the solve that was known until now. */
+function sinceNow(page) {
+  const [view, line] = [page.views.length, page.lines.length];
+  return { view: () => page.views.slice(view), line: () => page.lines.slice(line),
+    nothing(what) {
+      assert.deepEqual(this.view().filter((text) => NODE.test(text)), [], `${what}: no node`);
+      assert.deepEqual(this.line().filter((text) => MEASURED.test(text)), [], `${what}: no measurement`);
+      assert.doesNotMatch(page.view(), NODE, what);
+      assert.doesNotMatch(`${page.line()}${page.$('solve-note').textContent}`, MEASURED, what);
+    } };
+}
+
+test('a flop spot: made with its stack and tree, what solving it takes is shown first, and it is solved when told', async (t) => {
+  const page = await open(t);
+  assert.deepEqual([...page.$('f-street').children].map((node) => node.value), ['flop', 'turn', 'river']);
+  assert.equal(page.$('f-street').value, 'turn', 'the street picked first is still the turn');
+  assert.deepEqual([page.$('f-flop-field').hidden, page.$('f-depth-field').hidden, page.$('spot-submit').textContent], [false, true, '스팟 만들어 풀기']);
+  page.pick('f-street', 'flop');
+  assert.deepEqual([page.$('f-flop-field').hidden, page.$('f-turn-field').hidden, page.$('f-depth-field').hidden, page.$('spot-submit').textContent, page.$('f-board').placeholder], [true, true, false, '스팟 만들기', 'Ks 9d 4c']);
+  assert.deepEqual([...page.$('f-depth').children].map((node) => node.value), ['5', '10', '20', '40', '60', '100']);
+  assert.equal(page.$('f-depth').value, '100');
+  assert.deepEqual([...page.$('f-tree').children].map((node) => node.value), ['minimal', 'light', 'standard', 'big', 'custom']);
+  await flopSpot(page, { depth: '10', tree: 'minimal' });
+  assert.deepEqual(page.svc.sent('/api/lab/spot').map((request) => request.body), [{ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', depth: 10, tree: 'minimal' }]);
+  assert.equal(page.svc.sent('/api/lab/solve').length, 0, 'nothing is solved yet');
+  assert.equal(page.$('flop-panel').hidden, false);
+  assert.equal(page.estimate(), flopEstimateLines(ESTIMATE).join(''));
+  assert.equal(page.svc.sent('/api/lab/estimate').length, 0, 'what the spot came with is not asked for again');
+  assert.match(page.view(), /시작 스택 10BB · 레인지는 100BB 기준표 그대로입니다\(얕은 스택의 실제 레인지는 다릅니다\)/);
+  assert.match(page.view(), /최소 · 벳 50%, 레이즈 없음/);
+  assert.doesNotMatch(page.view(), /이전 라인/);
+  assert.ok(page.view().includes(LAB_FLOP_UNSOLVED_KO));
+  assert.equal(page.$('lab-honesty').textContent, LAB_HONESTY_KO);
+
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/solve', 'POST').map((request) => request.body), [{ spotId: 'spot-1' }]);
+  assert.equal(page.line(), '풀이를 시작하는 중입니다. 메모리를 잡고 스레드를 준비합니다.');
+  assert.equal(page.$('solve-note').textContent, '');
+  assert.equal(page.$('solve-stop').hidden, false, 'a solve that is starting can be stopped');
+  assert.equal(page.$('flop-solve').hidden, true, 'it is under way with these settings');
+  page.svc.at(60, 'running');
+  await page.poll();
+  assert.equal(page.line(), '푸는 중 · 반복 60/300 · 균형까지 팟의 0.60% · 1분/30분 · 길어야 4분 남음');
+  assert.equal(page.live()[0].ms, 1000);
+
+  // Asked to stop, it hears it when its iteration is over.
+  const held = page.svc.hold('/api/lab/stop');
+  page.$('solve-stop').click();
+  await held.reached;
+  await turnOver();
+  assert.equal(page.line(), '멈추는 중입니다. 진행 중인 반복이 끝나면 멈춥니다.');
+  assert.equal(page.$('solve-stop').disabled, true);
+  held.go();
+  await page.settled();
+  await page.poll();
+  assert.match(page.line(), /^중지함 · 반복 60 · 균형까지 팟의 0\.60% · 덜 풀림$/);
+  assert.match(page.view(), /팟 60001BB/);
+  assert.equal(page.live()[0].ms, 5000, 'one that stands is asked about all the same, less often');
+
+  // Down a bet, to the card of the next street.
+  page.after('벳 2.75');
+  await page.settled();
+  assert.match(page.view(), /턴 카드를 고르세요/);
+  page.$('lab-view').querySelectorAll('.lab-card-btn')[0].click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/node').map((request) => [request.body.path, request.body.revision, request.body.detail]), [[[], 60, undefined], [[1], 60, undefined], [[1, '2c'], 60, undefined]]);
+
+  // On with it: to twice what it has done, within what a flop may be asked for.
+  page.$('solve-more').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', iterations: 400, replace: 'solve-1' });
+  // (It is given its thirty minutes again, on top of the minute it had taken.)
+  page.svc.at(80, 'running', { target: 400 });
+  await page.poll();
+  assert.match(page.line(), /1분 20초\/31분 · 길어야 5분 20초 남음$/);
+  page.svc.at(700, 'done');
+  await page.poll();
+  page.$('solve-more').click();
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/solve', 'POST').at(-1).body.iterations, 800);
+  page.svc.at(800, 'done');
+  await page.poll();
+  assert.equal(page.$('solve-more').hidden, true);
+});
+
+test('what a flop solve takes: one that does not fit cannot be started, other settings are asked about, and a solve keeps its own', async (t) => {
+  const svc = service();
+  svc.estimate = { ...ESTIMATE, bytes: 17.01 * GIB, threads: 1, fits: false };
+  const page = await open(t, { svc });
+  await flopSpot(page, { tree: 'standard' });
+  assert.match(page.estimate(), /스레드 하나로도 메모리 한도를 넘어 풀 수 없습니다\(필요 17\.1GB, 한도 16\.0GB\)/);
+  assert.equal(page.$('flop-solve').disabled, true);
+  assert.deepEqual([...page.$('flop-memory').children].map((node) => [node.value, node.textContent]), [['', '기본(16.0GB)'], ['0.4', '이 컴퓨터의 40%(25.6GB)'], ['0.45', '이 컴퓨터의 45%(28.8GB)'],
+    ['0.5', '이 컴퓨터의 50%(32.0GB)'], ['0.55', '이 컴퓨터의 55%(35.2GB)'], ['0.6', '이 컴퓨터의 60%(38.4GB)']]);
+  assert.deepEqual([...page.$('flop-threads').children].map((node) => node.value), ['', '1', '2', '3', '4', '5', '6', '7', '8']);
+
+  // The estimate of the settings before is off at once; a late answer to it is not used.
+  const held = svc.hold('/api/lab/estimate');
+  page.pick('flop-memory', '0.5');
+  assert.equal(page.estimate(), '');
+  assert.equal(page.$('flop-solve').disabled, true);
+  await held.reached;
+  await turnOver();
+  assert.match(page.estimate(), /계산하고 있습니다/);
+  svc.estimate = { ...ESTIMATE, bytes: 17.01 * GIB, limit: 32 * GIB, threads: 3 };
+  page.pick('flop-threads', '3');
+  held.go();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/estimate').map((request) => request.body), [{ spotId: 'spot-1', memoryShare: 0.5 }, { spotId: 'spot-1', threads: 3, memoryShare: 0.5 }]);
+  assert.match(page.estimate(), /필요한 메모리 17\.1GB · 한도 32\.0GB · 스레드 3개/);
+  assert.equal(page.$('flop-solve').disabled, false);
+
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', threads: 3, memoryShare: 0.5 });
+  svc.at(40, 'done');
+  await page.poll();
+  assert.equal(page.$('flop-solve').hidden, true);
+  // Other settings are another solve, in place of this one; going on with this one keeps the ones it was started with.
+  page.pick('flop-threads', '');
+  await page.settled();
+  assert.deepEqual([page.$('flop-solve').hidden, page.$('flop-solve').textContent], [false, '바꾼 설정으로 새로 풀기']);
+  page.$('solve-more').click();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', iterations: 400, threads: 3, memoryShare: 0.5, replace: 'solve-1' });
+  svc.at(80, 'done');
+  await page.poll();
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', memoryShare: 0.5, replace: 'solve-1' });
+});
+
+test('why a flop spot or solve was refused is said, with the numbers the service gave', async (t) => {
+  const page = await open(t);
+  page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 4_000_000, maxActions: 3_583_512, depth: 60, limit: 1 };
+  await flopSpot(page, { depth: '60', tree: 'standard' });
+  assert.match(page.status(), /\(60BB\)는 이 연구실이 푸는 플랍의 크기를 넘습니다\(행동 4,000,000개, 상한 3,583,512개\)/);
+  assert.equal(page.$('flop-panel').hidden, true);
+  await flopSpot(page);
+  assert.equal(page.status(), '');
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 20 * GIB, limit: 16 * GIB, threads: 1 };
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.match(page.status(), /메모리 20\.0GB가 필요한데 한도는 16\.0GB입니다/);
+  // Another tab's solve is open: which one is all the service says of a flop.
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'other', spotId: 'spot-9', street: 'flop' } };
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual([page.$('solve-panel').hidden, page.$('occupied').hidden, page.line()], [false, false, '']);
+  page.$('occupied-replace').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', replace: 'other' });
+});
+
+test('bet sizes given by hand: read as percent of the pot, and nothing is sent while they are not', async (t) => {
+  const page = await open(t);
+  page.pick('f-street', 'flop');
+  assert.equal(page.$('f-custom').hidden, true);
+  page.pick('f-tree', 'custom');
+  assert.equal(page.$('f-custom').hidden, false);
+  assert.deepEqual([...page.$('f-raises').children].map((node) => node.value), Array.from({ length: PRESETS.custom.maxRaises + 1 }, (_, n) => String(n)));
+  page.$('f-bet').value = '33, x';
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.match(page.$('f-custom-error').textContent, /쉼표로/);
+  assert.equal(page.svc.sent('/api/lab/spot').length, 0);
+  page.$('f-bet').value = '33, 75%';
+  page.$('f-raise').value = '62.5';
+  page.$('f-raises').value = '2';
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.equal(page.$('f-custom-error').textContent, '');
+  assert.deepEqual(page.svc.sent('/api/lab/spot').at(-1).body.tree, { bet: [0.33, 0.75], raise: [0.625], maxRaises: 2 });
+  assert.match(page.view(), /직접 정한 크기 · 벳 33\/75%, 레이즈 62\.5%\(2회\)/);
+  // Another street does not have it.
+  page.pick('f-street', 'river');
+  assert.deepEqual([page.$('f-custom').hidden, page.$('f-tree').value], [true, 'light']);
+});
+
+test('the page shows no earlier measurement after a cover or GRID_LOCKED', async (t) => {
+  await t.test('a look at the running solve is answered GRID_LOCKED', async (tt) => {
+    const page = await open(tt);
+    await runningFlop(page);
+    const since = sinceNow(page);
+    page.svc.locked = 'GRID_LOCKED';
+    await page.poll();
+    since.nothing('locked');
+    assert.equal(page.line(), LAB_FLOP_LOCKED_KO);
+    assert.match(page.view(), /평가·재평가·일반화 연습이 진행 중/);
+    assert.equal(page.$('flop-panel').hidden, true);
+    // It is asked about on, and can be stopped, though nothing is said of that.
+    await page.poll();
+    assert.equal(page.live()[0].ms, 5000);
+    assert.deepEqual([page.$('solve-stop').hidden, page.$('solve-stop').disabled], [false, false]);
+    page.$('solve-stop').click();
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/stop').length, 1);
+    assert.equal(page.svc.solve.state, 'done');
+    await page.poll();
+    since.nothing('stopped under the lock');
+    assert.equal(page.line(), LAB_FLOP_LOCKED_KO);
+    // The run is over: what is drawn is what the service says now.
+    page.svc.locked = null;
+    page.svc.at(41, 'done');
+    await page.poll();
+    assert.match(page.line(), /중지함 · 반복 41 · 균형까지 팟의 0\.41%/);
+    assert.match(page.view(), /팟 41001BB/);
+    assert.equal(page.status(), '');
+    assert.deepEqual(since.line().filter((text) => /0\.40%/.test(text)), []);
+    assert.equal(page.$('flop-panel').hidden, false);
+  });
+  await t.test('a node of the stopped solve is answered GRID_LOCKED, or STUDY_BUSY, or the gate says the page is locked', async (tt) => {
+    for (const [how, code] of [['node', 'GRID_LOCKED'], ['node', 'STUDY_BUSY'], ['estimate', 'GRID_LOCKED'], ['gate', 'GRID_LOCKED']]) {
+      const page = await open(tt);
+      await stoppedFlop(page);
+      page.svc.locked = code;
+      const refusal = page.svc.hold(`/api/lab/${how}`);
+      if (how === 'node') page.after('체크');
+      else if (how === 'estimate') page.pick('flop-threads', '2');
+      else page.checkGate();
+      await refusal.reached;
+      await turnOver();
+      // (Until it is heard, the node that is there stays.)
+      const since = sinceNow(page);
+      refusal.go();
+      await page.settled();
+      since.nothing(`${how} ${code}`);
+      assert.equal(page.line(), code === 'GRID_LOCKED' ? LAB_FLOP_LOCKED_KO : LAB_FLOP_UNSEEN_KO);
+      assert.equal(page.$('solve-stop').hidden, true, 'it was not running');
+      const nodes = page.svc.sent('/api/lab/node').length;
+      page.svc.locked = null;
+      page.checkGate();
+      await page.settled();
+      assert.match(page.line(), /반복 40/);
+      assert.equal(page.svc.sent('/api/lab/node').length, nodes + 1, 'the node on screen is a new one');
+      assert.match(page.view(), /팟 40\d{3}BB/);
+    }
+  });
+  await t.test('covered while a look at the solve is on its way: its answer is not used, and the same numbers are asked for again', async (tt) => {
+    for (const [what, put, lift] of [
+      ['out of view', (page) => page.hide(), (page) => page.back()],
+      ['the minute is over', (page) => page.endMinute(), (page) => page.checkGate()],
+      ['another kind of tab', (page) => page.$('tab-pushfold').click(), (page) => page.$('tab-spot').click()],
+      ['the calculator', (page) => page.$('tab-icm').click(), (page) => page.$('tab-spot').click()],
+    ]) {
+      const page = await open(tt);
+      await runningFlop(page);
+      const held = page.svc.hold(statusRead);
+      await page.poll({ wait: false });
+      await held.reached;
+      const since = sinceNow(page);
+      put(page);
+      since.nothing(`${what}: at once`);
+      held.go();
+      await page.settled();
+      since.nothing(`${what}: the late answer`);
+      const looks = page.svc.sent('/api/lab/solve', 'GET').length;
+      const again = page.svc.hold(statusRead);
+      lift(page);
+      await again.reached;
+      await turnOver();
+      since.nothing(`${what}: back`);
+      assert.equal(page.line(), LAB_FLOP_UNSEEN_KO);
+      again.go();
+      await page.settled();
+      assert.equal(page.svc.sent('/api/lab/solve', 'GET').length, looks + 1);
+      assert.match(page.line(), /반복 40\/300 · 균형까지 팟의 0\.40%/, `${what}: from the new answer`);
+    }
+  });
+  await t.test('covered while the solve is being started: what the start said is not drawn either', async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
+    page.$('solve-more').click();
+    await held.reached;
+    const since = sinceNow(page);
+    page.hide();
+    held.go();
+    await page.settled();
+    since.nothing('covered');
+    assert.equal(page.$('solve-stop').hidden, false);
+    assert.equal(page.live().length, 1, 'a solve that runs is asked about under the cover too');
+    await page.poll();
+    since.nothing('a look under the cover');
+    page.svc.at(90, 'done');
+    await page.poll();
+    since.nothing('it ended under the cover');
+    assert.equal(page.live().length, 0, 'one that stands is not');
+    page.back();
+    await page.settled();
+    assert.match(page.line(), /반복 90/);
+    assert.match(page.view(), /팟 90\d{3}BB/);
+  });
+  await t.test('a turn solve is covered as it always was: its line stays, and its node comes back without a request', async (tt) => {
+    const page = await open(tt);
+    page.pick('f-street', 'turn');
+    page.$('spot-form').dispatch('submit');
+    await page.settled();
+    page.svc.at(40, 'done');
+    await page.poll();
+    assert.match(page.view(), /팟 40001BB/);
+    assert.equal(page.live().length, 0);
+    page.hide();
+    assert.match(page.line(), /반복 40/);
+    page.back();
+    await page.settled();
+    assert.match(page.view(), /팟 40001BB/);
+    assert.equal(page.svc.nodes, 1);
+  });
+});
+
+test('a stopped flop solve that failed since: nothing of it is drawn again, whichever way its node comes back', async (t) => {
+  for (const [what, leave, comeBack] of [
+    ['the other view', (page) => page.press('상대 레인지'), null],
+    ['out of view and back', (page) => page.hide(), (page) => page.back()],
+    ['covered and lifted', (page) => page.endMinute(), (page) => page.checkGate()],
+    ['another tab and back', (page) => page.$('tab-mine').click(), (page) => page.$('tab-spot').click()],
+    ['the trainer and back', (page) => page.$('tab-trainer').click(), (page) => page.$('tab-spot').click()],
+    ['the push/fold tab and back', (page) => page.$('tab-pushfold').click(), (page) => page.$('tab-spot').click()],
+  ]) {
+    await t.test(what, async (tt) => {
+      const page = await open(tt);
+      await stoppedFlop(page);
+      const at = page.views.length;
+      page.svc.failed = true;
+      leave(page);
+      const drawn = () => page.views.slice(at).filter((text) => NODE.test(text));
+      assert.deepEqual(drawn(), [], 'at once');
+      await page.settled();
+      if (comeBack) { comeBack(page); assert.deepEqual(drawn(), [], 'as it comes back'); await page.settled(); }
+      assert.deepEqual(drawn(), []);
+      assert.doesNotMatch(page.view(), NODE);
+      assert.equal(page.line(), '풀이가 실패했습니다.');
+      assert.equal(page.$('solve-note').textContent, '');
+      assert.equal(page.live().length, 0, 'it is not asked about any more');
+      // It may be solved again.
+      assert.deepEqual([page.$('flop-solve').hidden, page.$('flop-solve').textContent, page.$('flop-solve').disabled], [false, '풀기', false]);
+    });
+  }
+  await t.test('left alone: the next look at it finds out', async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    const painted = page.views.length;
+    await page.poll();
+    assert.equal(page.views.length, painted, 'a look that brings nothing new does not draw the page again');
+    page.svc.failed = true;
+    await page.poll();
+    assert.doesNotMatch(page.view(), NODE);
+    assert.equal(page.line(), '풀이가 실패했습니다.');
+  });
+});
+
+test('a node of a flop solve still on its way when its place on screen is left, and comes back, is not drawn; one that says the solve failed takes everything off', async (t) => {
+  const crossings = [
+    ['another view and back', [(page) => { page.controller.setView('opponent'); }, (page) => { page.controller.setView('strategy'); }]],
+    ['another tab and back', [(page) => page.$('tab-mine').click(), (page) => page.$('tab-spot').click()]],
+    ['out of view and back', [(page) => page.hide(), (page) => page.back()]],
+    ['the push/fold tab and back', [(page) => page.$('tab-pushfold').click(), (page) => page.$('tab-spot').click()]],
+    ['covered, and the gate says open', [(page) => page.endMinute(), (page) => page.checkGate()]],
+  ];
+  for (const [what, moves] of crossings) {
+    for (const failure of ['before the answer', 'after the answer', 'never']) {
+      await t.test(`${what}, failed ${failure}`, async (tt) => {
+        const page = await open(tt);
+        await stoppedFlop(page);
+        const held = page.svc.hold('/api/lab/node', { answered: failure !== 'before the answer' });
+        page.after('체크');
+        await held.reached;
+        await turnOver();
+        const at = page.views.length;
+        if (failure !== 'never') page.svc.failed = true;
+        for (const move of moves) move(page);
+        // (Its pot would say 40002: the second node asked for.)
+        const drawn = () => page.views.slice(at).filter((text) => (failure === 'never' ? /팟 4000[12]BB/ : NODE).test(text));
+        assert.deepEqual(drawn(), []);
+        held.go();
+        await page.settled();
+        assert.deepEqual(drawn(), []);
+        if (failure === 'never') {
+          assert.match(page.view(), /팟 40003BB/);
+          assert.deepEqual(page.svc.sent('/api/lab/node').at(-1).body.path, [0], 'the node wanted last is the one that comes back');
+        } else {
+          assert.doesNotMatch(page.view(), NODE);
+          assert.equal(page.line(), '풀이가 실패했습니다.');
+        }
+      });
+    }
+  }
+  await t.test('an answer nobody waits for any more says the solve failed: the node that is there, of either view, goes', async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    const held = page.svc.hold('/api/lab/node', { answered: false });
+    page.after('체크');
+    await held.reached;
+    // Superseded: another node was asked for since. The first answer is about the solve all the same.
+    page.controller.go([], []);
+    page.svc.failed = true;
+    const asked = page.svc.sent('/api/lab/node').length;
+    held.go();
+    await page.settled();
+    assert.equal(page.line(), '풀이가 실패했습니다.');
+    assert.doesNotMatch(page.view(), NODE);
+    assert.equal(page.controller.state.node, null);
+    assert.equal(page.svc.sent('/api/lab/node').length, asked, 'and nothing more is asked of it');
+  });
+});
+
+test('a flop solve another tab went on with, and that ended, between two looks: the old node is not drawn again', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.after('체크');
+  await page.settled();
+  assert.match(page.view(), /팟 40002BB/);
+  page.svc.at(80, 'done');
+  const at = page.views.length;
+  await page.poll();
+  assert.deepEqual(page.views.slice(at).filter((text) => /팟 4000/.test(text)), []);
+  assert.match(page.view(), /팟 80003BB/);
+  assert.deepEqual([page.svc.sent('/api/lab/node').at(-1).body.path, page.svc.sent('/api/lab/node').at(-1).body.revision], [[0], 80]);
+  // Going on again, somewhere else: its node goes while it runs.
+  page.svc.at(90, 'running');
+  await page.poll();
+  assert.doesNotMatch(page.view(), /BB 차례/);
+  assert.equal(page.live()[0].ms, 1000);
+});
+
+test('the other view of a flop node, and the combos of a class, are read as they are asked for', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.controller.select('AA');
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/node').at(-1).body.detail, 'AA');
+  const at = page.views.length;
+  page.press('상대 레인지');
+  assert.deepEqual(page.views.slice(at).filter((text) => NODE.test(text)), [], 'the strategy that was there is off at once');
+  await page.settled();
+  assert.deepEqual([page.svc.sent('/api/lab/node').length, page.svc.sent('/api/lab/node').at(-1).body.detail], [3, undefined]);
+  assert.match(page.view(), /그 패가 상대 레인지에서 차지하는 비율/);
+});
+
+test('the flop belongs to the spot tab: the trainer asks nothing of it, and a played hand is not solved with its trees', async (t) => {
+  const page = await open(t, { search: `?game=${GAME}&hand=3` });
+  await page.settled();
+  const trees = () => page.svc.sent('/api/lab/hand-spot').map((request) => request.body.tree);
+  const pick = async () => { page.$('hand-panel').querySelectorAll('button')[0].click(); await page.settled(); };
+  await pick();
+  page.pick('f-street', 'flop');
+  page.pick('f-tree', 'minimal');
+  await pick();
+  page.pick('f-tree', 'custom');
+  await pick();
+  page.pick('f-tree', 'big');
+  await pick();
+  assert.deepEqual(trees(), ['light', 'standard', 'standard', 'big']);
+
+  page.$('tab-trainer').click();
+  await page.settled();
+  assert.deepEqual([page.$('f-street-note').hidden, page.$('f-street-note').textContent, page.$('spot-submit').disabled], [false, LAB_FLOP_STREET_NOTE_KO, true]);
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/spot').length, 0);
+  page.pick('f-street', 'river');
+  assert.deepEqual([page.$('f-street-note').hidden, page.$('spot-submit').disabled], [true, false]);
+
+  page.$('tab-spot').click();
+  await stoppedFlop(page);
+  page.$('tab-trainer').click();
+  await page.settled();
+  assert.ok(page.view().includes(LAB_FLOP_NO_TRAINER_KO));
+  assert.deepEqual([page.$('flop-panel').hidden, page.$('solve-more').hidden], [true, true]);
+  assert.equal(page.svc.sent('/api/lab/deal').length, 0);
+  assert.equal(page.svc.nodes, 1, 'nothing is read for a tab that does not show it');
+});
+
+test('a service of before the flop: no flop is offered, and its spots are made and solved as they were', async (t) => {
+  const page = await open(t, { svc: service({ presets: OLD_PRESETS }) });
+  assert.deepEqual([...page.$('f-street').children].map((node) => node.value), ['turn', 'river']);
+  assert.deepEqual([...page.$('f-tree').children].map((node) => node.value), ['light', 'standard', 'big']);
+  assert.deepEqual([page.$('f-depth-field').hidden, page.$('f-custom').hidden, page.$('flop-panel').hidden], [true, true, true]);
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/spot').at(-1).body, { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'turn', flopLine: 'xx', tree: 'light' });
+  assert.deepEqual(page.svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1' });
+  // A service that names the flop among its streets and says nothing more of it does not solve it either.
+  const half = await open(t, { svc: service({ presets: { ...OLD_PRESETS, streets: ['flop', 'turn', 'river'] } }) });
+  assert.deepEqual([...half.$('f-street').children].map((node) => node.value), ['turn', 'river']);
+});
+
+test('how long the page waits for an answer: what the service itself waits and ten seconds, and its queue where one is asked to start', async () => {
+  const waits = async (presets, street) => {
+    const svc = service({ presets });
+    const seen = [];
+    const controller = createLabController({ setTimer: () => null, clearTimer() {}, setDeadline: () => null, clearDeadline() {},
+      api: async (path, options = {}) => {
+        const route = path.split('?')[0];
+        seen.push([`${options.method ?? 'GET'} ${route.slice('/api/lab/'.length)}`, options.waitMs]);
+        return (await svc.fetcher(path, { method: options.method ?? 'GET', ...(options.body ? { body: JSON.stringify(options.body) } : {}) })).json();
+      } });
+    await controller.start();
+    await controller.build({ street, tree: 'light', ...(street === 'flop' ? { depth: 100 } : {}) });
+    if (street === 'flop') await controller.solve();
+    svc.at(40, 'running');
+    await controller.recheck();
+    await controller.stop();
+    await controller.recheck();
+    controller.dispose();
+    return Object.fromEntries(seen);
+  };
+  assert.deepEqual(await waits(PRESETS, 'flop'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': 2 * REPLY_MS + 10_000, 'GET solve': undefined, 'POST stop': REPLY_MS + 10_000, 'POST node': REPLY_MS + 10_000 });
+  assert.deepEqual(await waits(PRESETS, 'river'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': REPLY_MS + 40_000, 'GET solve': undefined, 'POST stop': undefined, 'POST node': undefined });
+  assert.deepEqual(await waits(OLD_PRESETS, 'river'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': undefined, 'GET solve': undefined, 'POST stop': undefined, 'POST node': undefined });
+});
+
+test('the words of a flop solve', () => {
+  assert.deepEqual([bytesLabel(5.01 * GIB), limitLabel(5.09 * GIB), bytesLabel(300 * 1024 ** 2 + 1), limitLabel(300 * 1024 ** 2 + 1), bytesLabel(null)], ['5.1GB', '5.0GB', '301MB', '300MB', '—']);
+  assert.deepEqual([durationLabel(420), durationLabel(9_960), durationLabel(59_000), durationLabel(60_000), durationLabel(125_000), durationLabel(undefined)], ['0.4초', '10.0초', '59초', '1분', '2분 5초', '—']);
+  assert.deepEqual([parseSizes('33, 75'), parseSizes(' 62.5% '), parseSizes(''), parseSizes('33,,75'), parseSizes('-5'), parseSizes('abc')], [[0.33, 0.75], [0.625], [], null, null, null]);
+  // A turn's or a river's reads as it did.
+  const turn = { state: 'running', iteration: 40, target: 200, running: true, exploitabilityShare: 0.01, elapsedMs: 5000 };
+  assert.equal(solveLine(turn), '푸는 중 · 반복 40/200 · 균형까지 팟의 1.00%');
+  const late = { deadlineMs: 1_800_000 };
+  assert.equal(solveLine(turn, late), '푸는 중 · 반복 40/200 · 균형까지 팟의 1.00% · 5.0초/30분 · 길어야 20초 남음');
+  assert.equal(solveLine({ ...turn, iteration: 0, exploitabilityShare: null }, late), '푸는 중 · 반복 0/200 · 측정 전 · 5.0초/30분');
+  assert.match(solveLine({ ...turn, target: 1_000_000, elapsedMs: 1_790_000 }, late), /길어야 10초 남음$/);
+  assert.match(solveLine({ ...turn, elapsedMs: 1_860_000 }, late), /1\.00% · 31분$/);
+  // A refusal's reason is read from the refusal the notice is about, and only from it.
+  const shape = { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: null, maxActions: 3_583_512, depth: 100 };
+  assert.match(labError('LAB_TOO_LARGE', shape), /셀 수 없을 만큼 많은 행동, 상한 3,583,512개/);
+  assert.equal(labError('LAB_BUSY', shape), labError('LAB_BUSY'));
+  assert.equal(labError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE' }), labError('LAB_TOO_LARGE'));
+  for (const reason of ['flop-option', 'flop-trainer', 'flop-hand']) assert.notEqual(labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason }), labError('LAB_SPEC_INVALID'));
+  assert.match(spotLines({ street: 'flop', pot: 5.5, stack: 97.5, tree: treePreset('light') }, { origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: 'light', depth: 100 }).join('\n'), /시작 스택 100BB\n/);
+});

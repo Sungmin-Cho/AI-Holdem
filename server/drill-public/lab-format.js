@@ -20,7 +20,7 @@ export const TRAINER_PERIOD_LABELS = Object.freeze({ '7d': '최근 7일', '30d':
 const POT_TYPES = { srp: '싱글 레이즈 팟', '3bp': '3벳 팟' };
 const STREETS = { flop: '플랍', turn: '턴', river: '리버' };
 const LINES = { xx: '체크-체크', 'bet33-call': '벳 33% - 콜', 'bet75-call': '벳 75% - 콜' };
-const TREES = { light: '가벼움 · 벳 50%, 레이즈 1회', standard: '표준 · 벳 33/75%, 레이즈 2회', big: '큰 벳 · 벳 33/75/125%, 레이즈 1회' };
+const TREES = { minimal: '최소 · 벳 50%, 레이즈 없음', custom: '직접 정한 크기', light: '가벼움 · 벳 50%, 레이즈 1회', standard: '표준 · 벳 33/75%, 레이즈 2회', big: '큰 벳 · 벳 33/75/125%, 레이즈 1회' };
 const REASONS = {
   street: '플랍 결정은 아직 풀지 않습니다(턴·리버만).',
   forced: '시간 초과 등으로 자동 처리된 행동이 있는 핸드입니다.',
@@ -73,7 +73,20 @@ export const streetLabel = (street) => STREETS[street] ?? street;
 export const lineLabel = (line) => LINES[line] ?? line;
 export const treeLabel = (tree) => TREES[tree] ?? tree;
 export const reasonText = (reason) => REASONS[reason] ?? REASONS.evidence;
-export const labError = (code) => ERRORS[code] ?? '요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
+/** A failed request in words. `answer`, when it is the one that failed, may say why (`reason`) and in what numbers. */
+export const labError = (code, answer = null) => (answer?.code === code ? reasonOf(answer) : null) ?? ERRORS[code] ?? '요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
+// What only a flop is refused for (#445): the shape of its tree, its memory, and what the lab does not do on a flop.
+function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
+  if (code === 'LAB_TOO_LARGE' && reason === 'shape') {
+    const size = Number.isFinite(actions) ? `행동 ${count(actions)}개` : '셀 수 없을 만큼 많은 행동';
+    return `이 트리와 스택 깊이${Number.isFinite(depth) ? `(${bb(depth)}BB)` : ''}는 이 연구실이 푸는 플랍의 크기를 넘습니다(${size}, 상한 ${count(maxActions)}개). 더 가벼운 벳 크기 설정이나 얕은 스택을 골라 주세요.`;
+  }
+  if (code === 'LAB_TOO_LARGE' && reason === 'memory') return `이 풀이에는 메모리 ${bytesLabel(needed)}가 필요한데 한도는 ${limitLabel(limit)}입니다. 메모리 한도를 올리거나 더 가벼운 벳 크기 설정을 골라 주세요.`;
+  if (code === 'LAB_SPEC_INVALID' && reason === 'flop-option') return '이 스트리트에서 쓸 수 없는 설정입니다. 스택 깊이와 벳 크기를 확인해 주세요.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'flop-trainer') return '트레이너는 턴·리버 풀이에서만 씁니다.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'flop-hand') return '플랍 풀이에서는 한 패를 가정해 견주지 않습니다.';
+  return null;
+}
 /** Errors after which the lab's content must come off the screen. */
 export const hidesContent = (code) => code === 'GRID_LOCKED' || code === 'STUDY_BUSY';
 /** Errors after which the same request can simply be made again. */
@@ -174,14 +187,28 @@ export function actionRows(node) {
   }));
 }
 
-/** One line on where a solve stands. */
-export function solveLine(solve) {
+/** One line on where a solve stands (`stopping`: it was asked to stop and has not answered; `deadlineMs`: what its time may come to, said of a flop's). */
+export function solveLine(solve, { stopping = false, deadlineMs = null } = {}) {
   if (!solve) return '';
   if (solve.state === 'failed') return '풀이가 실패했습니다.';
+  if (stopping) return '멈추는 중입니다. 진행 중인 반복이 끝나면 멈춥니다.';
+  if (solve.state === 'unseen') return LAB_FLOP_UNSEEN_KO;
+  if (solve.state === 'starting') return '풀이를 시작하는 중입니다. 메모리를 잡고 스레드를 준비합니다.';
   const gap = solve.exploitabilityShare == null ? '측정 전' : `균형까지 팟의 ${pct(solve.exploitabilityShare, 2)}`;
-  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}`;
+  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${deadlineMs === null ? '' : timeLeft(solve, deadlineMs)}`;
   const why = { goal: '목표 도달', target: '반복 완료', deadline: '시간 한도', stopped: '중지함' }[solve.stopped] ?? '완료';
   return `${why} · 반복 ${solve.iteration} · ${gap}${solve.converged ? '' : ' · 덜 풀림'}`;
+}
+
+// How long a solve has taken of what it may take, and how long the iterations left take at the pace of those made: at
+// most, as it ends sooner when it reaches its goal, and is stopped when its time is over.
+function timeLeft({ elapsedMs, iteration, target }, deadlineMs) {
+  if (!Number.isFinite(elapsedMs)) return '';
+  // (Another window gave it more time than this one knows of.)
+  if (elapsedMs > deadlineMs) return ` · ${durationLabel(elapsedMs)}`;
+  const spent = ` · ${durationLabel(elapsedMs)}/${durationLabel(deadlineMs)}`;
+  if (!(iteration > 0) || !Number.isFinite(target)) return spent;
+  return `${spent} · 길어야 ${durationLabel(Math.min((target - iteration) * (elapsedMs / iteration), deadlineMs - elapsedMs))} 남음`;
 }
 
 /** What "the solve's distance from equilibrium" means, said next to the number. */
@@ -192,8 +219,9 @@ export function spotLines(spec, context) {
   const lines = [];
   const where = context.positions ? `${context.positions[0]}(먼저 행동) 대 ${context.positions[1]}` : '';
   lines.push(`${context.seated}인 · ${potTypeLabel(context.potType)} · ${where} · ${streetLabel(spec.street)}`);
-  lines.push(`시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${treeLabel(context.tree)}`);
-  if (context.origin === 'preset') lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
+  lines.push(`시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${context.tree === 'custom' ? customTreeLabel(spec.tree) : treeLabel(context.tree)}`);
+  if (Number.isFinite(context.depth)) lines.push(`시작 스택 ${bb(context.depth)}BB${context.depth === 100 ? '' : ' · 레인지는 100BB 기준표 그대로입니다(얕은 스택의 실제 레인지는 다릅니다)'}`);
+  if (context.origin === 'preset' && context.lines.length) lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
   const estimated = '기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)';
   const edited = Array.isArray(context.edited) ? context.edited : [false, false];
   const who = (side) => context.positions?.[side] ?? (side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽');
@@ -206,6 +234,46 @@ export function spotLines(spec, context) {
   if (projection.includes('3bet-size')) notes.push(`3벳 ${bb(context.threeBetBb)}BB는 기준표 크기(6~12BB) 밖이라 투영입니다`);
   lines.push(notes.join(' · '));
   return lines;
+}
+
+// ---- the flop -------------------------------------------------------------------------------------------------
+export const LAB_FLOP_LOCKED_KO = '측정 실행 중에는 플랍 풀이를 보이지 않습니다. 그 실행이 끝나면 다시 보입니다.';
+export const LAB_FLOP_UNSEEN_KO = '풀이의 상태를 다시 확인하고 있습니다.';
+export const LAB_FLOP_UNSOLVED_KO = '"풀기"를 누르면 이 스팟을 풉니다.';
+export const LAB_FLOP_STREET_NOTE_KO = '플랍은 "스팟 풀이" 탭에서만 씁니다. 트레이너에는 턴이나 리버를 골라 주세요.';
+export const LAB_FLOP_NO_TRAINER_KO = '지금 만들어 둔 것은 플랍 스팟입니다. "스팟 풀이" 탭에서 봅니다. 트레이너는 턴·리버 풀이에서만 씁니다.';
+const count = (n) => (Number.isFinite(n) ? Math.round(n).toLocaleString('en-US') : '—');
+// Bytes in the binary units memory is sold in. What is needed is never said smaller than it is, nor a limit larger.
+function bytesText(bytes, round) {
+  if (!Number.isFinite(bytes)) return '—';
+  const gib = bytes / 1024 ** 3;
+  return gib >= 1 ? `${(round(gib * 10) / 10).toFixed(1)}GB` : `${round(bytes / 1024 ** 2)}MB`;
+}
+export const bytesLabel = (bytes) => bytesText(bytes, Math.ceil);
+export const limitLabel = (bytes) => bytesText(bytes, Math.floor);
+/** A duration to the second, or to the tenth of one below ten. */
+export function durationLabel(ms) {
+  if (!Number.isFinite(ms)) return '—';
+  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}초`;
+  const seconds = Math.round(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  return minutes === 0 ? `${seconds}초` : seconds % 60 === 0 ? `${minutes}분` : `${minutes}분 ${seconds % 60}초`;
+}
+const sizesLabel = (sizes) => (sizes.length ? `${sizes.map((size) => Number((size * 100).toFixed(2))).join('/')}%` : '없음');
+export const customTreeLabel = (tree) => `직접 정한 크기 · 벳 ${sizesLabel(tree.bet)}, 레이즈 ${sizesLabel(tree.raise)}(${tree.maxRaises}회)`;
+/** What a solve of the flop spot takes, line by line: `fits` says whether it may be started, the last line why not. */
+export function flopEstimateLines(estimate) {
+  const lines = [`필요한 메모리 ${bytesLabel(estimate.bytes)} · 한도 ${limitLabel(estimate.limit)} · 스레드 ${estimate.threads}개`,
+    `행동 ${count(estimate.actions)}개(상한 ${count(estimate.maxActions)}개) · 반복 한 번에 약 ${durationLabel(estimate.perIterationMs)}`];
+  if (!estimate.fits) lines.push(`스레드 하나로도 메모리 한도를 넘어 풀 수 없습니다(필요 ${bytesLabel(estimate.bytes)}, 한도 ${limitLabel(estimate.limit)}). 메모리 한도를 올리거나 더 가벼운 벳 크기 설정으로 스팟을 만들어 주세요.`);
+  return lines;
+}
+/** Bet sizes as typed, "33, 75" (percent of the pot), as the shares the service takes; null when it is not such a list. */
+export function parseSizes(text) {
+  const parts = text.split(',').map((part) => part.trim().replace(/%$/, '').trim());
+  if (parts.length === 1 && parts[0] === '') return [];
+  if (!parts.every((part) => /^\d{1,4}(\.\d{1,2})?$/.test(part))) return null;
+  return parts.map((part) => Number((Number(part) / 100).toFixed(4)));
 }
 
 // ---- the range editor -----------------------------------------------------------------------------------------

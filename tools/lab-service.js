@@ -7,23 +7,29 @@
 // chart-view records the study room's chart view already makes, and the lab's
 // own trainer record (tools/lab-trainer-log.js), a tally no score, goal, review,
 // evaluation or play report reads.
+import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomInt } from 'node:crypto';
 import { types } from 'node:util';
 import { labChart, labGate } from './drill-cli.js';
-import { normalizeSpec, prepareSpot, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
+import { normalizeSpec, prepareSpot, SOLVED_STREETS, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
 import { replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
+import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, perIterationMs } from '../training/solver/flop-limits.js';
+import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
 import { pushFoldTablesStatus } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
-import { gameRunning, lookUpSolverThreads, solverMemory, solverThreads } from './solver-resources.js';
+import { admitLab } from './lab-solver-job.js';
+import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
+// How many flop spots and solves are remembered as such, by id, after they are gone.
+const FLOP_IDS = 1000;
 // The questions of one solve the lab takes an answer to: the most recent ones (a page asks one at a time).
 const QUESTIONS_PER_SOLVE = 64;
 // A grade as it leaves the service: without the unrounded share the trainer record keeps.
@@ -44,6 +50,8 @@ function depthOf(history) {
   return depth;
 }
 
+/** Which limits the lab speaks of: 2 since the flop is solved, with limits of its own (`flop` below). */
+export const LIMITS_VERSION = 2;
 export const LAB_LIMITS = Object.freeze({
   spots: 16,
   pending: 8,
@@ -71,6 +79,12 @@ export const LAB_LIMITS = Object.freeze({
   terminateMs: 5000,
   // While a solve runs, whether a game has begun or ended is looked at this often.
   gameEveryMs: 2000,
+  // The flop's own, for the names above (a turn or river solve has those): an iteration lasts seconds. A question waits
+  // for the iteration and the measurement under way and for every question before it. The two bounds are twice what that
+  // takes the largest spot (flop-limits.js) on one thread, as while a game is played, measured (#445).
+  flop: Object.freeze({ deadlineMs: 30 * 60_000, defaultIterations: 300, maxIterations: 1000, replyMs: 600_000, runGraceMs: 300_000 }),
+  // How long a request to solve waits for the ones before it: as long as one of those may take to be answered.
+  queueMs: 600_000,
 });
 // Solver errors as the lab's client errors.
 const SOLVER_CODES = Object.freeze({
@@ -85,8 +99,12 @@ function coded(code, message) {
   error.code = code;
   return error;
 }
+// A refusal that says which rule it is about (`reason`), and the numbers of that rule.
+const reasoned = (code, reason, more = {}) => Object.assign(coded(code, reason), { reason, ...more });
 function translate(error) {
-  if (typeof error?.code === 'string' && Object.hasOwn(SOLVER_CODES, error.code)) return coded(SOLVER_CODES[error.code], error.message);
+  if (typeof error?.code === 'string' && Object.hasOwn(SOLVER_CODES, error.code)) {
+    return Object.assign(coded(SOLVER_CODES[error.code], error.message), typeof error.reason === 'string' ? { reason: error.reason } : {});
+  }
   return error;
 }
 
@@ -161,15 +179,20 @@ function sameRange(a, b) {
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
  * `yieldTurn()` resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
- * asked once as the service is made and aborted as it closes), `memory()` and `playing()` are what a solve may take of
- * the machine, tools/solver-resources.js).
+ * asked once as the service is made and aborted as it closes), `memory(total, share)` and `playing()` are what a solve may
+ * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
+ * machine's memory).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
+ *
+ * Everything said about a flop is said that way, its solve's progress and every refusal too (`say`, below), so `solve`,
+ * `status` and `stop` take `send` as well. `send.refuse(error)`, when there is one, is called with a refusal inside the
+ * lock; the method throws it as well.
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
-  pushFold = null, pushFoldTablesDir = undefined,
+  maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined,
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
@@ -182,6 +205,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   let idle = null;
   let queued = 0;
   let closing = null;
+  // The flop spots and solves this lab has made, by id: what is said to a request that names one is said as `say` says
+  // it, though the spot or the solve be long gone.
+  const flops = new Set();
+  const rememberFlop = (flopId) => { flops.add(flopId); if (flops.size > FLOP_IDS) flops.delete(flops.values().next().value); };
+  let lastWasFlop = false;      // whether the last solve that lived was a flop's
   const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
   const chartOf = (spotKey) => chart(spotKey);
@@ -229,13 +257,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         check() {
           open();
           if (send.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer');
-          still();
+          let refusal = null;
+          try { still(); } catch (error) { if (!send.refuse) throw error; refusal = error; }
           const proving = performance.now();
           try {
             const proved = proof();
             if (typeof proved?.then === 'function') { proved.then(() => {}, () => {}); throw coded('LAB_FAILED', 'the ownership proof must answer at once'); }
           } catch (error) { unproven = error; throw error; }
           finally { proofMs = performance.now() - proving; }
+          // A refusal of a flop's is written here, before anything is on record: there is nothing shown to record.
+          if (refusal) { send.refuse(refusal); throw refusal; }
         },
         plan(session, at) {
           const ms = Date.parse(at);
@@ -272,6 +303,34 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // The hand-over the gate calls, keeping the caller's "is anybody still there" test.
   const handing = (send, run) => Object.assign(run, { gone: send?.gone });
 
+  // ---- what is said about a flop ------------------------------------------------------------------------------
+  // While a measurement run is open, everything said about a flop spot or its solve is GRID_LOCKED: how far a solve got,
+  // whether it converged, how many hands there are and whether it fits in memory all come from the ranges, and so does
+  // the difference between one refusal and another. So there is one way out for all of it. It is decided where it is
+  // written: inside the drill lock, right after the gate was seen open, from the solve as it stands then.
+  // Refusals that were given inside the gate, or by it: they are not said a second time.
+  const said = new WeakSet();
+  async function gated(spotKeys, deliver, still) {
+    try { await release(spotKeys, deliver, still); } catch (error) { said.add(error); throw error; }
+  }
+  /**
+   * Says what `make` returns inside the gate, or the refusal it throws there. `still` throws a refusal too, before the
+   * views of `spotKeys` go on record (`make` throws none when there are any to record).
+   */
+  async function say(spotKeys, send, make, still) {
+    let payload;
+    let refusal = null;
+    await gated(spotKeys, Object.assign(() => {
+      try { payload = make(); } catch (error) { refusal = translate(error); send?.refuse?.(refusal); return; }
+      send?.(payload);
+    }, { gone: send?.gone, refuse: send?.refuse }), still);
+    if (refusal) { said.add(refusal); throw refusal; }
+    return payload;
+  }
+  // A refusal found on the way. `judge` looks at the solve once more, inside the gate: what became of it since is what is
+  // said, not what was found.
+  const refuse = (send, error, judge = () => {}) => say([], send, () => { judge(); throw error; });
+
   // `defaults` are the ranges a preset spot was made with: what the range editor starts from and goes back to, kept
   // through every edit of it. A spot of a played hand has none (it is not edited).
   function keep(entry) {
@@ -279,6 +338,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     spots.set(spotId, Object.freeze({ spec: frozenCopy(entry.spec), digest: entry.digest, context: frozenCopy(entry.context), hero: frozenCopy(entry.hero),
       spotKeys: Object.freeze([...entry.spotKeys]), defaults: entry.defaults ? frozenCopy(entry.defaults) : null }));
     while (spots.size > limits.spots) spots.delete(spots.keys().next().value);
+    if (entry.spec.street === 'flop') rememberFlop(spotId);
     return spotId;
   }
   function spotOf(spotId) {
@@ -288,6 +348,29 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
   // The live solve's own spot is always known, however many spots were made since.
   const spotFor = (spotId) => (solve && !solve.retired && solve.spotId === spotId ? solve.entry : spotOf(spotId));
+  // What a solve of a street may take: the flop has limits of its own.
+  const boundsOf = (street) => (street === 'flop' ? limits.flop
+    : { deadlineMs: limits.deadlineMs, defaultIterations: limits.defaultIterations[street], maxIterations: limits.maxIterations, replyMs: limits.replyMs, runGraceMs: limits.runGraceMs });
+  const threadsNow = () => workers ?? solverThreads();
+  // What a request asks of the machine for a flop solve (null: what the lab takes by itself). Another street is asked nothing.
+  function settingsOf(street, { threads: count = null, memoryShare = null }) {
+    if (street !== 'flop' && (count !== null || memoryShare !== null)) throw reasoned('LAB_SPEC_INVALID', 'flop-option');
+    if (count !== null && !(Number.isInteger(count) && count >= 1 && count <= maxThreads)) throw coded('LAB_SPEC_INVALID', 'threads');
+    if (memoryShare !== null && !isMemoryShare(memoryShare)) throw coded('LAB_SPEC_INVALID', 'memory share');
+    return { threads: count, memoryShare };
+  }
+  // What a flop solve gets of what was asked: the threads are at most those asked for, those there are, and those that fit.
+  const admit = (kernelSpot, settings) => admitFlop(kernelSpot, { threads: Math.min(settings.threads ?? Infinity, threadsNow()), limit: memory(totalMemory(), settings.memoryShare) });
+  const kernelSpotOf = (spec) => prepareKernelSpot(spec, { maxBytes: Infinity });
+  /** What a solve of a spot takes and may take, and about how long one iteration of a flop's lasts. */
+  function estimateOf({ spec, context }, kernelSpot, settings) {
+    const flop = spec.street === 'flop';
+    const { actions, maxActions } = flop ? flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth }) : { actions: null, maxActions: null };
+    const { cells } = kernelSpot.layout;
+    const { fits, threads: count, bytes, limit } = flop ? admit(kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
+    return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits, perIterationMs: flop ? perIterationMs(cells, count) : null };
+  }
+
   const editable = (entry) => entry.hero === null && entry.context?.origin === 'preset' && entry.defaults !== null;
 
   function randomBoard(count) {
@@ -313,6 +396,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (!entry.retired) {
       entry.retired = true;
       clearTimeout(entry.watchdog);
+      clearInterval(entry.game);
       if (entry.state !== 'done') entry.state = 'failed';
       for (const waiter of entry.pending.values()) { clearTimeout(waiter.timer); waiter.reject(coded(reason === 'replaced' ? 'LAB_NOT_FOUND' : 'LAB_FAILED', reason)); }
       entry.pending.clear();
@@ -339,16 +423,17 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     await Promise.all([...owned].map((entry) => retire(entry, reason)));
     if (owned.size) throw coded('LAB_STUCK', 'a solver could not be stopped');
   }
-  function ask(entry, type, body = {}) {
+  // `over` lets a request in past the places for questions (a stop, one at a time: askToStop).
+  function ask(entry, type, body = {}, { over = false } = {}) {
     if (entry.retired) return Promise.reject(coded('LAB_NOT_FOUND', 'the solve is gone'));
-    if (entry.pending.size >= limits.pending) return Promise.reject(coded('LAB_BUSY', 'too many questions are waiting for this solve'));
+    if (entry.pending.size >= limits.pending && !over) return Promise.reject(coded('LAB_BUSY', 'too many questions are waiting for this solve'));
     const requestId = entry.next += 1;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         // A worker that does not answer is not coming back: stop it rather than wait.
         entry.failed = 'LAB_FAILED';
         void retire(entry, 'the solver stopped answering');
-      }, limits.replyMs);
+      }, entry.bounds.replyMs);
       timer.unref?.();
       entry.pending.set(requestId, { resolve, reject, timer });
       try { entry.worker.postMessage({ id: requestId, type, ...body }); } catch {
@@ -358,6 +443,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       }
     });
   }
+  // A flop solve is asked to stop even while its places for questions are taken: they may wait for minutes. One request to
+  // stop is out at a time, and whoever asks meanwhile waits for that one.
+  function askToStop(entry) {
+    entry.stopping ??= ask(entry, 'stop', {}, { over: true }).finally(() => { entry.stopping = null; });
+    return entry.stopping;
+  }
   // A running solve must keep reporting: one that goes quiet past its own deadline is stopped from here.
   function watch(entry) {
     clearTimeout(entry.watchdog);
@@ -365,7 +456,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (entry.retired || entry.state !== 'running') return;
       entry.failed = 'LAB_FAILED';
       void retire(entry, 'the solver stopped reporting');
-    }, limits.deadlineMs + limits.runGraceMs);
+    }, entry.bounds.deadlineMs + entry.bounds.runGraceMs);
     entry.watchdog.unref?.();
   }
   // A game of this store comes first: while one may be under way the solve computes on one thread, otherwise on all it
@@ -394,6 +485,17 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     entry.active = active;
     entry.notices += 1;
   }
+  // An iteration of a flop solve may outlast a game, and one that stands answers from the same threads: while it lives the
+  // game is looked for on a timer. The next word goes out only once the last was heard; the solver says so at once,
+  // whatever it is at (tools/lab-solver-job.js).
+  function follow(entry) {
+    share(entry);
+    entry.game = setInterval(() => { if (entry.heard === entry.notices) share(entry); }, limits.gameEveryMs);
+    entry.game.unref?.();
+  }
+  // A flop solve that failed holds what it held at its largest (gigabytes) until its process ends, so that is ended as
+  // soon as what was asked of it is answered. What is said of the solve stays: it failed.
+  const dismiss = (entry) => { if (entry.flop && entry.failed && entry.pending.size === 0) void retire(entry, 'failed'); };
   function attach(entry) {
     entry.worker.on('message', (message) => {
       if (entry.retired || !message || typeof message !== 'object') return;
@@ -407,7 +509,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // goes with each request that got a place. So what waits unread for a worker that reads nothing is bounded.
         if (message.event === 'progress' && message.notices === entry.notices && performance.now() - entry.lookedAt >= limits.gameEveryMs) share(entry);
         // The worker stays, as it did when it was a thread, until the next retire.
-        if (message.event === 'failed') { entry.state = 'failed'; entry.failed = SOLVER_CODES[message.code] ?? 'LAB_FAILED'; clearTimeout(entry.watchdog); }
+        if (message.event === 'failed') { entry.state = 'failed'; entry.failed = SOLVER_CODES[message.code] ?? 'LAB_FAILED'; clearTimeout(entry.watchdog); dismiss(entry); }
         return;
       }
       const waiter = entry.pending.get(message.id);
@@ -418,6 +520,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (message.result?.status) entry.status = message.result.status;
         waiter.resolve(message.result);
       } else waiter.reject(coded(SOLVER_CODES[message.code] ?? (typeof message.code === 'string' && message.code.startsWith('LAB_') ? message.code : 'LAB_FAILED')));
+      dismiss(entry);
     });
     const lost = () => { if (!entry.retired) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver stopped'); } };
     entry.worker.on('error', lost);
@@ -434,13 +537,90 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     }, limits.idleMs);
     idle.unref?.();
   }
-  function liveSolve(solveId) {
+  // The solve of that id as it stands now, or what became of it.
+  function standing(solveId) {
     if (!solve || solve.solveId !== solveId || (solve.retired && !solve.failed)) throw coded('LAB_NOT_FOUND', 'unknown solve');
     if (solve.failed) throw coded(solve.failed, 'the solve failed');
+    return solve;
+  }
+  function liveSolve(solveId) {
+    standing(solveId);
     touch();
     return solve;
   }
+  const alive = () => (solve && !solve.retired && !solve.failed ? solve : null);
   const progress = (entry) => ({ solveId: entry.solveId, spotId: entry.spotId, state: entry.failed ? 'failed' : entry.state, ...entry.status });
+  // The solve that keeps another from starting, as anyone may be told of it: of a flop solve, only which it is.
+  const occupantOf = (entry) => (entry.flop ? { solveId: entry.solveId, spotId: entry.spotId, street: 'flop' } : progress(entry));
+  /**
+   * LAB_OCCUPIED when a solve of either kind is live and `replace` does not name it, or null. A push/fold solve is
+   * another tab's solve too: it is not evicted behind its back. (It is named, so that the page can offer to replace it: a
+   * page that was reloaded has lost the id.)
+   */
+  function occupied(replace) {
+    const live = alive();
+    const pushing = pf.live();
+    const holder = live ? live.solveId : pushing ? pushing.id : null;
+    if (holder === null || replace === holder) return null;
+    return Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: live ? occupantOf(live) : { solveId: pushing.id } });
+  }
+  // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
+  async function vacate() {
+    solve = null;
+    await clearWorkers('replaced');
+    await pf.clear('replaced');
+    open();
+  }
+  /**
+   * Runs `run` when the solves asked for before it are done with (one started, continued or refused). A request that has
+   * waited `queueMs` is told LAB_BUSY then and there, whatever holds the queue, and is passed over when its turn comes.
+   */
+  function inTurn(run) {
+    if (queued >= limits.queued) return Promise.reject(coded('LAB_BUSY', 'too many solve requests are waiting'));
+    queued += 1;
+    let waiting = true;
+    let counted = true;
+    const leave = () => { if (counted) { counted = false; queued -= 1; } };
+    let timer = null;
+    const late = new Promise((resolve, reject) => {
+      timer = setTimeout(() => { waiting = false; leave(); reject(coded('LAB_BUSY', 'the solves before this one take too long')); }, limits.queueMs);
+      timer.unref?.();
+    });
+    const turn = chain.then(() => {
+      if (!waiting) return undefined;
+      clearTimeout(timer);
+      return run();
+    }).finally(leave);
+    chain = turn.catch(() => {});
+    return Promise.race([turn, late]);
+  }
+  // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
+  // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
+  function own(spotId, entry, state) {
+    const solveId = id();
+    const worker = createWorker();
+    const flop = entry.spec.street === 'flop';
+    const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
+      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now() };
+    owned.add(fresh);
+    attach(fresh);
+    if (flop) rememberFlop(solveId);
+    return fresh;
+  }
+  // More iterations than it has done: go on, whether it stopped at its target, was stopped or ran out of time.
+  const goesOn = (live, target) => (live.status?.running ? target > (live.status.target ?? 0) : target > (live.status?.iteration ?? 0));
+  // The state changes only once the worker has taken the request.
+  async function goOn(live, target) {
+    // From here no content of the old revision leaves; a request the worker never took changes nothing.
+    live.moving = true;
+    // Told only with the request that follows it: one refused for want of a place (LAB_BUSY) tells nothing either,
+    // so what waits for the worker stays within its places (limits.pending) and one notice for each.
+    if (live.pending.size < limits.pending) share(live);
+    try { await ask(live, 'more', { target, deadlineMs: live.bounds.deadlineMs }); } catch (error) { live.moving = false; throw error; }
+    live.state = 'running';
+    live.moving = false;
+    watch(live);
+  }
   // Content computed from a solve leaves only while that solve is the live one and has not moved on.
   // `moving` covers the moment between asking the worker to go on and hearing that it did: the worker may already
   // be iterating while this side still shows the old revision as done.
@@ -470,14 +650,105 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return false;
     }
   }
+  // One node of a flop solve; a trainer question or its grade is not made of one yet (`send` takes what is said, `say`).
+  async function flopContent(solveId, type, { hand = null, ...body }, send) {
+    const judge = () => { standing(solveId); };
+    let entry;
+    let result;
+    try {
+      entry = liveSolve(solveId);
+      if (type !== 'node') throw reasoned('LAB_SPEC_INVALID', 'flop-trainer');
+      // (the value a hand outside the range would have reads the whole tree below the node)
+      if (hand !== null) throw reasoned('LAB_SPEC_INVALID', 'flop-hand');
+      if (entry.state === 'starting') throw coded('LAB_NOT_READY', 'the solve is still starting');
+      // The workers answer: on one thread while a game is played, as they solve.
+      if (entry.pending.size < limits.pending) share(entry);
+      result = await ask(entry, type, body);
+    } catch (error) { return refuse(send, error, judge); }
+    return say(entry.entry.spotKeys, send, () => ({ node: result.node, solve: progress(entry) }), () => { judge(); unchanged(entry, result.status.revision)(); });
+  }
   async function content(solveId, type, body, shape, send) {
     open();
+    if (flops.has(solveId)) return flopContent(solveId, type, body, send);
     const entry = liveSolve(solveId);
     let result;
     try { result = await ask(entry, type, body); } catch (error) { throw translate(error); }
     const payload = { ...shape(result), solve: progress(entry) };
     await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, result.status.revision));
     return payload;
+  }
+
+  // The solve method, for a flop spot.
+  async function solveFlop({ spotId, iterations, replace, ...asked }, send) {
+    let judge;
+    try {
+      const entry = spotFor(spotId);
+      const settings = settingsOf('flop', asked);
+      const bounds = boundsOf('flop');
+      const target = Math.min(bounds.maxIterations, iterations ?? bounds.defaultIterations);
+      return await inTurn(async () => {
+        open();
+        const live = alive();
+        // (what was not asked for is as it was)
+        const same = live && live.spotId === spotId && ['threads', 'memoryShare'].every((name) => settings[name] === null || settings[name] === live.settings[name]);
+        if (same) {
+          judge = () => { standing(live.solveId); };
+          touch();
+          if (goesOn(live, target)) {
+            // A solve goes on only from an open gate. (One that closes meanwhile stops what is said, not the solve.)
+            await gated([], Object.assign(() => {}, { gone: send?.gone }));
+            judge();
+            await goOn(live, target);
+          }
+          return (await say([], send, () => ({ solve: progress(standing(live.solveId)) }))).solve;
+        }
+        const held = occupied(replace);
+        if (held) return refuse(send, held);
+        await vacate();
+        return startFlop({ spotId, entry, settings, target }, send);
+      });
+    } catch (error) {
+      if (said.has(error)) throw error;
+      return refuse(send, error, judge);
+    }
+  }
+  // Admits and starts a flop solve, and says so, all in one hold of the lock: whether it fits comes from its ranges. The
+  // lock is not held while the child makes itself ready.
+  async function startFlop({ spotId, entry, settings, target }, send) {
+    const kernelSpot = kernelSpotOf(entry.spec);
+    let fresh = null;
+    let failure = null;
+    let payload = null;
+    try {
+      payload = await say([], send, () => {
+        const { fits, threads: count, bytes, limit } = admit(kernelSpot, settings);
+        if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: bytes, limit });
+        fresh = own(spotId, entry, 'starting');
+        fresh.settings = settings;
+        fresh.workers = count;
+        fresh.active = playing() ? 1 : count;
+        const { deadlineMs } = fresh.bounds;
+        // Handled from the start: nothing here waits for it, and what follows may fail.
+        fresh.started = ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs, workers: count, active: fresh.active, maxBytes: limit }).then(() => {
+          if (fresh.retired) return;
+          if (fresh.state === 'starting') { fresh.state = 'running'; watch(fresh); }
+          follow(fresh);
+        }, () => { fresh.failed ??= 'LAB_FAILED'; });
+        if (fresh.pending.size === 0) throw coded('LAB_FAILED', 'the solver could not be reached');
+        solve = fresh;
+        lastWasFlop = true;
+        touch();
+        return { solve: { solveId: fresh.solveId, spotId, street: 'flop', state: 'starting', target } };
+      });
+    } catch (error) { failure = error; }
+    if (fresh) {
+      // The next solve waits for this one to stand. What was said does not change it: one whose answer could not be
+      // written, or whose lock could not be let go, is this lab's solve like any other.
+      await fresh.started;
+      if (fresh.failed || solve !== fresh) await retire(fresh, 'failed to start');
+    }
+    if (failure) throw failure;
+    return payload.solve;
   }
 
   // ---- the surface ------------------------------------------------------------------------------------------
@@ -488,7 +759,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return { ...presetOptions(), boardCards: { ...BOARD_CARDS }, edit: true, trainerLog: true,
         limits: { maxIterations: limits.maxIterations, defaultIterations: { ...limits.defaultIterations }, goalShare: limits.goalShare,
           convergedShare: CONVERGED_SHARE, supportShare: SOLUTION_LIMITS.supportShare, reachShare: SOLUTION_LIMITS.reachShare, bands: { ...DISPLAY_BANDS },
-          maxPotBb: SPOT_LIMITS.maxPotBb, deadlineMs: limits.deadlineMs },
+          maxPotBb: SPOT_LIMITS.maxPotBb, deadlineMs: limits.deadlineMs,
+          // What a solve of each street may take, and what a flop solve may be asked to take of this machine.
+          streets: Object.fromEntries(SOLVED_STREETS.map((street) => {
+            const { deadlineMs, defaultIterations, maxIterations, replyMs } = boundsOf(street);
+            return [street, { deadlineMs, defaultIterations, maxIterations, replyMs }];
+          })),
+          memory: { bytes: memory(), total: totalMemory(), defaultShare: MEMORY_SHARES.least, maxShare: MEMORY_SHARES.most },
+          threads: { default: Math.min(threadsNow(), maxThreads), max: maxThreads },
+          flopShape: { maxActions: FLOP_MAX_ACTIONS, deepFrom: FLOP_DEEP_FROM }, queueMs: limits.queueMs },
+        limitsVersion: LIMITS_VERSION,
         replay: readHand !== null,
         // The push/fold and ICM tabs: which all-in tables there are (a size check; nothing is read). No chart content.
         pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) } };
@@ -506,15 +786,33 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return { locked: false };
     },
 
-    /** A preset spot. The chart views it rests on are recorded before its ranges are sent. */
+    /**
+     * A preset spot. The chart views it rests on are recorded before its ranges are sent. A flop spot is made only when its
+     * tree is one the lab solves (training/solver/flop-limits.js), and comes with what a solve of it takes (`estimate`).
+     */
     async spot(input, send) {
       open();
+      const flop = input.street === 'flop';
       let made;
       let spec;
+      let kernelSpot;
       try {
         made = preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
         spec = normalizeSpec(made.spec);
-      } catch (error) { throw translate(error); }
+        if (flop) {
+          const { depth } = made.context;
+          const { actions, maxActions, taken } = flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth });
+          if (!taken) throw reasoned('LAB_TOO_LARGE', 'shape', { actions, maxActions, depth });
+          kernelSpot = kernelSpotOf(spec);
+        }
+      } catch (error) { if (flop) return refuse(send, error); throw translate(error); }
+      if (flop) {
+        return say(made.spotKeys, send, () => {
+          const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf('flop', {}));
+          return { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+            spec: handed(spec), context: handed(made.context), estimate };
+        });
+      }
       let payload;
       await release(made.spotKeys, handing(send, () => {
         payload = { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
@@ -532,17 +830,28 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     async editSpot(input, send) {
       open();
       const { spotId, ranges } = requestFields(input, ['spotId', 'ranges']);
-      const copies = editedRanges(ranges);
-      const base = spotFor(spotId);
-      if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
+      const flop = flops.has(spotId);
+      let base;
       let spec;
+      let kernelSpot;
       try {
+        const copies = editedRanges(ranges);
+        base = spotFor(spotId);
+        if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
         spec = normalizeSpec({ ...base.spec, ranges: copies });
         // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
-        // spot past the memory limit. The tree is built again when the solve starts.
-        prepareSpot(spec);
-      } catch (error) { throw translate(error); }
+        // spot past the memory limit. The tree is built again when the solve starts. (A flop's tree is the one its spot
+        // was made with, so its shape is taken already; whether its solve fits in memory, the solve says.)
+        if (flop) kernelSpot = kernelSpotOf(spec); else prepareSpot(spec);
+      } catch (error) { if (flop) return refuse(send, error); throw translate(error); }
       const context = { ...base.context, edited: spec.ranges.map((range, side) => !sameRange(range, base.defaults[side])) };
+      if (flop) {
+        return say(base.spotKeys, send, () => {
+          const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf('flop', {}));
+          return { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
+            spec: handed(spec), context: handed(context), defaults: handed(base.defaults), estimate };
+        });
+      }
       let payload;
       await release(base.spotKeys, handing(send, () => {
         payload = { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
@@ -556,14 +865,36 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     async spotRanges(input, send) {
       open();
       const { spotId } = requestFields(input, ['spotId']);
-      const entry = spotFor(spotId);
-      if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
+      let entry;
+      try {
+        entry = spotFor(spotId);
+        if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
+      } catch (error) { if (flops.has(spotId)) return refuse(send, error); throw error; }
       let payload;
       await release(entry.spotKeys, handing(send, () => {
         payload = { spotId, ranges: handed(entry.spec.ranges), defaults: handed(entry.defaults) };
         send(payload);
       }));
       return payload;
+    },
+
+    /**
+     * What a solve of a spot takes with these settings, and whether it is one the machine may give (`fits`). Its numbers
+     * come from the spot's ranges, so they are worked out and handed over inside the gate; no chart view is recorded (the
+     * ranges were shown when the spot was made).
+     */
+    async estimate({ spotId, threads: count = null, memoryShare = null }, send) {
+      open();
+      let entry;
+      let kernelSpot;
+      let settings;
+      try {
+        entry = spotFor(spotId);
+        settings = settingsOf(entry.spec.street, { threads: count, memoryShare });
+        if (entry.spec.street !== 'flop') prepareSpot(entry.spec);
+        kernelSpot = kernelSpotOf(entry.spec);
+      } catch (error) { return refuse(send, error); }
+      return say([], send, () => ({ estimate: estimateOf(entry, kernelSpot, settings) }));
     },
 
     /** The host's postflop decisions of a played hand and whether each can be solved. No chart content. */
@@ -612,54 +943,30 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      * Starts or continues the solve of a spot. One solve lives at a time. Asking for more iterations of the live
      * solve continues it. A different spot takes its place only when the caller names the live solve in `replace`
      * (the solve it started itself): another tab's solve is not evicted behind its back (LAB_OCCUPIED).
+     *
+     * A flop solve may be asked for with settings (`threads`, `memoryShare`), which stay with it: the same spot with others
+     * is another solve. It is said to be `starting` inside the gate that admitted it; how it went, its status says.
      */
-    async solve({ spotId, iterations, replace = null }) {
+    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null }, send) {
       open();
+      if (flops.has(spotId)) return solveFlop({ spotId, iterations, replace, threads: count, memoryShare }, send);
       const entry = spotFor(spotId);
+      settingsOf(entry.spec.street, { threads: count, memoryShare });
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
-      if (queued >= limits.queued) throw coded('LAB_BUSY', 'too many solve requests are waiting');
-      queued += 1;
-      const turn = chain.then(async () => {
+      return inTurn(async () => {
         open();
-        const live = solve && !solve.retired && !solve.failed ? solve : null;
+        const live = alive();
         if (live && live.spotId === spotId) {
           touch();
-          // More iterations than it has done: go on, whether it stopped at its target, was stopped or ran out of
-          // time. The state changes only once the worker has taken the request.
-          const done = live.status?.iteration ?? 0;
-          if (live.status?.running ? target > (live.status.target ?? 0) : target > done) {
-            // From here no content of the old revision leaves; a request the worker never took changes nothing.
-            live.moving = true;
-            // Told only with the request that follows it: one refused for want of a place (LAB_BUSY) tells nothing either,
-            // so what waits for the worker stays within its places (limits.pending) and one notice for each.
-            if (live.pending.size < limits.pending) share(live);
-            try { await ask(live, 'more', { target, deadlineMs: limits.deadlineMs }); } catch (error) { live.moving = false; throw error; }
-            live.state = 'running';
-            live.moving = false;
-            watch(live);
-          }
+          if (goesOn(live, target)) await goOn(live, target);
           return progress(live);
         }
-        // A push/fold solve of this lab is another tab's solve too: it is not evicted behind its back.
-        const pushing = pf.live();
-        if (live && replace !== live.solveId) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: progress(live) });
-        // (it names the push/fold solve, so that the page can offer to replace it: a page that was reloaded has lost the id)
-        if (!live && pushing && replace !== pushing.id) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: { solveId: pushing.id } });
-        solve = null;
-        // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
-        await clearWorkers('replaced');
-        await pf.clear('replaced');
-        open();
-        // The id first, as in main: nothing that can still fail comes between making a solver and owning it.
-        const solveId = id();
-        // A solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
-        const worker = createWorker();
-        const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state: 'running', status: null, failed: null, retired: false, gone: null,
-          exited: false, moving: false, entry, questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now() };
-        owned.add(fresh);
-        attach(fresh);
+        const held = occupied(replace);
+        if (held) throw held;
+        await vacate();
+        const fresh = own(spotId, entry, 'running');
         try {
-          fresh.workers = workers ?? solverThreads();
+          fresh.workers = threadsNow();
           fresh.active = playing() ? 1 : fresh.workers;
           await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers: fresh.workers, active: fresh.active, maxBytes: memory() });
         } catch (error) {
@@ -668,24 +975,36 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         }
         if (closed || fresh.retired) { await retire(fresh, 'closed'); throw coded(closed ? 'LAB_NOT_FOUND' : 'LAB_FAILED', 'the solve did not start'); }
         solve = fresh;
+        lastWasFlop = false;
         watch(fresh);
         touch();
         return progress(fresh);
-      }).finally(() => { queued -= 1; });
-      chain = turn.catch(() => {});
-      return turn;
+      });
     },
 
-    /** Progress of the live solve: iterations, how far from equilibrium, whether it still runs. No content. */
-    status(solveId) {
+    /**
+     * Progress of the live solve: iterations, how far from equilibrium, whether it still runs. No content; of a flop solve
+     * all the same it is said through the gate (a promise, and `send` is called).
+     */
+    status(solveId, send) {
       open();
-      if (!solve || solve.solveId !== solveId) throw coded('LAB_NOT_FOUND', 'unknown solve');
-      touch();
-      return progress(solve);
+      const known = () => { if (!solve || solve.solveId !== solveId) throw coded('LAB_NOT_FOUND', 'unknown solve'); return progress(solve); };
+      if (solve?.solveId === solveId) touch();
+      if (flops.has(solveId)) return say([], send, () => ({ solve: known() })).then((payload) => payload.solve);
+      return known();
     },
 
-    async stop(solveId) {
+    /** Stops the solve after the iteration in hand: a flop's during a measurement run too, though that is not said then. */
+    async stop(solveId, send) {
       open();
+      if (flops.has(solveId)) {
+        try {
+          const entry = liveSolve(solveId);
+          if (entry.state === 'starting') { await entry.started; liveSolve(solveId); }
+          await askToStop(entry);
+        } catch (error) { return refuse(send, error, () => { standing(solveId); }); }
+        return (await say([], send, () => ({ solve: progress(standing(solveId)) }))).solve;
+      }
       const entry = liveSolve(solveId);
       await ask(entry, 'stop');
       return progress(entry);
@@ -707,6 +1026,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async deal({ solveId, side = null, revision = null }, send) {
       open();
+      if (flops.has(solveId)) return flopContent(solveId, 'deal', {}, send);
       const entry = liveSolve(solveId);
       let result;
       try { result = await ask(entry, 'deal', { side, seed: dealSeed(), revision }); } catch (error) { throw translate(error); }
@@ -728,6 +1048,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async answer({ questionId, action } = {}, send) {
       open();
+      // A flop solve asks no question, so none of them is on its table; which of the two refusals it is, the gate decides.
+      if (lastWasFlop) {
+        return say([], send, () => {
+          if (!alive()) throw coded('LAB_NOT_FOUND', 'no live solve');
+          throw coded('LAB_QUESTION_GONE', 'that question can no longer be answered');
+        });
+      }
       const entry = solve;
       if (!entry || entry.retired || entry.failed) throw coded('LAB_NOT_FOUND', 'no live solve');
       const asked = typeof questionId === 'string' ? entry.questions.get(questionId) : undefined;
@@ -813,23 +1140,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async pushfoldSolve({ replace = null, ...request }) {
       open();
-      if (queued >= limits.queued) throw coded('LAB_BUSY', 'too many solve requests are waiting');
-      queued += 1;
-      const turn = chain.then(async () => {
+      return inTurn(async () => {
         open();
         const prepared = pf.check(request);
-        const live = solve && !solve.retired && !solve.failed ? solve : null;
-        const pushing = pf.live();
-        const occupant = live ? live.solveId : pushing ? pushing.id : null;
-        if (occupant !== null && replace !== occupant) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: live ? progress(live) : { solveId: pushing.id } });
-        solve = null;
-        await clearWorkers('replaced');
-        await pf.clear('replaced');
-        open();
+        const held = occupied(replace);
+        if (held) throw held;
+        await vacate();
         return { pushfold: await pf.start(request, prepared) };
-      }).finally(() => { queued -= 1; });
-      chain = turn.catch(() => {});
-      return turn;
+      });
     },
 
     /** Progress of the live push/fold solve; its result too once it is over (content: through the gate). */

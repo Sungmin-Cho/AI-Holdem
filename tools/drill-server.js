@@ -119,6 +119,37 @@ function readRawBody(req, res) {
     req.on('aborted', () => finish(null));
   });
 }
+// What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
+const LAB_REASONS = Object.freeze({
+  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'] }),
+  LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [] }),
+});
+function labReason(code, error) {
+  const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
+  if (typeof error.reason !== 'string' || !Object.hasOwn(reasons, error.reason)) return {};
+  return { reason: error.reason, ...Object.fromEntries(reasons[error.reason].filter((name) => error[name] === null || Number.isFinite(error[name])).map((name) => [name, error[name]])) };
+}
+function sendError(res, error) {
+  const code = CLIENT_ERRORS.has(error.code) ? error.code : 'ERROR';
+  const nextAvailableAt = code === 'RETEST_NOT_DUE' && typeof error.nextAvailableAt === 'string'
+    && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
+  sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
+    ...(nextAvailableAt ? { nextAvailableAt } : {}),
+    // Another tab's solve is open: say which, so the page can offer to take its place.
+    ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
+    ...labReason(code, error),
+    // Which all-in table a refusal is about (the page marks only that one).
+    ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
+}
+// How the lab answers: content is handed to the response inside its gate (under the drill lock), so queued here, it is out.
+function labSend(res) {
+  const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
+  // A client that hung up gets nothing, so nothing is recorded as shown to it.
+  send.gone = () => res.destroyed || res.writableEnded;
+  // A refusal the lab writes inside its gate.
+  send.refuse = (error) => sendError(res, error);
+  return send;
+}
 async function readJsonBody(req, res) {
   const raw = await readRawBody(req, res);
   if (raw === null) return null;
@@ -163,6 +194,12 @@ const finiteNumber = (value) => typeof value === 'number' && Number.isFinite(val
 const labStacks = (value) => Array.isArray(value) && value.length >= 2 && value.length <= 9 && value.every(finiteNumber);
 const labPayouts = (value) => value === null || (typeof value === 'string' && /^[a-z0-9-]{1,32}$/.test(value))
   || (Array.isArray(value) && value.length >= 1 && value.length <= 9 && value.every((share) => Number.isInteger(share) && share >= 1 && share <= 10000));
+// Bet sizes of the user's own (a flop spot's): the shape alone, as above.
+const labSizes = (value) => Array.isArray(value) && value.length <= 8 && value.every(finiteNumber);
+const labTree = (value) => string(16)(value) || (value !== null && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).sort().join(',') === 'bet,maxRaises,raise' && labSizes(value.bet) && labSizes(value.raise) && Number.isInteger(value.maxRaises));
+// What a flop solve may be asked to take of the machine.
+const LAB_SETTINGS = { threads: (value) => Number.isInteger(value) && value >= 1 && value <= 1024, memoryShare: (value) => finiteNumber(value) && value <= 1 };
 const LAB_FIELDS = {
   icm: [{ stacks: labStacks, payouts: labPayouts }, ['stacks', 'payouts']],
   'pushfold-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, ante: (value) => typeof value === 'boolean',
@@ -170,13 +207,14 @@ const LAB_FIELDS = {
   'pushfold-node': [{ id: labToken, key: string(32) }, ['id', 'key']],
   'pushfold-stop': [{ id: labToken }, ['id']],
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
-    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(4, 5), tree: string(16) },
-  ['seated', 'potType', 'opener', 'defender', 'street', 'flopLine']],
+    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(3, 5), tree: labTree, depth: (value) => Number.isInteger(value) && value >= 1 && value <= 1000 },
+  ['seated', 'potType', 'opener', 'defender', 'street']],
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
     ['gameId', 'handNo', 'decisionId']],
   'spot-edit': [{ spotId: labToken, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labToken }, ['spotId']],
-  solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken }, ['spotId']],
+  solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken, ...LAB_SETTINGS }, ['spotId']],
+  estimate: [{ spotId: labToken, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labToken }, ['solveId']],
   node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
   deal: [{ solveId: labToken, side, revision }, ['solveId']],
@@ -262,14 +300,14 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           if (route === 'solve') {
             const id = one('id');
             if (!labToken(id)) fail('USAGE');
-            sendJson(res, 200, { ok: true, solve: labOf().status(id) }); return;
+            // (of a flop solve it is written inside the lab's gate, as below: nothing is left to write here then)
+            const send = labSend(res);
+            send({ solve: await labOf().status(id, send) }); return;
           }
           if (route === 'pushfold-solve') {
             const id = one('id');
             if (!labToken(id)) fail('USAGE');
-            const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
-            send.gone = () => res.destroyed || res.writableEnded;
-            await labOf().pushfoldStatus(id, send); return;
+            await labOf().pushfoldStatus(id, labSend(res)); return;
           }
           if (route === 'hand') {
             const handNo = one('hand');
@@ -285,16 +323,16 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         typedBody(body, ...LAB_FIELDS[route]);
         // A hand is always some side's hand.
         if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
+        // Three cards are a flop's board, and a flop has no line before it.
+        if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
         const service = labOf();
-        // Content is handed to the response inside the lab's gate (under the drill lock): queued here, it is out.
-        const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
-        // A client that hung up gets nothing, so nothing is recorded as shown to it.
-        send.gone = () => res.destroyed || res.writableEnded;
-        if (route === 'solve') send({ solve: await service.solve(body) });
+        const send = labSend(res);
+        // (what is said of a flop solve was written inside the gate already: these two then write nothing more)
+        if (route === 'solve') send({ solve: await service.solve(body, send) });
         else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
         else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
         else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
-        else if (route === 'stop') send({ solve: await service.stop(body.solveId) });
+        else if (route === 'stop') send({ solve: await service.stop(body.solveId, send) });
         else if (route === 'spot') await service.spot(body, send);
         else if (route === 'hand-spot') await service.handSpot(body, send);
         else if (route === 'spot-edit') await service.editSpot(body, send);
@@ -371,15 +409,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         res.end(bytes);
       });
     } catch (error) {
-      const code = CLIENT_ERRORS.has(error.code) ? error.code : 'ERROR';
-      const nextAvailableAt = code === 'RETEST_NOT_DUE' && typeof error.nextAvailableAt === 'string'
-        && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
-      sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
-        ...(nextAvailableAt ? { nextAvailableAt } : {}),
-        // Another tab's solve is open: say which, so the page can offer to take its place.
-        ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
-        // Which all-in table a refusal is about (the page marks only that one).
-        ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
+      sendError(res, error);
     }
   };
   /** Ends what the handler started on its own: the lab's worker and timers. */

@@ -59,8 +59,10 @@ export const NAMED = {
   // process (18 s on the dev machine). solver-kernel-query (#445 PR-B): queries of solves on up to five worker threads
   // (33 s on the dev machine). Both are new and run worker threads or a child: pinned with the
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
+  // lab-flop-child (#445 PR-B): a flop solved in a real solver child on two threads, and its end in the middle of a question;
+  // lab-flop-service: the lab's flop answers, every one through the drill lock (6 s on the dev machine). New, and pinned with them.
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js'],
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-flop-child.test.js', 'lab-flop-service.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
