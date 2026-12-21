@@ -192,6 +192,8 @@ test('a flop solve is admitted on the most workers with which it fits, and refus
   assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[1] }), { fits: true, threads: 1, bytes: needs[1], limit: needs[1] });
   assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[1] - 1 }), { fits: false, threads: 1, bytes: needs[1], limit: needs[1] - 1 });
   assert.deepEqual(admitFlop(spot, { threads: 1, limit: Infinity }).threads, 1);
+  // A shard is a card the flop deals: 49. More threads than that would be counted and do nothing.
+  assert.deepEqual(admitFlop(spot, { threads: 128, limit: Infinity }), { fits: true, threads: 49, bytes: flopBytes(spot, 49), limit: Infinity });
 });
 
 test('about how long an iteration lasts: by the cells, and less on more threads', () => {

@@ -57,6 +57,8 @@ const ERRORS = {
   STUDY_BUSY: '학습실의 연습 상태를 확인할 수 없어 내용을 보여 주지 않았습니다. 학습실에서 현재 상태를 확인해 주세요.',
   LOCKED: '학습 서비스가 바쁩니다. 잠시 뒤 다시 시도해 주세요.',
   USAGE: '요청 형식이 올바르지 않습니다.',
+  // (The page's own: a refusal about a flop that came when the flop was not on the screen any more is not said.)
+  FLOP_LATE: '플랍 화면을 떠나 있는 동안 거절된 요청이 있습니다. 이유를 보려면 다시 시도해 주세요.',
   LAB_HISTORY_MISMATCH: '요청한 기간과 다른 기록이 와서 보여 주지 않았습니다. 다시 불러와 주세요.',
   NOT_FOUND: '이 학습 서비스에서는 쓸 수 없는 기능입니다.',
   UNAUTHORIZED: '접속 토큰이 만료되었거나 유효하지 않습니다. 학습실 링크를 다시 열어 주세요.',

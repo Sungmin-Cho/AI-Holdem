@@ -293,6 +293,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           trainerSteps: Object.fromEntries(Object.entries(send.trainerSteps).map(([name, ms]) => [name, Math.round(ms)])) } : {}) });
     } catch (error) {
       // A failed proof is reported as what it is, whatever its code.
+      if (error === unproven) isSaid(error);
       if (error === unproven || (typeof error?.code === 'string' && PASSED.test(error.code))) throw error;
       throw coded('LAB_RECORD_FAILED', 'the chart view could not be recorded');
     }
@@ -310,25 +311,53 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // written: inside the drill lock, right after the gate was seen open, from the solve as it stands then.
   // Four answers are not of this kind, for they are decided before any spot or solve is looked at, and are the same whatever
   // a request names: LOCKED (the drill lock was not to be had, so whether a run is open is not known), STUDY_BUSY (the
-  // drill's state cannot be read), a refused authorization, and a body that cannot be read.
+  // drill's state cannot be read, or the gate cannot be passed at all: `say`), a refused authorization (with it the
+  // service's own: the proof that the store is still its), and a body that cannot be read.
+  // Whether a request is about a flop: a spot or solve it is about says so itself (`namesFlop`), and so may anything else in
+  // it (`send.flop`, from the route: tools/drill-server.js). Then what is not said through the gate otherwise is said here.
+  const aboutFlop = (send, ...values) => send?.flop === true || values.some(namesFlop);
+  const tell = async (send, payload, ...values) => {
+    if (aboutFlop(send, ...values)) return say([], send, () => payload);
+    send?.(payload);
+    return payload;
+  };
   // Refusals that were given inside the gate, or by it: they are not said a second time.
   const said = new WeakSet();
+  const isSaid = (error) => { if (error !== null && typeof error === 'object') said.add(error); return error; };
+  // What the gate itself answers. Anything else it throws is work of its own that failed (its lock could not be made or let
+  // go of, a view could not be recorded): not an answer, for whether a run is open was not asked, or not in that hold.
+  const VERDICTS = new Set(['GRID_LOCKED', 'STUDY_BUSY', 'LOCKED', 'CLIENT_GONE']);
   async function gated(spotKeys, deliver, still) {
-    try { await release(spotKeys, deliver, still); } catch (error) { said.add(error); throw error; }
+    try { await release(spotKeys, deliver, still); } catch (error) { throw VERDICTS.has(error?.code) ? isSaid(error) : error; }
+  }
+  async function sayOnce(spotKeys, send, make, still) {
+    let payload;
+    let refusal = null;
+    let written = false;
+    const refuseIt = (error) => { refusal = error; send?.refuse?.(error); written = true; };
+    try {
+      await gated(spotKeys, Object.assign(() => {
+        try { payload = make(); } catch (error) { refuseIt(translate(error)); return; }
+        send?.(payload);
+        written = true;
+      }, { gone: send?.gone, refuse: refuseIt }), still);
+    } catch (error) { throw written ? isSaid(error) : error; }
+    if (refusal) throw isSaid(refusal);
+    return payload;
   }
   /**
    * Says what `make` returns inside the gate, or the refusal it throws there. `still` throws a refusal too, before the
-   * views of `spotKeys` go on record (`make` throws none when there are any to record).
+   * views of `spotKeys` go on record (`make` throws none when there are any to record). What the gate failed at is said in
+   * a second hold, for it is an answer like any other; when that fails as well, whether a run is open cannot be known:
+   * that is STUDY_BUSY.
    */
   async function say(spotKeys, send, make, still) {
-    let payload;
-    let refusal = null;
-    await gated(spotKeys, Object.assign(() => {
-      try { payload = make(); } catch (error) { refusal = translate(error); send?.refuse?.(refusal); return; }
-      send?.(payload);
-    }, { gone: send?.gone, refuse: send?.refuse }), still);
-    if (refusal) { said.add(refusal); throw refusal; }
-    return payload;
+    try { return await sayOnce(spotKeys, send, make, still); } catch (error) {
+      if (said.has(error)) throw error;
+      try { return await sayOnce([], send, () => { still?.(); throw error; }); } catch (last) {
+        throw said.has(last) ? last : isSaid(coded('STUDY_BUSY', 'the gate could not be passed'));
+      }
+    }
   }
   // A refusal found on the way. `judge` looks at the solve once more, inside the gate: what became of it since is what is
   // said, not what was found.
@@ -447,10 +476,18 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
   // A flop solve is asked to stop even while its places for questions are taken: they may wait for minutes. One request to
   // stop is out at a time, and whoever asks meanwhile waits for that one.
+  // (One that was asked for before the solve was told to go on stops nothing after that: `goOn` forgets it, so that at most
+  // two are out, one on either side of the request to go on.)
   function askToStop(entry) {
-    entry.stopping ??= ask(entry, 'stop', {}, { over: true }).finally(() => { entry.stopping = null; });
+    if (!entry.stopping) {
+      const asked = ask(entry, 'stop', {}, { over: true }).finally(() => { if (entry.stopping === asked) entry.stopping = null; });
+      entry.stopping = asked;
+    }
     return entry.stopping;
   }
+  // The order in which flop solves were asked to go on and to stop: a request to go on that waited while a later one stopped
+  // the solve does not set it going again.
+  let turns = 0;
   // A running solve must keep reporting: one that goes quiet past its own deadline is stopped from here.
   function watch(entry) {
     clearTimeout(entry.watchdog);
@@ -603,7 +640,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const solveId = idOn(entry.spec.street);
     const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
-      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now() };
+      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0 };
     owned.add(fresh);
     attach(fresh);
     return fresh;
@@ -617,7 +654,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     // Told only with the request that follows it: one refused for want of a place (LAB_BUSY) tells nothing either,
     // so what waits for the worker stays within its places (limits.pending) and one notice for each.
     if (live.pending.size < limits.pending) share(live);
-    try { await ask(live, 'more', { target, deadlineMs: live.bounds.deadlineMs }); } catch (error) { live.moving = false; throw error; }
+    const before = live.next;
+    const going = ask(live, 'more', { target, deadlineMs: live.bounds.deadlineMs });
+    // (One without a place was not sent: a stop that is out still counts.)
+    if (live.next !== before) live.stopping = null;
+    try { await going; } catch (error) { live.moving = false; throw error; }
     live.state = 'running';
     live.moving = false;
     watch(live);
@@ -682,6 +723,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // The solve method, for a flop spot.
   async function solveFlop({ spotId, iterations, replace, ...asked }, send) {
     let judge;
+    const mine = (turns += 1);
     try {
       const entry = spotFor(spotId);
       const settings = settingsOf('flop', asked);
@@ -699,19 +741,25 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
             // A solve goes on only from an open gate. (One that closes meanwhile stops what is said, not the solve.)
             await gated([], Object.assign(() => {}, { gone: send?.gone }));
             judge();
-            await goOn(live, target);
+            if (live.stopTurn < mine) await goOn(live, target);
           }
           return (await say([], send, () => ({ solve: progress(standing(live.solveId)) }))).solve;
         }
-        // (Which solve is in the way is looked at once more as it is said: one that is gone by then is not named.)
-        if (occupied(replace)) return say([], send, () => { throw occupied(replace) ?? coded('LAB_BUSY', 'the solve in the way has just gone'); });
-        await vacate();
+        // (Whether it may start at all is asked again as it is admitted. Nothing in its place: nothing to ask now.)
+        await clearPlace(replace, send, alive() !== null || pf.live() !== null);
         return startFlop({ spotId, entry, settings, target }, send);
       });
     } catch (error) {
       if (said.has(error)) throw error;
       return refuse(send, error, judge);
     }
+  }
+  // The place for a solve: what is in it goes, if `replace` names it. A request about a flop, the one to be solved or one to
+  // be replaced (`throughGate`), replaces nothing unless the gate is open, and is told in there what is in the way by then.
+  async function clearPlace(replace, send, throughGate = aboutFlop(send, replace)) {
+    const free = () => { const held = occupied(replace); if (held) throw held; };
+    if (throughGate) await say([], Object.assign(() => {}, { gone: send?.gone, refuse: send?.refuse }), free); else free();
+    await vacate();
   }
   // Admits and starts a flop solve, and says so, all in one hold of the lock: whether it fits comes from its ranges. The
   // lock is not held while the child makes itself ready.
@@ -871,6 +919,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         entry = spotFor(spotId);
         if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
       } catch (error) { if (namesFlop(spotId)) return refuse(send, error); throw error; }
+      if (namesFlop(spotId)) return say(entry.spotKeys, send, () => ({ spotId, ranges: handed(entry.spec.ranges), defaults: handed(entry.defaults) }));
       let payload;
       await release(entry.spotKeys, handing(send, () => {
         payload = { spotId, ranges: handed(entry.spec.ranges), defaults: handed(entry.defaults) };
@@ -887,6 +936,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (said.has(error)) throw error;
       return refuse(send, error);
     },
+    /** Says `payload` in answer to a request that names a flop beside what it is about. */
+    async tell(payload, send) { return say([], send, () => payload); },
+    /** Whether a trainer answer now would be one to a flop solve (which asked nothing). */
+    answersFlop: () => lastWasFlop,
 
     /**
      * What a solve of a spot takes with these settings, and whether it is one the machine may give (`fits`). Its numbers
@@ -934,10 +987,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       try { made = replaySpot(dto.replay, decisionId, chartOf, { tree }); } catch (error) { throw translate(error); }
       if (!made.eligible) {
         // Why a decision cannot be solved says nothing a chart holds.
-        const refusal = { eligible: false, reason: made.reason };
         open();
-        send(refusal);
-        return refusal;
+        return tell(send, { eligible: false, reason: made.reason }, gameId, decisionId);
       }
       const context = { ...made.context, gameId };
       let payload;
@@ -971,9 +1022,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           if (goesOn(live, target)) await goOn(live, target);
           return progress(live);
         }
-        const held = occupied(replace);
-        if (held) throw held;
-        await vacate();
+        await clearPlace(replace, send);
         const fresh = own(spotId, entry, 'running');
         try {
           fresh.workers = threadsNow();
@@ -1010,6 +1059,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (namesFlop(solveId)) {
         try {
           const entry = liveSolve(solveId);
+          entry.stopTurn = (turns += 1);
           if (entry.state === 'starting') { await entry.started; liveSolve(solveId); }
           await askToStop(entry);
         } catch (error) { return refuse(send, error, () => { standing(solveId); }); }
@@ -1148,14 +1198,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      * live one (this page's, or another tab's) is replaced only when `replace` names it. The request is checked before
      * anything is replaced, so a refused one leaves the live solve alone.
      */
-    async pushfoldSolve({ replace = null, ...request }) {
+    async pushfoldSolve({ replace = null, ...request }, send) {
       open();
       return inTurn(async () => {
         open();
         const prepared = pf.check(request);
-        const held = occupied(replace);
-        if (held) throw held;
-        await vacate();
+        await clearPlace(replace, send);
         return { pushfold: await pf.start(request, prepared) };
       });
     },
@@ -1165,7 +1213,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       open();
       const entry = pf.entryOf(solveId);
       const progress = pf.progress(entry);
-      if (entry.state !== 'done') { const payload = { pushfold: progress }; send(payload); return payload; }
+      if (entry.state !== 'done') return tell(send, { pushfold: progress });
       const payload = { pushfold: progress, result: structuredClone(entry.result) };
       await release([], handing(send, () => send(payload)), pushingStill(entry));
       return payload;

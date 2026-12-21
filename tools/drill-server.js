@@ -141,6 +141,18 @@ function sendError(res, error) {
     // Which all-in table a refusal is about (the page marks only that one).
     ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
 }
+// Whether anything in a request that was read (its query, or its body) names a flop: an id says so itself, wherever it
+// stands, and a spot to be made by its street.
+function saysFlop(fields) {
+  if (fields.some(([key, value]) => key === 'street' && value === 'flop')) return true;
+  const rest = fields.flat();
+  while (rest.length > 0) {
+    const one = rest.pop();
+    if (namesFlop(one)) return true;
+    if (one !== null && typeof one === 'object') for (const [key, value] of Object.entries(one)) rest.push(key, value);
+  }
+  return false;
+}
 // How the lab answers: content is handed to the response inside its gate (under the drill lock), so queued here, it is out.
 function labSend(res) {
   const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
@@ -296,20 +308,21 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         if (!labOffered) fail('NOT_FOUND');
         const route = url.pathname.slice('/api/lab/'.length);
         const send = labSend(res);
-        // Whether the request names a flop (an id says so itself; a spot to be made, its street): whatever it is refused
-        // for from here on is then said inside the lab's gate, its own form included.
-        let flop = false;
+        // Whether the request names a flop, in its query or its body: whatever it is told from here on is then said inside
+        // the lab's gate, a refusal of its form included, and what it is told of something else.
+        // (`tell`: what the lab has not said itself. Of a flop solve it has, in its gate: nothing is left to write then.)
+        const named = saysFlop([...url.searchParams]);
+        send.flop = named;
+        const tell = async (payload) => { if (send.flop && !res.headersSent) await labOf().tell(payload, send); else send(payload); };
         try {
           if (req.method === 'GET') {
-            flop = [...url.searchParams.values()].some(namesFlop);
             const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
-            if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
-            if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
+            if (route === 'presets') { await tell(labOf().presets()); return; }
+            if (route === 'gate') { await tell(await labOf().gate()); return; }
             if (route === 'solve') {
               const id = one('id');
               if (!labId(id)) fail('USAGE');
-              // (of a flop solve it is written inside the lab's gate, as below: nothing is left to write here then)
-              send({ solve: await labOf().status(id, send) }); return;
+              await tell({ solve: await labOf().status(id, send) }); return;
             }
             if (route === 'pushfold-solve') {
               const id = one('id');
@@ -319,13 +332,16 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
             if (route === 'hand') {
               const handNo = one('hand');
               if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
-              sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
+              await tell(await labOf().hand({ gameId: one('game'), handNo: Number(handNo) })); return;
             }
             fail('NOT_FOUND');
           }
           if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
+          // (A body that cannot be read is refused as it is, whatever else the request says.)
+          send.flop = false;
           const body = await readJsonBody(req, res); if (body === null) return;
-          flop = body.street === 'flop' || Object.values(body).some(namesFlop);
+          // A trainer answer names a question only: which solve it is an answer to, the lab says.
+          send.flop = named || saysFlop(Object.entries(body)) || (route === 'answer' && labOf().answersFlop?.() === true);
           // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
           // gate); between the two only this request's own body is read.
           typedBody(body, ...LAB_FIELDS[route]);
@@ -334,12 +350,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // Three cards are a flop's board, and a flop has no line before it.
           if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
           const service = labOf();
-          // (what is said of a flop solve was written inside the gate already: these two then write nothing more)
-          if (route === 'solve') send({ solve: await service.solve(body, send) });
-          else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
-          else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
+          if (route === 'solve') await tell({ solve: await service.solve(body, send) });
+          else if (route === 'pushfold-solve') await tell(await service.pushfoldSolve(body, send));
+          else if (route === 'pushfold-stop') await tell(service.pushfoldStop(body.id));
           else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
-          else if (route === 'stop') send({ solve: await service.stop(body.solveId, send) });
+          else if (route === 'stop') await tell({ solve: await service.stop(body.solveId, send) });
           else if (route === 'spot') await service.spot(body, send);
           else if (route === 'hand-spot') await service.handSpot(body, send);
           else if (route === 'spot-edit') await service.editSpot(body, send);
@@ -348,7 +363,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           else if (route === 'trainer-history') await service.trainerHistory(body, send);
           else await service[route](body, send);
         } catch (error) {
-          if (!flop || res.headersSent) throw error;
+          if (!send.flop || res.headersSent) throw error;
+          // (A listener that is closing has no lab, so no gate: whether a run is open cannot be known.)
+          if (disposed) fail('STUDY_BUSY');
           await labOf().refuse(error, send);
         }
         return;

@@ -302,10 +302,19 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (serviceLost(code)) lose(code);
   }
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
-  // (`answer`: the refusal itself, when it may be said why.)
-  function refuse(code, again, valid = () => true, about = 'spot', answer = null) {
+  function refuse(code, again, valid = () => true, about = 'spot') {
     if (retryable(code)) { state.error = code; state.retry = { again, valid, about }; } else failure(code);
-    state.refused = answer?.reason && state.error === code ? answer : null;
+  }
+  // The same of a change about a flop. Why it was refused was said of the flop, and goes with it (`unseeFlop`); if the
+  // flop has left the screen since (`current`), only that it was refused is said, with the way to ask again.
+  function refuseFlop({ answer, current }, again, valid) {
+    const { code } = answer;
+    if (retryable(code) || hidesContent(code) || serviceLost(code) || code === 'LAB_NOT_FOUND') { refuse(code, again, valid); return; }
+    if (!current) { state.error = 'FLOP_LATE'; state.retry = { again, valid: valid ?? (() => true), about: 'spot' }; return; }
+    failure(code);
+    state.refused = answer;
+    // (It came through the gate just now, and is on the screen for as long as what the gate let through may be.)
+    opened();
   }
   const readable = () => !state.starting && state.solve?.state === 'done' && (state.solve.iteration ?? 0) >= 1 && state.solve.spotId === state.spot?.spotId;
   // A played hand's spot belongs to the "my hands" tab, a preset spot to the other two.
@@ -333,7 +342,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   //   more, and what was read of it goes.
   // (Another view or another node of a flop that is on the screen is no such step: the node goes, and is read again.)
   // Of a turn or river solve nothing of this is so: it goes by the rules it had.
+  // (A flop that was refused is on the screen by what the refusal said, whatever spot there is, or none.)
   const isFlop = () => state.spot?.spec?.street === 'flop';
+  const saysFlop = () => isFlop() || state.refused !== null;
   const isUnseen = () => state.solve?.state === 'unseen';
   const goesOn = (solve) => solve?.state === 'running' || solve?.state === 'starting';
   const flopShown = () => state.mode === 'spot' && !state.veiled && !state.locked;
@@ -358,12 +369,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function unseeFlop() {
     flopGen += 1;
     clearEstimate();
-    if (!isFlop()) return;
-    dropFlopNode();
     if (state.refused) {
       if (state.error === state.refused.code) state.error = null;
       state.refused = null;
     }
+    if (!isFlop()) return;
+    dropFlopNode();
+    if (state.editor) state.editor.error = null;
     if (state.solve) unseeSolve();
   }
   /**
@@ -490,12 +502,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return change(() => true, async () => {
       state.notice = '스팟을 만들고 있습니다.';
       emit();
-      const hear = hearing(form.street === 'flop');
+      const flop = form.street === 'flop';
+      const hear = hearing(flop);
       const { answer: made, current } = hear(await ask('/api/lab/spot', { method: 'POST', body: form }));
       state.notice = '';
       // A change voids the selections before it. This one did not take the screen: what the tab shows of the solve
       // that is still there is read again.
-      if (!made.ok) { refuse(made.code, () => build(form), undefined, 'spot', current ? made : null); void enqueue(show); return; }
+      if (!made.ok) {
+        const again = () => build(form);
+        if (flop) refuseFlop({ answer: made, current }, again); else refuse(made.code, again);
+        void enqueue(show);
+        return;
+      }
       install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form, estimate: current ? made.estimate : null });
       await begun();
     });
@@ -537,9 +555,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // service may have started for this spot, or starts it.
         Object.assign(state, { error: started.code, retry: { again: () => solve({ iterations, replace, settings }), valid: () => state.spot?.spotId === spotId, about: 'spot' } });
         lose(started.code);
-      } else if (current || started.reason !== 'memory') {
-        // (Whether it fits comes from its ranges: said only of a flop that has been on the screen all along. Its estimate says it anew.)
-        refuse(started.code, () => solve({ iterations, replace, settings }), () => state.spot?.spotId === spotId, 'spot', started);
+      } else {
+        const again = () => solve({ iterations, replace, settings });
+        const valid = () => state.spot?.spotId === spotId;
+        if (flop) refuseFlop({ answer: started, current }, again, valid); else refuse(started.code, again, valid);
       }
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
       // it), shown if it stands.
@@ -590,8 +609,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (flop) { state.stopping = id; emit(); }
       try {
         const hear = hearing(flop);
-        const { answer: stopped } = hear(await ask('/api/lab/stop', { method: 'POST', ...(flop ? patience('flop') : {}), body: { solveId: id } }));
-        if (stopped.ok || stopped.code === 'DISPOSED') return;
+        const { answer: stopped, current } = hear(await ask('/api/lab/stop', { method: 'POST', ...(flop ? patience('flop') : {}), body: { solveId: id } }));
+        if (stopped.code === 'DISPOSED') return;
+        // (A flop's says where the solve stands, as the answer to a look does; a turn's or a river's next look says it.)
+        if (state.stopping === id) state.stopping = null;
+        if (stopped.ok) { if (flop && state.solve?.solveId === id) await stands(stopped.solve, { current }); return; }
         if (flop && stopped.code === 'LAB_FAILED' && state.solve?.solveId === id) { flopFailed(); return; }
         failure(stopped.code, 'readError');
       } finally { if (state.stopping === id) state.stopping = null; }
@@ -620,7 +642,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const hear = hearing(flop);
     const { answer, current } = hear(await ask(`/api/lab/solve?id=${id}`));
     if (answer.code === 'DISPOSED') return false;
-    if (flop && (answer.code === 'LAB_FAILED' || (answer.ok && answer.solve.state === 'failed'))) { flopFailed(); return false; }
+    if (flop && answer.code === 'LAB_FAILED') { flopFailed(); return false; }
     if (!answer.ok) {
       if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(answer.code, 'progressError'); return false; }
       // A look made on the side (for a read nobody waits for) says nothing when it fails; the next read will.
@@ -629,23 +651,27 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (failures + 1 >= POLL_TRIES) stall(); else watch(failures + 1);
       return false;
     }
-    if (flop) {
-      // (One that runs is asked about all the same: the service lets go of a solve nobody asks about.)
-      if (!current) { state.solve.runs = goesOn(answer.solve); return false; }
-      // Standing still as it stood, with all there is to show of it on screen.
-      if (answer.solve.state === 'done' && JSON.stringify(answer.solve) === JSON.stringify(state.solve) && state.node
-        && !noticed && (state.flop.estimate || state.flop.error)) return NOTHING_NEW;
-    }
+    // Standing still as it stood, with all there is to show of it on screen.
+    if (flop && current && answer.solve.state === 'done' && JSON.stringify(answer.solve) === JSON.stringify(state.solve) && state.node
+      && !noticed && (state.flop.estimate || state.flop.error)) return NOTHING_NEW;
+    return stands(answer.solve, { current, thenShow });
+  }
+  // What the service says of where the solve on screen stands takes the place of what was known of it.
+  async function stands(solve, { current = true, thenShow = true } = {}) {
+    const flop = isFlop();
+    if (flop && solve.state === 'failed') { flopFailed(); return false; }
+    // (One that runs is asked about all the same: the service lets go of a solve nobody asks about.)
+    if (!current) { state.solve.runs = goesOn(solve); return false; }
     // Content read from another revision than the one the solve is at now is not its content any more.
-    if (answer.solve.revision !== state.solve.revision || answer.solve.state !== 'done') clearContent();
-    if (flop && answer.solve.state === 'done') flopStood = { solveId: id, elapsedMs: answer.solve.elapsedMs };
-    Object.assign(state, { solve: answer.solve, stalled: false, progressError: null });
+    if (solve.revision !== state.solve.revision || solve.state !== 'done') clearContent();
+    if (flop && solve.state === 'done') flopStood = { solveId: solve.solveId, elapsedMs: solve.elapsedMs };
+    Object.assign(state, { solve, stalled: false, progressError: null });
     // (What was read of a flop solve as it stood before goes now, not with the answer to the next request.)
     if (flop) emit();
-    if (goesOn(answer.solve)) { watch(0); if (flop) await estimateNow(); return true; }
+    if (goesOn(solve)) { watch(0); if (flop) await estimateNow(); return true; }
     // It stands: nothing is left to watch (but a flop solve, which can still fail: `follow`).
     if (!flop) unwatch();
-    if (answer.solve.state === 'done' && thenShow) await show();
+    if (solve.state === 'done' && thenShow) await show();
     return true;
   }
   /** Looks again at a solve whose progress could not be read. */
@@ -749,8 +775,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // nobody's business. But if it says the solve moved on, everything read from the revision that is gone
         // comes off the screen now (the tab's own selection, if one is waiting, is left alone), and the solve is
         // looked at, quietly, before the next read.
+        // (Of a flop solve what its progress said is as old, and goes too: `show` asks about it first.)
         if (moved) {
-          needsLook = state.solve.solveId;
+          if (flop) unseeSolve(); else needsLook = state.solve.solveId;
           gradingFor = null;
           Object.assign(state, { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false });
           // The tab that is open has lost what it showed: it is read again, once, behind whatever is waiting.
@@ -764,6 +791,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // waiting. A second "moved on" in a row and the page stops by itself.
         const id = state.solve.solveId;
         clearContent();
+        if (flop) unseeSolve();
         state.readError = answer.code;
         staleRuns += 1;
         if (staleRuns >= STALE_TRIES) { stall(); return null; }
@@ -1008,7 +1036,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     revokeEditor();
     clearHistory();
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
-    if (isFlop()) offScreen('flop'); else if (isPfMode() || mode === 'icm' || mode === 'pushfold') offScreen('tab');
+    if (saysFlop()) offScreen('flop'); else if (isPfMode() || mode === 'icm' || mode === 'pushfold') offScreen('tab');
     clearPfContent();
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
     unseeFlop();
@@ -1169,7 +1197,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         const { answer: made, current } = hear(await asked);
         if (made.ok) {
           readAgain = false;
-          Object.assign(state, { retry: null, error: null });
+          Object.assign(state, { retry: null, error: null, refused: null });
           install({ spotId: made.spotId, spec: made.spec, context: made.context, defaults: made.defaults, hero: null, form, estimate: current ? made.estimate : null });
           await begun();
           return;
@@ -1203,8 +1231,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearPfContent();
     if (state.veiled) return;
     state.veiled = true;
+    const flop = saysFlop();
     unseeFlop();
-    offScreen(isFlop() ? 'flop' : 'cover');
+    offScreen(flop ? 'flop' : 'cover');
     follow();
     emit();
   }
@@ -1215,8 +1244,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (deadline !== null) clearDeadline(deadline);
     if (disposed) return;
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
-    deadline = setDeadline(() => { deadline = null; if (state.spot || state.history || pfHas()) cover(); }, VIEW_LIMIT_MS);
+    deadline = setDeadline(() => { deadline = null; if (hasContent()) cover(); }, VIEW_LIMIT_MS);
   }
+  // Whether there is anything on the page the gate has to have let through.
+  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas());
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
    * time. Content stays on screen only while the gate has said "open" conclusively within the last minute: a check
@@ -1224,11 +1255,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * content is covered until one does.
    */
   function checkGate() {
-    if ((state.spot || state.history || pfHas()) && now() - lastOpen > VIEW_LIMIT_MS) cover();
+    if (hasContent() && now() - lastOpen > VIEW_LIMIT_MS) cover();
     if (gateWaiting) return gateWaiting;
     const run = enqueue(async () => {
       gateWaiting = null;
-      if (!state.spot && !state.history && !pfHas() && !state.veiled && !state.locked) return;
+      if (!hasContent() && !state.veiled && !state.locked) return;
       // The view this check is for: an answer to a check sent before the page last came back does not uncover it.
       const period = gatePeriod;
       const gate = usable(await ask(GATE), GATE);

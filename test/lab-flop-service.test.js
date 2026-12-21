@@ -83,6 +83,23 @@ const misspoken = ({ spotId, solveId }) => [
   ['POST', 'node', { solveId }], ['POST', 'deal', { solveId, side: 2 }], ['POST', 'grade', { solveId, path: [] }], ['POST', 'stop', { solveId, now: true }],
   ['POST', 'spot-ranges', { spotId, side: 0 }], ['POST', 'spot-edit', { spotId, ranges: [{ AA: 1 }] }], ['POST', 'spot-edit', { spotId, ranges: [{ AA: 2 }, { KK: 1 }] }],
   ['POST', 'spot', { ...FLOP, depth: 0 }], ['POST', 'spot', { street: 'flop' }], ['POST', 'pushfold-stop', { id: solveId }], ['POST', 'pushfold-node', { id: solveId, key: 'x' }],
+  // Named in the query of a POST, by the street of a GET, by a key, deep inside, twice.
+  ['POST', `node?solveId=${solveId}`, { path: [] }], ['POST', `solve?spotId=${spotId}`, {}], ['POST', 'solve?street=flop', {}], ['GET', 'solve?street=flop'], ['GET', `hand?game=${solveId}`],
+  ['POST', 'solve', { [solveId]: 1 }], ['POST', 'node', { solveId: 'a'.repeat(24), path: [[solveId]] }], ['POST', 'spot-edit', { spotId: 'a'.repeat(24), ranges: [{ AA: 1 }, { AA: { x: spotId } }] }],
+  ['GET', `solve?id=${'a'.repeat(24)}&id=${solveId}`],
+];
+// The lab's hand reader: a hand with no decision in it.
+const HAND = { readHand: async () => ({ replay: {} }) };
+/**
+ * Requests that name the flop solve beside what they are about, each as it should be: a solve in its place, a hand's
+ * decision, and what any request may have more of. `river` is a river spot, `other` a solve that is not there.
+ */
+const mixed = ({ solveId, river }) => [
+  ['POST', 'solve', { spotId: river, replace: solveId, iterations: 1 }], ['POST', 'solve', { spotId: river, replace: `flop-${'e'.repeat(24)}`, iterations: 1 }],
+  ['POST', 'pushfold-solve', { seats: 2, stacksBb: [10, 10], ante: false, payouts: null, replace: solveId }],
+  ['POST', 'hand-spot', { gameId: 'g', handNo: 1, decisionId: solveId }], ['POST', 'hand-spot', { gameId: solveId, handNo: 1, decisionId: 'd1' }],
+  ['POST', `hand-spot?x=${solveId}`, { gameId: 'g', handNo: 1, decisionId: 'd1' }], ['GET', `hand?game=g&hand=1&x=${solveId}`],
+  ['GET', `presets?x=${solveId}`], ['GET', `gate?x=${solveId}`], ['POST', `trainer-history?x=${solveId}`, { period: 'all' }],
 ];
 
 // ---------------------------------------------------------------- the measurement run (the design's §6.1)
@@ -91,7 +108,7 @@ test('during a measurement run every flop response is the same bytes for a solve
   // Asked for 30 iterations: the one has converged at the first measurement (the 20th) and stops there, the other has not by the last.
   const [early, late] = [[{ AA: 1 }, { AA: 1 }], [{ KQs: 1, A5s: 1, QJs: 1 }, { QQ: 1, JTs: 1 }]];
   for (const [label, ranges, options] of [['converged', early, {}], ['not converged', late, {}], ['still running', late, { running: true }]]) {
-    const { store, ask, service, made, spot, solved } = await served(t);
+    const { store, ask, service, made, spot, solved } = await served(t, HAND);
     const river = (await service.spot(RIVER, () => {})).spotId;
     const spotId = await spot(ranges, { depth: 10 });
     let status;
@@ -119,6 +136,8 @@ test('during a measurement run every flop response is the same bytes for a solve
       ...misspoken({ spotId, solveId }),
       // Another solve that this one keeps from starting: of a flop solve, only which it is.
       ['POST', 'solve', { spotId: river }], ['POST', 'pushfold-solve', { seats: 2, stacksBb: [10, 10], ante: false, payouts: null }],
+      // Those that name it beside what they are about: they are told no more, and change nothing.
+      ...mixed({ solveId, river }), ['POST', 'answer', { questionId: 'a'.repeat(24), action: 99 }],
       ['POST', 'stop', { solveId }], ['GET', `solve?id=${solveId}`], node({ revision }),
     ];
     const others = [asked.findIndex(([, , body]) => body?.spotId === river), asked.findIndex(([, route]) => route === 'pushfold-solve')];
@@ -133,6 +152,7 @@ test('during a measurement run every flop response is the same bytes for a solve
     // What reached the solver: the reads (whose answers did not leave) and the stop; no request to go on.
     assert.deepEqual([...new Set(made[0].types().slice(posted))].sort(), ['node', 'stop'], label);
     assert.equal(made.length, 1, 'no other solver was started');
+    assert.equal(made[0].terminated, false, 'and this one was not let go of');
     answered.push(JSON.stringify(answers));
   }
   assert.equal(answered[1], answered[0]);
@@ -173,6 +193,87 @@ test('a request that names a flop and is not as it should be is refused in the g
   for (const [route, status, text] of await said()) assert.deepEqual([status, text], [409, '{"ok":false,"code":"GRID_LOCKED"}'], route);
   // One that names a river spot says what it always said.
   assert.deepEqual(await ask('POST', 'solve', { spotId: river, iterations: 0 }).then(({ status, text }) => [status, text]), [400, '{"ok":false,"code":"USAGE"}']);
+});
+
+test('a request that names a flop beside what it is about is answered in the gate; without a run it is what it was', async (t) => {
+  const { store, service, spot, solved } = lab(t, HAND);
+  const { spotId: river } = await service.spot(RIVER, () => {});
+  const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
+  t.after(() => handle.close());
+  // (Whether the lock was held as the answer was written, by the answer itself.)
+  const written = [];
+  const { ServerResponse } = await import('node:http');
+  const { end } = ServerResponse.prototype;
+  ServerResponse.prototype.end = function ended(...args) { written.push(locked(store)); return end.apply(this, args); };
+  t.after(() => { ServerResponse.prototype.end = end; });
+  const ask = async (method, route, body) => {
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, { method, headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', connection: 'close' }, body: body ? JSON.stringify(body) : undefined });
+    return [response.status, await response.json()];
+  };
+  const spotId = await spot();
+  const want = [[200, 'solve'], [409, 'LAB_OCCUPIED'], [200, 'pushfold'], [200, 'evidence'], [200, 'evidence'], [200, 'evidence'], [200, 'decisions'], [200, 'streets'], [200, 'locked'], [200, 'totals']];
+  for (let k = 0; k < want.length; k += 1) {
+    // (Whatever took its place before, a flop solve is there again.)
+    const there = await service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null }).then(({ pushfold }) => pushfold.id, ({ solve }) => solve.solveId);
+    const { solveId } = await solved(spotId, { iterations: 2, replace: there });
+    const asked = mixed({ solveId, river })[k];
+    written.length = 0;
+    const [status, body] = await ask(...asked);
+    assert.deepEqual([status, written], [want[k][0], [true]], `${asked[0]} ${asked[1]}`);
+    assert.ok(JSON.stringify(body).includes(`"${want[k][1]}"`), `${asked[1]}: ${JSON.stringify(body).slice(0, 200)}`);
+  }
+});
+
+test('a gate that fails at its own work is no answer: what went wrong is said in the gate, or that the state is not known', async (t) => {
+  const broken = (code) => Object.assign(new Error('injected'), { code });
+  // Where it fails: before a run could be looked for (its lock's directory cannot be made), as a view is recorded, as the lock is let go of.
+  let fault = null;
+  let calls = 0;
+  const { store, service, ask, said, send, spot, solved } = await served(t, { gate: async (dir, hooks) => {
+    calls += 1;
+    if (fault === 'lock' || (fault === 'lock once' && calls === 1)) throw broken('EIO');
+    if (fault === 'record') return labGate(dir, { ...hooks, plan: hooks.plan && ((...args) => { const wanted = hooks.plan(...args); if (wanted.ledger.length || wanted.file.length) throw broken('ENOSPC'); return wanted; }) });
+    if (fault === 'record, then a run' && calls === 1) { session(store, openRun()); throw broken('ENOSPC'); }
+    const out = await labGate(dir, hooks);
+    if (fault === 'release') throw broken('EPERM');
+    return out;
+  } });
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 5 });
+  const text = async (...asked) => { calls = 0; const { status, text: body } = await ask(...asked); return [status, body]; };
+  const requests = [['GET', `solve?id=${solveId}`], ['POST', 'node', { solveId, path: [], revision }], ['POST', 'node', { solveId, path: [9], revision }], ['POST', 'node', { solveId, path: 1 }], ['POST', 'stop', { solveId }],
+    ['POST', 'estimate', { spotId }], ['POST', 'solve', { spotId, iterations: 9 }], ['POST', 'solve', { spotId, threads: 1 }], ['POST', 'solve', { spotId, threads: 1, replace: solveId }], ['POST', 'spot', FLOP], ['POST', 'spot-ranges', { spotId }],
+    ['POST', 'spot-edit', { spotId, ranges: QUICK }], ...mixed({ solveId, river: 'a'.repeat(24) })];
+  // Whether a run is open cannot be known, and is not guessed: one is, and then none is.
+  for (const run of [openRun(), null]) {
+    session(store, run);
+    fault = 'lock';
+    for (const asked of requests) assert.deepEqual(await text(...asked), [409, '{"ok":false,"code":"STUDY_BUSY"}'], `${asked[0]} ${asked[1]}`);
+    fault = 'lock once';
+    // (`gate` asks by itself whether a run is open, and says of what went wrong there that it was not foreseen, as always.)
+    for (const asked of requests) assert.deepEqual(await text(...asked), run ? [409, '{"ok":false,"code":"GRID_LOCKED"}'] : asked[1].startsWith('gate') ? [500, '{"ok":false,"code":"ERROR"}'] : [503, '{"ok":false,"code":"LAB_RECORD_FAILED"}'], `once, ${asked[0]} ${asked[1]}`);
+  }
+  assert.equal((await service.status(solveId)).iteration, 5, 'it was not told to go on');
+  // A view that could not be recorded: said in a hold of its own; a run that opens before that is all there is to hear.
+  fault = 'record';
+  assert.deepEqual(await text('POST', 'spot', { ...FLOP, opener: 'CO' }), [503, '{"ok":false,"code":"LAB_RECORD_FAILED"}']);
+  said.length = 0;
+  assert.equal(await codeOf(service.spot({ ...FLOP, opener: 'CO' }, send)), 'LAB_RECORD_FAILED');
+  assert.deepEqual(said.map(({ code, locked: held }) => [code, held]), [['LAB_RECORD_FAILED', true]]);
+  fault = 'record, then a run';
+  assert.deepEqual(await text('POST', 'spot', { ...FLOP, opener: 'CO' }), [409, '{"ok":false,"code":"GRID_LOCKED"}']);
+  session(store, null);
+  // What was written before the lock could not be let go of is the answer: nothing is written after it.
+  fault = 'release';
+  said.length = 0;
+  calls = 0;
+  await codeOf(service.status(solveId, send));
+  await codeOf(service.node({ solveId, path: [9], revision }, send));
+  assert.deepEqual([calls, said.length], [2, 2]);
+  // Closed, the lab has no gate.
+  fault = null;
+  await service.dispose();
+  assert.deepEqual(await text('GET', `solve?id=${solveId}`), [409, '{"ok":false,"code":"STUDY_BUSY"}']);
 });
 
 test('what is decided before a spot or a solve is looked at stays what it is, and is the same for a flop as for a river', async (t) => {
@@ -225,6 +326,62 @@ test('during a measurement run stop stops the flop solve', async (t) => {
   assert.deepEqual(made[0].types().filter((type) => type === 'stop').length, 1);
 });
 
+test('a stop asked for while an earlier one is on its way and the solve was told to go on in between stops what goes on', async (t) => {
+  // The solver holds its last iteration: a stop, a request to go on and another stop wait for it in that order.
+  let letGo;
+  let holdAt = null;
+  const wrap = (made) => {
+    const { kernel } = made;
+    const iterate = kernel.iterate.bind(kernel);
+    kernel.iterate = async (...args) => { const out = await iterate(...args); if (kernel.iteration === holdAt) await new Promise((resolve) => { letGo = resolve; }); return out; };
+    return made;
+  };
+  const { store, service, made, spot } = lab(t, { workers: { wrap } });
+  const spotId = await spot(SLOW);
+  holdAt = 3;
+  const { solveId } = await service.solve({ spotId, iterations: 3 });
+  await until(() => letGo);
+  const first = codeOf(service.stop(solveId));
+  await until(() => made[0].types().includes('stop'));
+  const more = codeOf(service.solve({ spotId, iterations: 1000 }));
+  await until(() => made[0].types().includes('more'));
+  session(store, openRun());
+  const second = [codeOf(service.stop(solveId)), codeOf(service.stop(solveId))];
+  await sleep(10);
+  assert.deepEqual(made[0].types().filter((type) => type !== 'threads'), ['start', 'stop', 'more', 'stop'], 'one on either side');
+  holdAt = null;
+  letGo();
+  assert.deepEqual(await Promise.all([first, more, ...second]), ['GRID_LOCKED', 'GRID_LOCKED', 'GRID_LOCKED', 'GRID_LOCKED']);
+  await sleep(40);
+  session(store, null);
+  const stood = await service.status(solveId);
+  assert.deepEqual([stood.state, stood.stopped], ['done', 'stopped']);
+  assert.ok(stood.iteration < 100, `${stood.iteration}`);
+});
+
+test('a request to go on that waits for the lock while a later one stops the solve does not set it going again', async (t) => {
+  const { store, service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000 } });
+  const spotId = await spot(SLOW);
+  const { solveId } = await solved(spotId, { iterations: 3 });
+  const { withDrillLock } = await import('../tools/drill-cli.js');
+  const held = async (run) => {
+    let letGo;
+    const holding = withDrillLock(store, () => new Promise((resolve) => { letGo = resolve; }));
+    await until(() => letGo);
+    const out = await run();
+    letGo();
+    await holding;
+    return out;
+  };
+  const [more, stop] = await held(async () => { const both = [service.solve({ spotId, iterations: 1000 }), service.stop(solveId)]; await until(() => made[0].types().includes('stop')); return both; });
+  assert.deepEqual([(await more).state, (await stop).state], ['done', 'done']);
+  assert.deepEqual(made[0].types().filter((type) => type === 'more'), []);
+  // The other way round it goes on: the stop came first.
+  const [earlier, later] = await held(async () => { const both = [service.stop(solveId), service.solve({ spotId, iterations: 4 })]; await sleep(20); return both; });
+  await Promise.all([earlier, later]);
+  await until(async () => (await service.status(solveId)).iteration === 4);
+});
+
 test('the first status after a measurement run closes is the full status', async (t) => {
   const { store, json, service, spot, solved } = await served(t);
   const river = await solved((await service.spot(RIVER, () => {})).spotId, { iterations: 2 });
@@ -242,11 +399,11 @@ test('the first status after a measurement run closes is the full status', async
 });
 
 // ---------------------------------------------------------------- decided where it is written
-test('what a status or a question is told is decided under the lock: the solve failed, or was replaced, while it waited', async (t) => {
-  for (const [what, expected] of [['fails', { status: 'failed', node: 'LAB_FAILED', stop: 'LAB_FAILED' }], ['is replaced', { status: 'LAB_NOT_FOUND', node: 'LAB_NOT_FOUND', stop: 'LAB_NOT_FOUND' }]]) {
-    const { store, service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000 } });
+test('what a status or a question is told is decided under the lock: the solve failed, or was let go of, while it waited', async (t) => {
+  for (const [what, expected] of [['fails', { status: 'failed', node: 'LAB_FAILED', stop: 'LAB_FAILED' }], ['is let go of', { status: 'LAB_NOT_FOUND', node: 'LAB_NOT_FOUND', stop: 'LAB_NOT_FOUND' }]]) {
+    // (Nobody asks about it for that long: it is let go of. Nothing else takes a flop solve away while the lock is held.)
+    const { store, service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000, ...(what === 'fails' ? {} : { idleMs: 150 }) } });
     const spotId = await spot();
-    const other = await spot(SLOW);
     const { solveId, revision } = await solved(spotId, { iterations: 5 });
     // Another process of ours holds the drill lock: everything waits.
     let let_go;
@@ -259,7 +416,6 @@ test('what a status or a question is told is decided under the lock: the solve f
     await until(() => made[0].types().includes('node') && made[0].types().includes('stop'));
     await sleep(20);
     if (what === 'fails') made[0].lose();
-    else void codeOf(service.solve({ spotId: other, iterations: 5, replace: solveId }));
     await until(() => made[0].terminated);
     let_go();
     await holding;
@@ -750,7 +906,7 @@ test('a solve taken back to the lab\'s own memory is admitted afresh: it does no
   assert.deepEqual(made.map((worker) => worker.posted.find(({ type }) => type === 'start')).map(({ workers, maxBytes }) => [workers, maxBytes]), [[4, kernelBytes.large], [2, kernelBytes.own]]);
 });
 
-test('what keeps a flop from starting is looked at under the lock: a solve that is gone by then is not named', async (t) => {
+test('what keeps a flop from starting is looked at under the lock: a solve that is gone by then keeps nothing from starting', async (t) => {
   let held = null;
   const { service, made, said, send, spot } = lab(t, { gate: async (dir, hooks) => { await held; return labGate(dir, hooks); } });
   const [spotId, other] = [await spot(), await spot(SLOW)];
@@ -758,14 +914,49 @@ test('what keeps a flop from starting is looked at under the lock: a solve that 
   await until(async () => (await service.status(solveId)).state === 'running');
   let open;
   held = new Promise((resolve) => { open = resolve; });
-  const refused = codeOf(service.solve({ spotId: other, iterations: 5 }, send));
+  const asked = service.solve({ spotId: other, iterations: 5 }, send);
   await sleep(10);
   made[0].lose();
   await until(() => made[0].terminated, 'the lost solve is let go of');
   open();
-  assert.equal(await refused, 'LAB_BUSY');
-  assert.deepEqual([said.length, said[0].code, said[0].error.solve], [1, 'LAB_BUSY', undefined]);
-  assert.notEqual((await service.solve({ spotId: other, iterations: 5 })).solveId, solveId);
+  const started = await asked;
+  assert.deepEqual([said.length, said[0].payload.solve], [1, started]);
+  assert.deepEqual([started.spotId, started.state], [other, 'starting']);
+  assert.notEqual(started.solveId, solveId);
+});
+
+test('during a measurement run no solve is let go of for a flop: not for another spot, nor for other settings', async (t) => {
+  const { store, service, made, said, send, spot, solved } = lab(t);
+  const spotId = await spot();
+  const other = await spot(SLOW);
+  const { solveId, iteration } = await solved(spotId, { iterations: 5 });
+  session(store, openRun());
+  for (const request of [{ spotId: other, replace: solveId }, { spotId, threads: 1, replace: solveId }, { spotId: other }]) assert.equal(await codeOf(service.solve(request, send)), 'GRID_LOCKED');
+  assert.deepEqual([made.length, made[0].terminated, said], [1, false, []]);
+  session(store, null);
+  assert.equal((await service.status(solveId)).iteration, iteration);
+});
+
+test('a request to put another solve in a flop\'s place is told what is in the way as it is by then', async (t) => {
+  for (const kind of ['river', 'push/fold']) for (const gone of [false, true]) {
+    const { store, service, made, spot, solved, said, send } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000 } });
+    const { spotId: river } = await service.spot(RIVER, () => {});
+    const { solveId } = await solved(await spot(), { iterations: 2 });
+    const { withDrillLock } = await import('../tools/drill-cli.js');
+    let letGo;
+    const holding = withDrillLock(store, () => new Promise((resolve) => { letGo = resolve; }));
+    await until(() => letGo);
+    const replace = `flop-${'e'.repeat(24)}`;
+    const asked = codeOf(kind === 'river' ? service.solve({ spotId: river, iterations: 2, replace }, send) : service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null, replace }, send));
+    await sleep(20);
+    assert.equal(said.length, 0);
+    // (`gone`: what was in the way has failed by the time the lock is free. Its place is free then.)
+    if (gone) { made[0].lose(); await until(() => made[0].terminated); }
+    letGo();
+    await holding;
+    assert.equal(await asked, gone ? null : 'LAB_OCCUPIED');
+    assert.deepEqual(said.map(({ code, locked: held, error }) => [code, held, error.solve]), gone ? [] : [['LAB_OCCUPIED', true, { solveId, spotId: said[0].error.solve.spotId, street: 'flop' }]]);
+  }
 });
 
 test('a push/fold solve that is open keeps a flop from starting, and is let go of only when named; in a measurement run that is not said', async (t) => {
@@ -783,16 +974,15 @@ test('a push/fold solve that is open keeps a flop from starting, and is let go o
   const { pushfold } = await service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
   const occupied = await errorOf(service.solve({ spotId }, send));
   assert.deepEqual([occupied.code, occupied.solve, said.splice(0).map((one) => [one.code, one.locked])], ['LAB_OCCUPIED', { solveId: pushfold.id }, [['LAB_OCCUPIED', true]]]);
-  // With a run open what is in the way is not said. (Named, it is let go of before the gate is asked, and does not come back.)
+  // With a run open what is in the way is not said, and it stays, named or not.
   session(store, openRun());
-  for (const [replace, gone] of [[undefined, false], [pushfold.id, true]]) {
+  for (const replace of [undefined, pushfold.id]) {
     const refused = await errorOf(service.solve({ spotId, replace }, send));
-    assert.deepEqual([refused.code, refused.solve, said.length, made.length, threads[0].terminated], ['GRID_LOCKED', undefined, 0, 0, gone]);
+    assert.deepEqual([refused.code, refused.solve, said.length, made.length, threads[0].terminated], ['GRID_LOCKED', undefined, 0, 0, false]);
   }
   session(store, null);
-  const { pushfold: second } = await service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
-  assert.equal((await service.solve({ spotId, replace: second.id, iterations: 5 }, send)).state, 'starting');
-  assert.deepEqual([threads.map((thread) => thread.terminated), made.length], [[true, true], 1]);
+  assert.equal((await service.solve({ spotId, replace: pushfold.id, iterations: 5 }, send)).state, 'starting');
+  assert.deepEqual([threads.map((thread) => thread.terminated), made.length], [[true], 1]);
   // And the other way round: a push/fold solve is told which flop solve is in its way, and no more of it.
   const flop = said[0].payload.solve;
   await until(async () => (await service.status(flop.solveId)).state === 'done');

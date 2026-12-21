@@ -83,10 +83,11 @@ export const flopBytes = (kernelSpot, threads) => estimateKernelBytes(kernelSpot
 
 /**
  * Whether a flop solve fits in `limit` bytes, on the most workers up to `threads` with which it does: { fits, threads,
- * bytes, limit }. One that does not fit on one says what one takes.
+ * bytes, limit }. One that does not fit on one says what one takes. (Of more workers than the flop deals cards none gets
+ * a shard: kernel-split.js planSplit makes no more.)
  */
 export function admitFlop(kernelSpot, { threads, limit }) {
-  for (let count = threads; count > 1; count -= 1) {
+  for (let count = Math.min(threads, kernelSpot.templateSet.deck.length); count > 1; count -= 1) {
     const bytes = flopBytes(kernelSpot, count);
     if (bytes <= limit) return { fits: true, threads: count, bytes, limit };
   }
