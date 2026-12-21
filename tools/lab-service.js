@@ -18,6 +18,9 @@ import { BOARD_CARDS } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
+import { createPushFoldLab } from './pushfold-lab-service.js';
+import { pushFoldTablesStatus } from './pushfold-tables.js';
+import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
 import { gameRunning, lookUpSolverThreads, solverMemory, solverThreads } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
@@ -166,11 +169,14 @@ function sameRange(a, b) {
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
+  pushFold = null, pushFoldTablesDir = undefined,
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
+  // The push/fold solve lives beside it, in a thread of this process: one solve of either kind at a time (below).
+  const pf = pushFold ?? createPushFoldLab({ tablesDir: pushFoldTablesDir });
   let chain = Promise.resolve();
   let closed = false;
   let idle = null;
@@ -261,6 +267,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     }
   }
 
+  // What was computed from a push/fold solve leaves only while that solve is the live one.
+  const pushingStill = (entry) => () => { if (pf.live() !== entry || entry.retired) throw coded('LAB_NOT_FOUND', 'the solve was replaced'); };
   // The hand-over the gate calls, keeping the caller's "is anybody still there" test.
   const handing = (send, run) => Object.assign(run, { gone: send?.gone });
 
@@ -481,7 +489,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         limits: { maxIterations: limits.maxIterations, defaultIterations: { ...limits.defaultIterations }, goalShare: limits.goalShare,
           convergedShare: CONVERGED_SHARE, supportShare: SOLUTION_LIMITS.supportShare, reachShare: SOLUTION_LIMITS.reachShare, bands: { ...DISPLAY_BANDS },
           maxPotBb: SPOT_LIMITS.maxPotBb, deadlineMs: limits.deadlineMs },
-        replay: readHand !== null };
+        replay: readHand !== null,
+        // The push/fold and ICM tabs: which all-in tables there are (a size check; nothing is read). No chart content.
+        pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) } };
     },
 
     /** Whether lab content may be shown right now. Writes nothing. */
@@ -630,10 +640,15 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           }
           return progress(live);
         }
+        // A push/fold solve of this lab is another tab's solve too: it is not evicted behind its back.
+        const pushing = pf.live();
         if (live && replace !== live.solveId) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: progress(live) });
+        // (it names the push/fold solve, so that the page can offer to replace it: a page that was reloaded has lost the id)
+        if (!live && pushing && replace !== pushing.id) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: { solveId: pushing.id } });
         solve = null;
         // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
         await clearWorkers('replaced');
+        await pf.clear('replaced');
         open();
         // The id first, as in main: nothing that can still fail comes between making a solver and owning it.
         const solveId = id();
@@ -777,6 +792,74 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return summary;
     },
 
+    // ---- ICM and push/fold (#413 PR-C) ----------------------------------------------------------------------
+    // Nothing of these is written or recorded: they use no chart of the reference table, so there is no chart view to record.
+    // What leaves does so through the same gate (a measurement run that is open locks it: GRID_LOCKED), with no spot keys.
+
+    /** The ICM calculator: expected prize shares of the stacks, and the bubble factors. */
+    async icm(body, send) {
+      open();
+      let answer;
+      try { answer = icmCalculator({ stacks: body.stacks, payouts: body.payouts }); } catch (error) { throw coded(error?.code === 'ICM_INVALID' || error?.code === 'PAYOUTS_INVALID' ? error.code : 'PFLAB_INVALID', String(error?.message ?? 'the calculation is not valid')); }
+      const payload = { icm: answer };
+      await release([], handing(send, () => send(payload)));
+      return payload;
+    },
+
+    /**
+     * Starts a push/fold solve: `{ seats, stacksBb, ante, payouts, replace }`. One solve of either kind lives at a time: the
+     * live one (this page's, or another tab's) is replaced only when `replace` names it. The request is checked before
+     * anything is replaced, so a refused one leaves the live solve alone.
+     */
+    async pushfoldSolve({ replace = null, ...request }) {
+      open();
+      if (queued >= limits.queued) throw coded('LAB_BUSY', 'too many solve requests are waiting');
+      queued += 1;
+      const turn = chain.then(async () => {
+        open();
+        const prepared = pf.check(request);
+        const live = solve && !solve.retired && !solve.failed ? solve : null;
+        const pushing = pf.live();
+        const occupant = live ? live.solveId : pushing ? pushing.id : null;
+        if (occupant !== null && replace !== occupant) throw Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: live ? progress(live) : { solveId: pushing.id } });
+        solve = null;
+        await clearWorkers('replaced');
+        await pf.clear('replaced');
+        open();
+        return { pushfold: await pf.start(request, prepared) };
+      }).finally(() => { queued -= 1; });
+      chain = turn.catch(() => {});
+      return turn;
+    },
+
+    /** Progress of the live push/fold solve; its result too once it is over (content: through the gate). */
+    async pushfoldStatus(solveId, send) {
+      open();
+      const entry = pf.entryOf(solveId);
+      const progress = pf.progress(entry);
+      if (entry.state !== 'done') { const payload = { pushfold: progress }; send(payload); return payload; }
+      const payload = { pushfold: progress, result: structuredClone(entry.result) };
+      await release([], handing(send, () => send(payload)), pushingStill(entry));
+      return payload;
+    },
+
+    /** The grid of one decision node of a finished push/fold solve. */
+    async pushfoldNode({ id: solveId, key }, send) {
+      open();
+      const entry = pf.entryOf(solveId);
+      let grid;
+      try { grid = await pf.grid(entry, key); } catch (error) { throw error; }
+      const payload = { grid };
+      await release([], handing(send, () => send(payload)), pushingStill(entry));
+      return payload;
+    },
+
+    /** Stops the push/fold solve after the iteration in hand. */
+    pushfoldStop(solveId) {
+      open();
+      return { pushfold: pf.stop(solveId) };
+    },
+
     /** Stops everything: no new request is taken, waiting ones fail, the worker is terminated. */
     dispose() {
       // Every caller waits for the same closing. One that could not confirm a worker gone is not kept: the next call
@@ -791,6 +874,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // Every worker this lab ever spawned and has not seen exit, one that is still starting included. None is added
         // once the lab is closed, and each is waited for once: the study service's end waits for this.
         await Promise.all([...owned].map((entry) => retire(entry, 'closed')));
+        await pf.dispose();
         await chain;
         // Rejects when a worker could not be confirmed gone: the caller is told, not reassured.
         if (owned.size) throw coded('LAB_FAILED', 'a solver could not be stopped');
