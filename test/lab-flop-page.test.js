@@ -60,12 +60,20 @@ function service({ presets = PRESETS } = {}) {
         context: { origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: flop ? [] : [{ street: 'flop', line: 'xx' }], tree: typeof body.tree === 'string' ? body.tree : 'custom', ...(flop ? { depth: body.depth } : {}) },
         ...(flop ? { estimate: svc.estimate } : {}) };
     },
+    '/api/lab/spot-ranges': (body) => (svc.locked ? no(svc.locked) : { ok: true, spotId: body.spotId, ranges: [{ AA: 1 }, { KK: 1 }], defaults: [{ AA: 1, QQ: 1 }, { KK: 1 }] }),
+    '/api/lab/spot-edit': (body) => {
+      if (svc.locked) return no(svc.locked);
+      const { edited } = { edited: answers['/api/lab/spot']({ street: 'flop', tree: 'light', depth: 100 }) };
+      return { ...edited, context: { ...edited.context, edited: [true, false] }, defaults: body.ranges };
+    },
     '/api/lab/estimate': () => (svc.locked ? no(svc.locked) : { ok: true, estimate: svc.estimate }),
     '/api/lab/solve': (body) => {
       if (body === undefined) return svc.locked ? no(svc.locked) : !svc.solve ? no('LAB_NOT_FOUND') : { ok: true, solve: known() };
       if (svc.locked) return no(svc.locked);
-      const continues = svc.solve && svc.solve.spotId === body.spotId && !svc.failed && body.iterations !== undefined;
-      if (!continues) { solves += 1; svc.failed = false; svc.solve = { solveId: `solve-${solves}`, spotId: body.spotId, state: 'starting' }; } else svc.at(svc.solve.iteration, 'running', { target: body.iterations });
+      // (Goes on with the solve as the real one does: the same spot, the same settings; what is not named is its own way.)
+      const settings = JSON.stringify([body.threads ?? null, body.memoryShare ?? null]);
+      const continues = svc.solve && svc.solve.spotId === body.spotId && !svc.failed && svc.settings === settings;
+      if (!continues) { solves += 1; svc.failed = false; svc.settings = settings; svc.solve = { solveId: `solve-${solves}`, spotId: body.spotId, state: 'starting' }; } else if ((body.iterations ?? 300) > (svc.solve.iteration ?? 0)) svc.at(svc.solve.iteration ?? 0, 'running', { target: body.iterations ?? 300 });
       return { ok: true, solve: svc.solve };
     },
     '/api/lab/stop': () => {
@@ -148,6 +156,7 @@ async function open(t, { svc = service(), search = '' } = {}) {
   const $ = (id) => doc.getElementById(id);
   const views = kept($('lab-view'));
   const lines = kept($('solve-line'));
+  const [notes, estimates, statuses] = [$('solve-note'), $('flop-estimate'), $('lab-status')].map(kept);
   const controller = mountLab({ doc, location: { href: `http://127.0.0.1:1/lab.html${search}#token=${TOKEN}`, reload() {} }, history: { replaceState() {} }, fetcher: svc.fetcher,
     controllerOptions: { setTimer: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.live = false; },
       setDeadline: (fn) => { const entry = { fn, live: true }; deadlines.push(entry); return entry; }, clearDeadline: (entry) => { entry.live = false; },
@@ -158,7 +167,7 @@ async function open(t, { svc = service(), search = '' } = {}) {
   t.after(() => assert.deepEqual(paintErrors.map((error) => error.stack), [], 'no paint threw'));
   await until(() => $('f-seated').children.length > 0, 'the presets arrived');
   await controller.settled();
-  const page = { svc, doc, $, controller, views, lines, timers,
+  const page = { svc, doc, $, controller, views, lines, notes, estimates, statuses, timers,
     view: () => $('lab-view').textContent, line: () => $('solve-line').textContent, status: () => $('lab-status').textContent,
     estimate: () => $('flop-estimate').textContent,
     live: () => timers.filter((timer) => timer.live),
@@ -168,6 +177,8 @@ async function open(t, { svc = service(), search = '' } = {}) {
     back: () => { doc.visibilityState = 'visible'; doc.fire('visibilitychange'); },
     endMinute: () => { const live = deadlines.filter((entry) => entry.live); assert.equal(live.length, 1, 'one minute is running'); live[0].live = false; live[0].fn(); },
     checkGate: () => { for (const fn of repeats) fn(); },
+    // How many minutes were begun: one with each answer that came through the gate.
+    minutes: () => deadlines.length,
     pick: (id, value) => { $(id).value = value; $(id).dispatch('change'); },
     press: (label) => { const b = [...$('lab-view').querySelectorAll('button')].find((node) => node.textContent === label); assert.ok(b, `no "${label}" button on screen`); b.click(); },
     // Goes on after an action of the node on screen.
@@ -189,7 +200,9 @@ async function runningFlop(page) {
   page.$('flop-solve').click();
   await page.settled();
   page.svc.at(40, 'running');
+  const minutes = page.minutes();
   await page.poll();
+  assert.equal(page.minutes(), minutes + 1, 'what came through the gate may be shown for a minute from now');
   assert.match(page.line(), /반복 40\/300 · 균형까지 팟의 0\.40%/);
 }
 /** A flop solve stopped at iteration 40, its first node on screen. */
@@ -333,6 +346,17 @@ test('what a flop solve takes: one that does not fit cannot be started, other se
   page.$('flop-solve').click();
   await page.settled();
   assert.deepEqual(svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', memoryShare: 0.5, replace: 'solve-1' });
+  assert.equal(page.controller.state.solve.solveId, 'solve-2', 'another solve');
+  // Back to the lab's own settings: another one again.
+  svc.at(40, 'done');
+  await page.poll();
+  page.pick('flop-memory', '');
+  await page.settled();
+  assert.equal(page.$('flop-solve').hidden, false);
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', replace: 'solve-2' });
+  assert.equal(page.controller.state.solve.solveId, 'solve-3');
 });
 
 test('why a flop spot or solve was refused is said, with the numbers the service gave', async (t) => {
@@ -512,6 +536,199 @@ test('the page shows no earlier measurement after a cover or GRID_LOCKED', async
     assert.match(page.view(), /팟 40001BB/);
     assert.equal(page.svc.nodes, 1);
   });
+});
+
+// Every request about a flop, answered after the flop has left the screen, and after it left and came back; every way it
+// leaves; answered as asked and refused. What is on screen at any moment is what was asked for since the flop was last there.
+test('no answer about a flop that was asked for before the flop left the screen is drawn, whichever request, whichever way it left, whatever it says', async (t) => {
+  const MEMORY = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 20 * GIB, limit: 16 * GIB };
+  const no = (code) => ({ ok: false, code });
+  const start = (route, body) => route === '/api/lab/solve' && body !== undefined;
+  // What the page asks, from where, and how it may be refused. (`failed`: the solve has failed then.)
+  const requests = {
+    'a spot is made': { from: stoppedFlop, match: '/api/lab/spot', ask: (page) => page.$('spot-form').dispatch('submit'), refusals: [no('LAB_BUSY'), { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 4_000_000, maxActions: 3_583_512, depth: 60 }] },
+    'a spot is edited': { from: async (page) => { await stoppedFlop(page); page.controller.openEditor(); await page.settled(); page.controller.resetAll(); }, match: '/api/lab/spot-edit', ask: (page) => page.controller.submitEdit(), refusals: [no('LAB_BUSY')] },
+    'what it takes': { from: stoppedFlop, match: '/api/lab/estimate', ask: (page) => page.pick('flop-threads', '2'), refusals: [no('LOCKED')] },
+    'a first start': { from: flopSpot, match: start, ask: (page) => page.$('flop-solve').click(), refusals: [MEMORY, no('LAB_BUSY'), { ...no('LAB_OCCUPIED'), solve: { solveId: 'other', spotId: 'spot-9', street: 'flop' } }] },
+    'more': { from: stoppedFlop, match: start, ask: (page) => page.$('solve-more').click(), refusals: [no('LAB_FAILED'), no('LAB_BUSY')] },
+    'other settings': { from: async (page) => { await stoppedFlop(page); page.pick('flop-threads', '2'); await page.settled(); }, match: start, ask: (page) => page.$('flop-solve').click(), refusals: [MEMORY] },
+    'how it stands': { from: runningFlop, match: statusRead, ask: (page) => page.poll({ wait: false }), refusals: [no('LAB_FAILED'), no('LOCKED')] },
+    'a node': { from: stoppedFlop, match: '/api/lab/node', ask: (page) => page.after('체크'), refusals: [no('LAB_FAILED'), no('LAB_STALE'), no('LAB_BUSY')] },
+    'a stop': { from: runningFlop, match: '/api/lab/stop', ask: (page) => page.$('solve-stop').click(), refusals: [no('LAB_FAILED'), no('LAB_BUSY')] },
+  };
+  const tab = (name) => [(page) => page.$(`tab-${name}`).click(), (page) => page.$('tab-spot').click()];
+  const ways = { 'my hands': tab('mine'), 'the trainer': tab('trainer'), 'the calculator': tab('icm'), 'push/fold': tab('pushfold'),
+    'out of view': [(page) => page.hide(), (page) => page.back()], 'the minute': [(page) => page.endMinute(), (page) => page.checkGate()],
+    // (Heard of behind the request that is out: the page cannot be locked before that is answered.)
+    'a measurement run': [(page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); }, (page) => { page.svc.locked = null; page.checkGate(); }] };
+  const OLD = { views: NODE, lines: MEASURED, notes: MEASURED, estimates: /5\.3GB|20\.0GB/, statuses: /20\.0GB|4,000,000/ };
+  let count = 0;
+  for (const [what, { from, match, ask, refusals }] of Object.entries(requests)) await t.test(what, async (tt) => {
+    for (const [way, [leave, comeBack]] of Object.entries(ways)) for (const refusal of [null, ...refusals]) for (const order of ['away', 'back']) {
+      const name = `${way}, ${refusal ? `${refusal.code} ${refusal.reason ?? ''}` : 'as asked'}, answered ${order}`;
+      const locks = way === 'a measurement run';
+      const page = await open(tt);
+      await from(page);
+      const { svc } = page;
+      if (refusal) svc.refusals[typeof match === 'string' ? match : '/api/lab/solve'] = refusal;
+      const held = svc.hold(match);
+      ask(page);
+      await held.reached;
+      await turnOver();
+      const since = Object.fromEntries(Object.keys(OLD).map((box) => [box, page[box].length]));
+      const nothing = (when) => { for (const [box, old] of Object.entries(OLD)) {
+        assert.deepEqual(page[box].slice(since[box]).filter((text) => old.test(text)), [], `${name}: ${box}, ${when}`);
+        assert.doesNotMatch(page.$({ views: 'lab-view', lines: 'solve-line', notes: 'solve-note', estimates: 'flop-estimate', statuses: 'lab-status' }[box]).textContent, old, `${name}: ${box} on screen, ${when}`);
+      } };
+      // From here on the service says something else of it: a new estimate, other numbers, a failure.
+      svc.estimate = { ...ESTIMATE, bytes: 6.5 * GIB };
+      if (refusal?.code === 'LAB_FAILED') svc.failed = true;
+      else if (svc.solve?.iteration) svc.at(55, 'done');
+      leave(page);
+      if (!locks) nothing('as it leaves');
+      if (order === 'away' || locks) {
+        held.go();
+        await page.settled();
+        if (locks) for (const box of Object.keys(OLD)) since[box] = page[box].length;
+        nothing('while it is away');
+        // (That it failed is not said of it either, until it is back.)
+        assert.doesNotMatch(page.line(), /실패/, name);
+      }
+      // The first look at the solve once it is back is kept: until it is answered nothing is known.
+      const look = svc.hold(statusRead);
+      const looks = svc.sent('/api/lab/solve', 'GET').length;
+      comeBack(page);
+      if (order === 'back' && !locks) held.go();
+      for (let round = 0; round < 60; round += 1) await turnOver();
+      nothing('back, before it was asked about');
+      const asked = svc.sent('/api/lab/solve', 'GET').length > looks;
+      look.go();
+      await page.settled();
+      const { solve, spot } = page.controller.state;
+      // (That it failed is the one thing an earlier answer says for good.)
+      if (solve && solve.state !== 'failed') assert.equal(asked, true, `${name}: asked about at once`);
+      if (solve?.state === 'done') assert.match(page.line(), /반복 55 · 균형까지 팟의 0\.55%/, name);
+      if (solve) assert.ok(['done', 'running', 'starting', 'failed'].includes(solve.state), `${name}: ${solve.state}`);
+      if (svc.failed && solve) assert.equal(page.line(), '풀이가 실패했습니다.', name);
+      // Whether a solve fits is said by what it takes, not by a refusal from before.
+      if (refusal?.reason === 'memory') assert.equal(page.status(), '', name);
+      // (A measurement run takes a spot that has no solve off the page, as it does a turn's.)
+      assert.equal(spot === null, locks && solve === null, name);
+      if (spot) assert.match(page.estimate(), /6\.5GB/, `${name}: and what it takes`);
+      // As long as the solve is there and has not failed, it is asked about.
+      assert.equal(page.live().length, solve && solve.state !== 'failed' ? 1 : 0, `${name}: the next look`);
+      page.doc.defaultView.fire('pagehide', { persisted: false });
+      count += 1;
+    }
+  });
+  assert.equal(count, 9 * 7 * 2 + 7 * 2 * Object.values(requests).reduce((sum, { refusals }) => sum + refusals.length, 0));
+});
+
+test('why a flop was refused goes with the flop, however it leaves the screen, and does not come back with it; a notice that can be tried again stays', async (t) => {
+  const ways = [['tab-mine', 'tab-spot'], ['tab-trainer', 'tab-spot'], ['tab-icm', 'tab-spot'], ['tab-pushfold', 'tab-spot']].map(([away, back]) => [away, (page) => page.$(away).click(), (page) => page.$(back).click()]);
+  ways.push(['out of view', (page) => page.hide(), (page) => page.back()], ['the minute', (page) => page.endMinute(), (page) => page.checkGate()]);
+  ways.push(['a measurement run', (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); return page.settled(); }, (page) => { page.svc.locked = null; page.checkGate(); }]);
+  const NUMBERS = /\d(\.\d)?GB|\d,\d{3}|한도/;
+  for (const [way, leave, comeBack] of ways) for (const what of ['memory', 'shape', 'busy']) await t.test(`${way}, ${what}`, async (tt) => {
+    const page = await open(tt);
+    await flopSpot(page);
+    if (what === 'shape') {
+      page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 4_000_000, maxActions: 3_583_512, depth: 100 };
+      page.$('spot-form').dispatch('submit');
+    } else {
+      page.svc.refusals['/api/lab/solve'] = what === 'memory' ? { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 20 * GIB, limit: 16 * GIB } : { ok: false, code: 'LAB_BUSY' };
+      page.$('flop-solve').click();
+    }
+    await page.settled();
+    const busy = labError('LAB_BUSY');
+    if (what === 'busy') assert.deepEqual([page.status(), page.$('lab-retry-change').hidden], [busy, false]); else assert.match(page.status(), NUMBERS);
+    const [from, view] = [page.statuses.length, page.views.length];
+    await leave(page);
+    assert.doesNotMatch(page.status(), NUMBERS, 'at once');
+    await page.settled();
+    comeBack(page);
+    await page.settled();
+    assert.deepEqual(page.statuses.slice(from).filter((text) => NUMBERS.test(text)), []);
+    assert.deepEqual(page.views.slice(view).filter((text) => /4,000,000/.test(text)), []);
+    const locked = way === 'a measurement run';
+    assert.deepEqual([page.status(), page.$('lab-retry-change').hidden], what === 'busy' && !locked ? [busy, false] : ['', true]);
+  });
+});
+
+test('a flop solve that failed while the page was locked: said once the page knows that the run is over, and then it can be solved again', async (t) => {
+  for (const [what, hear] of [['the next look at it', (page) => page.poll()], ['a stop, refused because it failed', async (page) => { page.$('solve-stop').click(); await page.settled(); assert.equal(page.line(), LAB_FLOP_LOCKED_KO); page.checkGate(); await page.settled(); }]]) {
+    await t.test(what, async (tt) => {
+      const page = await open(tt);
+      await runningFlop(page);
+      page.svc.locked = 'GRID_LOCKED';
+      await page.poll();
+      page.svc.failed = true;
+      page.svc.locked = null;
+      const since = sinceNow(page);
+      await hear(page);
+      since.nothing(what);
+      assert.equal(page.line(), '풀이가 실패했습니다.');
+      assert.equal(page.status(), '');
+      assert.match(page.estimate(), /5\.3GB/);
+      assert.deepEqual([page.$('flop-solve').hidden, page.$('flop-solve').textContent, page.$('flop-solve').disabled], [false, '풀기', false]);
+      assert.equal(page.live().length, 0);
+    });
+  }
+});
+
+test('a flop solve that was told to go on and could not is asked about at once, and nothing of it is drawn until then', async (t) => {
+  for (const [code, extra, after] of [['LAB_FAILED', {}, 'failed'], ['LAB_OCCUPIED', { solve: { solveId: 'other', spotId: 'spot-9', street: 'flop' } }, null], ['LAB_BUSY', {}, 'done'], ['CONNECTION', {}, 'done']]) {
+    await t.test(code, async (tt) => {
+      const page = await open(tt);
+      await stoppedFlop(page);
+      const { svc } = page;
+      svc.refusals['/api/lab/solve'] = { ok: false, code, ...extra };
+      if (after === 'failed') svc.failed = true;
+      const started = svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
+      page.$('solve-more').click();
+      await started.reached;
+      await turnOver();
+      const since = sinceNow(page);
+      if (after === null) svc.solve = null;
+      const look = svc.hold(statusRead);
+      started.go();
+      await look.reached;
+      await turnOver();
+      since.nothing('refused');
+      look.go();
+      await page.settled();
+      assert.equal(page.controller.state.solve?.state ?? null, after);
+      if (after === 'done') { assert.match(page.line(), /반복 40/); assert.match(page.view(), /팟 40002BB/); }
+      // One that stands is still asked about: it may fail, or be replaced.
+      assert.equal(page.live().length, after === 'done' ? 1 : 0);
+      if (after === 'done') { svc.failed = true; await page.poll(); assert.equal(page.line(), '풀이가 실패했습니다.'); assert.doesNotMatch(page.view(), NODE); }
+    });
+  }
+});
+
+test('a flop solve found at another iteration: the node that was read before is off the screen before the new one is asked for', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.svc.at(80, 'done');
+  const held = page.svc.hold('/api/lab/node');
+  await page.poll({ wait: false });
+  await held.reached;
+  await turnOver();
+  assert.doesNotMatch(page.view(), NODE);
+  assert.match(page.line(), /반복 80/);
+  held.go();
+  await page.settled();
+  assert.match(page.view(), /팟 80002BB/);
+});
+
+test('a flop solve that stands at the same iteration for another reason: that is said, and its node stays', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.svc.at(40, 'done', { stopped: 'deadline', target: 140 });
+  await page.poll();
+  assert.match(page.line(), /시간 한도 · 반복 40/);
+  assert.match(page.view(), /팟 40001BB/);
+  assert.equal(page.svc.nodes, 1);
 });
 
 test('a stopped flop solve that failed since: nothing of it is drawn again, whichever way its node comes back', async (t) => {

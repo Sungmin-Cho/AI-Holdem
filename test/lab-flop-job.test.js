@@ -187,6 +187,37 @@ test('a worker lost while a question is being answered fails that question and t
   assert.deepEqual(lab.log.map((entry) => (Array.isArray(entry) ? entry[1] : entry)), ['ok', 'failed', 'LAB_FAILED', 'LAB_FAILED', 'ok'], 'the failure is said before the answers it fails');
 });
 
+test('a worker lost with a question it was asked and has not answered: that question fails, as do those behind it', async () => {
+  let silent = false;
+  const { lab } = await solvedTo(3, { fakes: fakeWorkers({ tamper: ({ message }) => (silent ? null : message) }) });
+  assert.equal((await lab.ask('node', { path: [] })).ok, true);
+  lab.log.length = 0;
+  const heard = () => lab.fakes.created.map((worker) => worker.received.length);
+  const before = heard();
+  silent = true;
+  const asked = [lab.ask('node', { path: [0] }), lab.ask('node', { path: [] }), lab.ask('status')];
+  await turns();
+  const at = heard().findIndex((count, k) => count > before[k]);
+  assert.ok(at >= 0, 'the question is with a worker');
+  assert.deepEqual(lab.log, [], 'and not answered');
+  lab.fakes.created[at].exit(1);
+  const [second, third, status] = await Promise.all(asked);
+  assert.deepEqual([second.code, third.code, status.result.status.stopped], ['LAB_FAILED', 'LAB_FAILED', 'failed']);
+  assert.deepEqual(lab.log.map((entry) => (Array.isArray(entry) ? entry[1] : entry)), ['failed', 'LAB_FAILED', 'LAB_FAILED', 'ok']);
+});
+
+test('a solve told to go on and stopped before its first new iteration stands where it stood, and answers as it did', async () => {
+  const { lab } = await solvedTo(3);
+  const before = await lab.ask('node', { path: [0] });
+  const ended = lab.ends();
+  const [more, stop] = await Promise.all([lab.ask('more', { target: 9, deadlineMs: 1e9 }), lab.ask('stop')]);
+  assert.deepEqual([more.result.status.running, stop.result.status.running], [true, true]);
+  const { event, status } = await ended;
+  assert.deepEqual([event, status.stopped, status.iteration, status.revision, status.target, status.measuredAt], ['done', 'stopped', 3, 3, 9, 3]);
+  const after = await lab.ask('node', { path: [0], revision: 3 });
+  assert.equal(JSON.stringify(after.result.node), JSON.stringify(before.result.node));
+});
+
 test('a solve stopped before its next iteration, its worker lost meanwhile, failed: no "done", and nothing kept is answered', async () => {
   const { lab } = await solvedTo(3);
   assert.equal((await lab.ask('node', { path: [] })).ok, true);

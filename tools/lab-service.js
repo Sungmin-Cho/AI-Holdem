@@ -28,8 +28,11 @@ import { admitLab } from './lab-solver-job.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
-// How many flop spots and solves are remembered as such, by id, after they are gone.
-const FLOP_IDS = 1000;
+// The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
+// alone, however long ago the spot was made. (A turn or river's id is what it always was.)
+const FLOP_MARK = 'flop-';
+/** Whether an id given in a request (whatever it is) is a flop spot's or a flop solve's. */
+export const namesFlop = (value) => typeof value === 'string' && value.startsWith(FLOP_MARK);
 // The questions of one solve the lab takes an answer to: the most recent ones (a page asks one at a time).
 const QUESTIONS_PER_SOLVE = 64;
 // A grade as it leaves the service: without the unrounded share the trainer record keeps.
@@ -205,16 +208,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   let idle = null;
   let queued = 0;
   let closing = null;
-  // The flop spots and solves this lab has made, by id: what is said to a request that names one is said as `say` says
-  // it, though the spot or the solve be long gone.
-  const flops = new Set();
-  const rememberFlop = (flopId) => { flops.add(flopId); if (flops.size > FLOP_IDS) flops.delete(flops.values().next().value); };
   let lastWasFlop = false;      // whether the last solve that lived was a flop's
   const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
   const chartOf = (spotKey) => chart(spotKey);
   const trainerRoot = path.join(storeDir, '.training');
   const id = () => randomBytes(12).toString('hex');
+  const idOn = (street) => (street === 'flop' ? `${FLOP_MARK}${id()}` : id());
   const open = () => { if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed'); };
 
   // Failures of the store on the way out (a write that did not happen) under one name the page can word.
@@ -308,6 +308,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // whether it converged, how many hands there are and whether it fits in memory all come from the ranges, and so does
   // the difference between one refusal and another. So there is one way out for all of it. It is decided where it is
   // written: inside the drill lock, right after the gate was seen open, from the solve as it stands then.
+  // Four answers are not of this kind, for they are decided before any spot or solve is looked at, and are the same whatever
+  // a request names: LOCKED (the drill lock was not to be had, so whether a run is open is not known), STUDY_BUSY (the
+  // drill's state cannot be read), a refused authorization, and a body that cannot be read.
   // Refusals that were given inside the gate, or by it: they are not said a second time.
   const said = new WeakSet();
   async function gated(spotKeys, deliver, still) {
@@ -334,11 +337,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // `defaults` are the ranges a preset spot was made with: what the range editor starts from and goes back to, kept
   // through every edit of it. A spot of a played hand has none (it is not edited).
   function keep(entry) {
-    const spotId = id();
+    const spotId = idOn(entry.spec.street);
     spots.set(spotId, Object.freeze({ spec: frozenCopy(entry.spec), digest: entry.digest, context: frozenCopy(entry.context), hero: frozenCopy(entry.hero),
       spotKeys: Object.freeze([...entry.spotKeys]), defaults: entry.defaults ? frozenCopy(entry.defaults) : null }));
     while (spots.size > limits.spots) spots.delete(spots.keys().next().value);
-    if (entry.spec.street === 'flop') rememberFlop(spotId);
     return spotId;
   }
   function spotOf(spotId) {
@@ -597,14 +599,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
   // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
   function own(spotId, entry, state) {
-    const solveId = id();
-    const worker = createWorker();
     const flop = entry.spec.street === 'flop';
+    const solveId = idOn(entry.spec.street);
+    const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
       exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now() };
     owned.add(fresh);
     attach(fresh);
-    if (flop) rememberFlop(solveId);
     return fresh;
   }
   // More iterations than it has done: go on, whether it stopped at its target, was stopped or ran out of time.
@@ -669,7 +670,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
   async function content(solveId, type, body, shape, send) {
     open();
-    if (flops.has(solveId)) return flopContent(solveId, type, body, send);
+    if (namesFlop(solveId)) return flopContent(solveId, type, body, send);
     const entry = liveSolve(solveId);
     let result;
     try { result = await ask(entry, type, body); } catch (error) { throw translate(error); }
@@ -689,8 +690,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return await inTurn(async () => {
         open();
         const live = alive();
-        // (what was not asked for is as it was)
-        const same = live && live.spotId === spotId && ['threads', 'memoryShare'].every((name) => settings[name] === null || settings[name] === live.settings[name]);
+        // (Settings not named are the lab's own: a solve that was given others is not that solve.)
+        const same = live && live.spotId === spotId && live.settings.threads === settings.threads && live.settings.memoryShare === settings.memoryShare;
         if (same) {
           judge = () => { standing(live.solveId); };
           touch();
@@ -702,8 +703,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           }
           return (await say([], send, () => ({ solve: progress(standing(live.solveId)) }))).solve;
         }
-        const held = occupied(replace);
-        if (held) return refuse(send, held);
+        // (Which solve is in the way is looked at once more as it is said: one that is gone by then is not named.)
+        if (occupied(replace)) return say([], send, () => { throw occupied(replace) ?? coded('LAB_BUSY', 'the solve in the way has just gone'); });
         await vacate();
         return startFlop({ spotId, entry, settings, target }, send);
       });
@@ -830,7 +831,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     async editSpot(input, send) {
       open();
       const { spotId, ranges } = requestFields(input, ['spotId', 'ranges']);
-      const flop = flops.has(spotId);
+      const flop = namesFlop(spotId);
       let base;
       let spec;
       let kernelSpot;
@@ -869,13 +870,22 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       try {
         entry = spotFor(spotId);
         if (!editable(entry)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
-      } catch (error) { if (flops.has(spotId)) return refuse(send, error); throw error; }
+      } catch (error) { if (namesFlop(spotId)) return refuse(send, error); throw error; }
       let payload;
       await release(entry.spotKeys, handing(send, () => {
         payload = { spotId, ranges: handed(entry.spec.ranges), defaults: handed(entry.defaults) };
         send(payload);
       }));
       return payload;
+    },
+
+    /**
+     * Refuses a request that names a flop, with `error`, as everything about a flop is said: inside the gate. One that was
+     * refused there already, or by the gate itself, is not refused again.
+     */
+    async refuse(error, send) {
+      if (said.has(error)) throw error;
+      return refuse(send, error);
     },
 
     /**
@@ -944,12 +954,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      * solve continues it. A different spot takes its place only when the caller names the live solve in `replace`
      * (the solve it started itself): another tab's solve is not evicted behind its back (LAB_OCCUPIED).
      *
-     * A flop solve may be asked for with settings (`threads`, `memoryShare`), which stay with it: the same spot with others
-     * is another solve. It is said to be `starting` inside the gate that admitted it; how it went, its status says.
+     * A flop solve may be asked for with settings (`threads`, `memoryShare`), which stay with it: the same spot with others,
+     * or with none (the lab's own), is another solve. It is said to be `starting` inside the gate that admitted it; how it went, its status says.
      */
     async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null }, send) {
       open();
-      if (flops.has(spotId)) return solveFlop({ spotId, iterations, replace, threads: count, memoryShare }, send);
+      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, threads: count, memoryShare }, send);
       const entry = spotFor(spotId);
       settingsOf(entry.spec.street, { threads: count, memoryShare });
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
@@ -990,14 +1000,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       open();
       const known = () => { if (!solve || solve.solveId !== solveId) throw coded('LAB_NOT_FOUND', 'unknown solve'); return progress(solve); };
       if (solve?.solveId === solveId) touch();
-      if (flops.has(solveId)) return say([], send, () => ({ solve: known() })).then((payload) => payload.solve);
+      if (namesFlop(solveId)) return say([], send, () => ({ solve: known() })).then((payload) => payload.solve);
       return known();
     },
 
     /** Stops the solve after the iteration in hand: a flop's during a measurement run too, though that is not said then. */
     async stop(solveId, send) {
       open();
-      if (flops.has(solveId)) {
+      if (namesFlop(solveId)) {
         try {
           const entry = liveSolve(solveId);
           if (entry.state === 'starting') { await entry.started; liveSolve(solveId); }
@@ -1026,7 +1036,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async deal({ solveId, side = null, revision = null }, send) {
       open();
-      if (flops.has(solveId)) return flopContent(solveId, 'deal', {}, send);
+      if (namesFlop(solveId)) return flopContent(solveId, 'deal', {}, send);
       const entry = liveSolve(solveId);
       let result;
       try { result = await ask(entry, 'deal', { side, seed: dealSeed(), revision }); } catch (error) { throw translate(error); }

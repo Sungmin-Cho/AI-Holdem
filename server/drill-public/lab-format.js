@@ -238,6 +238,7 @@ export function spotLines(spec, context) {
 
 // ---- the flop -------------------------------------------------------------------------------------------------
 export const LAB_FLOP_LOCKED_KO = '측정 실행 중에는 플랍 풀이를 보이지 않습니다. 그 실행이 끝나면 다시 보입니다.';
+export const LAB_FLOP_ELSEWHERE_KO = '플랍 풀이의 상태는 "스팟 풀이" 탭에서 봅니다.';
 export const LAB_FLOP_UNSEEN_KO = '풀이의 상태를 다시 확인하고 있습니다.';
 export const LAB_FLOP_UNSOLVED_KO = '"풀기"를 누르면 이 스팟을 풉니다.';
 export const LAB_FLOP_STREET_NOTE_KO = '플랍은 "스팟 풀이" 탭에서만 씁니다. 트레이너에는 턴이나 리버를 골라 주세요.';

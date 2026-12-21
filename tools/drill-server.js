@@ -9,7 +9,7 @@ import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
-import { createLabService } from './lab-service.js';
+import { createLabService, namesFlop } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY = 64 * 1024;
@@ -178,6 +178,8 @@ const START_FIELDS = {
 const CARD = (value) => typeof value === 'string' && /^[2-9TJQKA][shdc]$/.test(value);
 const cards = (min, max) => (value) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(CARD);
 const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
+// An id of a postflop spot or solve: a turn or river's as above, or a flop's, which says so.
+const labId = (value) => labToken(value) || (typeof value === 'string' && /^flop-[0-9a-f]{24}$/.test(value));
 const side = (value) => value === 0 || value === 1;
 // The largest a lab request's path and revision can be. What the lab can have waiting on its solver's channel is counted
 // from these (test/lab-solver-process.test.js, the write queue's bound): changing one changes that count.
@@ -203,7 +205,7 @@ const LAB_SETTINGS = { threads: (value) => Number.isInteger(value) && value >= 1
 const LAB_FIELDS = {
   icm: [{ stacks: labStacks, payouts: labPayouts }, ['stacks', 'payouts']],
   'pushfold-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, ante: (value) => typeof value === 'boolean',
-    payouts: labPayouts, replace: labToken }, ['seats', 'stacksBb', 'ante', 'payouts']],
+    payouts: labPayouts, replace: labId }, ['seats', 'stacksBb', 'ante', 'payouts']],
   'pushfold-node': [{ id: labToken, key: string(32) }, ['id', 'key']],
   'pushfold-stop': [{ id: labToken }, ['id']],
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
@@ -211,14 +213,14 @@ const LAB_FIELDS = {
   ['seated', 'potType', 'opener', 'defender', 'street']],
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
     ['gameId', 'handNo', 'decisionId']],
-  'spot-edit': [{ spotId: labToken, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
-  'spot-ranges': [{ spotId: labToken }, ['spotId']],
-  solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken, ...LAB_SETTINGS }, ['spotId']],
-  estimate: [{ spotId: labToken, ...LAB_SETTINGS }, ['spotId']],
-  stop: [{ solveId: labToken }, ['solveId']],
-  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
-  deal: [{ solveId: labToken, side, revision }, ['solveId']],
-  grade: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
+  'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
+  'spot-ranges': [{ spotId: labId }, ['spotId']],
+  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, ...LAB_SETTINGS }, ['spotId']],
+  estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
+  stop: [{ solveId: labId }, ['solveId']],
+  node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
+  deal: [{ solveId: labId, side, revision }, ['solveId']],
+  grade: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
     // An answer is graded against the strategy its question came from: the revision is not optional here.
     ['solveId', 'path', 'side', 'hand', 'action', 'revision']],
   // A trainer answer names the question the lab issued and the action, nothing else: what the question was is the lab's.
@@ -293,53 +295,62 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
         const route = url.pathname.slice('/api/lab/'.length);
-        const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
-        if (req.method === 'GET') {
-          if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
-          if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
-          if (route === 'solve') {
-            const id = one('id');
-            if (!labToken(id)) fail('USAGE');
-            // (of a flop solve it is written inside the lab's gate, as below: nothing is left to write here then)
-            const send = labSend(res);
-            send({ solve: await labOf().status(id, send) }); return;
-          }
-          if (route === 'pushfold-solve') {
-            const id = one('id');
-            if (!labToken(id)) fail('USAGE');
-            await labOf().pushfoldStatus(id, labSend(res)); return;
-          }
-          if (route === 'hand') {
-            const handNo = one('hand');
-            if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
-            sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
-          }
-          fail('NOT_FOUND');
-        }
-        if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
-        const body = await readJsonBody(req, res); if (body === null) return;
-        // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
-        // gate); between the two only this request's own body is read.
-        typedBody(body, ...LAB_FIELDS[route]);
-        // A hand is always some side's hand.
-        if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
-        // Three cards are a flop's board, and a flop has no line before it.
-        if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
-        const service = labOf();
         const send = labSend(res);
-        // (what is said of a flop solve was written inside the gate already: these two then write nothing more)
-        if (route === 'solve') send({ solve: await service.solve(body, send) });
-        else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
-        else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
-        else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
-        else if (route === 'stop') send({ solve: await service.stop(body.solveId, send) });
-        else if (route === 'spot') await service.spot(body, send);
-        else if (route === 'hand-spot') await service.handSpot(body, send);
-        else if (route === 'spot-edit') await service.editSpot(body, send);
-        else if (route === 'spot-ranges') await service.spotRanges(body, send);
-        else if (route === 'answer') await service.answer(body, send);
-        else if (route === 'trainer-history') await service.trainerHistory(body, send);
-        else await service[route](body, send);
+        // Whether the request names a flop (an id says so itself; a spot to be made, its street): whatever it is refused
+        // for from here on is then said inside the lab's gate, its own form included.
+        let flop = false;
+        try {
+          if (req.method === 'GET') {
+            flop = [...url.searchParams.values()].some(namesFlop);
+            const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
+            if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
+            if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
+            if (route === 'solve') {
+              const id = one('id');
+              if (!labId(id)) fail('USAGE');
+              // (of a flop solve it is written inside the lab's gate, as below: nothing is left to write here then)
+              send({ solve: await labOf().status(id, send) }); return;
+            }
+            if (route === 'pushfold-solve') {
+              const id = one('id');
+              if (!labToken(id)) fail('USAGE');
+              await labOf().pushfoldStatus(id, send); return;
+            }
+            if (route === 'hand') {
+              const handNo = one('hand');
+              if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
+              sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
+            }
+            fail('NOT_FOUND');
+          }
+          if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
+          const body = await readJsonBody(req, res); if (body === null) return;
+          flop = body.street === 'flop' || Object.values(body).some(namesFlop);
+          // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
+          // gate); between the two only this request's own body is read.
+          typedBody(body, ...LAB_FIELDS[route]);
+          // A hand is always some side's hand.
+          if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
+          // Three cards are a flop's board, and a flop has no line before it.
+          if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
+          const service = labOf();
+          // (what is said of a flop solve was written inside the gate already: these two then write nothing more)
+          if (route === 'solve') send({ solve: await service.solve(body, send) });
+          else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
+          else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
+          else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
+          else if (route === 'stop') send({ solve: await service.stop(body.solveId, send) });
+          else if (route === 'spot') await service.spot(body, send);
+          else if (route === 'hand-spot') await service.handSpot(body, send);
+          else if (route === 'spot-edit') await service.editSpot(body, send);
+          else if (route === 'spot-ranges') await service.spotRanges(body, send);
+          else if (route === 'answer') await service.answer(body, send);
+          else if (route === 'trainer-history') await service.trainerHistory(body, send);
+          else await service[route](body, send);
+        } catch (error) {
+          if (!flop || res.headersSent) throw error;
+          await labOf().refuse(error, send);
+        }
         return;
       }
       if (url.pathname === '/api/replays' || url.pathname.startsWith('/api/replays/')) {

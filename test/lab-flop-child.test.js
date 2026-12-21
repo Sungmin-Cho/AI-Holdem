@@ -40,12 +40,17 @@ async function goneWithin(pid, ms = BOUND_MS) {
   while (alive(pid)) { if (performance.now() - start > ms) return null; await sleep(10); }
   return performance.now() - start;
 }
-async function solvedOn(service, spotId, options) {
-  let status = await service.solve({ spotId, ...options });
-  while (status.state === 'starting' || status.state === 'running') { await sleep(20); status = await service.status(status.solveId); }
-  assert.equal(status.state, 'done');
+const SOLVE_MS = 60_000; // a few iterations of the smallest tree, on a slow CI machine
+/** The solve once it is done; not one that failed, nor one that takes for ever. `look` reads its status anew. */
+async function doneWithin(status, look) {
+  for (const start = performance.now(); status.state === 'starting' || status.state === 'running'; status = await look(status.solveId)) {
+    assert.ok(performance.now() - start < SOLVE_MS, `still ${status.state} at iteration ${status.iteration ?? 0}`);
+    await sleep(20);
+  }
+  assert.equal(status.state, 'done', JSON.stringify(status));
   return status;
 }
+const solvedOn = async (service, spotId, options) => doneWithin(await service.solve({ spotId, ...options }), (id) => service.status(id));
 /**
  * The product's child, with an end of its own, whose solver threads never get the questions asked of them: a question is
  * then still being worked out for as long as the child lives. (One below the first card dealt: they hold that part of the
@@ -89,7 +94,8 @@ test('a flop solved in the real child and walked from the flop to the river: eve
     const turn = await at([0, 0]);
     assert.equal(turn.kind, 'chance');
     assert.deepEqual([(await at([0, 0, '7h'], 'AA')).street, (await at([0, 0, '7h', 0, 0])).kind, (await at([0, 0, '7h', 0, 0, '2s'], '99')).street], ['turn', 'chance', 'river']);
-    const bet = root.actions.findIndex((action) => action.type === 'bet' || action.type === 'allin');
+    const bet = root.actions.findIndex((action) => action.kind === 'bet' || action.kind === 'allin');
+    assert.equal(bet > 0, true, JSON.stringify(root.actions));
     await at([bet]);
     // Going on, and then the same question again.
     const more = await solvedOn(service, spotId, { iterations: 6 });
@@ -116,8 +122,7 @@ test('the study server closed while a flop question is worked out: it closes, th
     return { status: response.status, ...await response.json() };
   };
   const { spotId } = await call('POST', 'spot', FLOP);
-  let { solve } = await call('POST', 'solve', { spotId, iterations: 2 });
-  while (solve.state !== 'done') { await sleep(20); ({ solve } = await call('GET', `solve?id=${solve.solveId}`)); }
+  const solve = await doneWithin((await call('POST', 'solve', { spotId, iterations: 2 })).solve, async (id) => (await call('GET', `solve?id=${id}`)).solve);
   const question = call('POST', 'node', { solveId: solve.solveId, path: [0, 0, '7h'], revision: solve.revision }).then(({ status, code }) => ({ status, code }), () => ({ cut: true }));
   const pid = await solvers[0].childPid;
   for (const start = performance.now(); !fs.existsSync(asked); await sleep(5)) assert.ok(performance.now() - start < BOUND_MS, 'the question reached the child');
@@ -143,7 +148,8 @@ test('a service killed while a flop question is worked out leaves no child behin
       createWorker: () => (solver = startLabSolver({ file: new URL(${JSON.stringify(unanswering(asked).href)}) })) });
     const { spotId } = await service.spot(${JSON.stringify(FLOP)}, () => {});
     let status = await service.solve({ spotId, iterations: 2 });
-    while (status.state !== 'done') { await new Promise((resolve) => setTimeout(resolve, 20)); status = await service.status(status.solveId); }
+    while (status.state === 'starting' || status.state === 'running') { await new Promise((resolve) => setTimeout(resolve, 20)); status = await service.status(status.solveId); }
+    if (status.state !== 'done') process.exit(4);
     service.node({ solveId: status.solveId, path: [0, 0, '7h'] }, () => {}).catch(() => {});
     process.send({ pid: await solver.childPid });
   `))], childSpawnOptions({ stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }));
