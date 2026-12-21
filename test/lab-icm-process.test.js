@@ -188,6 +188,7 @@ test('review i5: a child whose end was never confirmed does not keep the process
   const exit = await Promise.race([new Promise((resolve) => { holder.once('exit', (code, signal) => resolve({ code, signal })); }), sleep(15_000).then(() => null)]);
   if (exit === null) holder.kill('SIGKILL');
   assert.notEqual(exit, null, `the process ended by itself (it said: ${out.trim()})`);
+  assert.deepEqual(exit, { code: 0, signal: null }, 'by itself: not killed after it had spoken');
   assert.match(out, /RUN LAB_TIMEOUT/);
   const pid = Number(/PID (\d+)/.exec(out)?.[1]);
   assert.ok(pid > 0);

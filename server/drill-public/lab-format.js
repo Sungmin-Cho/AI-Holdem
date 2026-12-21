@@ -604,12 +604,22 @@ const decimalsFor = (value, se) => {
   return Math.min(MAX_DECIMALS, Math.max(ofValue, ofError));
 };
 const fixed = (value, decimals) => String(Number(value.toFixed(Math.min(MAX_DECIMALS, decimals))));
-const est = (value, se, least = 0) => (Number.isFinite(value) ? fixed(value, Math.max(decimalsFor(value, se), least)) : '—');
+// (a value that is not zero is not written as zero: where the decimals would erase it it is scientific)
+const est = (value, se, least = 0) => {
+  if (!Number.isFinite(value)) return '—';
+  const text = fixed(value, Math.max(decimalsFor(value, se), least));
+  return Number(text) === 0 && value !== 0 ? value.toExponential(3) : text;
+};
 /** The decimals two point estimates that are compared share, raised until the order they show is the order they have (equal stay equal). */
 function commonDecimals(a, b, resolved = true) {
   let decimals = Math.max(decimalsFor(a.value, a.se), decimalsFor(b.value, b.se));
-  // (a difference that is not resolved is not made visible by more digits: the numerical noise would be shown as a direction)
-  if (!resolved) return decimals;
+  // (a difference that is not resolved is not made visible: the two are written with the most decimals at which they read the same, so that
+  // neither more digits nor a rounding boundary between them shows the numerical noise as a direction)
+  if (!resolved) {
+    let same = decimals;
+    while (same > 0 && fixed(a.value, same) !== fixed(b.value, same)) same -= 1;
+    return { exactly: same };
+  }
   const want = Math.sign(a.value - b.value);
   while (decimals < MAX_DECIMALS && Math.sign(Number(a.value.toFixed(decimals)) - Number(b.value.toFixed(decimals))) !== want) decimals += 1;
   return decimals;
@@ -705,12 +715,14 @@ export function fieldIcmView(answer) {
       const right = answer.spread.seats[i];
       const both = exactMethod(answer.equal.method) && exactMethod(answer.spread.method);
       // (an endpoint of an exact answer is its exact value; a sampled one has the decimals of its error)
-      // (the exact model's endpoint is its exact value, and more digits are given until distinct endpoints read as distinct)
+      // (the exact model's endpoint is its exact value)
       const exactEnd = exactMethod(answer.equal.method) ? answer.equal.seats[i].equity.excess : null;
-      let least = 0;
-      if (row.gapSe > 0 && row.low !== row.high) while (least < MAX_DECIMALS && est(row.low, row.gapSe, least) === est(row.high, row.gapSe, least)) least += 1;
-      const edge = (x) => (x === exactEnd || !(row.gapSe > 0) ? full(x) : est(x, row.gapSe, least));
-      const base = { seat: row.seat + 1, floor: row.floor > 0 ? `보장 ${full(row.floor)}` : null, span: `초과분 ${edge(row.low)} … ${edge(row.high)}` };
+      const edge = (x, roundTrip = false) => (x === exactEnd || roundTrip || !(row.gapSe > 0) ? full(x) : est(x, row.gapSe));
+      // (the rendered ends are what is compared: where they would read as one or in the wrong order, they are written round-trip)
+      let lowText = edge(row.low);
+      let highText = edge(row.high);
+      if (row.low < row.high && !(Number(lowText) < Number(highText))) { lowText = edge(row.low, true); highText = edge(row.high, true); }
+      const base = { seat: row.seat + 1, floor: row.floor > 0 ? `보장 ${full(row.floor)}` : null, span: `초과분 ${lowText} … ${highText}` };
       if (both) return { ...base, diff: `정확한 차이 ${full(row.diff)}`, note: null };
       // a thin endpoint gives no number of sensitivity either (the span would be read as one)
       if (right.thin) return { ...base, span: '—', diff: null, note: '희귀 상금의 관측이 충분하지 않아 모형 간 차이를 정할 수 없습니다.' };
@@ -725,15 +737,17 @@ export function fieldIcmView(answer) {
 // The resolution rule, the same for every number of the game simulation: a value with a resolution is judged against it.
 function noiseText(value, se, resolution, samples, least = null) {
   // (`least`: the decimals the value shares with the one it is compared to; none for a value that stands alone, which is written as it is)
-  const plain = (x) => (least === null ? full(x) : fixed(x, least));
+  const exactly = least !== null && typeof least === 'object' ? least.exactly : null;
+  const plain = (x) => (least === null ? full(x) : exactly !== null ? fixed(x, exactly) : fixed(x, least));
+  const sampled = (x) => (exactly !== null ? fixed(x, exactly) : est(x, se, least ?? 0));
   if (!Number.isFinite(value)) return '—';
   if (resolution !== undefined) {
     if (Math.abs(value) <= resolution) return { text: `${sig(value)}`, gray: true, note: `해상도(${sig(resolution)}) 아래(차이로 쓰지 않습니다)` };
     if (se === 0 && samples > 0) return { text: plain(value), gray: false, note: `관측된 분산 0(표본 ${samples}): 값이 같을 뿐 정확하다는 뜻이 아닙니다 · 해상도 ${sig(resolution)}` };
     if (se > 0 && se <= resolution) return { text: plain(value), gray: false, note: `표준오차는 double 해상도(${sig(resolution)}) 아래입니다` };
-    return { text: `${est(value, se, least ?? 0)} ± ${sig(se)}`, gray: false, note: `해상도 ${sig(resolution)}` };
+    return { text: `${sampled(value)} ± ${sig(se)}`, gray: false, note: `해상도 ${sig(resolution)}` };
   }
-  return { text: `${est(value, se, least ?? 0)} ± ${sig(se)}`, gray: false, note: null };
+  return { text: `${sampled(value)} ± ${sig(se)}`, gray: false, note: null };
 }
 const asCell = (x) => (typeof x === 'string' ? { text: x, gray: false, note: null } : x);
 const total = (list) => (Array.isArray(list) ? list.reduce((a, b) => a + b, 0) : 0);

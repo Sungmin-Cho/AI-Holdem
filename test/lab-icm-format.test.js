@@ -362,3 +362,26 @@ test('review i5: an unresolved difference is not made visible by more digits, a 
   assert.match(second[0], /범위 밖.*: 0\/100/);
   assert.match(second[1], /정책 집합.*: 99\/100/);
 });
+
+test('review i6: an unresolved gain shows one point estimate for fold and shove whatever the rounding boundary; mixed-range endpoints stay ordered, distinct and nonzero where they are', () => {
+  const base = { ...FGS, stacks: [50000, 50000], prizes: [25], blinds: [{ sb: 2511, bb: 4900, ante: 0 }], button: 0, hero: 0, hand: 'T2o', history: '', depth: 1, samples: 100, seed: 1 };
+  const d = fgsDecision(base);
+  const rows = fgsView({ kind: 'fgsDecision', ...d }).horizons;
+  [d.afterOneHand, d.afterDepth].forEach((h, i) => {
+    assert.equal(h.gain.resolved, false);
+    assert.equal(rows[i].fold.text.split(' ± ')[0], rows[i].shove.text.split(' ± ')[0], `${rows[i].fold.text} / ${rows[i].shove.text}`);
+  });
+  const ends = (models) => fieldIcmView({ kind: 'models', ...models }).range[0].span.replace('초과분 ', '').split(' … ').map(Number);
+  const check = (request) => {
+    const models = estimateFieldModels(request);
+    const [a, b] = ends(models);
+    const row = models.modelRange[0];
+    assert.ok(row.low < row.high, 'the fixture has two endpoints');
+    assert.ok(a < b, `${a} < ${b}`);
+    return fieldIcmView({ kind: 'models', ...models }).range[0];
+  };
+  const tiny = check({ players: 10, totalChips: 66, table: { stacks: [11], hero: 0 }, prizes: [2, ...Array(9).fill(1)], samples: 1038, seed: 1 });
+  assert.doesNotMatch(tiny.diff, /\) 0 ± /, `a difference that is not zero is not written as 0: ${tiny.diff}`);
+  check({ players: 10, totalChips: 1000000000000000, table: { stacks: [268731268731269], hero: 0 }, prizes: [2, ...Array(9).fill(1)], samples: 1001, seed: 0 });
+  check({ players: 10, totalChips: 1000001, table: { stacks: [500001], hero: 0 }, prizes: [1000002, ...Array(9).fill(1)], samples: 1000, seed: 20 });
+});
