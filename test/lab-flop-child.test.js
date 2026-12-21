@@ -134,7 +134,8 @@ test('the study server closed while a flop question is worked out: it closes, th
   assert.ok(performance.now() - start < BOUND_MS);
   assert.notEqual(await goneWithin(pid), null, 'the child is gone');
   const answer = await question;
-  assert.ok(answer.cut || answer.status >= 400, JSON.stringify(answer));
+  // (Whether a run is open is not known any more: nothing else is said of a flop, unless the connection went first.)
+  if (!answer.cut) assert.deepEqual(answer, { status: 409, code: 'STUDY_BUSY' });
 });
 
 test('a service killed while a flop question is worked out leaves no child behind', async (t) => {

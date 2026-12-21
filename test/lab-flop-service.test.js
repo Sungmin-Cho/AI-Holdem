@@ -519,6 +519,11 @@ test('another solve in a flop\'s place, asked for by the flop\'s name: said in t
     there = now.solve.solveId;
     if (what === 'is replaced') ({ solveId: there } = await service.solve({ spotId: other, iterations: 2, replace: there }));
     assert.equal(said.length, 0);
+    // (The river solve goes on while its answer waits: what is said then is how far it is by then.)
+    let far = null;
+    if (kind === 'river' && what === 'stays') {
+      far = await until(async () => { const { solve } = await errorOf(service.solve({ spotId: other, iterations: 2 })); return solve.iteration > (now.solve.iteration ?? 0) + 2 ? solve.iteration : null; });
+    }
     letGo();
     const { code, value } = await asked;
     const name = `${kind}, ${what}`;
@@ -526,6 +531,7 @@ test('another solve in a flop\'s place, asked for by the flop\'s name: said in t
       assert.deepEqual([code, said.length, said[0].locked], [null, 1, true], name);
       assert.deepEqual(said[0].payload, kind === 'river' ? { solve: value } : value, name);
       assert.equal(kind === 'river' ? value.solveId : value.pushfold.id, there, name);
+      if (far !== null) assert.ok(said[0].payload.solve.iteration >= far, `${said[0].payload.solve.iteration} < ${far}`);
     } else assert.deepEqual([code, said.map((one) => [one.code, one.locked, one.payload])], ['LAB_NOT_FOUND', [['LAB_NOT_FOUND', true, undefined]]], name);
   }
 });
