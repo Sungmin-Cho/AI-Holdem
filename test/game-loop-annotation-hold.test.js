@@ -92,6 +92,7 @@ test('#478 a queued field that carries no published mark is still to send', () =
   const ask = (explanation) => annotationRowsOwed(authority({ items: [item('e1')], queue: 'all', annotations: { e1: { explanation } } }));
   assert.deepEqual(ask(field), ['e1']);
   assert.deepEqual(ask({ ...field, published: undefined }), ['e1']);
+  assert.deepEqual(ask(null), ['e1'], 'nor was an entry that is no record at all');
   assert.deepEqual(ask({ ...field, published: true }), []);
 });
 
@@ -157,9 +158,9 @@ test('#478 a saved state that cannot be read is an error, not an empty list', (t
 
 // An item the authority owes, and the row the relay keeps for it: the summary the machine flush sends, as the
 // relay's own projection stores it. Their digests are the one the annotation will carry.
-const owedItem = (n, over = {}) => {
+const owedItem = (n, over = {}, decision = 'preflop') => {
   const summary = projectTrainingSummary({
-    evaluationId: evaluationIdOf({ gameEpoch: EPOCH, decisionId: `d-1-preflop-${n}`, providerId: 'local-preflop-baseline', providerVersion: '1.0.0' }),
+    evaluationId: evaluationIdOf({ gameEpoch: EPOCH, decisionId: `d-1-${decision}-${n}`, providerId: 'local-preflop-baseline', providerVersion: '1.0.0' }),
     handNo: n,
     status: 'supported',
   });
@@ -183,6 +184,16 @@ test('#478 no saved row of the id is no proof', () => {
   assert.equal(relaySavedRowProves([], A), false);
   assert.equal(relaySavedRowProves([savedRow(B)], A), false);
   assert.equal(relaySavedRowProves([null, 7, {}, { evaluationId: 5 }], A), false, 'rows that are not rows of an item are not read');
+});
+
+test('#478 the proof reads a row by its id: the other decision of the same hand is not the item\'s row, and does not spoil it', () => {
+  // A hand can have more than one evaluated decision: their rows share the hand number and differ in the id.
+  const flop = owedItem(A.handNo, {}, 'flop');
+  assert.notEqual(flop.evaluationId, A.evaluationId);
+  assert.equal(flop.handNo, A.handNo);
+  assert.equal(relaySavedRowProves([savedRow(A), savedRow(flop)], A), true, 'the other decision\'s row does not make the id ambiguous');
+  assert.equal(relaySavedRowProves([savedRow(A), savedRow(flop)], flop), true);
+  assert.equal(relaySavedRowProves([savedRow(flop)], A), false, 'a row of the same hand is not the item\'s row');
 });
 
 test('#478 a row listed twice is no proof: a reloading relay drops both', () => {
@@ -455,6 +466,17 @@ test('#478 a settlement that fails does not end the finalization: the flush is a
   const done = finalFlush([HELD(), HELD()], { settle: async () => { throw Object.assign(new Error('mark failed'), { code: 'TRAINING_MARK_FAILED' }); } });
   assert.deepEqual(await done.run(), HELD());
   assert.deepEqual(done.calls, ['flush', 'settle', 'flush']);
+});
+
+test('#478 a final flush built without a stop test is never stopped: it settles and asks again', async () => {
+  const calls = [];
+  const run = annotationFlushAtFinalization({
+    flush: async () => { calls.push('flush'); return calls.length === 1 ? HELD() : null; },
+    settle: async () => { calls.push('settle'); },
+    notice: (text) => calls.push(text),
+  });
+  assert.equal(await run(), null);
+  assert.deepEqual(calls, ['flush', 'settle', 'flush']);
 });
 
 // The finalization's deadline: the settlement is a publish and a publish is bounded by it, so a flush that finds
