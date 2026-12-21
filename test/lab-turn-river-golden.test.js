@@ -19,8 +19,8 @@
 // (the parts' and the split order's, wherever they are called from: the child's main thread and each of its solver
 // threads, which get no module hook of the main thread's and so are given one of their own) made to throw by a module
 // hook: one called and thrown away still shows. Each test counts the solver threads the child starts: the service is
-// given two. The `presets` step is the one PR-B changes on purpose (new fields, the flop in
-// `streets`): PRESETS_ADDED names what it may add, and the step compares what is left once that is taken out.
+// given two. The `presets` step is the one that gains fields on purpose (the push/fold tabs' of #413; PR-B's new fields,
+// the flop in `streets`): PRESETS_ADDED names what it may add, and the step compares what is left once that is taken out.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -41,7 +41,8 @@ const FIXTURE = new URL('./fixtures/lab-turn-river-golden.json', import.meta.url
 const RECORD = process.env.LAB_GOLDEN_RECORD === '1';
 const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 // What the presets answer may gain (by name) and lose of a list: nothing else of it may change.
-const PRESETS_ADDED = Object.freeze({ fields: [], limits: [], streets: [] });
+// `pushFold` (#413, after 1a14f51) says which all-in tables this machine's cache folder holds: no digest could pin it.
+const PRESETS_ADDED = Object.freeze({ fields: ['pushFold'], limits: [], streets: [] });
 // The kernel's query operations (training/solver/kernel-split.js): never read on a turn or river spot.
 const QUERIES = new Set(['strategies', 'valuesBelow']);
 
@@ -235,7 +236,7 @@ async function runProgram(service, store) {
     }
   };
 
-  // The presets, less what PR-B adds on purpose.
+  // The presets, less what was added on purpose.
   const presets = service.presets();
   const kept = Object.fromEntries(Object.entries(presets).filter(([key]) => !PRESETS_ADDED.fields.includes(key)));
   kept.limits = Object.fromEntries(Object.entries(presets.limits).filter(([key]) => !PRESETS_ADDED.limits.includes(key)));
