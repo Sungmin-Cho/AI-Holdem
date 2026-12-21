@@ -701,6 +701,15 @@ export function injectWaitLockReader(read) {
   return () => { waitLockReader = previous; };
 }
 const readLockInWait = (ctx) => (waitLockReader ? waitLockReader(ctx, readLock) : readLock(ctx));
+// #418 test seam: the lock reads of `ensureOwned`'s loop (the ensure that started a child) go through `read(ctx, readLock)`, so a
+// test can make the read after a child's refusal return a lock that is not yet proven or was replaced. Production never sets it.
+let spawnedLockReader = null;
+export function injectSpawnedLockReader(read) {
+  const previous = spawnedLockReader;
+  spawnedLockReader = read;
+  return () => { spawnedLockReader = previous; };
+}
+const readLockInSpawned = (ctx) => (spawnedLockReader ? spawnedLockReader(ctx, readLock) : readLock(ctx));
 // #437: the lock `owner` was proved alive on, read again whose start time cannot be looked up just now
 // (`unknown`, which Windows gives for a moment): the same lock, the same pid and the same recorded start time,
 // only the status unproven. That is a read to make again, never a verdict: nothing is adopted, signalled,
@@ -996,12 +1005,15 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
   while (platformNow() < deadline) {
     // The child this ensure started may be reclaiming a dead owner's lock right now (#306), or
     // clearing a dead reclaimer's name (#347 C) — until it has ended, that refusal is not final.
-    try { owner = await readSettled(() => { assertContext(ctx); return readLock(ctx); }, deadline); }
+    // #418: whether the child's refusal was known before this read began, and whether the read itself was plain.
+    const refusedBefore = spawnedChildExited && spawnedChildStatus === LOCK_PERMISSION_EXIT;
+    let plainRead = true;
+    try { owner = await readSettled(() => { assertContext(ctx); return readLockInSpawned(ctx); }, deadline); }
     catch (error) {
       // #437: the lock replaced between the two reads of one read is the child's reclaim or install in progress
       // (it has not ended while the deadline lasts, whatever the child does next): read again, use neither read.
-      if (error?.lockReplaced === true && spawnedChild) owner = null;
-      else if (error?.reclaimOrphaned === true && spawnedChild && !spawnedChildExited) owner = null;
+      if (error?.lockReplaced === true && spawnedChild) { owner = null; plainRead = false; }
+      else if (error?.reclaimOrphaned === true && spawnedChild && !spawnedChildExited) owner = null; // the child has not ended: no refusal is known yet
       else throw error;
     }
     if (owner?.status === 'alive') {
@@ -1009,9 +1021,10 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
       extendPlatformDeadline(deadline);
       return waitForLiveService(ctx, owner, deadline, { staleDescriptor, staleEvidence });
     }
-    // #418: the child this ensure started ended because the training directory refuses a new subdirectory, and no owner
-    // holds the lock: nothing will start, whatever the descriptor says. Said with its own code, at once.
-    if (spawnedChildExited && spawnedChildStatus === LOCK_PERMISSION_EXIT) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
+    // #418: the child this ensure started ended because the training directory refuses a new subdirectory, and a plain read
+    // made after it ended found no lock at all: nothing will start, whatever the descriptor says. Said with its own code, at
+    // once. A lock that is replaced, not yet proven or alive is another client's service coming up: read again as before.
+    if (refusedBefore && plainRead && owner === null) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
   }
   fail();
