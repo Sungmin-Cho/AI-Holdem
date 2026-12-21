@@ -87,6 +87,21 @@ test('#437: a lock read `unknown` while the same lock, pid and recorded start ti
     assert.ok(fetched.slice(1).every(([seen]) => seen >= 3), `no request while the lock read unknown: ${JSON.stringify(fetched)}`);
   });
 
+  await t.test('a lost verification followed by another live owner is refused at once: no third read, no second verification', async () => {
+    // Call 2 is the read after the lost request. Another pid reading alive is a verdict, not an unproven owner.
+    const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, pid: real.pid + 1 } : real));
+    fetched.length = 0;
+    globalThis.fetch = (url, ...rest) => {
+      fetched.push(String(url));
+      return fetched.length === 1 ? Promise.reject(new TypeError('fetch failed')) : realFetch(url, ...rest);
+    };
+    let error;
+    try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); globalThis.fetch = realFetch; }
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.equal(calls.length, 2, 'nothing read after the other owner');
+    assert.equal(fetched.length, 1, 'no second verification');
+  });
+
   await t.test('a wrong health answer with a valid descriptor stays closed when the lock then reads unknown', async () => {
     const { calls, restore } = await withReader(api, (call, real) => (call === 2 ? { ...real, status: 'unknown' } : real));
     fetched.length = 0;
