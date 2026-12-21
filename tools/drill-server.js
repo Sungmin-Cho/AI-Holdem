@@ -327,8 +327,13 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         send.flop = named;
         const tell = (payload) => { if (!send.flop) send(payload); };
         const nowhereElse = (fields) => { if (saysFlop(fields)) fail('USAGE'); };
+        // Before anything is done for it, a form refused included, a request that names a flop passes the gate, whatever its
+        // route: while a measurement run is open it is told so and does nothing. A stop alone is done all the same (what it is
+        // told passes the gate like the rest).
+        const enter = async () => { if (send.flop && route !== 'stop') await labOf().enter(send); };
         try {
           if (req.method === 'GET') {
+            await enter();
             nowhereElse(route === 'solve' ? query.filter(([key]) => key !== 'id') : query);
             const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
             if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
@@ -355,8 +360,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           send.flop = false;
           const read = await readJson(req, res); if (read === undefined) return;
           const fields = read !== null && typeof read === 'object' ? Object.entries(read) : [['', read]];
-          // A trainer answer names a question only: which solve it is an answer to, the lab says.
-          send.flop = named || saysFlop(fields) || (route === 'answer' && labOf().answersFlop?.() === true);
+          // A trainer answer names a question only: which solve it is an answer to, the lab says (one that is closing too).
+          send.flop = named || saysFlop(fields) || (route === 'answer' && lab?.answersFlop?.() === true);
+          await enter();
           const body = objectBody(read);
           nowhereElse(query);
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));

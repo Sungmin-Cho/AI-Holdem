@@ -138,7 +138,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // and the settings the solve this page holds was started with.
   let flopGen = 0;
   let flopWanted = null;
-  let flopStood = null; // { solveId, elapsedMs }: how long it had taken when it last stood still
   let flopSettings = null;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
   // would never be cleared).
@@ -340,7 +339,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   //   on the screen all along (`current`). Of an answer that is not, no number is used: only which solve it is and whether it
   //   runs, and what a refusal says of the page as a whole. What is drawn next was asked for since.
   // - it is asked about for as long as it is there, standing still or not (`follow`): one that failed answers nothing any
-  //   more, and what was read of it goes.
+  //   more, and what was read of it goes. Off the screen it is not asked about at all (`watched`).
   // (Another view or another node of a flop that is on the screen is no such step: the node goes, and is read again.)
   // Of a turn or river solve nothing of this is so: it goes by the rules it had.
   // (A flop that was refused is on the screen by what the refusal said, whatever spot there is, or none.)
@@ -393,13 +392,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return { answer, current: gen === flopGen && flopShown() };
     };
   }
+  // Whether the solve on the page may be asked about on a timer. A flop's only from its place on the screen, neither from
+  // another tab nor under a cover: every look takes the drill lock, which a measurement run writes its answers under. (While
+  // the page is locked it is asked about there: the answer says that the run is over.) As it comes back it is asked about.
+  const watched = () => !isFlop() || (state.mode === 'spot' && !state.veiled);
   // Looked after when an operation is over: a flop solve that is there has its next look coming, whatever became of the
-  // last one. (One that is due waits for its turn: no other is put in its place meanwhile. One that stands is not asked
-  // about while it is off the screen; it is as it comes back. While the page is locked it is: its answer says that the run is
-  // over.)
+  // last one. (One that is due waits for its turn: no other is put in its place meanwhile.)
   function follow() {
     if (poller || looking === watching || disposed || authLost() || !isFlop() || !state.solve || state.solve.state === 'failed' || state.starting || state.stalled) return;
-    if (isUnseen() && !state.solve.runs && (state.mode !== 'spot' || state.veiled)) return;
     watch(0);
   }
   // The solve answered that it failed: nothing it said before holds, whoever asked.
@@ -412,6 +412,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (What solving it again takes is asked for, if that is not known any more.)
     void enqueue(show);
   }
+  // The service does not know that flop spot any more. It always knows the spot of the solve it has: so the solve is gone too,
+  // whatever is still on the screen of it, and whichever request heard of it.
+  function flopSpotGone(spotId) {
+    if (isFlop() && state.spot.spotId === spotId && state.solve) failure('LAB_NOT_FOUND');
+  }
   /** What a solve of the flop spot takes with the settings as they are: asked for whenever it is not known. */
   async function estimateNow() {
     if (!isFlop() || !visible() || state.flop.estimate || state.flop.error || authLost()) return;
@@ -423,6 +428,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { answer, current } = hear(await ask('/api/lab/estimate', { method: 'POST', body: { spotId, ...settingsGiven() } }));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok && (hidesContent(answer.code) || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN')) { failure(answer.code, 'readError'); return; }
+    if (answer.code === 'LAB_NOT_FOUND') flopSpotGone(spotId);
     // (Other settings since, or the flop has left the screen: it is asked for again as it is wanted.)
     if (!current || mine !== flopAsked) return;
     state.flop.estimating = false;
@@ -440,11 +446,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // Whether the settings are those the solve on screen was started with (another setting is another solve).
   const flopAsStarted = () => flopSettings !== null && flopSettings.threads === state.flop.threads && flopSettings.memoryShare === state.flop.memoryShare;
-  // What the time of the flop solve on screen may come to: each time it is told to go on it is given the whole of it again.
-  function flopDeadline() {
-    const deadlineMs = state.presets?.limits?.streets?.flop?.deadlineMs;
-    return isFlop() && Number.isFinite(deadlineMs) ? deadlineMs + (flopStood?.solveId === state.solve?.solveId ? flopStood?.elapsedMs ?? 0 : 0) : null;
-  }
   // How long a request about a solve of that street may take: what the service itself waits for its solver, and for a
   // solve's turn when one is asked for. (A service that does not say so waits no longer than the page always did.)
   function patience(street, { queued = false } = {}) {
@@ -628,7 +629,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // poll belongs to the solve on screen: it ends when another spot takes the screen or the solve is gone.
   function watch(failures) {
     unwatch();
-    if (disposed || state.stalled) return;
+    if (disposed || state.stalled || !watched()) return;
     const id = state.solve.solveId;
     const mine = watching;
     // A poll that waited in the queue while the watch was stopped or started anew is not made.
@@ -663,11 +664,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function stands(solve, { current = true, thenShow = true } = {}) {
     const flop = isFlop();
     if (flop && solve.state === 'failed') { flopFailed(); return false; }
-    // (One that runs is asked about all the same: the service lets go of a solve nobody asks about.)
     if (!current) { state.solve.runs = goesOn(solve); return false; }
     // Content read from another revision than the one the solve is at now is not its content any more.
     if (solve.revision !== state.solve.revision || solve.state !== 'done') clearContent();
-    if (flop && solve.state === 'done') flopStood = { solveId: solve.solveId, elapsedMs: solve.elapsedMs };
     Object.assign(state, { solve, stalled: false, progressError: null });
     // (What was read of a flop solve as it stood before goes now, not with the answer to the next request.)
     if (flop) emit();
@@ -1093,6 +1092,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (hidesContent(code) || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { failure(code); return false; }
     if (code === 'LAB_NOT_FOUND') {
       if (state.spot?.spotId === ticket.spotId) { state.spot.editable = false; state.editor = null; }
+      flopSpotGone(ticket.spotId);
       return true;
     }
     if (owns(ticket)) state.editor.error = code;
@@ -1661,7 +1661,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, flopDeadline, saysFlop,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
     repaint: () => emit(),
@@ -2618,7 +2618,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const measured = !flop || solve?.state === 'running' || solve?.state === 'done';
     const stopping = Boolean(solve) && state.stopping === solve.solveId;
     $('solve-line').textContent = !solve ? '' : flop && state.locked && state.error !== 'STUDY_BUSY' && !stopping ? LAB_FLOP_LOCKED_KO
-      : flop && state.mode !== 'spot' && !stopping ? LAB_FLOP_ELSEWHERE_KO : flop && state.starting && !stopping ? solveLine({ state: 'starting' }) : solveLine(solve, { stopping, deadlineMs: controller.flopDeadline() });
+      : flop && state.mode !== 'spot' && !stopping ? LAB_FLOP_ELSEWHERE_KO : flop && state.starting && !stopping ? solveLine({ state: 'starting' }) : solveLine(solve, { stopping });
     $('solve-note').textContent = solve && measured ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = !(solve?.state === 'running' || solve?.state === 'starting' || solve?.runs);
     $('solve-stop').disabled = !asking || stopping;

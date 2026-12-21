@@ -46,7 +46,8 @@ function service({ presets = PRESETS } = {}) {
   const known = () => (svc.failed ? { solveId: svc.solve.solveId, spotId: svc.solve.spotId, state: 'failed' } : svc.solve);
   // What a flop solve of `iteration` iterations says; the numbers name the iteration they were measured at.
   svc.at = (iteration, state, extra = {}) => { svc.solve = { solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: 300, running: state === 'running', stopped: state === 'done' ? 'stopped' : null,
-    exploitabilityBb: 0.1, exploitabilityShare: iteration / 10_000, measuredAt: iteration, converged: false, elapsedMs: iteration * 1000, decisions: 9, hands: [100, 100], ...extra }; };
+    exploitabilityBb: 0.1, exploitabilityShare: iteration / 10_000, measuredAt: iteration, converged: false, elapsedMs: iteration * 1000, decisions: 9, hands: [100, 100],
+    ...(state === 'running' && svc.spot?.street === 'flop' ? { limitMs: 1_800_000 } : {}), ...extra }; };
   const answers = {
     '/api/lab/presets': () => presets,
     '/api/lab/gate': () => (svc.locked ? { ok: true, locked: true, code: svc.locked } : { ok: true, locked: false }),
@@ -312,8 +313,9 @@ test('a flop spot: made with its stack and tree, what solving it takes is shown 
   page.$('solve-more').click();
   await page.settled();
   assert.deepEqual(page.svc.sent('/api/lab/solve', 'POST').at(-1).body, { spotId: 'spot-1', iterations: 400, replace: 'solve-1' });
-  // (It is given its thirty minutes again, on top of the minute it had taken.)
-  page.svc.at(80, 'running', { target: 400 });
+  // (It is given its thirty minutes again, on top of the minute it had taken: the service says what that comes to, whoever
+  // told it to go on, and how often.)
+  page.svc.at(80, 'running', { target: 400, limitMs: 1_860_000 });
   await page.poll();
   assert.match(page.line(), /1분 20초\/31분 · 길어야 5분 20초 남음$/);
   page.svc.at(700, 'done');
@@ -540,13 +542,9 @@ test('the page shows no earlier measurement after a cover or GRID_LOCKED', async
     await page.settled();
     since.nothing('covered');
     assert.equal(page.$('solve-stop').hidden, false);
-    assert.equal(page.live().length, 1, 'a solve that runs is asked about under the cover too');
-    await page.poll();
-    since.nothing('a look under the cover');
+    assert.equal(page.live().length, 0, 'nothing is asked about a flop under the cover, one that runs or one that stands');
     page.svc.at(90, 'done');
-    await page.poll();
     since.nothing('it ended under the cover');
-    assert.equal(page.live().length, 0, 'one that stands is not');
     page.back();
     await page.settled();
     assert.match(page.line(), /반복 90/);
@@ -755,6 +753,80 @@ test('a flop solve that was told to go on and could not is asked about at once, 
       if (after === 'done') { svc.failed = true; await page.poll(); assert.equal(page.line(), '풀이가 실패했습니다.'); assert.doesNotMatch(page.view(), NODE); }
     });
   }
+});
+
+test('a flop is asked about only while it is on the screen, a run that locks it included: not under a cover, nor from another tab', async (t) => {
+  // (Each look takes the drill lock, which a measurement run writes its answers under.)
+  const leave = { 'out of view': [(page) => page.hide(), (page) => page.back()], 'the minute': [(page) => page.endMinute(), (page) => page.checkGate()], 'my hands': [(page) => page.$('tab-mine').click(), (page) => page.$('tab-spot').click()],
+    'the calculator': [(page) => page.$('tab-icm').click(), (page) => page.$('tab-spot').click()] };
+  for (const [way, [away, back]] of Object.entries(leave)) for (const locked of [false, true]) await t.test(`${way}${locked ? ', locked' : ''}`, async (tt) => {
+    const page = await open(tt);
+    await runningFlop(page);
+    if (locked) {
+      page.svc.locked = 'GRID_LOCKED';
+      await page.poll();
+      assert.deepEqual([page.line(), page.live().length], [LAB_FLOP_LOCKED_KO, 1], 'on the screen it is asked about: that is how the end of the run is heard of');
+      // (The minute goes on under the lock.)
+    }
+    const looks = () => page.svc.sent('/api/lab/solve', 'GET').length;
+    away(page);
+    await page.settled();
+    const before = looks();
+    assert.equal(page.live().length, 0, 'no look is due');
+    // Other work of the page while it is away sets none going either.
+    page.controller.repaint();
+    await page.settled();
+    assert.deepEqual([page.live().length, looks()], [0, before]);
+    assert.equal(page.$('solve-stop').hidden, false, 'it can be stopped');
+    page.svc.locked = null;
+    page.svc.at(70, 'running');
+    back(page);
+    await page.settled();
+    if (locked) { page.checkGate(); await page.settled(); }
+    assert.ok(looks() > before, 'it is asked about as it comes back');
+    assert.match(page.line(), /반복 70\/300/);
+    assert.equal(page.live().length, 1);
+  });
+});
+
+test('a flop spot the service does not know any more: its solve is gone too, whichever request hears of it, and nothing of it is drawn from then on', async (t) => {
+  const gone = { ok: false, code: 'LAB_NOT_FOUND' };
+  const asks = {
+    'what it takes': { route: '/api/lab/estimate', ask: (page) => page.pick('flop-threads', '2') },
+    // (Asked for once more before the first answer is there: that one says it all the same.)
+    'what it takes, asked twice': { route: '/api/lab/estimate', ask: (page) => page.pick('flop-threads', '2'), then: (page) => page.pick('flop-threads', '3') },
+    'its ranges': { route: '/api/lab/spot-ranges', ask: (page) => page.controller.openEditor() },
+    'an edit of them': { route: '/api/lab/spot-edit', from: async (page) => { page.controller.openEditor(); await page.settled(); page.controller.resetAll(); }, ask: (page) => page.controller.submitEdit() },
+  };
+  for (const [what, { route, from = null, ask, then = null }] of Object.entries(asks)) for (const state of ['done', 'running']) await t.test(`${what}, ${state}`, async (tt) => {
+    const page = await open(tt);
+    if (state === 'done') await stoppedFlop(page); else await runningFlop(page);
+    if (from) await from(page);
+    const { svc } = page;
+    // Another window made spots until this one was let go of, and took the place of its solve.
+    svc.solve = null;
+    const answered = svc.hold(route);
+    svc.refusals[route] = gone;
+    void ask(page);
+    await answered.reached;
+    if (then) { then(page); svc.refusals[route] = gone; }
+    await turnOver();
+    const since = sinceNow(page);
+    const estimates = svc.sent('/api/lab/estimate').length;
+    // (Whatever is asked for next is kept: the page is looked at as it is after that one answer.)
+    const next = svc.hold('/api/lab/estimate', { answered: false });
+    answered.go();
+    for (let round = 0; round < 40; round += 1) await turnOver();
+    since.nothing('it is heard');
+    assert.equal(page.controller.state.solve, null);
+    assert.equal(page.live().length, 0, 'nothing is left to ask about');
+    svc.refusals['/api/lab/estimate'] = gone;
+    next.go();
+    await page.settled();
+    since.nothing('later');
+    assert.equal(page.status(), labError('LAB_NOT_FOUND'));
+    assert.ok(svc.sent('/api/lab/estimate').length <= estimates + 1, 'it is not asked for again and again');
+  });
 });
 
 test('a look at a flop solve that is due waits for its turn: nothing that ends before it puts it off', async (t) => {
@@ -1127,11 +1199,12 @@ test('the words of a flop solve', () => {
   // A turn's or a river's reads as it did.
   const turn = { state: 'running', iteration: 40, target: 200, running: true, exploitabilityShare: 0.01, elapsedMs: 5000 };
   assert.equal(solveLine(turn), '푸는 중 · 반복 40/200 · 균형까지 팟의 1.00%');
-  const late = { deadlineMs: 1_800_000 };
-  assert.equal(solveLine(turn, late), '푸는 중 · 반복 40/200 · 균형까지 팟의 1.00% · 5.0초/30분 · 길어야 20초 남음');
-  assert.equal(solveLine({ ...turn, iteration: 0, exploitabilityShare: null }, late), '푸는 중 · 반복 0/200 · 측정 전 · 5.0초/30분');
-  assert.match(solveLine({ ...turn, target: 1_000_000, elapsedMs: 1_790_000 }, late), /길어야 10초 남음$/);
-  assert.match(solveLine({ ...turn, elapsedMs: 1_860_000 }, late), /1\.00% · 31분$/);
+  // A flop's says what the service gives as its limit.
+  const late = { ...turn, limitMs: 1_800_000 };
+  assert.equal(solveLine(late), '푸는 중 · 반복 40/200 · 균형까지 팟의 1.00% · 5.0초/30분 · 길어야 20초 남음');
+  assert.equal(solveLine({ ...late, iteration: 0, exploitabilityShare: null }), '푸는 중 · 반복 0/200 · 측정 전 · 5.0초/30분');
+  assert.match(solveLine({ ...late, target: 1_000_000, elapsedMs: 1_790_000 }), /길어야 10초 남음$/);
+  assert.match(solveLine({ ...late, elapsedMs: 1_860_000 }), /1\.00% · 31분$/);
   // A refusal's reason is read from the refusal the notice is about, and only from it.
   const shape = { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: null, maxActions: 3_583_512, depth: 100 };
   assert.match(labError('LAB_TOO_LARGE', shape), /셀 수 없을 만큼 많은 행동, 상한 3,583,512개/);

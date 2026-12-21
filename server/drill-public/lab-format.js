@@ -189,28 +189,28 @@ export function actionRows(node) {
   }));
 }
 
-/** One line on where a solve stands (`stopping`: it was asked to stop and has not answered; `deadlineMs`: what its time may come to, said of a flop's). */
-export function solveLine(solve, { stopping = false, deadlineMs = null } = {}) {
+/** One line on where a solve stands (`stopping`: it was asked to stop and has not answered; its `limitMs`, what its time may come to, is said of a flop's). */
+export function solveLine(solve, { stopping = false } = {}) {
   if (!solve) return '';
   if (solve.state === 'failed') return '풀이가 실패했습니다.';
   if (stopping) return '멈추는 중입니다. 진행 중인 반복이 끝나면 멈춥니다.';
   if (solve.state === 'unseen') return LAB_FLOP_UNSEEN_KO;
   if (solve.state === 'starting') return '풀이를 시작하는 중입니다. 메모리를 잡고 스레드를 준비합니다.';
   const gap = solve.exploitabilityShare == null ? '측정 전' : `균형까지 팟의 ${pct(solve.exploitabilityShare, 2)}`;
-  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${deadlineMs === null ? '' : timeLeft(solve, deadlineMs)}`;
+  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${Number.isFinite(solve.limitMs) ? timeLeft(solve) : ''}`;
   const why = { goal: '목표 도달', target: '반복 완료', deadline: '시간 한도', stopped: '중지함' }[solve.stopped] ?? '완료';
   return `${why} · 반복 ${solve.iteration} · ${gap}${solve.converged ? '' : ' · 덜 풀림'}`;
 }
 
 // How long a solve has taken of what it may take, and how long the iterations left take at the pace of those made: at
 // most, as it ends sooner when it reaches its goal, and is stopped when its time is over.
-function timeLeft({ elapsedMs, iteration, target }, deadlineMs) {
+function timeLeft({ elapsedMs, iteration, target, limitMs }) {
   if (!Number.isFinite(elapsedMs)) return '';
-  // (Another window gave it more time than this one knows of.)
-  if (elapsedMs > deadlineMs) return ` · ${durationLabel(elapsedMs)}`;
-  const spent = ` · ${durationLabel(elapsedMs)}/${durationLabel(deadlineMs)}`;
+  // (Its time is over, and the iteration in hand is not.)
+  if (elapsedMs > limitMs) return ` · ${durationLabel(elapsedMs)}`;
+  const spent = ` · ${durationLabel(elapsedMs)}/${durationLabel(limitMs)}`;
   if (!(iteration > 0) || !Number.isFinite(target)) return spent;
-  return `${spent} · 길어야 ${durationLabel(Math.min((target - iteration) * (elapsedMs / iteration), deadlineMs - elapsedMs))} 남음`;
+  return `${spent} · 길어야 ${durationLabel(Math.min((target - iteration) * (elapsedMs / iteration), limitMs - elapsedMs))} 남음`;
 }
 
 /** What "the solve's distance from equilibrium" means, said next to the number. */

@@ -387,8 +387,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (memoryShare !== null && !isMemoryShare(memoryShare)) throw coded('LAB_SPEC_INVALID', 'memory share');
     return { threads: count, memoryShare };
   }
-  // What a flop solve gets of what was asked: the threads are at most those asked for, those there are, and those that fit.
-  const admit = (kernelSpot, settings) => admitFlop(kernelSpot, { threads: Math.min(settings.threads ?? Infinity, threadsNow()), limit: memory(totalMemory(), settings.memoryShare) });
+  // What a flop solve gets of what was asked: the threads are at most those asked for (none named: the most that may be),
+  // those there are, and those that fit.
+  const admit = (kernelSpot, settings) => admitFlop(kernelSpot, { threads: Math.min(settings.threads ?? maxThreads, threadsNow()), limit: memory(totalMemory(), settings.memoryShare) });
   const kernelSpotOf = (spec) => prepareKernelSpot(spec, { maxBytes: Infinity });
   /** What a solve of a spot takes and may take, and about how long one iteration of a flop's lasts. */
   function estimateOf({ spec, context }, kernelSpot, settings) {
@@ -539,7 +540,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {
         if (message.status) entry.status = message.status;
-        if (message.event === 'done') { entry.state = 'done'; clearTimeout(entry.watchdog); }
+        if (message.event === 'done') { entry.state = 'done'; entry.stoodMs = entry.status?.elapsedMs ?? 0; clearTimeout(entry.watchdog); }
         // From progress only once the worker has heard every notice it was sent (it says how many with each progress
         // event): progress read late, a notice still unread, tells nothing more. Beside a request to go on, below, one
         // goes with each request that got a place. So what waits unread for a worker that reads nothing is bounded.
@@ -585,7 +586,15 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     return solve;
   }
   const alive = () => (solve && !solve.retired && !solve.failed ? solve : null);
-  const progress = (entry) => ({ solveId: entry.solveId, spotId: entry.spotId, state: entry.failed ? 'failed' : entry.state, ...entry.status });
+  const progress = (entry) => {
+    const { solveId, spotId } = entry;
+    // A flop solve that stood and was told to go on is, until its solver has answered, one that is starting: how it stood is
+    // over, and may be so for as long as an iteration takes. (A turn's or river's is said as it always was.)
+    if (entry.flop && entry.moving && entry.state === 'done' && !entry.failed) return { solveId, spotId, state: 'starting' };
+    // (What the time of one that runs may come to: each time it is told to go on it is given the whole of it again.)
+    const limited = entry.flop && !entry.failed && entry.state === 'running' && entry.status ? { limitMs: entry.stoodMs + entry.bounds.deadlineMs } : {};
+    return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...entry.status, ...limited };
+  };
   // The solve that keeps another from starting, as anyone may be told of it: of a flop solve, only which it is.
   const occupantOf = (entry) => (entry.flop ? { solveId: entry.solveId, spotId: entry.spotId, street: 'flop' } : progress(entry));
   /**
@@ -637,7 +646,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const solveId = idOn(entry.spec.street);
     const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
-      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0 };
+      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0 };
     owned.add(fresh);
     attach(fresh);
     return fresh;
@@ -934,8 +943,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (said.has(error)) throw error;
       return refuse(send, error);
     },
-    /** Whether a trainer answer now would be one to a flop solve (which asked nothing). */
+    /** Whether a trainer answer now would be one to a flop solve (which asked nothing). It is known of a closed lab too. */
     answersFlop: () => lastWasFlop,
+    /** Asks the gate before anything is done for a request that names a flop. What keeps it out is said there (`send.refuse`), and thrown. */
+    async enter(send) { open(); await passes(send, () => {}); },
 
     /**
      * What a solve of a spot takes with these settings, and whether it is one the machine may give (`fits`). Its numbers
@@ -1013,6 +1024,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       settingsOf(entry.spec.street, { threads: count, memoryShare });
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
       const turn = () => inTurn(async () => {
+        // (One that names a flop may have waited long since it came in: it asks again before anything is done.)
+        if (namesFlop(replace)) await passes(send, () => {});
         open();
         const live = alive();
         if (live && live.spotId === spotId) {
