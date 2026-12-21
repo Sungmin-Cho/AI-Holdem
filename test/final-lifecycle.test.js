@@ -462,3 +462,11 @@ test('#286 a stored command recovered before any snapshot keeps the screen it se
  await late.poll('ended');
  assert.equal(late.context.selecting,false);assert.equal(late.view().result,true);assert.equal(late.view().setup,false);
 });
+test('#418 a study service that cannot take its lock for a refused permission is named for that cause, not by the generic text', () => {
+ const {dom,context}=lobbyWithMessages();
+ context.showError(Object.assign(new Error('x'),{code:'STUDY_LOCK_PERMISSION_DENIED'}));
+ const text=dom.$('error').textContent;
+ assert.match(text,/\.training/);assert.match(text,/하위 폴더/);assert.match(text,/복구 도구로는 해결되지 않습니다/);
+ context.showError(Object.assign(new Error('x'),{code:'SOME_OTHER'}));
+ assert.notEqual(dom.$('error').textContent,text,'another code keeps the generic text');
+});

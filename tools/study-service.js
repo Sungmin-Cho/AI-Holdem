@@ -14,6 +14,11 @@ import { boundedNetworkCall } from './bounded-network-call.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const LOCK = 'study.lock.d';
+// #418: a child that cannot make the lock's temporary directory because the training directory refuses a new
+// subdirectory (a deny entry on Windows) ends with this status, so the client that started it can tell the cause from a
+// damaged descriptor. 73 is "can't create" in sysexits; any other failed start keeps status 1.
+const LOCK_PERMISSION_EXIT = 73;
+const lockPermissionDenied = (error) => (error?.code === 'EPERM' || error?.code === 'EACCES') && error?.syscall === 'mkdir';
 const DESCRIPTOR = 'study-service.json';
 const MAX_DESCRIPTOR = 4096;
 // Every Windows privacy or identity proof is a PowerShell child, and a single
@@ -844,7 +849,7 @@ function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -864,7 +869,12 @@ function optionsForChild(options) {
   // and when one completes again (STUDY_CHILD_PARENT_UNREAD / _READ), so a test can see the child's refused read. A
   // production child writes neither; carried to the child only when true, as `closeFailure` is (an older child refuses
   // a key it does not know).
-  const { noteParents } = testOptions;
+  const { noteParents, lockDirectoryError } = testOptions;
+  // #418 test seam (`lockDirectoryError`): the child's mkdir of the lock's temporary directory fails with this errno code,
+  // as a training directory that refuses a new subdirectory makes it fail. The same failure on a platform whose private-path
+  // check would refuse such a directory first (POSIX needs mode 0700); ENOSPC is a failure that is not a refused permission.
+  // Carried to the child only when set.
+  if (lockDirectoryError !== undefined && !['EPERM', 'EACCES', 'ENOSPC'].includes(lockDirectoryError)) throw new TypeError('invalid study test options');
   if (noteParents !== undefined && noteParents !== false && noteParents !== true) throw new TypeError('invalid study test options');
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 100 || idleTimeoutMs > 600000
     || !Number.isSafeInteger(checkpointMs) || checkpointMs < 25 || checkpointMs > 1000
@@ -872,7 +882,7 @@ function optionsForChild(options) {
     || (reclaimHoldFile !== undefined && (typeof reclaimHoldFile !== 'string' || !path.isAbsolute(reclaimHoldFile)))
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
   return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
-    ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }) };
+    ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }), ...(lockDirectoryError && { lockDirectoryError }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -937,7 +947,7 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     descriptor = await readSettled(() => readDescriptor(ctx), deadline);
   }
   const staleEvidence = descriptor.state === 'valid' ? lockEvidenceFor(descriptor.value, owner) : null;
-  let spawnedChild = false, spawnedChildExited = false;
+  let spawnedChild = false, spawnedChildExited = false, spawnedChildStatus = null;
   const staleDescriptor = descriptor.state === 'valid' && descriptor.value.storeIdentity === ctx.storeIdentity
     && identityStatus(descriptor.value.pid, descriptor.value.startTime, staleEvidence) === 'dead' ? descriptor.value : undefined;
   if (owner?.status === 'alive') {
@@ -976,7 +986,7 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     if (childLog !== undefined) fs.closeSync(childLog);
     let spawnError = null;
     child.on('error', (error) => { spawnError = error; });
-    child.once('exit', () => { spawnedChildExited = true; });
+    child.once('exit', (status) => { spawnedChildExited = true; spawnedChildStatus = status; });
     spawnedChild = true;
     child.unref();
     options.onChild?.(child);
@@ -999,6 +1009,9 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
       extendPlatformDeadline(deadline);
       return waitForLiveService(ctx, owner, deadline, { staleDescriptor, staleEvidence });
     }
+    // #418: the child this ensure started ended because the training directory refuses a new subdirectory, and no owner
+    // holds the lock: nothing will start, whatever the descriptor says. Said with its own code, at once.
+    if (spawnedChildExited && spawnedChildStatus === LOCK_PERMISSION_EXIT) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
   }
   fail();
@@ -1373,9 +1386,23 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   } finally { setProofPhase(null); }
   // runService is child-only; do not change the caller umask or existing modes.
   process.umask(0o077);
-  const own = acquireOwnedLock(ctx.training, LOCK, config.reclaimHoldFile ? {
-    hooks: { afterLink() { holdUntilFile(config.reclaimHoldFile); } },
-  } : undefined);
+  let own;
+  const realMkdir = fs.mkdirSync;
+  if (config.lockDirectoryError) {
+    fs.mkdirSync = (target, ...rest) => {
+      if (path.basename(String(target)).startsWith(LOCK)) throw Object.assign(new Error(`${config.lockDirectoryError}: permission denied, mkdir`), { code: config.lockDirectoryError, syscall: 'mkdir' });
+      return realMkdir.call(fs, target, ...rest);
+    };
+  }
+  try {
+    own = acquireOwnedLock(ctx.training, LOCK, config.reclaimHoldFile ? {
+      hooks: { afterLink() { holdUntilFile(config.reclaimHoldFile); } },
+    } : undefined);
+  } catch (error) {
+    // #418: the cause is named; every other failure to take the lock is raised as it was.
+    if (lockPermissionDenied(error)) fail('STUDY_LOCK_PERMISSION_DENIED', `fs=${error.code}`, error.code);
+    throw error;
+  } finally { fs.mkdirSync = realMkdir; }
   let server, timer, value, stopping = false, instanceId;
   const parents = new Map();
   // #384: the lines the test option `noteParents` asks for; none without it.
@@ -1505,6 +1532,6 @@ if (direct) {
     // a failed cold start from a slow one: it only ever sees its own timeout.
     try { process.stderr.write(`STUDY_CHILD_FAILED ${error?.code ?? error?.name ?? 'unknown'} pid=${process.pid} instance=none\n${error?.stack ?? ''}\n`); }
     catch { /* A closed or full stdio never changes the exit status. */ }
-    process.exitCode = 1;
+    process.exitCode = error?.code === 'STUDY_LOCK_PERMISSION_DENIED' ? LOCK_PERMISSION_EXIT : 1;
   }
 }

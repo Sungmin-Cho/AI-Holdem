@@ -666,3 +666,9 @@ test('enrollmentView accepts a well-formed active view and refuses each malforme
   };
   for (const [name, change] of Object.entries(bad)) assert.deepEqual(enrollmentView({ ...good, ...change }), { status: 'unavailable' }, name);
 });
+test('#418 a refused lock directory is named for its cause in the study room, without the code or a path', () => {
+  const value = formatStudyError({ code: 'STUDY_LOCK_PERMISSION_DENIED', message: '/Users/private/token=secret' });
+  assert.match(value, /\.training/); assert.match(value, /하위 폴더/); assert.match(value, /권한/);
+  assert.doesNotMatch(value, /STUDY_LOCK_PERMISSION_DENIED|\/Users|secret/);
+  assert.notEqual(value, formatStudyError({ code: 'UNKNOWN' }));
+});
