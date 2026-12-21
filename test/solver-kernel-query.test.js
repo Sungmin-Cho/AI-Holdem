@@ -1191,22 +1191,24 @@ test('an answer over a lazy tree makes the nodes of its path and the children of
   const kernelSpot = prepareKernelSpot(FLOP);
   const lazy = lazyTree(kernelSpot);
   const base = createSolver({ tree: { root: { type: 'showdown', amount: 0 }, decisions: [] }, board: kernelSpot.board, hands: kernelSpot.hands });
-  // The players bet, and fold to a bet, almost always. A call that goes on to the turn is then too seldom taken for its value
-  // to be told on its own: solution.js asks whether the opponent still decides below it, a card deal and the streets after.
+  // The players check or make the first bet, as often, and fold to a bet almost always. A line of checks and one bet is then
+  // often played, and a call on it too seldom for its value to be told on its own: solution.js asks whether the opponent
+  // still decides below it, a card deal and the streets after.
   const solver = {
     size: base.size,
     compatibleExact: base.compatibleExact,
     averageStrategy(node) {
       const n = base.size[node.player];
-      const often = node.toCall > 0 ? 0 : node.actions.length - 1;
-      return Float64Array.from({ length: node.actions.length * n }, (_, k) => (Math.floor(k / n) === often ? 1 - 1e-6 * (node.actions.length - 1) : 1e-6));
+      const mix = node.toCall > 0 ? [1 - 1e-6, 1e-6] : [0.5, 0.5];
+      return Float64Array.from({ length: node.actions.length * n }, (_, k) => mix[Math.floor(k / n)] ?? 0);
     },
     valuesAt: (child, p) => new Float64Array(base.size[p]),
   };
-  const solution = createSolution({ spec: FLOP, tree: { root: lazy.root }, solver, hands: kernelSpot.hands, structure: lazy.structure });
+  const asked = [];
+  const structure = { ...lazy.structure, opponentDecides: (node, p) => { asked.push(node); return lazy.structure.opponentDecides(node, p); } };
+  const solution = createSolution({ spec: FLOP, tree: { root: lazy.root }, solver, hands: kernelSpot.hands, structure });
   assert.equal(lazy.nodes, 1, 'the root alone, once the solution is made');
   const read = new Set();
-  let seldom = 0;
   const card = cardStr(kernelSpot.templateSet.deck[0]);
   for (const path of [[], [1], [0], [0, 1], [1, 1, card], [1, 1, card, 0]]) {
     solution.node(path, { detail: null });
@@ -1215,10 +1217,9 @@ test('an answer over a lazy tree makes the nodes of its path and the children of
     read.add(node);
     for (const step of path) { node = node.children[node.type === 'chance' ? node.cards.findIndex((c) => cardStr(c) === step) : step]; read.add(node); }
     assert.equal(node.type, 'decision');
-    if (node.toCall > 0 && node.children[1].type === 'chance') seldom += 1;
+    if (path.length > 0 && path.length < 3 && node.toCall > 0) assert.ok(asked.includes(node.children[1]) && node.children[1].type === 'chance', `${JSON.stringify(path)}: a call that goes on to the turn was asked about`);
     assert.equal(made, [...read].reduce((sum, { children }) => sum + children.length, 1), `${JSON.stringify(path)}: the path's nodes and their children`);
   }
-  assert.ok(seldom >= 2, 'calls that go on to the turn were asked about');
 });
 
 test('the lazy tree is expandTemplates\' tree node for node, and its structure is the tree\'s', () => {
@@ -1400,6 +1401,12 @@ test('the view: values asked in a pass that missed a strategy are dropped, an an
   assert.ok(kernel.asked.strategies.length > before);
   assert.deepEqual(again, whole.node(path, { detail: 'QQ' }));
   assert.notDeepEqual(again, got, 'the answer after more iterations is another');
+  // What the computation throws goes out as it came, once nothing it read was a placeholder: a path that is none.
+  passes = 0;
+  assert.equal(await codeOf(() => answer(() => { passes += 1; return solution.node([0, 99], {}); })), 'SOLVER_PATH_INVALID');
+  assert.equal(passes, 2, 'a strategy, then the refusal');
+  const own = new Error('mine');
+  await assert.rejects(answer(() => { view.averageStrategy(lazy.root); throw own; }), (error) => error === own);
   // A check that throws stops the answer there.
   const stopping = createKernelView({ lazy, kernel, spot: kernelSpot, check: () => { throw Object.assign(new Error('gone'), { code: 'LAB_FAILED' }); } });
   const stopped = createSolution({ spec: TURN, tree: { root: lazy.root }, solver: stopping.view, hands: kernelSpot.hands, structure: lazy.structure });
