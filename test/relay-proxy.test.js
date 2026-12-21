@@ -89,6 +89,52 @@ test('#270 a current request epoch with an older relay binding remains retryable
   assert.deepEqual(await readJson(response), { status: 503, body: { code: 'RELAY_UNAVAILABLE' } });
 });
 
+// #486, #483: the app could not read the current game's epoch at this moment, which does not say that the game is
+// another one. A table that is told STALE_GAME stops for good, so it is told to try again instead.
+test('#486 an epoch the app cannot read is retryable for the game that is asked for, and never reaches the relay', { timeout: TIMEOUT }, async (t) => {
+  const h = await boot(t);
+  const guest = await joinGuest(h, 'guest', 'seated');
+  h.room.bind(h.ctx.gameId, [{ participantId: guest.participantId, playerId: 'h1' }]);
+  const watcher = await joinGuest(h, 'watcher', 'spectator');
+  const epoch = h.ctx.epoch;
+  const refused = async (label, [status, code], url, headers, init = {}) => {
+    const response = await fetch(url, { ...init, headers });
+    assertUntouched(h, label);
+    assert.deepEqual(await readJson(response), { status, body: { code } }, label);
+  };
+  const RETRY = [503, 'RELAY_UNAVAILABLE'], STALE = [409, 'STALE_GAME'];
+  const host = (value) => h.hostHeaders({ 'x-game-epoch': value });
+  const as = (person) => guestHeaders(h, person, { 'x-game-epoch': epoch });
+  const post = () => ({ method: 'POST', body: h.actionBody() });
+
+  h.ctx.epoch = null;
+  for (const endpoint of ['snapshot', 'events']) {
+    await refused(`host ${endpoint}`, RETRY, h.hostUrl(endpoint), host(epoch));
+    await refused(`participant ${endpoint}`, RETRY, publicUrl(h, endpoint), as(guest));
+    await refused(`spectator ${endpoint}`, RETRY, publicUrl(h, endpoint), as(watcher));
+  }
+  await refused('host action', RETRY, h.hostUrl('action'), host(epoch), post());
+  await refused('participant action', RETRY, publicUrl(h, 'action'), as(guest), post());
+
+  // What names no epoch, and another game, stay refused for good.
+  const { 'x-game-epoch': dropped, ...none } = h.hostHeaders();
+  await refused('no epoch', STALE, h.hostUrl('snapshot'), none);
+  for (const value of ['', 'null', epoch.slice(1), `${epoch}0`, `z${epoch.slice(1)}`, `A${epoch.slice(1)}`]) {
+    await refused(`malformed epoch ${JSON.stringify(value)}`, STALE, h.hostUrl('snapshot'), host(value));
+  }
+  await refused('another game', STALE, `${h.app.origin}/api/game/00000000-0000-4000-8000-000000000009/snapshot`, host(epoch));
+  await refused('an unknown credential', [401, 'UNAUTHORIZED'], publicUrl(h, 'snapshot'), { ...as(guest), authorization: `Bearer ${'0'.repeat(64)}` });
+
+  h.ctx.epoch = 'f'.repeat(64);
+  await refused('another epoch that was read', STALE, h.hostUrl('snapshot'), host(epoch));
+
+  h.ctx.epoch = epoch;
+  const served = await h.hostGet('snapshot');
+  assert.equal(served.status, 200);
+  await served.arrayBuffer();
+  assert.equal(h.relay.seen.requests.length, 1);
+});
+
 test('#270 a stale pre-body world is refused for participants and spectators too', { timeout: TIMEOUT }, async (t) => {
   const h = await boot(t);
   const guest = await joinGuest(h, '민준', 'seated');
@@ -116,6 +162,9 @@ const BODY_WAIT_CHANGES = [
   ['session replaced by a new loop', (h) => { h.manager.session = { loop: makeLoop(h.session) }; }, 503],
   ['same game current object replaced', (h) => { h.manager.current = { ...h.manager.current }; }, 503],
   ['game epoch changed', (h) => { h.ctx.epoch = 'f'.repeat(64); }, 409],
+  ['game epoch unreadable', (h) => { h.ctx.epoch = null; }, 503],
+  ['game epoch unreadable and another selection', (h) => { h.ctx.epoch = null; h.manager.current = { ...h.manager.current, selectionVersion: 2 }; }, 409],
+  ['game epoch unreadable and another session directory', (h) => { h.ctx.epoch = null; h.manager.current = { ...h.manager.current, sessionDir: `${h.manager.current.sessionDir}-2` }; }, 409],
   ['game replaced', (h) => { h.manager.current = { ...h.manager.current, gameId: '00000000-0000-4000-8000-000000000009' }; }, 409],
   ['game paused', (h) => { h.ctx.state = 'ended'; }, 409],
 ];
@@ -145,6 +194,9 @@ const VERIFY_CHANGES = [
   ['session replaced', (h) => { h.manager.session = { loop: makeLoop(h.session) }; }, 503],
   ['same game current object replaced', (h) => { h.manager.current = { ...h.manager.current }; }, 503],
   ['game epoch changed', (h) => { h.ctx.epoch = 'f'.repeat(64); }, 409],
+  ['game epoch unreadable', (h) => { h.ctx.epoch = null; }, 503],
+  ['game epoch unreadable and another selection', (h) => { h.ctx.epoch = null; h.manager.current = { ...h.manager.current, selectionVersion: 2 }; }, 409],
+  ['game epoch unreadable and another session directory', (h) => { h.ctx.epoch = null; h.manager.current = { ...h.manager.current, sessionDir: `${h.manager.current.sessionDir}-2` }; }, 409],
 ];
 
 for (const [name, change, status] of VERIFY_CHANGES) {
