@@ -113,6 +113,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let disposed = false;
   let poller = null;
   let watching = 0;      // moves whenever the watch is stopped or restarted: a poll queued for an earlier one is skipped
+  let looking = null;    // the watch whose poll came due and waits for its turn
   let turn = 0;          // the selection made last: an earlier one still waiting in the queue is skipped
   let detailing = 0;     // the class picked last in a trainer answer
   let listing = 0;       // the hand asked for last
@@ -393,10 +394,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     };
   }
   // Looked after when an operation is over: a flop solve that is there has its next look coming, whatever became of the
-  // last one. (One that stands is not asked about while it is off the screen; it is as it comes back. While the page is
-  // locked it is: its answer says that the run is over.)
+  // last one. (One that is due waits for its turn: no other is put in its place meanwhile. One that stands is not asked
+  // about while it is off the screen; it is as it comes back. While the page is locked it is: its answer says that the run is
+  // over.)
   function follow() {
-    if (poller || disposed || authLost() || !isFlop() || !state.solve || state.solve.state === 'failed' || state.starting || state.stalled) return;
+    if (poller || looking === watching || disposed || authLost() || !isFlop() || !state.solve || state.solve.state === 'failed' || state.starting || state.stalled) return;
     if (isUnseen() && !state.solve.runs && (state.mode !== 'spot' || state.veiled)) return;
     watch(0);
   }
@@ -530,8 +532,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     staleRuns = 0;
     state.stalled = false;
     clearContent();
-    // (Whatever comes of it, what is shown next of a flop solve is what it says after this.)
-    if (flop && state.solve) unseeSolve();
+    // (Whatever comes of it, what is shown next of a flop solve is what it says after this. One that is told to go on may run
+    // from here on, whether its answer is heard or not: it can be stopped until it says that it does not.)
+    if (flop && state.solve) unseeSolve(settings ? { ...state.solve, runs: true } : state.solve);
     Object.assign(state, { starting: true, progressError: null });
     emit();
     const named = replace ?? ownSolveId ?? pfHeld;
@@ -629,7 +632,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const id = state.solve.solveId;
     const mine = watching;
     // A poll that waited in the queue while the watch was stopped or started anew is not made.
-    poller = setTimer(() => { poller = null; return enqueue(() => (mine === watching ? progress(id, failures) : undefined)); },
+    poller = setTimer(() => { poller = null; looking = mine; return enqueue(() => { if (mine !== watching) return undefined; looking = null; return progress(id, failures); }); },
       isFlop() && !goesOn(state.solve) ? FLOP_POLL_MS : POLL_MS);
   }
   // One look at where the solve stands. One lost request does not end the watch; after several in a row the page
@@ -857,8 +860,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function setView(view) {
     if (isFlop() && view !== state.view) {
       state.view = view;
-      // The other view is a node of its own to be read (the solver may be gone since this one was).
-      if (state.node) dropFlopNode();
+      // The other view is a node of its own to be read (the solver may be gone since this one was); one on its way is not it.
+      dropFlopNode();
       emit();
       return enqueue(show);
     }
@@ -1658,7 +1661,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, flopDeadline,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, flopDeadline, saysFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
     repaint: () => emit(),
@@ -2321,14 +2324,22 @@ export function mountLab({ doc = document, location = window.location, history =
   // thrown (to the controller, which reports it), the others reported here.
   // (In a browser nothing of the page reaches the controller from inside a DOM call of a paint: see §15 of the
   // design. This guards against it all the same.)
+  // What a paint that failed left on the screen may be older than the state. Of a flop nothing may be: what of it could be
+  // there, by this paint or the last one that went well (`flopDrawn`), comes off in the step in which the paint failed.
+  let flopDrawn = false;
   const reportPaintError = controllerOptions.onPaintError ?? ((error) => queueMicrotask(() => { throw error; }));
   function render() {
     if (left) return;
     if (rendering) { renderAgain = true; return; }
     const failures = [];
     const once = () => {
+      const flop = controller.saysFlop();
+      flopDrawn ||= flop;
+      let painted = false;
       rendering = true;
-      try { renderOnce(); } catch (error) { failures.push(error); } finally { rendering = false; }
+      try { renderOnce(); painted = true; } catch (error) { failures.push(error); } finally { rendering = false; }
+      if (!painted && flopDrawn) scrub('flop');
+      flopDrawn = painted && flop;
     };
     once();
     for (let round = 0; round < 3 && (scrubbedDuring || renderAgain); round += 1) {

@@ -161,26 +161,24 @@ test('trees of the user\'s own past the limit are refused, however their sizes a
 const spotOf = (over) => prepareKernelSpot(normalizeSpec(flop(over).spec), { maxBytes: Infinity });
 
 test('what a flop solve holds: its solver, what its queries hold on the main thread and on each worker, and the child', () => {
-  const spot = spotOf({ depth: 10 });
-  const hands = Math.max(...spot.layout.counts);
-  const reach = 8 * hands;
-  // Three actions at most in the smallest tree (check, the bet, all in): the answer of one decision.
-  const answer = 3 * reach;
   assert.equal(VIEW_LIMITS.strategies, SOLUTION_LIMITS.maxPath + 1);
-  const main = 2 * (SOLUTION_LIMITS.maxPath + 1 + 1) * answer + 3 * reach;
-  const choice = laneChoice(spot.templateSet.templates, null, false);
-  const upper = queryArenaVectors(spot, choice, false) * reach + queryTableBytes(spot);
-  const shard = queryArenaVectors(spot, choice, true) * reach + queryTableBytes(spot);
-  assert.equal(flopQueryBytes(spot, 1), main + answer + upper + shard + 2 * reach, 'one worker has both parts');
-  for (const threads of [2, 3, 5]) assert.equal(flopQueryBytes(spot, threads), main + answer + upper + threads * (answer + shard + 2 * reach), `${threads} workers`);
-  for (const threads of [1, 2, 5]) assert.equal(flopBytes(spot, threads), estimateKernelBytes(spot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads));
-  // A decision with more actions counts them.
-  const standard = spotOf({ depth: 10, tree: 'standard' });
-  let widest = 0;
-  for (const T of standard.templateSet.templates) for (const count of T.childCount) widest = Math.max(widest, count);
-  // (a deal has one child in a template: what is widest is a decision)
-  assert.ok(widest >= 3);
-  assert.ok(flopQueryBytes(standard, 1) > 2 * (SOLUTION_LIMITS.maxPath + 2) * widest * 8 * Math.max(...standard.layout.counts));
+  // Three actions at most in the smallest tree (check, the bet, all in), four in a wider one.
+  for (const [spot, actions] of [[spotOf({ depth: 10 }), 3], [spotOf({ depth: 40, tree: 'standard' }), 4]]) {
+    let widest = 0;
+    // (a deal has one child in a template: what is widest is a decision)
+    for (const T of spot.templateSet.templates) for (const count of T.childCount) widest = Math.max(widest, count);
+    assert.equal(widest, actions);
+    const reach = 8 * Math.max(...spot.layout.counts);
+    // The answer of one decision.
+    const answer = actions * reach;
+    const main = 2 * (SOLUTION_LIMITS.maxPath + 1 + 1) * answer + 3 * reach;
+    const choice = laneChoice(spot.templateSet.templates, null, false);
+    const upper = queryArenaVectors(spot, choice, false) * reach + queryTableBytes(spot);
+    const shard = queryArenaVectors(spot, choice, true) * reach + queryTableBytes(spot);
+    assert.equal(flopQueryBytes(spot, 1), main + answer + upper + shard + 2 * reach, 'one worker has both parts');
+    for (const threads of [2, 3, 5]) assert.equal(flopQueryBytes(spot, threads), main + answer + upper + threads * (answer + shard + 2 * reach), `${threads} workers`);
+    for (const threads of [1, 2, 5]) assert.equal(flopBytes(spot, threads), estimateKernelBytes(spot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads));
+  }
 });
 
 test('a flop solve is admitted on the most workers with which it fits, and refused when one does not', () => {

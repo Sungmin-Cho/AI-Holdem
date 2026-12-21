@@ -110,6 +110,8 @@ function service({ presets = PRESETS } = {}) {
     if (refusal) delete svc.refusals[route];
     const answer = structuredClone(refusal ?? answers[route]?.(body) ?? no('NOT_FOUND'));
     if (hold?.answered) await hold.go.promise;
+    // (What was done and could not be said: the answer is another by the time it is written.)
+    if (hold && svc.answerWith) { const said = svc.answerWith; svc.answerWith = null; return { ok: false, status: 409, json: async () => said }; }
     return { ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer };
   };
   /** Keeps the next request `match` picks: its answer (made already) with `answered`, or the request itself. */
@@ -155,7 +157,8 @@ async function open(t, { svc = service(), search = '' } = {}) {
   const paintErrors = [];
   const $ = (id) => doc.getElementById(id);
   const views = kept($('lab-view'));
-  const lines = kept($('solve-line'));
+  const solveLine = $('solve-line'); // (read off the element itself: a test may keep the page from finding it)
+  const lines = kept(solveLine);
   const [notes, estimates, statuses] = [$('solve-note'), $('flop-estimate'), $('lab-status')].map(kept);
   const controller = mountLab({ doc, location: { href: `http://127.0.0.1:1/lab.html${search}#token=${TOKEN}`, reload() {} }, history: { replaceState() {} }, fetcher: svc.fetcher,
     controllerOptions: { setTimer: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.live = false; },
@@ -168,7 +171,7 @@ async function open(t, { svc = service(), search = '' } = {}) {
   await until(() => $('f-seated').children.length > 0, 'the presets arrived');
   await controller.settled();
   const page = { svc, doc, $, controller, views, lines, notes, estimates, statuses, timers,
-    view: () => $('lab-view').textContent, line: () => $('solve-line').textContent, status: () => $('lab-status').textContent,
+    view: () => $('lab-view').textContent, line: () => solveLine.textContent, status: () => $('lab-status').textContent,
     estimate: () => $('flop-estimate').textContent,
     live: () => timers.filter((timer) => timer.live),
     // The next look at the solve comes due.
@@ -183,7 +186,13 @@ async function open(t, { svc = service(), search = '' } = {}) {
     press: (label) => { const b = [...$('lab-view').querySelectorAll('button')].find((node) => node.textContent === label); assert.ok(b, `no "${label}" button on screen`); b.click(); },
     // Goes on after an action of the node on screen.
     after: (label) => { const row = [...$('lab-view').querySelectorAll('.lab-action')].find((node) => node.querySelector('.lab-action-label').textContent === label); assert.ok(row, `no "${label}" on screen`); row.querySelector('button').click(); },
-    settled: () => controller.settled() };
+    settled: () => controller.settled(),
+    // From now on no paint gets further than the solve's line; the function it gives lets them again, and paints.
+    breakPaint: () => {
+      const lookup = doc.getElementById;
+      doc.getElementById = (id) => { if (id === 'solve-line') throw new Error('a paint that fails'); return lookup.call(doc, id); };
+      return () => { doc.getElementById = lookup; assert.ok(paintErrors.length > 0, 'a paint did fail'); paintErrors.length = 0; controller.repaint(); };
+    } };
   return page;
 }
 /** A flop spot made from the form. */
@@ -620,8 +629,14 @@ test('no answer about a flop that was asked for before the flop left the screen 
       if (!locks) nothing('as it leaves');
       if (order === 'away' || locks) {
         held.go();
+        // (What was answered before the run was heard of may be drawn until it is, and nothing from then on.)
+        if (locks) {
+          for (let round = 0; round < 400 && !page.controller.state.locked; round += 1) await turnOver();
+          // (A page that has nothing to take off, for the first spot was refused and no number said why, does not ask.)
+          assert.equal(page.controller.state.locked, !(what === 'the first spot' && refusal?.code === 'LAB_BUSY'), `${name}: locked`);
+          for (const box of Object.keys(OLD)) since[box] = page[box].length;
+        }
         await page.settled();
-        if (locks) for (const box of Object.keys(OLD)) since[box] = page[box].length;
         nothing('while it is away');
         // (That it failed is not said of it either, until it is back.)
         assert.doesNotMatch(page.line(), /실패/, name);
@@ -742,6 +757,46 @@ test('a flop solve that was told to go on and could not is asked about at once, 
   }
 });
 
+test('a look at a flop solve that is due waits for its turn: nothing that ends before it puts it off', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.svc.failed = true;
+  const estimate = page.svc.hold('/api/lab/estimate');
+  page.pick('flop-threads', '2');
+  await estimate.reached;
+  await page.poll({ wait: false });
+  estimate.go();
+  await page.settled();
+  assert.equal(page.line(), '풀이가 실패했습니다.');
+  assert.doesNotMatch(page.view(), NODE);
+});
+
+test('a flop solve told to go on just as a measurement run opens can be stopped: whether it runs is not known', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  assert.equal(page.$('solve-stop').hidden, true);
+  // It goes on, and that is not said.
+  const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
+  page.$('solve-more').click();
+  await held.reached;
+  page.svc.locked = 'GRID_LOCKED';
+  page.svc.answerWith = { ok: false, code: 'GRID_LOCKED' };
+  held.go();
+  await page.settled();
+  for (let k = 0; k < 2; k += 1) {
+    assert.deepEqual([page.line(), page.$('solve-stop').hidden, page.$('solve-stop').disabled], [LAB_FLOP_LOCKED_KO, false, false]);
+    await page.poll();
+  }
+  page.$('solve-stop').click();
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/stop').length, 1);
+  // Once the run is over it says how it stands, and that is what counts.
+  page.svc.locked = null;
+  page.checkGate();
+  await page.settled();
+  assert.equal(page.$('solve-stop').hidden, page.svc.solve.state !== 'running');
+});
+
 test('a flop solve found at another iteration: the node that was read before is off the screen before the new one is asked for', async (t) => {
   const page = await open(t);
   await stoppedFlop(page);
@@ -859,6 +914,49 @@ test('a stopped flop solve that failed since: nothing of it is drawn again, whic
     assert.doesNotMatch(page.view(), NODE);
     assert.equal(page.line(), '풀이가 실패했습니다.');
   });
+});
+
+test('a paint that fails leaves nothing of a flop on the screen, whatever the page went on to; the next one that does not shows how it stands', async (t) => {
+  const river = (page) => { page.pick('f-street', 'river'); page.$('spot-form').dispatch('submit'); };
+  const steps = {
+    'a river spot takes its place': [stoppedFlop, river, /중지함|풀이 중|준비/],
+    'a river spot takes its place, and the page is covered': [stoppedFlop, async (page) => { river(page); await page.settled(); page.endMinute(); }, null],
+    'the solve failed': [stoppedFlop, (page) => { page.svc.failed = true; return page.poll(); }, /풀이가 실패했습니다/],
+    'the solve is gone': [stoppedFlop, (page) => { page.svc.solve = null; return page.poll(); }, null],
+    'the solve moved on': [stoppedFlop, (page) => { page.svc.at(80, 'done'); page.after('체크'); }, /반복 80/],
+    'another view': [stoppedFlop, (page) => { page.controller.setView('opponent'); }, /반복 40/],
+    'another flop spot': [stoppedFlop, (page) => page.$('spot-form').dispatch('submit'), null],
+    'other settings': [flopSpot, (page) => page.pick('flop-threads', '2'), null],
+  };
+  for (const [what, [from, step, line]] of Object.entries(steps)) await t.test(what, async (tt) => {
+    const page = await open(tt);
+    await from(page);
+    const mend = page.breakPaint();
+    await step(page);
+    await page.settled();
+    assert.doesNotMatch(page.view(), NODE);
+    assert.doesNotMatch(`${page.line()}${page.$('solve-note').textContent}`, MEASURED);
+    assert.equal(page.estimate(), '');
+    mend();
+    await page.settled();
+    if (line) assert.match(page.line(), line);
+  });
+});
+
+test('another view and back while the other one is still on its way: that answer is not drawn, and the view is read again', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  const other = page.svc.hold('/api/lab/node');
+  page.controller.setView('opponent');
+  await other.reached;
+  await turnOver();
+  assert.equal(page.controller.state.node, null);
+  const at = page.views.length;
+  page.controller.setView('strategy');
+  other.go();
+  await page.settled();
+  assert.deepEqual(page.views.slice(at).filter((text) => /팟 40002BB/.test(text)), []);
+  assert.match(page.view(), /팟 40003BB/);
 });
 
 test('a node of a flop solve still on its way when its place on screen is left, and comes back, is not drawn; one that says the solve failed takes everything off', async (t) => {

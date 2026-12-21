@@ -141,8 +141,8 @@ function sendError(res, error) {
     // Which all-in table a refusal is about (the page marks only that one).
     ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
 }
-// Whether anything in a request that was read (its query, or its body) names a flop: an id says so itself, wherever it
-// stands, and a spot to be made by its street.
+// Whether anything in fields that were read (a query's, or a body's) names a flop: an id says so itself, wherever it stands,
+// and a spot to be made by its street.
 function saysFlop(fields) {
   if (fields.some(([key, value]) => key === 'street' && value === 'flop')) return true;
   const rest = fields.flat();
@@ -162,13 +162,19 @@ function labSend(res) {
   send.refuse = (error) => sendError(res, error);
   return send;
 }
-async function readJsonBody(req, res) {
+// What a body says, once it can be read (undefined: that was answered already), and that it is an object, as every one must be.
+async function readJson(req, res) {
   const raw = await readRawBody(req, res);
-  if (raw === null) return null;
-  let body;
-  try { body = JSON.parse(raw); } catch { fail('BAD_JSON'); }
+  if (raw === null) return undefined;
+  try { return JSON.parse(raw); } catch { return fail('BAD_JSON'); }
+}
+function objectBody(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail('BAD_JSON');
   return body;
+}
+async function readJsonBody(req, res) {
+  const body = await readJson(req, res);
+  return body === undefined ? null : objectBody(body);
 }
 function typedBody(body, fields, required = []) {
   if (Object.keys(body).some((key) => !Object.hasOwn(fields, key))) fail('USAGE');
@@ -240,6 +246,8 @@ const LAB_FIELDS = {
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
+// Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make.
+const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -308,21 +316,25 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         if (!labOffered) fail('NOT_FOUND');
         const route = url.pathname.slice('/api/lab/'.length);
         const send = labSend(res);
-        // Whether the request names a flop, in its query or its body: whatever it is told from here on is then said inside
-        // the lab's gate, a refusal of its form included, and what it is told of something else.
-        // (`tell`: what the lab has not said itself. Of a flop solve it has, in its gate: nothing is left to write then.)
-        const named = saysFlop([...url.searchParams]);
+        // Whether the request names a flop, in its query or its body. Whatever it is told from here on is then said inside the
+        // lab's gate: an answer by the lab itself (`tell` writes what it has not), and a refusal, that of its form included, by
+        // the catch below. A flop can be named where a request says which spot or solve it is about, or whose place it asks for;
+        // anywhere else it is a form no route has, refused before anything is done.
+        const query = [...url.searchParams];
+        const named = saysFlop(query);
         send.flop = named;
-        const tell = async (payload) => { if (send.flop && !res.headersSent) await labOf().tell(payload, send); else send(payload); };
+        const tell = (payload) => { if (!send.flop) send(payload); };
+        const nowhereElse = (fields) => { if (saysFlop(fields)) fail('USAGE'); };
         try {
           if (req.method === 'GET') {
+            nowhereElse(route === 'solve' ? query.filter(([key]) => key !== 'id') : query);
             const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
-            if (route === 'presets') { await tell(labOf().presets()); return; }
-            if (route === 'gate') { await tell(await labOf().gate()); return; }
+            if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
+            if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
             if (route === 'solve') {
               const id = one('id');
               if (!labId(id)) fail('USAGE');
-              await tell({ solve: await labOf().status(id, send) }); return;
+              tell({ solve: await labOf().status(id, send) }); return;
             }
             if (route === 'pushfold-solve') {
               const id = one('id');
@@ -332,16 +344,20 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
             if (route === 'hand') {
               const handNo = one('hand');
               if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
-              await tell(await labOf().hand({ gameId: one('game'), handNo: Number(handNo) })); return;
+              sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
             }
             fail('NOT_FOUND');
           }
           if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
           // (A body that cannot be read is refused as it is, whatever else the request says.)
           send.flop = false;
-          const body = await readJsonBody(req, res); if (body === null) return;
+          const read = await readJson(req, res); if (read === undefined) return;
+          const fields = read !== null && typeof read === 'object' ? Object.entries(read) : [['', read]];
           // A trainer answer names a question only: which solve it is an answer to, the lab says.
-          send.flop = named || saysFlop(Object.entries(body)) || (route === 'answer' && labOf().answersFlop?.() === true);
+          send.flop = named || saysFlop(fields) || (route === 'answer' && labOf().answersFlop?.() === true);
+          const body = objectBody(read);
+          nowhereElse(query);
+          nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
           // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
           // gate); between the two only this request's own body is read.
           typedBody(body, ...LAB_FIELDS[route]);
@@ -350,11 +366,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // Three cards are a flop's board, and a flop has no line before it.
           if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
           const service = labOf();
-          if (route === 'solve') await tell({ solve: await service.solve(body, send) });
-          else if (route === 'pushfold-solve') await tell(await service.pushfoldSolve(body, send));
-          else if (route === 'pushfold-stop') await tell(service.pushfoldStop(body.id));
+          if (route === 'solve') tell({ solve: await service.solve(body, send) });
+          else if (route === 'pushfold-solve') tell(await service.pushfoldSolve(body, send));
+          else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
           else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
-          else if (route === 'stop') await tell({ solve: await service.stop(body.solveId, send) });
+          else if (route === 'stop') tell({ solve: await service.stop(body.solveId, send) });
           else if (route === 'spot') await service.spot(body, send);
           else if (route === 'hand-spot') await service.handSpot(body, send);
           else if (route === 'spot-edit') await service.editSpot(body, send);
