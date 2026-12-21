@@ -17,10 +17,10 @@
 // worker whose end is not seen within `terminateMs` stays owned, and close() tries again. Nothing half done leaves.
 import { addAbortListener } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf } from '../training/solver/kernel-base.js';
+import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf, wholeTyped } from '../training/solver/kernel-base.js';
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createPart } from '../training/solver/kernel.js';
-import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
+import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
 import { chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
 
@@ -202,6 +202,18 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
     diagnostics: { lanes: [lanesOf(local.parts.upper, 'upper'), lanesOf(local.parts.shard, 'shard')] },
     iterate: () => operate(() => local.solver.iterate()),
     exploitability: () => operate(() => local.solver.exploitability()),
+    // Queries (kernel-split.js): checked before the operation, so a refusal leaves the solve as it was. What was read of
+    // the addresses and the reach then is what the solver is given: nothing the caller holds is read twice.
+    strategies(addresses) {
+      let found;
+      try { found = strategyQuery(spot, local.plan, addresses); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => local.solver.strategies(found.map(({ address }) => address)));
+    },
+    valuesBelow(address, pl, opp) {
+      let query;
+      try { query = valuesQuery(spot, local.plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => local.solver.valuesBelow(query.at.address, pl, query.opp));
+    },
     /**
      * A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. Refused
      * by pages() as an operation would be: end() breaks the solve below with the same failure.
@@ -387,34 +399,48 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
       reported.forEach(({ blocks, fold, showdown }, k) => lanesSeen.push({ role: names[k], worker: h, forced: lanes, blocks, fold, showdown }));
     });
     if (shards) {
+      // `count` tasks, at most `active` running at a time (as the number stands when each lane takes its next), in order.
+      const inTurns = async (count, run) => {
+        let next = 0;
+        const lane = async () => { while (next < count) { const k = next; next += 1; await run(k); } };
+        await Promise.all(Array.from({ length: Math.min(active, count) }, lane));
+      };
       const spares = records.map(() => [null, null]);
       const limit = [2 * internal.bound * size[1], 2 * internal.bound * size[0]];
       const transport = {
         sync: false,
-        async eval({ previous, pl, mode, reach }) {
+        async eval({ previous, pl, mode, reach, slots = null }) {
           // At most `active` workers have a request at a time, as the number stands now: the rest wait for theirs, in
           // order. What comes back is summed in the order of the plan, whenever it came.
           const outs = new Array(records.length);
           const evaluate = (record, h) => {
             const spare = spares[h][pl];
-            const body = spare ? { previous, pl, mode, reach, spare } : { previous, pl, mode, reach };
+            const body = { previous, pl, mode, reach, ...(spare ? { spare } : {}), ...(slots === null ? {} : { slots }) };
             return request(record, 'eval', 'outs', body, spare ? [spare.buffer] : []).then(({ answer }) => {
               const buffer = answer.buffer;
-              const typed = plainTyped(buffer, 'Float64Array');
-              if (!typed || typed.length !== plan.entries[h].length * size[pl]) {
-                throw coded('SOLVER_WORKER_FAILED', 'child vectors of the wrong shape');
-              }
+              // The whole of its buffer: it is kept (as the next request's spare).
+              const typed = wholeTyped(buffer, 'Float64Array', plan.entries[h].length * size[pl]);
+              if (!typed) throw coded('SOLVER_WORKER_FAILED', 'child vectors of the wrong shape');
               // Before anything is summed or updated: a finite value can still be out of any traversal's range.
               for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(buffer[i]) <= limit[pl])) throw coded('SOLVER_WORKER_FAILED', 'a child value is out of range');
               spares[h][pl] = buffer;
               outs[h] = buffer;
             });
           };
-          let next = 0;
-          const inTurn = async () => { while (next < records.length) { const h = next; next += 1; await evaluate(records[h], h); } };
-          await Promise.all(Array.from({ length: Math.min(active, records.length) }, inTurn));
+          await inTurns(records.length, (h) => evaluate(records[h], h));
           return outs;
         },
+        // A query's strategies, holder by holder, and an entry's values: checked here as a worker's answer, as `outs` is
+        // above (and again by the order, kernel-split.js, as anything a transport gives it).
+        // At most `active` holders are asked at a time, as `eval` asks them.
+        async strategies({ groups }) {
+          const answers = new Array(groups.length);
+          await inTurns(groups.length, (k) => request(records[groups[k].holder], 'strategy', 'strategies', { addresses: groups[k].addresses })
+            .then(({ answer }) => { answers[k] = checkedStrategies(answer.buffers, groups[k].lengths); }));
+          return answers;
+        },
+        values: ({ holder, address, pl, opp, actions }) => request(records[holder], 'values', 'values', { address, pl, opp })
+          .then(({ answer }) => checkedValues(answer.buffers, actions, pl)),
       };
       split = createSplitSolver({ spot, plan, upper, transport, utility: internal });
     }
@@ -452,6 +478,35 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     }
     state = 'ready';
     return value;
+  }
+
+  // A worker's query answers (a whole worker's or a holder's), checked as kernel-split.js checks what a transport gives
+  // it: their shape and range, each the whole of its buffer (they are kept as they came), no two in one buffer (each is
+  // the answer for its own decision or child). `lengths` are the strategies' (actions x hands of the player), in order.
+  const apart = (list, what) => {
+    if (new Set(list.map((value) => value.buffer)).size !== list.length) throw coded('SOLVER_WORKER_FAILED', `${what} share a buffer`);
+    return list;
+  };
+  function checkedStrategies(buffers, lengths) {
+    const list = listOf(buffers, lengths.length);
+    if (list === null) throw coded('SOLVER_WORKER_FAILED', 'strategies');
+    return apart(list.map((value, k) => {
+      const typed = wholeTyped(value, 'Float64Array', lengths[k]);
+      if (!typed) throw coded('SOLVER_WORKER_FAILED', 'a strategy of the wrong shape');
+      for (let i = 0; i < typed.length; i += 1) if (!(value[i] >= 0 && value[i] <= 1)) throw coded('SOLVER_WORKER_FAILED', 'a strategy is out of range');
+      return value;
+    }), 'strategies');
+  }
+  function checkedValues(buffers, actions, pl) {
+    const list = listOf(buffers, actions);
+    if (list === null) throw coded('SOLVER_WORKER_FAILED', 'values');
+    const limit = 2 * internal.bound * size[1 - pl];
+    return apart(list.map((value) => {
+      const typed = wholeTyped(value, 'Float64Array', size[pl]);
+      if (!typed) throw coded('SOLVER_WORKER_FAILED', 'values of the wrong shape');
+      for (let i = 0; i < typed.length; i += 1) if (!(Math.abs(value[i]) <= limit)) throw coded('SOLVER_WORKER_FAILED', 'a value is out of range');
+      return value;
+    }), 'values');
   }
 
   // A worker's exploitability answer: the gap (chip EV) or two gains, each value read once.
@@ -498,6 +553,26 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
     },
     exploitability() {
       return operate(() => (shards ? split.exploitability() : request(whole, 'exploitability', 'value').then(valueOf)), (value) => value);
+    },
+    /**
+     * The average strategies of the decisions at `addresses` (kernel-split.js resolveAddress), as cfr.js gives them.
+     * Checked before anything is asked of a worker: a refusal leaves the solve as it was. Nothing is written. What was
+     * read of the addresses then (plain copies) is what is passed on or sent: a worker gets the numbers that were checked.
+     */
+    strategies(addresses) {
+      let found;
+      try { found = strategyQuery(spot, plan, addresses); } catch (error) { return Promise.reject(asCoded(error)); }
+      const read = found.map(({ address }) => address);
+      return operate(() => (shards ? split.strategies(read)
+        : request(whole, 'strategy', 'strategies', { addresses: read }).then(({ answer }) => checkedStrategies(answer.buffers, found.map(({ actions, player }) => actions * size[player])))), (value) => value);
+    },
+    /** Player `pl`'s values at each child of its decision at `address`, from the opponent's reach `opp` (as cfr.js valuesAt). */
+    valuesBelow(address, pl, opp) {
+      let query;
+      try { query = valuesQuery(spot, plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      const read = query.at.address;
+      return operate(() => (shards ? split.valuesBelow(read, pl, query.opp)
+        : request(whole, 'values', 'values', { address: read, pl, opp: query.opp }).then(({ answer }) => checkedValues(answer.buffers, query.at.actions, pl))), (value) => value);
     },
     /** A copy of the storage in canonical order. The workers keep theirs and the solve can go on. */
     copyStorage() {
