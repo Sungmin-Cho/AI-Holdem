@@ -136,6 +136,34 @@ test('#437: a lock read `unknown` while the same lock, pid and recorded start ti
     }
   });
 
+  await t.test('unknown at the end of a verification, then an absent lock, stays refused when a descriptor read has to be made again', async () => {
+    // The order the wait must not lose the verdict in: call 2 (the verification's last read) unknown, call 3 absent, and a
+    // descriptor read that is refused once as a read to make again (a reclaim pending) right after it. Whatever else is read
+    // meanwhile, the owner reads alive again afterwards: it must not be adopted on the strength of that.
+    const file = path.join(fs.realpathSync(storeDir), '.training', 'study-service.json');
+    const realOpen = fs.openSync;
+    let armed = false, refused = 0;
+    fs.openSync = function openSync(target, ...rest) {
+      if (armed && refused === 0 && String(target) === file) {
+        refused += 1;
+        throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT'), { code: 'STUDY_DESCRIPTOR_CORRUPT', reclaimPending: true });
+      }
+      return realOpen.call(this, target, ...rest);
+    };
+    const { calls, restore } = await withReader(api, (call, real) => {
+      if (call === 3) { armed = true; return null; }
+      return call === 2 ? { ...real, status: 'unknown' } : real;
+    });
+    fetched.length = 0;
+    globalThis.fetch = (url, ...rest) => { fetched.push(String(url)); return realFetch(url, ...rest); };
+    let error;
+    try { error = await failureOf(api.inspectStudyService(storeDir)); } finally { restore(); fs.openSync = realOpen; globalThis.fetch = realFetch; }
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.match(error.message, /owner absent/);
+    assert.deepEqual(calls, ['real', 'unknown', 'absent'], 'nothing read after the absent lock');
+    assert.equal(fetched.length, 2, 'one verification only');
+  });
+
   await t.test('a changed valid descriptor stays refused when the lock reads unknown at the end of the verification', async () => {
     const file = path.join(storeDir, '.training', 'study-service.json');
     const original = fs.readFileSync(file, 'utf8');
