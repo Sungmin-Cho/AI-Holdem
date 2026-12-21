@@ -36,20 +36,23 @@ function coded(code, message) {
 }
 const round = (value, digits) => { const k = 10 ** digits; return Math.round(value * k) / k; };
 
-export function createSolution({ spec, tree, solver, hands }) {
+export function createSolution({ spec, tree, solver, hands, structure = null }) {
   const size = solver.size;
   const rootBoard = spec.board.map((card) => cardInt(card));
   const opponentActs = new Map();
-  // Whether the opponent of `p` still has a decision somewhere below a node.
+  // Whether the opponent of `p` still has a decision somewhere below a node. A tree made as it is read (kernel-tree.js
+  // lazyTree) gives it by template, without walking the tree.
   function opponentDecides(node, p) {
     if (node.type !== 'decision' && node.type !== 'chance') return false;
+    if (structure) return structure.opponentDecides(node, p);
     let memo = opponentActs.get(node);
     if (!memo) opponentActs.set(node, memo = [null, null]);
     if (memo[p] === null) memo[p] = (node.type === 'decision' && node.player !== p) || node.children.some((child) => opponentDecides(child, p));
     return memo[p];
   }
-  // The most decisions one player can meet between the root and the end of a hand.
+  // The most decisions one player can meet between the root and the end of a hand (by template for a lazy tree).
   const deepest = [0, 1].map((p) => {
+    if (structure) return structure.deepest(p);
     const depth = (node) => (node.type === 'decision' || node.type === 'chance'
       ? (node.type === 'decision' && node.player === p ? 1 : 0) + Math.max(...node.children.map(depth)) : 0);
     return Math.max(1, depth(tree.root));

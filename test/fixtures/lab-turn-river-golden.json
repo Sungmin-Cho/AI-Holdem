@@ -1,0 +1,334 @@
+{
+ "recordedFrom": "1a14f51",
+ "node": "v22.23.2",
+ "steps": [
+  [
+   "presets",
+   "69719a8a69b1d6e56be70c7d5879eaa7acd60eff4275e1d83bbb1e62b58744c2"
+  ],
+  [
+   "river spot",
+   "2d8d569df92e902ce2c2ab5b2acfa9aed1b4ec8befaf36326791f4d9b6690f22"
+  ],
+  [
+   "river ranges",
+   "a50e9ae6b52c4d4dc5ed7b245be027625eb084d1dfef8394ce4b336f0a3195e0"
+  ],
+  [
+   "river solve",
+   "a50bf7bcfc7168ee6c60c63e5a0d245f1d7444f04be96ff7cb0f1fdef59c24d7"
+  ],
+  [
+   "river settled",
+   "e0e5038dc26078f7dae5630586d9c383315fa8c4648bdc015b607888dbc4af45"
+  ],
+  [
+   "river node []",
+   "05818aee0fb70af19dbc1471f2af7c7e4a7e892383734e7e375d9681f9704105"
+  ],
+  [
+   "river node [0]",
+   "7fbb17b6c74ab40339d251e9dc8d4c32cbb2bd98a89ca3b16169d3a8d1180677"
+  ],
+  [
+   "river node [1]",
+   "7492b8a8447711145fa2836275efbc61d924c0bde85a1b0428246f2fed700c44"
+  ],
+  [
+   "river node [0,1]",
+   "612f17f8fce6a46e29e6b2a8b9679ae8d470d9762e65d31a6a6b9f3c53249d7b"
+  ],
+  [
+   "river node [1,0]",
+   "3211f800f61ccd5d2bd0f4a8494b625e6c37d60ab0b84bee98a8ea2e5499373c"
+  ],
+  [
+   "river node hand",
+   "53f2ef2f638e3793dac163f1eb9b799a1075cadeaf3e440762277abe04e6d0e1"
+  ],
+  [
+   "river node outside hand",
+   "ae82a6d5fa06339dd27f33a6116fd100b95c8c00315671792fa6163b80567706"
+  ],
+  [
+   "river node class",
+   "dffc86ecb6dbe82afa6e3d13d096f2a5540b9ae00dbe0040ca43f4a129472be5"
+  ],
+  [
+   "river grade",
+   "120b0219182f789c2cfdfa35ed9769a4bfc0501f7042ca95439f2061b9b7a3a2"
+  ],
+  [
+   "river deal",
+   "cdd53a21193dfd7ed0faa4e0acec607d5ba85fc71d4c9a64a2a0d8eea080076d"
+  ],
+  [
+   "river answer",
+   "b6edd48909fd91874ffafbbf7a1857c79349d8cfb3a98abe7f3e8b7ee1938fbc"
+  ],
+  [
+   "river deal side 1",
+   "2ef47d8ad0c7aa4c2f581be54286f864c4e2a9289f08ee071f74a8e5ccc75b09"
+  ],
+  [
+   "river more solve",
+   "43f23995bd2c0c9c53bc2110fa8ecbe490985d69c85c7bcf47710c21036b3b4f"
+  ],
+  [
+   "river more settled",
+   "13275c7f647e367452c146a7edb9fa192f1c6695c46e1251e87b6a9ce6b22710"
+  ],
+  [
+   "river node after more",
+   "75057d3390f933c2f90c079e44d4d156d4cb30031655b3ca144e251e6272e39b"
+  ],
+  [
+   "river stop",
+   "ef1269620e5146042c38aab0221cb514d2bf8700c91f72b9e597f1727aff2014"
+  ],
+  [
+   "river lab-trainer.json",
+   "364dcacbbea4ae407cb822ed94e45ba08c567c1c44693d6f5746636df436da42"
+  ],
+  [
+   "river grid-exposures.json",
+   "e690fcdcd41e60d0d8d565bf1921f2f32dd7fced07eb82d78cf5dbb440c30fd1"
+  ],
+  [
+   "river grid-exposure-log.json",
+   "ee96a6d3e179ee019485b273801d49b045ddb9e4f5373ba29f0421f61bf29170"
+  ],
+  [
+   "turn spot",
+   "8c78da54906914f45a5ee236eec8529c4ceea68e96a4537f60366d97e81bf64c"
+  ],
+  [
+   "turn ranges",
+   "ce4865f110299abd5b3ec68e05615ac85cc7178d80c2c377a63016775c47a133"
+  ],
+  [
+   "turn solve",
+   "4510e1018bf85958156b2f488102482fb1a3f5d8606019bd7db6552f6a085cb1"
+  ],
+  [
+   "turn settled",
+   "eee8ad4474641e8f4e0c686e3bb4a608b940c0758ae11b7a6778b96e60e130c8"
+  ],
+  [
+   "turn node []",
+   "14549a633ae44e3f38eba4d8f896e9968e1119c5e404407d953886337f514fab"
+  ],
+  [
+   "turn node [0]",
+   "4d2939ab5d1fc731afbbf706e013b7ec725c04218c952db1a91a593f8fdbb34b"
+  ],
+  [
+   "turn node [1]",
+   "f60b0a4e3ef7838e94a020bc3038cd9d528e8b13796342d6b8b01ba22f8e0edc"
+  ],
+  [
+   "turn node [0,0]",
+   "c94e91cb541479b8781d8f7d48e303385e0c1f119ec8b165f9ea3e92f84db76d"
+  ],
+  [
+   "turn node [0,0,\"2c\"]",
+   "6cfca64a82419bf437d57066352c041ea2fb37f08f7866c028679eb405cfe7d7"
+  ],
+  [
+   "turn node [0,0,\"2c\",0]",
+   "3bc1b8395df8aa91ee3b820e889a4fd694200516591228d62679c171b53167c3"
+  ],
+  [
+   "turn node hand",
+   "4cd7077aad4d5dd548bc1187226815f16ff1f48b8436e48b1c17b12e7e5477ff"
+  ],
+  [
+   "turn node outside hand",
+   "2280be86396d6ce7f50032e16ba96e3ff2fa42bc65e708cf5a295d16e7c0af92"
+  ],
+  [
+   "turn node class",
+   "cf0289382a35a94e04e9d190b6ab23a3036e33e569071b898546572db6824737"
+  ],
+  [
+   "turn grade",
+   "31ef45f4ecddae3efa6e7eec26ed057fde8796dc487ed5d5a9ec4b99fabff71d"
+  ],
+  [
+   "turn deal",
+   "7375e45e22c70ec4e64a16083887f79310dbcb196f69353512d1de9b553f1d85"
+  ],
+  [
+   "turn answer",
+   "2c4a8f59108dda21bc112e3345e76b02c95092a9921b2cb461fd5e670d6434c7"
+  ],
+  [
+   "turn deal side 1",
+   "6ee24819c0d38b570f719379353b50247f540c94d6bb83f743f09b29063027fb"
+  ],
+  [
+   "turn more solve",
+   "325bd259f4063992143e8fee6df8702787229c9ab858483eb353b11645310533"
+  ],
+  [
+   "turn more settled",
+   "2478f2b22fe092ef95cf6147b2bded1f148f43b1900b149b00f421f1635315b0"
+  ],
+  [
+   "turn node after more",
+   "3f1dff4490c5e970a63c3494224e3f8ada680cfa9c2e49dbe059e70524fad77f"
+  ],
+  [
+   "turn stop",
+   "349ec5c5cae46f41fc592cae4b8e06e4acbbf4a361ebfeecc1c6829282ce84ec"
+  ],
+  [
+   "turn lab-trainer.json",
+   "effd87b5a05bedda0a5e5b533a9a33535923586ba0ead1de55a3469dec95641d"
+  ],
+  [
+   "turn grid-exposures.json",
+   "e690fcdcd41e60d0d8d565bf1921f2f32dd7fced07eb82d78cf5dbb440c30fd1"
+  ],
+  [
+   "turn grid-exposure-log.json",
+   "ee96a6d3e179ee019485b273801d49b045ddb9e4f5373ba29f0421f61bf29170"
+  ],
+  [
+   "turn standard spot",
+   "af46e4e16a3e5f5bd546afd239a368ca5aab6dd6b5c26cbd56b446153f5ca460"
+  ],
+  [
+   "turn standard ranges",
+   "f0a709d7bb0e5e3bcefa5e72f89988e2917452454d72c8fb50bf173eab8b8bff"
+  ],
+  [
+   "turn standard solve",
+   "33b021dd1137aefc29a0bc73020a2fcbae0dd009a8297eda015c0834f8232554"
+  ],
+  [
+   "turn standard settled",
+   "94035c0bf61a7a03a0d302099a16ad540bfec7d9508e0cfaf58204054e964bd3"
+  ],
+  [
+   "turn standard node []",
+   "caa69b9c1f6750b32dd83d542b5a7099078e497dc3ea36bec6a4723cd863b5b7"
+  ],
+  [
+   "turn standard node [0]",
+   "739e95acd251cdf4d28fc319b3bedf05362bb33324a57c33e9f937da9317837d"
+  ],
+  [
+   "turn standard node [1,0]",
+   "cdafd3c39803ee886c7cde8bbf3145f7e002bd852d69da849a2115422e5774a5"
+  ],
+  [
+   "turn standard node [0,0,\"Jh\"]",
+   "5649c59de83caf2843039c2aa54b0ac7d9564877bc09a5459bf3e08e5de8afc4"
+  ],
+  [
+   "turn standard node hand",
+   "49416447fc168747d27a292f5acf625ff23460e1eda689e2e6916605e2e40835"
+  ],
+  [
+   "turn standard node outside hand",
+   "ace2359f3df56985b92a936aa2cabcadefc6dafa1c541ed1efd30db567921e3c"
+  ],
+  [
+   "turn standard node class",
+   "39540e72a87db984e06ee3b8f280584492528d4436558f048d4e7f091d5763c8"
+  ],
+  [
+   "turn standard grade",
+   "403561ce2415cf54b2ab7db306340bf175698684d491a9707a9db6f3999755dd"
+  ],
+  [
+   "turn standard deal",
+   "927304a420fad9bb9cc0cb8e3e1db934d7387b6b3a513e9b8f9707827ee4a850"
+  ],
+  [
+   "turn standard answer",
+   "8d199beb0a219a33542cfbe744b0eb6bbf51a828255338c965a05299f17ed899"
+  ],
+  [
+   "turn standard deal side 1",
+   "93fdfb12729ad799cad1f8684fa4af6d7b7dd2e6315325536bfb774c55fd1b09"
+  ],
+  [
+   "turn standard more solve",
+   "57e3e47f6812e0431d890ac2c9c791809ce5d91a3cb6a76475b491833aa33784"
+  ],
+  [
+   "turn standard more settled",
+   "cf1eb15afc73d90ae498f3f2c3d7f7ef3fd648221d3be77faaa9e0978be23415"
+  ],
+  [
+   "turn standard node after more",
+   "04e201557dadcef09eca219fb86121e78f9ea7d12f51404fba6cdfa2c7ab61a2"
+  ],
+  [
+   "turn standard stop",
+   "e3696300e1dcd9f4ec933ab066b76102e80450f9d84b282ef4ad4d6c1934e5b5"
+  ],
+  [
+   "turn standard lab-trainer.json",
+   "553e0c3cc20f9b85d9e60c0ff08c813169d7fca28e30700b6258419fa3efe60b"
+  ],
+  [
+   "turn standard grid-exposures.json",
+   "e690fcdcd41e60d0d8d565bf1921f2f32dd7fced07eb82d78cf5dbb440c30fd1"
+  ],
+  [
+   "turn standard grid-exposure-log.json",
+   "ee96a6d3e179ee019485b273801d49b045ddb9e4f5373ba29f0421f61bf29170"
+  ],
+  [
+   "edit base",
+   "7fba66088888409fe7eeb48db3a2ec1148bb55c893df3818fcf423d5ec4ec3d2"
+  ],
+  [
+   "edit",
+   "aae4a16eba8fc7384e40a167f8b3821de3059368c90df54b3f2d10a7854672ec"
+  ],
+  [
+   "edited solve",
+   "d47f8467c9f05da7f4e484c501ff037099ad73be38f20f7ee636721a84fee0f0"
+  ],
+  [
+   "edited settled",
+   "a1b018207fe30d58accdd05ddd6f91aecb7fd9906a735940fcb5af64a7828389"
+  ],
+  [
+   "edited node",
+   "e1059d05aad3792c0815338bce69ae673f437dd9cfc4f82532f00d522fd3ddde"
+  ],
+  [
+   "edited deal",
+   "64fc3b8c512bcf2019225fb95ba8d86d223cf2d48ff761c59718becb1a11b24b"
+  ],
+  [
+   "trainer history",
+   "7c5fd2007633db14bf3c2f94e03d63b13b37a676afeb23684e3eb82787358766"
+  ],
+  [
+   "end lab-trainer.json",
+   "553e0c3cc20f9b85d9e60c0ff08c813169d7fca28e30700b6258419fa3efe60b"
+  ],
+  [
+   "end grid-exposures.json",
+   "e690fcdcd41e60d0d8d565bf1921f2f32dd7fced07eb82d78cf5dbb440c30fd1"
+  ],
+  [
+   "end grid-exposure-log.json",
+   "ee96a6d3e179ee019485b273801d49b045ddb9e4f5373ba29f0421f61bf29170"
+  ]
+ ],
+ "threadMessages": {
+  "count": 523,
+  "sha256": "0d67949aecc43a35340bb517915300d17b0e10a5ca3ced98d8a621bd42ac7f1c"
+ },
+ "solverThreads": {
+  "started": 6,
+  "most": 2
+ }
+}
