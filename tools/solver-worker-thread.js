@@ -8,13 +8,28 @@
 // as those thrown here, as SOLVER_INTERNAL). The handler is exported so that tests can run it in the main thread
 // behind a fake worker.
 import { parentPort, workerData } from 'node:worker_threads';
-import { asCoded, isObject, plainTyped } from '../training/solver/kernel-base.js';
+import { asCoded, isObject, listOf, plainTyped } from '../training/solver/kernel-base.js';
 import { createPart } from '../training/solver/kernel.js';
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { checkUtility } from '../training/solver/kernel-utility.js';
 
 export const PROTOCOL = 1;
+
+function coded(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/** The slots of an evaluation: all of them (null), or distinct exits of the root block. */
+function slotsOf(slots, count) {
+  if (slots === null) return null;
+  if (!Array.isArray(slots)) throw coded('SOLVER_SPEC_INVALID', 'slots');
+  const list = listOf(slots, slots.length);
+  if (!list.every((s) => Number.isInteger(s) && s >= 0 && s < count) || new Set(list).size !== list.length) throw coded('SOLVER_SPEC_INVALID', 'slots');
+  return list;
+}
 
 const lanesOf = (part) => ({ forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown });
 
@@ -46,18 +61,21 @@ export function createWorkerHandler(role, post) {
     init({ spot: given, utility, lanes, entries }) {
       const spot = ownSpot(given);
       const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries });
-      held = { part, count: entries.length };
+      held = { part, count: entries.length, slots: spot.templateSet.templates[spot.templateSet.root].exits };
       return { type: 'ready', body: { bytes: part.storageBytes, cells: part.storageBytes / 8, lanes: [lanesOf(part)] } };
     },
-    eval({ previous, pl, mode, reach, spare }) {
+    eval({ previous, pl, mode, reach, spare, slots = null }) {
       const { part, count } = held;
       const length = count * part.size[pl];
       // The vector the coordinator has finished with comes back and is written again (no allocation per traversal).
       const outs = plainTyped(spare, 'Float64Array')?.length === length ? spare : new Float64Array(length);
       part.begin(previous);
-      part.evaluate(pl, mode, reach, outs);
+      part.evaluate(pl, mode, reach, outs, slotsOf(slots, held.slots));
       return { type: 'outs', body: { buffer: outs }, transfer: [outs.buffer] };
     },
+    // Queries of a stopped solve: nothing is written.
+    strategy: ({ addresses }) => vectors('strategies', listed(addresses).map((address) => held.part.averageAt(address))),
+    values: ({ address, pl, opp }) => vectors('values', held.part.valuesFrom(address, pl, opp)),
     copy: () => copied(held.part.pages()),
     export: () => exported(held.part.pages()),
   };
@@ -71,12 +89,20 @@ export function createWorkerHandler(role, post) {
       return { type: 'ready', body: { bytes, cells: bytes / 8, lanes: [lanesOf(upper), lanesOf(below)] } };
     },
     iterate: () => ({ type: 'done', body: { iteration: held.solver.iterate() } }),
+    strategy: ({ addresses }) => vectors('strategies', held.solver.strategies(addresses)),
+    values: ({ address, pl, opp }) => vectors('values', held.solver.valuesBelow(address, pl, opp)),
     exploitability() {
       const value = held.solver.exploitability();
       return { type: 'value', body: typeof value === 'number' ? { gap: value } : { gains: value.gains } };
     },
     copy: () => copied(held.pages()),
     export: () => exported(held.pages()),
+  };
+  // A query's answer: new vectors that leave with the message.
+  const vectors = (type, list) => ({ type, body: { buffers: list }, transfer: list.map((array) => array.buffer) });
+  const listed = (list) => {
+    if (!Array.isArray(list)) throw coded('SOLVER_SPEC_INVALID', 'addresses');
+    return listOf(list, list.length);
   };
   const handlers = role === 'shard' ? shard : whole;
 

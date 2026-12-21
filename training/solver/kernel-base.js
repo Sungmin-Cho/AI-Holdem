@@ -83,6 +83,17 @@ export function plainTyped(x, name) {
   return { length: typedLength.call(x), buffer };
 }
 
+/**
+ * plainTyped's answer for `x` if it also has `length` cells and they are the whole of its buffer (a buffer of exactly
+ * their bytes: so they start at its first); otherwise null. What a worker answers is kept as it came: a small view of a
+ * large buffer would keep the large buffer, which no count of the answers sees.
+ */
+export function wholeTyped(x, name, length) {
+  const typed = plainTyped(x, name);
+  if (typed === null || typed.length !== length || plainByteLength.call(typed.buffer) !== length * TYPES[name].BYTES_PER_ELEMENT) return null;
+  return typed;
+}
+
 /** The cells a typed array has now, from its internal slots: 0 once its buffer was transferred elsewhere. */
 export const typedLengthOf = (x) => typedLength.call(x);
 

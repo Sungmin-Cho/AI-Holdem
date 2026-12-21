@@ -264,8 +264,14 @@ function render() {
   if (!snapshot.gameId || (selecting && terminal)) {
     frameId=null;$("table").removeAttribute('src');
   } else if (frameId!==snapshot.gameId && ['playing','paused','pausing','stopping','finalizing','completed','ended'].includes(s)) {
-    frameId=snapshot.gameId;
-    $("table").src=`/table?${new URLSearchParams({appGame:snapshot.gameId,epoch:snapshot.gameEpoch,...(terminal?{terminal:'1'}:{})})}`;
+    // #486: a frame is attached once per game, and one attached with a null epoch would be refused for good. A poll
+    // without an epoch only takes another game's table away; the next poll brings the epoch.
+    if (snapshot.gameEpoch) {
+      frameId=snapshot.gameId;
+      $("table").src=`/table?${new URLSearchParams({appGame:snapshot.gameId,epoch:snapshot.gameEpoch,...(terminal?{terminal:'1'}:{})})}`;
+    } else {
+      frameId=null;$("table").removeAttribute('src');
+    }
   }
   // Shell extras live outside render(): tests run this function alone in a VM.
   if (typeof paintShell === "function") paintShell();
@@ -278,8 +284,10 @@ function syncTableInert() {
   // An end state or another game unlocks; a settled pause unlocks on the first
   // snapshot fetched after it settled (refresh). A paused snapshot alone does
   // not: it may be a late answer to a refresh from before this pause.
+  // An epoch that is not known (#486) is not another game's.
   if (pauseLock && (['finalizing','completed','ended','error'].includes(snapshot.state)
-    || snapshot.gameId !== pauseLock.gameId || snapshot.gameEpoch !== pauseLock.gameEpoch)) pauseLock = null;
+    || snapshot.gameId !== pauseLock.gameId
+    || (snapshot.gameEpoch && pauseLock.gameEpoch && snapshot.gameEpoch !== pauseLock.gameEpoch))) pauseLock = null;
   $("table").inert = Boolean(pauseLock) || (!["playing","finalizing","completed","ended"].includes(snapshot.state)) || Boolean(document.querySelector('dialog[open]'));
   $("table-lock").hidden = !(pauseLock || snapshot.state === 'pausing');
   setLiveText($("table-lock-detail"), snapshot.state === 'pausing' ? pauseProgressText(snapshot.pausing) : '');
@@ -1100,7 +1108,8 @@ $("review").onclick = () => {
   $("table").inert = false;
   $("game").hidden = false;
   document.body.classList.add('has-game');
-  if(frameId!==snapshot.gameId || !$("table").getAttribute('src')) {
+  // Without an epoch (#486) the next poll attaches the record.
+  if(snapshot.gameEpoch && (frameId!==snapshot.gameId || !$("table").getAttribute('src'))) {
     frameId=snapshot.gameId;
     $("table").src=`/table?${new URLSearchParams({appGame:snapshot.gameId,epoch:snapshot.gameEpoch,terminal:'1'})}`;
   }
