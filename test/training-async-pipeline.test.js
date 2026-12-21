@@ -17,6 +17,7 @@ import { createGameLoop } from '../tools/game-loop.js';
 import { gameEpochOf } from '../publish-contract.js';
 import { evaluationIdOf } from '../training/contracts.js';
 import { createTrainingControl, hasCutoffMarker } from '../tools/training-control.js';
+import { LEGACY_REFERENCE_SOURCE } from '../shared/reference.js';
 import { startServer } from '../server/server.js';
 import * as pipeline from '../tools/training-pipeline.js';
 import {
@@ -800,6 +801,18 @@ async function startHoldGame(loop, gameDir, hands) {
   putUserFirstAtomically(gameDir);
 }
 
+// A loop that has a store binds its new session to the current reference source (`reference-source.json`, as the app's sessions are),
+// and a session so bound refuses the canned evaluations of this file, which are the legacy baseline's (REFERENCE_SOURCE_CONFLICT at
+// the evaluation's acceptance): no row would ever be owed, and there would be nothing to hold an annotation for. A session recorded
+// before the current baseline keeps the source it bound, the legacy one, so a test about the store binds its session as such a
+// session is bound. The store is otherwise what the app's is: a directory beside the game and the lock, consumed into.
+function bindToLegacyReference(gameDir) {
+  const target = path.join(gameDir, 'reference-source.json');
+  const staged = path.join(gameDir, `.reference-source-${process.pid}.tmp`);
+  fs.writeFileSync(staged, JSON.stringify({ schemaVersion: 1, source: LEGACY_REFERENCE_SOURCE }), { mode: 0o600 });
+  fs.renameSync(staged, target);
+}
+
 const RUN_ENDED = (state) => state.phase === 'done' || Boolean(state.halt);
 
 // The relay refusal first, so a regression reads as what it is rather than as whatever it left behind.
@@ -1156,25 +1169,28 @@ test('#478 a loop that has a profile store holds an annotation for its row as we
   const loop = holdLoop(gameDir, { publisher, logs, storeDir });
   t.after(() => loop.requestStop().catch(() => {}));
   await startHoldGame(loop, gameDir, 1);
+  bindToLegacyReference(gameDir);
   const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
   const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
 
   assertNoRefusal(logs, outcome);
+  const names = logs.map((row) => row.event);
+  const seen = `the run ended ${outcome.error?.code ?? outcome.state?.phase}; loop events: ${[...new Set(names)].join(', ')}; errors: ${logs.filter((row) => /error|failed/.test(row.event)).map((row) => `${row.event} ${row.code ?? ''}`).join('; ')}`;
+  assert.ok(Object.keys(createTrainingControl().loadAuthority(gameDir)?.items ?? {}).length >= 1, `the hand's decision became an item of the authority (${seen})`);
   const entries = publisher.entries();
   const machine = entries.filter((row) => row.kind === 'machine');
   const takenAt = machine.findIndex((row) => row.answer === 'ok');
   assert.ok(takenAt >= 1 && machine.slice(0, takenAt).every((row) => row.answer === 'LOCK_TIMEOUT'),
-    `the relay took the row only after the cutoff: ${JSON.stringify(machine)}`);
+    `the relay took the row only after the cutoff: ${JSON.stringify(machine)} (${seen})`);
   assertAnnotationsFollowTheirRows(entries);
   assert.equal(entries.filter((row) => row.kind === 'annotation' && row.answer === 'ok').length, 1, 'the annotation reached the relay');
-  const names = logs.map((row) => row.event);
   const heldAt = names.indexOf('training-annotation-held');
   assert.ok(heldAt >= 0 && heldAt < names.indexOf('finalize-cutoff'), 'the hand\'s own flush held the annotation back, before the cutoff');
   assert.equal(logs[heldAt].rows, 1);
   assertEverythingPublished(gameDir);
   const items = Object.values(createTrainingControl().loadAuthority(gameDir).items);
   assert.ok(items.every((item) => item.consumers.profiled === true || item.consumers.banked === true || item.consumers.lastError !== undefined),
-    'the loop ran with its store: it tried to consume every item of the game into it');
+    `the loop ran with its store: it tried to consume every item of the game into it (${JSON.stringify(items.map((item) => item.consumers))})`);
   const notices = readJson(path.join(gameDir, 'loop-state.json')).notices ?? [];
   assert.equal(notices.some((text) => /annotation publish held/.test(text)), false, 'nothing was left held at the end of the game');
 });
