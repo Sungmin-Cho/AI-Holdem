@@ -72,7 +72,8 @@ const CLIENT_ERRORS = new Map([
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
-  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
+  ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
+  ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -156,7 +157,18 @@ const labPath = (value) => Array.isArray(value) && value.length <= LAB_REQUEST_B
 // A starting range as the range editor sends it: hand class -> weight, a class at most once.
 const labRange = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length <= 169
   && Object.entries(value).every(([cls, weight]) => Object.hasOwn(HAND_CLASS_INDEX, cls) && typeof weight === 'number' && Number.isFinite(weight) && weight >= 0 && weight <= 1);
+// The ICM calculator and the push/fold solve (#413 PR-C): stacks and big-blind stacks as numbers, a payout structure as a preset
+// id or a list of shares (parts of 10000). The service checks what they mean; this checks only their shape and size.
+const finiteNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9;
+const labStacks = (value) => Array.isArray(value) && value.length >= 2 && value.length <= 9 && value.every(finiteNumber);
+const labPayouts = (value) => value === null || (typeof value === 'string' && /^[a-z0-9-]{1,32}$/.test(value))
+  || (Array.isArray(value) && value.length >= 1 && value.length <= 9 && value.every((share) => Number.isInteger(share) && share >= 1 && share <= 10000));
 const LAB_FIELDS = {
+  icm: [{ stacks: labStacks, payouts: labPayouts }, ['stacks', 'payouts']],
+  'pushfold-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, ante: (value) => typeof value === 'boolean',
+    payouts: labPayouts, replace: labToken }, ['seats', 'stacksBb', 'ante', 'payouts']],
+  'pushfold-node': [{ id: labToken, key: string(32) }, ['id', 'key']],
+  'pushfold-stop': [{ id: labToken }, ['id']],
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
     street: string(8), flopLine: string(16), turnLine: string(16), board: cards(4, 5), tree: string(16) },
   ['seated', 'potType', 'opener', 'defender', 'street', 'flopLine']],
@@ -237,8 +249,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
         // The lab is advertised by this handler alone, together with its routes and assets: a value passed in is dropped.
-        const { solverLab: _ignored, ...inherited } = health.capabilities ?? {};
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1 } : {}) } }); return;
+        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, ...inherited } = health.capabilities ?? {};
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
@@ -251,6 +263,13 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
             const id = one('id');
             if (!labToken(id)) fail('USAGE');
             sendJson(res, 200, { ok: true, solve: labOf().status(id) }); return;
+          }
+          if (route === 'pushfold-solve') {
+            const id = one('id');
+            if (!labToken(id)) fail('USAGE');
+            const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
+            send.gone = () => res.destroyed || res.writableEnded;
+            await labOf().pushfoldStatus(id, send); return;
           }
           if (route === 'hand') {
             const handNo = one('hand');
@@ -272,6 +291,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // A client that hung up gets nothing, so nothing is recorded as shown to it.
         send.gone = () => res.destroyed || res.writableEnded;
         if (route === 'solve') send({ solve: await service.solve(body) });
+        else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
+        else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
+        else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
         else if (route === 'stop') send({ solve: await service.stop(body.solveId) });
         else if (route === 'spot') await service.spot(body, send);
         else if (route === 'hand-spot') await service.handSpot(body, send);
@@ -355,7 +377,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
         ...(nextAvailableAt ? { nextAvailableAt } : {}),
         // Another tab's solve is open: say which, so the page can offer to take its place.
-        ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}) });
+        ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
+        // Which all-in table a refusal is about (the page marks only that one).
+        ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
     }
   };
   /** Ends what the handler started on its own: the lab's worker and timers. */

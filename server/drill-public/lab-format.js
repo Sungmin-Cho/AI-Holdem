@@ -407,3 +407,152 @@ export function trainerHistoryView(summary) {
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
   return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · ') };
 }
+
+// ---- the push/fold and ICM tabs (#413 PR-C) ------------------------------------------------------------------
+// Words and view models for the ICM calculator, the push/fold grid and its trainer. What the service gives is the
+// solve job's view (training/pushfold/pf-lab-job.js) and the calculator's answer (training/pushfold/pf-lab-icm.js).
+// Nothing here says "GTO answer": a gain is the best-response gain inside the model that is named next to it.
+export const PF_HONESTY_KO = '푸시/폴드 풀이는 올인 아니면 폴드만 있는 단순화한 게임의 균형 근사입니다. 위 이득은 이름 붙은 모델 안에서만 재 본 값이고(실제 덱의 최적 대응 이득이 아닙니다), GTO 정답·실제 수익·실력을 증명하지 않습니다. 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고, 기준표를 쓰지도 견주지도 않으며, 아무것도 저장하지 않습니다.';
+export const PF_QUEUE_NOTE_KO = '틀린 칸의 복습 목록은 이 창에만 있습니다. 새로 고치면 사라집니다.';
+export const ICM_NOTE_KO = 'Malmuth–Harville ICM 모형(칩 비율로 다음 순위가 정해진다는 모형)의 기대 상금 지분입니다. 칸마다 위는 버블 팩터(같은 칩을 걸었을 때 잃는 가치 ÷ 얻는 가치), 아래는 올인에서 필요한 승률 bf/(bf+1)입니다(칩 EV라면 50%). 리스크 프리미엄은 필요한 승률에서 50%를 뺀 값입니다.';
+export const PF_REAL_DECK_KO = '실제 덱 진단(고정 사례 4·6·9인, 13만 핸드 표본): 한 자리만 전략을 바꿨을 때의 이득 추정이 모두 0.006BB 이하(표준오차 0.004~0.011BB)였습니다. 추정이며 실제 덱의 최적 대응 이득이 아닙니다.';
+const PF_ERRORS = {
+  PFLAB_INVALID: '입력을 확인해 주세요(좌석 2~9, 스택 5~25BB, 상금 구조는 좌석 수에 맞아야 합니다).',
+  PFLAB_TABLE_MISSING: '이 풀이에 필요한 올인 에퀴티 표가 없습니다.',
+  PFLAB_TABLE_MISMATCH: '올인 에퀴티 표가 저장소에 고정된 값과 달라 쓰지 않았습니다.',
+  PFLAB_TOO_LARGE: '이 설정의 풀이는 푸시/폴드 풀이가 쓸 수 있는 메모리를 넘어 시작하지 않았습니다.',
+  PFLAB_NOT_READY: '아직 풀고 있습니다. 풀이가 끝나거나 멈춘 뒤에 볼 수 있습니다.',
+  ICM_INVALID: '스택과 상금 구조를 확인해 주세요(스택은 1 이상의 정수, 2~9개).',
+  PAYOUTS_INVALID: '상금 구조를 확인해 주세요(합 10000, 위 순위가 더 크거나 같게, 좌석 수 이하).',
+};
+export const pfError = (code) => PF_ERRORS[code] ?? labError(code);
+
+/** Position names the page uses when a service did not send them. */
+const PF_NAMES = { 2: ['SB', 'BB'], 3: ['BTN', 'SB', 'BB'], 4: ['UTG', 'BTN', 'SB', 'BB'], 5: ['UTG', 'CO', 'BTN', 'SB', 'BB'], 6: ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+  7: ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 8: ['UTG', 'UTG+1', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 9: ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'] };
+export const pfPositions = (seats) => (PF_NAMES[seats] ? [...PF_NAMES[seats]] : []);
+
+/** What was solved, in words: seats, stacks, ante and the value basis (from `result.request`, never from the form). */
+export function pfRequestLabel(request) {
+  const stacks = request.stacksBb.map((bb) => String(bb)).join('·');
+  const basis = request.payouts === null ? '칩 EV' : `ICM 상금 ${request.payouts.join('/')}`;
+  return `${request.seats}인 · 스택 ${stacks}BB · ${request.ante ? '빅블라인드 앤티 1BB' : '앤티 없음'} · ${basis}`;
+}
+/**
+ * Two results hold the same strategies when this is the same string: the same request, solved to the same point (a solve is
+ * deterministic in its request and its iteration count, and a solve stopped early has other frequencies than a finished one).
+ */
+export const pfSetupKey = (result) => JSON.stringify([result.request.seats, result.request.stacksBb, result.request.ante, result.request.payouts, result.phase, result.iterations]);
+/** What a miss says about the solve it was missed in. */
+export const pfSetupLabel = (result) => `${pfRequestLabel(result.request)}${result.phase === 'stopped' ? ` · 반복 ${result.iterations}에서 중지` : ''}`;
+
+const short = (sha) => (typeof sha === 'string' ? sha.slice(0, 8) : '?');
+const BB4 = (value) => (Number.isFinite(value) ? (Math.round(value * 10000) / 10000).toFixed(4) : '—');
+
+/** The name of the model a solve is exact in, in words. */
+export function pfModelName(result) {
+  const kind = result?.modelKind;
+  if (kind === 'exact-pair') return '정확한 2인 표';
+  if (kind === 'table-triple') return `표본 3인 표(팟 지분 표준오차 상한 ${(Math.round((result.tableStdErrBound ?? 0) * 10000) / 100).toFixed(2)}%p)`;
+  if (kind === 'independent-seats') return `좌석 독립 근사 + 팟 최대 ${result.model?.maxIn ?? 3}인(그보다 많은 올인은 모델에 없음)`;
+  return '모델 이름 없음';
+}
+
+/**
+ * What the grid's header says. The claim line is there only for a solve that converged with a gain inside 0.01BB;
+ * otherwise the exact in-model gain is shown as "덜 풀림". `files` are the table files the result is exact in.
+ */
+export function pfClaimView(result) {
+  if (!result || result.gains === null || result.gains === undefined) return null;
+  const files = Object.values(result.model?.tables ?? {}).map((entry) => `${entry.file} ${short(entry.sha256)}`);
+  const model = pfModelName(result);
+  const icm = result.request?.payouts !== null && result.request?.payouts !== undefined;
+  const bySeat = Array.isArray(result.gains) && result.gains.length > 1 && Array.isArray(result.positions)
+    ? ` (${result.gains.map((g, i) => `${result.positions[i] ?? `좌석 ${i + 1}`} ${BB4(g)}`).join(' · ')})` : '';
+  const gain = `모델 안 최대 이득 ${BB4(result.maxGain)}BB/핸드${bySeat}${icm ? '(ICM 칩 환산 효용 기준)' : ''}`;
+  const setup = result.request ? pfRequestLabel(result.request) : null;
+  const progress = `반복 ${result.iterations}/${result.maxIterations}`;
+  if (result.claim) {
+    return { tone: 'ok', claim: '이 모델에서 이득 ≤ 0.01BB', model, setup, gain, files, progress,
+      diagnostic: result.modelKind === 'independent-seats' ? PF_REAL_DECK_KO : null };
+  }
+  return { tone: 'warn', claim: null, model, setup, gain: `덜 풀림 — ${gain}`, files, progress, diagnostic: result.modelKind === 'independent-seats' ? PF_REAL_DECK_KO : null,
+    stopped: result.phase === 'stopped' };
+}
+
+/** "UTG 푸시" or "BB 콜 · SB 올인에 대해". */
+export function pfNodeLabel(node) {
+  if (node.kind === 'push') return `${node.position} 푸시`;
+  // the first seat that went in shoved; the seats after it called (a call can be for less than the shove)
+  const [shover, ...callers] = node.facing;
+  return `${node.position} 콜 · ${[`${shover} 올인`, ...callers.map((position) => `${position} 콜`)].join('·')}에 대해`;
+}
+
+/** The progress line of a running solve. */
+export function pfProgressLine(progress) {
+  if (!progress) return '';
+  if (progress.phase === 'running') return `푸시/폴드 풀이 중 · 반복 ${progress.iterations}/${progress.maxIterations}`;
+  if (progress.phase === 'stopped') return `중지됨 · 반복 ${progress.iterations}`;
+  return progress.converged ? `풀이 완료 · 반복 ${progress.iterations}` : `반복 한도(${progress.maxIterations})까지 풀었지만 수렴하지 못했습니다.`;
+}
+
+/** The two shares a cell shows side by side: fold, and the action the node asks for (all-in, or the call). */
+export function pfCellSegments(p, kind) {
+  const go = Math.max(0, Math.min(1, p));
+  return [{ slot: 'fold', share: 1 - go }, { slot: kind === 'push' ? 'allin' : 'passive', share: go }].filter((s) => s.share > 0.0005);
+}
+export function pfCellLabel(cls, p, kind) {
+  const word = kind === 'push' ? '푸시' : '콜';
+  return `${cls}: ${word} ${pct(p, 1)}, 폴드 ${pct(1 - p, 1)}`;
+}
+
+/** One question of the trainer: a hand class drawn by how many combos it has, at the node on screen. */
+export function pfQuestion(grid, kind, random = Math.random) {
+  const cells = grid.rows.flat();
+  const combos = (cls) => (cls.length === 2 ? 6 : cls.endsWith('s') ? 4 : 12);
+  const total = cells.reduce((sum, cell) => sum + combos(cell.cls), 0);
+  let draw = random() * total;
+  let picked = cells[cells.length - 1];
+  for (const cell of cells) { draw -= combos(cell.cls); if (draw < 0) { picked = cell; break; } }
+  return { key: grid.key, seat: grid.seat, kind, cls: picked.cls, p: picked.p };
+}
+/** The grade of an answer ('go' or 'fold'): a mixed cell (between 10% and 90%) takes either answer, the rest has one. */
+export function pfGrade(question, answer) {
+  const { p } = question;
+  const mixed = p > 0.1 && p < 0.9;
+  const best = p >= 0.5 ? 'go' : 'fold';
+  const verdict = mixed ? 'mixed' : answer === best ? 'correct' : 'wrong';
+  const word = question.kind === 'push' ? '푸시' : '콜';
+  // near a limit of the mixed range one decimal can read the same on both sides of it: then two decimals say which side it is on
+  const near = Math.abs(p - 0.1) < 0.0005 || Math.abs(p - 0.9) < 0.0005;
+  const pc = (share) => pct(share, near ? 2 : 1);
+  const text = mixed ? `혼합 전략 칸입니다(${word} ${pc(p)}; ${word} 확률이 10%보다 크고 90%보다 작으면 어느 쪽도 틀리지 않습니다).`
+    : verdict === 'correct' ? `맞았습니다. 이 칸은 ${best === 'go' ? word : '폴드'}(${word} ${pc(p)})입니다.`
+      : `이 칸은 ${best === 'go' ? word : '폴드'}입니다(${word} ${pc(p)}).`;
+  return { verdict, text, best };
+}
+
+/** The calculator's answer as table rows of text. */
+export function icmRows(answer) {
+  return answer.seats.map((seat, i) => ({
+    seat: i + 1,
+    stack: String(seat.stack),
+    chips: pct(seat.chipShare, 1),
+    prize: pct(seat.prizeShare, 1),
+    gap: `${seat.prizeShare >= seat.chipShare ? '+' : '−'}${(Math.abs(seat.prizeShare - seat.chipShare) * 100).toFixed(1)}%p`,
+  }));
+}
+/** The bubble factors of the calculator's answer: row seat risking against column seat. */
+export function icmBubbleRows(answer) {
+  return answer.bubble.map((row, i) => ({
+    seat: i + 1,
+    cells: row.map((entry, j) => {
+      if (entry === null) return { text: '—', detail: '', note: '' };
+      if (entry.status === 'ok') return { text: entry.bf.toFixed(2), detail: `필요 ${pct(entry.breakEvenEquity, 1)} · +${(entry.riskPremium * 100).toFixed(1)}%p`, note: `필요한 승률 ${pct(entry.breakEvenEquity, 1)} (칩 EV 50% + 리스크 프리미엄 ${(entry.riskPremium * 100).toFixed(1)}%p)` };
+      return { text: '—', detail: '', note: entry.status === 'flat' ? '모든 입상 순위의 상금이 같아 견줄 수 없습니다' : '계산 한계로 값을 내지 않았습니다' };
+    }),
+  }));
+}
+
+/** The payout structure of a calculator answer, as it was computed. */
+export const icmPayoutLabel = (payouts) => (payouts.presetId === 'custom' ? payouts.shares.join('/') : `${payouts.presetId} (${payouts.shares.join('/')})`);
