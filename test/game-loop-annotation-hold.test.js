@@ -206,7 +206,10 @@ test('#478 the proof reads a row by the whole id: a row that differs only in the
   const sameDecision = (parts) => owedItem(A.handNo, {}, 'preflop', parts);
   const variants = {
     'the provider\'s version': sameDecision({ providerVersion: '1.0.1' }),
-    'a version that the other id starts with': sameDecision({ providerVersion: '1.0.10' }),
+    'a version of more digits': sameDecision({ providerVersion: '1.0.10' }),
+    // The item's id is the front of this one (the contract grammar ends an id with three numbers, and the last may grow a digit):
+    // a row is the item's row only if the whole id is the same, not if one id begins the other.
+    'a version that goes on from the item\'s own, so that the item\'s id begins this one': sameDecision({ providerVersion: '1.0.01' }),
     'the provider': sameDecision({ providerId: 'local-postflop-baseline' }),
     'the game': sameDecision({ gameEpoch: gameEpochOf('another-token') }),
   };
