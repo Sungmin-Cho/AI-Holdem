@@ -42,10 +42,10 @@ export function startPushFoldWorker({ file = WORKER, heapMb, youngMb = PUSHFOLD_
 }
 
 /**
- * `spawn({ heapMb })` makes the worker (tests give a fake); `tablesDir` is where the three-seat table is looked for (the
+ * `makeThread({ heapMb })` makes the worker (tests give a fake); `tablesDir` is where the three-seat table is looked for (the
  * product: the solver cache folder, tools/solver-cache-dir.js); `statusOf` says what tables there are; `load` reads and verifies the ones a request needs (before any live solve is given up) and returns their bytes.
  */
-export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = undefined, statusOf = pushFoldTablesStatus, load = loadVerifiedPushFoldTables, limits = PUSHFOLD_LIMITS } = {}) {
+export function createPushFoldLab({ makeThread = startPushFoldWorker, tablesDir = undefined, statusOf = pushFoldTablesStatus, load = loadVerifiedPushFoldTables, limits = PUSHFOLD_LIMITS } = {}) {
   const owned = new Set();
   let slot = null;
   let idle = null;
@@ -174,7 +174,7 @@ export function createPushFoldLab({ spawn = startPushFoldWorker, tablesDir = und
     async start(request, prepared = this.check(request)) {
       const { heapBound, heapMb, tables } = prepared;
       if (owned.size > 0) throw coded('LAB_STUCK', 'a solver has not been confirmed gone');
-      const entry = { id: id(), worker: spawn({ heapMb }), pending: new Map(), next: 0, state: 'running', progress: null, result: null, failed: null,
+      const entry = { id: id(), worker: makeThread({ heapMb }), pending: new Map(), next: 0, state: 'running', progress: null, result: null, failed: null,
         retired: false, gone: null, exited: false, heapMb, heapBound, heapPeakMb: null };
       owned.add(entry);
       attach(entry);

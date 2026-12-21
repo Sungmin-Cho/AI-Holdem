@@ -58,7 +58,7 @@ function fakeWorkers() {
 
 function lab(t, { workers = fakeWorkers(), limits = PUSHFOLD_LIMITS, tripleThere = false, loadWith = () => undefined, ...rest } = {}) {
   const store = createOwnedTempDir('pushfold-lab');
-  const pf = createPushFoldLab({ spawn: workers.spawn, limits, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), load: loadWith });
+  const pf = createPushFoldLab({ makeThread: workers.spawn, limits, statusOf: () => ({ pair: 'present', triple: tripleThere ? 'present' : 'missing', tripleFile: 'allin3-v1.bin', build: [] }), load: loadWith });
   const service = createLabService({ storeDir: store, pushFold: pf, ...rest });
   t.after(() => service.dispose().catch(() => {}));
   return { store, service, pf, workers };
@@ -281,7 +281,7 @@ test('a real thread solves a heads-up spot end to end and is gone when the lab i
   const real = [];
   const spawn = (options) => { const worker = startPushFoldWorker(options); real.push(worker); return worker; };
   const store = createOwnedTempDir('pushfold-lab-real');
-  const service = createLabService({ storeDir: store, pushFold: createPushFoldLab({ spawn }) });
+  const service = createLabService({ storeDir: store, pushFold: createPushFoldLab({ makeThread: spawn }) });
   t.after(() => service.dispose().catch(() => {}));
   const started = (await service.pushfoldSolve({ seats: 2, stacksBb: [25, 25], ante: true, payouts: null })).pushfold;
   assert.equal(real[0].resourceLimits.maxOldGenerationSizeMb, Math.ceil(labHeapBoundMb(validatePushFoldRequest({ seats: 2, stacksBb: [25, 25], ante: true, payouts: null })) * PUSHFOLD_LIMITS.headroom));
@@ -335,7 +335,7 @@ test('the real thread of a heads-up solve stays within the bound it was given, a
   const real = [];
   const spawn = (options) => { const worker = startPushFoldWorker(options); real.push(worker); return worker; };
   const store = createOwnedTempDir('pushfold-lab-heap');
-  const pf = createPushFoldLab({ spawn });
+  const pf = createPushFoldLab({ makeThread: spawn });
   const service = createLabService({ storeDir: store, pushFold: pf });
   t.after(() => service.dispose().catch(() => {}));
   const request = { seats: 2, stacksBb: [25, 25], ante: true, payouts: null };

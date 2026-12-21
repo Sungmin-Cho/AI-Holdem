@@ -15,7 +15,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function solved(t, request) {
   const real = [];
   const spawn = (options) => { const worker = startPushFoldWorker(options); real.push(worker); return worker; };
-  const pf = createPushFoldLab({ spawn, tablesDir: DIR });
+  const pf = createPushFoldLab({ makeThread: spawn, tablesDir: DIR });
   const service = createLabService({ storeDir: createOwnedTempDir('pushfold-heap-real'), pushFold: pf, pushFoldTablesDir: DIR });
   t.after(() => service.dispose().catch(() => {}));
   const started = (await service.pushfoldSolve(request)).pushfold;
