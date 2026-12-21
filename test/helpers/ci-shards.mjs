@@ -60,7 +60,9 @@ export const NAMED = {
   // (33 s on the dev machine). Both are new and run worker threads or a child: pinned with the
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
   // lab-flop-child (#445 PR-B): a flop solved in a real solver child on two threads, and its end in the middle of a question;
-  // lab-flop-service: the lab's flop answers, every one through the drill lock (6 s on the dev machine). New, and pinned with them.
+  // lab-flop-service: the lab's flop answers, every one through the drill lock, and what it does while a run
+  // is open, in every state of the lab (33 s on the dev machine). New, and pinned with them: study-c is the lowest on Windows still
+  // (22.6 / 24.5 min of the whole job on Node 20 / 22 in main's run 50806190844).
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
     'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-flop-child.test.js', 'lab-flop-service.test.js'],
 };

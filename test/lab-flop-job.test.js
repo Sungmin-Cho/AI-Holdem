@@ -133,6 +133,13 @@ test('a question refused on the way lets the next one through, and leaves nothin
   const asked = [lab.ask('node', { path: [9] }), lab.ask('node', { path: [0] }), lab.ask('node', { path: [9] }), lab.ask('node', { path: [], revision: 3 })];
   const answers = await Promise.all(asked);
   assert.deepEqual(answers.map(({ ok, code }) => (ok ? 'ok' : code)), ['SOLVER_PATH_INVALID', 'ok', 'SOLVER_PATH_INVALID', 'LAB_STALE']);
+  // Whether an answer is there at once tells a kept one from one the workers make.
+  const atOnce = async (path) => { lab.log.length = 0; const answer = lab.ask('node', { path }); const kept = lab.log.length === 1; return [kept, (await answer).code ?? 'ok']; };
+  const { node } = reference(4);
+  // What was answered is kept; what was refused is asked of the tree again, and refused again; the root, refused as of another
+  // revision, is made now, and is the root as it stands.
+  assert.deepEqual([await atOnce([0]), await atOnce([9]), await atOnce([9]), await atOnce([]), await atOnce([])], [[true, 'ok'], [false, 'SOLVER_PATH_INVALID'], [false, 'SOLVER_PATH_INVALID'], [false, 'ok'], [true, 'ok']]);
+  assert.equal(JSON.stringify((await lab.ask('node', { path: [] })).result.node), JSON.stringify(node([])));
 });
 
 test('a notice of the threads is said to be heard at once, during an iteration and during an answer, and counts from the next traversal on', async () => {

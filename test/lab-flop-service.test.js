@@ -230,11 +230,13 @@ test('wherever a request names a flop, by whatever method, to whatever route: a 
   assert.ok(['spotId', 'solveId', 'replace', 'street', 'gameId', 'questionId', 'path'].every((field) => fields.includes(field)), fields.join());
   const asked = [];
   for (const method of ['GET', 'POST', 'PUT', 'DELETE']) for (const route of [...new Set([...routes, 'presets', 'gate', 'hand', 'pushfold-solve', 'nothing'])]) {
-    for (const query of [`id=${solveId}`, `x=${solveId}`, solveId, 'street=flop', `game=${solveId}&hand=1`]) asked.push([method, `${route}?${query}`, method === 'POST' ? {} : undefined]);
+    for (const query of [`id=${solveId}`, `x=${solveId}`, solveId, 'street=flop', 'x=flop', 'flop', `game=${solveId}&hand=1`]) asked.push([method, `${route}?${query}`, method === 'POST' ? {} : undefined]);
   }
   for (const route of routes) {
     for (const field of fields) for (const value of [solveId, [[{ a: solveId }]], { [solveId]: 1 }]) asked.push(['POST', route, { [field]: value }], ['POST', route, { spotId: river, solveId: 'a'.repeat(24), [field]: value }]);
     asked.push(['POST', route, { [solveId]: 1 }], ['POST', route, { street: 'flop' }], ['POST', route, solveId], ['POST', route, [solveId]]);
+    // The street of a flop, wherever it stands and whatever it is called.
+    for (const deep of [{ payload: { street: 'flop' } }, [{ street: 'flop' }], { spotId: river, extra: { street: 'flop' } }, { spotId: river, street: ['flop'] }, { x: 'flop' }, { flop: 1 }, [[{ a: ['flop'] }]], 'flop']) asked.push(['POST', route, deep]);
   }
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   t.after(() => agent.destroy());
@@ -256,87 +258,264 @@ test('wherever a request names a flop, by whatever method, to whatever route: a 
   assert.ok(asked.length > 2000, String(asked.length));
 });
 
-/** A push/fold lab whose thread is not one: it takes what it is sent (`threads` keeps it) and says that it runs. */
+test('whatever the server takes for a flop, it has told for one: a street is taken as it is spelled, and an id as it was given', async (t) => {
+  const { service, ask, spot, solved } = await served(t);
+  let told = 0;
+  const { enter } = service;
+  service.enter = (send) => { told += 1; return enter(send); };
+  const flop = await spot();
+  const { solveId } = await solved(flop, { iterations: 2 });
+  // Other ways to write a word that a server might take for the same: in capitals, with blanks, in letters that look alike or
+  // fold into it, within a list, escaped.
+  const written = (word) => [word, word.toUpperCase(), word[0].toUpperCase() + word.slice(1), ` ${word}`, `${word} `, `${word}\n`, `\t${word}`, `${word}\u0000`, `\ufeff${word}`, `${word}\u200b`, `${word}s`,
+    word.replace('flop', 'ｆｌｏｐ'), word.replace('fl', '\ufb02'), word.replace('o', '\u043e'), word.replace('flop', 'fl\u006fp'), word.replace('flop', 'fl%6Fp'), word.slice(0, -1), [word], [[word]], { street: word }, { toString: word }];
+  const forms = {
+    'the street of a spot': (value) => ['POST', 'spot', { ...FLOP, street: value }],
+    'the spot of an estimate': (value) => ['POST', 'estimate', { spotId: value }],
+    'the spot to be solved': (value) => ['POST', 'solve', { spotId: value, iterations: 1 }],
+    'the solve looked at': (value) => ['GET', `solve?id=${encodeURIComponent(typeof value === 'string' ? value : JSON.stringify(value))}`],
+    'the solve looked into': (value) => ['POST', 'node', { solveId: value, path: [] }],
+  };
+  const taken = [];
+  for (const [form, request] of Object.entries(forms)) {
+    const word = form.startsWith('the street') ? 'flop' : form.startsWith('the spot') ? flop : solveId;
+    for (const value of written(word)) {
+      told = 0;
+      const { status, text } = await ask(...request(value));
+      if (status !== 200) continue;
+      assert.ok(told > 0, `${form}: ${JSON.stringify(value)} is taken for a flop and was not told for one: ${text.slice(0, 80)}`);
+      taken.push([form, value === word]);
+    }
+  }
+  // Nothing but the very word is taken (twice each: one of the spellings above is the word itself, escaped).
+  assert.deepEqual(taken, Object.keys(forms).flatMap((form) => [[form, true], [form, true]]));
+  // The route refuses some of these by their form, before the lab reads the street. The lab itself takes no other either.
+  const made = [];
+  for (const street of written('flop')) await service.spot({ ...FLOP, street }, () => {}).then(() => { made.push(street); }, (error) => { assert.equal(error.code, 'LAB_SPEC_INVALID', JSON.stringify(street)); });
+  assert.deepEqual(made, ['flop', 'flop']);
+});
+
+/** A push/fold lab whose thread is not one: it takes what it is sent (`threads` keeps it) and says that it runs. `reads` says how often its tables were read. */
 function stillPushFold() {
   const threads = [];
-  const pushFold = createPushFoldLab({ statusOf: () => ({ pair: 'present', triple: 'missing', tripleFile: '', build: [] }), load: () => undefined, makeThread: () => {
+  let reads = 0;
+  const pushFold = createPushFoldLab({ statusOf: () => ({ pair: 'present', triple: 'missing', tripleFile: '', build: [] }), load: () => { reads += 1; return undefined; }, makeThread: () => {
     const thread = Object.assign(new EventEmitter(), { posted: [], ended: 0, unref() {},
       postMessage(message) { thread.posted.push(message.type); if (message.type === 'start') setImmediate(() => thread.emit('message', { id: message.id, ok: true, result: { progress: { state: 'running', iteration: 1 } } })); },
       async terminate() { thread.ended += 1; setImmediate(() => thread.emit('exit', 1)); return 1; } });
     threads.push(thread);
     return thread;
   } });
-  return { pushFold, threads };
+  return { pushFold, threads, reads: () => reads };
 }
 const PUSH_FOLD = { seats: 2, stacksBb: [10, 10], ante: false, payouts: null };
+const FAKE = `flop-${'e'.repeat(24)}`;
+const LOCKED = [409, '{"ok":false,"code":"GRID_LOCKED"}'];
+// Everything a request can have the lab do, and nothing else is called doing (the design's §1.4): a word to a solver (the
+// number of threads aside), a solver made or ended, the push/fold tables read and its thread, the idle limit put off, a
+// view or an answer put on record.
+const IDLE_MS = 987_654; // (told from every other timer by its length)
+/**
+ * A served lab in one of the states below, its gate in the test's hands: `gate.closed` says that a run is open, `gate.hold()`
+ * keeps the next to ask waiting there, `gate.closeAfter` opens a run right after that many have passed. `did()` is all it has done.
+ */
+async function begun(t, state) {
+  const gate = { closed: false, passed: 0, closeAfter: null, held: null,
+    hold() { let go; const held = { reached: false, wait: new Promise((resolve) => { go = resolve; }) }; gate.held = held; return { go, reached: () => held.reached }; } };
+  const { pushFold, threads, reads } = stillPushFold();
+  let idles = 0;
+  const { setTimeout: real } = globalThis;
+  globalThis.setTimeout = (run, ms, ...rest) => { if (ms === IDLE_MS) idles += 1; return real(run, ms, ...rest); };
+  t.after(() => { globalThis.setTimeout = real; });
+  // (A solve that runs is held between two iterations while the requests are looked at: it works in this process.)
+  let still = false;
+  const pause = () => new Promise((resolve) => { if (!still) setImmediate(resolve); });
+  const it = await served(t, { workers: { pause }, pushFold, limits: { ...LAB_LIMITS, idleMs: IDLE_MS, terminateMs: 15 }, gate: async (dir, hooks) => {
+    if (gate.held) { const { held } = gate; gate.held = null; held.reached = true; await held.wait; }
+    if (gate.closed) throw Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' });
+    const out = await labGate(dir, hooks);
+    gate.passed += 1;
+    if (gate.passed === gate.closeAfter) { gate.closed = true; gate.before = it.did(); }
+    return out;
+  } });
+  const make = async (body) => (await it.service.spot(body, () => {})).spotId;
+  Object.assign(it, { gate, flop: await it.spot(), other: await it.spot(QUICK, { depth: 10 }), river: await make(RIVER), river2: await make({ ...RIVER, board: ['Ks', '9d', '4c', '7h', '3s'] }) });
+  it.did = () => ({ solvers: it.made.map((solver) => [solver.types().filter((type) => type !== 'threads').join(), solver.terminateCalls ?? 0]), threads: threads.map(({ posted, ended }) => [posted.join(), ended]), tables: reads(), idles, views: ledger(it.store).length });
+  it.live = await STATES[state](it);
+  still = true;
+  // (One whose end is not confirmed is let go of when the test is over.)
+  it.over = () => { still = false; for (const solver of it.made) solver.unconfirmed = false; };
+  return it;
+}
+const ended = async (it, solveId) => { await until(async () => !['running', 'starting'].includes((await it.service.status(solveId)).state), 'the solve ends'); return solveId; };
+const riverOf = async (it, iterations) => (await it.service.solve({ spotId: it.river, iterations })).solveId;
+const flopOf = async (it, iterations) => (await it.service.solve({ spotId: it.flop, iterations })).solveId;
+const running = async (it, solveId) => { await until(async () => (await it.service.status(solveId)).state === 'running', 'it runs'); return solveId; };
+// A solve whose solver is lost, and is not confirmed gone when it is ended.
+const lost = async (it, solveId) => { const solver = it.made.at(-1); await running(it, solveId); solver.unconfirmed = true; solver.lose(); await until(async () => (await it.service.status(solveId)).state === 'failed', 'it failed'); await sleep(30); return solveId; };
+const stuck = async (it) => { assert.equal(await codeOf(it.service.solve({ spotId: it.river, iterations: 2 })), 'LAB_STUCK'); await sleep(5); };
+const STATES = {
+  'no solve': async () => null,
+  'a river solve that stands': async (it) => ended(it, await riverOf(it, 2)),
+  'a river solve that runs': (it) => riverOf(it, 1000),
+  'a river solve that failed': async (it) => { const solveId = await riverOf(it, 1000); it.made.at(-1).lose(); return ended(it, solveId); },
+  'a flop solve that stands': async (it) => ended(it, await flopOf(it, 2)),
+  'a flop solve that runs': async (it) => running(it, await flopOf(it, 1000)),
+  'a flop solve that failed': async (it) => { const solveId = await ended(it, await flopOf(it, 2)); it.made.at(-1).lose(); await until(async () => (await it.service.status(solveId)).state === 'failed'); return solveId; },
+  'a flop solve that failed, its solver not known to be gone': async (it) => lost(it, await flopOf(it, 1000)),
+  'a river solve that failed, its solver not known to be gone': async (it) => lost(it, await riverOf(it, 1000)),
+  'nothing, a flop\'s solver not known to be gone': async (it) => { await lost(it, await flopOf(it, 1000)); await stuck(it); return null; },
+  'nothing, a river\'s solver not known to be gone': async (it) => { await lost(it, await riverOf(it, 1000)); await stuck(it); return null; },
+  'a push/fold solve that runs': async (it) => (await it.service.pushfoldSolve(PUSH_FOLD)).pushfold.id,
+};
+const ticks = async (n = 4) => { for (let k = 0; k < n; k += 1) await new Promise((resolve) => { setImmediate(resolve); }); };
 
 test('while a run is open a request that names a flop does nothing, whatever solve there is; only a stop does', async (t) => {
   // (The gate as it is while a run is open, without the store. Its answer is one thing; what the lab went on to do for the
-  // request is the other: a message to a solver, a solver made or let go of.)
-  const fake = `flop-${'e'.repeat(24)}`;
-  const ends = async (it, solveId) => { await until(async () => !['running', 'starting'].includes((await it.service.status(solveId)).state), 'the solve ends'); return solveId; };
-  const river = async (it, iterations) => (await it.service.solve({ spotId: it.river, iterations })).solveId;
-  const flop = async (it, iterations) => (await it.service.solve({ spotId: it.flop, iterations })).solveId;
-  const states = {
-    'no solve': async () => null,
-    'a river solve that stands': async (it) => ends(it, await river(it, 2)),
-    'a river solve that runs': (it) => river(it, 1000),
-    'a river solve that failed': async (it) => { const solveId = await river(it, 1000); it.made.at(-1).lose(); return ends(it, solveId); },
-    'a flop solve that stands': async (it) => ends(it, await flop(it, 2)),
-    'a flop solve that runs': (it) => flop(it, 1000),
-    'a flop solve that failed': async (it) => { const solveId = await ends(it, await flop(it, 2)); it.made.at(-1).lose(); await until(async () => (await it.service.status(solveId)).state === 'failed'); return solveId; },
-    'a push/fold solve that runs': async (it) => (await it.service.pushfoldSolve(PUSH_FOLD)).pushfold.id,
-  };
-  const begun = async (enter) => {
-    const gate = { closed: false };
-    const { pushFold, threads } = stillPushFold();
-    // (A solve that runs is held between two iterations while the requests are looked at: it works in this process.)
-    let still = false;
-    const pause = () => new Promise((resolve) => { if (!still) setImmediate(resolve); });
-    const it = await served(t, { workers: { pause }, pushFold, gate: (dir, hooks) => (gate.closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
-    const make = async (body) => (await it.service.spot(body, () => {})).spotId;
-    Object.assign(it, { gate, flop: await make(FLOP), other: await make({ ...FLOP, depth: 10 }), river: await make(RIVER), river2: await make({ ...RIVER, board: ['Ks', '9d', '4c', '7h', '3s'] }) });
-    it.live = await enter(it);
-    still = true;
-    it.did = () => JSON.stringify([it.made.map((solver) => [solver.types().filter((type) => type !== 'threads'), solver.terminateCalls ?? 0]), threads.map(({ posted, ended }) => [posted, ended])]);
-    return it;
-  };
+  // request is the other.)
   const requests = (it) => {
-    const live = it.live ?? fake;
+    const live = it.live ?? FAKE;
     const asked = [];
-    for (const spotId of [it.flop, it.other, it.river, it.river2, fake]) for (const replace of [undefined, live, fake]) for (const iterations of [undefined, 1, 5, 1000]) for (const threads of [undefined, 1]) asked.push(['solve', { spotId, replace, iterations, threads }]);
-    for (const replace of [live, fake]) asked.push(['pushfold-solve', { ...PUSH_FOLD, replace }]);
-    for (const spotId of [it.flop, fake]) asked.push(['estimate', { spotId }], ['spot-ranges', { spotId }], ['spot-edit', { spotId, ranges: QUICK }], ['spot', FLOP]);
-    for (const solveId of [live, fake]) asked.push(['deal', { solveId }], ['node', { solveId, path: [] }], ['node', { solveId, path: [], revision: 2 }], ['grade', { solveId, path: [], side: 0, hand: ['As', 'Ad'], action: 0, revision: 2 }]);
+    for (const spotId of [it.flop, it.other, it.river, it.river2, FAKE]) for (const replace of [undefined, live, FAKE]) for (const iterations of [undefined, 1, 5, 1000]) for (const threads of [undefined, 1]) asked.push(['solve', { spotId, replace, iterations, threads }]);
+    for (const replace of [live, FAKE]) asked.push(['pushfold-solve', { ...PUSH_FOLD, replace }]);
+    for (const spotId of [it.flop, FAKE]) asked.push(['estimate', { spotId }], ['spot-ranges', { spotId }], ['spot-edit', { spotId, ranges: QUICK }], ['spot', FLOP]);
+    for (const solveId of [live, FAKE]) asked.push(['deal', { solveId }], ['node', { solveId, path: [] }], ['node', { solveId, path: [], revision: 2 }], ['grade', { solveId, path: [], side: 0, hand: ['As', 'Ad'], action: 0, revision: 2 }]);
     return asked.filter(([, body]) => body.street === 'flop' || Object.values(body).some((value) => typeof value === 'string' && value.startsWith('flop-')));
   };
+  // Those that wait for their turn (the others are refused, or answered, as they come in).
+  const queues = (it) => ([route, { spotId, threads, iterations }]) => route === 'pushfold-solve' || (route === 'solve' && spotId !== FAKE && (threads === undefined || [it.flop, it.other].includes(spotId)) && [undefined, 1000].includes(iterations));
   let looked = 0;
-  for (const [state, enter] of Object.entries(states)) {
-    const it = await begun(enter);
+  let waited = 0;
+  for (const state of Object.keys(STATES)) {
+    const it = await begun(t, state);
+    const nothing = (before, answer, what) => {
+      assert.deepEqual([answer.status, answer.text], LOCKED, what);
+      assert.deepEqual(it.did(), before, `${what}: nothing is done`);
+    };
+    // The run is open as it comes in.
     it.gate.closed = true;
     for (const [route, body] of requests(it)) {
       const before = it.did();
-      const { status, text } = await it.ask('POST', route, body);
-      for (let k = 0; k < 4; k += 1) await new Promise((resolve) => { setImmediate(resolve); });
-      const what = `${state}: ${route} ${JSON.stringify(body)}`;
-      assert.deepEqual([status, text], [409, '{"ok":false,"code":"GRID_LOCKED"}'], what);
-      assert.equal(it.did(), before, `${what}: nothing is done`);
+      const answer = await it.ask('POST', route, body);
+      await ticks();
+      nothing(before, answer, `${state}: ${route} ${JSON.stringify(body)}`);
       looked += 1;
     }
     // (What is looked at does move: the stop, which is done, and once the gate opens the same kind of request.)
     if (state === 'a flop solve that runs') {
       const before = it.did();
       assert.equal((await it.ask('POST', 'stop', { solveId: it.live })).text, '{"ok":false,"code":"GRID_LOCKED"}');
-      assert.notEqual(it.did(), before, 'a stop is done');
+      assert.notDeepEqual(it.did(), before, 'a stop is done');
+    }
+    // It opens while the request, which came in before, waits for its turn: behind a solve of another flop, which waits at the gate.
+    for (const [route, body] of requests(it).filter(queues(it))) {
+      it.gate.closed = false;
+      const held = it.gate.hold();
+      const first = codeOf(it.service.solve({ spotId: it.other, iterations: 3 }));
+      await until(held.reached, 'the one before it waits at the gate');
+      const from = it.gate.passed;
+      const asked = it.ask('POST', route, body);
+      await until(() => it.gate.passed > from, 'it has come in');
+      await ticks();
+      const before = it.did();
+      it.gate.closed = true;
+      held.go();
+      const answer = await asked;
+      assert.equal(await first, 'GRID_LOCKED');
+      await ticks();
+      nothing(before, answer, `${state}, as it waits: ${route} ${JSON.stringify(body)}`);
+      waited += 1;
     }
     it.gate.closed = false;
     if (state === 'a river solve that stands') {
       const before = it.did();
-      assert.equal((await it.ask('POST', 'solve', { spotId: it.river, replace: fake, iterations: 1000 })).status, 200);
-      assert.notEqual(it.did(), before, 'from an open gate it goes on');
+      assert.equal((await it.ask('POST', 'solve', { spotId: it.river, replace: FAKE, iterations: 1000 })).status, 200);
+      assert.notDeepEqual(it.did(), before, 'from an open gate it goes on');
     }
+    it.over();
   }
-  assert.ok(looked > 700, String(looked));
+  assert.ok(looked > 1000 && waited > 200, `${looked}, ${waited}`);
+});
+
+test('what a request that names a flop has done is done in a gate or right after one: a run that opens after any of them finds no more than that one thing done', async (t) => {
+  // By the gate after which the run opens, counted from the entrance on: what is done from then on. And all that is done when none does.
+  const did = (before, after) => {
+    const out = [];
+    after.solvers.forEach(([said, ends], k) => {
+      const [saidBefore, endsBefore] = before.solvers[k] ?? [null, 0];
+      if (saidBefore === null) out.push('make');
+      if (said !== (saidBefore ?? '')) out.push(...said.split(',').slice(saidBefore ? saidBefore.split(',').length : 0));
+      if (ends > endsBefore) out.push('end');
+    });
+    after.threads.forEach(([, ends], k) => { if (!before.threads[k]) out.push('thread'); else if (ends > before.threads[k][1]) out.push('end thread'); });
+    if (after.tables > before.tables) out.push('tables');
+    if (after.idles > before.idles) out.push('idle');
+    if (after.views > before.views) out.push('view');
+    return out.join(' ');
+  };
+  const table = {
+    // Gates: the entrance; its turn; the solve told to go on; what is said of it.
+    'a flop that goes on': [(it) => ['solve', { spotId: it.flop, iterations: 1000 }], 'a flop solve that stands', ['', 'idle', 'more', ''], 'more idle'],
+    'a flop that has done enough': [(it) => ['solve', { spotId: it.flop, iterations: 1 }], 'a flop solve that stands', ['', 'idle', ''], 'idle'],
+    // The entrance; its turn; the old solve let go of; the new one admitted (it is made in the gate, not after it).
+    'a flop for a flop': [(it) => ['solve', { spotId: it.other, iterations: 2, replace: it.live }], 'a flop solve that stands', ['', '', 'end', ''], 'end make start idle'],
+    'the same flop with other settings': [(it) => ['solve', { spotId: it.flop, iterations: 2, threads: 1, replace: it.live }], 'a flop solve that stands', ['', '', 'end', ''], 'end make start idle'],
+    'a flop where nothing is': [(it) => ['solve', { spotId: it.flop, iterations: 2 }], 'no solve', ['', '', ''], 'make start idle'],
+    // The entrance; its turn; the old solve let go of; the new one made; what is said of it.
+    'a river for a flop': [(it) => ['solve', { spotId: it.river, iterations: 2, replace: it.live }], 'a flop solve that stands', ['', '', 'end', 'make start idle', ''], 'end make start idle'],
+    'a river that goes on, named for a flop': [(it) => ['solve', { spotId: it.river, iterations: 1000, replace: FAKE }], 'a river solve that stands', ['', 'more idle', ''], 'more idle'],
+    'push/fold for a flop': [(it) => ['pushfold-solve', { ...PUSH_FOLD, replace: it.live }], 'a flop solve that stands', ['', 'tables', 'end', 'thread', ''], 'end thread tables'],
+    // What is over as it comes in.
+    'a node': [(it) => ['node', { solveId: it.live, path: [] }], 'a flop solve that stands', ['node idle', ''], 'node idle'],
+    'a question': [(it) => ['deal', { solveId: it.live }], 'a flop solve that stands', ['idle', ''], 'idle'],
+    'an estimate': [(it) => ['estimate', { spotId: it.flop }], 'no solve', ['', ''], ''],
+    'a spot': [() => ['spot', FLOP], 'no solve', ['', ''], ''],
+  };
+  for (const [name, [request, state, wanted, whole]] of Object.entries(table)) {
+    const seen = [];
+    for (let k = 1; k <= 8; k += 1) {
+      const it = await begun(t, state);
+      const start = it.did();
+      Object.assign(it.gate, { passed: 0, closeAfter: k });
+      const answer = await it.ask('POST', ...request(it));
+      await ticks(8);
+      const { before } = it.gate;
+      it.over();
+      if (before === undefined) {
+        assert.equal(answer.status, name === 'a question' ? 400 : 200, `${name}: ${answer.text}`);
+        assert.equal(did(start, it.did()), whole, name);
+        break;
+      }
+      if (k < wanted.length) assert.deepEqual([answer.status, answer.text], LOCKED, `${name}: the run opens after gate ${k}`);
+      seen.push(did(before, it.did()));
+    }
+    assert.deepEqual(seen, wanted, name);
+  }
+});
+
+test('a request that names no flop is told of a solver that is not known to be gone, a flop\'s as a river\'s: the same bytes, the same thing done', async (t) => {
+  // LAB_STUCK is said without asking whether a run is open, as in main: it is the code and nothing else, whatever was solved.
+  const requests = { 'a river': (it) => ['solve', { spotId: it.river, iterations: 1000 }], 'another river': (it) => ['solve', { spotId: it.river2, iterations: 2 }],
+    'push/fold': () => ['pushfold-solve', PUSH_FOLD], 'a river for a solve there is not': (it) => ['solve', { spotId: it.river2, iterations: 2, replace: 'a'.repeat(24) }] };
+  const heard = {};
+  for (const [kind, name] of [['flop', 'a flop'], ['river', 'a river']]) for (const state of [`${name} solve that failed, its solver not known to be gone`, `nothing, ${name}'s solver not known to be gone`]) for (const run of [true, false]) {
+    const it = await begun(t, state);
+    for (const [what, request] of Object.entries(requests)) {
+      it.gate.closed = run;
+      const before = it.did();
+      const { status, text } = await it.ask('POST', ...request(it));
+      const now = it.did();
+      await sleep(20);
+      const done = { solvers: now.solvers.length - before.solvers.length, ends: now.solvers.at(-1)[1] - before.solvers.at(-1)[1], said: now.solvers.at(-1)[0] !== before.solvers.at(-1)[0], threads: now.threads.length, tables: now.tables - before.tables, idles: now.idles - before.idles, views: now.views - before.views };
+      ((heard[kind] ??= {})[`${state.startsWith('nothing')}, ${run}, ${what}`]) = [status, text, done];
+    }
+    it.over();
+  }
+  assert.deepEqual(heard.flop, heard.river);
+  for (const [what, [status, text, done]] of Object.entries(heard.flop)) {
+    assert.deepEqual([status, text], [503, '{"ok":false,"code":"LAB_STUCK"}'], what);
+    assert.deepEqual(done, { solvers: 0, ends: 1, said: false, threads: 0, tables: what.endsWith('push/fold') ? 1 : 0, idles: 0, views: 0 }, what);
+  }
 });
 
 test('a request for another solve that waited for its turn while a run opened does nothing either', async (t) => {
@@ -504,9 +683,8 @@ test('another solve in a flop\'s place, asked for by the flop\'s name: said in t
     holds = null;
     const { solveId } = await solved(spotId, { iterations: 2, ...(there ? { replace: there } : {}) });
     said.length = 0;
-    // The gate is asked before the flop's place is taken, and as the new solve is told of. (For a river's twice before: as its
-    // turn comes, for it may only have to go on, and as it takes the place.)
-    const last = kind === 'river' ? 3 : 2;
+    // The gate is asked as its turn comes, as the flop's place is taken, before the new solve is made, and as that is told of.
+    const last = 4;
     let calls = 0;
     let letGo;
     const held = new Promise((resolve) => { letGo = resolve; });
@@ -748,6 +926,41 @@ test('a request to go on that waits for the lock while a later one stops the sol
   await until(async () => (await service.status(solveId)).iteration === 4);
 });
 
+test('whether a solve goes on is decided by the order in which it was asked to go on and to stop, however long either waits to come in', async (t) => {
+  const { store, ask, json, service, made, spot, solved } = await served(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000 } });
+  let came = 0;
+  const { enter } = service;
+  service.enter = (send) => { came += 1; return enter(send); };
+  const spotId = await spot(SLOW);
+  const { solveId } = await solved(spotId, { iterations: 3 });
+  const { withDrillLock } = await import('../tools/drill-cli.js');
+  const more = (iterations) => ask('POST', 'solve', { spotId, iterations });
+  const stop = () => ask('POST', 'stop', { solveId });
+  const stops = () => made[0].types().filter((type) => type === 'stop').length;
+  /** Asks for both while the drill lock is held elsewhere, the second once the first has come in; `meanwhile` a run opens and closes. */
+  const held = async (requests, meanwhile = false) => {
+    let letGo;
+    const holding = withDrillLock(store, () => new Promise((resolve) => { letGo = resolve; }));
+    await until(() => letGo);
+    const answers = [];
+    for (const [request, arrived] of requests) { const [from, stopped] = [came, stops()]; answers.push(request()); await until(() => (arrived === 'stop' ? stops() > stopped : came > from), 'it has come in'); }
+    if (meanwhile) { session(store, openRun()); await sleep(20); session(store, null); }
+    letGo();
+    await holding;
+    return Promise.all(answers);
+  };
+  for (const meanwhile of [false, true]) {
+    const answers = await held([[() => more(1000), 'more'], [stop, 'stop']], meanwhile);
+    assert.deepEqual(answers.map(({ status, text }) => [status, JSON.parse(text).solve?.state]), [[200, 'done'], [200, 'done']]);
+    await sleep(20);
+    assert.deepEqual(made[0].types().filter((type) => type === 'more'), [], 'the stop came later: it does not go on');
+    assert.equal((await json('GET', `solve?id=${solveId}`)).solve.iteration, 3);
+  }
+  // The other way round it goes on.
+  await held([[stop, 'stop'], [() => more(4), 'more']]);
+  await until(async () => (await json('GET', `solve?id=${solveId}`)).solve.iteration === 4);
+});
+
 test('the first status after a measurement run closes is the full status', async (t) => {
   const { store, json, service, spot, solved } = await served(t);
   const river = await solved((await service.spot(RIVER, () => {})).spotId, { iterations: 2 });
@@ -929,7 +1142,8 @@ test('what goes wrong as a flop solve is accepted leaves nothing behind: no chil
   // The answer cannot be written, or the lock cannot be let go of: the solve was started, and is the lab's.
   for (const how of ['write', 'release']) {
     let fail = false;
-    const it = lab(t, { gate: async (dir, hooks) => { const out = await labGate(dir, hooks); if (fail && how === 'release') throw new Error('injected'); return out; } });
+    // (The hold in which the solver is made: the one before it, as the turn of the request came, was let go of.)
+    const it = lab(t, { gate: async (dir, hooks) => { const out = await labGate(dir, hooks); if (fail && how === 'release' && it.made.length > 0) throw new Error('injected'); return out; } });
     const id = await it.spot();
     fail = true;
     let solveId;

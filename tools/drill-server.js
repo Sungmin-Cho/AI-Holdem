@@ -141,14 +141,14 @@ function sendError(res, error) {
     // Which all-in table a refusal is about (the page marks only that one).
     ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
 }
-// Whether anything in fields that were read (a query's, or a body's) names a flop: an id says so itself, wherever it stands,
-// and a spot to be made by its street.
+// Whether anything in fields that were read (a query's, or a body's) names a flop: the word that is its street, or an id,
+// which says so itself. Wherever it stands, a name or a value, however deep: no place has to be thought of. (A street is taken
+// as it is spelled and an id as it was given, so nothing written another way is one: see the test of what the server takes.)
 function saysFlop(fields) {
-  if (fields.some(([key, value]) => key === 'street' && value === 'flop')) return true;
   const rest = fields.flat();
   while (rest.length > 0) {
     const one = rest.pop();
-    if (namesFlop(one)) return true;
+    if (one === 'flop' || namesFlop(one)) return true;
     if (one !== null && typeof one === 'object') for (const [key, value] of Object.entries(one)) rest.push(key, value);
   }
   return false;

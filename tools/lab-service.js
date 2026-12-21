@@ -639,6 +639,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     chain = turn.catch(() => {});
     return Promise.race([turn, late]);
   }
+  /**
+   * The turn of a request to solve. One that names a flop (`flop`) may have waited long since it came in: it asks the gate as
+   * its turn comes, before anything is done for it, here and nowhere else. (What is done after a wait of its own, for the old
+   * solver to be gone say, comes after a gate again: `clearPlace`, `startFlop` and the makers of another solve below.)
+   */
+  const turnOf = (flop, send, run) => inTurn(flop ? async () => { await passes(send, () => {}); return run(); } : run);
   // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
   // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
   function own(spotId, entry, state) {
@@ -729,13 +735,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // The solve method, for a flop spot.
   async function solveFlop({ spotId, iterations, replace, ...asked }, send) {
     let judge;
-    const mine = (turns += 1);
+    const mine = send?.turn ?? (turns += 1);
     try {
       const entry = spotFor(spotId);
       const settings = settingsOf('flop', asked);
       const bounds = boundsOf('flop');
       const target = Math.min(bounds.maxIterations, iterations ?? bounds.defaultIterations);
-      return await inTurn(async () => {
+      return await turnOf(true, send, async () => {
         open();
         const live = alive();
         // (Settings not named are the lab's own: a solve that was given others is not that solve.)
@@ -945,8 +951,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     },
     /** Whether a trainer answer now would be one to a flop solve (which asked nothing). It is known of a closed lab too. */
     answersFlop: () => lastWasFlop,
-    /** Asks the gate before anything is done for a request that names a flop. What keeps it out is said there (`send.refuse`), and thrown. */
-    async enter(send) { open(); await passes(send, () => {}); },
+    /**
+     * Asks the gate before anything is done for a request that names a flop. What keeps it out is said there (`send.refuse`),
+     * and thrown. Its place among the requests to go on and to stop is where it came in (`send.turn`), however long it waits here.
+     */
+    async enter(send) { open(); send.turn = (turns += 1); await passes(send, () => {}); },
 
     /**
      * What a solve of a spot takes with these settings, and whether it is one the machine may give (`fits`). Its numbers
@@ -1023,9 +1032,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const entry = spotFor(spotId);
       settingsOf(entry.spec.street, { threads: count, memoryShare });
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
-      const turn = () => inTurn(async () => {
-        // (One that names a flop may have waited long since it came in: it asks again before anything is done.)
-        if (namesFlop(replace)) await passes(send, () => {});
+      const forFlop = namesFlop(replace);
+      const turn = () => turnOf(forFlop, send, async () => {
         open();
         const live = alive();
         if (live && live.spotId === spotId) {
@@ -1034,6 +1042,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           return progress(live);
         }
         await clearPlace(replace, send);
+        // (The flop's solver took its time to be gone.)
+        if (forFlop) await passes(send, () => {});
         // (Looked at in the very step in which the solver is made: a lab that closes owns none it does not know of.)
         open();
         const fresh = own(spotId, entry, 'running');
@@ -1052,7 +1062,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         touch();
         return progress(fresh);
       });
-      if (!namesFlop(replace)) return turn();
+      if (!forFlop) return turn();
       // It took a flop's place, or asked for it: that is said as everything of a flop is, from the solve as it is by then.
       const { solveId } = await turn();
       return (await say([], send, () => ({ solve: progress(standing(solveId)) }))).solve;
@@ -1217,14 +1227,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async pushfoldSolve({ replace = null, ...request }, send) {
       open();
-      const turn = () => inTurn(async () => {
+      const forFlop = namesFlop(replace);
+      const turn = () => turnOf(forFlop, send, async () => {
         open();
         const prepared = pf.check(request);
         await clearPlace(replace, send);
+        if (forFlop) await passes(send, () => {});
         open();
         return { pushfold: await pf.start(request, prepared) };
       });
-      if (!namesFlop(replace)) return turn();
+      if (!forFlop) return turn();
       const { pushfold } = await turn();
       return say([], send, () => ({ pushfold: pf.progress(pf.entryOf(pushfold.id)) }));
     },
