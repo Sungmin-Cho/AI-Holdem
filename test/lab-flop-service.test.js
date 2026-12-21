@@ -214,6 +214,48 @@ test('a flop named where a request has no use for one: nothing of what the reque
   assert.equal((await ask('POST', 'stop', { solveId })).status, 200);
 });
 
+test('wherever a request names a flop, by whatever method, to whatever route: a run that is open is all it hears of', async (t) => {
+  // (The gate as it is while a run is open, without the store: that a request comes to it is what is looked at here.)
+  let closed = false;
+  const { service, spot, solved, port } = await served(t, { gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
+  const { spotId: river } = await service.spot(RIVER, () => {});
+  const { solveId } = await solved(await spot(), { iterations: 5 });
+  closed = true;
+  // The routes and the fields are read off the server's own table: one that is added is asked too.
+  const source = fs.readFileSync(new URL('../tools/drill-server.js', import.meta.url), 'utf8');
+  const table = /^const LAB_FIELDS = \{\n([\s\S]*?)^\};$/m.exec(source)[1];
+  const routes = [...table.matchAll(/^ {2}'?([a-z-]+)'?: \[/gm)].map((match) => match[1]);
+  const fields = [...new Set([...table.matchAll(/\b([a-zA-Z]+)(?=: |, \.\.\.|[,} ]+revision)/g)].map((match) => match[1])), 'threads', 'memoryShare', 'revision', 'side', 'x', ''];
+  assert.ok(routes.length >= 16 && ['solve', 'answer', 'pushfold-stop'].every((route) => routes.includes(route)), routes.join());
+  assert.ok(['spotId', 'solveId', 'replace', 'street', 'gameId', 'questionId', 'path'].every((field) => fields.includes(field)), fields.join());
+  const asked = [];
+  for (const method of ['GET', 'POST', 'PUT', 'DELETE']) for (const route of [...new Set([...routes, 'presets', 'gate', 'hand', 'pushfold-solve', 'nothing'])]) {
+    for (const query of [`id=${solveId}`, `x=${solveId}`, solveId, 'street=flop', `game=${solveId}&hand=1`]) asked.push([method, `${route}?${query}`, method === 'POST' ? {} : undefined]);
+  }
+  for (const route of routes) {
+    for (const field of fields) for (const value of [solveId, [[{ a: solveId }]], { [solveId]: 1 }]) asked.push(['POST', route, { [field]: value }], ['POST', route, { spotId: river, solveId: 'a'.repeat(24), [field]: value }]);
+    asked.push(['POST', route, { [solveId]: 1 }], ['POST', route, { street: 'flop' }], ['POST', route, solveId], ['POST', route, [solveId]]);
+  }
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const heard = new Map();
+  for (const [method, route, body] of asked) {
+    const text = body === undefined ? '' : JSON.stringify(body);
+    const answer = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method, agent, path: `/api/lab/${route}`, headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) } }, (res) => {
+        let out = '';
+        res.on('data', (chunk) => { out += chunk; });
+        res.on('end', () => resolve(`${res.statusCode} ${out}`));
+      });
+      req.on('error', reject);
+      req.end(text);
+    });
+    if (!heard.has(answer)) heard.set(answer, `${method} ${route} ${text}`);
+  }
+  assert.deepEqual([...heard.keys()], ['409 {"ok":false,"code":"GRID_LOCKED"}'], [...heard].join('\n'));
+  assert.ok(asked.length > 2000, String(asked.length));
+});
+
 test('what a request does not say once it is read does not name a flop, and changes nothing of the answer: no flop can be told from another by it', async (t) => {
   const { store, service, spot, solved, port } = await served(t);
   const { spotId: river } = await service.spot(RIVER, () => {});
@@ -242,6 +284,12 @@ test('what a request does not say once it is read does not name a flop, and chan
       const without = await raw(method, route, plain);
       assert.doesNotMatch(without[1], /GRID_LOCKED/, form);
       for (const id of flops) assert.deepEqual(await raw(method, route, text(id)), without, `${form}, ${run ? 'a run is open' : 'no run'}`);
+    }
+    // The other way round the flop is what is read: the request is about it.
+    for (const id of flops) for (const [route, text, plain] of [['solve', `{"spotId":"${river}","spotId":"${id}","iterations":0}`, `{"spotId":"${id}","iterations":0}`], ['stop', `{"solveId":"${'a'.repeat(24)}","solveId":"${id}"}`, `{"solveId":"${id}"}`]]) {
+      const said = await raw('POST', route, text);
+      assert.deepEqual(said, await raw('POST', route, plain), `${route}, the flop last`);
+      if (run) assert.deepEqual(said, [409, '{"ok":false,"code":"GRID_LOCKED"}'], `${route}, the flop last`); else assert.doesNotMatch(said[1], /GRID_LOCKED/);
     }
   }
 });

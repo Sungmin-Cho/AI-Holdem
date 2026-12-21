@@ -316,10 +316,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         if (!labOffered) fail('NOT_FOUND');
         const route = url.pathname.slice('/api/lab/'.length);
         const send = labSend(res);
-        // Whether the request names a flop, in its query or its body. Whatever it is told from here on is then said inside the
-        // lab's gate: an answer by the lab itself (`tell` writes what it has not), and a refusal, that of its form included, by
-        // the catch below. A flop can be named where a request says which spot or solve it is about, or whose place it asks for;
-        // anywhere else it is a form no route has, refused before anything is done.
+        // Whether the request names a flop, in what is read of it: its query, and the body of a route that takes one. (A value
+        // that another of the same name took the place of, and a body no route reads, are not in the request, and change no
+        // answer.) Whatever it is told from here on is then said inside the lab's gate: an answer by the lab itself (`tell`
+        // writes what it has not), and a refusal, that of its form included, by the catch below. A flop can be named where a
+        // request says which spot or solve it is about, or whose place it asks for; anywhere else it is a form no route has,
+        // refused before anything is done.
         const query = [...url.searchParams];
         const named = saysFlop(query);
         send.flop = named;
