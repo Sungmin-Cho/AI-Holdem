@@ -228,6 +228,13 @@ test('#478 a row listed twice is no proof: a reloading relay drops both', () => 
   assert.equal(relaySavedRowProves([savedRow(A), savedRow(B), savedRow(A)], A), false);
 });
 
+test('#478 a row listed any number of times but once is no proof: ten or twenty-one listings are as little proof as two', () => {
+  // The count is compared as a number, not as the digits it is written with (a count that begins with a 1, or has one in it).
+  for (const times of [2, 3, 9, 10, 11, 12, 19, 21, 31]) {
+    assert.equal(relaySavedRowProves(Array.from({ length: times }, () => savedRow(A)), A), false, `${times} listings of one row`);
+  }
+});
+
 test('#478 a row listed twice under two digests is no proof either: a reloading relay drops every row of an id it finds twice', () => {
   const stale = savedRow(A, { payloadSha256: 'f'.repeat(64) });
   assert.equal(relaySavedRowProves([savedRow(A), stale], A), false, 'the current row first');
@@ -240,6 +247,29 @@ test('#478 a row saved under another digest is no proof: a digest of an older ru
   assert.equal(relaySavedRowProves([savedRow(A, { payloadSha256: 'f'.repeat(64) })], A), false, 'the fields are the item\'s, the stored digest is not');
   assert.equal(relaySavedRowProves([savedRow(A)], { ...A, payloadSha256: 'f'.repeat(64) }), false, 'the row is intact, the authority\'s digest moved on');
   assert.equal(relaySavedRowProves([savedRow(A, { payloadSha256: undefined })], A), false);
+});
+
+test('#478 the digests are compared as a whole: a stored digest that begins with, ends with or goes on from the item\'s is no proof', () => {
+  const D = A.payloadSha256;
+  // The row's fields are the item's and the digest it stores holds the item's digest, with something around it.
+  for (const [what, stored] of Object.entries({
+    'something after it': `${D}x`,
+    'something before it': `x${D}`,
+    'a mark and something after it': `${D}@x`,
+    'a colon and something after it': `${D}:x`,
+  })) {
+    assert.equal(relaySavedRowProves([savedRow(A, { payloadSha256: stored })], A), false, `the stored digest is the item's with ${what}`);
+  }
+  // The other way round: the digest the item holds is a part of what the row's fields project to, or goes on from it, and the
+  // row stores the same, so that the two stored digests agree and only the projection tells them from the row's own.
+  for (const [what, held] of Object.entries({
+    'the front of it': D.slice(0, 10),
+    'a middle part of it': D.slice(20, 30),
+    'all of it with a mark and something after it': `${D}@x`,
+    'all of it with a colon and something after it': `${D}:x`,
+  })) {
+    assert.equal(relaySavedRowProves([savedRow(A, { payloadSha256: held })], { ...A, payloadSha256: held }), false, `the digest the item holds is ${what}`);
+  }
 });
 
 test('#478 a row whose fields no longer project to its digest is no proof, and neither is one that cannot be projected', () => {
@@ -287,6 +317,15 @@ test('#478 every owed row is judged, wherever it stands in the queue', () => {
   assert.deepEqual(check({ auth: three, saved: [savedRow(A)] })(), hold(2));
   assert.deepEqual(check({ auth: three })(), hold(3));
   assert.equal(check({ auth: three, saved: [savedRow(A), savedRow(B), savedRow(C)] })(), null);
+});
+
+test('#478 ten owed rows or more hold the flush as one does, and are counted', () => {
+  // The number of rows owed is compared with none as a number: ten, twenty and thirty have a 0 among their digits.
+  for (const n of [9, 10, 11, 20, 30]) {
+    const many = Array.from({ length: n }, (_, index) => owedItem(index + 1));
+    assert.deepEqual(check({ auth: owedAuthority(...many) })(), { reason: 'MACHINE_ROW_UNPUBLISHED', rows: n }, `${n} rows owed, the relay keeps none`);
+    assert.equal(check({ auth: owedAuthority(...many), saved: many.map((row) => savedRow(row)) })(), null, `${n} rows owed, the relay keeps them all`);
+  }
 });
 
 test('#478 a row the saved state lists without proving it holds the flush: the relay may not keep it', () => {
@@ -469,6 +508,23 @@ test('#478 the training work that closes a finalization runs the machine rows fi
   assert.deepEqual(steps.map(([name]) => name), ['training', 'annotations', 'training-consume'], 'the order, by the names the waiver reports');
   assert.deepEqual(steps.map(([, run]) => run), [machine, annotations, consume], 'each name runs its own step (the waiver names its failures by them)');
   assert.equal(steps.length, 3, 'and there is nothing else in the list');
+});
+
+// Which function each closing step is handed is seen by no loop fixture: a loop that consumed every item hand by hand takes
+// nothing from its last pass (the pass rewrites what is already consumed), so it cannot tell a pass that ran from one that did
+// not. The two places that run the list are therefore pinned where they spell it, the way #395 pins the sites of its closed set.
+test('#478 the two places that close a finalization run the one list, handed the same three steps, after the same three older steps', () => {
+  const source = fs.readFileSync(new URL('../tools/game-loop.js', import.meta.url), 'utf8').replace(/\s+/g, ' ');
+  const list = 'trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow })';
+  assert.equal(source.split(list).length - 1, 3, 'its definition, the review waiver and the finalize drain, and nothing else');
+  assert.ok(
+    source.includes(`['training-attempt', retryUnresolvedTrainingAttempt], ['game-over-view', ensureGameOverViewPublished], ['coach-queue', drainQueuedCoachPublications], ...${list}, ]) {`),
+    'the review waiver: the three older steps in their order, then the list, spread into the one array it walks',
+  );
+  assert.ok(
+    source.includes(`await retryUnresolvedTrainingAttempt(); await ensureGameOverViewPublished(); await drainQueuedCoachPublications(); for (const [, settle] of ${list}) { await settle(); } } catch (error) {`),
+    'the finalize drain: the three older steps in their order, then every step of the list, in its order',
+  );
 });
 
 // The flush's stop test: the finalization deadline first (it never reads the authority), then the hold.
