@@ -556,3 +556,326 @@ export function icmBubbleRows(answer) {
 
 /** The payout structure of a calculator answer, as it was computed. */
 export const icmPayoutLabel = (payouts) => (payouts.presetId === 'custom' ? payouts.shares.join('/') : `${payouts.presetId} (${payouts.shares.join('/')})`);
+
+// ---- Large-field ICM and the game simulation (#472 PR-C) ----------------------------------------------------------------
+// What the two computations answer, as lines of text and cells the page draws (no DOM here). Every number is an estimate of an
+// expected prize in the prize list's own unit under named model assumptions, never chips or BB, and never a proof of skill,
+// profit or a GTO answer. Where a number is exact the page says so and shows no sample notation; where it is sampled it shows
+// its standard error and sample count; where it cannot say, it says that instead of a number.
+export const FIELD_ICM_NOTE_KO = '표시한 값은 상금 목록의 단위로 잰 기대 상금의 추정치입니다(칩이나 BB가 아닙니다). 필드 모형 가정(아래)에서 계산한 근사이며, 실력·수익·GTO 정답의 증명이 아닙니다. 버블 팩터는 단위 없는 비율, 위험 프리미엄은 확률 차이, 지분은 비율입니다.';
+export const FGS_NOTE_KO = '게임 시뮬레이션은 모든 자리가 푸시/폴드 균형 정책으로 플레이한다는 가정에서 표본으로 잰 기대 상금(상금 목록의 단위)입니다. 근사이며, 실제 상대의 플레이·실력·수익·GTO 정답의 증명이 아닙니다.';
+export const FGS_DEPTH0_NOTE_KO = '깊이 0은 지금 스택에 대한 표 ICM 값 그 자체입니다. 표본·푸시/폴드 가정·절단이 없는 정의된 값이며, 실력·수익·GTO 정답의 증명이 아닙니다.';
+export const FGS_DEPTH0_ASSUMPTIONS = ['값은 shared/icm.js 표 ICM(스택 비례 확률의 Malmuth-Harville)이 지금 스택에 대해 계산한 기대 상금입니다.', '앞으로의 핸드는 보지 않습니다(깊이 0).'];
+export const FIELD_MODEL_RANGE_NOTE_KO = '필드 모형을 바꾸면 이만큼 달라진다는 민감도이며 오차 한계가 아닙니다.';
+const COMPUTE_ERRORS = {
+  LAB_ICM_INVALID: '입력이 맞지 않습니다.',
+  LAB_ICM_LIMIT: '이 입력은 계산 한도(작업량)를 넘습니다. 표본이나 상금 칸을 줄여 주세요.',
+  LAB_FGS_OUT_OF_RANGE: '첫 핸드가 푸시/폴드 정책의 범위 밖입니다(둘째로 큰 스택 25BB 이하, 가장 큰 스택 1000BB 이하여야 합니다).',
+  LAB_FGS_UNREACHED: '그 이력은 정책이 거의 가지 않아 비교할 표본을 모으지 못했습니다.',
+  LAB_TIMEOUT: '시간 안에 끝나지 않았습니다(필드 30초·게임 시뮬레이션 90초). 표본이나 깊이를 줄여 주세요. 부분 추정은 내지 않습니다.',
+  LAB_TOO_LARGE: '이 기계의 남는 메모리로는 이 계산을 할 수 없습니다.',
+  LAB_FAILED: '계산이 끝나지 못했습니다(메모리 부족일 수 있습니다). 입력을 줄여 주세요.',
+  LAB_BUSY: '다른 계산이 진행 중입니다. 끝난 뒤에 다시 눌러 주세요.',
+  LAB_STUCK: '이전 계산을 멈춘 것을 확인하지 못해 새 계산을 시작하지 않았습니다. 학습 서비스를 다시 시작하면 풀립니다.',
+  GRID_LOCKED: ERRORS.GRID_LOCKED,
+  PAYLOAD_TOO_LARGE: '요청이 너무 큽니다(상금 칸이 많습니다).',
+  USAGE: '요청 형식이 올바르지 않습니다.',
+};
+/** The sentence for a refusal of the large-field routes; `detail` is the module's own sentence (printable text) or the counts of an unreached history. */
+export function computeError(code, detail = null) {
+  const base = COMPUTE_ERRORS[code] ?? labError(code);
+  if (code === 'LAB_ICM_INVALID' && typeof detail === 'string' && /^[\x20-\x7e]{1,200}$/.test(detail)) return `${base} (${detail})`;
+  if (code === 'LAB_FGS_UNREACHED' && detail && Number.isSafeInteger(detail.accepted) && Number.isSafeInteger(detail.attempts) && detail.attempts > 0) {
+    return `${base} (시도 ${detail.attempts}회 가운데 이력과 맞은 것 ${detail.accepted}회)`;
+  }
+  return base;
+}
+
+const sig = (value) => (Number.isFinite(value) ? String(Number(value.toPrecision(6))) : '—');
+// A guaranteed prize and a total are shown as they are (the shortest text that reads back to the same number): rounding them would show a sum that is not the one it stands for.
+const full = (value) => (Number.isFinite(value) ? String(value) : '—');
+// A sampled estimate is written with the decimals its own error needs (two significant digits of the error), never fewer than the
+// six significant digits of the value: an error of 0.1 on a value of a billion is not shown as a rounded billion. An exact value is
+// written in full (the shortest text that reads back to the same number).
+const MAX_DECIMALS = 15;
+const decimalsFor = (value, se) => {
+  const ofValue = value === 0 || !Number.isFinite(value) ? 0 : Math.max(0, 5 - Math.floor(Math.log10(Math.abs(value))));
+  const ofError = Number.isFinite(se) && se > 0 ? Math.max(0, 1 - Math.floor(Math.log10(se))) : 0;
+  return Math.min(MAX_DECIMALS, Math.max(ofValue, ofError));
+};
+const fixed = (value, decimals) => String(Number(value.toFixed(Math.min(MAX_DECIMALS, decimals))));
+const est = (value, se, least = 0) => (Number.isFinite(value) ? fixed(value, Math.max(decimalsFor(value, se), least)) : '—');
+/** The decimals two point estimates that are compared share, raised until the order they show is the order they have (equal stay equal). */
+function commonDecimals(a, b, resolved = true) {
+  let decimals = Math.max(decimalsFor(a.value, a.se), decimalsFor(b.value, b.se));
+  // (a difference that is not resolved is not made visible by more digits: the numerical noise would be shown as a direction)
+  if (!resolved) return decimals;
+  const want = Math.sign(a.value - b.value);
+  while (decimals < MAX_DECIMALS && Math.sign(Number(a.value.toFixed(decimals)) - Number(b.value.toFixed(decimals))) !== want) decimals += 1;
+  return decimals;
+}
+/** A share of a total as a percentage with the decimals its error needs (at least three). */
+const pctDecimals = (se) => Math.min(MAX_DECIMALS, Math.max(3, Number.isFinite(se) && se > 0 ? 1 - Math.floor(Math.log10(se * 100)) : 0));
+// (a positive number that the decimals would write as zero is written in scientific notation: a share or an error is never erased)
+const fixedOrExp = (x, decimals) => { const text = x.toFixed(decimals); return Number(text) === 0 && x !== 0 ? x.toExponential(3) : text; };
+function pctEst(share, se) {
+  if (!Number.isFinite(share)) return '—';
+  const x = share * 100;
+  let text = fixedOrExp(x, pctDecimals(se));
+  // (a share below the whole is not written as the whole)
+  if (x < 100 && Number(text) === 100) {
+    text = String(x);
+    for (let decimals = pctDecimals(se) + 1; decimals <= MAX_DECIMALS; decimals += 1) { if (Number(x.toFixed(decimals)) < 100) { text = x.toFixed(decimals); break; } }
+  }
+  return `${text}%`;
+}
+const pctExp = (share, digits) => (Number.isFinite(share) ? `${fixedOrExp(share * 100, digits)}%` : '—');
+const pctPair = (share, se) => `${pctEst(share, se)} ± ${fixedOrExp(se * 100, pctDecimals(se))}%`;
+const exactMethod = (method) => method === 'closed-form' || method === 'exact';
+/** Splits a value into the guaranteed prize and the part above it; the total is shown only when it gives the part back exactly. */
+function splitText(value, excess, floor, se, exact) {
+  const part = exact ? full(excess) : `${est(excess, se)} ± ${sig(se)}`;
+  if (!(floor > 0)) return { text: exact ? `${full(value)} (정확)` : `${est(value, se)} ± ${sig(se)}`, total: true };
+  const back = value - floor === excess;
+  const body = excess === 0 ? `보장 ${full(floor)} + 초과분 0` : `보장 ${full(floor)} + 초과분 ${part}`;
+  return { text: back ? `${body} (합계 ${full(value)})` : `${body} (합산하면 정밀도 때문에 초과분이 정확하게 남지 않아 합계는 보이지 않습니다)`, total: back };
+}
+const effective = (samples) => samples - Math.floor(samples / 2);
+
+function seatRows(result) {
+  const exact = exactMethod(result.method);
+  const samples = result.sampling?.samples ?? null;
+  return result.seats.map((seat) => {
+    const split = splitText(seat.equity.value, seat.equity.excess, result.floor, seat.equity.se, exact);
+    const share = !split.total ? '—' : exact ? pctEst(seat.share, 0) : pctPair(seat.share, seat.equity.se / result.pool);
+    return {
+      seat: seat.seat + 1,
+      hero: seat.seat === result.hero,
+      stack: full(seat.stack),
+      value: split.text,
+      share,
+      notes: [exact ? '필드 모형 가정에서 정확' : `표본 ${samples}개`, ...(seat.thin ? ['희귀 상금은 표본이 못 봤을 수 있습니다'] : [])],
+    };
+  });
+}
+function fieldLine(result) {
+  const exact = exactMethod(result.method);
+  const people = result.players - result.seats.length;
+  if (!exact) return '필드 전체의 합은 표본 오차를 산출하지 않아 보이지 않습니다(좌석별 값만 보입니다).';
+  const { fieldEquity: field, floor } = result;
+  if (!(floor > 0)) return `필드 ${people}명의 합: ${full(field.value)} (정확)`;
+  const back = field.value - people * floor === field.excess;
+  return `필드 ${people}명의 합: 보장 ${people}×${full(floor)} + 초과분 ${full(field.excess)}${back ? ` (합계 ${full(field.value)})` : ' (합산하면 정밀도 때문에 초과분이 정확하게 남지 않아 합계는 보이지 않습니다)'}`;
+}
+function bubbleRows(result) {
+  const exact = exactMethod(result.method);
+  const samples = result.sampling?.samples ?? null;
+  return result.bubble.map((row) => {
+    const out = { villain: row.villain + 1, lines: [] };
+    if (row.status === 'flat') { out.lines.push('모든 상금이 같거나 위험이 없어 정의되지 않습니다(숫자 없음).'); return out; }
+    if (row.status === 'noisy') { out.lines.push('표본이 너무 적어 비율을 정할 수 없습니다(숫자 없음).'); return out; }
+    if (row.status !== 'ok') { out.lines.push('수치 한계로 값을 내지 않았습니다(숫자 없음).'); return out; }
+    // analytic row: the result is a sampled run, but this ratio is the same for every sample
+    const analytic = !exact && row.se === 0 && Array.isArray(row.sampling95) && row.sampling95[0] === row.bf && row.sampling95[1] === row.bf;
+    if (exact || analytic) {
+      out.lines.push(`버블 팩터 ${sig(row.bf)} (정확) · 위험 프리미엄 ${sig(row.riskPremium)} (정확)`);
+      return out;
+    }
+    out.lines.push(`버블 팩터 ${sig(row.bf)} ± ${sig(row.se)} · 위험 프리미엄 ${sig(row.riskPremium)} ± ${sig(row.riskPremiumSe)}`);
+    if (Array.isArray(row.sampling95)) out.lines.push(`95% 구간 [${sig(row.sampling95[0])}, ${sig(row.sampling95[1])}] (표본 ${samples} 가운데 뒤 절반 ${effective(samples)}개로 추정)`);
+    return out;
+  });
+}
+/** One answer of the field route ({ kind: 'field' | 'models', ... }) as sections of rows and lines. */
+export function fieldIcmView(answer) {
+  const sections = [];
+  const notes = [FIELD_ICM_NOTE_KO];
+  const one = (title, result) => ({
+    title,
+    method: result.method,
+    sampling: exactMethod(result.method) ? '정확' : `표본 ${result.sampling.samples}개 · 시드 ${result.sampling.seed}`,
+    model: result.model,
+    seats: seatRows(result),
+    field: fieldLine(result),
+    bubble: bubbleRows(result),
+  });
+  if (answer.kind === 'models') {
+    sections.push(one('같은 폭 모형(필드가 같은 스택)', answer.equal), one('퍼진 모형(필드 스택이 흩어짐)', answer.spread));
+    const range = answer.modelRange.map((row, i) => {
+      const right = answer.spread.seats[i];
+      const both = exactMethod(answer.equal.method) && exactMethod(answer.spread.method);
+      // (an endpoint of an exact answer is its exact value; a sampled one has the decimals of its error)
+      // (the exact model's endpoint is its exact value, and more digits are given until distinct endpoints read as distinct)
+      const exactEnd = exactMethod(answer.equal.method) ? answer.equal.seats[i].equity.excess : null;
+      let least = 0;
+      if (row.gapSe > 0 && row.low !== row.high) while (least < MAX_DECIMALS && est(row.low, row.gapSe, least) === est(row.high, row.gapSe, least)) least += 1;
+      const edge = (x) => (x === exactEnd || !(row.gapSe > 0) ? full(x) : est(x, row.gapSe, least));
+      const base = { seat: row.seat + 1, floor: row.floor > 0 ? `보장 ${full(row.floor)}` : null, span: `초과분 ${edge(row.low)} … ${edge(row.high)}` };
+      if (both) return { ...base, diff: `정확한 차이 ${full(row.diff)}`, note: null };
+      // a thin endpoint gives no number of sensitivity either (the span would be read as one)
+      if (right.thin) return { ...base, span: '—', diff: null, note: '희귀 상금의 관측이 충분하지 않아 모형 간 차이를 정할 수 없습니다.' };
+      return { ...base, diff: `차이(퍼진−같은 폭) ${est(row.diff, row.gapSe)} ± ${sig(row.gapSe)}`, note: `퍼진 모형 표본 ${answer.spread.sampling.samples}개 · 같은 폭 모형은 ${exactMethod(answer.equal.method) ? '정확' : '표본'}` };
+    });
+    return { kind: 'models', sections, range, rangeNote: FIELD_MODEL_RANGE_NOTE_KO, assumptions: answer.equal.assumptions, notes };
+  }
+  sections.push(one(`필드 모형: ${answer.model.kind}`, answer));
+  return { kind: 'field', sections, range: [], rangeNote: null, assumptions: answer.assumptions, notes };
+}
+
+// The resolution rule, the same for every number of the game simulation: a value with a resolution is judged against it.
+function noiseText(value, se, resolution, samples, least = null) {
+  // (`least`: the decimals the value shares with the one it is compared to; none for a value that stands alone, which is written as it is)
+  const plain = (x) => (least === null ? full(x) : fixed(x, least));
+  if (!Number.isFinite(value)) return '—';
+  if (resolution !== undefined) {
+    if (Math.abs(value) <= resolution) return { text: `${sig(value)}`, gray: true, note: `해상도(${sig(resolution)}) 아래(차이로 쓰지 않습니다)` };
+    if (se === 0 && samples > 0) return { text: plain(value), gray: false, note: `관측된 분산 0(표본 ${samples}): 값이 같을 뿐 정확하다는 뜻이 아닙니다 · 해상도 ${sig(resolution)}` };
+    if (se > 0 && se <= resolution) return { text: plain(value), gray: false, note: `표준오차는 double 해상도(${sig(resolution)}) 아래입니다` };
+    return { text: `${est(value, se, least ?? 0)} ± ${sig(se)}`, gray: false, note: `해상도 ${sig(resolution)}` };
+  }
+  return { text: `${est(value, se, least ?? 0)} ± ${sig(se)}`, gray: false, note: null };
+}
+const asCell = (x) => (typeof x === 'string' ? { text: x, gray: false, note: null } : x);
+const total = (list) => (Array.isArray(list) ? list.reduce((a, b) => a + b, 0) : 0);
+/** One answer of the game-simulation route ({ kind: 'fgs' | 'fgsDecision', ... }) as rows and lines. */
+export function fgsView(answer) {
+  const notes = [FGS_NOTE_KO];
+  if (answer.kind === 'fgs') {
+    if (answer.depth === 0) {
+      return { kind: 'fgs', exact: true, headline: '정확(ICM 정의, 깊이 0: 표본이 없습니다)', values: answer.values.map((row) => ({ seat: row.seat + 1, cell: { text: full(row.value), gray: false, note: null } })), diagnostics: [], assumptions: FGS_DEPTH0_ASSUMPTIONS, notes: [FGS_DEPTH0_NOTE_KO] };
+    }
+    const values = answer.values.map((row) => ({ seat: row.seat + 1, cell: asCell(noiseText(row.value, row.se, row.resolution, answer.samples)) }));
+    return { kind: 'fgs', exact: false, headline: `깊이 ${answer.depth} · 표본 ${answer.samples}개 · 시드 ${answer.seed}`, values, diagnostics: diagnostics(answer, answer.samples), assumptions: answer.assumptions, notes };
+  }
+  const horizon = (view, title) => {
+    const decimals = Number.isFinite(view.fold.value) && Number.isFinite(view.shove.value) ? commonDecimals(view.fold, view.shove, view.gain.resolved !== false) : null;
+    return {
+    title,
+    // (fold and shove share their decimals: what is shown never orders them otherwise than they are)
+    fold: asCell(noiseText(view.fold.value, view.fold.se, view.fold.resolution, answer.accepted, decimals)),
+    shove: asCell(noiseText(view.shove.value, view.shove.se, view.shove.resolution, answer.accepted, decimals)),
+    gain: view.gain.resolved === false
+      ? { text: '이 계산으로는 두 선택의 차이를 정할 수 없습니다', gray: true, note: null, unresolved: true }
+      : { ...asCell(noiseText(view.gain.value, view.gain.se, view.gain.resolution, answer.accepted)), unresolved: false },
+    };
+  };
+  const rolls = [];
+  if (answer.heroOutside === true) rolls.push('이 비교는 정책 결정이 아니라 강제된 푸시와 폴드의 비교(off-policy)입니다.');
+  return {
+    kind: 'fgsDecision',
+    exact: false,
+    headline: `${answer.hand} · 깊이 ${answer.depth} · 채택 ${answer.accepted}/${answer.attempts} · 시드 ${answer.seed}`,
+    horizons: [horizon(answer.afterOneHand, '한 핸드 뒤'), horizon(answer.afterDepth, `깊이 ${answer.depth} 뒤`)],
+    diagnostics: [...rolls, ...diagnostics(answer, 2 * answer.accepted)],
+    assumptions: answer.assumptions,
+    notes,
+  };
+}
+function diagnostics(answer, rollouts) {
+  const lines = [];
+  const range = total(answer.truncated?.range);
+  const policySet = total(answer.truncated?.policySet);
+  lines.push(`범위 밖으로 나가 표 ICM으로 끝낸 롤아웃: ${range}/${rollouts}`);
+  lines.push(`정책 집합에 풀이가 없어 끝낸 롤아웃: ${policySet}/${rollouts}${answer.lowCoverage ? ' — 정책 집합이 이 계산을 충분히 덮지 못합니다' : ''}`);
+  lines.push(answer.decisionVisits === 0 ? '결정이 한 번도 일어나지 않았습니다(비율 없음).' : `결정 방문 ${answer.decisionVisits}번 가운데 정책 행이 없는 비율: ${pctExp(answer.outsideModel, 1)}`);
+  lines.push(`수렴하지 못한 풀이: ${answer.unconverged}/${answer.solves}`);
+  return lines;
+}
+
+// ---- the forms of the two computations -------------------------------------------------------------------------------
+// Text fields read into the request body the routes take (shapes only; the service and the modules say what the numbers mean).
+const NUMBER = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i;
+/** A list of numbers separated by commas or spaces, at most `max` of them. */
+export function parseNumberList(text, max) {
+  const parts = String(text ?? '').split(/[\s,]+/).filter((part) => part !== '');
+  if (parts.length === 0 || parts.length > max || !parts.every((part) => NUMBER.test(part))) return null;
+  const list = parts.map(Number);
+  return list.every(Number.isFinite) ? list : null;
+}
+const optionalWhole = (text) => {
+  const value = String(text ?? '').trim();
+  if (value === '') return undefined;
+  return /^\d{1,15}$/.test(value) ? Number(value) : null;
+};
+/** The request of the field route from the form's values (text), or the sentence for what is wrong. */
+export function readFieldIcmForm(values) {
+  const players = optionalWhole(values.players);
+  const totalChips = Number(String(values.totalChips ?? '').trim());
+  const stacks = parseNumberList(values.stacks, 9);
+  const prizes = parseNumberList(values.prizes, 10000);
+  // (an empty field is the default, text that is not a whole number is an error: null must not turn into the default)
+  const asked = optionalWhole(values.hero);
+  const seat = asked === undefined ? 1 : asked;
+  const hero = seat === null ? null : seat - 1;
+  if (players === undefined || players === null) return { ok: false, message: '총 인원은 정수로 적어 주세요.' };
+  if (!Number.isFinite(totalChips) || String(values.totalChips ?? '').trim() === '') return { ok: false, message: '필드 전체의 총 칩을 숫자로 적어 주세요.' };
+  if (stacks === null) return { ok: false, message: '앞 테이블의 스택을 쉼표로 구분한 숫자(9개까지)로 적어 주세요.' };
+  if (prizes === null) return { ok: false, message: '상금 목록을 쉼표로 구분한 숫자(1등부터, 10,000칸까지)로 적어 주세요.' };
+  if (hero === null || hero < 0 || hero >= stacks.length) return { ok: false, message: '영웅 좌석은 앞 테이블 스택의 순번(1부터)이어야 합니다.' };
+  const samples = optionalWhole(values.samples);
+  const seed = optionalWhole(values.seed);
+  if (samples === null || seed === null) return { ok: false, message: '표본 수와 시드는 비워 두거나 정수로 적어 주세요.' };
+  const body = { players, totalChips, table: { stacks, hero }, prizes };
+  if (samples !== undefined) body.samples = samples;
+  if (seed !== undefined) body.seed = seed;
+  if (values.models === 'one') {
+    const field = { model: values.model };
+    if (values.model === 'spread') {
+      const cv = String(values.cv ?? '').trim();
+      if (cv !== '' && !NUMBER.test(cv)) return { ok: false, message: '변동계수는 숫자로 적어 주세요.' };
+      field.cv = cv === '' ? 1 : Number(cv);
+    }
+    if (values.model === 'groups') {
+      const groups = [];
+      for (const piece of String(values.groups ?? '').split(/[;\n]+/).map((x) => x.trim()).filter(Boolean)) {
+        const pair = parseNumberList(piece.replace(/[x×:]/gi, ' '), 2);
+        if (pair === null || pair.length !== 2) return { ok: false, message: '그룹은 "인원 스택" 쌍을 세미콜론으로 구분해 적어 주세요(예: 50 40; 20 90).' };
+        groups.push({ count: pair[0], stack: pair[1] });
+      }
+      if (groups.length === 0) return { ok: false, message: '그룹 모형에는 그룹이 하나 이상 필요합니다.' };
+      field.groups = groups;
+    }
+    body.models = 'one';
+    body.field = field;
+  }
+  return { ok: true, body };
+}
+/** The request of the game-simulation route from the form's values (text), or the sentence for what is wrong. */
+export function readFgsForm(values) {
+  const stacks = parseNumberList(values.stacks, 9);
+  const prizes = parseNumberList(values.prizes, 9);
+  if (stacks === null) return { ok: false, message: '스택을 쉼표로 구분한 숫자(9개까지)로 적어 주세요.' };
+  if (prizes === null) return { ok: false, message: '상금 목록을 쉼표로 구분한 숫자(9개까지)로 적어 주세요.' };
+  const blinds = [];
+  for (const piece of String(values.blinds ?? '').split(/[;\n]+/).map((x) => x.trim()).filter(Boolean)) {
+    const triple = parseNumberList(piece, 3);
+    if (triple === null || triple.length < 2) return { ok: false, message: '블라인드는 "SB BB 앤티" 레벨을 세미콜론으로 구분해 적어 주세요(예: 50 100 0; 100 200 25). 앤티는 생략하면 0입니다.' };
+    blinds.push({ sb: triple[0], bb: triple[1], ante: triple[2] ?? 0 });
+  }
+  if (blinds.length === 0 || blinds.length > 64) return { ok: false, message: '블라인드 레벨을 1개 이상 64개까지 적어 주세요.' };
+  const askedButton = optionalWhole(values.button);
+  const seatOfButton = askedButton === undefined ? 1 : askedButton;
+  const button = seatOfButton === null || seatOfButton < 1 ? null : seatOfButton - 1;
+  const depth = optionalWhole(values.depth);
+  const samples = optionalWhole(values.samples);
+  const maxSolves = optionalWhole(values.maxSolves);
+  const seed = optionalWhole(values.seed);
+  if (button === null || depth === undefined || depth === null) return { ok: false, message: '버튼 좌석(1부터)과 깊이를 정수로 적어 주세요(깊이 0이면 ICM 자체).' };
+  if (samples === null || maxSolves === null || seed === null) return { ok: false, message: '표본 수·풀이 수·시드는 비워 두거나 정수로 적어 주세요.' };
+  const body = { stacks, prizes, blinds, button, depth };
+  if (samples !== undefined) body.samples = samples;
+  if (maxSolves !== undefined) body.maxSolves = maxSolves;
+  if (seed !== undefined) body.seed = seed;
+  if (values.decision === true) {
+    const seatOfHero = optionalWhole(values.hero);
+    const hero = typeof seatOfHero === 'number' && seatOfHero >= 1 ? seatOfHero - 1 : null;
+    const hand = String(values.hand ?? '').trim();
+    const history = String(values.history ?? '').trim();
+    if (hero === null || !/^[2-9TJQKA]{2}[so]?$/.test(hand) || !/^[01]{0,8}$/.test(history)) {
+      return { ok: false, message: '결정은 영웅 좌석(1부터), 손패 종류(예: AKs, 77, 72o), 앞선 행동(0=폴드·1=푸시를 이어 쓴 문자열; 첫 행동이면 비움)으로 적어 주세요.' };
+    }
+    body.decision = { hero, hand, history };
+  }
+  return { ok: true, body };
+}
+
