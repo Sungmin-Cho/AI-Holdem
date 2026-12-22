@@ -996,24 +996,31 @@ test('a request about the whole lab or about something else that hears LAB_NOT_F
   const START = { method: 'POST', route: '/api/lab/solve', search: '', body: { spotId: 'spot-1', replace: 'solve-1' } };
   const ESTIMATE = { method: 'POST', route: '/api/lab/estimate', search: '', body: { spotId: 'spot-1' } };
   // Each way: the route of the request about something else and how it is asked (`ask`), what is done while its answer waits
-  // (`meanwhile`) and once it was heard (`then`), how the next request about the flop is made when none was made by then (`next`;
-  // otherwise a look at the solve on screen, or a start of what is left of it), what is on screen once it was heard (`leaves`) and
-  // as the request about the flop is sent (`seen`, when another than that), and that request.
+  // (`meanwhile`) and once it was heard (`then`), how the next request about the flop is made (`trigger`: by itself as the tab
+  // comes back, a look at the solve on screen, a press of "풀기", or the spot tab again), what is on screen once it was heard
+  // (`leaves`) and as the request about the flop is sent (`seen`, when another than that), and that request.
   const ways = {
-    'the gate': { route: '/api/lab/gate', leaves: KEPT, first: LOOK, ask: (page) => { page.checkGate(); } },
-    'the calculator, heard back on the spot tab': { route: '/api/lab/icm', leaves: KEPT, first: LOOK,
+    'the gate': { route: '/api/lab/gate', leaves: KEPT, first: LOOK, trigger: 'look', ask: (page) => { page.checkGate(); } },
+    'the calculator, heard back on the spot tab': { route: '/api/lab/icm', leaves: KEPT, first: LOOK, trigger: 'itself',
       ask: async (page) => { await page.controller.setMode('icm'); await page.settled(); void page.controller.pfIcm({ stacks: [10, 10], payouts: [100, 0] }); },
       // (Back on the spot tab as it is answered: the change of tab waits behind it, and then looks at the flop.)
       meanwhile: (page) => { const back = page.controller.setMode('spot'); assert.equal(page.controller.state.mode, 'spot'); return back; } },
-    'a river spot asked for': { route: '/api/lab/spot', leaves: MAIN_GONE, seen: STARTING, first: START, ask: (page) => { page.pick('f-street', 'river'); page.$('spot-form').dispatch('submit'); },
+    'a river spot asked for': { route: '/api/lab/spot', leaves: MAIN_GONE, seen: STARTING, first: START, trigger: 'start', ask: (page) => { page.pick('f-street', 'river'); page.$('spot-form').dispatch('submit'); },
       then: (page) => flopForm(page) },
     // (Making a spot names none, a flop's or not.)
-    'a flop spot asked for': { route: '/api/lab/spot', leaves: MAIN_GONE, seen: STARTING, first: START, ask: (page) => { page.$('spot-form').dispatch('submit'); } },
-    'the trainer record': { route: '/api/lab/trainer-history', leaves: MAIN_GONE, first: ESTIMATE,
-      ask: async (page) => { await page.controller.setMode('trainer'); void page.controller.loadHistory(); }, next: (page) => page.controller.setMode('spot') },
-    'a played hand': { route: '/api/lab/hand', leaves: MAIN_GONE, first: ESTIMATE, ask: (page) => { void page.controller.openHand(GAME, 3); }, next: (page) => page.controller.setMode('spot') },
+    'a flop spot asked for': { route: '/api/lab/spot', leaves: MAIN_GONE, seen: STARTING, first: START, trigger: 'start', ask: (page) => { page.$('spot-form').dispatch('submit'); } },
+    // (On another tab, the spot tab's panels are not shown.)
+    'the trainer record': { route: '/api/lab/trainer-history', leaves: { ...MAIN_GONE, panel: true }, seen: MAIN_GONE, first: ESTIMATE, trigger: 'tab',
+      ask: async (page) => { await page.controller.setMode('trainer'); void page.controller.loadHistory(); } },
+    'a played hand': { route: '/api/lab/hand', leaves: { ...MAIN_GONE, panel: true }, seen: MAIN_GONE, first: ESTIMATE, trigger: 'tab', ask: (page) => { void page.controller.openHand(GAME, 3); } },
   };
-  for (const [what, { route, leaves, seen: asSent = leaves, first, ask, meanwhile = null, then = null, next = null }] of Object.entries(ways)) await t.test(what, async (tt) => {
+  const whole = ({ method, route: at, search, body }) => ({ method, route: at, search, body });
+  const triggers = {
+    look: (page) => page.poll(),
+    start: (page) => { assert.equal(page.$('flop-solve').disabled, false, 'what is left of it is solved by a start'); page.$('flop-solve').click(); },
+    tab: (page) => page.controller.setMode('spot'),
+  };
+  for (const [what, { route, leaves, seen: asSent = leaves, first, trigger, ask, meanwhile = null, then = null }] of Object.entries(ways)) await t.test(what, async (tt) => {
     const page = await open(tt);
     await stoppedFlop(page);
     const { svc, controller } = page;
@@ -1037,57 +1044,65 @@ test('a request about the whole lab or about something else that hears LAB_NOT_F
     for (const at of ABOUT_FLOP) svc.refusals[at] = gone;
     let seen = null;
     svc.hold((at) => { if (!ABOUT_FLOP.includes(at)) return false; seen = shot(); return true; }).go();
-    assert.deepEqual(svc.requests.slice(sentAt + 1, from).filter((request) => ABOUT_FLOP.includes(request.route)), [], `${what}: nothing about the flop while it is asked`);
+    assert.deepEqual(svc.requests.slice(sentAt + 1, from).map(whole), [], `${what}: nothing else is asked while it is`);
     unrelated.go();
     await asking;
     await page.settled();
     if (back) await back;
     if (then) { then(page); await page.settled(); }
-    if (seen === null) {
-      assert.deepEqual(shot(), { ...leaves, ...(next ? { panel: true } : {}) }, `${what}: as on main${next ? ', on its tab' : ''}`);
-      if (next) await next(page);
-      else if (state.solve) await page.poll();
-      else {
-        assert.equal(page.$('flop-solve').disabled, false, `${what}: what is left of it is solved by a start`);
-        page.$('flop-solve').click();
-      }
+    if (trigger !== 'itself') {
+      // Nothing is asked by itself once it was heard: the request about the flop is the one the trigger makes.
+      assert.deepEqual(svc.requests.slice(from).map(whole), [], `${what}: nothing asked by itself`);
+      assert.deepEqual(shot(), leaves, `${what}: as on main`);
+      await triggers[trigger](page);
       await page.settled();
     }
-    // One request about the flop, the flop's own, and as on main until it was sent.
-    assert.deepEqual(svc.requests.slice(from).filter((request) => ABOUT_FLOP.includes(request.route)).map(({ method, route: at, search, body }) => ({ method, route: at, search, body })),
-      [first], `${what}: the one request about the flop`);
+    // From the answer on, one request in all: the flop's own, and as on main until it was sent.
+    assert.deepEqual(svc.requests.slice(from).map(whole), [first], `${what}: the one request, about the flop`);
     assert.deepEqual(seen, asSent, `${what}: as on main as it is asked`);
     assert.deepEqual(page.withdrawals.slice(withdrawn).filter((kind) => kind === 'lost'), ['lost'], `${what}: then lost, once`);
     await lostFlop(page, what);
   });
 });
 
-// A closing lab may answer the next request about the flop as busy: that is a lock, as it always is (the content comes off the
-// screen; a flop solve the page still holds is kept to be asked about again), and the flop is not lost by it.
+// A closing lab may answer the next request about the flop as busy: that is a lock, as it always is. A flop solve the page still
+// holds keeps which it is and whether it runs (so that it can still be stopped); what was known of it (its measurements, what it
+// takes, its node) comes off. A spot whose solve `failure` let go of comes off. The flop is not lost by it.
 test('after a request about the whole lab heard LAB_NOT_FOUND, a request about the flop that hears STUDY_BUSY locks the screen as always', async (t) => {
   const gone = { ok: false, code: 'LAB_NOT_FOUND' };
   const busy = { ok: false, code: 'STUDY_BUSY' };
+  const viaGate = async (page) => { page.svc.refusals['/api/lab/gate'] = gone; page.checkGate(); await page.settled(); };
+  const lookBusy = async (page) => { page.svc.refusals['/api/lab/solve'] = busy; await page.poll(); };
   const ways = {
     // (The solve is still held: a look at it is what hears it.)
-    'with its solve held': { heard: async (page) => { page.svc.refusals['/api/lab/gate'] = gone; page.checkGate(); await page.settled(); },
-      next: async (page) => { page.svc.refusals['/api/lab/solve'] = busy; await page.poll(); }, kept: { spot: 'spot-1', solve: 'solve-1' }, route: '/api/lab/solve' },
+    'with its solve held, stopped': { from: stoppedFlop, heard: viaGate, next: lookBusy, route: '/api/lab/solve',
+      kept: { spot: 'spot-1', solve: { solveId: 'solve-1', spotId: 'spot-1', state: 'unseen', runs: false } }, stop: false },
+    'with its solve held, running': { from: runningFlop, heard: viaGate, next: lookBusy, route: '/api/lab/solve',
+      kept: { spot: 'spot-1', solve: { solveId: 'solve-1', spotId: 'spot-1', state: 'unseen', runs: true } }, stop: true },
     // (main's `failure` let go of it: what it takes is what hears it.)
-    'with its solve let go of': { heard: async (page) => { page.svc.refusals['/api/lab/trainer-history'] = gone; await page.controller.setMode('trainer'); await page.controller.loadHistory(); await page.settled(); },
-      next: async (page) => { page.svc.refusals['/api/lab/estimate'] = busy; await page.controller.setMode('spot'); await page.settled(); }, kept: { spot: null, solve: null }, route: '/api/lab/estimate' },
+    'with its solve let go of': { from: stoppedFlop,
+      heard: async (page) => { page.svc.refusals['/api/lab/trainer-history'] = gone; await page.controller.setMode('trainer'); await page.controller.loadHistory(); await page.settled(); },
+      next: async (page) => { page.svc.refusals['/api/lab/estimate'] = busy; await page.controller.setMode('spot'); await page.settled(); }, route: '/api/lab/estimate',
+      kept: { spot: null, solve: null }, stop: false },
   };
-  for (const [what, { heard, next, kept, route }] of Object.entries(ways)) await t.test(what, async (tt) => {
+  for (const [what, { from, heard, next, kept, route, stop }] of Object.entries(ways)) await t.test(what, async (tt) => {
     const page = await open(tt);
-    await stoppedFlop(page);
+    await from(page);
+    assert.match(page.line(), MEASURED, `${what}: measured on screen before`);
     const withdrawn = page.withdrawals.length;
     await heard(page);
     const asked = page.svc.sent(route).length;
+    const since = sinceNow(page);
     await next(page);
     assert.equal(page.svc.sent(route).length, asked + 1, `${what}: asked once`);
     assert.equal(Object.hasOwn(page.svc.refusals, route), false, `${what}: and heard busy`);
     const { state } = page.controller;
-    assert.deepEqual({ locked: state.locked, error: state.error, spot: state.spot?.spotId ?? null, solve: state.solve?.solveId ?? null }, { locked: true, error: 'STUDY_BUSY', ...kept }, what);
+    assert.deepEqual({ locked: state.locked, error: state.error, spot: state.spot?.spotId ?? null, solve: state.solve, estimate: state.flop.estimate },
+      { locked: true, error: 'STUDY_BUSY', ...kept, estimate: null }, what);
     assert.equal(page.withdrawals.slice(withdrawn).includes('lost'), false, `${what}: not lost by it`);
-    assert.doesNotMatch(page.view(), NODE, `${what}: nothing of it on screen`);
+    // (No node and no measurement painted since it was heard, nor on screen now: the solve's line and note included.)
+    since.nothing(what);
+    assert.equal(!page.$('solve-stop').hidden && !page.$('solve-stop').disabled, stop, `${what}: ${stop ? 'it can still be stopped' : 'nothing to stop'}`);
   });
 });
 
