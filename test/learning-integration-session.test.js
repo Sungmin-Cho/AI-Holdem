@@ -9,6 +9,7 @@ import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtur
 import { newDeck } from '../engine/cards.js';
 import { ownedProcessStartTime } from '../engine/state.js';
 import { engineInitFlags, createGameLoop } from '../tools/game-loop.js';
+import { rejectionTupleOf } from '../publish-contract.js';
 import { inspectStudyService, stopStudyService, ensureStudyService, CLIENT_WAIT_MS, HTTP_WAIT_MS } from '../tools/study-service.js';
 import { writeStallingFetch, stallEnv, stalledCalls, stalledAborts, stalledExit, msBetween, nodeOptionsRequire } from './helpers/stalling-fetch.mjs';
 import { studyBudget } from './helpers/platform.js';
@@ -141,7 +142,10 @@ test('S8 full: default 20-hand production session records support then study rem
     const redact = value => String(value ?? '').replace(/https?:\/\/[^\s"']+/g, '[url]')
       .replace(/[a-f0-9]{32,}/gi, '[opaque]')
       .replace(/(token["'\s:=]+)[^\s,}"']+/gi, '$1[redacted]');
-    return { name: error.name, code: error.code, message: redact(error.message),
+    // The relay's refusal as a closed (httpStatus, serverCode) pair only: a PUBLISH_REJECTED without it cannot be
+    // told apart from a slow runner (#478).
+    const rejection = rejectionTupleOf(error);
+    return { name: error.name, code: error.code, message: redact(error.message), ...(rejection ? { rejection } : {}),
       stack: String(error.stack ?? '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 6),
       cause: errorDetail(error.cause, depth + 1),
       errors: Array.from(error.errors ?? []).map(item => errorDetail(item, depth + 1)) };
@@ -157,10 +161,33 @@ test('S8 full: default 20-hand production session records support then study rem
       haltCode: persistedLoop.halt?.code, stateReadCode: state.readCode, loopReadCode: persistedLoop.readCode,
       actionPhase: action.phase, decisionId: action.decisionId, actionCode: action.code };
   };
+  // The main loop's own publish story, closed fields only (event, code, httpStatus, serverCode, the closed
+  // refusal pair and, for a held annotation flush, its closed reason and count): which publish the relay
+  // refused and which one failed before it, with the time of each. The
+  // diagnostic of a failed run carries the last of them; before #478 a finalization that ended in a 409 had nothing.
+  const MAIN_LOOP_EVENTS = ['publish-refused', 'publish-recovery', 'server-recovery-verified', 'server-recovered',
+    'training-publish-error', 'training-annotation-publish-error', 'training-annotation-held',
+    'training-attempt-retry-error', 'finalize-start', 'finalize-cutoff', 'finalize-drained'];
+  const mainLoopEvents = [];
+  const recordMainLoopEvent = (record) => {
+    if (!MAIN_LOOP_EVENTS.includes(record.event)) return;
+    const row = { elapsedMs: Date.now() - diagnosticStarted,
+      ...Object.fromEntries(['event', 'code', 'httpStatus', 'serverCode'].filter((key) => key in record).map((key) => [key, record[key]])) };
+    if (record.rejection && typeof record.rejection === 'object') {
+      row.rejection = { httpStatus: record.rejection.httpStatus, serverCode: record.rejection.serverCode };
+    }
+    // What a held annotation flush was held for: one of the closed reasons and a bounded count.
+    if (record.event === 'training-annotation-held') {
+      if (['MACHINE_ROW_UNPUBLISHED', 'AUTHORITY_UNREADABLE', 'RELAY_STATE_UNREADABLE'].includes(record.reason)) row.reason = record.reason;
+      if (Number.isSafeInteger(record.rows) && record.rows >= 0 && record.rows <= 100_000) row.rows = record.rows;
+    }
+    mainLoopEvents.push(row);
+    if (mainLoopEvents.length > 60) mainLoopEvents.shift();
+  };
   const diagnostic = (event, error) => console.log(`S8_DEFAULT20_DIAGNOSTIC ${JSON.stringify({
     elapsedMs: Date.now() - diagnosticStarted, event, checkpoint,
     initial: stateDiagnostic(gameDir), next: stateDiagnostic(nextGameDir),
-    error: errorDetail(error), phaseObservations,
+    error: errorDetail(error), ...(error ? { loopEvents: mainLoopEvents } : {}), phaseObservations,
   })}`);
   t.after(async () => {
     const failures = [];
@@ -199,7 +226,7 @@ test('S8 full: default 20-hand production session records support then study rem
     assert.equal(first.json.next.kind, 'user');
     loop = createGameLoop({ gameDir, lockDir: storeDir,
       resolver: async () => ({ player: null, upper: null, notices: ['LLM 코치·리뷰 피드백 불가'] }),
-      opts: { port: 0, waitMs: 40, storeDir, trainingEnabled: true } });
+      opts: { port: 0, waitMs: 40, storeDir, trainingEnabled: true, log: recordMainLoopEvent } });
     const resumed = await loop.resume();
     assert.equal(resumed.opponentRuntime, 'policy');
     const service = await inspectStudyService(storeDir);
