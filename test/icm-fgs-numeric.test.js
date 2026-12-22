@@ -257,7 +257,6 @@ test('property: every published value, gain and standard error is inside its res
   let unresolved = 0;
   let resolvedCases = 0;
   for (let c = 0; c < CASES; c += 1) {
-    if (process.env.TRACE_CASES) process.stderr.write(`case ${c} ${Math.round(performance.now())}\n`);
     const draw = c < FIXED.length ? FIXED[c] : drawCase(rand);
     const blinds = { sb: draw.sb ?? Math.max(1, Math.floor(draw.bb / 2)), bb: draw.bb, ante: 0 };
     const samples = draw.samples ?? SAMPLES;
@@ -329,7 +328,6 @@ test('property at depth 2 to 8: every after-depth value, gain and error is insid
   let laterBusts = 0;
   let resolvedCases = 0;
   for (const [seats, depth] of DEEP) {
-    if (process.env.TRACE_CASES) process.stderr.write(`deep ${seats} ${depth} ${Math.round(performance.now())}\n`);
     const draw = drawDeep(rand, seats);
     const label = `${seats} seats, depth ${depth}`;
     const base = {
