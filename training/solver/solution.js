@@ -36,7 +36,38 @@ function coded(code, message) {
 }
 const round = (value, digits) => { const k = 10 ** digits; return Math.round(value * k) / k; };
 
-export function createSolution({ spec, tree, solver, hands, structure = null }) {
+// The rules of a path: which child each step leads to. SOLVER_PATH_INVALID for a step that leads nowhere.
+function checkPath(path) {
+  if (!Array.isArray(path) || path.length > SOLUTION_LIMITS.maxPath) throw coded('SOLVER_PATH_INVALID', 'path');
+}
+function childIndex(node, step) {
+  if (node.type === 'decision') {
+    if (!Number.isInteger(step) || step < 0 || step >= node.actions.length) throw coded('SOLVER_PATH_INVALID', 'action index');
+    return step;
+  }
+  if (node.type !== 'chance') throw coded('SOLVER_PATH_INVALID', 'the path continues past the end of the hand');
+  const card = typeof step === 'string' ? cardInt(step) : -1;
+  const index = node.cards.indexOf(card);
+  if (card < 0 || index < 0) throw coded('SOLVER_PATH_INVALID', 'dealt card');
+  return index;
+}
+
+/** The node a path leads to, by the tree alone: no strategy is read. */
+export function nodeAt(tree, path) {
+  checkPath(path);
+  let node = tree.root;
+  for (const step of path) node = node.children[childIndex(node, step)];
+  return node;
+}
+
+/**
+ * The answers about one solve. With locked decisions (locks.js; a node's `lock`), a hand its own strategy never brings to
+ * a locked node has no strategy to show there, and no question is asked at such a node. For those solves:
+ *   exact   the player whose decisions are an exact best response to an opponent locked everywhere: every action of a
+ *           reached node of theirs has its value, however seldom it is taken (the opponent's reply does not depend on it)
+ *   asked   the players a question may be about when none is named (those with a decision of their own left)
+ */
+export function createSolution({ spec, tree, solver, hands, structure = null, exact = null, asked = [0, 1] }) {
   const size = solver.size;
   const rootBoard = spec.board.map((card) => cardInt(card));
   const opponentActs = new Map();
@@ -60,33 +91,28 @@ export function createSolution({ spec, tree, solver, hands, structure = null }) 
 
   /** Follows a path: the node, both reaches, both ranges with only the dealt cards removed, and those cards. */
   function locate(path) {
-    if (!Array.isArray(path) || path.length > SOLUTION_LIMITS.maxPath) throw coded('SOLVER_PATH_INVALID', 'path');
+    checkPath(path);
     const reach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
     const dealtRange = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
     const dealt = [];
     let node = tree.root;
     for (const step of path) {
+      const index = childIndex(node, step);
       if (node.type === 'decision') {
-        if (!Number.isInteger(step) || step < 0 || step >= node.actions.length) throw coded('SOLVER_PATH_INVALID', 'action index');
         const n = size[node.player];
         const average = solver.averageStrategy(node);
         const mine = reach[node.player];
         for (let i = 0; i < n; i += 1) mine[i] *= average[step * n + i];
-        node = node.children[step];
-      } else if (node.type === 'chance') {
-        const card = typeof step === 'string' ? cardInt(step) : -1;
-        const index = node.cards.indexOf(card);
-        if (card < 0 || index < 0) throw coded('SOLVER_PATH_INVALID', 'dealt card');
+      } else {
+        const card = node.cards[index];
         for (let p = 0; p < 2; p += 1) {
           for (let i = 0; i < size[p]; i += 1) {
             if (hands[p].c1[i] === card || hands[p].c2[i] === card) { reach[p][i] = 0; dealtRange[p][i] = 0; }
           }
         }
         dealt.push(card);
-        node = node.children[index];
-      } else {
-        throw coded('SOLVER_PATH_INVALID', 'the path continues past the end of the hand');
       }
+      node = node.children[index];
     }
     return { node, reach, dealtRange, dealt };
   }
@@ -126,21 +152,24 @@ export function createSolution({ spec, tree, solver, hands, structure = null }) 
       }
     }
     // An action is comparable when the range takes it often enough for the opponent's reply to have been trained,
-    // or when the opponent has nothing left to decide below it (a fold, a call that ends the betting).
-    const supported = node.children.map((child, a) => reached && (overall[a] >= SOLUTION_LIMITS.supportShare || !opponentDecides(child, p)));
+    // or when the opponent has nothing left to decide below it (a fold, a call that ends the betting). Every action is
+    // when that reply was given to the solve and the player's own play below is the best there is (`exact`).
+    const supported = node.children.map((child, a) => reached && (p === exact || overall[a] >= SOLUTION_LIMITS.supportShare || !opponentDecides(child, p)));
     const values = node.children.map((child, a) => (supported[a] ? solver.valuesAt(child, p, reach[1 - p], dealt) : null));
     // Chips expected from here on: the zero-sum value is centred on half the starting pot and counts what the player
     // already put in as lost, so both are added back. Folding is exactly 0 at every node.
     const offset = spec.pot / 2 + node.commit[p];
     const folds = node.children.map((child) => child.type === 'fold' && child.folder === p);
     const ev = (a, i) => (!values[a] || !possible(i) ? null : folds[a] ? 0 : values[a][i] / facing[i] + offset);
-    return { p, n, actions, average, facing, weight, total, lineShare, reached, overall, supported, possible, ev, offset };
+    return { p, n, actions, average, facing, weight, total, lineShare, reached, overall, supported, possible, ev, offset, locked: Boolean(node.lock) };
   }
 
   function handNumbers(numbers, reach, i) {
     const { p, n, actions, average, reached, possible, ev } = numbers;
     const cards = handCards(hands[p], i);
     if (!reached || !possible(i)) return { cards, reached: false };
+    // What a lock says of a hand that its player never brings here fills a row: nobody plays it.
+    if (numbers.locked && reach[p][i] === 0) return { cards, reached: false };
     const evs = [];
     const freq = [];
     for (let a = 0; a < actions; a += 1) {
@@ -236,6 +265,7 @@ export function createSolution({ spec, tree, solver, hands, structure = null }) 
       overall: reached ? [...overall].map((x) => round(x, 4)) : null,
       classes: [],
       opponent: [],
+      ...(numbers.locked ? { locked: true } : {}),
     };
     if (reached) {
       const byClass = new Map();
@@ -356,9 +386,10 @@ export function createSolution({ spec, tree, solver, hands, structure = null }) 
    * decision is then equally likely, however long its hand was.
    * `uniform()` returns numbers in [0, 1). Returns { side, hand, path,
    * history, node } with no strategy in `node`, or null when the tries ran out.
+   * A locked decision is played through and not asked about.
    */
   function sampleQuestion({ side = null, uniform }) {
-    const want = side === 0 || side === 1 ? side : (uniform() < 0.5 ? 0 : 1);
+    const want = side === 0 || side === 1 ? side : asked.length === 1 ? asked[0] : (uniform() < 0.5 ? 0 : 1);
     for (let attempt = 0; attempt < SOLUTION_LIMITS.maxSampleTries; attempt += 1) {
       const pair = samplePair(uniform);
       const met = [];
@@ -377,7 +408,7 @@ export function createSolution({ spec, tree, solver, hands, structure = null }) 
           continue;
         }
         const p = node.player;
-        if (p === want) met.push({ path: [...path], history: history.map((entry) => ({ ...entry })), node, dealt: [...dealt] });
+        if (p === want && !node.lock) met.push({ path: [...path], history: history.map((entry) => ({ ...entry })), node, dealt: [...dealt] });
         const n = size[p];
         const average = solver.averageStrategy(node);
         const index = pair.index[p];

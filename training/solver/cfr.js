@@ -6,6 +6,7 @@
 // Utilities are zero-sum around the starting pot: winning a pot is worth half
 // the starting pot plus what the loser added, losing it costs the same.
 import { scoreCards } from '../../shared/poker-eval.js';
+import { checkBlocking, checkStrategy } from './locks.js';
 import { BOARD_CARDS } from './tree.js';
 
 const ALPHA = 1.5;
@@ -50,8 +51,11 @@ export function pairMass(hands) {
  * hands[p] = { c1: Uint8Array, c2: Uint8Array, weight: Float64Array } for
  * player p, with no hand touching the board. Returns a solver whose
  * `iterate()` runs one DCFR iteration (both players).
+ *
+ * `locks`, if given, is a Map of decision nodes of `tree` to the strategy each keeps (locks.js): it becomes the node's
+ * `lock`, and the traversals read it there. A lock left on the tree by an earlier solve is taken off.
  */
-export function createSolver({ tree, board, hands, float64 = false }) {
+export function createSolver({ tree, board, hands, float64 = false, locks = null }) {
   const size = [hands[0].c1.length, hands[1].c1.length];
   if (!size[0] || !size[1]) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
   const rootBoardSize = board.length;
@@ -92,6 +96,7 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     const cells = node.actions.length * size[node.player];
     node.regret = new Store(cells);
     node.sum = new Store(cells);
+    if (node.lock) node.lock = null;
   }
 
   // Showdown strengths per full board, computed when a runout is first reached.
@@ -215,9 +220,11 @@ export function createSolver({ tree, board, hands, float64 = false }) {
    * The average strategy of a node as an array [a * n + i]. A hand that never
    * reached the node has no average: it gets its current regret-matched
    * strategy instead, which is trained at every node whatever the hand's own
-   * reach (and is uniform only when no action has positive regret).
+   * reach (and is uniform only when no action has positive regret). A locked
+   * node's is the strategy it was given, to the bit.
    */
-  function averageStrategy(node, out = new Float64Array(node.sum.length)) {
+  function averageStrategy(node, out = new Float64Array(node.actions.length * size[node.player])) {
+    if (node.lock) { out.set(node.lock); return out; }
     const n = size[node.player];
     const actions = node.actions.length;
     const sum = node.sum;
@@ -248,7 +255,8 @@ export function createSolver({ tree, board, hands, float64 = false }) {
   let sumDiscount = 0;
 
   // mode: 0 = DCFR update, 1 = best response of `pl` to the average strategy,
-  // 2 = both players on their average strategy (values only).
+  // 2 = both players on their average strategy (values only), 3 = mode 1 that leaves the response behind as the average
+  // strategy of pl's decisions (bestResponse). A locked node is on its strategy in every mode, and nothing is written there.
   function walk(node, pl, opp, out, depth, dealt, mode) {
     if (node.type === 'fold') { foldValue(node, pl, opp, out); return; }
     if (node.type === 'showdown') { showdownValue(node, pl, opp, out, dealt); return; }
@@ -276,20 +284,24 @@ export function createSolver({ tree, board, hands, float64 = false }) {
       return;
     }
     const actions = node.actions.length;
+    const locked = Boolean(node.lock);
     if (node.player === pl) {
       const values = sigmaScratch(depth, actions * n * 2);
       const sigma = values.subarray(actions * n, actions * n * 2);
-      if (mode === 0) matchRegrets(node, sigma); else if (mode === 2) averageStrategy(node, sigma);
+      if (locked || mode === 2) averageStrategy(node, sigma); else if (mode === 0) matchRegrets(node, sigma);
       const child = scratch(depth, 0);
       for (let a = 0; a < actions; a += 1) {
         walk(node.children[a], pl, opp, child, depth + 1, dealt, mode);
         values.set(child.subarray(0, n), a * n);
       }
-      if (mode === 1) {
+      if (!locked && (mode === 1 || mode === 3)) {
+        if (mode === 3) { node.regret.fill(0); node.sum.fill(0); }
         for (let i = 0; i < n; i += 1) {
           let best = -Infinity;
-          for (let a = 0; a < actions; a += 1) { const v = values[a * n + i]; if (v > best) best = v; }
+          let first = 0; // the first action of the best value
+          for (let a = 0; a < actions; a += 1) { const v = values[a * n + i]; if (v > best) { best = v; first = a; } }
           out[i] = best;
+          if (mode === 3) node.sum[first * n + i] = 1;
         }
         return;
       }
@@ -298,7 +310,7 @@ export function createSolver({ tree, board, hands, float64 = false }) {
         for (let a = 0; a < actions; a += 1) value += sigma[a * n + i] * values[a * n + i];
         out[i] = value;
       }
-      if (mode === 0) {
+      if (mode === 0 && !locked) {
         const regret = node.regret;
         for (let a = 0; a < actions; a += 1) {
           for (let i = 0; i < n; i += 1) {
@@ -312,7 +324,7 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     }
     // The opponent acts: its strategy splits its reach between the children.
     const sigma = sigmaScratch(depth, actions * m);
-    if (mode === 0) matchRegrets(node, sigma); else averageStrategy(node, sigma);
+    if (mode === 0 && !locked) matchRegrets(node, sigma); else averageStrategy(node, sigma);
     const reach = scratch(depth, 1);
     const child = scratch(depth, 0);
     out.fill(0, 0, n);
@@ -321,7 +333,7 @@ export function createSolver({ tree, board, hands, float64 = false }) {
       walk(node.children[a], pl, reach, child, depth + 1, dealt, mode);
       for (let i = 0; i < n; i += 1) out[i] += child[i];
     }
-    if (mode === 0) {
+    if (mode === 0 && !locked) {
       const sum = node.sum;
       for (let a = 0; a < actions; a += 1) {
         for (let j = 0; j < m; j += 1) {
@@ -339,6 +351,17 @@ export function createSolver({ tree, board, hands, float64 = false }) {
   // does not exist: the pair mass is summed pair by pair.
   const pairs = pairMass(hands);
   if (!(pairs > 0) || !Number.isFinite(pairs)) throw coded('SOLVER_RANGE_EMPTY', 'the two ranges cannot be dealt together');
+
+  if (locks !== null) {
+    checkBlocking(hands, pairs);
+    const decisions = new Set(tree.decisions);
+    if (locks.size === 0) throw coded('SOLVER_SPEC_INVALID', 'no decision is locked');
+    for (const [node, strategy] of locks) {
+      if (!decisions.has(node)) throw coded('SOLVER_SPEC_INVALID', 'a lock is not on a decision of the tree');
+      checkStrategy(strategy, node.actions.length, size[node.player]);
+    }
+    for (const [node, strategy] of locks) node.lock = strategy;
+  }
 
   /**
    * `compatible`, exact where it matters: a result that is tiny next to the
@@ -385,7 +408,8 @@ export function createSolver({ tree, board, hands, float64 = false }) {
 
   /**
    * How far the average strategies are from equilibrium: the mean of what each
-   * player could gain by best-responding, in big blinds per hand.
+   * player could gain by best-responding, in big blinds per hand. With locks,
+   * of the game they leave: a player cannot gain by leaving a locked strategy.
    */
   function exploitability() {
     const first = valueOf(0, 1);
@@ -395,6 +419,19 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     // double precision, so anything beyond summation rounding, or a value that is not a number, is a defect.
     if (!Number.isFinite(gap) || gap < -1e-9 * (1 + Math.abs(first) + Math.abs(second))) throw coded('SOLVER_INTERNAL', 'exploitability is not a non-negative number');
     return Math.max(0, gap);
+  }
+
+  /**
+   * The exact best response of player `pl` to an opponent whose every decision is locked, in one traversal: its value
+   * (bb per pair). What `pl` plays is left as the average strategy of its decisions, one action a hand (the first of
+   * those of the same value), and nothing is left to gain (exploitability). A hand that cannot be at a decision has a
+   * row there too, which says nothing.
+   */
+  function bestResponse(pl) {
+    if (!tree.decisions.every((node) => Boolean(node.lock) === (node.player !== pl))) {
+      throw coded('SOLVER_SPEC_INVALID', 'a best response needs every decision of the opponent locked, and none of the player');
+    }
+    return valueOf(pl, 3);
   }
 
   /** Value of the game for player p under the average strategies (bb, zero-sum). */
@@ -415,6 +452,6 @@ export function createSolver({ tree, board, hands, float64 = false }) {
     return out;
   }
 
-  return { size, iterate, exploitability, gameValue, valuesAt, averageStrategy, compatible, compatibleExact,
+  return { size, iterate, exploitability, bestResponse, gameValue, valuesAt, averageStrategy, compatible, compatibleExact,
     get iteration() { return iteration; }, pairs };
 }

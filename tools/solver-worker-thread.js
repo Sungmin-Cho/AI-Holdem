@@ -14,7 +14,8 @@ import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { checkUtility } from '../training/solver/kernel-utility.js';
 
-export const PROTOCOL = 1;
+/** 2: an init may carry `locks`. A worker of version 1 would leave them out and solve another game. */
+export const PROTOCOL = 2;
 
 function coded(code, message) {
   const error = new Error(message);
@@ -58,9 +59,9 @@ export function createWorkerHandler(role, post) {
   };
   const shard = {
     __proto__: null,
-    init({ spot: given, utility, lanes, entries }) {
+    init({ spot: given, utility, lanes, entries, locks = null }) {
       const spot = ownSpot(given);
-      const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries });
+      const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries, locks });
       held = { part, count: entries.length, slots: spot.templateSet.templates[spot.templateSet.root].exits };
       return { type: 'ready', body: { bytes: part.storageBytes, cells: part.storageBytes / 8, lanes: [lanesOf(part)] } };
     },
@@ -81,9 +82,9 @@ export function createWorkerHandler(role, post) {
   };
   const whole = {
     __proto__: null,
-    init({ spot: given, utility, lanes }) {
+    init({ spot: given, utility, lanes, locks = null }) {
       const spot = ownSpot(given);
-      held = createLocalSolver({ spot, utility: checkUtility(spot, utility), lanes });
+      held = createLocalSolver({ spot, utility: checkUtility(spot, utility), lanes, locks });
       const { upper, shard: below } = held.parts;
       const bytes = upper.storageBytes + below.storageBytes;
       return { type: 'ready', body: { bytes, cells: bytes / 8, lanes: [lanesOf(upper), lanesOf(below)] } };

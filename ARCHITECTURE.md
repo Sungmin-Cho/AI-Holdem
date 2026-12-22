@@ -42,7 +42,7 @@ AI 홀덤은 브라우저 UI에서 policy 또는 LLM 페르소나를 상대로 �
 | `training/play-report.js` | 플레이 리포트(순수): 게임 하나를 합칠 수 있는 요약으로 줄이고 요약들을 닫힌 DTO와 표시 행으로 만든다. 빈도, v3 기준표 대조(실제 든 패 기준), 살펴볼 패턴, 런아웃 운. 점수가 아니다. |
 | `tools/play-report-store.js` | store의 끝난 핸드를 복기 라이브러리의 봉쇄 읽기로 읽어 플레이 리포트를 만든다. 끝난 게임을 빠짐없이 읽었을 때만 요약을 메모리에 둔다. |
 | `server/public/review-quiz.js` | 종료 화면의 복습 문제(호스트 전용). 문제는 학습 항목에서, 낼 행동은 앱 서버 `POST /api/game/:id/quiz`에서, 기준 빈도와 복습 기록 결과는 답마다 `POST /api/game/:id/quiz-answer`에서 온다. |
-| `training/solver/` | 솔버 연구실의 순수 계층. `tree.js`(베팅 트리 추상화), `cfr.js`(벡터형 할인 CFR·착취 가능성), `spot.js`·`ranges.js`(스팟 정규형·digest·한도), `solution.js`(노드 조회·비교·문제 추첨), `preflop.js`·`presets.js`(프리플랍 상황 → 레인지, 프리셋 스팟), `from-replay.js`(복기 접두사 → 스팟). 난수·시계·I/O·데이터셋 읽기가 없다(주입받는다). |
+| `training/solver/` | 솔버 연구실의 순수 계층. `tree.js`(베팅 트리 추상화), `cfr.js`(벡터형 할인 CFR·착취 가능성), `spot.js`·`ranges.js`(스팟 정규형·digest·한도), `locks.js`(전략을 정해 둔 결정 — 노드 고정의 한도·검사·공유 배열·요약 해시; 고정한 결정은 `cfr.js`와 커널의 모든 순회에서 받은 전략으로만 돌고, 상대가 전부 고정이면 `cfr.js` `bestResponse` 한 번이 정확한 최적 대응이다), `solution.js`(노드 조회·비교·문제 추첨), `preflop.js`·`presets.js`(프리플랍 상황 → 레인지, 프리셋 스팟), `from-replay.js`(복기 접두사 → 스팟). 난수·시계·I/O·데이터셋 읽기가 없다(주입받는다). |
 | `tools/lab-service.js` | 솔버 연구실의 서비스: 서버가 들고 있는 스팟, 풀이 자식 하나의 소유, 내용이 나가는 문(`labGate`). 학습 서비스 핸들러(`tools/drill-server.js`)가 첫 `/api/lab/*` 요청 때 만든다. |
 | `tools/lab-solver-process.js`, `lab-solver-relay.js`, `lab-solver-child.js`, `lab-solver-watch.js`, `lab-solver-job.js`, `tools/solver-resources.js` | 풀이 자식: 서비스가 말하는 워커(중계 스레드)와 그 스레드에서 자식을 띄우고 메시지를 넘기는 중계, 자식 진입점, 부모의 끝을 지키는 감시 스레드, 풀이 하나의 상태 기계, 스레드·메모리·게임 중 정책. |
 | `server/drill-public/lab.html`·`lab.js`·`lab-format.js`·`lab.css` | 솔버 연구실 페이지. 수치는 전부 `/api/lab/*`에서 받고, `shared/`의 솔버 상수를 import하지 않는다. |

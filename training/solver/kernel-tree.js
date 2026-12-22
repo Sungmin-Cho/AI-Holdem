@@ -4,7 +4,7 @@
 import { NODE, isObject, listOf } from './kernel-base.js';
 import { estimateKernelBytes } from './kernel-split.js';
 import { KERNEL_LIMITS, buildTemplates, describeSpot, layoutOf, ownSpot, readSpot } from './kernel-spot.js';
-import { decisionCells, sealBinding } from './kernel.js';
+import { checkLocks, decisionCells, sealBinding } from './kernel.js';
 import { normalizeSpotFields } from './spot.js';
 import { STREETS } from './tree.js';
 
@@ -290,6 +290,18 @@ export function layStorage(given, nodes, pages) {
   const regret = cut(pages.regrets);
   const sum = cut(pages.sums);
   nodes.forEach((node, k) => { node.regret = regret[k]; node.sum = sum[k]; });
+}
+
+/**
+ * Puts the locks of a kernel solve (locks.js packLocks) under the decisions of a JS tree, `nodes` as for layStorage: each
+ * locked decision gets its strategy as its `lock`, a view of the shared memory, and cfr.js's query methods read it there.
+ */
+export function layLocks(given, nodes, locks) {
+  const spot = ownSpot(given);
+  const { index, cells } = checkLocks(spot, locks);
+  const lengths = decisionCells(spot);
+  if (nodes.length !== lengths.length) throw coded('SOLVER_INTERNAL', 'the locks are not those of the tree');
+  nodes.forEach((node, k) => { if (index[k] >= 0) node.lock = cells.subarray(index[k], index[k] + lengths[k]); });
 }
 
 /**
