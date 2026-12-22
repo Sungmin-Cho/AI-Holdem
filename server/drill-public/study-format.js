@@ -61,6 +61,7 @@ export function formatSourceShort(source) {
 }
 export function formatStudyError(error = {}) {
   const messages = {
+    STUDY_LOCK_PERMISSION_DENIED: '학습 서비스를 시작하지 못했습니다. 저장소의 .training 폴더에 새 하위 폴더를 만들 권한이 없습니다(Windows는 그 폴더의 하위 폴더 만들기 거부 항목, 그 밖의 시스템은 쓰기 권한). 권한을 되돌린 뒤 다시 열어 주세요. 복구 도구로는 해결되지 않습니다.',
     UNAUTHORIZED: '학습실 접속 권한이 만료되었습니다. 새 게임 또는 독립 학습실에서 새 링크를 열어 주세요.',
     NO_SESSION: '시작한 연습이 없습니다. 모드를 선택하고 연습 시작을 눌러 주세요.',
     STALE_QUESTION: '문항 상태가 바뀌었습니다. 현재 상태를 확인해 이어서 진행하세요.',

@@ -64,7 +64,10 @@ export const NAMED = {
   // is open, in every state of the lab (33 s on the dev machine). New, and pinned with them: study-c is the lowest on Windows still
   // (22.6 / 24.5 min of the whole job on Node 20 / 22 in main's run 50806190844).
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-flop-child.test.js', 'lab-flop-service.test.js'],
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-flop-child.test.js', 'lab-flop-service.test.js',
+    // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+    // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). Pinned in the shard with the lowest Windows max.
+    'study-lock-permission.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
