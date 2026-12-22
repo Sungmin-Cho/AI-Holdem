@@ -1289,6 +1289,10 @@ test('the words of a flop solve', () => {
   assert.equal(solveLine({ ...late, iteration: 0, exploitabilityShare: null }), '푸는 중 · 반복 0/200 · 측정 전 · 5.0초/30분');
   assert.match(solveLine({ ...late, target: 1_000_000, elapsedMs: 1_790_000 }), /길어야 10초 남음$/);
   assert.match(solveLine({ ...late, elapsedMs: 1_860_000 }), /1\.00% · 31분$/);
+  // (At its limit to the millisecond it is not over it yet.)
+  assert.match(solveLine({ ...late, elapsedMs: 1_800_000 }), /30분\/30분 · 길어야 /);
+  assert.deepEqual([bytesLabel(GIB), limitLabel(GIB), bytesLabel(GIB - 1)], ['1.0GB', '1.0GB', '1024MB']);
+  assert.notEqual(labError('FLOP_LATE'), labError('NO_SUCH_CODE'));
   // A refusal's reason is read from the refusal the notice is about, and only from it.
   const shape = { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: null, maxActions: 3_583_512, depth: 100 };
   assert.match(labError('LAB_TOO_LARGE', shape), /셀 수 없을 만큼 많은 행동, 상한 3,583,512개/);
@@ -1296,4 +1300,193 @@ test('the words of a flop solve', () => {
   assert.equal(labError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE' }), labError('LAB_TOO_LARGE'));
   for (const reason of ['flop-option', 'flop-trainer', 'flop-hand']) assert.notEqual(labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason }), labError('LAB_SPEC_INVALID'));
   assert.match(spotLines({ street: 'flop', pot: 5.5, stack: 97.5, tree: treePreset('light') }, { origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: 'light', depth: 100 }).join('\n'), /시작 스택 100BB\n/);
+});
+
+// ---------------------------------------------------------------- what a mutation run found unwatched
+test('a page that has shown no flop says nothing of one, and a turn or river spot without a solve is not told how a flop is solved', async (t) => {
+  const page = await open(t);
+  assert.equal(page.controller.saysFlop(), false, 'a page just opened');
+  page.pick('f-street', 'river');
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_BUSY' };
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual([page.controller.state.solve, page.controller.state.starting, page.controller.saysFlop()], [null, false, false]);
+  assert.equal(page.view().includes(LAB_FLOP_UNSOLVED_KO), false);
+});
+
+test('what a flop spot takes: a refused estimate says why, a new spot with settings of its own is asked about anew, and nothing is asked off its tab', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  page.svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 20 * GIB, limit: 16 * GIB };
+  page.pick('flop-threads', '2');
+  await page.settled();
+  assert.match(page.estimate(), /메모리 20\.0GB가 필요한데 한도는 16\.0GB입니다/);
+  assert.equal(page.controller.state.flop.estimating, false);
+  page.svc.estimate = { ...ESTIMATE, bytes: 3 * GIB, threads: 2 };
+  page.pick('flop-threads', '3');
+  await page.settled();
+  assert.match(page.estimate(), /필요한 메모리 3\.0GB/);
+  // Another spot, with the settings the user gave: what this one takes is not what the last one did.
+  page.svc.estimate = { ...ESTIMATE, bytes: 7 * GIB, threads: 3 };
+  const asked = page.svc.sent('/api/lab/estimate').length;
+  await flopSpot(page);
+  assert.deepEqual(page.svc.sent('/api/lab/estimate').slice(asked).map((request) => request.body), [{ spotId: 'spot-2', threads: 3 }]);
+  assert.match(page.estimate(), /필요한 메모리 7\.0GB/);
+  // On another tab nothing is asked for it; back on its own, it is.
+  page.$('tab-mine').click();
+  await page.settled();
+  const before = page.svc.sent('/api/lab/estimate').length;
+  await page.controller.setFlop('threads', 1);
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/estimate').length, before, 'not off its tab');
+  page.$('tab-spot').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/estimate').slice(before).map((request) => request.body), [{ spotId: 'spot-2', threads: 1 }]);
+});
+
+test('a stop of a flop solve that the service answers with its failure, or with no such solve, says so', async (t) => {
+  for (const [code, failed] of [['LAB_FAILED', true], ['LAB_NOT_FOUND', false]]) {
+    const page = await open(t);
+    await runningFlop(page);
+    page.svc.refusals['/api/lab/stop'] = { ok: false, code };
+    page.$('solve-stop').click();
+    await page.settled();
+    assert.equal(page.controller.state.solve?.state === 'failed', failed, code);
+    assert.equal(page.controller.state.stopping, null, code);
+    // (A flop solve that is gone leaves its spot, which can be solved again.)
+    if (!failed) assert.deepEqual([page.controller.state.solve, page.controller.state.error], [null, 'FLOP_GONE'], code);
+  }
+});
+
+test('the flop leaves the screen: why it was refused goes with it, and one that failed off its screen is not said to run', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 20 * GIB, limit: 16 * GIB, threads: 1 };
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.equal(page.controller.state.refused?.needed, 20 * GIB);
+  page.$('tab-mine').click();
+  await page.settled();
+  assert.equal(page.controller.state.refused, null);
+
+  const off = await open(t);
+  await runningFlop(off);
+  off.$('tab-trainer').click();
+  await off.settled();
+  assert.equal(off.controller.state.solve.runs, true, 'it was running as it left');
+  off.svc.failed = true;
+  await off.controller.stop();
+  await off.settled();
+  assert.equal(off.controller.state.solve.runs, false);
+  assert.equal(off.$('solve-stop').hidden, true);
+});
+
+test('a refused authorization takes what a flop spot takes off the page too', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  assert.notEqual(page.controller.state.flop.estimate, null);
+  page.svc.refusals['/api/lab/gate'] = { ok: false, code: 'UNAUTHORIZED' };
+  page.checkGate();
+  await page.settled();
+  assert.equal(page.controller.authLost(), true);
+  assert.deepEqual([page.controller.state.flop.estimate, page.controller.state.flop.estimating, page.controller.state.refused], [null, false, null]);
+});
+
+test('what the flop form and panel draw: the starting values of sizes given by hand, the board to draw, the settings, and when a solve can be asked for', async (t) => {
+  const page = await open(t);
+  page.pick('f-street', 'flop');
+  page.pick('f-tree', 'custom');
+  assert.deepEqual([[...page.$('f-raises').children].slice(0, 2).map((node) => node.textContent), page.$('f-raises').value, page.$('f-bet').value, page.$('f-raise').value],
+    [['없음', '1회'], '1', '50', '60']);
+  assert.equal(page.$('f-board').disabled, true, 'a board is drawn at random');
+  page.$('f-random').checked = false;
+  page.$('f-random').dispatch('change');
+  assert.equal(page.$('f-board').disabled, false, 'one is given');
+  page.$('f-random').checked = true;
+  page.$('f-random').dispatch('change');
+  page.pick('f-tree', 'light');
+
+  const svc = page.svc;
+  svc.estimate = { ...ESTIMATE, fits: false, threads: 1 };
+  await flopSpot(page);
+  // The line that says it does not fit is the warning; the others are not.
+  assert.deepEqual([...page.$('flop-estimate').children].map((node) => node.className), [null, null, 'ui-banner ui-banner--warn'].map((cls) => cls ?? ''));
+  svc.estimate = ESTIMATE;
+  await page.controller.setFlop('threads', 2);
+  await page.controller.setFlop('memoryShare', 0.5);
+  await page.settled();
+  assert.deepEqual([page.$('flop-threads').value, page.$('flop-memory').value], ['2', '0.5']);
+  // While a change is on its way nothing else is asked for from the panel.
+  const held = svc.hold('/api/lab/solve');
+  page.$('flop-solve').click();
+  await held.reached;
+  await turnOver();
+  assert.deepEqual([page.$('flop-threads').disabled, page.$('flop-memory').disabled, page.$('flop-solve').disabled], [true, true, true]);
+  held.go();
+  await page.settled();
+});
+
+test('the editor of a flop spot makes a spot of the ranges, and the trainer tab of a flop keeps its record card and nothing more', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  page.controller.openEditor();
+  await page.settled();
+  const submit = () => page.doc.body.querySelectorAll('button[data-lab-edit="submit"]')[0]?.textContent;
+  assert.equal(submit(), '고친 레인지로 스팟 만들기');
+  assert.match(page.$('range-editor').textContent, /고친 레인지로 스팟을 만들면/);
+  page.controller.paintClass('72o');
+  const held = page.svc.hold('/api/lab/spot-edit');
+  const submitting = page.controller.submitEdit();
+  await held.reached;
+  await turnOver();
+  assert.equal(submit(), '고친 레인지로 스팟을 만들고 있습니다');
+  held.go();
+  await submitting;
+  await page.settled();
+  page.$('tab-trainer').click();
+  await page.settled();
+  const cards = page.$('lab-view').querySelectorAll('.lab-history');
+  assert.equal(cards.length, 1, 'the trainer record card');
+  assert.ok(page.view().includes(LAB_FLOP_NO_TRAINER_KO));
+  assert.equal(page.svc.sent('/api/lab/deal').length, 0);
+  const river = await open(t);
+  river.pick('f-street', 'river');
+  river.$('spot-form').dispatch('submit');
+  await river.settled();
+  river.controller.openEditor();
+  await river.settled();
+  assert.equal(river.doc.body.querySelectorAll('button[data-lab-edit="submit"]')[0]?.textContent, '고친 레인지로 풀기');
+});
+
+test('a paint that fails as the first flop is drawn takes off what it drew, and the panel of a flop with it', async (t) => {
+  const page = await open(t);
+  page.pick('f-street', 'river');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const mend = page.breakPaint();
+  await flopSpot(page);
+  assert.deepEqual([page.view(), page.$('flop-panel').hidden], ['', true]);
+  mend();
+  await page.settled();
+  assert.equal(page.$('flop-panel').hidden, false);
+  const again = page.breakPaint();
+  await page.controller.setFlop('threads', 2);
+  await page.settled();
+  assert.deepEqual([page.view(), page.estimate(), page.$('flop-panel').hidden], ['', '', true]);
+  again();
+});
+
+test('a push/fold solve waits for an answer as long as a solve that takes its turn in the queue', async () => {
+  const svc = service();
+  const seen = [];
+  const controller = createLabController({ setTimer: () => null, clearTimer() {}, setDeadline: () => null, clearDeadline() {},
+    api: async (path, options = {}) => {
+      seen.push([`${options.method ?? 'GET'} ${path.split('?')[0]}`, options.waitMs]);
+      return (await svc.fetcher(path, { method: options.method ?? 'GET', ...(options.body ? { body: JSON.stringify(options.body) } : {}) })).json();
+    } });
+  await controller.start();
+  controller.setMode('pushfold');
+  await controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  controller.dispose();
+  assert.deepEqual(seen.filter(([route]) => route === 'POST /api/lab/pushfold-solve'), [['POST /api/lab/pushfold-solve', REPLY_MS + 40_000]]);
 });

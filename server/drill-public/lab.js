@@ -2071,6 +2071,11 @@ export function mountLab({ doc = document, location = window.location, history =
   // Drawn outside the content area (which is drawn anew at every change, a progress poll included): the card is
   // built when an opening of the editor is granted and otherwise brought up to date in place, so a click or the
   // focus inside it survives. It holds weights only while the controller's grant holds.
+  // What the editor's submit does: a flop spot of the ranges is made (and solved when told, as any flop spot); another is solved.
+  const editMakesSpot = () => state.spot?.spec.street === 'flop';
+  const editSubmitLabel = (editor) => (editMakesSpot()
+    ? (editor.waiting?.kind === 'submit' ? '고친 레인지로 스팟을 만들고 있습니다' : '고친 레인지로 스팟 만들기')
+    : (editor.waiting?.kind === 'submit' ? '고친 레인지로 풀 준비를 하고 있습니다' : '고친 레인지로 풀기'));
   let editorBuilt = null;
   let editorControls = null; // the card's controls by key, for the opening it was built for
   const positionsOf = () => state.spot?.context?.positions ?? ['먼저 행동하는 쪽', '나중에 행동하는 쪽'];
@@ -2118,12 +2123,12 @@ export function mountLab({ doc = document, location = window.location, history =
     summary.dataset.labEdit = 'summary';
     const actions = el('div', null, 'lab-editor-actions');
     for (const [key, text, run, cls] of [['reset-side', '이 쪽 기본값으로', () => controller.resetSide(), 'ui-btn ui-btn--ghost'],
-      ['reset-all', '모두 기본값으로', () => controller.resetAll(), 'ui-btn ui-btn--ghost'], ['submit', state.spot.spec.street === 'flop' ? '고친 레인지로 스팟 만들기' : '고친 레인지로 풀기', () => controller.submitEdit(), 'ui-btn ui-btn--primary']]) {
+      ['reset-all', '모두 기본값으로', () => controller.resetAll(), 'ui-btn ui-btn--ghost'], ['submit', editSubmitLabel(editor), () => controller.submitEdit(), 'ui-btn ui-btn--primary']]) {
       const b = button(text, run, cls);
       b.dataset.labEdit = key;
       actions.append(b);
     }
-    box.replaceChildren(head, el('p', '칸을 누르면 고른 붓 가중치로 바뀝니다. 고친 레인지로 풀면 그 레인지의 새 스팟이 화면을 대신합니다(원래 스팟은 바뀌지 않습니다).', 'ui-caption'),
+    box.replaceChildren(head, el('p', `칸을 누르면 고른 붓 가중치로 바뀝니다. 고친 레인지로 ${editMakesSpot() ? '스팟을 만들면' : '풀면'} 그 레인지의 새 스팟이 화면을 대신합니다(원래 스팟은 바뀌지 않습니다).`, 'ui-caption'),
       sides, brushes, grid, summary, actions);
     return new Map([...box.querySelectorAll('[data-lab-edit]')].map((node) => [node.dataset.labEdit, node]));
   }
@@ -2156,7 +2161,7 @@ export function mountLab({ doc = document, location = window.location, history =
     at('reset-side').disabled = pending || same;
     at('reset-all').disabled = pending || (same && sameDraft(editor.draft[1 - editor.side], editor.defaults[1 - editor.side]));
     at('submit').disabled = pending || state.busy || !controller.draftChanged(editor);
-    at('submit').textContent = editor.waiting?.kind === 'submit' ? '고친 레인지로 풀 준비를 하고 있습니다' : '고친 레인지로 풀기';
+    at('submit').textContent = editSubmitLabel(editor);
     // A control the focus is on that can no longer be used (a reset once its side is back to the defaults, the
     // submit while it is on its way) hands the focus to the card's title: the keyboard keeps its place in the card.
     if (inCard && focused.disabled) at('title').focus();

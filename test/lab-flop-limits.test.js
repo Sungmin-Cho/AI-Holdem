@@ -111,6 +111,8 @@ test('the actions of a flop tree are those of every decision of the tree that is
   }
   const own = { pot: 5.5, stack: 12, tree: { bet: [0.4, 1.2], raise: [0.8], maxRaises: 1 } };
   assert.equal(flopActions(own), countedActions(own));
+  // A tree that is no tree is not counted as one too large: what is wrong with it is said.
+  assert.throws(() => flopActions({ ...own, tree: { ...own.tree, bet: [] } }), { code: 'SOLVER_SPEC_INVALID' });
   // Numbers the design was made with (docs: SRP, button against big blind).
   for (const [name, depth, actions] of [['minimal', 5, 19_216], ['minimal', 20, 227_564], ['light', 100, 996_576], ['standard', 10, 418_296], ['standard', 40, 3_465_624], ['standard', 100, 7_395_412], ['big', 40, 4_410_148]]) {
     assert.equal(flopActions({ pot: 5.5, stack: depth - 2.5, tree: FLOP_TREE_PRESETS[name] }), actions, `${name} ${depth}`);

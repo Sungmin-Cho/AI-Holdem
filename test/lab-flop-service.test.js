@@ -1404,6 +1404,8 @@ test('while a flop solve lives a game is looked for on a timer, running or not: 
   open();
   await until(() => told().length === 3, 'told once it heard the last word');
   assert.deepEqual(told(), [1, 2, 1]);
+  // (Every word heard: the timer of a solve that is gone would have more to say.)
+  await until(() => heard() === 3, 'it heard that too');
   assert.equal(made[0].solve.kernel.threads, 2, 'its storage stays where it is');
   // A question goes with the word it needs, whenever the timer comes round.
   const quiet = lab(t, { playing: () => playing, limits: { ...LAB_LIMITS, gameEveryMs: 1e6 } });
@@ -1700,4 +1702,41 @@ test('a refusal says no more than the names it may use, whatever a thrown error 
   for (const reason of ['constructor', 'range', 5, null]) assert.deepEqual(await told({ code: 'LAB_SPEC_INVALID', reason, ...all }), { ok: false, code: 'LAB_SPEC_INVALID' });
   assert.deepEqual(await told({ code: 'LAB_SPEC_INVALID', reason: 'flop-hand', ...all }), { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' });
   assert.deepEqual(await told({ code: 'LAB_STALE', reason: 'shape', ...all }), { ok: false, code: 'LAB_STALE' });
+});
+
+// ---------------------------------------------------------------- what a mutation run found unwatched
+test('a lab in which no flop solve has lived answers a trainer answer as a turn or a river lab does, a run open or not', async (t) => {
+  const { store, service, send, said } = lab(t);
+  for (const run of [null, openRun()]) {
+    session(store, run);
+    assert.equal(await codeOf(service.answer({ questionId: 'a'.repeat(24), action: 0 }, send)), 'LAB_NOT_FOUND', run ? 'a run open' : 'none');
+  }
+  assert.deepEqual(said, []);
+});
+
+test('an ownership proof that fails is what a flop request hears, every time it fails', async (t) => {
+  let broken = false;
+  const lost = () => Object.assign(new Error('the store is not ours'), { code: 'STUDY_NOT_OURS' });
+  const { service, send, spot, solved } = lab(t, { proof: () => { if (broken) throw lost(); } });
+  const spotId = await spot();
+  const { solveId } = await solved(spotId, { iterations: 3 });
+  broken = true;
+  for (const ask of [() => service.status(solveId, send), () => service.estimate({ spotId }, send)]) assert.equal(await codeOf(ask()), 'STUDY_NOT_OURS');
+});
+
+test('a refusal about a flop leaves the study server while the drill lock is held, as its answers do', async (t) => {
+  const it = await served(t);
+  const writes = [];
+  const writeHead = http.ServerResponse.prototype.writeHead;
+  http.ServerResponse.prototype.writeHead = function (...args) {
+    if (this.req?.url?.startsWith('/api/lab/')) writes.push([this.req.url.split('?')[0], args[0], locked(it.store)]);
+    return writeHead.apply(this, args);
+  };
+  try {
+    const spotId = (await it.json('POST', 'spot', FLOP)).spotId;
+    assert.equal((await it.json('GET', `solve?id=flop-${'1'.repeat(24)}`)).code, 'LAB_NOT_FOUND');
+    assert.equal((await it.json('POST', 'estimate', { spotId, threads: 99 })).code, 'LAB_SPEC_INVALID');
+    assert.equal((await it.json('POST', 'estimate', { spotId })).ok, true);
+  } finally { http.ServerResponse.prototype.writeHead = writeHead; }
+  assert.deepEqual(writes.slice(1), [['/api/lab/solve', 404, true], ['/api/lab/estimate', 400, true], ['/api/lab/estimate', 200, true]]);
 });

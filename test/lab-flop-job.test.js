@@ -287,4 +287,7 @@ test('a flop solve starts on the workers it was admitted with, or not at all; a 
   }
   const none = fakeWorkers({ throwAt: 1 });
   assert.equal((await start({ workers: 2 }, { fakes: none })).ok, false);
+  // A thread that cannot make an array as it starts: past the admission, the solve failed (as a turn's does), it is not too large.
+  const tight = fakeWorkers({ tamper: ({ worker, message }) => (worker.index === 1 && message.type === 'ready' ? { ...message, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'injected' } : message) });
+  assert.equal((await start({ workers: 2, maxBytes: flopBytes(kernelSpot, 2) }, { fakes: tight })).code, 'SOLVER_INTERNAL');
 });
