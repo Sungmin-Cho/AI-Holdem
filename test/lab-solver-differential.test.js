@@ -419,10 +419,19 @@ function parting(a, b, at = '') {
   return `${at || '(top)'}: before ${text(a)}, now ${text(b)}`;
 }
 
-async function same(label, program) {
+/**
+ * Both sides' runs of a program, and when things happened in each (never compared). `runSide(kind, program, timing)` is
+ * `run`; the tests of the comparison itself (the end of this file's helpers) hand in one that makes the sides up.
+ */
+async function bothSides(program, runSide = run) {
   const timing = { old: {}, child: {} };
-  const old = await run('old', program, timing.old);
-  const child = await run('child', program, timing.child);
+  const old = await runSide('old', program, timing.old);
+  const child = await runSide('child', program, timing.child);
+  return { old, child, timing };
+}
+
+async function same(label, program, runSide = run) {
+  const { old, child, timing } = await bothSides(program, runSide);
   assert.deepEqual(child, old, label);
   // The same on both sides is not enough there: such a program says nothing.
   assert.equal(unanswered(old), false, `${label}: something was not answered`);
@@ -435,36 +444,61 @@ async function same(label, program) {
 // (`same`: a difference fails at once); a run where the premise did not come about is made again, at most
 // PREMISE_RETRIES times, and never coming about fails the test with what each run showed instead.
 //
-// Where main itself comes to one of two outcomes by the platform (d12: which of a timer that came due during a hold, a
+// Where the platform decides which of two outcomes a run comes to (d12: which of a timer that came due during a hold, a
 // solver's end, and what the solver said meanwhile the service hears first is the event loop's, and differs by OS and
-// Node version for main's worker as for the relay), the premise is the timing alone, and `outcomes` names the two:
-// ① what the solver said is read first, ② the timer or the end that came due during the hold is. A run whose premise
-// came about and whose outcome is neither fails at once: a third outcome is not made again until it goes away.
+// Node version), `outcomes` names the two: ① what the solver said is read first, ② the timer or the end that came due
+// during the hold is. The platform fixes it for a kind of event loop, not for a run (#490: on Windows Node 20 main's
+// worker came to ① and the child to ② in one run, and the next run passed), so with `outcomes` the two sides are not
+// compared whole until each is placed on its own: a run whose premise came about is judged in this order,
+//   - a side that is neither outcome fails at once: a third outcome is not made again until it goes away;
+//   - the sides at different outcomes are two runs that went different ways, not a difference between the two solvers:
+//     the program is made again (as for a missed premise, within PREMISE_RETRIES, and said in the diagnostic);
+//   - the sides at the same outcome are compared whole, and any difference there fails at once.
+// Without `outcomes` every run's sides are compared whole at once, as before.
 const PREMISE_RETRIES = 3;
-async function sameWhere(t, label, program, premise, outcomes = null) {
+async function sameWhere(t, label, program, premise, outcomes = null, { runSide = run } = {}) {
   const missed = [];
+  const again = (reason) => {
+    missed.push(reason);
+    assert.ok(missed.length <= PREMISE_RETRIES, `${label}: not settled in ${PREMISE_RETRIES + 1} runs (retried ${PREMISE_RETRIES} times, never skipped):\n${missed.join('\n---\n')}`);
+  };
   for (;;) {
-    const seen = await same(label, program);
-    try {
-      premise(seen);
-    } catch (error) {
-      if (!(error instanceof assert.AssertionError)) throw error;
-      missed.push(error.message);
-      assert.ok(missed.length <= PREMISE_RETRIES, `${label}: premise not met (retried ${PREMISE_RETRIES} times):\n${missed.join('\n---\n')}`);
-      continue;
-    }
-    let came = null;
-    if (outcomes) {
-      const unlike = [];
-      for (const [name, outcome] of Object.entries(outcomes)) {
-        try { outcome(seen); came = name; break; } catch (error) {
-          if (!(error instanceof assert.AssertionError)) throw error;
-          unlike.push(`${name}: ${error.message}`);
-        }
+    let seen;
+    let placed = null;
+    if (!outcomes) seen = await same(label, program, runSide);
+    else {
+      const { old, child, timing } = await bothSides(program, runSide);
+      for (const [side, result] of [['main', old], ['child', child]]) assert.equal(unanswered(result), false, `${label}: ${side}: something was not answered`);
+      seen = { ...old, timing };
+      try { premise(seen); } catch (error) {
+        if (!(error instanceof assert.AssertionError)) throw error;
+        again(error.message);
+        continue;
       }
-      assert.ok(came !== null, `${label}: the premise came about, and the outcome is neither of the two main comes to:\n${unlike.join('\n---\n')}`);
+      placed = {};
+      for (const [side, result] of [['main', old], ['child', child]]) {
+        const unlike = [];
+        for (const [name, outcome] of Object.entries(outcomes)) {
+          try { outcome({ ...result, timing }); placed[side] = name; break; } catch (error) {
+            if (!(error instanceof assert.AssertionError)) throw error;
+            unlike.push(`${name}: ${error.message}`);
+          }
+        }
+        assert.ok(placed[side] !== undefined, `${label}: the premise came about, and ${side}'s outcome is none of the ones main comes to:\n${unlike.join('\n---\n')}`);
+      }
+      if (placed.main !== placed.child) { again(`main came to ${placed.main} and the child to ${placed.child}`); continue; }
+      assert.deepEqual(child, old, `${label}: both at outcome ${placed.main}`);
     }
-    t.diagnostic(`${label}: ${missed.length + 1} run(s) compared, ${missed.length} made again${came ? `; outcome ${came}` : ''}${missed.length ? `:\n${missed.join('\n---\n')}` : ''}`);
+    if (!placed) {
+      try {
+        premise(seen);
+      } catch (error) {
+        if (!(error instanceof assert.AssertionError)) throw error;
+        again(error.message);
+        continue;
+      }
+    }
+    t.diagnostic(`${label}: ${missed.length + 1} run(s) compared, ${missed.length} made again${placed ? `; outcome ${placed.main}` : ''}${missed.length ? `:\n${missed.join('\n---\n')}` : ''}`);
     return seen;
   }
 }
@@ -474,6 +508,82 @@ function retryDue(timing, from, lockRetryMs) {
   const refused = timing.gates.filter((call) => call.refused && call.at < from).map((call) => call.at);
   return refused.length ? Math.max(...refused) + lockRetryMs : NaN;
 }
+
+// ---- the comparison itself (#490): the two sides made up, so that which outcome each comes to is chosen -------------
+// `sameWhere` is handed sides that are not run: each of the script's runs says what main and the child came to, and the
+// outcomes read that. Nothing here starts a process.
+
+/** A run's result as `run` gives it, made up to the little the outcomes below read; `answer` is what the trainer holds. */
+const came = (branch, answer = 0) => ({ log: [{ branch }], sequence: [], trainer: [answer], ledger: [], recent: [], made: 1 });
+const BRANCHES = { '①': (seen) => assert.equal(seen.log[0].branch, 1), '②': (seen) => assert.equal(seen.log[0].branch, 2) };
+/** Sides that say, run after run, what `script[run]` gives for each ({ old, child }); the last entry is every later run's too. */
+function madeUp(script) {
+  const state = { runs: 0 };
+  const runSide = async (kind) => {
+    if (kind === 'old') state.runs += 1;
+    return script[Math.min(state.runs, script.length) - 1][kind];
+  };
+  return { state, runSide };
+}
+const noted = () => { const notes = []; return { notes, t: { diagnostic: (note) => { notes.push(note); } } }; };
+
+test('the sides at different outcomes of main are two runs that went different ways: the program is made again, and the diagnostic says so (#490)', async () => {
+  // main at ① and the child at ②, then both at ①: the first run is no difference between the two solvers.
+  const { state, runSide } = madeUp([{ old: came(1), child: came(2) }, { old: came(1), child: came(1) }]);
+  const { notes, t } = noted();
+  await sameWhere(t, 'a made-up order', {}, () => {}, BRANCHES, { runSide });
+  assert.equal(state.runs, 2);
+  assert.match(notes[0], /2 run\(s\) compared, 1 made again; outcome ①/);
+  assert.match(notes[0], /main came to ① and the child to ②/);
+});
+
+test('the sides at the same outcome that answer differently fail at once, and so does a side at none of the outcomes (#490)', async () => {
+  const other = madeUp([{ old: came(1, 0), child: came(1, 1) }]);
+  await assert.rejects(sameWhere(noted().t, 'same outcome, other answer', {}, () => {}, BRANCHES, { runSide: other.runSide }), assert.AssertionError);
+  assert.equal(other.state.runs, 1);
+  // A third outcome of the child, the other side fine; and of main, the other side fine.
+  for (const [old, child, side] of [[came(1), came(3), 'child'], [came(3), came(1), 'main']]) {
+    const third = madeUp([{ old, child }]);
+    await assert.rejects(sameWhere(noted().t, 'a third outcome', {}, () => {}, BRANCHES, { runSide: third.runSide }), new RegExp(`${side}'s outcome is none of the ones`));
+    assert.equal(third.state.runs, 1, side);
+  }
+});
+
+test('sides that go different ways every run fail once the retries are used up, with what each run showed: never skipped (#490)', async () => {
+  const parted = madeUp([{ old: came(1), child: came(2) }]);
+  const { notes, t } = noted();
+  await assert.rejects(sameWhere(t, 'always parted', {}, () => {}, BRANCHES, { runSide: parted.runSide }),
+    (error) => error instanceof assert.AssertionError && /not settled in 4 runs/.test(error.message) && (error.message.match(/main came to ① and the child to ②/g) ?? []).length === PREMISE_RETRIES + 1);
+  assert.equal(parted.state.runs, PREMISE_RETRIES + 1);
+  assert.deepEqual(notes, []);
+});
+
+test('a missed premise is made again as before, with or without outcomes, and the sides of a program with no outcomes are compared whole at once (#490)', async () => {
+  for (const outcomes of [BRANCHES, null]) {
+    const run = madeUp([{ old: came(1), child: came(1) }]);
+    let asked = 0;
+    const premise = () => { asked += 1; assert.ok(asked > 1, 'not yet'); };
+    const { notes, t } = noted();
+    await sameWhere(t, 'a premise that comes about on the second run', {}, premise, outcomes, { runSide: run.runSide });
+    assert.deepEqual([run.state.runs, asked, /1 made again/.test(notes[0])], [2, 2, true], String(outcomes));
+  }
+  // No outcomes named: two sides that differ fail at once, as every program did before.
+  const differ = madeUp([{ old: came(1), child: came(2) }]);
+  await assert.rejects(sameWhere(noted().t, 'no outcomes', {}, () => {}, null, { runSide: differ.runSide }), assert.AssertionError);
+  assert.equal(differ.state.runs, 1);
+});
+
+test('a request no one answered fails at once on either side, with outcomes or without (#490)', async () => {
+  for (const outcomes of [BRANCHES, null]) {
+    const lost = (code) => ({ ...came(1), log: [{ branch: 1, code }] });
+    // Both sides alike (so that only the check of what was answered can fail it), then each side alone.
+    for (const [old, child] of [[lost('NO_ANSWER'), lost('NO_ANSWER')], [came(1), lost('NO_ANSWER')], [lost('DID_NOT_STOP'), came(1)]]) {
+      const run = madeUp([{ old, child }]);
+      await assert.rejects(sameWhere(noted().t, 'unanswered', {}, () => {}, outcomes, { runSide: run.runSide }), assert.AssertionError);
+      assert.equal(run.state.runs, 1);
+    }
+  }
+});
 
 // ---- the orders a review found -------------------------------------------------------------------------------------
 
