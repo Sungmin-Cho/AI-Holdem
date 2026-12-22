@@ -228,19 +228,20 @@ test('a solve told to go on and stopped before its first new iteration stands wh
 test('a flop solve that runs, told to stop and then to go further, goes on: the later request takes the place of the stop (a turn or river solve stops, as in main)', async () => {
   // (A job whose answers do not come from the kernel's workers is the turn's and the river's: `live` is what tells them apart.)
   const heard = {};
-  for (const live of [true, false]) {
+  for (const done of [0, 2]) for (const live of [true, false]) {
     const lab = drive({ held: true, wrap: (made) => Object.assign(made, { live }) });
     let over = null;
     void lab.ends(0).then((message) => { over = message; });
     assert.equal((await lab.ask('start', { spec: SPEC, target: 3, goal: 0, deadlineMs: 1e9, workers: 2, active: 2 })).ok, true);
-    // At its first pause, before any iteration: a stop, then a request to go further.
+    // At a pause, before any iteration or after two: a stop, then a request to go further.
+    for (let k = 0; k < done; k += 1) await lab.release();
     while (lab.pauses.length === 0) await turns(1);
-    const asked = [lab.ask('stop'), lab.ask('more', { target: 4, deadlineMs: 1e9 })];
-    assert.deepEqual((await Promise.all(asked)).map((answer) => [answer.ok, answer.result.status.target]), [[true, 3], [true, 4]]);
+    const asked = [lab.ask('stop'), lab.ask('more', { target: 5, deadlineMs: 1e9 })];
+    assert.deepEqual((await Promise.all(asked)).map((answer) => [answer.ok, answer.result.status.target]), [[true, 3], [true, 5]]);
     while (!over) { if (lab.pauses.length) lab.pauses.shift()(); await turns(1); }
-    heard[live] = [over.event, over.status.stopped, over.status.iteration];
+    heard[`${done}, ${live}`] = [over.event, over.status.stopped, over.status.iteration];
   }
-  assert.deepEqual(heard, { true: ['done', 'target', 4], false: ['done', 'stopped', 0] });
+  assert.deepEqual(heard, { '0, true': ['done', 'target', 5], '0, false': ['done', 'stopped', 0], '2, true': ['done', 'target', 5], '2, false': ['done', 'stopped', 2] });
 });
 
 test('a solve stopped before its next iteration, its worker lost meanwhile, failed: no "done", and nothing kept is answered', async () => {

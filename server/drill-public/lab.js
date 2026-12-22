@@ -5,7 +5,7 @@
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
-  LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STALLED_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
+  LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_ESTIMATE_AGAIN_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STALLED_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
   LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
@@ -101,8 +101,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // What went with `error`, when the service said why it refused (`reason` and its numbers).
     refused: null,
     // A flop spot's solve before it is started: the settings the user gave it (null: the service's own) and what a solve
-    // of the spot takes with them.
-    flop: { threads: null, memoryShare: null, estimate: null, estimating: false, error: null } };
+    // of the spot takes with them. `gone`: the spot the service was heard not to know any more (it names that spot: another one
+    // that takes the screen is not taken for it, and nothing else puts it away).
+    flop: { threads: null, memoryShare: null, estimate: null, estimating: false, error: null, gone: null } };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -356,6 +357,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const isUnseen = () => state.solve?.state === 'unseen';
   const goesOn = (solve) => solve?.state === 'running' || solve?.state === 'starting';
   const flopShown = () => state.mode === 'spot' && !state.veiled && !state.locked;
+  // The flop spot on screen is one the service was heard not to know any more: nothing of it is asked for or offered again.
+  const flopGone = () => isFlop() && state.flop.gone === state.spot.spotId;
+  // Whether a solve of the flop spot on screen may be started from this page: one with the settings as they are was told to
+  // fit, and the spot is not known to be gone. Every way to start one asks this, and only this (the button, the one that
+  // takes another solve's place, a start that waits to be retried); going on with a solve is no start.
+  const flopStartable = () => isFlop() && !flopGone() && state.flop.estimate?.fits === true;
   function clearEstimate() {
     flopAsked += 1;
     Object.assign(state.flop, { estimate: null, estimating: false, error: null });
@@ -426,13 +433,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!isFlop() || state.spot.spotId !== spotId) return;
     if (state.solve) failure('LAB_NOT_FOUND');
     for (const slot of ['error', 'readError']) if (state[slot] === 'FLOP_GONE') state[slot] = 'LAB_NOT_FOUND';
-    // Nothing of it can be solved: what it took goes, and why is said in its place.
+    // Nothing of it can be solved: what it took goes, and why is said in its place, for as long as it is on the screen.
     clearEstimate();
     state.flop.error = { ok: false, code: 'LAB_NOT_FOUND' };
+    state.flop.gone = spotId;
+    // A start of it that waits to be retried is over, and so is what was said of that.
+    if (state.retry && !state.retry.valid()) Object.assign(state, { retry: null, error: 'LAB_NOT_FOUND' });
   }
   /** What a solve of the flop spot takes with the settings as they are: asked for whenever it is not known. */
   async function estimateNow() {
-    if (!isFlop() || !visible() || state.flop.estimate || state.flop.error || authLost()) return;
+    if (!isFlop() || !visible() || flopGone() || state.flop.estimate || state.flop.error || authLost()) return;
     const mine = (flopAsked += 1);
     const spotId = state.spot.spotId;
     state.flop.estimating = true;
@@ -449,6 +459,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.flop.estimate = answer.estimate;
   }
   const settingsGiven = () => ({ ...(state.flop.threads === null ? {} : { threads: state.flop.threads }), ...(state.flop.memoryShare === null ? {} : { memoryShare: state.flop.memoryShare }) });
+  /** Asks once more what a solve of the flop spot takes, after that was refused (a spot known to be gone is not asked about). */
+  function estimateAgain() {
+    if (disposed || authLost() || !isFlop() || flopGone() || state.flop.estimate || !state.flop.error) return Promise.resolve();
+    clearEstimate();
+    emit();
+    return enqueue(estimateNow);
+  }
   /** How many threads (`threads`) or what share of the memory (`memoryShare`) a flop solve may take; null is the service's own. */
   function setFlop(key, value) {
     if (disposed || authLost() || !['threads', 'memoryShare'].includes(key) || state.flop[key] === value) return Promise.resolve();
@@ -539,6 +556,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function begin({ iterations, replace, settings = null }) {
     const spotId = state.spot.spotId;
     const flop = isFlop();
+    // (What waits to be retried holds for the spot it was asked of, and a flop's start only as the rule says.)
+    const valid = () => state.spot?.spotId === spotId && (!flop || settings !== null || flopStartable());
     const asked = flop ? settings ?? { threads: state.flop.threads, memoryShare: state.flop.memoryShare } : null;
     // While the solve is asked to move, nothing of the revision that stood is shown or asked for, and the poll of
     // the solve as it stood is over.
@@ -570,11 +589,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } else if (started.code === 'CONNECTION') {
         // The same for a first start, but there is no solve id to ask about: starting again finds the solve the
         // service may have started for this spot, or starts it.
-        Object.assign(state, { error: started.code, retry: { again: () => solve({ iterations, replace, settings }), valid: () => state.spot?.spotId === spotId, about: 'spot' } });
+        Object.assign(state, { error: started.code, retry: { again: () => solve({ iterations, replace, settings }), valid, about: 'spot' } });
         lose(started.code);
       } else {
         const again = () => solve({ iterations, replace, settings });
-        const valid = () => state.spot?.spotId === spotId;
         if (flop) refuseFlop({ answer: started, current }, again, valid); else refuse(started.code, again, valid);
       }
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
@@ -597,8 +615,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Starts the solve of the spot on screen: after a refusal, or to take another tab's place (`replace`). */
   function solve(options = {}) {
     const spotId = state.spot?.spotId;
-    if (!spotId) return Promise.resolve();
-    return change(() => state.spot?.spotId === spotId, () => begin(options));
+    // (A flop spot's solve is started only as `flopStartable` says; one that goes on, with the settings it was started with, is not started.)
+    const may = () => state.spot?.spotId === spotId && (!isFlop() || options.settings != null || flopStartable());
+    if (!spotId || !may()) return Promise.resolve();
+    return change(may, () => begin(options));
   }
   function more() {
     // From the tab (and the hand) that shows the solve's spot only.
@@ -1677,7 +1697,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, flopGone, estimateAgain,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
     repaint: () => emit(),
@@ -1939,6 +1959,7 @@ export function mountLab({ doc = document, location = window.location, history =
   flopForm.threads.addEventListener('change', () => controller.setFlop('threads', flopForm.threads.value === '' ? null : Number(flopForm.threads.value)));
   flopForm.memory.addEventListener('change', () => controller.setFlop('memoryShare', flopForm.memory.value === '' ? null : Number(flopForm.memory.value)));
   $('flop-solve').addEventListener('click', () => controller.solve());
+  $('flop-estimate-again').addEventListener('click', () => controller.estimateAgain());
   form.side.addEventListener('change', () => controller.setSide(form.side.value === '' ? null : Number(form.side.value)));
   $('spot-form').addEventListener('submit', (event) => {
     event.preventDefault();
@@ -2592,12 +2613,13 @@ export function mountLab({ doc = document, location = window.location, history =
     flopBoxes.panel.hidden = !on;
     if (!on) { emptied(flopBoxes.estimate); return; }
     const { threads, memoryShare, estimate, estimating, error } = state.flop;
+    const gone = controller.flopGone();
     flopForm.threads.value = threads === null ? '' : String(threads);
     flopForm.memory.value = memoryShare === null ? '' : String(memoryShare);
     for (const select of [flopForm.threads, flopForm.memory]) select.disabled = !asking || state.busy;
     const warn = 'ui-banner ui-banner--warn';
-    const lines = estimate ? flopEstimateLines(estimate).map((line, k) => [line, k === 2 ? warn : null])
-      : estimating ? [['이 풀이에 드는 메모리와 시간을 계산하고 있습니다.', 'ui-muted']] : error ? [[labError(error.code, error), warn]] : [];
+    const lines = gone ? [[labError('LAB_NOT_FOUND'), warn]] : estimate ? flopEstimateLines(estimate).map((line, k) => [line, k === 2 ? warn : null])
+      : estimating ? [['이 풀이에 드는 메모리와 시간을 계산하고 있습니다.', 'ui-muted']] : error ? [[labError(error.code, error), warn], [LAB_FLOP_ESTIMATE_AGAIN_KO, 'ui-muted']] : [];
     // (Written anew only when it says something else: it is read out as it changes, and the page is painted every second.)
     if (flopBoxes.estimate.textContent !== lines.map(([line]) => line).join('')) { emptied(flopBoxes.estimate); flopBoxes.estimate.append(...lines.map(([line, cls]) => el('p', line, cls))); }
     // Started already with these settings: it goes on by "more"; with others it is another solve, in place of this one.
@@ -2606,7 +2628,10 @@ export function mountLab({ doc = document, location = window.location, history =
     const start = $('flop-solve');
     start.textContent = there ? '바꾼 설정으로 새로 풀기' : '풀기';
     start.hidden = there && (solve.state === 'unseen' || controller.flopAsStarted());
-    start.disabled = !asking || state.busy || (estimate ? !estimate.fits : !error || error.code === 'LAB_NOT_FOUND');
+    start.disabled = !asking || state.busy || !controller.flopStartable();
+    const again = $('flop-estimate-again');
+    again.hidden = !asking || gone || Boolean(estimate) || estimating || !error;
+    again.disabled = state.busy;
   }
 
   function paint(lab, status) {
@@ -2622,12 +2647,13 @@ export function mountLab({ doc = document, location = window.location, history =
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
     syncSubmit();
-    // (That a flop's spot is still there, and can be solved again, is said once what solving it takes is known.)
-    const sure = (code) => (code === 'FLOP_GONE' && !state.flop.estimate ? 'FLOP_SOLVE_GONE' : code);
+    // (That a flop's spot is still there, and can be solved again, is said only where it can be, `flopStartable`; of a spot that is
+    // gone that it is. The same wherever the notice is shown.)
+    const sure = (code) => (code !== 'FLOP_GONE' ? code : controller.flopGone() ? 'LAB_NOT_FOUND' : controller.flopStartable() ? 'FLOP_GONE' : 'FLOP_SOLVE_GONE');
     const said = [controller.refusal(), state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(sure(code), state.refused));
     status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
-    $('lab-retry-change').hidden = !state.retry || state.busy;
+    $('lab-retry-change').hidden = !state.retry || state.busy || !state.retry.valid();
     $('lab-retry-change').textContent = state.retry?.about === 'hand' ? '핸드 요청 다시 시도' : '스팟 만들기·풀이 시작 다시 시도';
     $('lab-lost').hidden = !state.lost;
     // The solve's progress.
@@ -2652,7 +2678,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // The help says what this service does with trainer answers (an older service, still running, keeps none).
     const keeps = state.presets?.trainerLog === true;
     for (const [id, visibleHelp] of [['help-trainer-log', keeps], ['help-trainer-none', !keeps]]) { const node = doc.getElementById(id); if (node) node.hidden = !visibleHelp; }
-    $('occupied-replace').disabled = state.busy || !asking;
+    $('occupied-replace').disabled = state.busy || !asking || (flop && !controller.flopStartable());
     $('occupied').hidden = !state.occupied;
     paintFlop(flop && shown && !state.locked, asking);
     // Played hand: its decisions.
@@ -2684,7 +2710,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // The content.
     emptied(lab);
     if (state.locked) {
-      lab.append(el('p', labError(state.error ?? 'GRID_LOCKED'), 'ui-banner ui-banner--warn'));
+      lab.append(el('p', labError(sure(state.error ?? 'GRID_LOCKED')), 'ui-banner ui-banner--warn'));
       if (asking) lab.append(button('지금 다시 확인', () => controller.checkGate()));
       return;
     }
@@ -2783,7 +2809,8 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     if (!state.node) {
       if (state.stalled) lab.append(el('p', LAB_STALLED_KO, 'ui-muted'));
-      else if (flop && !solve && !state.starting) lab.append(el('p', LAB_FLOP_UNSOLVED_KO, 'ui-muted'));
+      else if (flop && !solve && !state.starting && controller.flopGone()) lab.append(el('p', labError('LAB_NOT_FOUND'), 'ui-muted'));
+      else if (flop && !solve && !state.starting && controller.flopStartable()) lab.append(el('p', LAB_FLOP_UNSOLVED_KO, 'ui-muted'));
       else if (solve?.state === 'done' && !unread && !state.starting && !state.readError) lab.append(el('p', '풀이를 불러오고 있습니다.', 'ui-muted'));
       return;
     }

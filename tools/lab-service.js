@@ -210,7 +210,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   let idle = null;
   let queued = 0;
   let closing = null;
-  let lastWasFlop = false;      // whether the last solve that lived was a flop's
+  let lastWasFlop = false;      // whether the last postflop solve that lived was a flop's (a push/fold solve is none)
   const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
   const chartOf = (spotKey) => chart(spotKey);
@@ -771,10 +771,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           }
           return (await say([], send, () => ({ solve: progress(standing(live.solveId)) }))).solve;
         }
+        // One that would not fit ends nothing: whether it would is known from its spot and the machine alone, right after the
+        // turn's gate, before what is in its place goes. (It is asked again as it is admitted, the lock held: by then a game
+        // may have taken the threads, and with them what it needs.)
+        const kernelSpot = kernelSpotOf(entry.spec);
+        const { fits, bytes, limit } = admit(kernelSpot, settings);
+        if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: bytes, limit });
         // (Whether it may start at all is asked again as it is admitted. Nothing in its place, not even one that failed and
         // is still told of: nothing to ask now.)
         await clearPlace(replace, send, solve !== null || pf.live() !== null);
-        return startFlop({ spotId, entry, settings, target }, send);
+        return startFlop({ spotId, entry, settings, target, kernelSpot }, send);
       });
     } catch (error) {
       if (said.has(error)) throw error;
@@ -790,8 +796,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
   // Admits and starts a flop solve, and says so, all in one hold of the lock: whether it fits comes from its ranges. The
   // lock is not held while the child makes itself ready.
-  async function startFlop({ spotId, entry, settings, target }, send) {
-    const kernelSpot = kernelSpotOf(entry.spec);
+  async function startFlop({ spotId, entry, settings, target, kernelSpot }, send) {
     let fresh = null;
     let failure = null;
     let payload = null;
@@ -988,7 +993,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (entry.spec.street !== 'flop') prepareSpot(entry.spec);
         kernelSpot = kernelSpotOf(entry.spec);
       } catch (error) { return refuse(send, error); }
-      return say([], send, () => ({ estimate: estimateOf(entry, kernelSpot, settings) }));
+      // (Of a spot that is still there as it is said: one let go of while the gate was asked is not found any more.)
+      return say([], send, () => { spotFor(spotId); return { estimate: estimateOf(entry, kernelSpot, settings) }; });
     },
 
     /** The host's postflop decisions of a played hand and whether each can be solved. No chart content. */

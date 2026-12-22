@@ -562,6 +562,41 @@ test('a start that names no flop is told of a live flop solve as it comes: it wa
   }
 });
 
+test('a start that names no flop is told of a live flop solve as it comes whatever else holds: one that starts, a queue full of requests about it, a replace that names another solve', async (t) => {
+  const heard = {};
+  for (const kind of ['starting', 'a full queue', 'a replace of another']) {
+    let stand;
+    const standing = new Promise((resolve) => { stand = resolve; });
+    const { pushFold, threads, reads } = stillPushFold();
+    const it = await served(t, { pushFold, ...(kind === 'starting' ? { workers: { wrap: async (solve) => { await standing; return solve; } } } : {}) });
+    const river = (await it.service.spot(RIVER, () => {})).spotId;
+    const spotId = await it.spot(SLOW);
+    let solveId;
+    const waiting = [];
+    let open = () => {};
+    if (kind === 'starting') {
+      waiting.push(it.service.solve({ spotId, iterations: 3 }, it.send));
+      await until(() => it.said.length === 1, 'it is accepted');
+      ({ solveId } = it.said[0].payload.solve);
+    } else {
+      ({ solveId } = await it.solved(spotId, { iterations: 3 }));
+      // What the flop's child says is held: a request to go on holds the turn, and with a full queue more wait behind it.
+      open = it.made[0].hold();
+      for (const iterations of kind === 'a full queue' ? [4, 5, 6, 7, 8] : [4]) waiting.push(codeOf(it.service.solve({ spotId, iterations })));
+      await ticks(8);
+    }
+    const [tables, solvers] = [reads(), it.made.length];
+    const body = { spotId: river, iterations: 2, ...(kind === 'a replace of another' ? { replace: 'a'.repeat(24) } : {}) };
+    const answers = await Promise.race([Promise.all([it.ask('POST', 'solve', body), it.ask('POST', 'pushfold-solve', PUSH_FOLD)]), sleep(1000).then(() => 'still waiting')]);
+    heard[kind] = [answers === 'still waiting' ? answers : answers.map(({ status, text }) => [status, text.replaceAll(solveId, 'SOLVE').replaceAll(spotId, 'SPOT')]),
+      { tables: reads() - tables, threads: threads.length, solvers: it.made.length - solvers }];
+    stand();
+    open();
+    await Promise.allSettled(waiting);
+  }
+  for (const kind of Object.keys(heard)) assert.deepEqual(heard[kind], [[OCCUPIED, OCCUPIED], { tables: 0, threads: 0, solvers: 0 }], kind);
+});
+
 test('a start that names no flop and finds the queue full while no flop solve is live is told LAB_BUSY, whatever waits there', async (t) => {
   // The one case in which a request that names no flop hears of flop requests (an exception by name): they have no solve
   // yet, so there is nothing about one to hear. The first of four requests that wait holds the turn: a flop start at its gate,
@@ -1114,6 +1149,40 @@ test('a stop and a request to go on whose bodies end in the same turn are taken 
   }
 });
 
+test('a stop and a request to go on that come in while the solve is still starting are taken in the order they came in', async (t) => {
+  for (const order of [['stop', 'more'], ['more', 'stop']]) {
+    // The solve's child does not stand yet: both are heard while it starts, and what they do waits for it.
+    let stand;
+    const standing = new Promise((resolve) => { stand = resolve; });
+    const { store, service, made, spot, said, send } = lab(t, { workers: { wrap: async (solve) => { await standing; return solve; } } });
+    let release = null;
+    let came = 0;
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service, beforeRequest: () => { if (!release) return undefined; came += 1; return release.wait; } });
+    t.after(() => handle.close());
+    const spotId = await spot(SLOW);
+    const started = service.solve({ spotId, iterations: 3 }, send);
+    await until(() => said.length === 1, 'it is accepted');
+    const { solveId, state } = said[0].payload.solve;
+    assert.equal(state, 'starting');
+    const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: 4 }] };
+    let go;
+    release = { wait: new Promise((resolve) => { go = resolve; }) };
+    const answers = pipelined(handle.port, order.map((name) => requests[name]));
+    await until(() => came === 2, 'both have come in');
+    release = null;
+    go();
+    await ticks(8);
+    stand();
+    await started;
+    const statuses = (await answers).map(({ status }) => status);
+    await until(async () => (await service.status(solveId)).state === 'done', 'it stands');
+    const { iteration, stopped } = await service.status(solveId);
+    // A stop that came first is over once the request to go on comes: it goes on to its target. One that came later stops it.
+    if (order[0] === 'stop') assert.deepEqual([statuses, iteration, stopped, made[0].types()], [[200, 200], 4, 'target', ['start', 'stop', 'more']], order.join());
+    else assert.deepEqual([statuses, stopped, made[0].types(), iteration < 4], [[200, 200], 'stopped', ['start', 'stop'], true], order.join());
+  }
+});
+
 test('a request that gave up waiting for its turn leaves the queue once: its place is not counted free twice', async (t) => {
   const { service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, queueMs: 60, queued: 2 } });
   const spotId = await spot(SLOW);
@@ -1279,6 +1348,41 @@ test('a flop solve is accepted under the lock, before its child stands ready; a 
   assert.deepEqual([refused.code, refused.reason, refused.limit, small.made.length, small.said[0].locked], ['LAB_TOO_LARGE', 'memory', 1, 0, true]);
   assert.ok(refused.needed > 1);
   assert.equal(ledger(store).length, ledger(small.store).length, 'a solve records no view of its own');
+});
+
+test('a flop start that would not fit ends nothing: the solve in the place it asks for, a flop\'s or a river\'s, stays as it was', async (t) => {
+  for (const kind of ['flop', 'river']) await t.test(kind, async () => {
+    // A machine on which a flop solve fits in 60% of its memory and in nothing less; a river solve fits as ever.
+    const { service, made, spot } = lab(t, { memory: (...asked) => (asked.length === 0 || asked[1] === 0.6 ? 64 * GIB : 1) });
+    const first = kind === 'flop' ? await service.solve({ spotId: await spot(), memoryShare: 0.6, iterations: 3 })
+      : await service.solve({ spotId: (await service.spot(RIVER, () => {})).spotId, iterations: 3 });
+    const stood = await until(async () => { const status = await service.status(first.solveId); return status.state === 'done' ? status : null; }, 'it stands');
+    const solvers = made.length;
+    const refused = await errorOf(service.solve({ spotId: await spot(QUICK, { depth: 10 }), replace: first.solveId }));
+    assert.deepEqual([refused.code, refused.reason], ['LAB_TOO_LARGE', 'memory']);
+    assert.deepEqual(await errorOrNot((async () => service.status(first.solveId))()), { code: null, value: stood }, 'the solve in its place is as it was');
+    assert.deepEqual([made.length, made.filter((solver) => solver.terminateCalls).length], [solvers, 0], 'nothing was made or ended');
+  });
+});
+
+test('what solving a spot takes is said only of a spot that is there as it is said: one let go of while the gate was asked is not found', async (t) => {
+  let held = null;
+  const { service } = lab(t, { limits: { ...LAB_LIMITS, spots: 2 }, gate: async (dir, hooks) => {
+    if (held) { const it = held; held = null; it.reached(); await it.wait; }
+    return labGate(dir, hooks);
+  } });
+  const { spotId } = await service.spot(FLOP, () => {});
+  let go;
+  let reached;
+  const there = new Promise((resolve) => { reached = resolve; });
+  held = { reached, wait: new Promise((resolve) => { go = resolve; }) };
+  const asked = errorOrNot(service.estimate({ spotId }, () => {}));
+  await there;
+  // Two spots made meanwhile: the first is the oldest of more than the lab keeps.
+  for (const depth of [10, 20]) await service.spot({ ...FLOP, depth }, () => {});
+  assert.equal(await codeOf(service.spotRanges({ spotId }, () => {})), 'LAB_NOT_FOUND');
+  go();
+  assert.deepEqual(await asked, { code: 'LAB_NOT_FOUND' });
 });
 
 test('a run that opens while the old solve is being let go of: the new one is not started, and the old one is gone', async (t) => {
