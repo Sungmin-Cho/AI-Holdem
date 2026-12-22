@@ -202,8 +202,10 @@ export function validateRun(data, others = [], tolerance = VALIDATE_TOLERANCE_MI
       const model = rest.some((candidate) => candidate.node === sample.node) ? modelLayout(rest.filter((candidate) => candidate.node === sample.node), layout[os]) : null;
       for (const job of data.jobs.filter((candidate) => candidate.os === os && candidate.node === sample.node)) {
         const predicted = model?.rows.find((row) => row.shard === job.shard) ?? null;
-        out.push({ run: data.run, os, node: sample.node, shard: job.shard, attributed: placed.shards[job.shard], actual: job.testMinutes, jobMinutes: job.jobMinutes,
-          gap: job.testMinutes - placed.shards[job.shard], over: Math.abs(job.testMinutes - placed.shards[job.shard]) > tolerance,
+        // The job's own files at the job's own times: the sample's merge keeps the larger of a file two jobs both timed.
+        const attributed = Object.values(job.minutes).reduce((sum, value) => sum + value, 0);
+        out.push({ run: data.run, os, node: sample.node, shard: job.shard, attributed, actual: job.testMinutes, jobMinutes: job.jobMinutes,
+          gap: job.testMinutes - attributed, over: Math.abs(job.testMinutes - attributed) > tolerance,
           predicted: predicted ? predicted.median : NaN, predictedMax: predicted ? predicted.max : NaN, predictionDiff: predicted ? job.testMinutes - predicted.median : NaN,
           unmapped: placed.unmapped, missing: placed.missing });
       }

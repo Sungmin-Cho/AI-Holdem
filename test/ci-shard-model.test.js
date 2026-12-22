@@ -60,9 +60,12 @@ test('a sample whose run lacks one of its shards is left out and named, the othe
   assert.deepEqual(samplesOf(RUNS(), 'linux').skipped, []);
 });
 
-test('a file two jobs of a sample both timed keeps the larger time', () => {
+test('a file two jobs of a sample both timed keeps the larger time, whichever job comes first', () => {
   const [sample] = samplesOf(RUNS(), 'linux').samples;
   assert.equal(sample.minutes[F('gate')], 1.5);
+  const reversed = RUNS();
+  reversed[0].jobs.reverse();
+  assert.equal(samplesOf(reversed, 'linux').samples[0].minutes[F('gate')], 1.5);
 });
 
 test('a file the sample timed and the layout does not have is dropped; one the layout has and the sample did not time counts 0', () => {
@@ -97,6 +100,15 @@ test('a file a run from before it lacks takes the median of the samples that tim
   const assumed = modelLayout(samples, { a: [F('f1'), F('f6')] }, { assume: { [F('f6')]: 5 } });
   assert.deepEqual(assumed.rows.map((row) => [row.node, row.max]), [['20', 16], ['22', 17]]);
   assert.deepEqual([assumed.filled, assumed.missing], [[], []]);
+});
+
+test('a file a sample lacks takes the median, not the largest, of the samples that timed it', () => {
+  const sample = (run, minutes) => ({ run, node: '20', os: 'windows', minutes });
+  const samples = [sample(1, { [F('f1')]: 1, [F('f7')]: 2 }), sample(2, { [F('f1')]: 1, [F('f7')]: 8 }), sample(3, { [F('f1')]: 1 })];
+  const model = modelLayout(samples, { a: [F('f1'), F('f7')] });
+  // The third sample is filled with (2 + 8) / 2 = 5; the first two are what they timed.
+  assert.deepEqual([model.rows[0].median, model.rows[0].max, model.filled], [6, 9, [F('f7')]]);
+  assert.equal(place(samples[2], { a: [F('f1'), F('f7')] }, {}, { [F('f7')]: 5 }).shards.a, 6);
 });
 
 test('the rule for files the data and the layout do not share is the same in the table and in the check of a run', () => {
@@ -145,6 +157,11 @@ test('a run is checked against its own files, and against the median of the othe
   assert.ok(Math.abs(by['20/a'].predictionDiff - (15.4 - 17)) < 1e-9);
   // Run 2 has no complete Node 22 sample, so nothing predicts run 1's Node 22.
   assert.ok(Number.isNaN(by['22/a'].predicted));
+  // A job's own files, not the sample's merge: Linux partition x timed gate at 1 min, y at 1.5, and x's files are 4 + 3 + 1 = 8.
+  const linux = Object.fromEntries(validateRun(one, [two]).filter((row) => row.os === 'linux').map((row) => [row.shard, row]));
+  assert.deepEqual([linux.x.attributed, linux.y.attributed], [8, 4.5]);
+  assert.ok(Math.abs(linux.x.gap - 0.3) < 1e-9);
+  assert.equal(validateRun(one, [two], 0.25).find((row) => row.os === 'linux' && row.shard === 'x').over, true);
   // Time the steps took that no file got is past the tolerance when it is large.
   const slow = structuredClone(one);
   slow.jobs[0].testMinutes = 20;

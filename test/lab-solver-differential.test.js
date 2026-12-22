@@ -537,10 +537,14 @@ test('the sides at different outcomes of main are two runs that went different w
   assert.match(notes[0], /main came to ① and the child to ②/);
 });
 
-test('the sides at the same outcome that answer differently fail at once, and so does a side at none of the outcomes (#490)', async () => {
-  const other = madeUp([{ old: came(1, 0), child: came(1, 1) }]);
-  await assert.rejects(sameWhere(noted().t, 'same outcome, other answer', {}, () => {}, BRANCHES, { runSide: other.runSide }), assert.AssertionError);
-  assert.equal(other.state.runs, 1);
+test('the sides at the same outcome that answer differently fail at once, in any field of the result, and so does a side at none of the outcomes (#490)', async () => {
+  // The two sides are compared whole: a difference in any one of what a run gives (not only the trainer's rows) is a difference.
+  const fields = { log: [{ branch: 1, said: 'other' }], sequence: ['0/0'], trainer: [1], ledger: [1], recent: [1], made: 2 };
+  for (const [field, value] of Object.entries(fields)) {
+    const other = madeUp([{ old: came(1, 0), child: { ...came(1, 0), [field]: value } }]);
+    await assert.rejects(sameWhere(noted().t, `same outcome, other ${field}`, {}, () => {}, BRANCHES, { runSide: other.runSide }), assert.AssertionError, field);
+    assert.equal(other.state.runs, 1, field);
+  }
   // A third outcome of the child, the other side fine; and of main, the other side fine.
   for (const [old, child, side] of [[came(1), came(3), 'child'], [came(3), came(1), 'main']]) {
     const third = madeUp([{ old, child }]);
@@ -556,6 +560,15 @@ test('sides that go different ways every run fail once the retries are used up, 
     (error) => error instanceof assert.AssertionError && /not settled in 4 runs/.test(error.message) && (error.message.match(/main came to ① and the child to ②/g) ?? []).length === PREMISE_RETRIES + 1);
   assert.equal(parted.state.runs, PREMISE_RETRIES + 1);
   assert.deepEqual(notes, []);
+});
+
+test('a premise that never comes about fails once the retries are used up, with or without outcomes (#490)', async () => {
+  for (const outcomes of [BRANCHES, null]) {
+    const run = madeUp([{ old: came(1), child: came(1) }]);
+    await assert.rejects(sameWhere(noted().t, 'a premise that never holds', {}, () => assert.fail('never'), outcomes, { runSide: run.runSide }),
+      (error) => error instanceof assert.AssertionError && /not settled in 4 runs/.test(error.message));
+    assert.equal(run.state.runs, PREMISE_RETRIES + 1, String(outcomes));
+  }
 });
 
 test('a missed premise is made again as before, with or without outcomes, and the sides of a program with no outcomes are compared whole at once (#490)', async () => {
