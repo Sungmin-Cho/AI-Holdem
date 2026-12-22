@@ -2,6 +2,8 @@
 // hash (§4.1, §4.8): table injection, the product id's hash, the caps table hash, re-normalization.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 
 import {
   EQR_DEFINITION_V1, PRODUCT_EQR, RELS, SPR_MID, buildEqrTable, continuousR, realization, sprBand, threeShare, twoShare,
@@ -11,7 +13,13 @@ import { buildTree } from '../training/preflop-solver/tree.js';
 import { endState } from '../training/preflop-solver/endstate.js';
 import { specHash } from '../training/preflop-solver/identity.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
+import { createPreflopSolver } from '../training/preflop-solver/solver.js';
+import { jointModel } from '../training/preflop-solver/model.js';
+import { pairSource } from '../training/pushfold/pf-source.js';
+import { openAllin2 } from '../training/pushfold/allin-tables.js';
 
+const pairBytes = fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url));
+const realPair = pairSource(openAllin2(pairBytes, createHash('sha256').update(pairBytes).digest('hex')));
 const base = (extra = {}) => ({ schema: 1, seats: 6, stacks: new Array(6).fill(10000), ante: 100, ...extra });
 const MODEL = Object.freeze({ kind: 'tables', pair: 'p', triple: 't', classes: 169, builder: 1 });
 const hashOf = ({ spec, tables }) => specHash(spec, tables, MODEL, { exact: false, rank: 16 });
@@ -88,6 +96,38 @@ test('an injected table: a new id, bound by content; the same id with another co
   assert.throws(() => resolveSpec(base({ eqr: { id: 'v1', hash: pos015.hash } })), { code: 'PREFLOP_SPEC_INVALID' });
   assert.throws(() => resolveSpec(base({ eqr: { id: 'v1-pos015', hash: pos015.hash } })), { code: 'PREFLOP_SPEC_INVALID' }); // no table given
   assert.throws(() => checkTables(a.spec, b.tables), { code: 'PREFLOP_SPEC_INVALID' });
+  // the shares the solve reads at the same flop end move with the coefficient: in position, then out of position
+  const e = 0.55;
+  const shareOf = (table) => twoShare(e, realization(table, 2, 1, 4, IP, aa), realization(table, 2, 1, 4, OOP, aa));
+  assert.ok(Math.abs(shareOf(a.tables.eqr) - shareOf(b.tables.eqr)) > 1e-4);
+  // and so does the solve: two seats on the real pair table, the same spec but for the table's coefficient
+  const solveWith = (table) => {
+    const two = resolveSpec({
+      schema: 1, seats: 2, stacks: [2000, 2000], ante: 0, eqr: 'v1-pos015', maxIterations: 3, gainTarget: 1e-12,
+    }, { eqrTable: table });
+    const solver = createPreflopSolver(two.spec, two.tables, jointModel(2, { pair: realPair }), { exact: true });
+    solver.step(3);
+    return solver.result();
+  };
+  const ra = solveWith(pos015);
+  const rb = solveWith(pos010);
+  assert.ok(Math.abs(ra.ev[0] - rb.ev[0]) > 1e-6, `the small blind's EV: ${ra.ev[0]} and ${rb.ev[0]}`);
+});
+
+test('tables whose size band or all-in share are not the ones this spec selects are refused, with the same spec hash', () => {
+  const deep = resolveSpec(base());
+  const shallow = resolveSpec(base({ stacks: new Array(6).fill(1500) }));
+  assert.notDeepEqual(deep.tables.sizes, shallow.tables.sizes);
+  checkTables(deep.spec, deep.tables);
+  const cases = [
+    ['the band of other stacks', { ...deep.tables, sizes: shallow.tables.sizes }],
+    ['an open size changed', { ...deep.tables, sizes: { ...deep.tables.sizes, open: 300 } }],
+    ['another all-in share', { ...deep.tables, allInShare: 0.9 }],
+  ];
+  for (const [name, tables] of cases) {
+    assert.throws(() => checkTables(deep.spec, tables), { code: 'PREFLOP_SPEC_INVALID' }, name);
+    assert.throws(() => buildTree(deep.spec, tables), { code: 'PREFLOP_SPEC_INVALID' }, `${name}: the tree is not built from them`);
+  }
 });
 
 test('the caps table hash is in the spec even when the values it gives are the same', () => {

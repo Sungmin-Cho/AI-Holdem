@@ -165,8 +165,10 @@ export function prepareShared({
   };
   // the symmetrized three-way share S(a|b,c) of the exact mode, independent model (computed once by the caller of
   // a threaded solve and given here: symmetrizeS)
+  // (none when no end has a pot of three seats: nothing would read it; solver.js familiesOf, the S family)
   let Ssym = null;
-  const needsSsym = mode === 'independent' && model.S !== null && (exact || factors === null);
+  const threeWay = ends.some((end, i) => tree.terminals[i].inSeats.length === 3 && end.pots.some((pot) => pot.eligible.length === 3 && pot.size > 0));
+  const needsSsym = mode === 'independent' && model.S !== null && threeWay && (exact || factors === null);
   if (needsSsym && givenSsym !== null) {
     if (givenSsym.length !== C * C * C) throw internal('the symmetrized S has another size');
     Ssym = givenSsym;

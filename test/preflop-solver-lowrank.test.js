@@ -261,3 +261,27 @@ test('B8: an S given unsymmetric is decomposed as its symmetric part; fewer clas
   assert.deepEqual(given.U, symmetrized.U, 'three terms of an unsymmetric S are the three terms of its symmetric part');
   assert.deepEqual(given.lam, symmetrized.lam);
 });
+
+test('B8: a block that spans every dealt class keeps every direction: identity matrices of 9 and 16 classes, a full-rank 16-class model', () => {
+  for (const n of [9, 16]) {
+    const I = new Float64Array(n * n);
+    for (let i = 0; i < n; i += 1) I[i * n + i] = 1;
+    const { lambdas } = topEigen(I, n, n);
+    assert.deepEqual([...lambdas].map((x) => Math.round(x * 1e12) / 1e12), new Array(n).fill(1), `eigenvalues of the ${n} x ${n} identity`);
+    const { sigmas } = topSingular(I, n, n);
+    assert.deepEqual([...sigmas].map((x) => Math.round(x * 1e12) / 1e12), new Array(n).fill(1), `singular values of the ${n} x ${n} identity`);
+    // a planted full spectrum with distinct magnitudes comes back whole
+    const V = orthonormal(n, 400 + n);
+    const planted = Array.from({ length: n }, (_, h) => (h % 2 === 0 ? 1 : -1) * (n - h) / n);
+    const { lambdas: got } = topEigen(outer(n, planted, V, V), n, n);
+    assert.ok(maxDiff(got, planted) <= TOL, `the planted spectrum of ${n} classes: ${maxDiff(got, planted)}`);
+  }
+  // every term of a 16-class model: the factored solve is the exact solve
+  assertSame('16 classes, 16 terms', solveBoth(4, modelOf(independentInput(16, 41)), 3, { rank: 16 }));
+  assertSame('9 classes, 9 terms', solveBoth(4, modelOf(independentInput(9, 43)), 3, { rank: 9 }));
+  // classes of marginal 0 are left out: every term over the dealt classes is still exact
+  for (const [C, zero] of [[9, [0, 4]], [16, [3, 9, 15]]]) {
+    const marginal = Array.from({ length: C }, (_, c) => (zero.includes(c) ? 0 : 1 + (c % 3)));
+    assertSame(`${C} classes, ${zero.length} not dealt, ${C} terms`, solveBoth(4, modelOf(independentInput(C, 47, { marginal })), 3, { rank: C }));
+  }
+});

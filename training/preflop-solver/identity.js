@@ -19,13 +19,33 @@ export function canonicalJson(value) {
   throw new TypeError(`canonical JSON cannot hold a ${typeof value}`);
 }
 
-/** SHA-256 of the given parts (strings as UTF-8, typed arrays as their bytes), in hex. */
+// the values a streamed part converts at a time (the only buffer it makes: HASH_CHUNK_BYTES)
+const CHUNK = 8192;
+export const HASH_CHUNK_BYTES = CHUNK * 8;
+const STREAMED = Symbol('float64 values, hashed as little-endian bytes in chunks');
+
+/**
+ * A part of sha256Hex: the little-endian Float64 bytes of `values` (the bytes float64Le gives), converted a chunk at a
+ * time, so a large array is hashed without a second copy of it.
+ */
+export const float64LeStream = (values) => ({ [STREAMED]: values });
+
+/** SHA-256 of the given parts (strings as UTF-8, typed arrays as their bytes, float64LeStream parts), in hex. */
 export function sha256Hex(...parts) {
   const hash = createHash('sha256');
+  let chunk = null;
   for (const part of parts) {
     if (typeof part === 'string') hash.update(part, 'utf8');
     else if (ArrayBuffer.isView(part)) hash.update(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
-    else throw new TypeError('sha256Hex takes strings and typed arrays');
+    else if (part !== null && typeof part === 'object' && STREAMED in part) {
+      const values = part[STREAMED];
+      chunk ??= new DataView(new ArrayBuffer(HASH_CHUNK_BYTES));
+      for (let from = 0; from < values.length; from += CHUNK) {
+        const to = Math.min(values.length, from + CHUNK);
+        for (let i = from; i < to; i += 1) chunk.setFloat64((i - from) * 8, values[i], true);
+        hash.update(new Uint8Array(chunk.buffer, 0, (to - from) * 8));
+      }
+    } else throw new TypeError('sha256Hex takes strings, typed arrays and float64LeStream parts');
   }
   return hash.digest('hex');
 }

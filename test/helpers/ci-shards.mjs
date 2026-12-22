@@ -64,7 +64,7 @@ export const NAMED = {
     // the deep preflop solver (#498): real worker threads and whole solves, kept off the shards near 35 minutes on
     // Windows (study-c had the lowest Windows maximum when they were added)
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
-    'preflop-solver-p2.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
+    'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
     'preflop-solver-split.test.js', 'preflop-solver-tree.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;

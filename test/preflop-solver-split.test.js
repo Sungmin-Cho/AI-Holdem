@@ -78,6 +78,7 @@ test('B11: a best-response answer that is wrong, or whose gains fall below zero,
   ]) {
     const run = failWith('bestResponse', 25, change);
     assert.equal(run.core.state.gains, null, `${name}: no gains`);
+    assert.equal(run.core.state.t, 24, `${name}: iteration 25 is not counted`);
     assert.equal(run.core.state.done, false);
   }
 });
@@ -94,11 +95,18 @@ test('B11: a result page that is missing, short, negative, zero for a unit with 
     ['negative own reach', (reply) => { page(reply).ownReach[0] = -1e-9; return reply; }],
     ['mass above the class weight', (reply) => { page(reply).cfMass[0] += 1e-9 + 1; return reply; }],
     ['NaN value', (reply) => { page(reply).classValue[0] = Number.NaN; return reply; }],
+    // each sum finite and at least zero, their total Infinity: the normalized row would be all zero
+    ['strategy sums whose total overflows', (reply) => { page(reply).strategySum.fill(Number.MAX_VALUE); return reply; }],
   ];
+  const before = splitSolve(spec, tables, model, { threads: 2 });
+  before.step(25);
+  const gains25 = [...before.core.state.gains];
   for (const [name, change] of cases) {
     const run = failWith('result', 50, change);
     assert.equal(run.core.state.done, false, `${name}: the solve has not stopped`);
     assert.equal(run.core.state.pages, null, `${name}: no page is kept`);
+    assert.equal(run.core.state.t, 49, `${name}: iteration 50 is not counted`);
+    assert.deepEqual([...run.core.state.gains], gains25, `${name}: the gains are still those of iteration 25`);
   }
 });
 

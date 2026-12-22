@@ -1,0 +1,76 @@
+// One B10 configuration of #498 PR-A (DESIGN §4.10, §8) in this process: the product modules and the product thread
+// runner (tools/lab-solver-preflop.js), started as the solve child is (node --expose-gc), its workers with the
+// runner's own limits. Prints one JSON line; test/preflop-solver-real.test.js runs it once per configuration so that the
+// process's largest RSS is the configuration's.
+//   PF_ALLIN3_FILE=<three-way table> node --expose-gc preflop-real-case.mjs <seats> <stack BB> <ante chips> <gain target> <threads|perf> <active|all>
+import crypto from 'node:crypto';
+import { resolveSpec } from '../../training/preflop-solver/spec.js';
+import { encodeResult } from '../../training/preflop-solver/result.js';
+import { startPreflopSolve } from '../../tools/lab-solver-preflop.js';
+import { performanceCores, solverMemory } from '../../tools/solver-resources.js';
+import { realDescriptor, realModel } from './preflop-real.mjs';
+
+const [seatsArg, stackArg, anteArg, targetArg, threadsArg, activeArg] = process.argv.slice(2);
+const seats = Number(seatsArg);
+const ms = () => Number(process.hrtime.bigint() / 1000n) / 1000;
+
+const t0 = ms();
+const { spec, tables } = resolveSpec({
+  schema: 1, seats, stacks: new Array(seats).fill(Number(stackArg) * 100), ante: Number(anteArg), gainTarget: Number(targetArg),
+});
+const cores = await performanceCores();
+const threads = threadsArg === 'perf' ? cores : Number(threadsArg);
+const active = activeArg === 'all' ? Infinity : Number(activeArg);
+let tLoaded = null;
+const solver = await startPreflopSolve({
+  spec,
+  tables,
+  descriptor: realDescriptor(seats),
+  maxBytes: solverMemory(),
+  threads,
+  active,
+  loadModel: async () => {
+    const model = realModel(seats, { shared: threads > 0 });
+    globalThis.gc?.(); // the snapshot an independent model is made from is let go here, as the solve child would
+    tLoaded = ms();
+    return model;
+  },
+  roundTripMs: 600_000,
+});
+const tReady = ms();
+let state;
+do state = await solver.step(25); while (!state.done);
+const tStopped = ms();
+const progress = solver.progress();
+const result = await solver.result();
+const bytes = encodeResult(result);
+const tEnd = ms();
+await solver.close();
+console.log(JSON.stringify({
+  seats,
+  stackBB: Number(stackArg),
+  ante: Number(anteArg),
+  target: Number(targetArg),
+  node: process.version,
+  cores,
+  threads: solver.threads,
+  active: solver.active,
+  iterations: progress.iterations,
+  converged: progress.converged,
+  gains: progress.gains,
+  stop: progress.converged ? 'converged' : 'max iterations',
+  seconds: {
+    total: (tEnd - t0) / 1000,
+    tables: (tLoaded - t0) / 1000,
+    prepare: (tReady - t0) / 1000,
+    iterations: (tStopped - tReady) / 1000,
+    perIteration: (tStopped - tReady) / 1000 / progress.iterations,
+    encode: (tEnd - tStopped) / 1000,
+  },
+  maxRssMiB: process.resourceUsage().maxRSS / 1024,
+  estimateMiB: solver.estimate.total / 2 ** 20,
+  estimatePhasesMiB: Object.fromEntries(Object.entries(solver.estimate.phases).map(([k, v]) => [k, v / 2 ** 20])),
+  resultBytes: bytes.length,
+  resultSha: crypto.createHash('sha256').update(bytes).digest('hex'),
+  labels: result.abstraction,
+}));

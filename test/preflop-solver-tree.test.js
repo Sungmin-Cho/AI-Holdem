@@ -179,6 +179,32 @@ test('tree sizes equal the measurement prototype for 2 to 9 seats', () => {
   }
 });
 
+// tree-v1 hashes (the nodes, the end states with their live stacks and the forced folds): a change of any rule that
+// changes the tree changes one of these
+const TREE_HASHES = [
+  [2, 15, '8f0456afdbf3af5a51601421f38889ca2011e4c95c39bd1b0d9b6f1ebedb6f92'],
+  [2, 100, '361f33e24e810cb645b770c60f3fe3ad689bbea18eeccdf81902c6e9e39d8566'],
+  [6, 15, '7550b18cfff278b73b6f5989d9d8d9405a497d87f2244c356bb177e932449cc2'],
+  [6, 100, '71e1e4ef4502d9ec75c0656fb3ca7f1f12f64fbef7b59aa6deef7f2ad2e91f72'],
+  [9, 15, '47798ad90e2d2add0fc209e1138de96787bd061c7fd0663614d8077fdeb0aaf0'],
+  [9, 100, '292b30326dec0ee3c2ecf7f835614753ebeb4cd258f5bf57d13805e7a909a220'],
+];
+
+test('tree hashes are pinned for 2, 6 and 9 seats at 15 and 100 BB', () => {
+  for (const [seats, bb, hash] of TREE_HASHES) assert.equal(treeOf(seats, bb).hash, hash, `${seats} seats ${bb}BB`);
+});
+
+test('an all-in end with the same starting stacks: the big blind\'s ante makes the callers\' live stacks equal its own', () => {
+  const tree = treeOf(3, 15);
+  const end = tree.terminals.find((t) => t.history === '0r200 1c 2a 0c 1c');
+  assert.ok(end, 'the end state exists');
+  assert.equal(end.kind, 'allin');
+  assert.deepEqual(end.inSeats, [0, 1, 2]);
+  assert.deepEqual(end.live, [1400, 1400, 1400]);
+  // the button and the small blind keep 100 chips each that nobody bets: the showdown comes at once
+  assert.deepEqual(tree.stacks.map((stack, i) => stack - end.live[i] - (i === 2 ? tree.ante : 0)), [100, 100, 0]);
+});
+
 test('the tree hash covers the end states and changes with the ante, the caps and the stacks', () => {
   const base = treeOf(6, 15).hash;
   assert.match(base, /^[0-9a-f]{64}$/);

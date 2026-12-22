@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
+import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { specHash } from '../training/preflop-solver/identity.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
@@ -71,6 +72,33 @@ test('a joint model may weigh the seats asymmetrically (the B3 toy: the small bl
   assert.equal(model.pairW[L * 3 + M], 0.5);
 });
 
+test('three seats: a flop end after a fold reads the pair equity of a pair the pair source deals only the other way round', () => {
+  // the triple source deals only (1, 2, 0): seats 0 and 2 hold classes 1 and 0, a pair the pair source deals only as
+  // (0, 1); its equity is the complement, not the 0 of an empty cell
+  const onlyTriple = (a, b, c) => (a === 1 && b === 2 && c === 0 ? 1 : 0);
+  const oneWay = syntheticBundle(3, 17, { pairWeight: (a, b) => (a === 1 && b === 0 ? 0 : 1), tripleWeight: onlyTriple });
+  const bothWays = syntheticBundle(3, 17, { pairWeight: () => 1, tripleWeight: onlyTriple });
+  const model = jointModel(3, oneWay);
+  assert.equal(model.pairW[1 * 3 + 0], 0);
+  assert.ok(Math.abs(model.pairE[1 * 3 + 0] - (1 - model.pairE[0 * 3 + 1])) <= 1e-15);
+  assert.ok(model.pairE[1 * 3 + 0] > 0.5, 'class 1 is the stronger');
+  // the solve is the one whose pair source deals the pair both ways
+  const { spec, tables } = resolveSpec({
+    schema: 1, seats: 3, stacks: [1500, 1500, 1500], ante: 100, eqr: 'none', maxIterations: 30, gainTarget: 1e-12,
+  });
+  const solve = (bundle) => {
+    const solver = createPreflopSolver(spec, tables, jointModel(3, bundle), { exact: true });
+    solver.step(30);
+    return solver.result();
+  };
+  const a = solve(oneWay);
+  const b = solve(bothWays);
+  for (let s = 0; s < 3; s += 1) assert.ok(Math.abs(a.ev[s] - b.ev[s]) <= 1e-9, `EV of seat ${s}: ${a.ev[s]} and ${b.ev[s]}`);
+  // a pair a dealt triple needs that the pair source deals neither way is refused
+  const neither = syntheticBundle(3, 17, { pairWeight: (x, y) => (x + y === 1 ? 0 : 1), tripleWeight: onlyTriple });
+  assert.throws(() => jointModel(3, neither), { code: 'PREFLOP_SPEC_INVALID' });
+});
+
 test('a source that breaks a share invariant is refused', () => {
   const bundle = syntheticBundle(3, 9);
   const skewedPair = { ...bundle.pair, outcomes: (a, b) => (a === 0 && b === 1 ? [0.9, 0, 0.1] : bundle.pair.outcomes(a, b)) };
@@ -102,6 +130,58 @@ test('B16: the identity hashes the rows of every source of the bundle', () => {
   const tripleOnly = jointModel(3, { pair: base.pair, triple: syntheticBundle(4, 23).triple });
   assert.notEqual(tripleOnly.identity.sha, a.identity.sha);
   assert.notDeepEqual(tripleOnly.WQ01, a.WQ01);
+});
+
+const solveOf = (seats, model, iterations = 20) => {
+  const { spec, tables } = resolveSpec({
+    schema: 1, seats, stacks: new Array(seats).fill(1500), ante: 100, eqr: 'none', maxIterations: iterations, gainTarget: 1e-12,
+  });
+  const solver = createPreflopSolver(spec, tables, model, { exact: true });
+  solver.step(iterations);
+  return { hash: specHash(spec, tables, model.identity, { exact: true, rank: 16 }), result: solver.result() };
+};
+const evGap = (x, y) => Math.max(...x.result.ev.map((v, i) => Math.abs(v - y.result.ev[i])));
+
+test('B16: a change of the pairwise shares alone (second and third places swapped, the winner kept) is another model and another solve', () => {
+  const base = syntheticBundle(4, 21);
+  // every strict order of the three seats: the seats in second and third place change places
+  const swapped = WEAK_ORDERINGS.map((ranks) => {
+    const next = new Set(ranks).size === 3 ? ranks.map((r) => (r === 0 ? 0 : 3 - r)) : ranks;
+    return WEAK_ORDERINGS.findIndex((w) => w.every((r, i) => r === next[i]));
+  });
+  assert.ok(swapped.every((o) => o >= 0) && swapped.some((o, i) => o !== i));
+  const qOnly = {
+    ...base.triple,
+    outcomes: (a, b, c) => {
+      const row = base.triple.outcomes(a, b, c);
+      const out = new Array(13).fill(0);
+      row.forEach((p, o) => { out[swapped[o]] += p; });
+      return out;
+    },
+  };
+  const a = jointModel(3, base);
+  const q = jointModel(3, { pair: base.pair, triple: qOnly });
+  for (let s = 0; s < 3; s += 1) for (let i = 0; i < 64; i += 1) assert.ok(Math.abs(a.WS[s][i] - q.WS[s][i]) <= 1e-15, 'the three-way shares are the same');
+  assert.ok(['WQ01', 'WQ02', 'WQ12'].some((f) => a[f].some((x, i) => Math.abs(x - q[f][i]) > 1e-6)), 'the pairwise shares are not');
+  assert.notEqual(q.identity.sha, a.identity.sha);
+  const sa = solveOf(3, a);
+  const sq = solveOf(3, q);
+  assert.notEqual(sq.hash, sa.hash);
+  assert.ok(evGap(sa, sq) > 1e-6, `the side pot of the big blind's ante pays by Q: EV moves by ${evGap(sa, sq)}`);
+});
+
+test('B16: a change of the pair rows alone is another spec hash and another value of the flop ends after a fold', () => {
+  const base = syntheticBundle(4, 21);
+  const a = jointModel(3, base);
+  const pairOnly = jointModel(3, { pair: syntheticBundle(4, 22).pair, triple: base.triple });
+  const sa = solveOf(3, a);
+  const sp = solveOf(3, pairOnly);
+  assert.notEqual(sp.hash, sa.hash);
+  assert.ok(evGap(sa, sp) > 1e-6, `EV moves by ${evGap(sa, sp)}`);
+  // the same bundle again is the same spec hash and the same bytes of value
+  const again = solveOf(3, jointModel(3, syntheticBundle(4, 21)));
+  assert.equal(again.hash, sa.hash);
+  assert.deepEqual(again.result.ev, sa.result.ev);
 });
 
 test('B16: the same shares from different outcome distributions are different models', () => {

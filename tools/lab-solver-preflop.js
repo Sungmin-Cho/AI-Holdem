@@ -100,8 +100,12 @@ export function ownerRanges(classes, count) {
   return ranges;
 }
 
-/** A worker's factors of the owners [from, to): the decomposition asked for, finite numbers of the full lengths. */
-function checkedFactors(factors, [from, to], { classes: C, rank: r, families }) {
+/**
+ * A worker's factors of the owners [from, to): the decomposition asked for, finite numbers of the full lengths, each
+ * array on an ordinary buffer of its own (`seen` holds the buffers of the ranges checked before): shared memory could
+ * still change after the check.
+ */
+function checkedFactors(factors, [from, to], { classes: C, rank: r, families }, seen) {
   const bad = (what) => coded('PREFLOP_WORKER_FAILED', `a worker's factors: ${what}`);
   if (factors === null || typeof factors !== 'object') throw bad('none');
   if (factors.version !== LOWRANK_VERSION || factors.r !== r || factors.classes !== C) throw bad('another decomposition');
@@ -117,6 +121,8 @@ function checkedFactors(factors, [from, to], { classes: C, rank: r, families }) 
     }
     const length = name === 'lam' || name === 'sig' ? C * r : C * C * r;
     if (!(x instanceof Float64Array) || x.length !== length) throw bad(`${name} is not ${length} numbers`);
+    if (!(x.buffer instanceof ArrayBuffer) || seen.has(x.buffer)) throw bad(`${name} in shared or repeated memory`);
+    seen.add(x.buffer);
     for (let i = 0; i < length; i += 1) if (!Number.isFinite(x[i])) throw bad(`${name} is not finite`);
   }
   return factors;
@@ -270,7 +276,10 @@ function localSolver({ prep, estimate, signal }) {
     },
     /** The typed-array bytes this thread holds (the root part, every unit and the shared arrays). */
     coordinatorBytes: () => core.root.bytes() + [...holder.parts.values()].reduce((s, p) => s + p.bytes(), 0) + prep.shared.bytes(),
-    setActive(count) { if (!activeOk(count)) throw coded('PREFLOP_SPEC_INVALID', 'active'); },
+    setActive(count) {
+      if (!activeOk(count)) throw coded('PREFLOP_SPEC_INVALID', 'active');
+      if (failure) throw refusal();
+    },
     close() {
       end(coded('PREFLOP_CLOSED', 'closed'));
       signal?.removeEventListener('abort', onAbort);
@@ -366,6 +375,9 @@ async function workerSolver({
         const { code } = message;
         return void fail(coded(typeof code === 'string' && /^PREFLOP_[A-Z_]+$/.test(code) ? code : 'PREFLOP_WORKER_FAILED', `a worker failed: ${String(message.message)}`));
       }
+      // a timer can only run once the event loop is free: an answer that arrives after the deadline but before its
+      // timer has run is late all the same
+      if (performance.now() > pending.deadline) return void fail(coded('PREFLOP_WORKER_FAILED', `a worker did not answer ${pending.type} in time`));
       if (type !== pending.expect) return wrong(`${type} for ${pending.type}`);
       record.pending = null;
       clearTimeout(pending.timer);
@@ -382,7 +394,7 @@ async function workerSolver({
       const timer = roundTripMs === Infinity ? null
         : setTimeout(() => { void fail(coded('PREFLOP_WORKER_FAILED', `a worker did not answer ${type} in time`)); }, roundTripMs);
       record.pending = {
-        seq, type, expect, resolve, reject, timer,
+        seq, type, expect, resolve, reject, timer, deadline: performance.now() + roundTripMs,
       };
       try {
         record.worker.postMessage({
@@ -448,6 +460,8 @@ async function workerSolver({
         const { reply } = answer;
         if (!ownBuffers(reply)) throw coded('PREFLOP_WORKER_FAILED', 'an answer in shared or repeated memory');
         if (reply.seq !== ask.seq || reply.kind !== ask.kind || reply.iteration !== ask.iteration) throw coded('PREFLOP_WORKER_FAILED', 'an answer to another request');
+        // only units this worker holds: the core's check (every unit once) cannot tell two workers' units apart
+        if (reply.units.some((x) => holderOf[x?.unit] !== h)) throw coded('PREFLOP_WORKER_FAILED', 'an answer for a unit this worker does not hold');
         answers[h] = reply.units;
       });
       return {
@@ -463,11 +477,16 @@ async function workerSolver({
       spec, tables, model, exact, rank, families,
     } = decomposition;
     const ranges = ownerRanges(model.classes, records.length);
-    const answers = await Promise.all(records.map((record, h) => request(record, 'decompose', 'factors', {
-      model, rank, families, owners: ranges[h],
-    })));
+    // at most `active` workers decompose at once, as they compute in the iterations
+    const answers = new Array(records.length);
+    await inTurns(records.length, async (h) => {
+      answers[h] = await request(records[h], 'decompose', 'factors', {
+        model, rank, families, owners: ranges[h],
+      });
+    });
     if (ended()) throw refusal();
-    const parts = answers.map(({ answer }, h) => checkedFactors(answer.factors, ranges[h], { classes: model.classes, rank, families }));
+    const seen = new Set();
+    const parts = answers.map(({ answer }, h) => checkedFactors(answer.factors, ranges[h], { classes: model.classes, rank, families }, seen));
     const factors = joinFactors(parts, { shared: true });
     return prepareSolve(spec, tables, model, {
       exact, rank, factors, shared: true,
@@ -481,9 +500,12 @@ async function workerSolver({
     if (prep === null) prep = await decomposeByWorkers();
     if (ended()) throw refusal();
     const { model, factors, Ssym } = prep;
-    const answers = await Promise.all(records.map((record, h) => request(record, 'init', 'ready', {
-      spec: prep.spec, tables: prep.tables, model, factors, Ssym, exact: prep.exact, units: lists[h], treeHash: tree.hash,
-    })));
+    const answers = new Array(records.length);
+    await inTurns(records.length, async (h) => {
+      answers[h] = await request(records[h], 'init', 'ready', {
+        spec: prep.spec, tables: prep.tables, model, factors, Ssym, exact: prep.exact, units: lists[h], treeHash: tree.hash,
+      });
+    });
     answers.forEach(({ answer }, h) => {
       const units = answer.units;
       if (!Array.isArray(units) || units.length !== lists[h].length || units.some((u, i) => u !== lists[h][i])) {
@@ -573,6 +595,7 @@ async function workerSolver({
     coordinatorBytes: () => core.root.bytes() + prep.shared.bytes(),
     setActive(count) {
       if (!activeOk(count)) throw coded('PREFLOP_SPEC_INVALID', 'active');
+      if (ended()) throw refusal();
       active = count;
     },
     close() {

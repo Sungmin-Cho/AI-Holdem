@@ -259,7 +259,8 @@ export function createCore(shared, plan, {
           if (!(s >= 0) || !Number.isFinite(s)) throw badReply(`unit ${u}: a strategy sum out of range`);
           total += s;
         }
-        if (!(total > 0)) throw badReply(`unit ${u}: node ${k} class ${c} has no strategy sum after an iteration`);
+        // finite too: sums of finite numbers can overflow to Infinity, and a row divided by it would be all zero
+        if (!(total > 0) || !Number.isFinite(total)) throw badReply(`unit ${u}: node ${k} class ${c} has no finite strategy sum after an iteration`);
         const reach = x.ownReach[j * C + c];
         if (!(reach >= 0 && reach <= 1 + REACH_SLACK)) throw badReply(`unit ${u}: an own reach out of range`);
         const mass = x.cfMass[j * C + c];
@@ -280,8 +281,11 @@ export function createCore(shared, plan, {
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answers[u].slots, null);
     if (beforeUpdate !== null) beforeUpdate(root);
     root.update(it);
-    state.t = it;
-    if (it % CHECK_EVERY !== 0 && it !== maxIterations) return;
+    // the counter, gains and pages are published only once every answer this iteration asks for has been checked
+    if (it % CHECK_EVERY !== 0 && it !== maxIterations) {
+      state.t = it;
+      return;
+    }
     root.refreshAverage();
     root.forward(root.average, null);
     const askB = request('bestResponse', it);
@@ -292,13 +296,20 @@ export function createCore(shared, plan, {
     root.measure(bb);
     const { gains, ev } = rootValues(root, shared, bb);
     if (!gains.every((g) => Number.isFinite(g) && g >= GAIN_FLOOR) || !ev.every(Number.isFinite)) throw badReply('a gain below 0 or not finite');
-    state.gains = gains;
-    state.ev = ev;
     const ok = gains.every((g) => g <= gainTarget);
-    if (!ok && it !== maxIterations) return;
+    if (!ok && it !== maxIterations) {
+      state.t = it;
+      state.gains = gains;
+      state.ev = ev;
+      return;
+    }
     const askR = request('result', it);
     const replyR = yield askR;
-    state.pages = unitsOf(replyR, askR, checkPage);
+    const pages = unitsOf(replyR, askR, checkPage);
+    state.t = it;
+    state.gains = gains;
+    state.ev = ev;
+    state.pages = pages;
     state.rootStrategySum = Float64Array.from(root.S);
     state.done = true;
     state.converged = ok;

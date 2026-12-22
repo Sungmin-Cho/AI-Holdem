@@ -22,14 +22,25 @@ function netsAtRanks({ layers, debits }, ranks) {
   return nets;
 }
 
+/** Every weak order of n seats (ties allowed, strict orders of all n included), each once, as dense ranks. */
 function* rankVectors(n) {
+  const seen = new Set();
   const ranks = new Array(n).fill(0);
-  for (let code = 0; code < 3 ** n; code += 1) {
+  for (let code = 0; code < n ** n; code += 1) {
     let rest = code;
-    for (let s = 0; s < n; s += 1) { ranks[s] = rest % 3; rest = Math.floor(rest / 3); }
-    yield [...ranks];
+    for (let s = 0; s < n; s += 1) { ranks[s] = rest % n; rest = Math.floor(rest / n); }
+    const levels = [...new Set(ranks)].sort((a, b) => a - b);
+    const dense = ranks.map((r) => levels.indexOf(r));
+    const key = dense.join(',');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    yield dense;
   }
 }
+
+test('the showdown orders enumerated are every weak order (3, 13, 75 and 541 for 2 to 5 seats)', () => {
+  assert.deepEqual([2, 3, 4, 5].map((n) => [...rankVectors(n)].length), [3, 13, 75, 541]);
+});
 
 const near = (actual, expected, label) => {
   assert.equal(actual.length, expected.length, label);
@@ -46,6 +57,9 @@ const P2_SPECS = [
   { players: 4, sb: 50, bb: 100, ante: 100, stacks: [1500, 1000, 2500, 1800] },
   { players: 5, sb: 50, bb: 100, ante: 100, stacks: [1000, 1500, 2000, 800, 3000] },
   { players: 5, sb: 50, bb: 100, ante: 30, stacks: [2000, 2000, 2000, 2000, 2000] },
+  // odd antes: the first layer gets an odd number of dead chips
+  { players: 3, sb: 50, bb: 100, ante: 99, stacks: [1500, 1500, 1500] },
+  { players: 4, sb: 50, bb: 100, ante: 51, stacks: [1500, 2500, 1501, 1800] },
   { players: 4, sb: 50, bb: 100, ante: 100, stacks: [2000, 1500, 2500, 1800], open: { seat: 0, chips: 250, openPct: 20 } },
 ];
 

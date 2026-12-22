@@ -22,7 +22,7 @@ import { buildGame } from '../training/pushfold/pf-game.js';
 import { PAIR_RANKS, expectedNet } from './helpers/pushfold-fixtures.mjs';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
 import {
-  describeDivergence, firstDivergence, nodeMap, solveBoth,
+  compareWithP2, describeDivergence, firstDivergence, nodeMap, solveBoth,
 } from './helpers/preflop-p2.mjs';
 
 const TOL = 1e-9;
@@ -73,6 +73,27 @@ test('B1 tight: two seats on a synthetic source agree with P2 to 1e-9', () => {
   }
 });
 
+test('B1 comparison: a wrong fold probability, a NaN in either action and a NaN gain are differences', () => {
+  const { pair } = syntheticBundle(6, 21);
+  const shape = { seats: 2, stack: 1500, maxIterations: 50 };
+  const { spec, tables } = specOf(shape);
+  const run = solveBoth({
+    spec, tables, model: jointModel(2, { pair }), p2Spec: p2SpecOf(shape), makeP2: (s) => createSolver(s, pair),
+  });
+  assert.ok(run.diff.strategy <= TOL && run.diff.gains <= TOL);
+  const C = run.result.strategy.length / run.solver.tree.edges;
+  const [first] = nodeMap(run.solver.tree);
+  const changed = (edit) => {
+    const result = { ...run.result, strategy: Float64Array.from(run.result.strategy), gains: [...run.result.gains] };
+    edit(result);
+    return compareWithP2(run.solver.tree, result, run.p2Result);
+  };
+  assert.ok(changed((r) => { r.strategy[first.foldEdge * C] += 1e-6; }).strategy > TOL, 'the fold probability');
+  assert.equal(changed((r) => { r.strategy[first.inEdge * C] = Number.NaN; }).strategy, Infinity, 'a NaN in action');
+  assert.equal(changed((r) => { r.strategy[first.foldEdge * C] = Number.NaN; }).strategy, Infinity, 'a NaN fold');
+  assert.equal(changed((r) => { r.gains[1] = Number.NaN; }).gains, Infinity, 'a NaN gain');
+});
+
 test('B1 tight: three seats on a synthetic bundle (Q differs from e, an all-in after a fold) agree with P2 to 1e-9', () => {
   const bundle = syntheticBundle(5, 33);
   const model = jointModel(3, bundle);
@@ -100,7 +121,7 @@ test('B1 tight: four, six and nine seats of the independent model agree with P2 
   // the snapshot keeps P2's Float32 rows over their largest entry: a scale that is not 1
   assert.ok(Array.from(snapshot.triple.scale).some((x) => x !== 0 && Math.abs(x - 1) > 1e-6));
   const model = independentModel(snapshot);
-  for (const [seats, cap, stack, ante] of [[4, 3, 1500, 0], [4, 2, 2000, 100], [6, 3, 2000, 100], [6, 2, 2500, 0], [9, 3, 1500, 100]]) {
+  for (const [seats, cap, stack, ante] of [[4, 3, 1500, 0], [4, 2, 2000, 100], [6, 3, 2000, 100], [6, 2, 2500, 0], [9, 3, 1500, 100], [9, 2, 2000, 0]]) {
     const shape = {
       seats, stack, ante, cap, maxIterations: 100,
     };

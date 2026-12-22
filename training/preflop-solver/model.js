@@ -20,7 +20,7 @@
 // outcomes() }): a pair source, and a triple source for three seats. Its identity hashes every cell's weight and
 // outcome row of every source in the bundle, so two bundles that differ only in a row have different identities.
 import { WEAK_ORDERINGS } from '../pushfold/allin-format.js';
-import { canonicalJson, float64Le, sha256Hex } from './identity.js';
+import { canonicalJson, float64LeStream, sha256Hex } from './identity.js';
 import { MODEL_VERSION } from './versions.js';
 import { invalid } from './errors.js';
 
@@ -194,6 +194,31 @@ function tripleArrays(source, hashing, alloc) {
   };
 }
 
+/**
+ * A three-seat flop end after a fold reads the pair equity of the two seats left, in seat order, for every dealt
+ * triple. A pair the pair source deals only the other way round takes the complement of that equity (an undealt cell
+ * of the pair source is never read for outcomes and its equity is 0); a pair it deals neither way is refused.
+ */
+function completePairs(C, W, E, W3) {
+  const need = (a, b) => {
+    const ab = a * C + b;
+    if (W[ab] > 0) return;
+    const ba = b * C + a;
+    if (!(W[ba] > 0)) throw invalid(`classes ${a} and ${b} are dealt together by the triple source but not by the pair source`);
+    E[ab] = 1 - E[ba];
+  };
+  for (let a = 0; a < C; a += 1) {
+    for (let b = 0; b < C; b += 1) {
+      for (let c = 0; c < C; c += 1) {
+        if (!(W3[(a * C + b) * C + c] > 0)) continue;
+        need(a, b);
+        need(a, c);
+        need(b, c);
+      }
+    }
+  }
+}
+
 /** Float64 arrays on ordinary memory, or (`shared`) on a SharedArrayBuffer that worker threads read without a copy. */
 export const float64Alloc = (shared) => (shared
   ? (length) => new Float64Array(new SharedArrayBuffer(length * 8))
@@ -217,11 +242,12 @@ export function jointModel(seats, { pair, triple = null }, tables = null, { shar
   const three = seats === 3 ? tripleArrays(triple, hashing, float64Alloc(shared)) : null;
   const C = pair.classes;
   checkShares(C, two.E, three === null ? null : three.shareAt, (cell) => two.W[cell] > 0, (cell) => three.W[cell] > 0);
+  if (three !== null) completePairs(C, two.W, two.E, three.W);
   const identity = tables === null
     ? Object.freeze({
       kind: 'content', players: seats, classes: C, builder: MODEL_VERSION,
       sha: sha256Hex(canonicalJson({ seats, classes: C, pair: pair.rankVectors, triple: three === null ? null : triple.rankVectors }),
-        float64Le(two.raw), three === null ? '' : float64Le(three.raw)),
+        float64LeStream(two.raw), three === null ? '' : float64LeStream(three.raw)),
     })
     : Object.freeze({
       kind: 'tables', players: seats, classes: C, builder: MODEL_VERSION, pair: tables.pair, triple: seats === 3 ? tables.triple : null,
@@ -280,7 +306,7 @@ export function independentModel(snapshot, tables = null, { shared = false } = {
   const identity = tables === null
     ? Object.freeze({
       kind: 'content', players: 'independent', classes: C, builder: MODEL_VERSION,
-      sha: sha256Hex(float64Le(weight), float64Le(pair), triple === null ? '' : new Uint8Array(triple.probs.buffer, triple.probs.byteOffset, triple.probs.byteLength), triple === null ? '' : float64Le(triple.scale)),
+      sha: sha256Hex(float64LeStream(weight), float64LeStream(pair), triple === null ? '' : new Uint8Array(triple.probs.buffer, triple.probs.byteOffset, triple.probs.byteLength), triple === null ? '' : float64LeStream(triple.scale)),
     })
     : Object.freeze({
       kind: 'tables', players: 'independent', classes: C, builder: MODEL_VERSION, pair: tables.pair, triple: tables.triple ?? null,

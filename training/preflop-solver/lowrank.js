@@ -15,7 +15,7 @@ import { internal, invalid } from './errors.js';
 export const ITERATIONS = 24;
 export const EXTRA = 8; // block size r + EXTRA (at most the number of classes that are dealt)
 const JACOBI_SWEEPS = 60;
-const ZERO_RATIO = 1e-24; // a vector whose squared norm falls below this fraction in Gram-Schmidt is set to 0
+const ZERO_RATIO = 1e-24; // a vector whose squared norm falls below this fraction in Gram-Schmidt is replaced
 
 /** The fixed start vector k over n coordinates. */
 function startVector(k, n) {
@@ -24,25 +24,47 @@ function startVector(k, n) {
   return v;
 }
 
-/** Classical Gram-Schmidt, twice, over the columns X[k] (each of length n). A vanishing column becomes 0. */
+/** x minus its projections on X[0..k-1], twice; returns the squared norm that is left. */
+function residual(X, k, x, n) {
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (let j = 0; j < k; j += 1) {
+      const y = X[j];
+      let d = 0;
+      for (let i = 0; i < n; i += 1) d += x[i] * y[i];
+      if (d !== 0) for (let i = 0; i < n; i += 1) x[i] -= d * y[i];
+    }
+  }
+  let s = 0;
+  for (let i = 0; i < n; i += 1) s += x[i] * x[i];
+  return s;
+}
+
+/**
+ * Classical Gram-Schmidt, twice, over the columns X[k] (each of length n, at most n columns). A vanishing column (a
+ * start vector that depends on the earlier ones, or a direction the matrix sends to 0) is replaced by the canonical
+ * vector e_j farthest from the earlier columns (the largest 1 - sum_i X[i][j]^2, ties the lowest j), so the block
+ * keeps its full width: a direction lost once is otherwise never found again.
+ */
 function orthonormalize(X, n) {
   for (let k = 0; k < X.length; k += 1) {
     const x = X[k];
     let before = 0;
     for (let i = 0; i < n; i += 1) before += x[i] * x[i];
-    for (let pass = 0; pass < 2; pass += 1) {
-      for (let j = 0; j < k; j += 1) {
-        const y = X[j];
-        let d = 0;
-        for (let i = 0; i < n; i += 1) d += x[i] * y[i];
-        if (d !== 0) for (let i = 0; i < n; i += 1) x[i] -= d * y[i];
-      }
-    }
-    let s = 0;
-    for (let i = 0; i < n; i += 1) s += x[i] * x[i];
+    let s = residual(X, k, x, n);
     if (!(s > ZERO_RATIO * before) || s === 0) {
+      let best = 0;
+      let left = -Infinity;
+      for (let j = 0; j < n; j += 1) {
+        let t = 1;
+        for (let i = 0; i < k; i += 1) t -= X[i][j] * X[i][j];
+        if (t > left) {
+          left = t;
+          best = j;
+        }
+      }
       x.fill(0);
-      continue;
+      x[best] = 1;
+      s = residual(X, k, x, n);
     }
     const f = 1 / Math.sqrt(s);
     for (let i = 0; i < n; i += 1) x[i] *= f;
@@ -103,37 +125,39 @@ function orderByMagnitude(values) {
   });
 }
 
-/** The p vectors of X (each of length n) as one n x p matrix, row j holding every vector's entry j. */
-function columns(X, n) {
+/** The buffers of the blocked products for p vectors of length n, made once per decomposition of one matrix. */
+function workspace(n, p) {
+  return { M: new Float64Array(n * p), out: new Float64Array(n * p), acc: new Float64Array(p) };
+}
+
+/** The p vectors X as the columns of the n x p matrix ws.M (row-major). */
+function columnsInto(X, n, M) {
   const p = X.length;
-  const M = new Float64Array(n * p);
   for (let k = 0; k < p; k += 1) {
     const x = X[k];
     for (let j = 0; j < n; j += 1) M[j * p + k] = x[j];
   }
-  return M;
 }
 
-/** The rows of the n x p matrix M as p vectors of length n. */
-function vectorsOf(M, n, p) {
-  const Y = Array.from({ length: p }, () => new Float64Array(n));
+/** The rows of the n x p matrix M into the p vectors Y (each of length n). */
+function vectorsInto(M, n, Y) {
+  const p = Y.length;
   for (let j = 0; j < n; j += 1) {
     const o = j * p;
     for (let k = 0; k < p; k += 1) Y[k][j] = M[o + k];
   }
-  return Y;
 }
 
 /**
- * A times every vector of X (A n x n, row-major), all vectors in one sweep of A. Each entry is summed over j in
- * ascending order with one running sum, as the dot product of one vector would be: the bytes do not depend on the
- * blocking.
+ * A times every vector of X into the vectors Y (A n x n, row-major), all vectors in one sweep of A. Y may be X: X is
+ * copied into the workspace before Y is written. Each entry is summed over j in ascending order with one running sum,
+ * as the dot product of one vector would be: the bytes do not depend on the blocking.
  */
-function mulEach(A, X, n) {
+function mulEach(A, X, n, ws, Y) {
   const p = X.length;
-  const Xm = columns(X, n);
-  const out = new Float64Array(n * p);
-  const acc = new Float64Array(p);
+  const Xm = ws.M;
+  const { out, acc } = ws;
+  columnsInto(X, n, Xm);
   for (let i = 0; i < n; i += 1) {
     acc.fill(0);
     const io = i * n;
@@ -144,17 +168,20 @@ function mulEach(A, X, n) {
     }
     out.set(acc, i * p);
   }
-  return vectorsOf(out, n, p);
+  vectorsInto(out, n, Y);
 }
 
 /**
- * A transposed times every vector of X, all vectors in one sweep of A, each entry summed over i in ascending order
- * (a zero entry of a vector adds a zero, which leaves the sum as skipping it would).
+ * A transposed times every vector of X into the vectors Y (which may be X, as for mulEach), all vectors in one sweep
+ * of A, each entry summed over i in ascending order from 0 (a zero entry of a vector adds a zero, which leaves the sum
+ * as skipping it would).
  */
-function mulEachT(A, X, n) {
+function mulEachT(A, X, n, ws, Y) {
   const p = X.length;
-  const Xm = columns(X, n);
-  const out = new Float64Array(n * p);
+  const Xm = ws.M;
+  const { out } = ws;
+  columnsInto(X, n, Xm);
+  out.fill(0);
   for (let i = 0; i < n; i += 1) {
     const io = i * n;
     const xo = i * p;
@@ -164,8 +191,10 @@ function mulEachT(A, X, n) {
       for (let k = 0; k < p; k += 1) out[jo + k] += a * Xm[xo + k];
     }
   }
-  return vectorsOf(out, n, p);
+  vectorsInto(out, n, Y);
 }
+
+const block = (p, n) => Array.from({ length: p }, () => new Float64Array(n));
 
 /**
  * Top-r eigenpairs (by |lambda|) of the symmetric n x n matrix A: { lambdas[r], vectors: r Float64Array(n) }.
@@ -173,13 +202,15 @@ function mulEachT(A, X, n) {
  */
 export function topEigen(A, n, r) {
   const p = Math.min(n, r + EXTRA);
-  let X = Array.from({ length: p }, (_, k) => startVector(k, n));
+  const ws = workspace(n, p);
+  const X = Array.from({ length: p }, (_, k) => startVector(k, n));
   orthonormalize(X, n);
   for (let it = 0; it < ITERATIONS; it += 1) {
-    X = mulEach(A, X, n);
+    mulEach(A, X, n, ws, X);
     orthonormalize(X, n);
   }
-  const AX = mulEach(A, X, n);
+  const AX = block(p, n);
+  mulEach(A, X, n, ws, AX);
   const H = new Float64Array(p * p);
   for (let i = 0; i < p; i += 1) {
     for (let j = i; j < p; j += 1) {
@@ -212,8 +243,10 @@ export function topEigen(A, n, r) {
 /** Top-r singular triples of the n x n matrix A (not symmetric): { sigmas[r], left: r vectors, right: r vectors }. */
 export function topSingular(A, n, r) {
   const p = Math.min(n, r + EXTRA);
+  const ws = workspace(n, p);
+  const y = new Float64Array(n);
   const mulAt = (x) => {
-    const y = new Float64Array(n);
+    y.fill(0);
     for (let i = 0; i < n; i += 1) {
       const xi = x[i];
       if (xi === 0) continue;
@@ -222,13 +255,16 @@ export function topSingular(A, n, r) {
     }
     return y;
   };
-  let X = Array.from({ length: p }, (_, k) => startVector(k, n));
+  const X = Array.from({ length: p }, (_, k) => startVector(k, n));
+  const Z = block(p, n);
   orthonormalize(X, n);
   for (let it = 0; it < ITERATIONS; it += 1) {
-    X = mulEach(A, mulEachT(A, X, n), n);
+    mulEachT(A, X, n, ws, Z);
+    mulEach(A, Z, n, ws, X);
     orthonormalize(X, n);
   }
-  const Y = mulEachT(A, X, n); // A^T x_k
+  mulEachT(A, X, n, ws, Z);
+  const Y = Z; // A^T x_k
   const H = new Float64Array(p * p);
   for (let i = 0; i < p; i += 1) {
     for (let j = i; j < p; j += 1) {

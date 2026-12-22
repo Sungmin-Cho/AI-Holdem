@@ -12,6 +12,9 @@ export function nodeMap(tree) {
   return tree.nodes.map((node) => ({ key: `${node.seat}:${p2History(node.history)}`, seat: node.seat, history: node.history, inEdge: node.edge0 + 1, foldEdge: node.edge0 }));
 }
 
+/** |a - b|, or Infinity when either is not finite (a NaN must not pass a `<=` check by comparing false). */
+const gap = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) : Infinity);
+
 /**
  * The largest differences between a preflop result and a P2 result: { strategy, gains, matched, missing }.
  * `missing` lists P2 nodes with no preflop node (and the other way round).
@@ -27,13 +30,16 @@ export function compareWithP2(tree, result, p2) {
     const x = byKey.get(node.key);
     if (x === undefined) { missing.push(node.key); continue; }
     for (let c = 0; c < C; c += 1) {
-      const d = Math.abs(result.strategy[x.inEdge * C + c] - node.act[c]);
-      if (d > strategy) { strategy = d; worst = { key: node.key, cls: c }; }
+      // both actions: the fold is 1 - P2's in probability
+      for (const [edge, want, action] of [[x.inEdge, node.act[c], 'in'], [x.foldEdge, 1 - node.act[c], 'fold']]) {
+        const d = gap(result.strategy[edge * C + c], want);
+        if (d > strategy) { strategy = d; worst = { key: node.key, cls: c, action }; }
+      }
     }
   }
   const p2Keys = new Set(p2.nodes.map((n) => n.key));
   for (const x of map) if (!p2Keys.has(x.key)) missing.push(`preflop ${x.key}`);
-  const gains = Math.max(...result.gains.map((g, s) => Math.abs(g - p2.gains[s])));
+  const gains = result.gains.length === p2.gains.length ? Math.max(...result.gains.map((g, s) => gap(g, p2.gains[s]))) : Infinity;
   return {
     strategy, worst, gains, matched: p2.nodes.length - missing.length, missing,
   };

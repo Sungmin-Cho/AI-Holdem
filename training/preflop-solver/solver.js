@@ -72,9 +72,10 @@ export function prepareSolve(spec, tables, model, {
     F = factors === null ? decompose(model, { rank, families, shared }) : factors;
     if (F.r !== rank || F.classes !== model.classes || (families.S && F.U === null) || (families.Q && F.P === null)) throw internal('the factors are not this decomposition');
   }
-  // a threaded solve: the symmetrized S of the exact mode once, on shared memory, for every worker
+  // a threaded solve: the symmetrized S of the exact mode once, on shared memory, for every worker (none when no end
+  // has three seats: nothing would read it)
   const C = model.classes;
-  const Ssym = shared && model.kind === 'independent' && model.S !== null && (exact === true || F === null)
+  const Ssym = shared && model.kind === 'independent' && model.S !== null && families.S && (exact === true || F === null)
     ? symmetrizeS(model, new Float64Array(new SharedArrayBuffer(C * C * C * 8))) : null;
   const sharedArrays = prepareShared({
     tree, tables, model, exact: exact === true, factors: F, Ssym,
@@ -133,7 +134,9 @@ export function buildResult(prep, core, partUsages) {
 /**
  * The solver in this thread. `trace` (tests only, DESIGN §4.10 B1): called after each iteration with
  * { iteration, sigma, values } — copies of the strategy before the update and of every edge's action values
- * (edges x C, the tree's order). It changes no value and goes into no result or hash.
+ * (edges x C, the tree's order). It changes no value and goes into no result or hash. The values are read before a
+ * part's backward pass has carried up the values of a seat's own later decisions, so they are the action values only
+ * on trees where no seat decides twice on a path: the pushfold shape that B1 compares with P2.
  */
 export function createPreflopSolver(spec, tables, model, { exact = false, rank = null, trace = null } = {}) {
   const prep = prepareSolve(spec, tables, model, { exact, rank });

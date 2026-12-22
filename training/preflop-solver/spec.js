@@ -194,6 +194,9 @@ export function checkTables(spec, tables) {
   if (!isPlainObject(tables)) throw invalid('the resolved tables are missing');
   if (canonicalJson(tables.caps) !== canonicalJson(spec.tree.caps.values)) throw invalid('the resolved caps do not match the spec');
   if (tables.sizesHash !== sizesTableHash(SIZE_TABLES.v1)) throw invalid('the resolved sizes table does not match the spec');
+  // the tree reads the band and the all-in share, not the table: they must be the ones this spec's stacks select
+  if (canonicalJson(tables.sizes) !== canonicalJson(sizesFor(SIZE_TABLES.v1, Math.max(...spec.stacks)))
+    || tables.allInShare !== SIZE_TABLES.v1.allInShare) throw invalid('the resolved sizes band does not match the spec');
   if (spec.eqr.id === 'none') {
     if (tables.eqr !== null) throw invalid('the spec has no EQR table');
   } else if (tables.eqr === null || tables.eqr.id !== spec.eqr.id || tables.eqr.hash !== spec.eqr.hash || tables.eqrHash !== spec.eqr.hash) {

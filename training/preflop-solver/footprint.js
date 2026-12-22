@@ -14,6 +14,7 @@ import { familiesOf } from './solver.js';
 import { planSplit } from './split.js';
 import { invalid } from './errors.js';
 import { LOWRANK_TERMS } from './versions.js';
+import { HASH_CHUNK_BYTES } from './identity.js';
 
 export const BASE_BYTES = Object.freeze({ process: 64 * 1024 ** 2, worker: 24 * 1024 ** 2 });
 // JS objects, per element (measured with Node 26 on trees of 2 to 9 seats, rounded up): every thread's copy of the
@@ -46,6 +47,9 @@ export function sharedBytes(fp, C) {
   if (fp.ownSsym) b += 8 * C * C * C;
   return b;
 }
+
+/** The bytes of a part's answer buffers at C classes (out or outB: vector slots C + 1, scalar slots 1). */
+export const answerBytes = (fp, C) => 8 * (fp.vec * (C + 1) + fp.scalars);
 
 /** The JS objects of one thread's tree and end states, and of the parts it prepares (nodes, terminals, forced). */
 export function objectBytes(tree, {
@@ -127,21 +131,24 @@ export function modelBytes({
   const C2 = C * C;
   const C3 = C2 * C;
   const files = (tableBytes.pair ?? 0) + (tableBytes.triple ?? 0);
+  // a content identity hashes the raw rows a chunk at a time (identity.js float64LeStream)
+  const hashing = source === 'content' ? HASH_CHUNK_BYTES : 0;
   if (kind === 'joint2') {
     const kept = 2 * 8 * C2;
-    return { kept, shared: 0, peak: files + kept + (source === 'content' ? 4 * 8 * C2 : 0) };
+    return { kept, shared: 0, peak: files + kept + (source === 'content' ? 4 * 8 * C2 + hashing : 0) };
   }
   if (kind === 'joint3') {
     const tensors = 7 * 8 * C3;
     const kept = 2 * 8 * C2 + tensors;
-    const building = TRIPLE_ORDERINGS * 8 * C3 + (source === 'content' ? (1 + TRIPLE_ORDERINGS) * 8 * C3 + 4 * 8 * C2 : 0);
+    const building = TRIPLE_ORDERINGS * 8 * C3 + (source === 'content' ? (1 + TRIPLE_ORDERINGS) * 8 * C3 + 4 * 8 * C2 + hashing : 0);
     return { kept, shared: tensors, peak: files + kept + building };
   }
-  // independent: P2's model, its snapshot (P2's is let go once it is made), then this model from the snapshot
-  const p2 = (triple ? TRIPLE_ORDERINGS * 4 * C3 + 8 * C3 : 0) + PAIR_ORDERINGS * 8 * C2 + 8 * C;
+  // independent: P2's model, its snapshot (P2's is let go once it is made), then this model from the snapshot; P2
+  // keeps two class vectors (the marginal and the weights as given)
+  const p2 = (triple ? TRIPLE_ORDERINGS * 4 * C3 + 8 * C3 : 0) + PAIR_ORDERINGS * 8 * C2 + 2 * 8 * C;
   const families = triple ? 2 * 8 * C3 : 0;
   const kept = families + 8 * C2 + 8 * C;
-  return { kept, shared: families, peak: files + Math.max(2 * p2, p2 + kept) };
+  return { kept, shared: families, peak: files + Math.max(2 * p2, p2 + kept + hashing) };
 }
 
 /**
@@ -159,12 +166,16 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   const { tree, holders } = holderFootprints(spec, tables, kind, { threads, lowrank });
   const model = modelBytes(descriptor);
   const factorBytes = lowrank ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r : 0;
-  const ssymBytes = kind === 'independent' && three && !lowrank ? 8 * C * C * C : 0;
+  const ssymBytes = kind === 'independent' && families.S && !lowrank ? 8 * C * C * C : 0;
   const n = active(C);
-  // one owner's decomposition at a time: its n x n matrix, the vectors and, in the blocked products of a power
-  // step (A (A^T X)), the inner result and the outer product's packed input, output and result: five times n x vectors
+  // one owner's decomposition at a time (lowrank.js topSingular, the larger of the two): its n x n matrix; the block
+  // and A^T times the block (2 x p vectors of n); the packed input and output of the blocked products (2 x n x p) and
+  // their running sums (p); the projected matrix, its Jacobi copy and rotations (3 x p^2) and values (p); the left and
+  // right vectors kept (2 x r of n), their values (r) and one product (n); the owner lists (2 x C)
   const vectors = Math.min(n, r + 8);
-  const decomposing = lowrank ? 8 * n * n + 5 * 8 * n * vectors + 8 * vectors + 8 * vectors ** 2 + 2 * 8 * C : 0;
+  const kept = Math.min(r, n);
+  const decomposing = lowrank
+    ? 8 * n * n + 8 * (4 * n * vectors + 2 * vectors + 3 * vectors ** 2 + 2 * kept * n + kept + n) + 2 * 8 * C : 0;
   const eqrBytes = tables.eqr === null ? 0 : tables.eqr.R.byteLength;
   // the run: the model's (shared) arrays, factors and Ssym once; each holder its base, objects, shared and parts
   const width = kind === 'independent' ? C + 1 : C;
@@ -181,16 +192,18 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     bytes += objectBytes(tree, counts);
     // a request's inputs and its answers (a best response answers two buffers) as they pass, here and at the other end
     const inputs = holder.units.reduce((s, u) => s + tree.units[u].entryLasts.filter((e) => e >= 0).length * width * 8, 0);
-    const answers = holder.parts.reduce((s, p) => s + 2 * 8 * p.outSize, 0);
+    const answers = holder.parts.reduce((s, p) => s + 2 * answerBytes(p.footprint(), C), 0);
     bytes += inputs + answers;
     if (h > 0) bytes += eqrBytes + 2 * 8 * C * C + (kind === 'independent' ? 8 * C : 0); // a worker's copies (EQR, pair arrays)
-    return { bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker };
+    return {
+      bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker, inputs, answers,
+    };
   });
   const sharedOnce = model.kept + factorBytes + ssymBytes + eqrBytes;
   // with workers, the coordinator also holds every request's inputs and every answer as it arrives
   const coordinatorMessages = holders.length > 1
     ? tree.units.reduce((s, unit) => s + 8 * unit.entryLasts.filter((e) => e >= 0).length * width, 0)
-      + holders.slice(1).reduce((s, holder) => s + holder.parts.reduce((t, p) => t + 2 * 8 * p.outSize, 0), 0)
+      + holders.slice(1).reduce((s, holder) => s + holder.parts.reduce((t, p) => t + 2 * answerBytes(p.footprint(), C), 0), 0)
     : 0;
   const run = sharedOnce + perHolder.reduce((s, x) => s + x.bytes + x.base, 0) + coordinatorMessages;
   // the result: the units' pages and the root's strategy sums arrive, then the result arrays (and the caller's copy),
@@ -203,13 +216,18 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   const arrays = 8 * (tree.edges * C + 3 * tree.nodes.length * C);
   const encoding = 12 + tree.nodes.length * 96 + 4096 + arrays;
   // the decomposition: in this thread, or by the workers (each its temporaries and the full-length arrays of its
-  // range of owners, which come to the coordinator; then the joined factors)
+  // ranges of owners, which come to the coordinator; then the joined factors). The coordinator holds the EQR table
+  // and its tree by then; a worker its copies of the model's small arrays (the pair equity and the marginal).
   const workers = threads === 0 ? 0 : holders.length - 1;
+  const treeObjects = objectBytes(tree, {
+    nodes: 0, terminals: 0, forced: 0, parts: 0,
+  });
+  const smallCopies = 8 * C * C + (kind === 'independent' ? 8 * C : 0);
   const phases = {
-    prepare: BASE_BYTES.process + model.peak,
+    prepare: BASE_BYTES.process + model.peak + eqrBytes,
     decompose: lowrank && workers > 0
-      ? BASE_BYTES.process + model.kept + workers * (BASE_BYTES.worker + decomposing) + (workers + 1) * factorBytes
-      : BASE_BYTES.process + model.kept + factorBytes + ssymBytes + decomposing,
+      ? BASE_BYTES.process + model.kept + eqrBytes + treeObjects + workers * (BASE_BYTES.worker + smallCopies + decomposing) + (workers + 1) * factorBytes
+      : BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + ssymBytes + decomposing,
     run,
     result: run + pages + 2 * arrays + encoding,
   };
@@ -219,8 +237,11 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     holders: perHolder.map((x) => x.bytes + x.base),
     typed: perHolder.map((x) => x.typed), // the typed arrays each holder allocates itself (exact; kernel.js bytes())
     arrays: {
-      model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, result: arrays,
+      model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, result: arrays, decomposing,
     },
+    // what each holder's requests carry in and its answers carry out, as they pass (B11 compares them with the replies)
+    messages: perHolder.map((x) => ({ inputs: x.inputs, answers: x.answers })),
+    rank: r,
     shared: sharedOnce,
   };
 }
