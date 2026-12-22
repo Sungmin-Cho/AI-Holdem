@@ -98,9 +98,10 @@ export const LAB_LIMITS = Object.freeze({
 });
 // Solver errors as the lab's client errors.
 // What the lab's solves may take of this machine at most, in bytes, beside a large-field computation (design 15.4): the larger of
-// the CFR solve's budget (what its start passes) and a push/fold thread's whole share (heap bound with its young generation, and
-// the typed arrays outside the heap), plus the all-in tables a push/fold request reads and checks before it lets go of a live
-// solve (they are read whole, whichever solve is live).
+// the CFR solve's budget (the lab's own, `memory()`, which a start passes unless a flop solve is asked to take a larger share of
+// the machine: that share is the user's choice, and is not counted) and a push/fold thread's whole share (heap bound with its
+// young generation, and the typed arrays outside the heap), plus the all-in tables a push/fold request reads and checks before it
+// lets go of a live solve (they are read whole, whichever solve is live).
 const MIB = 1024 * 1024;
 const PUSHFOLD_WORKER_BYTES = (LAB_MEMORY_BOUNDS_MB.independent.heap * PUSHFOLD_LIMITS.headroom + PUSHFOLD_LIMITS.youngMb + LAB_MEMORY_BOUNDS_MB.independent.external) * MIB;
 const PUSHFOLD_TABLE_BYTES = [2, 3].reduce((sum, table) => sum + HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes, 0);
