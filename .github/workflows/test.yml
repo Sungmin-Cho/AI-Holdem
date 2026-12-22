@@ -85,6 +85,11 @@ concurrency:
 # (the lab files together). The room is thin: the nine shards' medians add up to about 252 minutes, so the average shard is at 28, and
 # study-a and learning-a on Node 20 stay at 34.2 and 34.3 (a sample of four runs each, unchanged by this move). loop-b has the most room
 # (26.4 max on Node 20, 32.0 once on Node 22) and is where the next heavy file goes; a tenth shard is the next step once it is used up.
+# #495 then landed study-lock-permission (2.0 / 3.0 min on Windows Node 22 / 20, assumed 3.0 here): pinned in study-c it took that shard to
+# 32.9/35.0 on Node 22, so it is in study-b (Linux: mixed). With a fifth run added (51069310592, PR 493 head 6adea14, its tree) the table is:
+#   final  Windows study-a 34.0/34.2 | 24.7/32.0   study-b 32.5/33.4 | 29.9/31.8   learning-a 34.0/34.4 | 27.2/29.4   learning-b 31.3/33.7 | 32.4/32.7
+#          loop 30.8/31.5 | 28.3/29.1   loop-b 25.7/26.5 | 25.2/32.0   recovery 22.7/30.5 | 29.6/30.6   study-c 26.7/29.2 | 29.9/32.0   rest 29.3/31.1 | 23.7/30.2
+#          Linux services 16.3/21.1 | 21.6/21.9   loops 26.0/29.5 | 25.1/25.9   mixed 21.3/23.9 | 24.0/24.3   rest 29.7/32.5 | 27.1/30.1
 # Re-plan: `node scripts/ci-shard-timing.mjs collect <run>... --out <dir>` (gh, first attempts; push runs), then
 # `node scripts/ci-shard-timing.mjs table <dir> --header [--assume <file>=<minutes>]` prints the lines above for the tree's layout and
 # exits 1 over 35 minutes; `validate <dir>` compares the model with each job. The model is test/helpers/ci-shard-model.mjs.

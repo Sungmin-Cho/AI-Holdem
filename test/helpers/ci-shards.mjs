@@ -34,7 +34,10 @@ export const NAMED = {
   // owned-release-delete-pending alone is 19.5 / 20.8 min on Windows (median / max over four runs, #489). policy-v3-gates and
   // game-loop-identity-changed (3.0 and 3.5 min, #470 pinned them here from rest) left it for loop-b and loop at #489:
   // study-b ran 36.4 / 37.3 min on Node 20, over the 35 minute line.
-  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
+  // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+  // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it here, the Windows
+  // shard with the lowest max after the move (study-c would reach 35.0 on Node 22 with it); on Linux study-b is in mixed, which has room.
+  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'study-lock-permission.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
