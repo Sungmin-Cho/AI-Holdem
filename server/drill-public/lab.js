@@ -296,14 +296,19 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // Off the page already if the refusal came through `ask`, and taken off once more here, whatever a caller put in
     // place meanwhile; then the notice that says so, in the caller's slot.
     if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { lose(code); withdraw(); state[slot] = code; return; }
-    // Of a flop on screen, the solve or the spot is gone, or the lab is (the service says so of either, whichever request
-    // heard it): the flop's place goes back to where a spot is made (`flopLost`).
-    if (code === 'LAB_NOT_FOUND' && isFlop()) { flopLost(); return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
     if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error'; }
     state[slot] = code;
     if (serviceLost(code)) lose(code);
+  }
+  // A request that names the flop on screen (its spot or its solve) failed: one that says that the solve or the spot is gone takes
+  // the flop's place back to where a spot is made (`flopLost`); anything else is what `failure` says. (A request about the whole
+  // lab, or about something else, is heard as `failure` hears it, as on main: what is left of a flop on screen goes when a request
+  // about it hears so. It cannot start anything meanwhile: told to go on with a solve that is not live, the service starts nothing.)
+  function failureAbout(code, slot = 'error') {
+    if (code === 'LAB_NOT_FOUND' && isFlop()) { flopLost(); return; }
+    failure(code, slot);
   }
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
   function refuse(code, again, valid = () => true, about = 'spot') {
@@ -313,7 +318,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // flop has left the screen since (`current`), only that it was refused is said, with the way to ask again.
   function refuseFlop({ answer, current }, again, valid) {
     const { code } = answer;
-    if (code === 'LAB_NOT_FOUND') { failure(code); return; }
+    if (code === 'LAB_NOT_FOUND') { failureAbout(code); return; }
     if (retryable(code) || hidesContent(code) || serviceLost(code)) { refuse(code, again, valid); return; }
     if (!current) { state.error = 'FLOP_LATE'; state.retry = { again, valid: valid ?? (() => true), about: 'spot' }; return; }
     failure(code);
@@ -550,7 +555,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // that is still there is read again.
       if (!made.ok) {
         const again = () => build(form);
-        if (flop) refuseFlop({ answer: made, current }, again); else refuse(made.code, again);
+        // (Making a spot names none: that the lab is closed is heard as on main.)
+        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current }, again); else refuse(made.code, again);
         void enqueue(show);
         return;
       }
@@ -668,7 +674,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (state.stopping === id) state.stopping = null;
         if (stopped.ok) { if (flop && state.solve?.solveId === id) await stands(stopped.solve, { current }); return; }
         if (flop && stopped.code === 'LAB_FAILED' && state.solve?.solveId === id) { flopFailed(); return; }
-        failure(stopped.code, 'readError');
+        failureAbout(stopped.code, 'readError');
       } finally { if (state.stopping === id) state.stopping = null; }
     });
   }
@@ -697,7 +703,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (answer.code === 'DISPOSED') return false;
     if (flop && answer.code === 'LAB_FAILED') { flopFailed(); return false; }
     if (!answer.ok) {
-      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(answer.code, 'progressError'); return false; }
+      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failureAbout(answer.code, 'progressError'); return false; }
       // A look made on the side (for a read nobody waits for) says nothing when it fails; the next read will.
       if (quiet) return false;
       state.progressError = answer.code;
@@ -804,7 +810,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     };
     if (!answer.ok) {
       // A failure that is about the whole page is acted on whoever asked.
-      if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(answer.code, 'readError'); return null; }
+      if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failureAbout(answer.code, 'readError'); return null; }
       // A flop solve that failed: nothing read of it holds any more, whoever asked for this and however long ago.
       if (answer.code === 'LAB_FAILED' && flop && body.solveId === state.solve?.solveId) { flopFailed(); emit(); return null; }
       // (Of a flop that has left the screen since: what is wanted of it is asked for as it comes back.)
