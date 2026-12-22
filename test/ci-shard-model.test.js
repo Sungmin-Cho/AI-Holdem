@@ -134,6 +134,9 @@ test('the table and the header lines are rendered from the rows, with a mark on 
   assert.deepEqual(headerLines(model), ['a 19.0/20.0 | 21.0/21.0', 'b 7.0/7.0 | 9.0/9.0']);
   assert.match(renderTable('windows', model, { limit: 20.5 }), /a {11}19\.0\/20\.0 \| 21\.0\/21\.0!/);
   assert.deepEqual(overLimit(model.rows, 20.5).map((row) => [row.node, row.shard]), [['22', 'a']]);
+  // The max is what is judged, not the median: shard a on Node 20 is 19 median, 20 max.
+  assert.deepEqual(overLimit(model.rows, 19.5).map((row) => [row.node, row.shard]), [['20', 'a'], ['22', 'a']]);
+  assert.match(renderTable('windows', model, { limit: 19.5 }), /a {11}19\.0\/20\.0! \| 21\.0\/21\.0!/);
   assert.equal(overLimit(model.rows).length, 0);
   assert.equal(WARN_MINUTES, 35);
 });
@@ -165,7 +168,18 @@ test('a run is checked against its own files, and against the median of the othe
   // Time the steps took that no file got is past the tolerance when it is large.
   const slow = structuredClone(one);
   slow.jobs[0].testMinutes = 20;
-  assert.equal(validateRun(slow, [two], 1.5).find((row) => row.node === '20' && row.shard === 'a' && row.os === 'windows').over, true);
+  const windowsA = (data) => validateRun(data, [two], 1.5).find((row) => row.node === '20' && row.shard === 'a' && row.os === 'windows');
+  assert.equal(windowsA(slow).over, true);
+  // And fewer minutes of steps than its files add up to is just as far off.
+  const fast = structuredClone(one);
+  fast.jobs[0].testMinutes = 13;
+  assert.ok(windowsA(fast).gap < 0);
+  assert.equal(windowsA(fast).over, true);
+  // A job of a sample that lacks a shard (run 2's Windows Node 22 has no b) is still checked against its own files.
+  const partial = structuredClone(two);
+  partial.jobs.find((job) => job.os === 'windows' && job.node === '22').testMinutes = 23;
+  const checked22 = validateRun(partial, [one], 1.5).find((row) => row.os === 'windows' && row.node === '22' && row.shard === 'a');
+  assert.deepEqual([checked22.attributed, checked22.over], [20, true]);
 });
 
 // What tap-file-timing's matching limited to the files a job ran does (#470 counted these back by hand): two files name
