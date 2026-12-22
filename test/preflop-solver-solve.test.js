@@ -208,6 +208,11 @@ test('B15: six seats: no rank label when exact, the rank asked for otherwise; in
   assert.deepEqual(labelsOf(spec, tables, model, { exact: true }), ['tree-v1', 'caps-3333', 'independent-seats', 'no-equilibrium-guarantee']);
   assert.deepEqual(labelsOf(spec, tables, model, { rank: 3 }), ['tree-v1', 'caps-3333', 'independent-seats', 'three-way-rank-3', 'no-equilibrium-guarantee']);
   assert.deepEqual(labelsOf(spec, tables, model), ['tree-v1', 'caps-3333', 'independent-seats', 'three-way-rank-4', 'no-equilibrium-guarantee']);
+  // the same snapshot as a table model (the identity the real tables give): the sample label (the real-table positive
+  // case is B9 and B10, which CI cannot run without the three-way table)
+  const tableModel = independentModel(modelSnapshot(p2IndependentModel(independentInput(4, 41))), { pair: 'a'.repeat(64), triple: 'b'.repeat(64) });
+  assert.equal(tableModel.identity.kind, 'tables');
+  assert.deepEqual(labelsOf(spec, tables, tableModel), ['tree-v1', 'caps-3333', 'independent-seats', 'triple-table-sampled', 'three-way-rank-4', 'no-equilibrium-guarantee']);
 });
 
 test('B15: two seats: tree-v1 and the EQR label of the table solved with; pushfold and none give neither; no equilibrium label', () => {

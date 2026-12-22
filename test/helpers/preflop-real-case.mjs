@@ -1,7 +1,8 @@
 // One B10 configuration of #498 PR-A (DESIGN §4.10, §8) in this process: the product modules and the product thread
 // runner (tools/lab-solver-preflop.js), started as the solve child is (node --expose-gc), its workers with the
 // runner's own limits. Prints one JSON line; test/preflop-solver-real.test.js runs it once per configuration so that the
-// process's largest RSS is the configuration's.
+// process's largest RSS is the configuration's. Without its six arguments it does nothing: the Linux CI runs every
+// module under test/ that no shard names, this one included.
 //   PF_ALLIN3_FILE=<three-way table> node --expose-gc preflop-real-case.mjs <seats> <stack BB> <ante chips> <gain target> <threads|perf> <active|all>
 import crypto from 'node:crypto';
 import { resolveSpec } from '../../training/preflop-solver/spec.js';
@@ -10,7 +11,10 @@ import { startPreflopSolve } from '../../tools/lab-solver-preflop.js';
 import { performanceCores, solverMemory } from '../../tools/solver-resources.js';
 import { realDescriptor, realModel } from './preflop-real.mjs';
 
-const [seatsArg, stackArg, anteArg, targetArg, threadsArg, activeArg] = process.argv.slice(2);
+const args = process.argv.slice(2);
+if (args.length === 6) await runCase(...args);
+
+async function runCase(seatsArg, stackArg, anteArg, targetArg, threadsArg, activeArg) {
 const seats = Number(seatsArg);
 const ms = () => Number(process.hrtime.bigint() / 1000n) / 1000;
 
@@ -74,3 +78,4 @@ console.log(JSON.stringify({
   resultSha: crypto.createHash('sha256').update(bytes).digest('hex'),
   labels: result.abstraction,
 }));
+}

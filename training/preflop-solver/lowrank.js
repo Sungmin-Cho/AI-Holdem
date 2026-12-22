@@ -360,6 +360,70 @@ export function decompose(model, {
   };
 }
 
+// a computed vector's weighted squared norm is one but for the rounding of its orthonormalization
+const NORM_SLACK = 1e-9;
+
+/**
+ * What a range of factors computed apart (the owners [from, to) of `model`'s decomposition) has that `decompose` never
+ * makes, or null: the thread runner's check of a worker's answer (DESIGN §4.9, B11). Structural only: owners outside
+ * the range, owners of marginal 0, rows of classes of marginal 0 and terms past the number of dealt classes are exact
+ * zeros; every S vector of a computed owner has weighted (by m) squared norm one, whatever its eigenvalue (the block is
+ * completed); a Q pair is two such vectors when its singular value is positive and zeros when it is 0, and an owner
+ * whose Q block has a number other than 0 has a positive first singular value.
+ */
+export function factorRangeProblem(model, factors, [from, to]) {
+  const C = model.classes;
+  const { r } = factors;
+  let n = 0;
+  for (let c = 0; c < C; c += 1) if (model.m[c] > 0) n += 1;
+  const k = Math.min(r, n);
+  const live = (a) => a >= from && a < to && model.m[a] > 0;
+  for (const name of ['lam', 'sig']) {
+    const x = factors[name];
+    if (x === null) continue;
+    for (let a = 0; a < C; a += 1) {
+      for (let h = 0; h < r; h += 1) {
+        const v = x[a * r + h];
+        if ((!live(a) || h >= k) && v !== 0) return `${name} of owner ${a}, term ${h}, which is not computed`;
+        if (name === 'sig' && !(v >= 0)) return `a negative singular value of owner ${a}`;
+      }
+    }
+  }
+  for (const name of ['U', 'P', 'Qr']) {
+    const x = factors[name];
+    if (x === null) continue;
+    for (let a = 0; a < C; a += 1) {
+      for (let h = 0; h < r; h += 1) {
+        const computed = live(a) && h < k;
+        let norm = 0;
+        for (let b = 0; b < C; b += 1) {
+          const v = x[(b * C + a) * r + h];
+          if (!computed || !(model.m[b] > 0)) {
+            if (v !== 0) return `${name} of owner ${a}, term ${h}, class ${b}, which is not computed`;
+            continue;
+          }
+          norm += model.m[b] * v * v;
+        }
+        if (!computed) continue;
+        const unit = name === 'U' || factors.sig[a * r + h] > 0;
+        if (unit ? !(Math.abs(norm - 1) <= NORM_SLACK) : norm !== 0) return `${name} of owner ${a}, term ${h}, is not ${unit ? 'a unit vector' : 'zero'}`;
+      }
+    }
+  }
+  if (factors.sig !== null) {
+    for (let a = from; a < to; a += 1) {
+      if (!live(a) || factors.sig[a * r] > 0) continue;
+      for (let b = 0; b < C; b += 1) {
+        if (!(model.m[b] > 0)) continue;
+        for (let c = 0; c < C; c += 1) {
+          if (model.m[c] > 0 && model.Q[(a * C + b) * C + c] !== 0) return `owner ${a} has a Q block but no singular value`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Join owner ranges computed apart (each covers its owners, zeros elsewhere) into one decomposition, on shared memory
  * when `shared`. Every part must have the first part's rank, classes and families, with arrays of their full lengths.

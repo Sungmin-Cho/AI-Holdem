@@ -8,7 +8,7 @@ import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { independentModel } from '../training/preflop-solver/model.js';
 import {
-  decompose, joinFactors, topEigen, topSingular,
+  decompose, factorRangeProblem, joinFactors, topEigen, topSingular,
 } from '../training/preflop-solver/lowrank.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import { independentInput } from './helpers/preflop-sources.mjs';
@@ -283,5 +283,44 @@ test('B8: a block that spans every dealt class keeps every direction: identity m
   for (const [C, zero] of [[9, [0, 4]], [16, [3, 9, 15]]]) {
     const marginal = Array.from({ length: C }, (_, c) => (zero.includes(c) ? 0 : 1 + (c % 3)));
     assertSame(`${C} classes, ${zero.length} not dealt, ${C} terms`, solveBoth(4, modelOf(independentInput(C, 47, { marginal })), 3, { rank: C }));
+  }
+});
+
+test('B11: factorRangeProblem accepts what decompose makes, for any range, rank and classes of marginal 0, and names what it never makes', () => {
+  const cases = [
+    // [classes, marginal, rank]: every class dealt; four dealt of seven, rank 6 (terms past the four dealt are zeros)
+    [6, null, 4], [7, [1, 0, 2, 0, 3, 1, 0], 6], [5, null, 5],
+  ];
+  for (const [C, marginal, rank] of cases) {
+    const model = modelOf(independentInput(C, 47, marginal === null ? {} : { marginal }));
+    const n = Array.from(model.m).filter((x) => x > 0).length;
+    for (const owners of [[0, C], [0, 2], [2, C], [3, 3]]) {
+      const f = decompose(model, { rank, owners });
+      assert.equal(factorRangeProblem(model, f, owners), null, `C=${C} rank ${rank} owners ${owners}`);
+    }
+    const owners = [0, C];
+    const r = rank;
+    const k = Math.min(r, n);
+    const live = Array.from({ length: C }, (_, c) => c).filter((c) => model.m[c] > 0);
+    const dead = Array.from({ length: C }, (_, c) => c).filter((c) => !(model.m[c] > 0));
+    const a = live[0];
+    const forged = (edit) => {
+      const f = decompose(model, { rank, owners });
+      edit(f);
+      return factorRangeProblem(model, f, owners);
+    };
+    const wide = (b, owner, h) => (b * C + owner) * r + h;
+    assert.match(forged((f) => { f.sig[a * r] = -f.sig[a * r]; }), /negative singular value of owner/);
+    assert.match(forged((f) => { f.U[wide(a, a, 0)] *= 1 + 1e-7; }), /U of owner \d+, term 0, is not a unit vector/);
+    // a weighted norm: the same vector read without the weights is not one, and the check does not read it so
+    assert.match(forged((f) => { for (const b of live) f.U[wide(b, a, 0)] = 1 / Math.sqrt(live.length); }), /is not a unit vector/);
+    if (dead.length > 0) {
+      assert.match(forged((f) => { f.U[wide(dead[0], a, 0)] = 1e-3; }), new RegExp(`U of owner ${a}, term 0, class ${dead[0]}, which is not computed`));
+      assert.match(forged((f) => { f.lam[dead[0] * r] = 0.1; }), new RegExp(`lam of owner ${dead[0]}, term 0`));
+    }
+    if (k < r) {
+      assert.match(forged((f) => { f.lam[a * r + k] = 0.1; }), new RegExp(`lam of owner ${a}, term ${k}, which is not computed`));
+      assert.match(forged((f) => { f.P[wide(a, a, k)] = 0.1; }), new RegExp(`P of owner ${a}, term ${k}, class ${a}, which is not computed`));
+    }
   }
 });

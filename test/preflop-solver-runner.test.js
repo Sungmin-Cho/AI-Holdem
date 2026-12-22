@@ -9,7 +9,8 @@ import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
-import { estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
+import { HEADER_REST, estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
+import { createCore, planSplit } from '../training/preflop-solver/split.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import {
   createPreflopWorkerSolver, descriptorOf, ownerRanges, startPreflopSolve,
@@ -118,6 +119,37 @@ test('B11: the typed arrays each holder allocates are the estimate, byte for byt
     const factors = prep.factors === null ? 0 : ['U', 'lam', 'P', 'Qr', 'sig'].reduce((s, name) => s + (prep.factors[name]?.byteLength ?? 0), 0);
     assert.equal(estimate.arrays.factors, factors, `factors, exact ${exact}`);
     assert.equal(estimate.arrays.Ssym, prep.Ssym === null ? 0 : prep.Ssym.byteLength, `symmetrized S, exact ${exact}`);
+  }
+});
+
+test('B11 allocations counted apart: the coordinator\'s arrays, and the result phase with the header the encoder holds three times', () => {
+  const cases = [
+    ['3 seats, 100 BB', 3, 10000, 100, jointModel(3, syntheticBundle(4, 33))],
+    ['2 seats, 15 BB', 2, 1500, 0, jointModel(2, { pair: syntheticBundle(3, 21).pair })],
+    // the widest tree of the supported range: its header is the longest
+    ['9 seats, 100 BB', 9, 10000, 100, independentModel(modelSnapshot(p2IndependentModel(independentInput(2, 41))))],
+  ];
+  for (const [label, seats, stack, ante, model] of cases) {
+    const { spec, tables } = resolveSpec({
+      schema: 1, seats, stacks: new Array(seats).fill(stack), ante, eqr: 'none', maxIterations: 1, gainTarget: 1e-12,
+    });
+    const estimate = estimatePreflopBytes(spec, tables, descriptorOf(model), { threads: 0 });
+    // the coordinator's arrays besides the root part: the plan's holders and the core's class weights
+    const prep = prepareSolve(spec, tables, model);
+    const planned = allocationsOf(() => planSplit(prep.tree, { threads: 0 }));
+    const core = allocationsOf(() => createCore(prep.shared, planned.value, { maxIterations: 1, gainTarget: 1e-12, bb: 100 }));
+    assert.equal(planned.bytes + core.bytes - core.value.root.bytes(), estimate.arrays.coordinator, `${label}: the coordinator's arrays`);
+    // the result phase: what the result and its bytes allocate, and the header's UTF-8 bytes and string the counter
+    // cannot see (TextEncoder makes its array inside), are within what the estimate adds to the run for it
+    const solver = createPreflopSolver(spec, tables, model);
+    solver.step(1);
+    const result = allocationsOf(() => solver.result());
+    const bytes = allocationsOf(() => encodeResult(result.value));
+    const header = new DataView(bytes.value.buffer).getUint32(8, true);
+    assert.ok(header <= estimate.arrays.header && header > estimate.arrays.header - HEADER_REST, `${label}: header ${header} bytes, estimated ${estimate.arrays.header}`);
+    assert.equal(estimate.arrays.encoding, 12 + 3 * estimate.arrays.header + estimate.arrays.result);
+    const counted = result.bytes + bytes.bytes + 2 * header;
+    assert.ok(counted <= estimate.phases.result - estimate.phases.run, `${label}: the result phase allocates ${counted} bytes, estimated ${estimate.phases.result - estimate.phases.run}`);
   }
 });
 
@@ -286,9 +318,29 @@ test('B11: with workers the workers decompose consecutive owner ranges that cove
   await exact.close();
 });
 
-test('B11: factors from one worker that are not its range break the start: NaN, other owners, short, long, missing, another rank, a plain array, shared or repeated memory, a worker error', async () => {
+test('B11: factors from one worker that are not its range break the start: NaN, other owners, short, long, missing, another rank, a plain array, shared or repeated memory, numbers outside its range, a skipped owner, a worker error', async () => {
   const { spec, tables } = six;
+  // the first owner of the worker's range, and the index of term h of class b in a wide array of owner a
+  const at = (m, b, a, h) => (b * m.factors.classes + a) * m.factors.r + h;
+  const zeroOwner = (m, a, names) => {
+    const { classes: C, r } = m.factors;
+    for (const name of names) {
+      const x = m.factors[name];
+      if (name === 'lam' || name === 'sig') x.fill(0, a * r, (a + 1) * r);
+      else for (let b = 0; b < C; b += 1) x.fill(0, (b * C + a) * r, (b * C + a + 1) * r);
+    }
+  };
   const cases = [
+    ['a number for an owner of the other worker', (m) => { m.factors.U[at(m, 2, 0, 0)] = 0.25; return m; }, 'PREFLOP_WORKER_FAILED', /owner 0, term 0, class 2, which is not computed/],
+    ['a value for an owner of the other worker', (m) => { m.factors.lam[0] = 0.5; return m; }, 'PREFLOP_WORKER_FAILED', /lam of owner 0/],
+    ['an owner of its range skipped', (m) => { zeroOwner(m, m.factors.owners[0], ['U', 'lam', 'P', 'Qr', 'sig']); return m; }, 'PREFLOP_WORKER_FAILED', /U of owner \d+, term 0, is not a unit vector/],
+    ['a vector that is not of norm one', (m) => {
+      const a = m.factors.owners[0];
+      for (let b = 0; b < m.factors.classes; b += 1) m.factors.U[at(m, b, a, 1)] *= 1 + 1e-6;
+      return m;
+    }, 'PREFLOP_WORKER_FAILED', /term 1, is not a unit vector/],
+    ['the side-pot family of an owner skipped', (m) => { zeroOwner(m, m.factors.owners[0], ['P', 'Qr', 'sig']); return m; }, 'PREFLOP_WORKER_FAILED', /has a Q block but no singular value/],
+    ['a left vector without its singular value', (m) => { zeroOwner(m, m.factors.owners[0], ['sig']); return m; }, 'PREFLOP_WORKER_FAILED', /P of owner \d+, term 0, is not zero/],
     ['NaN', (m) => { m.factors.U[m.factors.U.length - 1] = Number.NaN; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['infinite', (m) => { m.factors.sig[0] = Infinity; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['other owners', (m) => { m.factors.owners = [m.factors.owners[0], m.factors.owners[1] + 1]; return m; }, 'PREFLOP_WORKER_FAILED'],
@@ -338,7 +390,7 @@ test('B11: factors from one worker that are not its range break the start: NaN, 
   } catch (caught) { unasked = caught; }
   assert.equal(unasked?.code, 'PREFLOP_WORKER_FAILED');
   assert.match(unasked.message, /P that was not asked for/);
-  for (const [name, change, code] of cases) {
+  for (const [name, change, code, message = null] of cases) {
     const createWorker = fakeWorkerFactory({ answer: (m, index) => (m.type === 'factors' && index === 1 ? change(m) : m) });
     let error = null;
     try {
@@ -347,6 +399,7 @@ test('B11: factors from one worker that are not its range break the start: NaN, 
       });
     } catch (caught) { error = caught; }
     assert.equal(error?.code, code, name);
+    if (message !== null) assert.match(error.message, message, name);
     assert.equal(error.confirmed, true, name);
   }
 });

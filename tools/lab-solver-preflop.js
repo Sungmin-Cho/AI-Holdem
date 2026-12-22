@@ -22,7 +22,7 @@ import {
   buildResult, copyResult, decompositionOf, prepareSolve,
 } from '../training/preflop-solver/solver.js';
 import { LOWRANK_VERSION } from '../training/preflop-solver/versions.js';
-import { joinFactors } from '../training/preflop-solver/lowrank.js';
+import { factorRangeProblem, joinFactors } from '../training/preflop-solver/lowrank.js';
 import {
   createCore, createHolder, planSplit, runAsync, runSync,
 } from '../training/preflop-solver/split.js';
@@ -105,7 +105,8 @@ export function ownerRanges(classes, count) {
  * array on an ordinary buffer of its own (`seen` holds the buffers of the ranges checked before): shared memory could
  * still change after the check.
  */
-function checkedFactors(factors, [from, to], { classes: C, rank: r, families }, seen) {
+function checkedFactors(factors, [from, to], { model, rank: r, families }, seen) {
+  const C = model.classes;
   const bad = (what) => coded('PREFLOP_WORKER_FAILED', `a worker's factors: ${what}`);
   if (factors === null || typeof factors !== 'object') throw bad('none');
   if (factors.version !== LOWRANK_VERSION || factors.r !== r || factors.classes !== C) throw bad('another decomposition');
@@ -125,6 +126,9 @@ function checkedFactors(factors, [from, to], { classes: C, rank: r, families }, 
     seen.add(x.buffer);
     for (let i = 0; i < length; i += 1) if (!Number.isFinite(x[i])) throw bad(`${name} is not finite`);
   }
+  // only the owners asked for, each one computed (a vector of an owner that was skipped would be 0, not a unit vector)
+  const problem = factorRangeProblem(model, factors, [from, to]);
+  if (problem !== null) throw bad(problem);
   return factors;
 }
 
@@ -274,8 +278,9 @@ function localSolver({ prep, estimate, signal }) {
         return copyResult(finished);
       });
     },
-    /** The typed-array bytes this thread holds (the root part, every unit and the shared arrays). */
-    coordinatorBytes: () => core.root.bytes() + [...holder.parts.values()].reduce((s, p) => s + p.bytes(), 0) + prep.shared.bytes(),
+    /** The typed-array bytes this thread holds (the root part, every unit, the shared arrays, the class weights, the plan). */
+    coordinatorBytes: () => core.root.bytes() + [...holder.parts.values()].reduce((s, p) => s + p.bytes(), 0) + prep.shared.bytes()
+      + core.weights.byteLength + plan.holderOf.byteLength,
     setActive(count) {
       if (!activeOk(count)) throw coded('PREFLOP_SPEC_INVALID', 'active');
       if (failure) throw refusal();
@@ -486,7 +491,7 @@ async function workerSolver({
     });
     if (ended()) throw refusal();
     const seen = new Set();
-    const parts = answers.map(({ answer }, h) => checkedFactors(answer.factors, ranges[h], { classes: model.classes, rank, families }, seen));
+    const parts = answers.map(({ answer }, h) => checkedFactors(answer.factors, ranges[h], { model, rank, families }, seen));
     const factors = joinFactors(parts, { shared: true });
     return prepareSolve(spec, tables, model, {
       exact, rank, factors, shared: true,
@@ -591,8 +596,8 @@ async function workerSolver({
     workerBytes() {
       return operate(() => Promise.all(records.map((record) => request(record, 'bytes', 'bytes'))), (answers) => answers.map(({ answer }) => answer.bytes));
     },
-    /** The coordinator's own typed-array bytes (the root part and its shared arrays). */
-    coordinatorBytes: () => core.root.bytes() + prep.shared.bytes(),
+    /** The coordinator's own typed-array bytes (the root part, its shared arrays, the class weights and the plan). */
+    coordinatorBytes: () => core.root.bytes() + prep.shared.bytes() + core.weights.byteLength + plan.holderOf.byteLength,
     setActive(count) {
       if (!activeOk(count)) throw coded('PREFLOP_SPEC_INVALID', 'active');
       if (ended()) throw refusal();

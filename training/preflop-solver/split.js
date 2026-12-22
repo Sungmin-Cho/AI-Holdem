@@ -20,6 +20,8 @@ export const CHECK_EVERY = 25;
 // a rough cost of one unit's end states, for the division only (it does not change any value)
 const COST = Object.freeze({ fold: 0.05, two: 1, three: 8 });
 const REACH_SLACK = 1e-12;
+// a sigma row adds up to one but for the rounding of its own division
+const SIGMA_SLACK = 1e-9;
 const GAIN_FLOOR = -1e-9;
 
 /** A unit's or the transport's broken answer: the solver that receives it is broken (DESIGN §4.6, §4.9). */
@@ -239,7 +241,30 @@ export function createCore(shared, plan, {
     }
   };
 
-  const checkPage = (u, x) => {
+  /**
+   * After the root part's update: its regrets finite and each sigma row adds up to one. Answers of
+   * finite numbers can still add up to Infinity in the root's sums (two units writing to one edge), and a row of
+   * regrets whose positive sum overflows gives a sigma row of zeros.
+   */
+  const checkRoot = () => {
+    // the strategy sums take no answer (their rows are the root's own reach times sigma)
+    if (!finiteAll(root.R)) throw badReply('the answers add up to regrets that are not finite');
+    for (const { A, le0 } of root.preparedNodes) {
+      for (let c = 0; c < C; c += 1) {
+        let total = 0;
+        for (let i = 0; i < A; i += 1) total += root.sigma[(le0 + i) * C + c];
+        if (!(Math.abs(total - 1) <= SIGMA_SLACK)) throw badReply('the answers add up to a strategy that is not a distribution');
+      }
+    }
+  };
+
+  /**
+   * A result page of iteration `it`. A strategy sum after t iterations is the discounted sum of t rows of at most one
+   * each (own reach times sigma, the discount of iteration i being (i/t)^2): a row's total is at most
+   * sum (i/t)^2 = (t + 1)(2t + 1) / (6t), up to the reach slack.
+   */
+  const checkPage = (it) => (u, x) => {
+    const sumBound = (((it + 1) * (2 * it + 1)) / (6 * it)) * (1 + REACH_SLACK) + REACH_SLACK;
     const unit = tree.units[u];
     const L = edgesOf[u];
     const N = unit.nodes.length;
@@ -261,6 +286,7 @@ export function createCore(shared, plan, {
         }
         // finite too: sums of finite numbers can overflow to Infinity, and a row divided by it would be all zero
         if (!(total > 0) || !Number.isFinite(total)) throw badReply(`unit ${u}: node ${k} class ${c} has no finite strategy sum after an iteration`);
+        if (!(total <= sumBound)) throw badReply(`unit ${u}: node ${k} class ${c} has a strategy sum above what ${it} iterations can make`);
         const reach = x.ownReach[j * C + c];
         if (!(reach >= 0 && reach <= 1 + REACH_SLACK)) throw badReply(`unit ${u}: an own reach out of range`);
         const mass = x.cfMass[j * C + c];
@@ -281,6 +307,7 @@ export function createCore(shared, plan, {
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answers[u].slots, null);
     if (beforeUpdate !== null) beforeUpdate(root);
     root.update(it);
+    checkRoot();
     // the counter, gains and pages are published only once every answer this iteration asks for has been checked
     if (it % CHECK_EVERY !== 0 && it !== maxIterations) {
       state.t = it;
@@ -305,7 +332,7 @@ export function createCore(shared, plan, {
     }
     const askR = request('result', it);
     const replyR = yield askR;
-    const pages = unitsOf(replyR, askR, checkPage);
+    const pages = unitsOf(replyR, askR, checkPage(it));
     state.t = it;
     state.gains = gains;
     state.ev = ev;

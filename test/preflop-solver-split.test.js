@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { jointModel } from '../training/preflop-solver/model.js';
 import { planSplit } from '../training/preflop-solver/split.js';
-import { buildTree } from '../training/preflop-solver/tree.js';
+import { SLOT_EDGE, SLOT_ROOT_SCALAR, buildTree } from '../training/preflop-solver/tree.js';
 import { syntheticBundle } from './helpers/preflop-sources.mjs';
 import { splitSolve } from './helpers/preflop-split.mjs';
 
@@ -51,6 +51,43 @@ test('B11: an evaluation answer of the wrong length, with NaN or infinity, fails
     assert.equal(run.core.state.t, 2, `${name}: iteration 3 is not counted`);
     assert.equal(run.core.state.done, false);
   }
+});
+
+test('B11: evaluation answers of finite numbers that add up to Infinity at the root fail; the iteration is not counted', () => {
+  // two units whose answers go to the same edge of the root part, and each one's first number for it
+  const firstFor = new Map();
+  tree.units.forEach((unit, u) => {
+    let at = 0;
+    for (const slot of unit.outside) {
+      if (slot.kind === SLOT_EDGE) {
+        if (!firstFor.has(slot.dest)) firstFor.set(slot.dest, []);
+        firstFor.get(slot.dest).push([u, at]);
+      }
+      at += slot.kind === SLOT_ROOT_SCALAR ? 1 : C + 1;
+    }
+  });
+  const shared = [...firstFor.values()].find((list) => list.length >= 2);
+  assert.ok(shared !== undefined, 'two units answer for one root edge');
+  const run = failWith('eval', 3, (reply) => {
+    for (const [u, at] of shared.slice(0, 2)) unitOf(reply, u).slots[at] = Number.MAX_VALUE;
+    return reply;
+  });
+  assert.equal(run.core.state.t, 2, 'iteration 3 is not counted');
+  assert.equal(run.core.state.done, false);
+});
+
+test('B11: root regrets whose positive sum overflows (a sigma row of zeros) fail the iteration', () => {
+  const run = splitSolve(spec, tables, model, { threads: 2 });
+  run.step(2);
+  const { root } = run.core;
+  const node = root.preparedNodes.find((p) => p.A >= 2);
+  assert.ok(node !== undefined);
+  // finite regrets, each kept finite by the update; their positive sum is not
+  root.R[node.le0 * C] = 1.7e308; // times the discount of iteration 3 (0.84): still above half the largest double
+  root.R[(node.le0 + 1) * C] = 1.7e308;
+  assert.throws(() => run.step(1), failed);
+  assert.equal(run.core.state.t, 2);
+  assert.ok(Number.isFinite(root.R[node.le0 * C]) && Number.isFinite(root.R[(node.le0 + 1) * C]), 'the regrets stayed finite');
 });
 
 test('B11: a missing, doubled or unknown unit, another request, a stale iteration or no answer fail', () => {
@@ -97,6 +134,8 @@ test('B11: a result page that is missing, short, negative, zero for a unit with 
     ['NaN value', (reply) => { page(reply).classValue[0] = Number.NaN; return reply; }],
     // each sum finite and at least zero, their total Infinity: the normalized row would be all zero
     ['strategy sums whose total overflows', (reply) => { page(reply).strategySum.fill(Number.MAX_VALUE); return reply; }],
+    // after 50 iterations a row's total is at most sum (i/50)^2 = 51 x 101 / 300 = 17.17 (own reach at most one)
+    ['one strategy sum above what 50 iterations can make', (reply) => { page(reply).strategySum[0] = 17.2; return reply; }],
   ];
   const before = splitSolve(spec, tables, model, { threads: 2 });
   before.step(25);
