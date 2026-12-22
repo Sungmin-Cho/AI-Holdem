@@ -1,0 +1,229 @@
+// The memory of a preflop solve before it is made (DESIGN §4.9), pure. estimatePreflopBytes counts, for each phase of
+// a solve, the bytes alive at once (with what earlier phases left alive) and returns the largest: a caller checks it
+// against its allowance before it reads a table or builds a model, and starts nothing when it is short.
+//
+// Typed arrays are counted exactly: a part and the shared arrays of a thread report the counts that size them
+// (kernel.js footprint), and partBytes / sharedBytes turn those counts into bytes for any number of classes. The
+// counts of a solve are taken from the same tree run once with one class (its caches fill as a real pass fills them,
+// key for key; a real pass with a class of no reach allocates no more). JS objects (the tree, the end states, the
+// prepared nodes) and each thread's base are constants per element, measured on this machine and rounded up.
+import { BB } from './spec.js';
+import { buildTree } from './tree.js';
+import { createPart, prepareShared } from './kernel.js';
+import { familiesOf } from './solver.js';
+import { planSplit } from './split.js';
+import { invalid } from './errors.js';
+import { LOWRANK_TERMS } from './versions.js';
+
+export const BASE_BYTES = Object.freeze({ process: 64 * 1024 ** 2, worker: 24 * 1024 ** 2 });
+// JS objects, per element (measured with Node 26 on trees of 2 to 9 seats, rounded up): every thread's copy of the
+// tree and its end states, and what each part prepares for its nodes, end states and forced folds
+export const OBJECT_BYTES = Object.freeze({
+  treeNode: 750, treeTerminal: 750, treeForced: 520, ends: 560, partNode: 350, partTerminal: 350, partForced: 120, part: 24576,
+});
+const TRIPLE_ORDERINGS = 13;
+const PAIR_ORDERINGS = 3;
+
+/** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
+export function partBytes(fp, C, r) {
+  const f8 = 8;
+  let b = 4 * fp.edges + 3 * 4 * fp.n; // localOf; inputRow and the two slot maps
+  b += 4 * f8 * fp.L * C; // R, S, sigma, average
+  b += f8 * fp.rows * C * (fp.independent ? 2 : 1) + f8 * fp.rows; // own (and wv), mass
+  b += 2 * f8 * fp.L * C + f8 * fp.L; // T, B, Ts
+  b += 2 * f8 * (fp.vec * (C + 1) + fp.scalars); // out, outB
+  b += 3 * f8 * fp.nodes * C; // ownReach, cfMass, classValue
+  b += 2 * 4 * C + 2 * f8 * C + f8; // supA, supB, tmpV, tmpB, tmpS
+  b += fp.proj * f8 * C * r + fp.cross * (f8 * C * r + C) + fp.pool * f8 * C * C;
+  return b;
+}
+
+/** The bytes of a thread's own shared arrays from their footprint counts (kernel.js prepareShared footprint). */
+export function sharedBytes(fp, C) {
+  let b = 4 * fp.edges + 8 * C + (fp.joint ? 8 * C : 0);
+  if (fp.weight2) b += 2 * 8 * C * C;
+  b += fp.matrices * 2 * 8 * C * C + fp.pairShare3 * 8 * C * C;
+  if (fp.ownSsym) b += 8 * C * C * C;
+  return b;
+}
+
+/** The JS objects of one thread's tree and end states, and of the parts it prepares (nodes, terminals, forced). */
+export function objectBytes(tree, {
+  nodes, terminals, forced, parts,
+}) {
+  const B = OBJECT_BYTES;
+  const own = tree.nodes.length * B.treeNode + tree.terminals.length * (B.treeTerminal + B.ends) + tree.forced.length * B.treeForced;
+  return own + nodes * B.partNode + terminals * B.partTerminal + forced * B.partForced + parts * B.part;
+}
+
+/** A one-class model of `kind` (the same arrays, length 1) to count a tree's caches with. */
+function oneClassModel(kind) {
+  const of = (x) => Float64Array.of(x);
+  if (kind === 'joint2') return { kind, seats: 2, classes: 1, pairW: of(1), pairE: of(0.5) };
+  if (kind === 'joint3') {
+    return {
+      kind, seats: 3, classes: 1, pairW: of(1), pairE: of(0.5), W3: of(1), WS: [of(1 / 3), of(1 / 3), of(1 / 3)], WQ01: of(0.5), WQ02: of(0.5), WQ12: of(0.5),
+    };
+  }
+  return {
+    kind, classes: 1, m: of(1), pairE: of(0.5), S: of(1 / 3), Q: of(0.5),
+  };
+}
+
+/**
+ * The footprints of every holder of a split: the coordinator (the root part, and every unit when it holds them) and
+ * each worker. A one-class solve runs one iteration and one best-response pass, each holder with its own shared arrays.
+ */
+function holderFootprints(spec, tables, kind, { threads, lowrank }) {
+  const tree = buildTree(spec, tables);
+  const model = oneClassModel(kind);
+  const eqr = tables.eqr === null ? null : { ...tables.eqr, classes: 1, R: new Float64Array(tables.eqr.R.length / tables.eqr.classes).fill(1) };
+  const families = familiesOf(tree);
+  const factors = lowrank ? {
+    r: 1, classes: 1, U: families.S ? Float64Array.of(1) : null, lam: families.S ? Float64Array.of(1 / 3) : null, P: families.Q ? Float64Array.of(1) : null, Qr: families.Q ? Float64Array.of(1) : null, sig: families.Q ? Float64Array.of(0.5) : null,
+  } : null;
+  const plan = planSplit(tree, { threads });
+  const lists = threads === 0 ? [tree.units.map((_, u) => u)] : [[], ...plan.assignment];
+  // one shared per holder, its parts; the coordinator (first) also holds the root part
+  const holders = lists.map((units, h) => {
+    const shared = prepareShared({
+      tree, tables: { ...tables, eqr }, model, exact: !lowrank, factors, Ssym: kind === 'independent' && !lowrank ? Float64Array.of(1 / 3) : null,
+    });
+    return {
+      shared, root: h === 0 ? createPart(shared, -1) : null, parts: units.map((u) => createPart(shared, u)), units,
+    };
+  });
+  const root = holders[0].root;
+  const byUnit = new Map();
+  for (const holder of holders) for (const part of holder.parts) byUnit.set(part.unitIndex, part);
+  // one iteration and one best-response pass, in the order of split.js
+  root.forward(root.sigma, null);
+  for (const [u, part] of byUnit) {
+    part.forward(part.sigma, root.inputsFor(u));
+    part.leaves();
+    part.update(1);
+  }
+  root.leaves();
+  for (const [u, part] of byUnit) root.addSlots(u, part.out, null);
+  root.update(1);
+  root.refreshAverage();
+  root.forward(root.average, null);
+  for (const [u, part] of byUnit) {
+    part.refreshAverage();
+    part.forward(part.average, root.inputsFor(u));
+    part.leaves();
+    part.measure(BB);
+  }
+  root.leaves();
+  for (const [u, part] of byUnit) root.addSlots(u, part.out, part.outB);
+  root.measure(BB);
+  return { tree, plan, holders };
+}
+
+/** The model's bytes as kept, and the peak while it is built, for a descriptor (DESIGN §4.9 phase 1). */
+export function modelBytes({
+  kind, classes: C, source, triple, tableBytes = {},
+}) {
+  const C2 = C * C;
+  const C3 = C2 * C;
+  const files = (tableBytes.pair ?? 0) + (tableBytes.triple ?? 0);
+  if (kind === 'joint2') {
+    const kept = 2 * 8 * C2;
+    return { kept, shared: 0, peak: files + kept + (source === 'content' ? 4 * 8 * C2 : 0) };
+  }
+  if (kind === 'joint3') {
+    const tensors = 7 * 8 * C3;
+    const kept = 2 * 8 * C2 + tensors;
+    const building = TRIPLE_ORDERINGS * 8 * C3 + (source === 'content' ? (1 + TRIPLE_ORDERINGS) * 8 * C3 + 4 * 8 * C2 : 0);
+    return { kept, shared: tensors, peak: files + kept + building };
+  }
+  // independent: P2's model, its snapshot (P2's is let go once it is made), then this model from the snapshot
+  const p2 = (triple ? TRIPLE_ORDERINGS * 4 * C3 + 8 * C3 : 0) + PAIR_ORDERINGS * 8 * C2 + 8 * C;
+  const families = triple ? 2 * 8 * C3 : 0;
+  const kept = families + 8 * C2 + 8 * C;
+  return { kept, shared: families, peak: files + Math.max(2 * p2, p2 + kept) };
+}
+
+/**
+ * The bytes of a solve, phase by phase, and their largest (`total`). `descriptor`: what is known before any table is
+ * read: { kind: 'joint2' | 'joint3' | 'independent', classes, source: 'tables' | 'content', triple (independent: the
+ * model has a three-seat table), tableBytes: { pair, triple } (the files the caller reads) }. `threads` as planSplit.
+ */
+export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, exact = false, rank = null } = {}) {
+  const { kind, classes: C } = descriptor;
+  if (!['joint2', 'joint3', 'independent'].includes(kind) || !Number.isInteger(C) || C < 1) throw invalid('a model descriptor');
+  const r = rank === null ? Math.min(LOWRANK_TERMS, C) : rank;
+  const families = familiesOf(buildTree(spec, tables));
+  const three = families.S || families.Q;
+  const lowrank = kind === 'independent' && !exact && three;
+  const { tree, holders } = holderFootprints(spec, tables, kind, { threads, lowrank });
+  const model = modelBytes(descriptor);
+  const factorBytes = lowrank ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r : 0;
+  const ssymBytes = kind === 'independent' && three && !lowrank ? 8 * C * C * C : 0;
+  const n = active(C);
+  // one owner's decomposition at a time: its n x n matrix, the vectors and, in the blocked products of a power
+  // step (A (A^T X)), the inner result and the outer product's packed input, output and result: five times n x vectors
+  const vectors = Math.min(n, r + 8);
+  const decomposing = lowrank ? 8 * n * n + 5 * 8 * n * vectors + 8 * vectors + 8 * vectors ** 2 + 2 * 8 * C : 0;
+  const eqrBytes = tables.eqr === null ? 0 : tables.eqr.R.byteLength;
+  // the run: the model's (shared) arrays, factors and Ssym once; each holder its base, objects, shared and parts
+  const width = kind === 'independent' ? C + 1 : C;
+  const perHolder = holders.map((holder, h) => {
+    const parts = [...(holder.root === null ? [] : [holder.root]), ...holder.parts];
+    const typed = sharedBytes(holder.shared.footprint(), C) + parts.reduce((s, p) => s + partBytes(p.footprint(), C, r), 0);
+    let bytes = typed;
+    const counts = {
+      nodes: parts.reduce((s, p) => s + p.nodeList.length, 0),
+      terminals: holder.units.reduce((s, u) => s + tree.units[u].terminals.length, 0) + (holder.root === null ? 0 : tree.terminals.filter((t) => t.unit < 0).length),
+      forced: holder.units.reduce((s, u) => s + tree.units[u].forced.length, 0) + (holder.root === null ? 0 : tree.forced.filter((f) => f.unit < 0).length),
+      parts: parts.length,
+    };
+    bytes += objectBytes(tree, counts);
+    // a request's inputs and its answers (a best response answers two buffers) as they pass, here and at the other end
+    const inputs = holder.units.reduce((s, u) => s + tree.units[u].entryLasts.filter((e) => e >= 0).length * width * 8, 0);
+    const answers = holder.parts.reduce((s, p) => s + 2 * 8 * p.outSize, 0);
+    bytes += inputs + answers;
+    if (h > 0) bytes += eqrBytes + 2 * 8 * C * C + (kind === 'independent' ? 8 * C : 0); // a worker's copies (EQR, pair arrays)
+    return { bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker };
+  });
+  const sharedOnce = model.kept + factorBytes + ssymBytes + eqrBytes;
+  // with workers, the coordinator also holds every request's inputs and every answer as it arrives
+  const coordinatorMessages = holders.length > 1
+    ? tree.units.reduce((s, unit) => s + 8 * unit.entryLasts.filter((e) => e >= 0).length * width, 0)
+      + holders.slice(1).reduce((s, holder) => s + holder.parts.reduce((t, p) => t + 2 * 8 * p.outSize, 0), 0)
+    : 0;
+  const run = sharedOnce + perHolder.reduce((s, x) => s + x.bytes + x.base, 0) + coordinatorMessages;
+  // the result: the units' pages and the root's strategy sums arrive, then the result arrays (and the caller's copy),
+  // then its bytes; the workers still hold their parts until they are closed
+  const pages = tree.units.reduce((s, unit, u) => {
+    const holder = holders.find((x) => x.units.includes(u));
+    const part = holder.parts.find((p) => p.unitIndex === u);
+    return s + 8 * (part.L * C + 3 * unit.nodes.length * C);
+  }, 0) + 8 * holders[0].root.L * C;
+  const arrays = 8 * (tree.edges * C + 3 * tree.nodes.length * C);
+  const encoding = 12 + tree.nodes.length * 96 + 4096 + arrays;
+  // the decomposition: in this thread, or by the workers (each its temporaries and the full-length arrays of its
+  // range of owners, which come to the coordinator; then the joined factors)
+  const workers = threads === 0 ? 0 : holders.length - 1;
+  const phases = {
+    prepare: BASE_BYTES.process + model.peak,
+    decompose: lowrank && workers > 0
+      ? BASE_BYTES.process + model.kept + workers * (BASE_BYTES.worker + decomposing) + (workers + 1) * factorBytes
+      : BASE_BYTES.process + model.kept + factorBytes + ssymBytes + decomposing,
+    run,
+    result: run + pages + 2 * arrays + encoding,
+  };
+  return {
+    total: Math.max(...Object.values(phases)),
+    phases,
+    holders: perHolder.map((x) => x.bytes + x.base),
+    typed: perHolder.map((x) => x.typed), // the typed arrays each holder allocates itself (exact; kernel.js bytes())
+    arrays: {
+      model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, result: arrays,
+    },
+    shared: sharedOnce,
+  };
+}
+
+/** The number of classes a decomposition works over (every class may be dealt in the estimate). */
+const active = (C) => C;
