@@ -70,6 +70,7 @@ import {
   isCoachOnlyAttempt,
   participantSessionOf,
   payloadSha256,
+  projectTrainingSummary,
   REVIEW_COACH_HEADING,
   validatePrivateRecord,
   validatePrivateEngineState,
@@ -1106,6 +1107,158 @@ export function validatedUserAction(raw) {
   }
   if (typeof raw.note === 'string') action.note = raw.note;
   return action;
+}
+
+// #478: machine rows first. The relay judges an annotation against the machine row it annotates and
+// refuses one whose row it does not hold (409 ANNOTATION_ORPHAN). That refusal is deliberately not
+// retirable — the row may still arrive — so the attempt it leaves recorded stays, and while it stands
+// every other publisher meets it (ATTEMPT_PENDING, --retry, the same 409): the coach drain and the
+// review included, and the row itself can no longer be published behind it. These are the items whose
+// queued annotation could travel ahead of their own row: the row is still owed here. "Owed" is the
+// machine flush's own definition (training-pipeline unpublishedEnvelope): not yet published, still
+// queued for that flush, with the summary it sends — so a row that flush can never send holds nothing
+// back. Owed here is not yet missing there: whether the relay holds the row is asked of the relay's own
+// saved state (annotationHoldCheck).
+export function annotationRowsOwed(auth) {
+  if (!auth || typeof auth !== 'object') return [];
+  const owed = [];
+  for (const [evaluationId, fields] of Object.entries(auth.annotationQueue ?? {})) {
+    const item = auth.items?.[evaluationId];
+    if (!item || item.status === 'published' || !item.summary || !auth.publishQueue?.[evaluationId]) continue;
+    if (Object.values(fields ?? {}).some((queued) => !queued?.published)) owed.push(evaluationId);
+  }
+  return owed;
+}
+
+// The machine rows the relay's own saved state lists: the relay writes ui-snapshot.json before it answers a
+// publish (a failed write is no success), and judges an annotation's row against the list it keeps from it.
+// Nothing saved yet lists none. A file that cannot be read throws.
+export function relaySavedTraining(snapshotPath) {
+  const snapshot = readJsonOptional(snapshotPath, 'UI_SNAPSHOT');
+  return Array.isArray(snapshot?.training) ? snapshot.training : [];
+}
+
+// Does the saved list prove that the relay keeps this item's machine row, so that the item's annotation finds
+// it instead of meeting ANNOTATION_ORPHAN? A row listed in the file is not enough: a relay that reloads keeps
+// only the rows that pass its reload rule (server migrateLoadedTraining), and does not rewrite the file until
+// its next commit — a row of an older digest rule without provenance, a duplicate and an invalid row can be
+// listed and still be absent from the relay. So the proof is that rule, and the study's own proof that a
+// saved row is the machine row (training-control snapshotMachineProvesPayload, its current-digest branch):
+// exactly one saved row has the id; its stored digest is the digest the authority holds for the item (the
+// one the annotation will carry); and the relay's projection of it gives that digest again.
+// Anything less is no proof, and the annotation waits for the machine side to publish the row (again: the relay
+// answers a row it holds as it did the first time).
+export function relaySavedRowProves(saved, item) {
+  const rows = saved.filter((row) => row?.evaluationId === item.evaluationId);
+  if (rows.length !== 1 || rows[0].payloadSha256 !== item.payloadSha256) return false;
+  try {
+    return projectTrainingSummary(rows[0]).payloadSha256 === item.payloadSha256;
+  } catch {
+    return false;
+  }
+}
+
+// What the annotation flush asks before it builds each envelope (#478): null to go on, or why to
+// hold. An annotation waits while its row is owed here and the relay's saved state does not prove the
+// relay keeps it (relaySavedRowProves). The row a publisher left behind when it died after the relay
+// answered, or the one this process published and could not mark, is owed here but is no reason to
+// wait: the relay has it, and its saved state proves it. Both the authority and the relay's state are
+// read afresh on every call — the flush rebuilds its envelope from the whole queue on every pass, and
+// an annotation sealed while an earlier pass was on the wire is in the next one. The relay's state is
+// read only when a row is owed, so the usual pass (every row published) reads the authority once more
+// than before and nothing else.
+export function annotationHoldCheck({ loadAuthority, loadRelayRows }) {
+  return () => {
+    let auth;
+    let owed;
+    try {
+      auth = loadAuthority();
+      owed = annotationRowsOwed(auth);
+    } catch {
+      // Not judged now, so nothing goes now: a later read may succeed and show the row owed.
+      return { reason: 'AUTHORITY_UNREADABLE', rows: 0 };
+    }
+    if (owed.length === 0) return null;
+    let saved;
+    try {
+      saved = loadRelayRows();
+    } catch {
+      return { reason: 'RELAY_STATE_UNREADABLE', rows: 0 };
+    }
+    const missing = owed.filter((evaluationId) => !relaySavedRowProves(saved, auth.items[evaluationId])).length;
+    return missing > 0 ? { reason: 'MACHINE_ROW_UNPUBLISHED', rows: missing } : null;
+  };
+}
+
+// The check as the loop wires it. The authority is the game directory's own — the one the machine flush owes its rows
+// from, not the store's and not the lock directory's — and the relay's state is the whole training list of the file the
+// relay saves in that directory before it answers a publish (the coach's snapshot file, `coachSnapshotPath`). `storeDir`
+// only opens the control.
+export function annotationHoldFor({ root, storeDir }) {
+  return annotationHoldCheck({
+    loadAuthority: () => createTrainingControl({ storeDir }).loadAuthority(root),
+    loadRelayRows: () => relaySavedTraining(path.join(root, 'ui-snapshot.json')),
+  });
+}
+
+// The flush's stop test (#478), asked at the top of every pass, after the flush has its place in
+// the shared publish queue and right before it builds its envelope: the finalization deadline
+// first (it never reads the authority), then the hold. `held()` is what the last pass was held for.
+export function annotationFlushGuard({ publishStopped, hold }) {
+  let held = null;
+  return {
+    shouldStop: () => {
+      if (publishStopped()) return true;
+      held = hold();
+      return held !== null;
+    },
+    held: () => held,
+  };
+}
+
+// The last annotation flush of a game (the finalize drain, the review waiver's settle). An annotation
+// whose row the relay does not hold is held back, and nothing sends it later — a finished game is not
+// resumed into publishing — so the machine side gets one more ordinary flush here (`settle`: the call
+// finalize step 5.4 made) and the flush is asked again. That flush resends a machine attempt a failed
+// publish left recorded (ATTEMPT_PENDING, --retry) and a row that never went; before the hold, the
+// annotation flush's own publish did the first of those on its way to the annotation. What it latches
+// is the machine publisher's halt alone (the annotation flush still runs), and what the relay took
+// before it failed releases the hold at the second look. Out of time (`stopped`: the finalization's
+// deadline, or a stop request), the first look is the last one — and a second look that says nothing
+// once the time is gone may have been stopped before it judged anything, so the first look's word
+// stands. What is still held then stays queued, and the game says so.
+export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, notice }) {
+  return async () => {
+    let outcome = await flush();
+    if (outcome?.error === 'MACHINE_ROW_UNPUBLISHED' && !stopped()) {
+      try {
+        await settle();
+      } catch { /* the next look judges what the settlement did */ }
+      if (!stopped()) {
+        const second = await flush();
+        if (second !== null || !stopped()) outcome = second;
+      }
+    }
+    if (outcome?.error === 'MACHINE_ROW_UNPUBLISHED') {
+      notice(`training annotation publish held: MACHINE_ROW_UNPUBLISHED (${outcome.rows})`);
+    } else if (outcome?.error === 'AUTHORITY_UNREADABLE' || outcome?.error === 'RELAY_STATE_UNREADABLE') {
+      notice(`training annotation publish held: ${outcome.error}`);
+    }
+    return outcome;
+  };
+}
+
+// The training work that closes a finalization, in the one order it runs in (the finalize drain and the review waiver both
+// run this list): the machine rows, then the annotations that follow their rows, then the consumers. The consumers come
+// last on purpose. They have no stop test of their own — a pass takes the training lock and rewrites the authority once
+// per item — so run in front of the flushes they would spend the time those flushes need, while a pass run after them
+// only ever spends what is left. (Everything per-hand consumption already took makes that last pass a rewrite.)
+export function trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow }) {
+  return [
+    ['training', flushTrainingPublish],
+    ['annotations', flushAnnotationPublishFinal],
+    ['training-consume', consumeTrainingNow],
+  ];
 }
 
 export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle = null, resolver = createProductionResolver({ preferred: null }), opts = {} }) {
@@ -3979,15 +4132,21 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     return null;
   };
 
+  // A machine flush that failed is swallowed above (logged, its rows stay queued), so the annotation
+  // flush must not send an annotation ahead of its own row (#478). The annotations stay queued; the
+  // next flush that finds the row published (the next hand's pipeline, the finalize drain) sends them.
+  const annotationHold = annotationHoldFor({ root, storeDir });
+
   const flushAnnotationPublish = async () => {
     if (!trainingOn) return null;
     if (annotationPublishHalt) return { error: annotationPublishHalt, skipped: true };
     const loop = readLoopState();
+    const guard = annotationFlushGuard({ publishStopped, hold: annotationHold });
     try {
       await flushAnnotationEnvelope(root, {
         gameEpoch: loop?.gameEpoch,
         storeDir,
-        shouldStop: publishStopped,
+        shouldStop: guard.shouldStop,
         executePublish,
         retirePending: settleRejectedPendingAnnotation,
         onNotice: appendNotice,
@@ -4004,6 +4163,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         appendNotice(`training annotation publish halt: ${error.code}`);
       }
       return { error: error.code ?? 'ERROR' };
+    }
+    const held = guard.held();
+    if (held) {
+      log('training-annotation-held', { reason: held.reason, rows: held.rows });
+      return { error: held.reason, rows: held.rows };
     }
     return null;
   };
@@ -4032,6 +4196,15 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     }
     return null;
   };
+
+  // The last annotation flush of a game: finalize step 5.5 and the review waiver's 'annotations' step.
+  const flushAnnotationPublishFinal = annotationFlushAtFinalization({
+    flush: flushAnnotationPublish,
+    settle: flushTrainingPublish,
+    // Out of time: the deadline, or a stop requested meanwhile (neither starts another publisher).
+    stopped: () => publishStopped() || stopRequested,
+    notice: (text) => appendNotice(text),
+  });
 
   const solveInFlight = new Set();
 
@@ -8129,9 +8302,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         ['training-attempt', retryUnresolvedTrainingAttempt],
         ['game-over-view', ensureGameOverViewPublished],
         ['coach-queue', drainQueuedCoachPublications],
-        ['training', flushTrainingPublish],
-        ['annotations', flushAnnotationPublish],
-        ['training-consume', consumeTrainingNow],
+        ...trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow }),
       ]) {
         let outcome = null;
         try {
@@ -8352,9 +8523,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       await retryUnresolvedTrainingAttempt();
       await ensureGameOverViewPublished();
       await drainQueuedCoachPublications();
-      await flushTrainingPublish();
-      await flushAnnotationPublish();
-      await consumeTrainingNow();
+      for (const [, settle] of trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow })) {
+        await settle();
+      }
     } catch (error) {
       if (error.code === 'COACH_RECONCILE_PENDING') {
         writeLoopState({

@@ -13,7 +13,7 @@ import { KERNEL_LIMITS, prepareKernelSpot } from '../training/solver/kernel-tree
 import { BASE_BYTES, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
 import { chipUtility } from '../training/solver/kernel-utility.js';
 import { WORKER_LIMITS, createWorkerSolver, defaultCreateWorker, workerOptions } from '../tools/solver-workers.js';
-import { createWorkerHandler } from '../tools/solver-worker-thread.js';
+import { PROTOCOL, createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { CHIP, FILL, beforeCalls, copyOf, deafen, kernelBytes, presetSpec, referenceBytes, referenceFor, ruin, spec, utilityTable } from './helpers/solver-kernel-fixtures.mjs';
 
@@ -310,7 +310,7 @@ test('a start that fails ends what it started and rejects; the rejection can ret
   assert.equal(second.created.length, 1);
   assert.ok(second.created[0].exited);
   // A worker fails its init with a kernel code.
-  const init = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { protocol: 1, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no' } : message) });
+  const init = fakeWorkers({ tamper: ({ message }) => (message.type === 'ready' ? { protocol: PROTOCOL, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no' } : message) });
   await assert.rejects(createWorkerSolver({ kernelSpot, threads: 2, createWorker: init.createWorker, ...FAST }), { code: 'SOLVER_TOO_LARGE' });
   assert.ok(init.created.every((worker) => worker.exited));
   // A worker reports storage other than the estimate: bytes and cells both, or either one alone.
@@ -397,7 +397,7 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, type: 'pages' })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, buffer: message.buffer.subarray(1) })) });
   await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, seq: message.seq - 1 })) });
-  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, protocol: 2 })) });
+  await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval((message) => ({ ...message, protocol: PROTOCOL + 1 })) });
   // No message at all, and a function that carries an answer's fields.
   for (const change of [() => 7, (message) => Object.assign(() => {}, message)]) {
     await failing({ threads: 2, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: onEval(change) });
@@ -427,11 +427,11 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
     await failing({ threads: 1, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'done' ? { ...message, iteration } : message) });
   }
   await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'value' ? { ...message, gap: NaN } : message) });
-  await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'value' ? { protocol: 1, seq: message.seq, type: 'value', gains: [0.1] } : message) });
+  await failing({ threads: 1, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED', tamper: ({ message }) => (message.type === 'value' ? { protocol: PROTOCOL, seq: message.seq, type: 'value', gains: [0.1] } : message) });
   // The two gains of a general utility, one of them a hole.
   const general = prepareKernelSpot(TURN);
   await failing({ threads: 1, kernelSpot: general, options: { utility: utilityTable(general, CHIP) }, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED',
-    tamper: ({ message }) => (message.type === 'value' ? { protocol: 1, seq: message.seq, type: 'value', gains: [, 0.25] } : message) }); // eslint-disable-line no-sparse-arrays
+    tamper: ({ message }) => (message.type === 'value' ? { protocol: PROTOCOL, seq: message.seq, type: 'value', gains: [, 0.25] } : message) }); // eslint-disable-line no-sparse-arrays
   // A worker's own error and a message it sent that cannot be read (Worker events, not protocol messages).
   for (const threads of [1, 2]) {
     await failing({ threads, code: 'SOLVER_WORKER_FAILED',
@@ -458,7 +458,7 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   // The second gain alone a hole, or not a number; the first alone not a number; a finite negative gap.
   for (const gains of [[0.25, , ], [0.25, NaN], [NaN, 0.25], [0.25, -0.5]]) { // eslint-disable-line no-sparse-arrays
     await failing({ threads: 1, kernelSpot: general, options: { utility: utilityTable(general, CHIP) }, act: (solver) => solver.exploitability(), code: 'SOLVER_WORKER_FAILED',
-      tamper: ({ message }) => (message.type === 'value' ? { protocol: 1, seq: message.seq, type: 'value', gains } : message) });
+      tamper: ({ message }) => (message.type === 'value' ? { protocol: PROTOCOL, seq: message.seq, type: 'value', gains } : message) });
   }
   const onValue = (change) => ({ message }) => (message.type === 'value' ? { ...message, ...change } : message);
   for (const change of [{ gap: -0.5 }, { gap: Infinity }, { gap: '0.5' }, { gains: [0.25, 0.25] }, { gains: null }]) {
@@ -483,7 +483,7 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
     await failing({ threads, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
       tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? { ...message, type: unprintable() } : message) });
     await failing({ threads, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
-      tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? { protocol: 1, seq: message.seq, type: 'error', message: unprintable() } : message) });
+      tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? { protocol: PROTOCOL, seq: message.seq, type: 'error', message: unprintable() } : message) });
     // A type in a list, which reads as it: neither the answer asked for nor a worker's error with a code.
     for (const change of [(message) => ({ type: [message.type] }), () => ({ type: ['error'], code: 'SOLVER_TOO_LARGE', message: 'no' })]) {
       await failing({ threads, act: (solver) => solver.iterate(), code: 'SOLVER_WORKER_FAILED',
@@ -498,7 +498,7 @@ test('every protocol fault breaks the solve: an exit, a wrong answer, a stale an
   for (const threads of [1, 2]) {
     for (const [given, code] of [['SOLVER_TOO_LARGE', 'SOLVER_TOO_LARGE'], ['ERR_OTHER', 'SOLVER_WORKER_FAILED'], [['SOLVER_TOO_LARGE'], 'SOLVER_WORKER_FAILED'], [undefined, 'SOLVER_WORKER_FAILED']]) {
       await failing({ threads, act: (solver) => solver.iterate(), code,
-        tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? { protocol: 1, seq: message.seq, type: 'error', code: given, message: 'no' } : message) });
+        tamper: ({ message }) => (message.type === 'done' || message.type === 'outs' ? { protocol: PROTOCOL, seq: message.seq, type: 'error', code: given, message: 'no' } : message) });
     }
   }
   // Silence past the round trip.
@@ -1037,7 +1037,7 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
   const talk = (role) => {
     const answers = [];
     const handle = createWorkerHandler(role, (message) => answers.push(message));
-    return (message) => { answers.length = 0; handle({ protocol: 1, seq: 9, ...message }); return answers.length ? answers[0] : null; };
+    return (message) => { answers.length = 0; handle({ protocol: PROTOCOL, seq: 9, ...message }); return answers.length ? answers[0] : null; };
   };
   const init = { shard: { type: 'init', spot: kernelSpot, utility, entries: entries[0] }, whole: { type: 'init', spot: kernelSpot, utility } };
   const work = { shard: evaluate, whole: { type: 'iterate' } };
@@ -1049,7 +1049,7 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
     const say = talk(role);
     refused(say(work[role]), /out of turn/);
     for (const type of [['init'], ['close']]) refused(say({ ...init[role], type }), /no type/);
-    for (const protocol of [2, '1', true, [1], undefined]) refused(say({ ...init[role], protocol }), /protocol/);
+    for (const protocol of [PROTOCOL - 1, PROTOCOL + 1, String(PROTOCOL), true, [PROTOCOL], undefined]) refused(say({ ...init[role], protocol }), /protocol/);
     assert.equal(say(init[role]).type, 'ready');
     refused(say(init[role]), /out of turn/);
     assert.notEqual(say(work[role]).type, 'error');
@@ -1088,7 +1088,7 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
   for (const role of ['other', undefined, ['whole'], ['shard'], new String('whole')]) assert.throws(() => createWorkerHandler(role, () => {}), { code: 'SOLVER_INTERNAL', message: 'worker role' });
   // No message at all is answered too.
   const answers = [];
-  for (const message of [null, Object.assign(() => {}, { protocol: 1, seq: 4, ...init.whole })]) {
+  for (const message of [null, Object.assign(() => {}, { protocol: PROTOCOL, seq: 4, ...init.whole })]) {
     answers.length = 0;
     createWorkerHandler('whole', (answer) => answers.push(answer))(message);
     assert.deepEqual([answers[0].type, answers[0].code], ['error', 'SOLVER_INTERNAL']);
@@ -1096,7 +1096,7 @@ test('a worker takes its messages in turn: init once, the requests of its role, 
   // So is one that cannot be read, whichever field.
   for (const field of ['seq', 'protocol', 'type']) {
     answers.length = 0;
-    const message = { protocol: 1, seq: 4, type: 'init' };
+    const message = { protocol: PROTOCOL, seq: 4, type: 'init' };
     Object.defineProperty(message, field, { get() { throw new Error('unreadable'); } });
     createWorkerHandler('whole', (answer) => answers.push(answer))(message);
     assert.deepEqual([answers.length, answers[0].type, answers[0].code], [1, 'error', 'SOLVER_INTERNAL'], field);
@@ -1118,7 +1118,7 @@ test('a thread that is not a worker of the kernel may import the worker module: 
 test('what goes wrong after the first failure or a close does not replace its reason', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   // The first worker says it ran out of memory; then the other one dies.
-  const fakes = fakeWorkers({ tamper: ({ message }) => (message.type === 'outs' ? { protocol: 1, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no memory' } : message) });
+  const fakes = fakeWorkers({ tamper: ({ message }) => (message.type === 'outs' ? { protocol: PROTOCOL, seq: message.seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no memory' } : message) });
   const solver = await createWorkerSolver({ kernelSpot, threads: 2, createWorker: fakes.createWorker, ...FAST });
   await assert.rejects(solver.iterate(), { code: 'SOLVER_TOO_LARGE' });
   fakes.created[1].emit('error', new Error('later'));
@@ -1140,7 +1140,7 @@ test('a worker answers whatever goes wrong in it: an allocation that failed as t
       [Object.assign(new Error('mine'), { code: 'SOLVER_SPEC_INVALID' }), 'SOLVER_SPEC_INVALID'], [Symbol('odd'), 'SOLVER_INTERNAL'], [Object.create(null), 'SOLVER_INTERNAL']]) {
       const answers = [];
       const handle = createWorkerHandler(role, (message) => answers.push(message));
-      handle({ protocol: 1, seq: 5, type: 'init', get spot() { throw thrown; } });
+      handle({ protocol: PROTOCOL, seq: 5, type: 'init', get spot() { throw thrown; } });
       assert.equal(answers.length, 1);
       assert.deepEqual([answers[0].type, answers[0].seq, answers[0].code, typeof answers[0].message], ['error', 5, code, 'string']);
     }
@@ -1157,7 +1157,7 @@ test('a worker whose end is never seen stays owned: close() says so, and the nex
   assert.ok(fakes.created.every((worker) => worker.terminateCalls === 1));
   await assert.rejects(solver.iterate(), { code: 'SOLVER_CLOSED' });
   // An answer that still arrives from it changes nothing and asks nothing.
-  fakes.created[0].emit('message', { protocol: 1, seq: 1, type: 'outs' });
+  fakes.created[0].emit('message', { protocol: PROTOCOL, seq: 1, type: 'outs' });
   assert.ok(fakes.created.every((worker) => worker.terminateCalls === 1));
   fakes.created.forEach((worker) => { worker.terminateOverride = null; });
   assert.deepEqual(await solver.close(), { confirmed: true });
@@ -1286,9 +1286,9 @@ test('the spare child-vector buffer goes back to its own player when the two ran
   for (const [more, kept] of [[null, false], [0, true], [1, false], [-1, false]]) {
     const answers = [];
     const handle = createWorkerHandler('shard', (message) => answers.push(message));
-    handle({ protocol: 1, seq: 1, type: 'init', spot: kernelSpot, utility: chipUtility(kernelSpot), lanes: null, entries });
+    handle({ protocol: PROTOCOL, seq: 1, type: 'init', spot: kernelSpot, utility: chipUtility(kernelSpot), lanes: null, entries });
     const spare = more === null ? undefined : new Float64Array(entries.length * n[0] + more).fill(7);
-    handle({ protocol: 1, seq: 2, type: 'eval', previous: 0, pl: 0, mode: 0, reach, spare });
+    handle({ protocol: PROTOCOL, seq: 2, type: 'eval', previous: 0, pl: 0, mode: 0, reach, spare });
     const { type, buffer } = answers[1];
     assert.deepEqual([type, buffer.length, buffer === spare], ['outs', entries.length * n[0], kept], `${more} cells more`);
     first ??= buffer;
