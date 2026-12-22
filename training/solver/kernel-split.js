@@ -148,9 +148,9 @@ export function valuesQuery(spot, plan, address, pl, opp) {
 }
 
 /** A transport that evaluates every entry in this thread: one shard part holding them all. */
-export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null }) {
+export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null, locks = null }) {
   if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
-  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding });
+  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding, locks });
   const count = plan.entries[0].length;
   const outs = [new Float64Array(count * shard.size[0]), new Float64Array(count * shard.size[1])];
   return {
@@ -424,14 +424,15 @@ export function canonicalPageCells(plan) {
  * A solve in this thread (threads: 0): the upper part, a shard of every entry, the split order. `binding` (shared
  * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages. `check`, if
  * given, is called wherever the storage is checked (before an operation, before its result is taken, before the pages
- * are given out) and may end the solve through solver.breakWith.
+ * are given out) and may end the solve through solver.breakWith. `locks` (kernel.js checkLocks) are the decisions whose
+ * player does not choose.
  */
-export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null, check = null }) {
+export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null, check = null, locks = null }) {
   const spot = ownSpot(given);
   const internal = checkUtility(spot, utility ?? chipUtility(spot));
   const plan = planSplit(spot, { threads: 0 });
-  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding });
-  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding });
+  const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding, locks });
+  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding, locks });
   // The storage is out of these hands: shared, or given out by pages(). A buffer transferred elsewhere leaves its
   // array empty, which would be solved on as nothing.
   const own = () => canonicalPages(plan, upper.pages(), [transport.shard.pages()]);
@@ -585,9 +586,10 @@ export function queryTableBytes(spot) {
  * What one solve holds at once, from preparation to the export of its storage, for `threads` (0: this thread, 1: one
  * whole worker, 2+: shard workers). The storage, the strength tables and the scratch memory are exact (the bytes the
  * parts allocate); messages and templates are estimates; the fixed base of a process and of a worker is measured.
- * Returns { total, storage, coordinator: {...}, workers: [{...}] }, each holder with its share.
+ * Returns { total, storage, coordinator: {...}, workers: [{...}] }, each holder with its share; with `locks` also what
+ * they take, `locks`, counted once in `total` and in nobody's share (one copy on shared memory, whoever reads it).
  */
-export function estimateKernelBytes(given, { threads = 0, lanes = null, general = false } = {}) {
+export function estimateKernelBytes(given, { threads = 0, lanes = null, general = false, locks = null } = {}) {
   const spot = ownSpot(given);
   const plan = planSplit(spot, { threads });
   const n = spot.layout.counts;
@@ -643,5 +645,7 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   }
   coordinator.total = total(coordinator);
   for (const share of workers) share.total = total(share);
-  return { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0), storage: spot.layout.cells * 8, coordinator, workers };
+  const lockBytes = locks === null ? 0 : locks.index.byteLength + locks.cells.byteLength;
+  return { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0) + lockBytes, storage: spot.layout.cells * 8, coordinator, workers,
+    ...(locks === null ? {} : { locks: lockBytes }) };
 }

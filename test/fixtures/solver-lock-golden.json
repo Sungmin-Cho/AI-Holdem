@@ -1,0 +1,1297 @@
+{
+ "iterations": 12,
+ "spots": {
+  "turn light": {
+   "storage": "dc644e856da884defbf8a45394a57ac66edebe7c237c74ef2e81482393f9cfff",
+   "exploitability": "3fdf0a2c76948670",
+   "gameValue": [
+    "400481187a605603",
+    "c00481187a605603"
+   ],
+   "bytes": 67898880,
+   "memory": {
+    "0/null": {
+     "total": 67898880,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 632000,
+      "tables": 19200,
+      "scratch": 20688,
+      "messages": 80880,
+      "templates": 37248,
+      "base": 67108864,
+      "total": 67898880
+     },
+     "workers": []
+    },
+    "0/0": {
+     "total": 67891952,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 632000,
+      "tables": 19200,
+      "scratch": 13760,
+      "messages": 80880,
+      "templates": 37248,
+      "base": 67108864,
+      "total": 67891952
+     },
+     "workers": []
+    },
+    "0/4": {
+     "total": 67898880,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 632000,
+      "tables": 19200,
+      "scratch": 20688,
+      "messages": 80880,
+      "templates": 37248,
+      "base": 67108864,
+      "total": 67898880
+     },
+     "workers": []
+    },
+    "1/null": {
+     "total": 93083328,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 18624,
+      "base": 67108864,
+      "total": 67127488
+     },
+     "workers": [
+      {
+       "storage": 632000,
+       "tables": 19200,
+       "scratch": 20688,
+       "messages": 80880,
+       "templates": 37248,
+       "base": 25165824,
+       "total": 25955840
+      }
+     ]
+    },
+    "1/0": {
+     "total": 93076400,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 18624,
+      "base": 67108864,
+      "total": 67127488
+     },
+     "workers": [
+      {
+       "storage": 632000,
+       "tables": 19200,
+       "scratch": 13760,
+       "messages": 80880,
+       "templates": 37248,
+       "base": 25165824,
+       "total": 25948912
+      }
+     ]
+    },
+    "1/4": {
+     "total": 93083328,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 18624,
+      "base": 67108864,
+      "total": 67127488
+     },
+     "workers": [
+      {
+       "storage": 632000,
+       "tables": 19200,
+       "scratch": 20688,
+       "messages": 80880,
+       "templates": 37248,
+       "base": 25165824,
+       "total": 25955840
+      }
+     ]
+    },
+    "2/null": {
+     "total": 118377664,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 2240,
+      "tables": 0,
+      "scratch": 6352,
+      "messages": 88560,
+      "templates": 27936,
+      "base": 67108864,
+      "total": 67233952
+     },
+     "workers": [
+      {
+       "storage": 314880,
+       "tables": 9600,
+       "scratch": 14336,
+       "messages": 39280,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25571856
+      },
+      {
+       "storage": 314880,
+       "tables": 9600,
+       "scratch": 14336,
+       "messages": 39280,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25571856
+      }
+     ]
+    },
+    "2/0": {
+     "total": 118363808,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 2240,
+      "tables": 0,
+      "scratch": 6352,
+      "messages": 88560,
+      "templates": 27936,
+      "base": 67108864,
+      "total": 67233952
+     },
+     "workers": [
+      {
+       "storage": 314880,
+       "tables": 9600,
+       "scratch": 7408,
+       "messages": 39280,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25564928
+      },
+      {
+       "storage": 314880,
+       "tables": 9600,
+       "scratch": 7408,
+       "messages": 39280,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25564928
+      }
+     ]
+    },
+    "2/4": {
+     "total": 118377664,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 2240,
+      "tables": 0,
+      "scratch": 6352,
+      "messages": 88560,
+      "templates": 27936,
+      "base": 67108864,
+      "total": 67233952
+     },
+     "workers": [
+      {
+       "storage": 314880,
+       "tables": 9600,
+       "scratch": 14336,
+       "messages": 39280,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25571856
+      },
+      {
+       "storage": 314880,
+       "tables": 9600,
+       "scratch": 14336,
+       "messages": 39280,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25571856
+      }
+     ]
+    },
+    "4/null": {
+     "total": 168795616,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 2240,
+      "tables": 0,
+      "scratch": 6352,
+      "messages": 88560,
+      "templates": 27936,
+      "base": 67108864,
+      "total": 67233952
+     },
+     "workers": [
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      }
+     ]
+    },
+    "4/0": {
+     "total": 168767904,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 2240,
+      "tables": 0,
+      "scratch": 6352,
+      "messages": 88560,
+      "templates": 27936,
+      "base": 67108864,
+      "total": 67233952
+     },
+     "workers": [
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 7408,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25383488
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 7408,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25383488
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 7408,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25383488
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 7408,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25383488
+      }
+     ]
+    },
+    "4/4": {
+     "total": 168795616,
+     "storage": 632000,
+     "coordinator": {
+      "storage": 2240,
+      "tables": 0,
+      "scratch": 6352,
+      "messages": 88560,
+      "templates": 27936,
+      "base": 67108864,
+      "total": 67233952
+     },
+     "workers": [
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      },
+      {
+       "storage": 157440,
+       "tables": 4800,
+       "scratch": 14336,
+       "messages": 20080,
+       "templates": 27936,
+       "base": 25165824,
+       "total": 25390416
+      }
+     ]
+    }
+   }
+  },
+  "turn standard": {
+   "storage": "5fd4020ff9f66db899135f0864fa353b56098d3c7373d067bc30ff3c99700825",
+   "exploitability": "3fee88b70a20e74c",
+   "gameValue": [
+    "401e0abd47d3c8be",
+    "c01e0abd47d3c8c3"
+   ],
+   "bytes": 68754688,
+   "memory": {
+    "0/null": {
+     "total": 68754688,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 1266560,
+      "tables": 19200,
+      "scratch": 31984,
+      "messages": 242640,
+      "templates": 85440,
+      "base": 67108864,
+      "total": 68754688
+     },
+     "workers": []
+    },
+    "0/0": {
+     "total": 68740688,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 1266560,
+      "tables": 19200,
+      "scratch": 17984,
+      "messages": 242640,
+      "templates": 85440,
+      "base": 67108864,
+      "total": 68740688
+     },
+     "workers": []
+    },
+    "0/4": {
+     "total": 68754688,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 1266560,
+      "tables": 19200,
+      "scratch": 31984,
+      "messages": 242640,
+      "templates": 85440,
+      "base": 67108864,
+      "total": 68754688
+     },
+     "workers": []
+    },
+    "1/null": {
+     "total": 93963232,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 42720,
+      "base": 67108864,
+      "total": 67151584
+     },
+     "workers": [
+      {
+       "storage": 1266560,
+       "tables": 19200,
+       "scratch": 31984,
+       "messages": 242640,
+       "templates": 85440,
+       "base": 25165824,
+       "total": 26811648
+      }
+     ]
+    },
+    "1/0": {
+     "total": 93949232,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 42720,
+      "base": 67108864,
+      "total": 67151584
+     },
+     "workers": [
+      {
+       "storage": 1266560,
+       "tables": 19200,
+       "scratch": 17984,
+       "messages": 242640,
+       "templates": 85440,
+       "base": 25165824,
+       "total": 26797648
+      }
+     ]
+    },
+    "1/4": {
+     "total": 93963232,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 42720,
+      "base": 67108864,
+      "total": 67151584
+     },
+     "workers": [
+      {
+       "storage": 1266560,
+       "tables": 19200,
+       "scratch": 31984,
+       "messages": 242640,
+       "templates": 85440,
+       "base": 25165824,
+       "total": 26811648
+      }
+     ]
+    },
+    "2/null": {
+     "total": 119475024,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 7040,
+      "tables": 0,
+      "scratch": 8816,
+      "messages": 265680,
+      "templates": 64080,
+      "base": 67108864,
+      "total": 67454480
+     },
+     "workers": [
+      {
+       "storage": 629760,
+       "tables": 9600,
+       "scratch": 23168,
+       "messages": 117840,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 26010272
+      },
+      {
+       "storage": 629760,
+       "tables": 9600,
+       "scratch": 23168,
+       "messages": 117840,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 26010272
+      }
+     ]
+    },
+    "2/0": {
+     "total": 119447024,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 7040,
+      "tables": 0,
+      "scratch": 8816,
+      "messages": 265680,
+      "templates": 64080,
+      "base": 67108864,
+      "total": 67454480
+     },
+     "workers": [
+      {
+       "storage": 629760,
+       "tables": 9600,
+       "scratch": 9168,
+       "messages": 117840,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25996272
+      },
+      {
+       "storage": 629760,
+       "tables": 9600,
+       "scratch": 9168,
+       "messages": 117840,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25996272
+      }
+     ]
+    },
+    "2/4": {
+     "total": 119475024,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 7040,
+      "tables": 0,
+      "scratch": 8816,
+      "messages": 265680,
+      "templates": 64080,
+      "base": 67108864,
+      "total": 67454480
+     },
+     "workers": [
+      {
+       "storage": 629760,
+       "tables": 9600,
+       "scratch": 23168,
+       "messages": 117840,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 26010272
+      },
+      {
+       "storage": 629760,
+       "tables": 9600,
+       "scratch": 23168,
+       "messages": 117840,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 26010272
+      }
+     ]
+    },
+    "4/null": {
+     "total": 169986448,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 7040,
+      "tables": 0,
+      "scratch": 8816,
+      "messages": 265680,
+      "templates": 64080,
+      "base": 67108864,
+      "total": 67454480
+     },
+     "workers": [
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      }
+     ]
+    },
+    "4/0": {
+     "total": 169930448,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 7040,
+      "tables": 0,
+      "scratch": 8816,
+      "messages": 265680,
+      "templates": 64080,
+      "base": 67108864,
+      "total": 67454480
+     },
+     "workers": [
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 9168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25618992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 9168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25618992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 9168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25618992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 9168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25618992
+      }
+     ]
+    },
+    "4/4": {
+     "total": 169986448,
+     "storage": 1266560,
+     "coordinator": {
+      "storage": 7040,
+      "tables": 0,
+      "scratch": 8816,
+      "messages": 265680,
+      "templates": 64080,
+      "base": 67108864,
+      "total": 67454480
+     },
+     "workers": [
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      },
+      {
+       "storage": 314880,
+       "tables": 4800,
+       "scratch": 23168,
+       "messages": 60240,
+       "templates": 64080,
+       "base": 25165824,
+       "total": 25632992
+      }
+     ]
+    }
+   }
+  },
+  "river standard": {
+   "storage": "5761a52ebc57f70b4f2a34a69ab17bce119790b4dbb3b851662804f8c532a3cd",
+   "exploitability": "3fc95c0c7cf359a8",
+   "gameValue": [
+    "bfd622fb47f013bf",
+    "3fd622fb47f013be"
+   ],
+   "bytes": 67856524,
+   "memory": {
+    "0/null": {
+     "total": 67856524,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 171760,
+      "tables": 11300,
+      "scratch": 543328,
+      "messages": 0,
+      "templates": 21272,
+      "base": 67108864,
+      "total": 67856524
+     },
+     "workers": []
+    },
+    "0/0": {
+     "total": 67568156,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 171760,
+      "tables": 11300,
+      "scratch": 254960,
+      "messages": 0,
+      "templates": 21272,
+      "base": 67108864,
+      "total": 67568156
+     },
+     "workers": []
+    },
+    "0/4": {
+     "total": 67856524,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 171760,
+      "tables": 11300,
+      "scratch": 543328,
+      "messages": 0,
+      "templates": 21272,
+      "base": 67108864,
+      "total": 67856524
+     },
+     "workers": []
+    },
+    "1/null": {
+     "total": 93032984,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 543328,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25913484
+      }
+     ]
+    },
+    "1/0": {
+     "total": 92744616,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 254960,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25625116
+      }
+     ]
+    },
+    "1/4": {
+     "total": 93032984,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 543328,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25913484
+      }
+     ]
+    },
+    "2/null": {
+     "total": 93032984,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 543328,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25913484
+      }
+     ]
+    },
+    "2/0": {
+     "total": 92744616,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 254960,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25625116
+      }
+     ]
+    },
+    "2/4": {
+     "total": 93032984,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 543328,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25913484
+      }
+     ]
+    },
+    "4/null": {
+     "total": 93032984,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 543328,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25913484
+      }
+     ]
+    },
+    "4/0": {
+     "total": 92744616,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 254960,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25625116
+      }
+     ]
+    },
+    "4/4": {
+     "total": 93032984,
+     "storage": 171760,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 10636,
+      "base": 67108864,
+      "total": 67119500
+     },
+     "workers": [
+      {
+       "storage": 171760,
+       "tables": 11300,
+       "scratch": 543328,
+       "messages": 0,
+       "templates": 21272,
+       "base": 25165824,
+       "total": 25913484
+      }
+     ]
+    }
+   }
+  },
+  "half street": {
+   "storage": "ca203262fa6f576eb5df4c171218c1820aaf7ad14a6acfbc1daac9a723cdcc8a",
+   "exploitability": "3fb39f8e30d9daf0",
+   "gameValue": [
+    "bfc3ccbe0a7db9c5",
+    "3fc3ccbe0a7db9d6"
+   ],
+   "bytes": 67113540,
+   "memory": {
+    "0/null": {
+     "total": 67113540,
+     "storage": 96,
+     "coordinator": {
+      "storage": 96,
+      "tables": 60,
+      "scratch": 1728,
+      "messages": 0,
+      "templates": 2792,
+      "base": 67108864,
+      "total": 67113540
+     },
+     "workers": []
+    },
+    "0/0": {
+     "total": 67113540,
+     "storage": 96,
+     "coordinator": {
+      "storage": 96,
+      "tables": 60,
+      "scratch": 1728,
+      "messages": 0,
+      "templates": 2792,
+      "base": 67108864,
+      "total": 67113540
+     },
+     "workers": []
+    },
+    "0/4": {
+     "total": 67115572,
+     "storage": 96,
+     "coordinator": {
+      "storage": 96,
+      "tables": 60,
+      "scratch": 3760,
+      "messages": 0,
+      "templates": 2792,
+      "base": 67108864,
+      "total": 67115572
+     },
+     "workers": []
+    },
+    "1/null": {
+     "total": 92280760,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 1728,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25170500
+      }
+     ]
+    },
+    "1/0": {
+     "total": 92280760,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 1728,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25170500
+      }
+     ]
+    },
+    "1/4": {
+     "total": 92282792,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 3760,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25172532
+      }
+     ]
+    },
+    "2/null": {
+     "total": 92280760,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 1728,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25170500
+      }
+     ]
+    },
+    "2/0": {
+     "total": 92280760,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 1728,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25170500
+      }
+     ]
+    },
+    "2/4": {
+     "total": 92282792,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 3760,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25172532
+      }
+     ]
+    },
+    "4/null": {
+     "total": 92280760,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 1728,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25170500
+      }
+     ]
+    },
+    "4/0": {
+     "total": 92280760,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 1728,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25170500
+      }
+     ]
+    },
+    "4/4": {
+     "total": 92282792,
+     "storage": 96,
+     "coordinator": {
+      "storage": 0,
+      "tables": 0,
+      "scratch": 0,
+      "messages": 0,
+      "templates": 1396,
+      "base": 67108864,
+      "total": 67110260
+     },
+     "workers": [
+      {
+       "storage": 96,
+       "tables": 60,
+       "scratch": 3760,
+       "messages": 0,
+       "templates": 2792,
+       "base": 25165824,
+       "total": 25172532
+      }
+     ]
+    }
+   }
+  }
+ }
+}
