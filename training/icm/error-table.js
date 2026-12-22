@@ -217,11 +217,11 @@ export function buildModelTable({ cells, samples, seed }) {
       const all = [...cell.stacks, ...cell.fieldStacks];
       const floor = cell.prizes.length < all.length ? 0 : cell.prizes[cell.prizes.length - 1];
       const truth = oracleEquities(all, cell.prizes.map((p) => p - floor)); // the excess over the guaranteed prize
-      // table (whole chips) and field apart: the subtotals and the total are checked on their exact sums
+      // table (whole chips) and field apart, on their exact sums
       const tableUnits = exactUnits(cell.stacks);
       const fieldUnits = exactUnits(cell.fieldStacks);
-      const totalChips = wholeChips(tableUnits + fieldUnits);
-      if (wholeChips(tableUnits) === null || wholeChips(fieldUnits) === null || totalChips === null) throw invalid('the chips of the table and of the field must each add up to a whole safe number of chips');
+      const totalChips = wholeChips(tableUnits + fieldUnits); // a whole total and a whole field leave a whole table
+      if (wholeChips(fieldUnits) === null || totalChips === null) throw invalid('the chips of the table and of the field must each add up to a whole safe number of chips');
       const models = estimateFieldModels({
         players: all.length, totalChips, table: { stacks: cell.stacks, hero: cell.hero }, prizes: cell.prizes, samples, seed,
       }, { minPlayers: 2 });

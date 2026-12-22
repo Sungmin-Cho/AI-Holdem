@@ -425,6 +425,8 @@ test('the model table checks the chips on their exact sums: a subtotal that only
   for (const fraction of [[0.25], [0.5], [0.25, 0.25], [2 ** -1074]]) refused([3, 3], [2 ** 52, ...fraction], `field 2^52 + ${fraction}`);
   // fractions that add up to a whole chip are a whole number of chips, and each chip counts
   assert.equal(build([3, 3], [2 ** 52, 0.25, 0.75]).cells[0].players, 5);
+  // a whole total does not make either side whole: the table and the field must each add up to whole chips
+  refused([2.5, 3], [10, 0.5], 'both sides carry half a chip');
   // the total, and each subtotal, has to be a safe whole number
   refused([3, 3], [Number.MAX_SAFE_INTEGER - 4], 'the total is 2^53 + 1');
   refused([2], [2 ** 53], 'the field is 2^53');

@@ -23,8 +23,8 @@ const relativeSumError = (values, whole) => {
   const gap = values.reduce((total, value) => total + unitsOf(value), 0n) - unitsOf(whole);
   return Number((gap < 0n ? -gap : gap) * 10n ** 30n / unitsOf(whole)) / 1e30;
 };
-// The largest error of that sum measured for twenty equal stacks (whole and fractional, short and full payout lists) is
-// 1.9e-15 of the pool; without the carried low bits it is up to 6.7e-12.
+// The largest error of that sum measured for up to twenty equal stacks (whole and fractional, short and full payout lists)
+// is 1.9e-15 of the pool; without the carried low bits it is up to 6.7e-12.
 const MEASURED_SUM_ERROR = 1.9e-15;
 const SUM_ERROR_MARGIN = 5;
 
@@ -67,19 +67,23 @@ test('the oracle goes to 20 players, refuses 21 and every bad input', () => {
   refuse('12', [1]);
 });
 
-test('past nine players every equity carries the low bits of its sum: twenty equal stacks give the pool back to 1e-14 of it', () => {
-  const lists = {
-    'four places': [100, 60, 40, 20],
-    'every place, falling': Array.from({ length: 20 }, (_, i) => 1000 * (20 - i)),
-    'every place, nearly flat': Array.from({ length: 20 }, (_, i) => 100000 - i),
-    'every place, huge': Array.from({ length: 20 }, (_, i) => Math.floor(1e14 / (i + 1))),
-    'every place, one unit': new Array(20).fill(1),
-  };
-  for (const [name, prizes] of Object.entries(lists)) {
-    for (const stack of [1000, 7, 0.3]) {
-      const got = oracleEquities(new Array(20).fill(stack), prizes);
-      const error = relativeSumError(got, sum(prizes));
-      assert.ok(error <= MEASURED_SUM_ERROR * SUM_ERROR_MARGIN, `${name}, stacks of ${stack}: ${error}`);
+test('past nine players every equity carries the low bits of its sum: eleven, twelve and twenty equal stacks give the pool back to 1e-14 of it', () => {
+  // the plain sums miss the bound from eleven equal stacks on (1.6e-14 of the pool at eleven, 3.4e-12 at twenty)
+  for (const n of [11, 12, 20]) {
+    const lists = {
+      'four places': [100, 60, 40, 20],
+      'every place, falling': Array.from({ length: n }, (_, i) => 1000 * (n - i)),
+      'every place, nearly flat': Array.from({ length: n }, (_, i) => 100000 - i),
+      'every place, huge': Array.from({ length: n }, (_, i) => Math.floor(1e14 / (i + 1))),
+      'every place, falling, huge': Array.from({ length: n }, (_, i) => (n - i) * 1e12),
+      'every place, one unit': new Array(n).fill(1),
+    };
+    for (const [name, prizes] of Object.entries(lists)) {
+      for (const stack of [1000, 7, 0.3]) {
+        const got = oracleEquities(new Array(n).fill(stack), prizes);
+        const error = relativeSumError(got, sum(prizes));
+        assert.ok(error <= MEASURED_SUM_ERROR * SUM_ERROR_MARGIN, `${n} players, ${name}, stacks of ${stack}: ${error}`);
+      }
     }
   }
 });
