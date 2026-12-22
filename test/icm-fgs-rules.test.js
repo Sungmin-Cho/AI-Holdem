@@ -37,6 +37,23 @@ test('depth 0 is icmEquities itself, bit for bit, on any input icmEquities takes
   }
 });
 
+test('depth 0 carries no resolution (it is exact by the definition of the shared ICM); every depth of 1 or more does', () => {
+  const request = { ...base, stacks: [1000, 700, 300] };
+  assert.ok(fgs({ ...request, depth: 0 }).values.every((row) => !('resolution' in row)));
+  assert.ok(fgs(request).values.every((row) => row.resolution > 0));
+});
+
+test('a seat exactly 16 times nearer to first prize than to the floor is still valued above the floor, not as what it falls short of first', () => {
+  // two seats of 16 to 1 with one prize of 17: the table value of the leader is 16, and 16 * (17 - 16) is 16
+  const stacks = [1600, 100];
+  const prizes = [17];
+  assert.deepEqual([...icmEquities(stacks, prizes)], [16, 1]);
+  const [leader, short] = fgs({ ...base, stacks, prizes }).values;
+  // above the floor the leader's values reach 17, so its noise bound is many times the short stack's; as a shortfall they
+  // would reach 2 and the two bounds would be alike
+  assert.ok(leader.resolution > 5 * short.resolution, `${leader.resolution} vs ${short.resolution}`);
+});
+
 test('the request is checked: shape, ranges, the prize pool of a rollout, the pair table and the decision fields', () => {
   refuses(() => fgs(null), 'FGS_INVALID');
   refuses(() => fgs({ ...base, stacks: [1000] }), 'FGS_INVALID');

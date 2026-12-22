@@ -32,46 +32,65 @@ const ZERO = q(0n);
 const toNumber = (a) => Number((a.n * (1n << 400n)) / a.d) / 2 ** 400;
 
 /**
- * The exact value of every seat of a hand that started with `start` and ended with `end` (whole chips), by the rules of the
- * module: the seats with chips share the top places by the Malmuth-Harville ICM, the seats the hand busted take the places
- * below them (a larger start stack finishes higher, equal ones share the places they cover). `prizes` is by place.
+ * The exact values of a rollout that played `hands` (each with its start and end stacks in whole chips) and ended with
+ * `last`, by the rules of the module: every hand banks the prize of each seat it busted, which takes the places below the
+ * seats still in (a larger start stack finishes higher, equal ones share the places they cover), and the seats that hold
+ * chips at the end share the top places by the Malmuth-Harville ICM. `prizes` is by place.
  */
-const cache = new Map(); // the same settled stacks recur across samples and across the two actions
-function exactValues(start, end, prizes) {
-  const key = `${start}|${end}|${prizes}`;
-  if (!cache.has(key)) cache.set(key, exactValuesOf(start, end, prizes));
-  return cache.get(key);
-}
-function exactValuesOf(start, end, prizes) {
-  const n = start.length;
-  const out = new Array(n).fill(ZERO);
-  const alive = [];
+const bits = (mask) => { let n = 0; for (let m = mask; m > 0; m &= m - 1) n += 1; return n; };
+const prizeOf = (prizes, place) => q(BigInt(prizes[place] ?? 0));
+function bustValues(start, end, prizes) {
+  const out = new Array(start.length).fill(ZERO);
   const busted = [];
-  for (let seat = 0; seat < n; seat += 1) (end[seat] > 0 ? alive : busted).push(seat);
-  const prize = (place) => q(BigInt(prizes[place] ?? 0));
-  if (alive.length === 1) out[alive[0]] = prize(0);
-  else {
-    const rest = (remaining, weight, place) => {
-      const total = remaining.reduce((sum, seat) => sum + BigInt(end[seat]), 0n);
-      for (const seat of remaining) {
-        const w = mul(weight, q(BigInt(end[seat]), total));
-        out[seat] = add(out[seat], mul(w, prize(place)));
-        if (remaining.length > 1) rest(remaining.filter((other) => other !== seat), w, place + 1);
-      }
-    };
-    rest(alive, q(1n), 0);
+  let playing = 0;
+  for (let seat = 0; seat < start.length; seat += 1) {
+    if (start[seat] === 0) continue;
+    playing += 1;
+    if (end[seat] === 0) busted.push(seat);
   }
-  const order = [...busted].sort((a, b) => start[a] - start[b]); // the worst first
-  let worst = n; // places are 1-based; `worst` is the last place of the group
+  const order = busted.sort((a, b) => start[a] - start[b]); // the worst first
+  let worst = playing; // places are 1-based; `worst` is the last place of the group
   for (let i = 0; i < order.length;) {
     let j = i + 1;
     while (j < order.length && start[order[j]] === start[order[i]]) j += 1;
     const best = worst - (j - i) + 1;
     let sum = ZERO;
-    for (let place = best; place <= worst; place += 1) sum = add(sum, prize(place - 1));
+    for (let place = best; place <= worst; place += 1) sum = add(sum, prizeOf(prizes, place - 1));
     for (let k = i; k < j; k += 1) out[order[k]] = div(sum, q(BigInt(j - i)));
     worst = best - 1;
     i = j;
+  }
+  return out;
+}
+const cache = new Map(); // the same settled stacks recur across samples and across the two actions
+/** The ICM of the seats that hold chips, over the subsets of the seats that took the top places (no order is listed). */
+function icmExact(stacks, prizes) {
+  const key = `${stacks}|${prizes}`;
+  let out = cache.get(key);
+  if (out !== undefined) return out;
+  out = new Array(stacks.length).fill(ZERO);
+  const alive = stacks.map((_, seat) => seat).filter((seat) => stacks[seat] > 0);
+  const probability = new Array(1 << alive.length).fill(ZERO);
+  probability[0] = q(1n);
+  for (let mask = 0; mask < probability.length - 1; mask += 1) {
+    if (probability[mask].n === 0n) continue;
+    const rest = alive.reduce((total, seat, j) => (mask & (1 << j) ? total : total + BigInt(stacks[seat])), 0n);
+    for (let j = 0; j < alive.length; j += 1) {
+      if (mask & (1 << j)) continue;
+      const w = mul(probability[mask], q(BigInt(stacks[alive[j]]), rest));
+      probability[mask | (1 << j)] = add(probability[mask | (1 << j)], w);
+      out[alive[j]] = add(out[alive[j]], mul(w, prizeOf(prizes, bits(mask))));
+    }
+  }
+  cache.set(key, out);
+  return out;
+}
+function exactRollout(hands, last, prizes) {
+  let out = icmExact(last, prizes);
+  for (const { start, end } of hands) {
+    if (!start.some((chips, seat) => chips > 0 && end[seat] === 0)) continue;
+    const banked = bustValues(start, end, prizes);
+    out = out.map((value, seat) => add(value, banked[seat]));
   }
   return out;
 }
@@ -133,7 +152,7 @@ function drawCase(rand) {
       stacks: [lead, int(1, 3), int(1, 3), lead + int(0, 1)], prizes: [2 * level, level, level], bb, seats: 4, button: int(0, 3), seed: int(1, 1000000), hand: pick(HANDS),
     };
   }
-  const seats = int(2, 4);
+  const seats = int(2, 5);
   // stacks: a leader much larger than the rest, a table of equals, a short stack among big ones, or small chips
   const style = pick(['leader', 'leader', 'equal', 'short', 'tiny']);
   let stacks;
@@ -151,7 +170,16 @@ function drawCase(rand) {
   for (let k = stacks.length - 1; k > 0; k -= 1) { const j = int(0, k); [stacks[k], stacks[j]] = [stacks[j], stacks[k]]; }
   const sorted = [...stacks].sort((a, b) => b - a);
   const bb = Math.max(2, Math.ceil(sorted[1] / 25), Math.ceil(sorted[0] / 1000));
-  // prizes: winner-take-all, satellite (equal top places), three levels, near-flat with a large base, or random
+  const prizes = drawPrizes(rand, seats);
+  return {
+    stacks, prizes, bb, seats, button: int(0, seats - 1), seed: int(1, 1000000), hand: pick(HANDS),
+  };
+}
+
+// prizes: winner-take-all, satellite (equal top places), three levels, near-flat with a large base, or random
+function drawPrizes(rand, seats) {
+  const int = (low, high) => low + Math.floor(rand() * (high - low + 1));
+  const pick = (list) => list[int(0, list.length - 1)];
   const kind = pick(['wta', 'sat', 'three', 'base', 'random', 'three']);
   const cap = Math.floor(POOL / Math.max(2, seats));
   let prizes;
@@ -171,9 +199,7 @@ function drawCase(rand) {
     prizes.sort((a, b) => b - a);
   }
   if (prizes.reduce((sum, x) => sum + x, 0) > POOL) prizes = [Math.floor(POOL / 2)];
-  return {
-    stacks, prizes, bb, seats, button: int(0, seats - 1), seed: int(1, 1000000), hand: pick(HANDS),
-  };
+  return prizes;
 }
 
 const heroOf = (seats, button) => (seats === 2 ? button : (button + 3) % seats); // the first to act
@@ -208,6 +234,16 @@ const FIXED = [
   {
     stacks: [1, 1000000041, 2], prizes: [2000000000, 2000000000], sb: 1, bb: 10000000, seats: 3, button: 0, seed: 1, hand: 'AA', hero: 1, history: '0', resolved: true,
   },
+  // nine seats, the largest roster, in two other geometries: a final table with every place paid on a ladder and stacks of
+  // 1 to 14 big blinds, and a satellite of three tickets where two near-equal leaders sit among seven crumbs. The chips are
+  // small (the ICM of nine stacks of large distinct chips has denominators of thousands of bits); the prizes are large.
+  {
+    stacks: [18, 4, 28, 6, 14, 2, 10, 22, 8], prizes: [500000000, 300000000, 200000000, 150000000, 110000000, 80000000, 60000000, 40000000, 30000000],
+    sb: 1, bb: 2, seats: 9, button: 4, seed: 7, hand: 'AKs',
+  },
+  {
+    stacks: [3, 40, 1, 2, 5, 41, 4, 1, 2], prizes: [1000000000, 1000000000, 1000000000], sb: 1, bb: 2, seats: 9, button: 1, seed: 3, hand: 'AA',
+  },
 ];
 const SAMPLES = 100;
 
@@ -221,6 +257,7 @@ test('property: every published value, gain and standard error is inside its res
   let unresolved = 0;
   let resolvedCases = 0;
   for (let c = 0; c < CASES; c += 1) {
+    if (process.env.TRACE_CASES) process.stderr.write(`case ${c} ${Math.round(performance.now())}\n`);
     const draw = c < FIXED.length ? FIXED[c] : drawCase(rand);
     const blinds = { sb: draw.sb ?? Math.max(1, Math.floor(draw.bb / 2)), bb: draw.bb, ante: 0 };
     const samples = draw.samples ?? SAMPLES;
@@ -230,9 +267,9 @@ test('property: every published value, gain and standard error is inside its res
     // fgs: the value of every seat
     const settled = [];
     let table;
-    try { table = fgsRules.probing((event) => settled.push(event.stacks), () => fgs(base)); } catch (error) { if (refuses(error)) continue; throw error; }
+    try { table = fgsRules.probing((event) => settled.push(event), () => fgs(base)); } catch (error) { if (refuses(error)) continue; throw error; }
     assert.equal(settled.length, samples);
-    const exact = settled.map((end) => exactValues(draw.stacks, end, draw.prizes));
+    const exact = settled.map((event) => exactRollout(event.hands, event.stacks, draw.prizes));
     table.values.forEach((v, seat) => {
       const list = exact.map((row) => row[seat]);
       judge(`case ${c} seat ${seat} value`, v.value, mean(list), v.resolution);
@@ -246,8 +283,8 @@ test('property: every published value, gain and standard error is inside its res
     try {
       out = fgsRules.probing((event) => pairs.push(event), () => fgsDecision({ ...base, hero, hand: draw.hand, history: draw.history ?? '' }));
     } catch (error) { if (refuses(error)) continue; throw error; }
-    const folds = pairs.map((event) => exactValues(draw.stacks, event.fold, draw.prizes)[hero]);
-    const shoves = pairs.map((event) => exactValues(draw.stacks, event.shove, draw.prizes)[hero]);
+    const folds = pairs.map((event) => exactRollout(event.foldHands, event.foldLast, draw.prizes)[hero]);
+    const shoves = pairs.map((event) => exactRollout(event.shoveHands, event.shoveLast, draw.prizes)[hero]);
     const gains = shoves.map((value, k) => sub(value, folds[k]));
     const one = out.afterOneHand;
     judge(`case ${c} fold`, one.fold.value, mean(folds), one.fold.resolution);
@@ -269,4 +306,68 @@ test('property: every published value, gain and standard error is inside its res
   assert.ok(resolvedCases >= 10, `resolved ${resolvedCases}`);
   assert.ok(unresolved >= 1, `unresolved ${unresolved}`);
   console.log(`property cases kept ${kept}, resolved ${resolvedCases}, unresolved ${unresolved}`);
+});
+
+// ---------------------------------------------------------------- depth 2 to 8
+
+/** Short stacks (1 to 4.5 big blinds) in three chip scales, so that busts happen hand after hand. */
+function drawDeep(rand, seats) {
+  const int = (low, high) => low + Math.floor(rand() * (high - low + 1));
+  const unit = [1, 100, 10 ** 7][int(0, 2)];
+  const stacks = Array.from({ length: seats }, () => int(2, 9) * unit + int(0, unit > 1 ? 9 : 0));
+  return {
+    stacks, prizes: drawPrizes(rand, seats), bb: 2 * unit, seats, button: int(0, seats - 1), seed: int(1, 1000000), hand: HANDS[int(0, HANDS.length - 1)],
+  };
+}
+
+// [seats, depth]: heads-up through the limit of 8 hands, three and four seats where the solves stay cheap
+const DEEP = [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4]];
+
+test('property at depth 2 to 8: every after-depth value, gain and error is inside its resolution of the exact rational, busts banked hand by hand', () => {
+  const rand = mulberry32(480);
+  let deepestHand = 0;
+  let laterBusts = 0;
+  let resolvedCases = 0;
+  for (const [seats, depth] of DEEP) {
+    if (process.env.TRACE_CASES) process.stderr.write(`deep ${seats} ${depth} ${Math.round(performance.now())}\n`);
+    const draw = drawDeep(rand, seats);
+    const label = `${seats} seats, depth ${depth}`;
+    const base = {
+      stacks: draw.stacks, prizes: draw.prizes, blinds: { sb: draw.bb / 2, bb: draw.bb, ante: 0 }, button: draw.button, depth, samples: SAMPLES, maxSolves: 60, seed: draw.seed, pairTable,
+    };
+    const noted = (hands) => {
+      deepestHand = Math.max(deepestHand, hands.length);
+      if (hands.some(({ start, end }, k) => k > 0 && start.some((chips, seat) => chips > 0 && end[seat] === 0))) laterBusts += 1;
+    };
+    const settled = [];
+    const table = fgsRules.probing((event) => settled.push(event), () => fgs(base));
+    assert.equal(settled.length, SAMPLES);
+    const exact = settled.map((event) => { noted(event.hands); return exactRollout(event.hands, event.stacks, draw.prizes); });
+    table.values.forEach((v, seat) => {
+      const list = exact.map((row) => row[seat]);
+      judge(`${label} seat ${seat} value`, v.value, mean(list), v.resolution);
+      assert.ok(seWithin(v.se, squaredError(list), v.resolution), `${label} seat ${seat} se ${v.se} resolution ${v.resolution}`);
+    });
+    const hero = heroOf(seats, draw.button);
+    const pairs = [];
+    const out = fgsRules.probing((event) => pairs.push(event), () => fgsDecision({ ...base, hero, hand: draw.hand, history: '' }));
+    const folds = pairs.map((event) => { noted(event.foldHands); return exactRollout(event.foldHands, event.foldLast, draw.prizes)[hero]; });
+    const shoves = pairs.map((event) => { noted(event.shoveHands); return exactRollout(event.shoveHands, event.shoveLast, draw.prizes)[hero]; });
+    const gains = shoves.map((value, k) => sub(value, folds[k]));
+    const after = out.afterDepth;
+    for (const [name, list, got] of [['fold', folds, after.fold], ['shove', shoves, after.shove], ['gain', gains, after.gain]]) {
+      judge(`${label} ${name}`, got.value, mean(list), got.resolution);
+      assert.ok(seWithin(got.se, squaredError(list), got.resolution), `${label} ${name} se ${got.se} resolution ${got.resolution}`);
+    }
+    if (after.gain.resolved) {
+      resolvedCases += 1;
+      const exactGain = mean(gains);
+      assert.ok(Math.sign(after.gain.value) === Math.sign(Number(exactGain.n)) && exactGain.n !== 0n, `${label}: a resolved gain has the sign of the exact one`);
+    }
+  }
+  // the cases have to reach the limit, bank busts after the first hand, and resolve some gains, or the property proves nothing
+  assert.equal(deepestHand, 8, 'a rollout played all eight hands');
+  assert.ok(laterBusts >= 500, `busts after the first hand ${laterBusts}`);
+  assert.ok(resolvedCases >= 5, `resolved ${resolvedCases}`);
+  console.log(`deep cases: rollouts with a later bust ${laterBusts}, resolved gains ${resolvedCases}`);
 });
