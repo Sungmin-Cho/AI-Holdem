@@ -127,9 +127,10 @@ export const CHIP = {
  * Best-response and average-strategy values of each player, per hand pair, for a utility given per terminal node
  * of the JS tree (`utilityOf(node, p, outcome)`, outcome 'fold' | 'win' | 'lose' | 'tie'). `strategyOf(node)` is the
  * average strategy of a decision node as [a * n + i]. Returns { best: [b0, b1], value: [v0, v1] }, each divided by
- * the pair mass as the kernel does.
+ * the pair mass as the kernel does. At a node `locked` names, its player does not choose: the best response weighs the
+ * actions by `strategyOf(node)` there too.
  */
-export function enumerateValues({ tree, hands, board, strategyOf, utilityOf }) {
+export function enumerateValues({ tree, hands, board, strategyOf, utilityOf, locked = () => false }) {
   const n = [hands[0].c1.length, hands[1].c1.length];
   const cards = (p, i) => [hands[p].c1[i], hands[p].c2[i]];
   const scoreOf = new Map();
@@ -187,7 +188,10 @@ export function enumerateValues({ tree, hands, board, strategyOf, utilityOf }) {
       });
       return total / (52 - board.length - dealt.length - 4);
     }
-    if (node.player === p) return Math.max(...node.children.map((child) => bestValue(child, p, i, reach, dealt)));
+    if (node.player === p) {
+      const values = node.children.map((child) => bestValue(child, p, i, reach, dealt));
+      return locked(node) ? values.reduce((sum, v, a) => sum + sigma(node)[a * n[p] + i] * v, 0) : Math.max(...values);
+    }
     const s = sigma(node);
     const m = n[1 - p];
     let total = 0;

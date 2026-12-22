@@ -18,6 +18,8 @@
 import { scoreCards } from '../../shared/poker-eval.js';
 import { NODE, isObject, listOf, plainTyped, textOf, typedLengthOf } from './kernel-base.js';
 import { ownSpot } from './kernel-spot.js';
+import { pairMass } from './cfr.js';
+import { checkBlocking, checkStrategy } from './locks.js';
 
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 
@@ -48,22 +50,53 @@ function coded(code, message) {
   return error;
 }
 
-/** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
-export function decisionCells(spot) {
-  const { templateSet: set, layout } = spot;
-  const out = new Int32Array(layout.decisionInstances);
+// Every decision instance of a spot: visit(kernel ordinal, number of actions, player).
+function eachDecision({ templateSet: set, layout }, visit) {
   (function walk(t, ord) {
     const T = set.templates[t];
     const L = layout.templates[t];
     for (let node = 0; node < T.size; node += 1) {
-      if (T.kind[node] === DECISION) out[ord + T.decisionIndex[node]] = T.childCount[node] * layout.counts[T.player[node]];
+      if (T.kind[node] === DECISION) visit(ord + T.decisionIndex[node], T.childCount[node], T.player[node]);
     }
     for (let e = 0; e < T.exits; e += 1) {
       const child = T.exitTemplate[e];
       for (let k = 0; k < L.cardCount; k += 1) walk(child, ord + L.exitDBase[e] + k * layout.templates[child].dsize);
     }
   })(set.root, 0);
+}
+
+/** Cells of each decision instance (actions x the acting player's hands), by kernel ordinal. */
+export function decisionCells(spot) {
+  const out = new Int32Array(spot.layout.decisionInstances);
+  eachDecision(spot, (k, actions, player) => { out[k] = actions * spot.layout.counts[player]; });
   return out;
+}
+
+// ------------------------------------------------------------ locked strategies
+/**
+ * The locks of a solve (locks.js packLocks) if they are locks of this spot, otherwise SOLVER_SPEC_INVALID: both arrays the
+ * whole of a shared buffer of their own, an entry for every decision instance, the strategies one after another in the
+ * order of the ordinals with nothing between or after them, each of them probabilities (checkStrategy), at least one; and
+ * ranges that a solve with locks takes (checkBlocking).
+ */
+export function checkLocks(spot, locks) {
+  const bad = () => coded('SOLVER_SPEC_INVALID', 'the locks do not fit the spot');
+  const whole = (array, Type) => array instanceof Type && array.buffer instanceof SharedArrayBuffer && array.byteLength === array.buffer.byteLength;
+  const { index, cells } = isObject(locks) ? locks : {};
+  if (!whole(index, Int32Array) || !whole(cells, Float64Array) || index.length !== spot.layout.decisionInstances) throw bad();
+  // Read as the decisions are walked, which is in the order of their ordinals (a block's decisions before the blocks
+  // below it, kernel-spot.js), and with no table of them: a worker holds nothing per decision instance but the index.
+  let at = 0;
+  eachDecision(spot, (k, actions, player) => {
+    if (index[k] === -1) return;
+    const n = spot.layout.counts[player];
+    if (index[k] !== at) throw bad();
+    checkStrategy(cells.subarray(at, at + actions * n), actions, n);
+    at += actions * n;
+  });
+  if (at === 0 || at !== cells.length) throw bad();
+  checkBlocking(spot.hands, pairMass(spot.hands));
+  return { index, cells };
 }
 
 // ------------------------------------------------------------ shared storage
@@ -180,8 +213,10 @@ export function laneChoice(templates, lanes, general) {
  *   entries  a shard's roots: [{ slot, card, ord }] (the child block of root exit `slot` for `card`; its first
  *            decision's kernel ordinal)
  *   binding  shared storage: what sealBinding (kernel-tree.js bindStorage) made for this spot, or null for pages
+ *   locks    the locked decisions (see checkLocks), or null. A locked decision is on its strategy in every mode, as in
+ *            cfr.js, and its storage stays zero
  */
-export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null }) {
+export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null, locks = null }) {
   const spot = ownSpot(given);
   if (binding !== null) {
     const sealed = SEALED.get(binding);
@@ -197,6 +232,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   if (U === null) throw coded('SOLVER_INTERNAL', 'the utility does not fit the templates');
   const maxN = Math.max(size[0], size[1]);
   const external = role === 'upper';
+  const { index: lockIndex, cells: lockCells } = locks === null ? { index: null, cells: null } : checkLocks(spot, locks);
 
   // same[p][i]: index of the identical two cards in the opponent's range, or -1.
   const same = [0, 1].map((p) => {
@@ -493,6 +529,13 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       }
     }
   }
+  // Where the strategy of a locked decision (its kernel ordinal) starts in lockCells; -1 when it learns.
+  const lockAt = (k) => (lockIndex === null ? -1 : lockIndex[k]);
+  // That strategy into `sigma`, which the decisions below a node write as well: once they are done, or before the first
+  // of them is walked (split, collect).
+  function takeLock(at, cells) {
+    for (let x = 0; x < cells; x += 1) sigma[x] = lockCells[at + x];
+  }
   // out = the children's values under `sigma`.
   function weigh(actions, n, views, at, out) {
     for (let i = 0; i < n; i += 1) out[i] = 0;
@@ -567,6 +610,14 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       const reach = views[at + a];
       for (let j = 0, x = a * m; j < m; j += 1, x += 1) reach[j] = opp[j] * sigma[x];
       if (mode === 0) for (let j = 0, x = base + a * m; j < m; j += 1, x += 1) sum[x] = sum[x] * sumDiscount + reach[j];
+    }
+  }
+  // The opponent's, locked: what each child gets of its reach, and nothing else.
+  function splitLocked(at, actions, m, opp, views, from) {
+    takeLock(at, actions * m);
+    for (let a = 0; a < actions; a += 1) {
+      const reach = views[from + a];
+      for (let j = 0, x = a * m; j < m; j += 1, x += 1) reach[j] = opp[j] * sigma[x];
     }
   }
   // out = the sum of the children's values: the opponent acts.
@@ -815,12 +866,16 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       const actions = T.childCount[li];
       const here = rp[li];
       if (T.player[li] === pl) { for (let a = 0; a < actions; a += 1) rp[kids[first + a]] = here; continue; }
-      let regret = R;
-      let sum = S;
-      let base = off + L.cellOffset[li];
-      if (binding) { const k = ord + T.decisionIndex[li]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
       const at = slot[kids[first]];
-      split(regret, sum, base, actions, m, reachViews[here], reachViews, at, mode);
+      const locked = lockAt(ord + T.decisionIndex[li]);
+      if (locked >= 0) splitLocked(locked, actions, m, reachViews[here], reachViews, at);
+      else {
+        let regret = R;
+        let sum = S;
+        let base = off + L.cellOffset[li];
+        if (binding) { const k = ord + T.decisionIndex[li]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
+        split(regret, sum, base, actions, m, reachViews[here], reachViews, at, mode);
+      }
       for (let a = 0; a < actions; a += 1) rp[kids[first + a]] = at + a;
     }
     terminals(t, pl, folds, foldCount, true, null);
@@ -831,6 +886,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       const at = slot[kids[T.childStart[li]]];
       const to = li === 0 ? out : valViews[slot[li]];
       if (T.player[li] !== pl) { add(actions, n, valViews, at, to); continue; }
+      const locked = lockAt(ord + T.decisionIndex[li]);
+      if (locked >= 0) { takeLock(locked, actions * n); weigh(actions, n, valViews, at, to); continue; }
       if (mode === 1) { best(actions, n, valViews, at, to); continue; }
       let regret = R;
       let sum = S;
@@ -898,9 +955,11 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     let sum = S;
     let base = off + Ls[t].cellOffset[node];
     if (binding) { const k = ord + T.decisionIndex[node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
+    const locked = lockAt(ord + T.decisionIndex[node]);
     if (T.player[node] === pl) {
       const values = levelOf(depth, actions);
       for (let a = 0; a < actions; a += 1) walk(t, T.kids[first + a], R, S, off, ord, pl, opp, values[a], depth + 1, mode);
+      if (locked >= 0) { takeLock(locked, actions * n); weigh(actions, n, values, 0, out); return; }
       if (mode === 0) { learn(regret, base, actions, n, values, 0, out); return; }
       if (mode === 1) { best(actions, n, values, 0, out); return; }
       averageStrategy(regret, sum, base, actions, n, sigma);
@@ -909,7 +968,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     }
     // The opponent acts: the children's reaches, then their values.
     const level = levelOf(depth, 2 * actions);
-    split(regret, sum, base, actions, m, opp, level, 0, mode);
+    if (locked >= 0) splitLocked(locked, actions, m, opp, level, 0); else split(regret, sum, base, actions, m, opp, level, 0, mode);
     for (let a = 0; a < actions; a += 1) walk(t, T.kids[first + a], R, S, off, ord, pl, level[a], level[actions + a], depth + 1, mode);
     add(actions, n, level, actions, out);
   }
@@ -936,7 +995,9 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     let sum = S;
     let base = Ls[rootTemplate].cellOffset[node];
     if (binding) { const k = T.decisionIndex[node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
-    if (mode === 0) matchRegrets(regret, base, actions, m, sigma); else averageStrategy(regret, sum, base, actions, m, sigma);
+    const locked = lockAt(T.decisionIndex[node]);
+    if (locked >= 0) takeLock(locked, actions * m);
+    else if (mode === 0) matchRegrets(regret, base, actions, m, sigma); else averageStrategy(regret, sum, base, actions, m, sigma);
     const reaches = levelOf(depth, actions);
     for (let a = 0; a < actions; a += 1) { const reach = reaches[a]; for (let j = 0, x = a * m; j < m; j += 1, x += 1) reach[j] = opp[j] * sigma[x]; }
     for (let a = 0; a < actions; a += 1) collect(T.kids[first + a], R, S, pl, reaches[a], depth + 1, mode);
@@ -1171,6 +1232,9 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       if (binding) { const k = at.ord + T.decisionIndex[at.node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
       const actions = T.childCount[at.node];
       const n = size[T.player[at.node]];
+      const locked = lockAt(at.ord + T.decisionIndex[at.node]);
+      // A copy, on memory of its own: what is answered leaves with the message, or is the caller's.
+      if (locked >= 0) return Float64Array.from(lockCells.subarray(locked, locked + actions * n));
       return averageStrategy(regret, sum, base, actions, n, new Float64Array(actions * n));
     },
     /** Shard: player `pl`'s values at each child of its decision at `address`, from the opponent's reach `opp` there. */
