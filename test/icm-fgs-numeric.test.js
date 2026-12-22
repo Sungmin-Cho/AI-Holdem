@@ -362,6 +362,7 @@ test('property at depth 2 to 8: every after-depth value, gain and error is insid
     const hero = heroOf(seats, draw.button);
     const pairs = [];
     const out = fgsRules.probing((event) => pairs.push(event), () => fgsDecision({ ...base, hero, hand: draw.hand, history: '' }));
+    assert.deepEqual([pairs.length, out.accepted], [SAMPLES, SAMPLES], `${label}: an empty history takes every deal`);
     const folds = pairs.map((event) => { noted(event.foldHands); return exactRollout(event.foldHands, event.foldLast, draw.prizes)[hero]; });
     const shoves = pairs.map((event) => { noted(event.shoveHands); return exactRollout(event.shoveHands, event.shoveLast, draw.prizes)[hero]; });
     const gains = shoves.map((value, k) => sub(value, folds[k]));
