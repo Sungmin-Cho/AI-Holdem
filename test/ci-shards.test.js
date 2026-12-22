@@ -96,7 +96,7 @@ test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js']);
   assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js']);
   assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js']);
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'study-lock-permission.test.js']);
   assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js']);
   assert.deepEqual(NAMED['learning-b'], ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js']);
 });
