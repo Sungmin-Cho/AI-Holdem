@@ -19,8 +19,8 @@
 // (the parts' and the split order's, wherever they are called from: the child's main thread and each of its solver
 // threads, which get no module hook of the main thread's and so are given one of their own) made to throw by a module
 // hook: one called and thrown away still shows. Each test counts the solver threads the child starts: the service is
-// given two. The `presets` step is the one that gains fields on purpose (the push/fold tabs' of #413; PR-B's new fields,
-// the flop in `streets`): PRESETS_ADDED names what it may add, and the step compares what is left once that is taken out.
+// given two. The `presets` step compares the solver's own keys only (SOLVER_PRESET_KEYS): other tabs add fields there on
+// purpose, and what the solver's lists gain on purpose (the flop in `streets`) is named in PRESETS_ADDED.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -30,6 +30,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { startLabSolver } from '../tools/lab-solver-process.js';
+import { presetOptions } from '../training/solver/presets.js';
 import { createLabJob, createLabSolve } from '../tools/lab-solver-job.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
@@ -40,10 +41,13 @@ after(() => clearInterval(holdLoop));
 const FIXTURE = new URL('./fixtures/lab-turn-river-golden.json', import.meta.url);
 const RECORD = process.env.LAB_GOLDEN_RECORD === '1';
 const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
-// What the presets answer may gain (by name) and lose of a list: nothing else of it may change.
-// `pushFold` (#413, after 1a14f51) says which all-in tables this machine's cache folder holds: no digest could pin it.
-// `fieldIcm` (#472, after 1a14f51) names the large-field ICM tab's limits and models: it is on the page for the other tab and no solve reads it.
-const PRESETS_ADDED = Object.freeze({ fields: ['pushFold', 'fieldIcm'], limits: [], streets: [] });
+// What of the presets answer is compared (#480 item 15): the solver's own keys, by rule. They are what
+// `presetOptions()` returns (a solver preset added there is compared too) and the few keys the service adds
+// to it for the solver tabs. Any other top-level key belongs to another tab (the push/fold tabs' `pushFold`, the
+// large-field ICM tab's `fieldIcm`: no solve reads them) and is left out, so a new tab needs no edit here.
+const SOLVER_PRESET_KEYS = Object.freeze([...Object.keys(presetOptions()), 'boardCards', 'edit', 'trainerLog', 'limits', 'replay']);
+// Of a compared list or object, what may be added on purpose: nothing else of it may change.
+const PRESETS_ADDED = Object.freeze({ limits: [], streets: [] });
 // The kernel's query operations (training/solver/kernel-split.js): never read on a turn or river spot.
 const QUERIES = new Set(['strategies', 'valuesBelow']);
 
@@ -239,7 +243,8 @@ async function runProgram(service, store) {
 
   // The presets, less what was added on purpose.
   const presets = service.presets();
-  const kept = Object.fromEntries(Object.entries(presets).filter(([key]) => !PRESETS_ADDED.fields.includes(key)));
+  for (const key of SOLVER_PRESET_KEYS) assert.ok(Object.hasOwn(presets, key), `the presets answer lost ${key}`);
+  const kept = Object.fromEntries(Object.entries(presets).filter(([key]) => SOLVER_PRESET_KEYS.includes(key)));
   kept.limits = Object.fromEntries(Object.entries(presets.limits).filter(([key]) => !PRESETS_ADDED.limits.includes(key)));
   if (Array.isArray(kept.streets)) kept.streets = kept.streets.filter((street) => !PRESETS_ADDED.streets.includes(street));
   steps.push(['presets', digest(plain(kept, ids))]);
