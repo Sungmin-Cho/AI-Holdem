@@ -55,8 +55,8 @@ export function admitLab(kernelSpot, { threads, limit, locks = null }) {
   }
 }
 /** The workers of such a solve; SOLVER_TOO_LARGE when it does not fit on one. */
-export function workersWithin(kernelSpot, { workers, maxBytes }) {
-  const { fits, threads } = admitLab(kernelSpot, { threads: workers, limit: maxBytes });
+export function workersWithin(kernelSpot, { workers, maxBytes, locks = null }) {
+  const { fits, threads } = admitLab(kernelSpot, { threads: workers, limit: maxBytes, locks });
   if (!fits) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
   return threads;
 }
