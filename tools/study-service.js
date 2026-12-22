@@ -1024,7 +1024,9 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     // #418: the child this ensure started ended because the training directory refuses a new subdirectory, and a plain read
     // made after it ended found no lock at all: nothing will start, whatever the descriptor says. Said with its own code, at
     // once. A lock that is replaced, not yet proven or alive is another client's service coming up: read again as before.
-    if (refusedBefore && plainRead && owner === null) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
+    // `readLock` also answers `null` for a lock that vanished while it was read, which can be the lock another client's
+    // service has just installed in its place (`vanishedPath`): the verdict asks the path itself once more.
+    if (refusedBefore && plainRead && owner === null && statOrNull(path.join(ctx.training, LOCK)) === null) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
   }
   fail();

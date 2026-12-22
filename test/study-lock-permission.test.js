@@ -6,7 +6,7 @@
 //   - a refused open names STUDY_LOCK_PERMISSION_DENIED and leaves no lock behind;
 //   - the same store opens after the permission is restored;
 //   - a damaged descriptor, and a training directory that is not private, still end as STUDY_DESCRIPTOR_CORRUPT (the
-//     judgment this code must not weaken).
+//     judgment this code must not weaken); so does a child that ends for another reason (ENOSPC), which keeps being read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -15,7 +15,6 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { descriptorPath, launch, lockPath, service } from './helpers/study-service-fixtures.mjs';
-import { withPlatformDeadline, platformNow } from '../shared/platform-files.js';
 import { studyBudget } from './helpers/platform.js';
 
 const WIN32 = process.platform === 'win32';
@@ -86,20 +85,25 @@ for (const errno of ['EACCES', 'EPERM']) {
     });
 }
 
-test('#418: a child whose lock directory fails for another reason (ENOSPC) keeps the old judgment: the open ends at its budget as a damaged descriptor', { timeout: 3 * BUDGET }, async (t) => {
+test('#418: a child whose lock directory fails for another reason (ENOSPC) is not a refusal: the open keeps reading the lock after the child\'s end', { timeout: 3 * BUDGET }, async (t) => {
   const api = await service();
   const storeDir = await storeWithTraining(t, api);
   const { children, exits, onChild } = trackChildren();
-  const error = await failureOf(withPlatformDeadline(platformNow() + 4000,
-    () => api.ensureStudyService(storeDir, { onChild, testOptions: { lockDirectoryError: 'ENOSPC' } })));
-  assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT', `${error?.code}: ${error?.message}`);
+  // After the child has ended (status 1), the open must go on reading: the third plain "no lock" read after its end stops
+  // the open with a sentinel, which is how the test knows the open did not judge on any of them. Nothing here depends on how
+  // fast the child starts or ends.
+  const polled = new Error('the open read again after the child ended');
+  let after = 0;
+  const restore = api.injectSpawnedLockReader((ctx, read) => {
+    const real = read(ctx);
+    if (exits[0]?.exitedAt != null && real === null && ++after >= 3) throw polled;
+    return real;
+  });
+  t.after(restore);
+  const error = await failureOf(api.ensureStudyService(storeDir, { onChild, testOptions: { lockDirectoryError: 'ENOSPC' } }));
+  restore();
+  assert.equal(error, polled, `${error?.code}: ${error?.message}`);
   assert.equal(children.length, 1, 'the child was started');
-  // The four seconds may end before a slow child (Windows cold starts) reaches the lock directory: wait for the child to end,
-  // so the verdict above is known to be about a child that did fail on ENOSPC, with the status every failed start has.
-  let giveUp;
-  try {
-    await Promise.race([exits[0].done, new Promise((resolve, reject) => { giveUp = setTimeout(() => reject(new Error('the child did not end')), BUDGET); })]);
-  } finally { clearTimeout(giveUp); }
   assert.equal(exits[0].status, 1, 'the injected ENOSPC ended the child as any other failed start');
   assert.equal(fs.existsSync(lockPath(storeDir)), false, 'no lock was left');
 });
@@ -136,9 +140,23 @@ function otherClient(storeDir) {
   }));
 }
 
+// `call` counts the reads made after the refusing child's end (1 = the first); `real` is what the read found. Each shows the
+// open what a client sees while another client's service comes up, and the open must read again, not judge.
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const COMING_UP = {
-  'a lock that is not yet proven': () => ({ status: 'unknown', stat: null, exact: null }),
-  'a lock that is replaced between its two reads': () => { throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT lock:replaced'), { code: 'STUDY_DESCRIPTOR_CORRUPT', lockReplaced: true }); },
+  'a lock that is not yet proven': (call, real) => (call === 1 || real === null ? { status: 'unknown', stat: null, exact: null } : real),
+  'a lock that is replaced between its two reads': (call, real) => {
+    if (call === 1 || real === null) throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT lock:replaced'), { code: 'STUDY_DESCRIPTOR_CORRUPT', lockReplaced: true });
+    return real;
+  },
+  // A read that answers "no lock" for a lock that vanished while it was read (it is the other client's lock, installed in
+  // its place): the answer is null although the lock is there. The first read waits until the other client's lock exists.
+  'a read that answers no lock while the other client\'s lock is there': (call, real, lockFile) => {
+    if (call > 1) return real;
+    const until = Date.now() + BUDGET;
+    while (!fs.existsSync(lockFile) && Date.now() < until) sleepSync(10);
+    return null;
+  },
 };
 for (const [what, show] of Object.entries(COMING_UP)) {
   test(`#418: after the child's refusal, ${what} is another client's service coming up: the open reads again and attaches to it`,
@@ -147,14 +165,17 @@ for (const [what, show] of Object.entries(COMING_UP)) {
       const storeDir = await storeWithTraining(t, api);
       const { exits, onChild } = trackChildren();
       let other = null;
+      let calls = 0;
       let shown = 0;
       const restore = api.injectSpawnedLockReader((ctx, read) => {
         if (exits[0]?.exitedAt == null) return read(ctx);
         if (other === null) { other = otherClient(storeDir); other.catch(() => {}); }
+        calls += 1;
         const real = read(ctx);
-        if (real !== null) return real;
-        shown += 1;
-        return show();
+        if (calls === 1) shown += 1; // every variant shows its coming-up lock on the first read (a throw must not skip the count)
+        const answer = show(calls, real, lockPath(storeDir));
+        if (answer !== real) shown += 1;
+        return answer;
       });
       t.after(restore);
       const opened = await api.ensureStudyService(storeDir, { onChild, testOptions: { lockDirectoryError: 'EACCES' } }).then((handle) => ({ handle }), (error) => error);
@@ -162,8 +183,8 @@ for (const [what, show] of Object.entries(COMING_UP)) {
       const second = await other;
       t.after(async () => { try { await api.stopStudyService(storeDir, { expectedInstanceId: second.instanceId }); } catch { /* ended already */ } });
       assert.equal(exits[0].status, 73, 'the first child ended with the refusal status');
+      assert.ok(!(opened instanceof Error), `the open ended with ${opened?.code}: ${opened?.message}`);
       assert.ok(shown > 0, 'the reads after the refusal showed the coming-up lock');
-      assert.equal(opened instanceof Error ? opened.code : undefined, undefined, `${opened?.code}: ${opened?.message}`);
       assert.equal(opened.handle.instanceId, second.instanceId, 'the open attached to the other client\'s service');
     });
 }
