@@ -9,6 +9,10 @@
 import { readList } from './input.js';
 
 export const ORACLE_MAX_PLAYERS = 20;
+// Up to this many players the result is bit for bit that of shared/icm.js (its limit); past it each equity also carries
+// the low bits its sum loses (Neumaier): an equity there is a sum of up to 2^19 terms, and the plain sums of twenty
+// equal stacks miss the pool by several 1e-12 of it.
+const SHARED_MAX_PLAYERS = 9;
 
 function invalid(message) {
   const error = new Error(`FIELD_ICM_INVALID: ${message}`);
@@ -49,6 +53,7 @@ export function oracleEquities(stackList, prizeList) {
   const placed = new Uint8Array(size);
   const sums = whole ? null : new Float64Array(size); // chips of each subset, summed from its members
   const equity = new Float64Array(n);
+  const lost = n > SHARED_MAX_PLAYERS ? new Float64Array(n) : null;
   probability[0] = 1;
   for (let mask = 1; mask < size; mask += 1) {
     const low = 31 - Math.clz32(mask & -mask);
@@ -72,8 +77,14 @@ export function oracleEquities(stackList, prizeList) {
       if (mask & bit) continue;
       const next = whole ? p * stacks[j] / remaining : p * (stacks[j] / remaining); // the ratio first: a tiny stack must not underflow the product
       probability[mask | bit] += next;
-      equity[j] += next * prize;
+      if (lost === null) equity[j] += next * prize;
+      else {
+        const term = next * prize;
+        const sum = equity[j] + term;
+        lost[j] += equity[j] >= term ? (equity[j] - sum) + term : (term - sum) + equity[j]; // both are never negative
+        equity[j] = sum;
+      }
     }
   }
-  return Array.from(equity);
+  return lost === null ? Array.from(equity) : Array.from(equity, (value, j) => value + lost[j]);
 }
