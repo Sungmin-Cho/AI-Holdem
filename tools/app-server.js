@@ -696,6 +696,7 @@ export async function startAppServer({
     pruneJoinAttempts(joinAttempts, now);
     return row.count > 10;
   }
+  const GAME_EPOCH_RE = /^[0-9a-f]{64}$/;
   async function proxyGame({ req, res, url, gameId, endpoint, seat, recheck = null, remote = false }) {
     const expectedMethod = endpoint === "action" ? "POST" : "GET";
     if (req.method !== expectedMethod) {
@@ -708,7 +709,13 @@ export async function startAppServer({
       current?.gameId !== gameId ||
       req.headers["x-game-epoch"] !== snapshot.gameEpoch
     ) {
-      json(res, 409, { code: "STALE_GAME" });
+      // #486: a null epoch is a state file that could not be read just now, not another game. The request is
+      // refused all the same, but a stream told STALE_GAME never asks again, so it is told to retry.
+      const unread =
+        current?.gameId === gameId &&
+        snapshot.gameEpoch === null &&
+        GAME_EPOCH_RE.test(req.headers["x-game-epoch"] ?? "");
+      json(res, unread ? 503 : 409, { code: unread ? "RELAY_UNAVAILABLE" : "STALE_GAME" });
       return;
     }
     for (const key of url.searchParams.keys())
@@ -785,9 +792,12 @@ export async function startAppServer({
         manager.current?.gameId !== gameId ||
         manager.current?.sessionDir !== sessionDir ||
         manager.current?.selectionVersion !== selectionVersion ||
-        latest.gameEpoch !== snapshot.gameEpoch
+        (latest.gameEpoch !== null && latest.gameEpoch !== snapshot.gameEpoch)
       )
         throw new RelayDenied("STALE_GAME", "STALE");
+      // #486: the same selection, and an epoch that could not be read just now.
+      if (latest.gameEpoch === null)
+        throw new RelayDenied("RELAY_UNAVAILABLE", "EPOCH_UNREAD");
       // A failure reconciliation can replace these objects while keeping the selected
       // game/epoch. Refuse this request, but let the transport retry the same game.
       if (res.destroyed || manager.current !== current || manager.session !== session || session.loop !== loop)

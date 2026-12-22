@@ -61,6 +61,48 @@ test('a pause click locks the table until the pause settles, and closing the men
  assert.equal(dom.$('table-lock').hidden,true);
 });
 
+// #486: a poll can carry a null epoch (the app could not read the state file at that moment). A frame attached with it
+// is refused for good, and the lobby does not attach the same game twice.
+test('#486 the lobby attaches the table once the game epoch is known, and keeps it when a later poll has none',()=>{
+ for(const [state,terminal] of [['playing',''],['paused',''],['completed','&terminal=1']]){
+  const dom=elements(),source=fs.readFileSync(new URL('../server/public/lobby.js',import.meta.url),'utf8');const loads=[];
+  const context={...dom,URLSearchParams,snapshot:null,selecting:false,viewingRecord:false,frameId:null,busy:false,interruptBusy:false,pauseLock:null,rejoinFor:null,labels:{},errorMessages:{}};
+  const table=dom.$('table');Object.defineProperty(table,'src',{set(value){loads.push(value);this.attrs.src=value;},get(){return this.attrs.src;}});
+  vm.createContext(context);vm.runInContext(source.slice(source.indexOf('function render()'),source.indexOf('let refreshFailures=')),context);
+  const poll=(gameId,gameEpoch)=>{context.snapshot={state,gameId,gameEpoch,allowedCommands:[]};context.render();};
+  poll('one',null);assert.deepEqual(loads,[],`${state}: no frame without an epoch`);
+  poll('one','epoch');poll('one',null);poll('one','epoch');
+  assert.deepEqual(loads,[`/table?appGame=one&epoch=epoch${terminal}`],`${state}: one frame, with the epoch`);
+  poll('two',null);assert.equal(table.getAttribute('src'),null,`${state}: the other game's table does not stay in its place`);
+  poll('two','next');
+  assert.deepEqual(loads.slice(1),[`/table?appGame=two&epoch=next${terminal}`],`${state}: another game waits for its own epoch`);
+  poll('one',null);poll('two','next');
+  assert.deepEqual(loads.slice(2),[`/table?appGame=two&epoch=next${terminal}`],`${state}: a table that was taken away is attached again`);
+ }
+});
+test('#486 the record button leaves the table to the next poll while the game epoch is unknown',()=>{
+ const {dom,context}=lobbyLanding(),source=fs.readFileSync(new URL('../server/public/lobby.js',import.meta.url),'utf8');
+ dom.document.body.classList.add=name=>dom.classes.add(name);
+ vm.runInContext(source.slice(source.indexOf('$("review").onclick'),source.indexOf('// The study service is loopback-only; a remote host signs out')),context);
+ const ended=gameEpoch=>({state:'ended',gameId:'one',gameEpoch,allowedCommands:['start']});
+ context.snapshot=ended(null);dom.$('review').onclick();
+ assert.equal(dom.$('table').getAttribute('src'),null);assert.equal(dom.$('game').hidden,false);
+ context.snapshot=ended('epoch');context.render();
+ assert.equal(dom.$('table').src,'/table?appGame=one&epoch=epoch&terminal=1');
+ context.frameId=null;dom.$('table').removeAttribute('src');dom.$('review').onclick();
+ assert.equal(dom.$('table').src,'/table?appGame=one&epoch=epoch&terminal=1','with an epoch it attaches at once');
+});
+test('#486 a pending pause stays locked while the game epoch is unknown, on either side',()=>{
+ const dom=elements(),source=fs.readFileSync(new URL('../server/public/lobby.js',import.meta.url),'utf8');
+ const context={...dom,URLSearchParams,snapshot:null,selecting:false,viewingRecord:false,frameId:null,busy:false,interruptBusy:false,pauseLock:null,rejoinFor:null,labels:{},errorMessages:{}};
+ vm.createContext(context);vm.runInContext(source.slice(source.indexOf('function render()'),source.indexOf('let refreshFailures=')),context);
+ const locked=(lockEpoch,snapshot)=>{context.pauseLock={gameId:'one',gameEpoch:lockEpoch};context.snapshot={state:'playing',gameId:'one',allowedCommands:[],...snapshot};context.render();return dom.$('table').inert;};
+ assert.equal(locked('epoch',{gameEpoch:null}),true,'the poll has none');
+ assert.equal(locked(null,{gameEpoch:'epoch'}),true,'the click had none');
+ assert.equal(locked('epoch',{gameEpoch:'next'}),false,'another epoch');
+ assert.equal(locked('epoch',{gameId:'two',gameEpoch:null}),false,'another game');
+ assert.equal(locked('epoch',{state:'error',gameEpoch:null}),true,'an error keeps the table shut');assert.equal(context.pauseLock,null,'but frees the lock');
+});
 test('R3: a refused pause unlocks the table, an unanswered one stays locked, a settled one unlocks', async () => {
  const source=fs.readFileSync(new URL('../server/public/lobby.js',import.meta.url),'utf8');
  const nodes=new Map();const $=id=>{if(!nodes.has(id))nodes.set(id,{id,hidden:false,disabled:false,open:false,textContent:'',dataset:{},focus(){}});return nodes.get(id);};
