@@ -418,6 +418,19 @@ test('the model table sums the field with its low bits carried, and a list of ce
   }
 });
 
+test('the model table checks the chips on their exact sums: a subtotal that only rounds to a whole number is refused', () => {
+  const build = (stacks, fieldStacks) => buildModelTable({ cells: [{ name: 'x', stacks, fieldStacks, hero: 0, prizes: [100, 50] }], samples: 1000, seed: 1 });
+  const refused = (stacks, fieldStacks, why) => assert.throws(() => build(stacks, fieldStacks), { code: 'FIELD_ICM_INVALID', message: /whole safe number of chips/ }, why);
+  // as doubles each of these sums is the whole number 2^52: the fraction is below the last bit
+  for (const fraction of [[0.25], [0.5], [0.25, 0.25], [2 ** -1074]]) refused([3, 3], [2 ** 52, ...fraction], `field 2^52 + ${fraction}`);
+  // fractions that add up to a whole chip are a whole number of chips, and each chip counts
+  assert.equal(build([3, 3], [2 ** 52, 0.25, 0.75]).cells[0].players, 5);
+  // the total, and each subtotal, has to be a safe whole number
+  refused([3, 3], [Number.MAX_SAFE_INTEGER - 4], 'the total is 2^53 + 1');
+  refused([2], [2 ** 53], 'the field is 2^53');
+  assert.equal(build([3, 3], [Number.MAX_SAFE_INTEGER - 6]).cells[0].players, 3);
+});
+
 test('unreadable or malformed inputs are refused with a code: revoked proxies, throwing getters, bigint prizes, a missing field, a fractional field total, a bad repetition count', () => {
   const revoked = () => { const { proxy, revoke } = Proxy.revocable([100, 100], {}); revoke(); return proxy; };
   assert.throws(() => oracleEquities(revoked(), [100]), { code: 'FIELD_ICM_INVALID' });
