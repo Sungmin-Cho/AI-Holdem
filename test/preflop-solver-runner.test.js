@@ -9,19 +9,24 @@ import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
-import { HEADER_REST, estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
+import {
+  BASE_BYTES, HEADER_REST, estimatePreflopBytes, modelBytes,
+} from '../training/preflop-solver/footprint.js';
 import { createCore, planSplit } from '../training/preflop-solver/split.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import {
-  createPreflopWorkerSolver, descriptorOf, ownerRanges, startPreflopSolve,
+  createPreflopWorkerSolver, descriptorOf, startPreflopSolve,
 } from '../tools/lab-solver-preflop.js';
-import { BASE_BYTES } from '../training/preflop-solver/footprint.js';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
 import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
 import { allocationsOf } from './helpers/preflop-allocations.mjs';
 import { decompose } from '../training/preflop-solver/lowrank.js';
 import { familiesOf } from '../training/preflop-solver/solver.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
+import { buildEqrTable } from '../training/preflop-solver/eqr.js';
+import { createHash } from 'node:crypto';
+import { B5_CASES, B5_PINNED } from './helpers/preflop-b5-cases.mjs';
+import { splitSolve } from './helpers/preflop-split.mjs';
 
 const snapshot = modelSnapshot(p2IndependentModel(independentInput(5, 41)));
 const six = resolveSpec({
@@ -109,6 +114,16 @@ test('B11: the typed arrays each holder allocates are the estimate, byte for byt
       assert.equal(solver.estimate.arrays.result, arrays);
       await solver.close();
     }
+    // the exact mode: the symmetrized S is made once, before the run, in this thread too; no holder makes its own
+    for (const threads of [0, 2]) {
+      const solver = await createPreflopWorkerSolver({
+        spec, tables, model: model(threads > 0), threads, exact: true, createWorker: fakeWorkerFactory(),
+      });
+      await solver.step(spec.maxIterations);
+      const actual = [solver.coordinatorBytes(), ...(threads > 0 ? await solver.workerBytes() : [])];
+      assert.deepEqual(actual, solver.estimate.typed, `${spec.seats} seats, exact, ${threads} threads`);
+      await solver.close();
+    }
     const built = model(false);
     const kept = Object.values(built).flatMap((x) => (ArrayBuffer.isView(x) ? [x] : Array.isArray(x) ? x : [])).reduce((s, x) => s + x.byteLength, 0);
     assert.equal(modelBytes(descriptorOf(built)).kept, kept, `${spec.seats} seats: the model's arrays`);
@@ -122,17 +137,22 @@ test('B11: the typed arrays each holder allocates are the estimate, byte for byt
   }
 });
 
-test('B11 allocations counted apart: the coordinator\'s arrays, and the result phase with the header the encoder holds three times', () => {
+test('B11 allocations counted apart: the coordinator\'s arrays, and the result phase with the pages, the result and the header the encoder holds three times', () => {
+  // an EQR table whose label is long, in letters of three UTF-8 bytes: the header holds it
+  const longEqr = buildEqrTable({
+    id: 'long-label', status: '\uD55C'.repeat(8000), position: 0.1, classes: 3, playByClass: [0, 0.1, -0.1],
+  });
   const cases = [
     ['3 seats, 100 BB', 3, 10000, 100, jointModel(3, syntheticBundle(4, 33))],
     ['2 seats, 15 BB', 2, 1500, 0, jointModel(2, { pair: syntheticBundle(3, 21).pair })],
     // the widest tree of the supported range: its header is the longest
     ['9 seats, 100 BB', 9, 10000, 100, independentModel(modelSnapshot(p2IndependentModel(independentInput(2, 41))))],
+    ['2 seats, 100 BB, a long EQR label', 2, 10000, 0, jointModel(2, { pair: syntheticBundle(3, 21).pair }), longEqr],
   ];
-  for (const [label, seats, stack, ante, model] of cases) {
+  for (const [label, seats, stack, ante, model, eqrTable = null] of cases) {
     const { spec, tables } = resolveSpec({
-      schema: 1, seats, stacks: new Array(seats).fill(stack), ante, eqr: 'none', maxIterations: 1, gainTarget: 1e-12,
-    });
+      schema: 1, seats, stacks: new Array(seats).fill(stack), ante, eqr: eqrTable === null ? 'none' : { id: eqrTable.id, hash: eqrTable.hash }, maxIterations: 1, gainTarget: 1e-12,
+    }, eqrTable === null ? {} : { eqrTable });
     const estimate = estimatePreflopBytes(spec, tables, descriptorOf(model), { threads: 0 });
     // the coordinator's arrays besides the root part: the plan's holders and the core's class weights
     const prep = prepareSolve(spec, tables, model);
@@ -148,8 +168,17 @@ test('B11 allocations counted apart: the coordinator\'s arrays, and the result p
     const header = new DataView(bytes.value.buffer).getUint32(8, true);
     assert.ok(header <= estimate.arrays.header && header > estimate.arrays.header - HEADER_REST, `${label}: header ${header} bytes, estimated ${estimate.arrays.header}`);
     assert.equal(estimate.arrays.encoding, 12 + 3 * estimate.arrays.header + estimate.arrays.result);
-    const counted = result.bytes + bytes.bytes + 2 * header;
+    if (eqrTable !== null) assert.ok(JSON.parse(new TextDecoder().decode(bytes.value.subarray(12, 12 + header))).abstraction.some((x) => x.startsWith('eqr-long-label-')), `${label}: the label is in the header`);
+    // the pages the units answer the last request with and the root's copy of its strategy sums, counted from a run
+    // (the solve above allocated them during its step): the estimate's pages, byte for byte
+    const run = splitSolve(spec, tables, model);
+    run.step();
+    const pages = run.core.state.pages.reduce((s, page) => s + Object.values(page).reduce((t, x) => t + (ArrayBuffer.isView(x) ? x.byteLength : 0), 0), 0)
+      + run.core.state.rootStrategySum.byteLength;
+    assert.equal(estimate.arrays.pages, pages, `${label}: the pages`);
+    const counted = pages + result.bytes + bytes.bytes + 2 * header;
     assert.ok(counted <= estimate.phases.result - estimate.phases.run, `${label}: the result phase allocates ${counted} bytes, estimated ${estimate.phases.result - estimate.phases.run}`);
+    assert.equal(estimate.phases.result - estimate.phases.run, estimate.arrays.pages + 2 * estimate.arrays.result + estimate.arrays.encoding, `${label}: the result phase`);
   }
 });
 
@@ -221,6 +250,15 @@ test('B11 allocations counted apart: building a model, decomposing one owner and
       const a = estimatePreflopBytes(withEqr.spec, withEqr.tables, descriptor, { threads });
       const b = estimatePreflopBytes(without.spec, without.tables, descriptor, { threads });
       for (const phase of ['prepare', 'decompose']) assert.equal(a.phases[phase] - b.phases[phase], withEqr.tables.eqr.R.byteLength, `${phase}, ${threads} threads`);
+      // the decomposition phase holds, in the coordinator, the model, the EQR grid, the tree, the factors or the
+      // symmetrized S, and one owner's temporaries (each counted apart above), and nothing else
+      for (const exact of [false, true]) {
+        const e = estimatePreflopBytes(withEqr.spec, withEqr.tables, descriptor, { threads, exact });
+        const { arrays } = e;
+        assert.ok(exact ? arrays.Ssym > 0 && arrays.factors === 0 && arrays.decomposing === 0 : arrays.factors > 0 && arrays.decomposing > 0 && arrays.Ssym === 0);
+        assert.ok(arrays.treeObjects > 0);
+        assert.equal(e.phases.decompose, BASE_BYTES.process + modelBytes(descriptor).kept + arrays.eqr + arrays.treeObjects + arrays.factors + arrays.Ssym + arrays.decomposing, `exact ${exact}, ${threads} threads`);
+      }
     }
   }
   // the requests and replies as they pass: each worker's inputs and its best-response answer, byte for byte
@@ -271,136 +309,41 @@ test('B11: the admission starts when the allowance is the estimate and reads, bu
   await solver.close();
 });
 
-test('B11: with workers the workers decompose consecutive owner ranges that cover every class once; the estimate holds them', async () => {
-  assert.deepEqual(ownerRanges(10, 3), [[0, 4], [4, 7], [7, 10]]);
-  assert.deepEqual(ownerRanges(2, 4), [[0, 1], [1, 2], [2, 2], [2, 2]]);
-  const { spec, tables } = six;
-  const local = estimatePreflopBytes(spec, tables, descriptorOf(sixModel(false)), { threads: 0 });
-  const one = estimatePreflopBytes(spec, tables, descriptorOf(sixModel(false)), { threads: 1 });
-  const ownBytes = (arrays) => arrays.reduce((s, x) => s + (ArrayBuffer.isView(x) && !(x.buffer instanceof SharedArrayBuffer) ? x.byteLength : 0), 0);
-  for (const threads of [1, 2, 5]) {
-    const asked = [];
-    const copied = [];
-    const answered = [];
-    const createWorker = fakeWorkerFactory({
-      onRequest: (m, index) => {
-        if (m.type !== 'decompose') return;
-        asked.push([index, m.owners]);
-        copied[index] = ownBytes(Object.values(m.model)); // what the message copies: the arrays not on shared memory
-      },
-      answer: (m, index) => {
-        if (m.type === 'factors') answered[index] = ownBytes(Object.values(m.factors));
-        return m;
-      },
-    });
-    const solver = await createPreflopWorkerSolver({
-      spec, tables, model: sixModel(true), threads, createWorker,
-    });
-    const classes = sixModel(false).classes;
-    assert.deepEqual(asked.sort((a, b) => a[0] - b[0]).map((x) => x[1]), ownerRanges(classes, threads), `${threads} workers`);
-    // every worker holds its copies of the model's small arrays, one owner's temporaries (counted apart by the
-    // allocation test) and its full-length factors; the coordinator its own phase, every range as it arrives and the join
-    const { phases, arrays } = solver.estimate;
-    assert.ok(arrays.decomposing > 0 && copied[0] > 0);
-    assert.deepEqual(answered, new Array(threads).fill(arrays.factors), 'each worker answers the full-length factors');
-    assert.equal(one.phases.decompose - local.phases.decompose, BASE_BYTES.worker + copied[0] + arrays.factors);
-    assert.equal(phases.decompose - one.phases.decompose, (threads - 1) * (BASE_BYTES.worker + copied[0] + arrays.decomposing + arrays.factors));
-    await solver.step(spec.maxIterations);
-    assert.deepEqual(encodeResult(await solver.result()), localBytes(six, sixModel(false)));
-    await solver.close();
-  }
-  // a model whose three-seat ends are solved exactly is not decomposed
-  const exactAsked = [];
-  const exact = await createPreflopWorkerSolver({
-    spec, tables, model: sixModel(true), threads: 2, exact: true, createWorker: fakeWorkerFactory({ onRequest: (m) => { if (m.type === 'decompose') exactAsked.push(m); } }),
-  });
-  assert.equal(exactAsked.length, 0);
-  await exact.close();
-});
-
-test('B11: factors from one worker that are not its range break the start: NaN, other owners, short, long, missing, another rank, a plain array, shared or repeated memory, numbers outside its range, a skipped owner, a worker error', async () => {
-  const { spec, tables } = six;
-  // the first owner of the worker's range, and the index of term h of class b in a wide array of owner a
-  const at = (m, b, a, h) => (b * m.factors.classes + a) * m.factors.r + h;
-  const zeroOwner = (m, a, names) => {
-    const { classes: C, r } = m.factors;
-    for (const name of names) {
-      const x = m.factors[name];
-      if (name === 'lam' || name === 'sig') x.fill(0, a * r, (a + 1) * r);
-      else for (let b = 0; b < C; b += 1) x.fill(0, (b * C + a) * r, (b * C + a + 1) * r);
-    }
-  };
-  const cases = [
-    ['a number for an owner of the other worker', (m) => { m.factors.U[at(m, 2, 0, 0)] = 0.25; return m; }, 'PREFLOP_WORKER_FAILED', /owner 0, term 0, class 2, which is not computed/],
-    ['a value for an owner of the other worker', (m) => { m.factors.lam[0] = 0.5; return m; }, 'PREFLOP_WORKER_FAILED', /lam of owner 0/],
-    ['an owner of its range skipped', (m) => { zeroOwner(m, m.factors.owners[0], ['U', 'lam', 'P', 'Qr', 'sig']); return m; }, 'PREFLOP_WORKER_FAILED', /U of owner \d+, term 0, is not a unit vector/],
-    ['a vector that is not of norm one', (m) => {
-      const a = m.factors.owners[0];
-      for (let b = 0; b < m.factors.classes; b += 1) m.factors.U[at(m, b, a, 1)] *= 1 + 1e-6;
-      return m;
-    }, 'PREFLOP_WORKER_FAILED', /term 1, is not a unit vector/],
-    ['the side-pot family of an owner skipped', (m) => { zeroOwner(m, m.factors.owners[0], ['P', 'Qr', 'sig']); return m; }, 'PREFLOP_WORKER_FAILED', /has a Q block but no singular value/],
-    ['a left vector without its singular value', (m) => { zeroOwner(m, m.factors.owners[0], ['sig']); return m; }, 'PREFLOP_WORKER_FAILED', /P of owner \d+, term 0, is not zero/],
-    ['NaN', (m) => { m.factors.U[m.factors.U.length - 1] = Number.NaN; return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['infinite', (m) => { m.factors.sig[0] = Infinity; return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['other owners', (m) => { m.factors.owners = [m.factors.owners[0], m.factors.owners[1] + 1]; return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['short', (m) => { m.factors.lam = m.factors.lam.slice(1); return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['long', (m) => { m.factors.lam = Float64Array.from([...m.factors.lam, 0]); return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['missing', (m) => { m.factors.P = null; return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['another rank', (m) => { m.factors.r += 1; return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['a plain array', (m) => { m.factors.Qr = Array.from(m.factors.Qr); return m; }, 'PREFLOP_WORKER_FAILED'],
-    ['shared memory', (m) => {
-      const x = new Float64Array(new SharedArrayBuffer(m.factors.U.byteLength));
-      x.set(m.factors.U);
-      m.factors.U = x;
-      return m;
-    }, 'PREFLOP_WORKER_FAILED'],
-    ['two arrays on one buffer', (m) => {
-      const both = new Float64Array(m.factors.lam.length + m.factors.sig.length);
-      both.set(m.factors.lam);
-      both.set(m.factors.sig, m.factors.lam.length);
-      m.factors.lam = both.subarray(0, m.factors.lam.length);
-      m.factors.sig = both.subarray(m.factors.lam.length);
-      return m;
-    }, 'PREFLOP_WORKER_FAILED'],
-    ['a worker error', (m) => ({
-      protocol: m.protocol, seq: m.seq, type: 'error', code: 'PREFLOP_TOO_LARGE', message: 'no memory',
-    }), 'PREFLOP_TOO_LARGE'],
-  ];
-  // without an ante no side pot of three seats is reached: the factors of the Q family are not asked for
-  const noAnte = resolveSpec({
-    schema: 1, seats: 6, stacks: new Array(6).fill(1500), ante: 0, eqr: 'none', maxIterations: 5, gainTarget: 1e-12,
-  });
-  let unasked = null;
-  try {
-    await createPreflopWorkerSolver({
-      spec: noAnte.spec,
-      tables: noAnte.tables,
-      model: sixModel(true),
-      threads: 2,
-      createWorker: fakeWorkerFactory({
-        answer: (m, index) => {
-          if (m.type !== 'factors' || index !== 1) return m;
-          assert.equal(m.factors.P, null);
-          m.factors.P = new Float64Array(m.factors.U.length);
-          return m;
-        },
-      }),
-    });
-  } catch (caught) { unasked = caught; }
-  assert.equal(unasked?.code, 'PREFLOP_WORKER_FAILED');
-  assert.match(unasked.message, /P that was not asked for/);
-  for (const [name, change, code, message = null] of cases) {
-    const createWorker = fakeWorkerFactory({ answer: (m, index) => (m.type === 'factors' && index === 1 ? change(m) : m) });
-    let error = null;
-    try {
-      await createPreflopWorkerSolver({
-        spec, tables, model: sixModel(true), threads: 2, createWorker,
+test('B5 runner: the pinned bytes of B5 with one and five workers and in this thread; the coordinator decomposes and no worker is asked to', async () => {
+  for (const [name, make] of Object.entries(B5_CASES)) {
+    const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+    const { spec, tables, model } = make();
+    const local = createPreflopSolver(spec, tables, model);
+    local.step(spec.maxIterations);
+    assert.equal(sha(encodeResult(local.result())), B5_PINNED[name], `${name}: createPreflopSolver`);
+    for (const threads of [0, 1, 5]) {
+      const types = new Set();
+      let created = 0;
+      const factory = fakeWorkerFactory({ onRequest: (m) => types.add(m.type) });
+      const createWorker = () => {
+        created += 1;
+        return factory();
+      };
+      const shared = make({ shared: threads > 0 });
+      const { bytes } = await solveWith({
+        spec, tables, model: shared.model, threads, createWorker,
       });
-    } catch (caught) { error = caught; }
-    assert.equal(error?.code, code, name);
-    if (message !== null) assert.match(error.message, message, name);
-    assert.equal(error.confirmed, true, name);
+      assert.equal(sha(bytes), B5_PINNED[name], `${name}: ${threads} threads`);
+      // the workers are asked to hold units and to answer; no worker computes any part of the decomposition
+      assert.deepEqual([...types].sort(), threads === 0 ? [] : ['close', 'init', 'request'], `${name}: ${threads} threads, the messages`);
+      if (threads === 0) assert.equal(created, 0);
+    }
+  }
+  // the decomposition is the same whatever the number of workers: one phase of the estimate, the same factors
+  const { spec, tables } = six;
+  const phases = [0, 1, 2, 5].map((threads) => estimatePreflopBytes(spec, tables, descriptorOf(sixModel(false)), { threads }).phases.decompose);
+  assert.deepEqual(phases, new Array(4).fill(phases[0]));
+  const here = prepareSolve(spec, tables, sixModel(false));
+  const there = prepareSolve(spec, tables, sixModel(true), { shared: true });
+  assert.ok(here.factors !== null);
+  for (const name of ['U', 'lam', 'P', 'Qr', 'sig']) {
+    assert.ok(there.factors[name].buffer instanceof SharedArrayBuffer, `${name} on shared memory`);
+    assert.deepEqual(new Uint8Array(there.factors[name].buffer), new Uint8Array(here.factors[name].buffer), `${name}: the same bytes`);
   }
 });
 
@@ -567,14 +510,14 @@ test('B11: a closed solver takes no new active count; an invalid count is refuse
   }
 });
 
-test('B11: with active 1 the workers decompose and start one at a time', async () => {
+test('B11: with active 1 the workers start one at a time', async () => {
   const { spec, tables } = six;
   for (const [active, most] of [[1, 1], [Infinity, 3]]) {
     let inFlight = 0;
     let peak = 0;
     const createWorker = fakeWorkerFactory({
-      onRequest: (m) => { if (m.type === 'decompose' || m.type === 'init') { inFlight += 1; peak = Math.max(peak, inFlight); } },
-      answer: (m) => { if (m.type === 'factors' || m.type === 'ready') inFlight -= 1; return m; },
+      onRequest: (m) => { if (m.type === 'init') { inFlight += 1; peak = Math.max(peak, inFlight); } },
+      answer: (m) => { if (m.type === 'ready') inFlight -= 1; return m; },
     });
     const solver = await createPreflopWorkerSolver({
       spec, tables, model: sixModel(true), threads: 3, active, createWorker,
@@ -680,6 +623,9 @@ test('B11: a threaded solve needs its model on shared memory; an aborted signal 
   await assert.rejects(createPreflopWorkerSolver({
     spec, tables, model: threeModel(false), threads: 2, createWorker: fakeWorkerFactory(),
   }), failed('PREFLOP_SPEC_INVALID'));
+  await assert.rejects(createPreflopWorkerSolver({
+    spec: six.spec, tables: six.tables, model: sixModel(false), threads: 2, createWorker: fakeWorkerFactory(),
+  }), failed('PREFLOP_SPEC_INVALID'), 'the independent model\'s S and Q');
   const controller = new AbortController();
   const solver = await createPreflopWorkerSolver({
     spec, tables, model: threeModel(true), threads: 2, createWorker: fakeWorkerFactory(), signal: controller.signal,

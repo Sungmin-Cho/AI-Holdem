@@ -303,7 +303,8 @@ export function topSingular(A, n, r) {
 /**
  * The decomposition of an independent model's families. `families`: { S: bool, Q: bool }; `rank` defaults to
  * LOWRANK_TERMS (tests may change it; it goes into the spec hash). `owners` [from, to) restricts the owner classes
- * computed (a thread may compute a range; the caller joins the ranges with joinFactors, the bytes are the same).
+ * computed (the others are left 0; tests use it to measure one owner's work). The solve decomposes every owner, once,
+ * in the thread that prepares it (DESIGN §4.9).
  */
 export function decompose(model, {
   rank = LOWRANK_TERMS, families = { S: true, Q: true }, owners = null, shared = false,
@@ -358,113 +359,4 @@ export function decompose(model, {
   return {
     version: LOWRANK_VERSION, r, classes: C, owners: [from, to], U, lam, P, Qr, sig,
   };
-}
-
-// a computed vector's weighted squared norm is one but for the rounding of its orthonormalization
-const NORM_SLACK = 1e-9;
-
-/**
- * What a range of factors computed apart (the owners [from, to) of `model`'s decomposition) has that `decompose` never
- * makes, or null: the thread runner's check of a worker's answer (DESIGN §4.9, B11). Structural only: owners outside
- * the range, owners of marginal 0, rows of classes of marginal 0 and terms past the number of dealt classes are exact
- * zeros; every S vector of a computed owner has weighted (by m) squared norm one, whatever its eigenvalue (the block is
- * completed); a Q pair is two such vectors when its singular value is positive and zeros when it is 0, and an owner
- * whose Q block has a number other than 0 has a positive first singular value.
- */
-export function factorRangeProblem(model, factors, [from, to]) {
-  const C = model.classes;
-  const { r } = factors;
-  let n = 0;
-  for (let c = 0; c < C; c += 1) if (model.m[c] > 0) n += 1;
-  const k = Math.min(r, n);
-  const live = (a) => a >= from && a < to && model.m[a] > 0;
-  for (const name of ['lam', 'sig']) {
-    const x = factors[name];
-    if (x === null) continue;
-    for (let a = 0; a < C; a += 1) {
-      for (let h = 0; h < r; h += 1) {
-        const v = x[a * r + h];
-        if ((!live(a) || h >= k) && v !== 0) return `${name} of owner ${a}, term ${h}, which is not computed`;
-        if (name === 'sig' && !(v >= 0)) return `a negative singular value of owner ${a}`;
-      }
-    }
-  }
-  for (const name of ['U', 'P', 'Qr']) {
-    const x = factors[name];
-    if (x === null) continue;
-    for (let a = 0; a < C; a += 1) {
-      for (let h = 0; h < r; h += 1) {
-        const computed = live(a) && h < k;
-        let norm = 0;
-        for (let b = 0; b < C; b += 1) {
-          const v = x[(b * C + a) * r + h];
-          if (!computed || !(model.m[b] > 0)) {
-            if (v !== 0) return `${name} of owner ${a}, term ${h}, class ${b}, which is not computed`;
-            continue;
-          }
-          norm += model.m[b] * v * v;
-        }
-        if (!computed) continue;
-        const unit = name === 'U' || factors.sig[a * r + h] > 0;
-        if (unit ? !(Math.abs(norm - 1) <= NORM_SLACK) : norm !== 0) return `${name} of owner ${a}, term ${h}, is not ${unit ? 'a unit vector' : 'zero'}`;
-      }
-    }
-  }
-  if (factors.sig !== null) {
-    for (let a = from; a < to; a += 1) {
-      if (!live(a) || factors.sig[a * r] > 0) continue;
-      for (let b = 0; b < C; b += 1) {
-        if (!(model.m[b] > 0)) continue;
-        for (let c = 0; c < C; c += 1) {
-          if (model.m[c] > 0 && model.Q[(a * C + b) * C + c] !== 0) return `owner ${a} has a Q block but no singular value`;
-        }
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Join owner ranges computed apart (each covers its owners, zeros elsewhere) into one decomposition, on shared memory
- * when `shared`. Every part must have the first part's rank, classes and families, with arrays of their full lengths.
- */
-export function joinFactors(parts, { shared = false } = {}) {
-  if (parts.length === 0) throw internal('no factors to join');
-  const { r, classes: C } = parts[0];
-  const alloc = shared ? (length) => new Float64Array(new SharedArrayBuffer(length * 8)) : (length) => new Float64Array(length);
-  const lengths = {
-    U: C * C * r, lam: C * r, P: C * C * r, Qr: C * C * r, sig: C * r,
-  };
-  for (const part of parts) {
-    if (part.version !== LOWRANK_VERSION || part.r !== r || part.classes !== C) throw internal('factor ranges of other decompositions');
-    for (const [name, length] of Object.entries(lengths)) {
-      const x = part[name];
-      if ((x === null) !== (parts[0][name] === null)) throw internal(`factor ranges with and without ${name}`);
-      if (x !== null && !(x instanceof Float64Array && x.length === length)) throw internal(`${name} is not ${length} numbers`);
-    }
-  }
-  const out = {
-    version: LOWRANK_VERSION, r, classes: C, owners: [0, C],
-    U: parts[0].U === null ? null : alloc(C * C * r),
-    lam: parts[0].lam === null ? null : alloc(C * r),
-    P: parts[0].P === null ? null : alloc(C * C * r),
-    Qr: parts[0].Qr === null ? null : alloc(C * C * r),
-    sig: parts[0].sig === null ? null : alloc(C * r),
-  };
-  const covered = new Uint8Array(C);
-  for (const part of parts) {
-    const [from, to] = part.owners;
-    if (!(Number.isInteger(from) && Number.isInteger(to) && from >= 0 && from <= to && to <= C)) throw internal('a factor range out of the classes');
-    for (let a = from; a < to; a += 1) {
-      if (covered[a]) throw internal(`owner ${a} is in two factor ranges`);
-      covered[a] = 1;
-      for (const [name, wide] of [['U', true], ['P', true], ['Qr', true], ['lam', false], ['sig', false]]) {
-        if (out[name] === null) continue;
-        if (wide) for (let x = 0; x < C; x += 1) out[name].set(part[name].subarray((x * C + a) * r, (x * C + a + 1) * r), (x * C + a) * r);
-        else out[name].set(part[name].subarray(a * r, (a + 1) * r), a * r);
-      }
-    }
-  }
-  if (covered.some((x) => x === 0)) throw internal('the factor ranges do not cover every owner');
-  return out;
 }

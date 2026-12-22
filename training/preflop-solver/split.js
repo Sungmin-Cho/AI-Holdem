@@ -242,6 +242,16 @@ export function createCore(shared, plan, {
   };
 
   /**
+   * After a best response's answers are added into the root part: the excess B is finite. Answers of finite numbers can
+   * add up to an infinity at an edge two units write to. Every other sum shows one in the values it reaches (the
+   * regrets after an evaluation, the gains and EVs after a best response), but a -Infinity of B at one action is hidden
+   * by the max over the node's actions.
+   */
+  const checkExcess = () => {
+    if (!finiteAll(root.B)) throw badReply('the best-response answers add up to an excess that is not finite');
+  };
+
+  /**
    * After the root part's update: its regrets finite and each sigma row adds up to one. Answers of
    * finite numbers can still add up to Infinity in the root's sums (two units writing to one edge), and a row of
    * regrets whose positive sum overflows gives a sigma row of zeros.
@@ -320,6 +330,7 @@ export function createCore(shared, plan, {
     const answersB = unitsOf(replyB, askB, (u, x) => checkSlots(u, x, ['t', 'b']));
     root.leaves();
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answersB[u].t, answersB[u].b);
+    checkExcess();
     root.measure(bb);
     const { gains, ev } = rootValues(root, shared, bb);
     if (!gains.every((g) => Number.isFinite(g) && g >= GAIN_FLOOR) || !ev.every(Number.isFinite)) throw badReply('a gain below 0 or not finite');

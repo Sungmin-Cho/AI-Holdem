@@ -85,12 +85,17 @@ const nudgedInput = (input) => {
 /** The largest difference of two P2 results' averages and where: { strategy, key, cls }. */
 function p2Gap(left, right, C) {
   const byKey = new Map(right.nodes.map((node) => [node.key, node.act]));
+  if (byKey.size !== left.nodes.length) return { strategy: Infinity, key: 'the node lists differ' };
   let strategy = 0;
   let at = null;
   for (const node of left.nodes) {
+    const other = byKey.get(node.key);
+    if (other === undefined) return { strategy: Infinity, key: node.key };
     for (let c = 0; c < C; c += 1) {
-      const d = Math.abs(node.act[c] - byKey.get(node.key)[c]);
-      if (d > strategy) { strategy = d; at = { key: node.key, cls: c }; }
+      const d = Math.abs(node.act[c] - other[c]);
+      // NaN (either side) is no agreement: it would pass every `<=` and fail none
+      if (!(d <= strategy)) { strategy = Number.isNaN(d) ? Infinity : d; at = { key: node.key, cls: c }; }
+      if (strategy === Infinity) return { strategy, ...at };
     }
   }
   return { strategy, ...at };
@@ -99,7 +104,9 @@ function p2Gap(left, right, C) {
 const p2After = (makeP2, shape, t, extra = {}) => {
   const p2 = makeP2(p2SpecOf({ ...shape, maxIterations: t }, extra));
   p2.step(t);
-  return p2.result();
+  const result = p2.result();
+  assert.equal(result.iterations, t, `the nudged P2 runs every iteration up to ${t}`);
+  return result;
 };
 
 /**
@@ -217,9 +224,6 @@ test('B1 tight: three seats on a synthetic bundle (Q differs from e, an all-in a
   const qOf = (a, b, c) => model.WQ01[(a * C + b) * C + c] / model.W3[(a * C + b) * C + c];
   assert.ok(Math.abs(qOf(1, 3, 0) - model.pairE[1 * C + 3]) > 1e-3, 'Q(1,3|0) differs from e(1,3)');
   assert.ok(Math.abs(qOf(1, 3, 0) - qOf(1, 3, 4)) > 1e-3, 'Q(1,3|c) changes with c');
-  // an end state with one seat folded and two all-in is part of the comparison
-  const { spec, tables } = specOf({ seats: 3, stack: 1500, maxIterations: 25 });
-  assert.ok(createPreflopSolver(spec, tables, model).tree.terminals.some((t) => t.kind === 'allin' && t.inSeats.length === 2));
   // [stack, ante, count]: self, p5 at the count (first past 1e-9); default stops 25
   for (const [stack, ante, count] of [
     [1500, 0, 500], // self 2.7e-14 (never), p5 8.4e-14 (never)
@@ -227,6 +231,9 @@ test('B1 tight: three seats on a synthetic bundle (Q differs from e, an all-in a
     [2500, 0, 500], // self 3.8e-13 (never), p5 5.5e-13 (never)
     [2500, 30, 500], // self 8.4e-14 (never), p5 1.2e-13 (never)
   ]) {
+    // an end state with one seat folded and two all-in is part of each comparison
+    const { spec, tables } = specOf({ seats: 3, stack, ante, maxIterations: 1 });
+    assert.ok(createPreflopSolver(spec, tables, model).tree.terminals.some((t) => t.kind === 'allin' && t.inSeats.length === 2), `${stack} ante ${ante}: one folded, two all-in`);
     assertFixture(`synthetic 3 seats ${stack / 100} BB ante ${ante}`, {
       shape: { seats: 3, stack, ante }, count, model, makeP2: (s) => createSolver(s, bundle.triple), makeNudged: (s) => createSolver(s, nudged(bundle.triple)), C,
     });

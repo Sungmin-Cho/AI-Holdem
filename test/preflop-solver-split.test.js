@@ -53,8 +53,8 @@ test('B11: an evaluation answer of the wrong length, with NaN or infinity, fails
   }
 });
 
-test('B11: evaluation answers of finite numbers that add up to Infinity at the root fail; the iteration is not counted', () => {
-  // two units whose answers go to the same edge of the root part, and each one's first number for it
+/** Two units whose answers go to the same edge of the root part, and each one's first number for it. */
+function twoUnitsOnOneEdge() {
   const firstFor = new Map();
   tree.units.forEach((unit, u) => {
     let at = 0;
@@ -68,6 +68,11 @@ test('B11: evaluation answers of finite numbers that add up to Infinity at the r
   });
   const shared = [...firstFor.values()].find((list) => list.length >= 2);
   assert.ok(shared !== undefined, 'two units answer for one root edge');
+  return shared;
+}
+
+test('B11: evaluation answers of finite numbers that add up to Infinity at the root fail; the iteration is not counted', () => {
+  const shared = twoUnitsOnOneEdge();
   const run = failWith('eval', 3, (reply) => {
     for (const [u, at] of shared.slice(0, 2)) unitOf(reply, u).slots[at] = Number.MAX_VALUE;
     return reply;
@@ -118,6 +123,29 @@ test('B11: a best-response answer that is wrong, or whose gains fall below zero,
     assert.equal(run.core.state.t, 24, `${name}: iteration 25 is not counted`);
     assert.equal(run.core.state.done, false);
   }
+});
+
+test('B11: best-response answers of finite numbers that add up to -Infinity at the root fail, though the max over the actions would hide it', () => {
+  // the excess of one action of a root node becomes -Infinity: the best response takes another action, so the gains
+  // stay finite and above zero; only the sums themselves show it
+  const shared = twoUnitsOnOneEdge();
+  const run = failWith('bestResponse', 25, (reply) => {
+    for (const [u, at] of shared.slice(0, 2)) unitOf(reply, u).b[at] = -Number.MAX_VALUE;
+    return reply;
+  });
+  assert.equal(run.core.state.gains, null, 'no gains');
+  assert.equal(run.core.state.t, 24, 'iteration 25 is not counted');
+  // the same answers, each finite, kept apart (one unit's number alone) are a solve that goes on: what fails is the sum
+  const one = splitSolve(spec, tables, model, {
+    threads: 2,
+    tamper: (reply) => {
+      if (reply.kind === 'bestResponse' && reply.iteration === 25) unitOf(reply, shared[0][0]).b[shared[0][1]] = -Number.MAX_VALUE / 4;
+      return reply;
+    },
+  });
+  one.step(25);
+  assert.equal(one.core.state.t, 25);
+  assert.ok(one.core.state.gains.every(Number.isFinite));
 });
 
 test('B11: a result page that is missing, short, negative, zero for a unit with decisions, or out of range fails', () => {

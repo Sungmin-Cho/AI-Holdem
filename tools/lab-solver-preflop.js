@@ -21,8 +21,6 @@ import { PreflopError } from '../training/preflop-solver/errors.js';
 import {
   buildResult, copyResult, decompositionOf, prepareSolve,
 } from '../training/preflop-solver/solver.js';
-import { LOWRANK_VERSION } from '../training/preflop-solver/versions.js';
-import { factorRangeProblem, joinFactors } from '../training/preflop-solver/lowrank.js';
 import {
   createCore, createHolder, planSplit, runAsync, runSync,
 } from '../training/preflop-solver/split.js';
@@ -78,58 +76,15 @@ export async function startPreflopSolve({
   });
 }
 
-/** Whether every big array of a threaded solve is on shared memory (the workers read them without a copy). */
-function onSharedMemory({ model, factors = null, Ssym = null }) {
+/**
+ * Whether every big array of the model is on shared memory (the workers read them without a copy). The factors and the
+ * symmetrized S are made on shared memory by prepareSolve; each worker reports what reached it (sharedInputs).
+ */
+function modelOnSharedMemory(model) {
   const big = [];
   if (model.kind === 'joint3') big.push(model.W3, ...model.WS, model.WQ01, model.WQ02, model.WQ12);
   if (model.kind === 'independent' && model.S !== null) big.push(model.S, model.Q);
-  if (factors !== null) for (const name of ['U', 'lam', 'P', 'Qr', 'sig']) if (factors[name] !== null) big.push(factors[name]);
-  if (Ssym !== null) big.push(Ssym);
   return big.every((x) => x.buffer instanceof SharedArrayBuffer);
-}
-
-/** The owner classes [from, to) of each of `count` workers: consecutive ranges, sizes differing by at most one. */
-export function ownerRanges(classes, count) {
-  const ranges = [];
-  let from = 0;
-  for (let w = 0; w < count; w += 1) {
-    const to = from + Math.floor(classes / count) + (w < classes % count ? 1 : 0);
-    ranges.push([from, to]);
-    from = to;
-  }
-  return ranges;
-}
-
-/**
- * A worker's factors of the owners [from, to): the decomposition asked for, finite numbers of the full lengths, each
- * array on an ordinary buffer of its own (`seen` holds the buffers of the ranges checked before): shared memory could
- * still change after the check.
- */
-function checkedFactors(factors, [from, to], { model, rank: r, families }, seen) {
-  const C = model.classes;
-  const bad = (what) => coded('PREFLOP_WORKER_FAILED', `a worker's factors: ${what}`);
-  if (factors === null || typeof factors !== 'object') throw bad('none');
-  if (factors.version !== LOWRANK_VERSION || factors.r !== r || factors.classes !== C) throw bad('another decomposition');
-  if (!Array.isArray(factors.owners) || factors.owners[0] !== from || factors.owners[1] !== to) throw bad('other owners');
-  const wanted = {
-    U: families.S, lam: families.S, P: families.Q, Qr: families.Q, sig: families.Q,
-  };
-  for (const [name, present] of Object.entries(wanted)) {
-    const x = factors[name];
-    if (!present) {
-      if (x !== null) throw bad(`${name} that was not asked for`);
-      continue;
-    }
-    const length = name === 'lam' || name === 'sig' ? C * r : C * C * r;
-    if (!(x instanceof Float64Array) || x.length !== length) throw bad(`${name} is not ${length} numbers`);
-    if (!(x.buffer instanceof ArrayBuffer) || seen.has(x.buffer)) throw bad(`${name} in shared or repeated memory`);
-    seen.add(x.buffer);
-    for (let i = 0; i < length; i += 1) if (!Number.isFinite(x[i])) throw bad(`${name} is not finite`);
-  }
-  // only the owners asked for, each one computed (a vector of an owner that was skipped would be 0, not a unit vector)
-  const problem = factorRangeProblem(model, factors, [from, to]);
-  if (problem !== null) throw bad(problem);
-  return factors;
 }
 
 /** Every typed array of an answer is on an ordinary buffer of its own: shared memory could still change after a check. */
@@ -170,28 +125,26 @@ export async function createPreflopWorkerSolver({
   if (!Number.isSafeInteger(threads) || threads < 0) throw coded('PREFLOP_SPEC_INVALID', 'threads');
   if (!(roundTripMs === Infinity || timerOk(roundTripMs)) || !timerOk(terminateMs)) throw coded('PREFLOP_SPEC_INVALID', 'timeouts');
   if (signal !== null && !(signal instanceof AbortSignal)) throw coded('PREFLOP_SPEC_INVALID', 'signal');
-  // with workers, the workers compute the decomposition (each a range of owner classes) and the solve is prepared
-  // with the joined factors once they are back; in this thread, prepareSolve decomposes
-  let prep = null;
+  // the inputs are checked and the memory admitted before anything is prepared; then this thread prepares the solve
+  // (the decomposition included, once, whatever the number of workers: DESIGN §4.9) and the workers read it in place
+  let prep;
   let plan;
   let bytes;
-  let parts = null;
   try {
-    parts = decompositionOf(spec, tables, model, { exact, rank });
-    if (threads === 0 || !parts.lowrank) prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0 });
-    plan = planSplit(parts.tree, { threads });
+    const { tree } = decompositionOf(spec, tables, model, { exact, rank });
+    plan = planSplit(tree, { threads });
     bytes = estimate ?? estimatePreflopBytes(spec, tables, descriptorOf(model), { threads, exact, rank });
   } catch (error) { throw asCoded(error); }
   if (!(bytes.total <= maxBytes)) throw coded('PREFLOP_TOO_LARGE', 'the solve needs more memory than the limit');
   if (signal?.aborted) throw coded('PREFLOP_CLOSED', 'cancelled before the start');
-  if (threads > 0 && !onSharedMemory(prep ?? { model })) throw coded('PREFLOP_SPEC_INVALID', 'a threaded solve reads the model from shared memory (shared: true)');
+  if (threads > 0 && !modelOnSharedMemory(model)) throw coded('PREFLOP_SPEC_INVALID', 'a threaded solve reads the model from shared memory (shared: true)');
+  try {
+    prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0 });
+  } catch (error) { throw asCoded(error); }
   return threads === 0
     ? localSolver({ prep, estimate: bytes, signal })
     : workerSolver({
       prep,
-      decomposition: prep === null ? {
-        spec, tables, model, exact, rank: parts.rank, families: parts.families, tree: parts.tree,
-      } : null,
       plan,
       estimate: bytes,
       signal,
@@ -294,9 +247,8 @@ function localSolver({ prep, estimate, signal }) {
 }
 
 async function workerSolver({
-  prep: given, decomposition, plan, estimate, signal, roundTripMs, terminateMs, createWorker, active: firstActive,
+  prep, plan, estimate, signal, roundTripMs, terminateMs, createWorker, active: firstActive,
 }) {
-  let prep = given;
   let active = firstActive;
   const records = [];
   const owned = new Set();
@@ -434,7 +386,7 @@ async function workerSolver({
     return record;
   }
 
-  const tree = prep === null ? decomposition.tree : prep.tree;
+  const { tree } = prep;
   let core = null; // made once the start has prepared the solve
   const holderOf = plan.holderOf;
 
@@ -475,34 +427,10 @@ async function workerSolver({
     },
   };
 
-  // the decomposition by the workers: each its range of owners; the coordinator checks every range and joins them
-  // on shared memory, then prepares the solve with them (the same bytes as one thread's decomposition)
-  async function decomposeByWorkers() {
-    const {
-      spec, tables, model, exact, rank, families,
-    } = decomposition;
-    const ranges = ownerRanges(model.classes, records.length);
-    // at most `active` workers decompose at once, as they compute in the iterations
-    const answers = new Array(records.length);
-    await inTurns(records.length, async (h) => {
-      answers[h] = await request(records[h], 'decompose', 'factors', {
-        model, rank, families, owners: ranges[h],
-      });
-    });
-    if (ended()) throw refusal();
-    const seen = new Set();
-    const parts = answers.map(({ answer }, h) => checkedFactors(answer.factors, ranges[h], { model, rank, families }, seen));
-    const factors = joinFactors(parts, { shared: true });
-    return prepareSolve(spec, tables, model, {
-      exact, rank, factors, shared: true,
-    });
-  }
-
   const sharedInputs = [];
   async function start() {
     const lists = plan.assignment;
     for (let h = 0; h < lists.length && !failure; h += 1) startWorker(h);
-    if (prep === null) prep = await decomposeByWorkers();
     if (ended()) throw refusal();
     const { model, factors, Ssym } = prep;
     const answers = new Array(records.length);

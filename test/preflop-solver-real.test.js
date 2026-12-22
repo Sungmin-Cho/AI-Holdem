@@ -273,14 +273,21 @@ test('B9 report: the formulas against a direct reading of the model (full rank, 
   });
   const wm = (a, b, c) => model.m[a] * model.m[b] * model.m[c];
   const rms = Math.sqrt(cells.reduce((t, x) => t + wm(...x) * err(...x) ** 2, 0) / cells.reduce((t, x) => t + wm(...x), 0));
-  const classRms = Math.max(...live.map((a) => {
+  const classRmsOf = live.map((a) => {
     const own = cells.filter(([x]) => x === a);
     return Math.sqrt(own.reduce((t, x) => t + dealsTwo(...x) * err(...x) ** 2, 0) / own.reduce((t, x) => t + dealsTwo(...x), 0));
-  }));
-  const dealt = Math.max(...cells.filter((x) => dealsTwo(...x) > 0).map((x) => err(...x)));
+  });
+  const classRms = Math.max(...classRmsOf);
+  const dealtCells = cells.filter((x) => dealsTwo(...x) > 0);
+  const dealtWorst = dealtCells.reduce((best, x) => (err(...x) > err(...best) ? x : best));
+  const dealt = err(...dealtWorst);
   const all = Math.max(...cells.map((x) => err(...x)));
   assert.ok(dealt < all, 'the two maxima differ');
+  // each maximum with its place: the cell of all, the dealt cell, the class of the worst per-class RMS
   assert.deepEqual(two.errors.S.allAt, worst.map((c) => classNames[c]));
+  assert.deepEqual(two.errors.S.dealtAt, dealtWorst.map((c) => classNames[c]));
+  assert.equal(two.errors.S.classAt, classNames[live[classRmsOf.indexOf(classRms)]]);
+  assert.notDeepEqual(two.errors.S.dealtAt, two.errors.S.allAt);
   for (const [name, value] of [['rms', rms], ['classRms', classRms], ['dealt', dealt], ['all', all]]) {
     assert.ok(Math.abs(two.errors.S[name] - value) < 1e-12, `${name}: ${two.errors.S[name]} against ${value}`);
   }

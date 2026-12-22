@@ -114,6 +114,20 @@ test('a source that breaks a share invariant is refused', () => {
   assert.throws(() => jointModel(4, { pair: bundle.pair, triple: bundle.triple }), { code: 'PREFLOP_SPEC_INVALID' });
 });
 
+test('weights each finite whose total is not (a double overflows) are refused, not normalized to zeros that deal nothing', () => {
+  const huge = () => 1e308;
+  assert.throws(() => jointModel(2, syntheticBundle(3, 5, { pairWeight: huge })), { code: 'PREFLOP_SPEC_INVALID', message: /add up/ });
+  assert.throws(() => jointModel(3, syntheticBundle(3, 5, { tripleWeight: huge })), { code: 'PREFLOP_SPEC_INVALID', message: /add up/ });
+  const C = 3;
+  const pair = new Float64Array(C * C * 3);
+  for (let cell = 0; cell < C * C; cell += 1) pair[cell * 3 + 1] = 1; // every pair a chop
+  assert.throws(() => independentModel({ weight: Float64Array.of(1e308, 1e308, 1e308), pair, triple: null }), { code: 'PREFLOP_SPEC_INVALID', message: /add up/ });
+  assert.throws(() => independentModel({ weight: Float64Array.of(0, 0, 0), pair, triple: null }), { code: 'PREFLOP_SPEC_INVALID', message: /add up/ });
+  // the same shapes with a total a double holds are models
+  assert.equal(jointModel(2, syntheticBundle(3, 5, { pairWeight: () => 1e300 })).classes, 3);
+  assert.equal(independentModel({ weight: Float64Array.of(1e300, 1e300, 1e300), pair, triple: null }).classes, 3);
+});
+
 test('B16: the identity hashes the rows of every source of the bundle', () => {
   const a = jointModel(3, syntheticBundle(4, 21));
   const again = jointModel(3, syntheticBundle(4, 21));

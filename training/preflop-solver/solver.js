@@ -72,11 +72,11 @@ export function prepareSolve(spec, tables, model, {
     F = factors === null ? decompose(model, { rank, families, shared }) : factors;
     if (F.r !== rank || F.classes !== model.classes || (families.S && F.U === null) || (families.Q && F.P === null)) throw internal('the factors are not this decomposition');
   }
-  // a threaded solve: the symmetrized S of the exact mode once, on shared memory, for every worker (none when no end
-  // has three seats: nothing would read it)
+  // the symmetrized S of the exact mode, once, here (on shared memory for every worker of a threaded solve), so that
+  // no holder allocates its own (none when no end has three seats: nothing would read it)
   const C = model.classes;
-  const Ssym = shared && model.kind === 'independent' && model.S !== null && families.S && (exact === true || F === null)
-    ? symmetrizeS(model, new Float64Array(new SharedArrayBuffer(C * C * C * 8))) : null;
+  const Ssym = model.kind === 'independent' && model.S !== null && families.S && (exact === true || F === null)
+    ? symmetrizeS(model, shared ? new Float64Array(new SharedArrayBuffer(C * C * C * 8)) : new Float64Array(C * C * C)) : null;
   const sharedArrays = prepareShared({
     tree, tables, model, exact: exact === true, factors: F, Ssym,
   });

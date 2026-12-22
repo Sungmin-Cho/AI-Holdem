@@ -140,6 +140,7 @@ function pairArrays(source, hashing) {
     }
   }
   if (!(total > 0)) throw invalid('the pair source deals no hand');
+  if (!Number.isFinite(total)) throw invalid('the pair weights add up to more than a double holds');
   for (let cell = 0; cell < C * C; cell += 1) W[cell] /= total;
   return { W, E, raw };
 }
@@ -180,6 +181,7 @@ function tripleArrays(source, hashing, alloc) {
     }
   }
   if (!(total > 0)) throw invalid('the triple source deals no hand');
+  if (!Number.isFinite(total)) throw invalid('the triple weights add up to more than a double holds');
   const shareAt = (cell) => sharesOfRow(rows, cell * TRIPLE_ORDERINGS, 1, shares);
   for (let cell = 0; cell < cells; cell += 1) {
     if (W[cell] === 0) continue;
@@ -272,6 +274,7 @@ export function jointModel(seats, { pair, triple = null }, tables = null, { shar
 function normalized(weights) {
   let total = 0;
   for (const w of weights) total += w;
+  if (!(total > 0) || !Number.isFinite(total)) throw invalid('the class weights do not add up to a positive number a double holds');
   return Float64Array.from(weights, (w) => w / total);
 }
 

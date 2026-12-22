@@ -216,24 +216,21 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     return s + 8 * (part.L * C + 3 * unit.nodes.length * C);
   }, 0) + 8 * holders[0].root.L * C;
   const arrays = 8 * (tree.edges * C + 3 * tree.nodes.length * C);
-  // the header is canonical JSON: its node list is known from the tree; the rest (hashes, gains, labels) is under
-  // HEADER_REST bytes. encodeResult holds it three times at once (the string, its UTF-8 bytes and their copy in the
-  // output) beside the blocks.
-  const header = canonicalJson(tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] }))).length + HEADER_REST;
+  // the header is canonical JSON: its node list is known from the tree, and so is the one label whose length the
+  // table decides (`eqr-<id>-<status>`, counted at three bytes per UTF-16 unit: the most either the string or its UTF-8
+  // bytes take); the rest (hashes, gains, the other labels) is under HEADER_REST bytes. encodeResult holds it three
+  // times at once (the string, its UTF-8 bytes and their copy in the output) beside the blocks.
+  const eqrLabel = tables.eqr === null ? 0 : 3 * canonicalJson(`eqr-${tables.eqr.id}-${tables.eqr.status}`).length;
+  const header = canonicalJson(tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] }))).length + eqrLabel + HEADER_REST;
   const encoding = 12 + 3 * header + arrays;
-  // the decomposition: in this thread, or by the workers (each its temporaries and the full-length arrays of its
-  // ranges of owners, which come to the coordinator; then the joined factors). The coordinator holds the EQR table
-  // and its tree by then; a worker its copies of the model's small arrays (the pair equity and the marginal).
-  const workers = threads === 0 ? 0 : holders.length - 1;
+  // the decomposition and the symmetrized S: in the coordinator, before any worker starts (DESIGN §4.9), with the EQR
+  // table and its tree
   const treeObjects = objectBytes(tree, {
     nodes: 0, terminals: 0, forced: 0, parts: 0,
   });
-  const smallCopies = 8 * C * C + (kind === 'independent' ? 8 * C : 0);
   const phases = {
     prepare: BASE_BYTES.process + model.peak + eqrBytes,
-    decompose: lowrank && workers > 0
-      ? BASE_BYTES.process + model.kept + eqrBytes + treeObjects + workers * (BASE_BYTES.worker + smallCopies + decomposing) + (workers + 1) * factorBytes
-      : BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + ssymBytes + decomposing,
+    decompose: BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + ssymBytes + decomposing,
     run,
     result: run + pages + 2 * arrays + encoding,
   };
@@ -243,7 +240,7 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     holders: perHolder.map((x) => x.bytes + x.base),
     typed: perHolder.map((x) => x.typed), // the typed arrays each holder allocates itself (exact; kernel.js bytes())
     arrays: {
-      model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, result: arrays, decomposing, coordinator, header, encoding,
+      model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, treeObjects, result: arrays, pages, decomposing, coordinator, header, eqrLabel, encoding,
     },
     // what each holder's requests carry in and its answers carry out, as they pass (B11 compares them with the replies)
     messages: perHolder.map((x) => ({ inputs: x.inputs, answers: x.answers })),

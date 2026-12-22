@@ -19,6 +19,7 @@ import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
 import { shuffled, splitSolve } from './helpers/preflop-split.mjs';
+import { B5_CASES, B5_PINNED } from './helpers/preflop-b5-cases.mjs';
 
 const ZERO = 1e-9;
 const TINY_TARGET = 1e-12;
@@ -115,28 +116,6 @@ test('B2: the big blind folds by force inside a unit after 0f 1f 2a 3c 4c (six s
 
 // --- B5
 
-const B5_CASES = {
-  'two seats 15 BB on the real pair table': () => ({
-    ...specOf({ seats: 2, stack: 1500, maxIterations: 100, eqr: 'v1' }), model: realPairModel,
-  }),
-  'three seats synthetic': () => ({
-    ...specOf({ seats: 3, stack: 2500, ante: 100, maxIterations: 75 }), model: jointModel(3, syntheticBundle(5, 33)),
-  }),
-  'six seats synthetic with an ante': () => ({
-    ...specOf({
-      seats: 6, stack: 1500, ante: 100, caps: { table: null, tableHash: null, values: [3, 3, 2, 2] }, maxIterations: 50,
-    }),
-    model: independentModel(modelSnapshot(p2IndependentModel(independentInput(5, 41)))),
-  }),
-};
-
-// the result bytes of the three fixed cases; a change here is a change of every answer of this solver
-const PINNED = {
-  'two seats 15 BB on the real pair table': 'b0e4e4229904c9a4397a9d18ea52836849affecce90b6932bdce1bb3d7f3f2ce',
-  'three seats synthetic': '5a05a26612a12ae5bc076d8105d1043a6a15b377d1a28d42cd0d56cb3f4b9821',
-  'six seats synthetic with an ante': '1b982eadb1c5e4bb1bcadf5e384cd05834b79ca4f212cd0c62501d8359c9985d',
-};
-
 test('B5: the six-seat case adds three or more units into one root slot, with forced folds in units and after a decision', () => {
   const { spec, tables } = B5_CASES['six seats synthetic with an ante']();
   const tree = buildTree(spec, tables);
@@ -186,7 +165,7 @@ test('B5: the same spec gives the same bytes; one to three holders and any answe
     }
     assert.ok(firstLog.every(([seq], i) => seq === i + 1), 'requests are numbered from 1');
     if (name.startsWith('six')) assert.ok(vectorTs, 'a vector slot carries a class-independent part');
-    assert.equal(sha(bytes), PINNED[name], `${name}: the pinned bytes`);
+    assert.equal(sha(bytes), B5_PINNED[name], `${name}: the pinned bytes`);
   }
 });
 

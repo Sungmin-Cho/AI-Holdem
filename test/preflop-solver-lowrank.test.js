@@ -8,7 +8,7 @@ import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { independentModel } from '../training/preflop-solver/model.js';
 import {
-  decompose, factorRangeProblem, joinFactors, topEigen, topSingular,
+  decompose, topEigen, topSingular,
 } from '../training/preflop-solver/lowrank.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import { independentInput } from './helpers/preflop-sources.mjs';
@@ -222,26 +222,6 @@ test('B8: an S given unsymmetric is decomposed as its symmetric part; fewer clas
     }
   }
   assert.deepEqual(decompose(fake, { rank: C }), factors, 'the same input gives the same factors');
-  const joined = joinFactors([decompose(fake, { rank: C, owners: [0, 2] }), decompose(fake, { rank: C, owners: [2, C] })]);
-  for (const name of ['U', 'lam', 'P', 'Qr', 'sig']) assert.deepEqual(joined[name], factors[name], `${name} joined from owner ranges`);
-  const ranges = () => [decompose(fake, { rank: C, owners: [0, 2] }), decompose(fake, { rank: C, owners: [2, C] })];
-  const onShared = joinFactors(ranges(), { shared: true });
-  for (const name of ['U', 'lam', 'P', 'Qr', 'sig']) {
-    assert.ok(onShared[name].buffer instanceof SharedArrayBuffer, `${name} on shared memory`);
-    assert.deepEqual(Float64Array.from(onShared[name]), factors[name]);
-  }
-  for (const [what, change, message] of [
-    ['an owner twice', (parts) => [...parts, decompose(fake, { rank: C, owners: [1, 2] })], /in two factor ranges/],
-    ['an owner missing', (parts) => [parts[0]], /do not cover/],
-    ['another rank', (parts) => [parts[0], decompose(fake, { rank: C - 1, owners: [2, C] })], /other decompositions/],
-    ['another version', (parts) => { parts[1].version += 1; return parts; }, /other decompositions/],
-    ['another number of classes', (parts) => { parts[1].classes += 1; return parts; }, /other decompositions/],
-    ['a family missing in one part', (parts) => { parts[1].P = null; return parts; }, /with and without P/],
-    ['a short array', (parts) => { parts[1].sig = parts[1].sig.subarray(1); return parts; }, /sig is not/],
-    ['a range out of the classes', (parts) => { parts[1].owners = [2, C + 1]; return parts; }, /out of the classes/],
-    ['a range turned around', (parts) => { parts[1].owners = [C, 2]; return parts; }, /out of the classes/],
-  ]) assert.throws(() => joinFactors(change(ranges())), message, what);
-  assert.throws(() => joinFactors([]), /no factors/);
   assert.throws(() => decompose(fake, { rank: C + 1 }), /rank is 1 to 5/);
   // with fewer terms than classes the iteration itself sees the matrix: the unsymmetric S and its symmetric part give
   // the same factor bytes only if the decomposition symmetrizes before it iterates
@@ -283,44 +263,5 @@ test('B8: a block that spans every dealt class keeps every direction: identity m
   for (const [C, zero] of [[9, [0, 4]], [16, [3, 9, 15]]]) {
     const marginal = Array.from({ length: C }, (_, c) => (zero.includes(c) ? 0 : 1 + (c % 3)));
     assertSame(`${C} classes, ${zero.length} not dealt, ${C} terms`, solveBoth(4, modelOf(independentInput(C, 47, { marginal })), 3, { rank: C }));
-  }
-});
-
-test('B11: factorRangeProblem accepts what decompose makes, for any range, rank and classes of marginal 0, and names what it never makes', () => {
-  const cases = [
-    // [classes, marginal, rank]: every class dealt; four dealt of seven, rank 6 (terms past the four dealt are zeros)
-    [6, null, 4], [7, [1, 0, 2, 0, 3, 1, 0], 6], [5, null, 5],
-  ];
-  for (const [C, marginal, rank] of cases) {
-    const model = modelOf(independentInput(C, 47, marginal === null ? {} : { marginal }));
-    const n = Array.from(model.m).filter((x) => x > 0).length;
-    for (const owners of [[0, C], [0, 2], [2, C], [3, 3]]) {
-      const f = decompose(model, { rank, owners });
-      assert.equal(factorRangeProblem(model, f, owners), null, `C=${C} rank ${rank} owners ${owners}`);
-    }
-    const owners = [0, C];
-    const r = rank;
-    const k = Math.min(r, n);
-    const live = Array.from({ length: C }, (_, c) => c).filter((c) => model.m[c] > 0);
-    const dead = Array.from({ length: C }, (_, c) => c).filter((c) => !(model.m[c] > 0));
-    const a = live[0];
-    const forged = (edit) => {
-      const f = decompose(model, { rank, owners });
-      edit(f);
-      return factorRangeProblem(model, f, owners);
-    };
-    const wide = (b, owner, h) => (b * C + owner) * r + h;
-    assert.match(forged((f) => { f.sig[a * r] = -f.sig[a * r]; }), /negative singular value of owner/);
-    assert.match(forged((f) => { f.U[wide(a, a, 0)] *= 1 + 1e-7; }), /U of owner \d+, term 0, is not a unit vector/);
-    // a weighted norm: the same vector read without the weights is not one, and the check does not read it so
-    assert.match(forged((f) => { for (const b of live) f.U[wide(b, a, 0)] = 1 / Math.sqrt(live.length); }), /is not a unit vector/);
-    if (dead.length > 0) {
-      assert.match(forged((f) => { f.U[wide(dead[0], a, 0)] = 1e-3; }), new RegExp(`U of owner ${a}, term 0, class ${dead[0]}, which is not computed`));
-      assert.match(forged((f) => { f.lam[dead[0] * r] = 0.1; }), new RegExp(`lam of owner ${dead[0]}, term 0`));
-    }
-    if (k < r) {
-      assert.match(forged((f) => { f.lam[a * r + k] = 0.1; }), new RegExp(`lam of owner ${a}, term ${k}, which is not computed`));
-      assert.match(forged((f) => { f.P[wide(a, a, k)] = 0.1; }), new RegExp(`P of owner ${a}, term ${k}, class ${a}, which is not computed`));
-    }
   }
 });
