@@ -841,8 +841,8 @@ const FLOP_LOST_KO = '이 플랍 풀이나 스팟을 더 쓸 수 없습니다(�
 async function lostFlop(page, what, { notice = true, pushFold = false } = {}) {
   const { svc, controller } = page;
   const { state } = controller;
-  assert.deepEqual([state.spot, state.solve, state.retry, state.occupied, state.editor, state.flop.estimate, state.flop.error],
-    [null, null, null, null, null, null, null], `${what}: nothing of it is kept`);
+  assert.deepEqual([state.spot, state.solve, state.retry, state.occupied, state.editor, state.flop.estimate, state.flop.error, state.starting],
+    [null, null, null, null, null, null, null, false], `${what}: nothing of it is kept, and nothing is being started`);
   if (notice) assert.equal(page.status(), FLOP_LOST_KO, `${what}: why`);
   else assert.deepEqual([state.error, page.status() === labError('FLOP_LOST')], [null, false], `${what}: nothing to say of it`);
   assert.doesNotMatch(page.status(), /스팟은 그대로/, what);
@@ -1932,6 +1932,22 @@ test('the flop belongs to the spot tab: the trainer asks nothing of it, and a pl
   assert.deepEqual([page.$('flop-panel').hidden, page.$('solve-more').hidden], [true, true]);
   assert.equal(page.svc.sent('/api/lab/deal').length, 0);
   assert.equal(page.svc.nodes, 1, 'nothing is read for a tab that does not show it');
+});
+
+test('the large-field tab shows nothing of a flop solve and asks nothing of it; back on the spot tab it is asked about again', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  const asked = page.svc.requests.length;
+  await page.controller.setMode('fieldIcm');
+  await page.settled();
+  assert.deepEqual([page.$('solve-panel').hidden, page.$('flop-panel').hidden], [true, true], 'nothing of it on the large-field tab');
+  assert.doesNotMatch(page.view(), NODE);
+  assert.deepEqual(page.svc.requests.slice(asked).map(({ route }) => route).filter((route) => route !== '/api/lab/gate'), [], 'nothing asked of it');
+  page.$('tab-spot').click();
+  await page.settled();
+  assert.ok(page.svc.requests.slice(asked).some(({ route, body }) => statusRead(route, body)), 'asked about again on its own tab');
+  assert.match(page.line(), /중지함 · 반복 40/);
+  assert.equal(page.$('solve-panel').hidden, false);
 });
 
 test('a service of before the flop: no flop is offered, and its spots are made and solved as they were', async (t) => {
