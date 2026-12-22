@@ -238,12 +238,13 @@ const FIXED = [
   // nine seats, the largest roster, in two other geometries: a final table with every place paid on a ladder and stacks of
   // 1 to 14 big blinds, and a satellite of three tickets where two near-equal leaders sit among seven crumbs. The chips are
   // small (the ICM of nine stacks of large distinct chips has denominators of thousands of bits); the prizes are large.
+  // `complete`: both APIs must answer for these (a refusal is not a reason to skip them).
   {
     stacks: [18, 4, 28, 6, 14, 2, 10, 22, 8], prizes: [500000000, 300000000, 200000000, 150000000, 110000000, 80000000, 60000000, 40000000, 30000000],
-    sb: 1, bb: 2, seats: 9, button: 4, seed: 7, hand: 'AKs',
+    sb: 1, bb: 2, seats: 9, button: 4, seed: 7, hand: 'AKs', complete: true,
   },
   {
-    stacks: [3, 40, 1, 2, 5, 41, 4, 1, 2], prizes: [1000000000, 1000000000, 1000000000], sb: 1, bb: 2, seats: 9, button: 1, seed: 3, hand: 'AA',
+    stacks: [3, 40, 1, 2, 5, 41, 4, 1, 2], prizes: [1000000000, 1000000000, 1000000000], sb: 1, bb: 2, seats: 9, button: 1, seed: 3, hand: 'AA', complete: true,
   },
 ];
 const SAMPLES = 100;
@@ -255,6 +256,7 @@ function judge(label, published, exact, resolution) {
 test('property: every published value, gain and standard error is inside its resolution of the exact rational (no third outcome)', () => {
   const rand = mulberry32(472);
   let kept = 0;
+  let fiveSeats = 0; // cases of five seats that reached the checks of both APIs
   let unresolved = 0;
   let resolvedCases = 0;
   for (let c = 0; c < CASES; c += 1) {
@@ -267,7 +269,7 @@ test('property: every published value, gain and standard error is inside its res
     // fgs: the value of every seat
     const settled = [];
     let table;
-    try { table = fgsRules.probing((event) => settled.push(event), () => fgs(base)); } catch (error) { if (refuses(error)) continue; throw error; }
+    try { table = fgsRules.probing((event) => settled.push(event), () => fgs(base)); } catch (error) { if (refuses(error) && !draw.complete) continue; throw error; }
     assert.equal(settled.length, samples);
     const exact = settled.map((event) => exactRollout(event.hands, event.stacks, draw.prizes));
     table.values.forEach((v, seat) => {
@@ -282,7 +284,8 @@ test('property: every published value, gain and standard error is inside its res
     let out;
     try {
       out = fgsRules.probing((event) => pairs.push(event), () => fgsDecision({ ...base, hero, hand: draw.hand, history: draw.history ?? '' }));
-    } catch (error) { if (refuses(error)) continue; throw error; }
+    } catch (error) { if (refuses(error) && !draw.complete) continue; throw error; }
+    assert.equal(pairs.length, samples);
     const folds = pairs.map((event) => exactRollout(event.foldHands, event.foldLast, draw.prizes)[hero]);
     const shoves = pairs.map((event) => exactRollout(event.shoveHands, event.shoveLast, draw.prizes)[hero]);
     const gains = shoves.map((value, k) => sub(value, folds[k]));
@@ -294,6 +297,7 @@ test('property: every published value, gain and standard error is inside its res
     assert.ok(seWithin(one.fold.se, squaredError(folds), one.fold.resolution), `case ${c} fold se ${one.fold.se} resolution ${one.fold.resolution}`);
     assert.ok(seWithin(one.shove.se, squaredError(shoves), one.shove.resolution), `case ${c} shove se ${one.shove.se} resolution ${one.shove.resolution}`);
     const exactGain = mean(gains);
+    if (draw.seats === 5) fiveSeats += 1;
     if (draw.unresolved) assert.equal(one.gain.resolved, false, 'the hard case is reported as unresolved');
     if (draw.resolved) assert.equal(one.gain.resolved, true, 'a gain a double can carry is resolved');
     if (one.gain.resolved) {
@@ -303,9 +307,10 @@ test('property: every published value, gain and standard error is inside its res
   }
   // the generator has to reach both outcomes, otherwise the property proves nothing
   assert.ok(kept >= CASES * 0.5, `kept ${kept}`);
+  assert.ok(fiveSeats >= 10, `five-seat cases checked ${fiveSeats}`);
   assert.ok(resolvedCases >= 10, `resolved ${resolvedCases}`);
   assert.ok(unresolved >= 1, `unresolved ${unresolved}`);
-  console.log(`property cases kept ${kept}, resolved ${resolvedCases}, unresolved ${unresolved}`);
+  console.log(`property cases kept ${kept}, five-seat ${fiveSeats}, resolved ${resolvedCases}, unresolved ${unresolved}`);
 });
 
 // ---------------------------------------------------------------- depth 2 to 8
@@ -323,17 +328,20 @@ function drawDeep(rand, seats) {
 // [seats, depth]. CI runs a few that reach the limit of 8 hands (the time budget); `ICM_FGS_DEEP=1` runs every depth
 // and four seats as well, for a change of the rollout or of how busts are banked.
 const EVERY_DEPTH = process.env.ICM_FGS_DEEP === '1';
+// Four seats with all places paid: a seat busted in an earlier hand holds a banked prize above the floor. With three seats
+// only the worst place can bust before the last hand, and its excess over the floor is nothing, so a lost bank would not show.
+const BANKED = [4, 3, { stacks: [3, 3, 12, 12], prizes: [50, 30, 15, 5], bb: 2, button: 0, seed: 5, hand: 'AKs' }];
 const DEEP = EVERY_DEPTH
-  ? [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4]]
-  : [[2, 8], [3, 3], [3, 8]];
+  ? [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4], BANKED]
+  : [[2, 8], [3, 3], BANKED];
 
 test('property at depth 2 to 8: every after-depth value, gain and error is inside its resolution of the exact rational, busts banked hand by hand', () => {
   const rand = mulberry32(480);
   let deepestHand = 0;
   let laterBusts = 0;
   let resolvedCases = 0;
-  for (const [seats, depth] of DEEP) {
-    const draw = drawDeep(rand, seats);
+  for (const [seats, depth, fixed] of DEEP) {
+    const draw = fixed ? { ...fixed, seats } : drawDeep(rand, seats);
     const label = `${seats} seats, depth ${depth}`;
     const base = {
       stacks: draw.stacks, prizes: draw.prizes, blinds: { sb: draw.bb / 2, bb: draw.bb, ante: 0 }, button: draw.button, depth, samples: SAMPLES, maxSolves: 60, seed: draw.seed, pairTable,
