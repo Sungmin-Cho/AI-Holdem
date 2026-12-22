@@ -233,7 +233,8 @@ const LAB_FIELDS = {
     ['gameId', 'handNo', 'decisionId']],
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
-  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, ...LAB_SETTINGS }, ['spotId']],
+  // (`solveId`: a flop solve to go on, by its id and its new target alone.)
+  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, solveId: labId, ...LAB_SETTINGS }, ['spotId']],
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
   node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],

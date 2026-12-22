@@ -747,10 +747,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
 
   // The solve method, for a flop spot.
-  async function solveFlop({ spotId, iterations, replace, ...asked }, send) {
+  async function solveFlop({ spotId, iterations, replace, solveId = null, ...asked }, send) {
     let judge;
     const mine = send?.turn ?? (turns += 1);
     try {
+      // A flop solve goes on by its id and its new target alone: the threads and the memory are those it was started with.
+      if (solveId !== null && (!namesFlop(solveId) || replace !== null || asked.threads != null || asked.memoryShare != null)) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
       const settings = settingsOf('flop', asked);
       const bounds = boundsOf('flop');
@@ -758,8 +760,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return await turnOf(true, send, async () => {
         open();
         const live = alive();
+        // Going on by the solve's id is of that solve only: one that is not live (let go of, failed, or with another in its
+        // place) is not found, and nothing is ended or started for it. Decided right after the turn's gate, with no wait.
+        if (solveId !== null && !(live && live.solveId === solveId && live.spotId === spotId)) throw coded('LAB_NOT_FOUND', 'no such live solve');
         // (Settings not named are the lab's own: a solve that was given others is not that solve.)
-        const same = live && live.spotId === spotId && live.settings.threads === settings.threads && live.settings.memoryShare === settings.memoryShare;
+        const same = live && live.spotId === spotId && (solveId !== null || (live.settings.threads === settings.threads && live.settings.memoryShare === settings.memoryShare));
         if (same) {
           judge = () => { standing(live.solveId); };
           touch();
@@ -1047,9 +1052,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      * A flop solve may be asked for with settings (`threads`, `memoryShare`), which stay with it: the same spot with others,
      * or with none (the lab's own), is another solve. It is said to be `starting` inside the gate that admitted it; how it went, its status says.
      */
-    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null }, send) {
+    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null, solveId = null }, send) {
       open();
-      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, threads: count, memoryShare }, send);
+      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, solveId, threads: count, memoryShare }, send);
+      // (Only a flop solve goes on by its id.)
+      if (solveId !== null) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
       settingsOf(entry.spec.street, { threads: count, memoryShare });
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
@@ -1086,8 +1093,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       });
       if (!forFlop) return turn();
       // It took a flop's place, or asked for it: that is said as everything of a flop is, from the solve as it is by then.
-      const { solveId } = await turn();
-      return (await say([], send, () => ({ solve: progress(standing(solveId)) }))).solve;
+      const made = await turn();
+      return (await say([], send, () => ({ solve: progress(standing(made.solveId)) }))).solve;
     },
 
     /**

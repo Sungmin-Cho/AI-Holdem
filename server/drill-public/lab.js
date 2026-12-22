@@ -296,17 +296,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // Off the page already if the refusal came through `ask`, and taken off once more here, whatever a caller put in
     // place meanwhile; then the notice that says so, in the caller's slot.
     if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { lose(code); withdraw(); state[slot] = code; return; }
+    // Of a flop on screen, the solve or the spot is gone, or the lab is (the service says so of either, whichever request
+    // heard it): the flop's place goes back to where a spot is made (`flopLost`).
+    if (code === 'LAB_NOT_FOUND' && isFlop()) { flopLost(); return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
     if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error'; }
     state[slot] = code;
     if (serviceLost(code)) lose(code);
-  }
-  // A request about the solve or the spot on screen failed. Of a flop, one that says that the solve or the spot is gone takes the
-  // flop's place back to where a spot is made (`flopLost`); anything else is what `failure` says.
-  function failureAbout(code, slot = 'error') {
-    if (code === 'LAB_NOT_FOUND' && isFlop()) { flopLost(); return; }
-    failure(code, slot);
   }
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
   function refuse(code, again, valid = () => true, about = 'spot') {
@@ -316,7 +313,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // flop has left the screen since (`current`), only that it was refused is said, with the way to ask again.
   function refuseFlop({ answer, current }, again, valid) {
     const { code } = answer;
-    if (code === 'LAB_NOT_FOUND') { failureAbout(code); return; }
+    if (code === 'LAB_NOT_FOUND') { failure(code); return; }
     if (retryable(code) || hidesContent(code) || serviceLost(code)) { refuse(code, again, valid); return; }
     if (!current) { state.error = 'FLOP_LATE'; state.retry = { again, valid: valid ?? (() => true), about: 'spot' }; return; }
     failure(code);
@@ -360,9 +357,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // fit. Every way to start one asks this, and only this (the button, the one that takes another solve's place, a start that
   // waits to be retried); going on with a solve is no start.
   const flopStartable = () => isFlop() && state.flop.estimate?.fits === true;
-  // Whether a flop solve may be asked for from this page: a start (`going` null) as `flopStartable` says; going on with a solve
-  // only while it is the one on screen and where it stands is known (one that is gone took the flop's place with it, `flopLost`).
-  const flopMay = (going) => (going === null ? flopStartable() : state.solve?.solveId === going && state.solve.state !== 'unseen');
+  // Whether the flop solve `going` may be told to go on from this page: while it is the one on screen, where it stands is known,
+  // and it has not failed. It goes on by its id and its new target alone (the settings are those it was started with): the
+  // service goes on with that solve if it is live, and if it is not, starts or ends nothing and says it is not found.
+  const flopGoesOn = (going) => state.solve?.solveId === going && state.solve.state !== 'unseen' && state.solve.state !== 'failed';
   function clearEstimate() {
     flopAsked += 1;
     Object.assign(state.flop, { estimate: null, estimating: false, error: null });
@@ -431,16 +429,20 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // has), or this page's push/fold solve took the solve's place (`notice` null: nothing to say of that). The flop's place goes
   // back to where a spot is made, and nothing of that spot is asked about, offered or retried any more: no estimate, no start
   // nor its retry, no going on, no taking another solve's place, no editor. The form keeps what it held, so the same spot is
-  // made again with one press. Whichever request heard of it, this is what is done, and all of it.
+  // made again from what it holds (a random board is drawn again; edited ranges are edited again). Whichever request heard of
+  // it, this is what is done, and all of it. What this page holds of that solve goes with it — its id as the page's own, a
+  // push/fold notice that names it — and nothing else: another solve of the page's, a turn's or a river's, is still its own.
   function flopLost(notice = 'FLOP_LOST') {
     if (!isFlop()) return;
+    const lost = state.solve?.solveId ?? null;
+    if (lost !== null && ownSolveId === lost) ownSolveId = null;
+    if (lost !== null && state.pf.occupied?.id === lost) state.pf.occupied = null;
     unwatch();
     staleRuns = 0;
     clearContent();
     unseeFlop();
     flopWanted = null;
     flopSettings = null;
-    ownSolveId = null;
     Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, stopping: null, occupied: null, retry: null, retryContent: null, editor: null,
       notice: '', error: notice, refused: null, readError: null, progressError: null });
     offScreen('lost');
@@ -556,16 +558,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       await begun();
     });
   }
-  // Starts, continues or replaces the solve of the spot on screen.
-  // (`settings`: the flop's, as the user gave them or as the solve that goes on was started with.)
-  async function begin({ iterations, replace, settings = null }) {
+  // Starts, continues or replaces the solve of the spot on screen. A flop solve goes on (`going`: its id) by its id and its new
+  // target alone; a turn's or a river's goes on as it is started, by its spot.
+  async function begin({ iterations, replace, going = null }) {
     const spotId = state.spot.spotId;
     const flop = isFlop();
-    // A flop solve that goes on (`settings`: those it was started with) is that one solve, `going`.
-    const going = flop && settings !== null ? state.solve?.solveId ?? null : null;
-    // (What waits to be retried holds for the spot it was asked of; of a flop, as `flopMay` says.)
-    const valid = () => state.spot?.spotId === spotId && (!flop || flopMay(going));
-    const asked = flop ? settings ?? { threads: state.flop.threads, memoryShare: state.flop.memoryShare } : null;
+    // (What waits to be retried holds for the spot it was asked of; of a flop, a start as `flopStartable` says, going on as
+    // `flopGoesOn` says.)
+    const valid = () => state.spot?.spotId === spotId && (!flop || (going === null ? flopStartable() : flopGoesOn(going)));
+    // A flop start carries the settings as they are; a solve that goes on carries none.
+    const asked = flop && going === null ? { threads: state.flop.threads, memoryShare: state.flop.memoryShare } : null;
     // While the solve is asked to move, nothing of the revision that stood is shown or asked for, and the poll of
     // the solve as it stood is over.
     unwatch();
@@ -574,15 +576,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     // (Whatever comes of it, what is shown next of a flop solve is what it says after this. One that is told to go on may run
     // from here on, whether its answer is heard or not: it can be stopped until it says that it does not.)
-    if (flop && state.solve) unseeSolve(settings ? { ...state.solve, runs: true } : state.solve);
+    if (flop && state.solve) unseeSolve(going !== null ? { ...state.solve, runs: true } : state.solve);
     Object.assign(state, { starting: true, progressError: null });
     emit();
     const named = replace ?? ownSolveId ?? pfHeld;
+    const body = going !== null ? { spotId, solveId: going, ...(iterations ? { iterations } : {}) } : { spotId, ...(iterations ? { iterations } : {}),
+      ...(asked?.threads == null ? {} : { threads: asked.threads }), ...(asked?.memoryShare == null ? {} : { memoryShare: asked.memoryShare }), ...(named ? { replace: named } : {}) };
     const hear = hearing(flop);
-    const { answer: started, current } = hear(await ask('/api/lab/solve', { method: 'POST', ...patience(state.spot.spec?.street, { queued: true }), body: { spotId, ...(iterations ? { iterations } : {}),
-      ...(asked?.threads == null ? {} : { threads: asked.threads }), ...(asked?.memoryShare == null ? {} : { memoryShare: asked.memoryShare }), ...(named ? { replace: named } : {}) } }));
+    const { answer: started, current } = hear(await ask('/api/lab/solve', { method: 'POST', ...patience(state.spot.spec?.street, { queued: true }), body }));
     state.starting = false;
     if (started.code === 'DISPOSED') return;
+    // (Asked again as it was asked: a start with the settings as they are by then, going on with that same solve.)
+    const again = () => (going === null ? solve({ iterations, replace }) : goOn(going, iterations));
     if (!started.ok) {
       if (started.code === 'LAB_OCCUPIED') state.occupied = started.solve ?? {};
       else if (started.code === 'CONNECTION' && state.solve) {
@@ -596,12 +601,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } else if (started.code === 'CONNECTION') {
         // The same for a first start, but there is no solve id to ask about: starting again finds the solve the
         // service may have started for this spot, or starts it.
-        Object.assign(state, { error: started.code, retry: { again: () => solve({ iterations, replace, settings }), valid, about: 'spot' } });
+        Object.assign(state, { error: started.code, retry: { again, valid, about: 'spot' } });
         lose(started.code);
-      } else {
-        const again = () => solve({ iterations, replace, settings });
-        if (flop) refuseFlop({ answer: started, current }, again, valid); else refuse(started.code, again, valid);
-      }
+      } else if (flop) refuseFlop({ answer: started, current }, again, valid);
+      else refuse(started.code, again, valid);
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
       // it), shown if it stands.
       // (As an operation of its own: a gate check that was waiting has its turn first.)
@@ -609,7 +612,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return;
     }
     ownSolveId = started.solve.solveId;
-    flopSettings = asked;
+    if (going === null) flopSettings = asked;
     // (a push/fold solve this page held was replaced by this start: its poll, its content and its id go with it)
     if (pfHeld !== null || state.pf.solve) clearPf();
     pfHeld = null;
@@ -620,14 +623,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     else await show();
   }
   /** Starts the solve of the spot on screen: after a refusal, or to take another tab's place (`replace`). */
-  function solve(options = {}) {
+  function solve({ iterations, replace } = {}) {
     const spotId = state.spot?.spotId;
-    // (Of a flop, as `flopMay` says, as it is pressed and again as its turn comes: a start only as `flopStartable` says, going on
-    // with a solve only with the one it was pressed for, while where that stands is known.)
-    const going = isFlop() && options.settings != null ? state.solve?.solveId ?? null : null;
-    const may = () => state.spot?.spotId === spotId && (!isFlop() || flopMay(going));
+    // (Of a flop, a start only, as `flopStartable` says, as it is pressed and again as its turn comes.)
+    const may = () => state.spot?.spotId === spotId && (!isFlop() || flopStartable());
     if (!spotId || !may()) return Promise.resolve();
-    return change(may, () => begin(options));
+    return change(may, () => begin({ iterations, replace }));
+  }
+  // Tells the flop solve `going` to go on once more, after a refusal (its retry, made only while that may be, `begin`'s
+  // `valid`): as `flopGoesOn` says again as its turn comes.
+  function goOn(going, iterations) {
+    const spotId = state.spot?.spotId;
+    return change(() => state.spot?.spotId === spotId && flopGoesOn(going), () => begin({ iterations, going }));
   }
   function more() {
     // From the tab (and the hand) that shows the solve's spot only.
@@ -640,7 +647,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // A solve that never iterated goes on to the default target; any other one to about twice what it has done.
       const iterations = (state.solve.iteration ?? 0) < 1 ? undefined
         : Math.min(maxIterationsOf(state.presets, state.spot.spec?.street), Math.max(state.solve.iteration * 2, state.solve.target + 100));
-      return begin({ iterations, settings: flopSettings });
+      return begin({ iterations, going: isFlop() ? id : null });
     });
   }
   function stop() {
@@ -661,7 +668,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (state.stopping === id) state.stopping = null;
         if (stopped.ok) { if (flop && state.solve?.solveId === id) await stands(stopped.solve, { current }); return; }
         if (flop && stopped.code === 'LAB_FAILED' && state.solve?.solveId === id) { flopFailed(); return; }
-        failureAbout(stopped.code, 'readError');
+        failure(stopped.code, 'readError');
       } finally { if (state.stopping === id) state.stopping = null; }
     });
   }
@@ -690,7 +697,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (answer.code === 'DISPOSED') return false;
     if (flop && answer.code === 'LAB_FAILED') { flopFailed(); return false; }
     if (!answer.ok) {
-      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failureAbout(answer.code, 'progressError'); return false; }
+      if (answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN' || hidesContent(answer.code)) { failure(answer.code, 'progressError'); return false; }
       // A look made on the side (for a read nobody waits for) says nothing when it fails; the next read will.
       if (quiet) return false;
       state.progressError = answer.code;
@@ -797,7 +804,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     };
     if (!answer.ok) {
       // A failure that is about the whole page is acted on whoever asked.
-      if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failureAbout(answer.code, 'readError'); return null; }
+      if (hidesContent(answer.code) || answer.code === 'LAB_NOT_FOUND' || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') { failure(answer.code, 'readError'); return null; }
       // A flop solve that failed: nothing read of it holds any more, whoever asked for this and however long ago.
       if (answer.code === 'LAB_FAILED' && flop && body.solveId === state.solve?.solveId) { flopFailed(); emit(); return null; }
       // (Of a flop that has left the screen since: what is wanted of it is asked for as it comes back.)
@@ -1792,11 +1799,13 @@ export function mountLab({ doc = document, location = window.location, history =
   //   hand's decisions are not content the gate lets through: they stay, as they always did.
   // - `flop` (a flop is covered, or its tab is left): that, and what the solve's progress and a refusal say (they passed
   //   the gate like content). The panel stays, with the way to stop the solve.
+  // - `lost` (the flop solve on screen, or its spot, is gone: `flopLost`): that, and the solve's panel, the notice of another
+  //   solve in its place and the retries (there is no solve, and nothing of it is asked again).
   // - `lock` (a measurement run): that, and the solve's progress (the solve is let go; of a flop's, what was known).
   // - `withdraw` (a refused authorization) and `leave` (the page is left): everything the service gave — that, a played
   //   hand's decisions, the retries — and nothing more can be asked for; the status says why (or, left, nothing).
   // Taken while a paint is going on (by something that paint set off), it is taken again once that paint is over.
-  const SCRUB_RANK = { tab: 0, cover: 1, flop: 2, lost: 2, lock: 3, withdraw: 4, leave: 5 };
+  const SCRUB_RANK = { tab: 0, cover: 1, flop: 2, lost: 3, lock: 4, withdraw: 5, leave: 6 };
   function scrub(kind = 'leave', code = null) {
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
@@ -1811,10 +1820,10 @@ export function mountLab({ doc = document, location = window.location, history =
       () => emptyBox(flopBoxes.estimate),
     ];
     if (rank >= SCRUB_RANK.flop) steps.push(() => emptyBox(solveBoxes.line), () => emptyBox(solveBoxes.note), () => emptyBox(controlBoxes.status));
+    // (What is lost has no solve, no other solve in its place and nothing waiting to be retried: none of that is offered.)
+    if (rank >= SCRUB_RANK.lost) steps.push(() => hideNode(solveBoxes.panel), () => hideNode(solveBoxes.occupied), () => hideNode(controlBoxes.retry), () => hideNode(controlBoxes.retryChange));
     if (rank >= SCRUB_RANK.lock) {
       steps.push(
-        () => hideNode(solveBoxes.panel),
-        () => hideNode(solveBoxes.occupied),
         () => emptyBox($('pf-line')),
         () => hideNode($('pf-stop')));
     }
