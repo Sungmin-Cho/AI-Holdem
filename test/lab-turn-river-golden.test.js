@@ -43,9 +43,10 @@ const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 // What the presets answer may gain (by name) and lose of a list: nothing else of it may change.
 // `pushFold` (#413, after 1a14f51) says which all-in tables this machine's cache folder holds: no digest could pin it.
 // The rest is the flop's (#445 PR-B2): its trees, its depths, the trees of one's own, and the limits of a flop solve
-// (which are this machine's too: its memory and its threads).
+// (which are this machine's too: its memory and its threads). `fieldIcm` (#472, after 1a14f51) names the large-field ICM
+// tab's limits and models: it is on the page for the other tab and no solve reads it.
 const PRESETS_ADDED = Object.freeze({
-  fields: ['pushFold', 'streetTrees', 'flopTrees', 'flopDepths', 'custom', 'limitsVersion'],
+  fields: ['pushFold', 'streetTrees', 'flopTrees', 'flopDepths', 'custom', 'limitsVersion', 'fieldIcm'],
   limits: ['streets', 'memory', 'threads', 'flopShape', 'queueMs'],
   streets: ['flop'],
 });

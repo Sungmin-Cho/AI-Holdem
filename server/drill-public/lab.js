@@ -10,7 +10,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
-  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel } from './lab-format.js';
+  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
+  FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -102,7 +103,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     refused: null,
     // A flop spot's solve before it is started: the settings the user gave it (null: the service's own) and what a solve
     // of the spot takes with them.
-    flop: { threads: null, memoryShare: null, estimate: null, estimating: false, error: null } };
+    flop: { threads: null, memoryShare: null, estimate: null, estimating: false, error: null },
+    // The large-field tab (see "the large-field lane" below): `icm` is content that came through the gate ({ route, answer, refusal }), `icmUi` is
+    // the request on its way and the notice of a request that failed.
+    icm: null, icmUi: { busy: false, error: null } };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -139,6 +143,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let flopGen = 0;
   let flopWanted = null;
   let flopSettings = null;
+  // The large-field lane (see below): `restrictGen` moves only when a restriction takes everything off (a lock, a refused authorization, the
+  // page left); `icmTicket` whenever what the lane holds stops applying (another run, the tab left); `restricting` from the step in which
+  // the lane hears a measurement restriction until the queue has applied it.
+  let restrictGen = 0;
+  let icmTicket = 0;
+  let restricting = false;
   // A painter that throws is reported, but does not stop the state machine half-way (a flag set before the paint
   // would never be cleared).
   // A paint is never interrupted by a refusal: one heard while the page is being painted (by something the paint set
@@ -254,6 +264,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearContent();
     clearHistory();
     clearPf();
+    restrictGen += 1;
+    clearIcm();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
     // A flop solve is not let go of: it goes on, it can be stopped, and it is asked about until its status comes again.
     // What was known of it is.
@@ -284,6 +296,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       notice: '', error: null, readError: null, progressError: null, editor: null });
     clearHistory();
     clearPf();
+    restrictGen += 1;
+    clearIcm();
     state.pf.misses = [];
     unseeFlop();
     Object.assign(state, { stopping: null, refused: null });
@@ -756,6 +770,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   async function show() {
     if (isPfMode()) { await pfShow(); return; }
+    // The large-field tab reads nothing: what it holds is drawn from the state when the cover is lifted.
+    if (state.mode === 'fieldIcm') return;
     // What the page knew of a flop solve was put away: it is asked about first, and shown from what it says now.
     if (isFlop() && isUnseen()) { if (flopShown()) await progress(state.solve.solveId, 0); return; }
     if (state.stalled) return;
@@ -1096,6 +1112,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
     if (saysFlop()) offScreen('flop'); else if (isPfMode() || mode === 'icm' || mode === 'pushfold') offScreen('tab');
     clearPfContent();
+    clearIcm();
+    state.icmUi.error = null;
     Object.assign(state, { mode, question: null, feedback: null, feedbackDetail: null, feedbackRows: null });
     unseeFlop();
   }
@@ -1306,7 +1324,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     deadline = setDeadline(() => { deadline = null; if (hasContent()) cover(); }, VIEW_LIMIT_MS);
   }
   // Whether there is anything on the page the gate has to have let through.
-  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas());
+  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || state.icm);
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
    * time. Content stays on screen only while the gate has said "open" conclusively within the last minute: a check
@@ -1330,7 +1348,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
       // (Nor does any answer while the page is out of view: nobody would see what it shows.)
-      if (!open || period !== gatePeriod || away) return;
+      // (A measurement restriction heard on the large-field lane is being applied in the queue behind this check: the cover stays.)
+      if (!open || period !== gatePeriod || away || restricting) return;
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).
       unlock();
@@ -1695,6 +1714,67 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => { if (gen === pfGen && pick === pfPickSeq) { await pfGrid(miss.key, gen, pick); if (gen === pfGen && pick === pfPickSeq && state.pf.grid?.key === miss.key) again(); } });
   }
 
+  // ---- the large-field lane (#472 PR-C) -------------------------------------------------------------------------
+  // The large-field ICM and game-simulation computations take longer than the lab's other requests, so they run on a lane of their
+  // own: not through `enqueue`, which the solve's progress, the stop and the gate checks go through. The service answers a second
+  // computation with LAB_BUSY, so the page locks the buttons while one is on its way. What came back passed the gate (the service
+  // answers inside it) and is content like the trainer record's trends: the same minute, the same checks, and a cover, a lock,
+  // leaving the tab and a lost authorization take it off. Under a cover an answer is put in place and not shown until the gate says
+  // "open"; after a lock or a refused authorization (`restrictGen`) or when the tab was left or another run began (`icmTicket`) it is
+  // dropped. A restriction it hears is applied in the same step (the cover), and in the queue (the lock), so that no gate check
+  // that was sent before can lift the cover meanwhile (`restricting`).
+  function clearIcm() {
+    icmTicket += 1;
+    state.icmUi.error = null;
+    if (state.icm) { state.icm = null; offScreen('tab'); }
+  }
+  const FIELD_ROUTE = '/api/lab/field-icm';
+  const FGS_ROUTE = '/api/lab/fgs';
+  /** One computation: `route` is FIELD_ROUTE or FGS_ROUTE, `body` the request, `timeoutMs` how long the page waits for the answer. */
+  function icmRun(route, body, timeoutMs) {
+    if (disposed || authLost() || state.mode !== 'fieldIcm' || state.veiled || state.locked || state.icmUi.busy) return Promise.resolve();
+    clearIcm();
+    const ticket = icmTicket;
+    const gen = restrictGen;
+    state.icmUi = { busy: true, error: null };
+    emit();
+    return (async () => {
+      let answer;
+      try { answer = usable(await ask(route, { method: 'POST', body, timeoutMs })); } catch { answer = { ok: false, code: 'CONNECTION' }; }
+      if (answer.code === 'DISPOSED') return;
+      state.icmUi.busy = false;
+      const code = answer.code;
+      // A refused authorization is final whoever asked and whenever the answer comes (a superseded answer included).
+      if (!answer.ok && (code === 'UNAUTHORIZED' || code === 'FORBIDDEN')) { heard(code); emit(); return; }
+      // A measurement run: everything the gate lets through comes off in this step; the lock itself is applied in the queue.
+      if (!answer.ok && hidesContent(code)) {
+        clearIcm();
+        cover();
+        gatePeriod += 1;
+        restricting = true;
+        void enqueue(async () => { try { lockScreen(code); } finally { restricting = false; } });
+        emit();
+        return;
+      }
+      if (ticket !== icmTicket || gen !== restrictGen) { emit(); return; }
+      if (!answer.ok) {
+        // What the simulation says of the request itself came through the gate: it is content, with the counts that go with it.
+        if (code === 'LAB_FGS_UNREACHED' || code === 'LAB_FGS_OUT_OF_RANGE') {
+          state.icm = { route, answer: null, refusal: { code, detail: answer.detail ?? null } };
+          opened();
+        } else {
+          if (serviceLost(code)) lose(code);
+          state.icmUi.error = { code, detail: typeof answer.detail === 'string' ? answer.detail : null };
+        }
+        emit();
+        return;
+      }
+      state.icm = { route, answer: route === FGS_ROUTE ? answer.fgs : answer.fieldIcm, refusal: null };
+      opened();
+      emit();
+    })();
+  }
+
   /** The keepalive (not one of the lab's requests) was refused: a lost authorization takes effect at once. */
   function heard(code) {
     if (disposed || (code !== 'UNAUTHORIZED' && code !== 'FORBIDDEN')) return;
@@ -1721,12 +1801,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, estimateAgain,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
+    // The large-field lane: one computation at a time, on a lane of its own (FIELD_ROUTE, FGS_ROUTE).
+    icmRun, FIELD_ROUTE, FGS_ROUTE,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
     repaint: () => emit(),
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
-      disposed = true; pfAsks = 0; state.pf.busy = false; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+      disposed = true; restrictGen += 1; pfAsks = 0; state.pf.busy = false; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); clearIcm(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
     } };
 }
 
@@ -1761,7 +1843,9 @@ export function mountLab({ doc = document, location = window.location, history =
 
   async function api(pathname, options = {}) {
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), options.waitMs ?? REPLY_MS);
+    // As long as a request names: a solve's (`waitMs`, by its street), or a large-field computation's (`timeoutMs`: its deadline at
+    // the service, and a margin).
+    const timer = setTimeout(() => abort.abort(), options.waitMs ?? options.timeoutMs ?? REPLY_MS);
     try {
       const response = await fetcher(pathname, { method: options.method ?? 'GET', signal: abort.signal, cache: 'no-store', referrerPolicy: 'no-referrer',
         headers: { 'x-drill-token': entry.token, ...(options.body ? { 'Content-Type': 'application/json' } : {}) },
@@ -1882,6 +1966,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // Played hands and the play record exist only on a listener that serves the replay library.
     $('tab-mine').hidden = !state.presets.replay;
     for (const mode of ['icm', 'pushfold']) $(`tab-${mode}`).hidden = !state.presets.pushFold;
+    $('tab-fieldIcm').hidden = !state.presets.fieldIcm;
     if (state.presets.replay) { $('to-replay').href = entry.replayUrl; $('to-replay').hidden = false; }
     linksSet = true;
   }
@@ -2068,7 +2153,36 @@ export function mountLab({ doc = document, location = window.location, history =
   $('icm-form').addEventListener('submit', (event) => { event.preventDefault(); const input = readIcm(); if (input) void controller.pfIcm(input); });
   $('pf-form').addEventListener('submit', (event) => { event.preventDefault(); const input = readPf(); if (input) void controller.pfStart(input); });
   $('pf-stop').addEventListener('click', () => controller.pfStop());
-  for (const mode of ['icm', 'pushfold']) $(`tab-${mode}`).addEventListener('click', () => controller.setMode(mode));
+  for (const mode of ['icm', 'pushfold', 'fieldIcm']) $(`tab-${mode}`).addEventListener('click', () => controller.setMode(mode));
+  // The large-field tab's form: one form for the two computations, the parts that apply shown.
+  const fi = (id) => $(id);
+  function syncFi() {
+    const fgs = fi('fi-kind').value === 'fgs';
+    fi('fi-field-part').hidden = fgs;
+    fi('fi-fgs-part').hidden = !fgs;
+    fi('fi-one-part').hidden = fgs || fi('fi-models').value !== 'one';
+    fi('fi-cv-field').hidden = fi('fi-model').value !== 'spread';
+    fi('fi-groups-field').hidden = fi('fi-model').value !== 'groups';
+    fi('fg-decision-part').hidden = !fi('fg-decision').checked;
+  }
+  for (const id of ['fi-kind', 'fi-models', 'fi-model', 'fg-decision']) fi(id).addEventListener('change', syncFi);
+  syncFi();
+  $('fi-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const value = (id) => fi(id).value;
+    const fgs = value('fi-kind') === 'fgs';
+    const read = fgs
+      ? readFgsForm({ stacks: value('fg-stacks'), prizes: value('fg-prizes'), blinds: value('fg-blinds'), button: value('fg-button'), depth: value('fg-depth'), samples: value('fg-samples'),
+        decision: fi('fg-decision').checked, hero: value('fg-hero'), hand: value('fg-hand'), history: value('fg-history') })
+      : readFieldIcmForm({ players: value('fi-players'), totalChips: value('fi-total'), stacks: value('fi-stacks'), hero: value('fi-hero'), prizes: value('fi-prizes'),
+        models: value('fi-models'), model: value('fi-model'), cv: value('fi-cv'), groups: value('fi-groups'), samples: value('fi-samples') });
+    $('fi-error').textContent = read.ok ? '' : read.message;
+    if (!read.ok) return;
+    const limits = state.presets?.fieldIcm ?? {};
+    // The page waits for the service's deadline and a margin; the service answers with LAB_TIMEOUT at the deadline.
+    const wait = (fgs ? limits.fgsMs ?? 90_000 : limits.fieldMs ?? 30_000) + 10_000;
+    void controller.icmRun(fgs ? controller.FGS_ROUTE : controller.FIELD_ROUTE, read.body, wait);
+  });
 
   // ---- rendering -------------------------------------------------------------------------------------------
   // The matrix is one tab stop: the arrow keys move inside it, and every cell, clickable or not, can be reached and
@@ -2496,6 +2610,85 @@ export function mountLab({ doc = document, location = window.location, history =
     bubble.append(grid, el('p', ICM_NOTE_KO, 'ui-caption'));
     lab.append(bubble);
   }
+  // ---- the large-field tab (#472 PR-C) ---------------------------------------------------------------------------
+  const fiCell = (cell) => {
+    const node = el('span', cell.text, cell.gray ? 'lab-gray' : null);
+    const wrap = el('span');
+    wrap.append(node);
+    if (cell.note) wrap.append(el('br'), el('span', cell.note, 'ui-caption'));
+    return wrap;
+  };
+  const fiTable = (heads, rows) => {
+    const table = el('table', null, 'lab-pf-table');
+    const head = el('tr');
+    for (const text of heads) head.append(el('th', text));
+    table.append(head);
+    for (const cells of rows) {
+      const tr = el('tr');
+      for (const cell of cells) { const td = el('td'); if (typeof cell === 'string') td.textContent = cell; else td.append(cell); tr.append(td); }
+      table.append(tr);
+    }
+    return table;
+  };
+  const fiAssumptions = (box, lines, notes) => {
+    for (const note of notes) box.append(el('p', note, 'ui-caption'));
+    const details = el('details', null, 'ui-accordion');
+    details.append(el('summary', '이 계산이 두는 가정'));
+    const list = el('ul', null, 'lab-explain');
+    for (const line of lines) list.append(el('li', line));
+    details.append(list);
+    box.append(details);
+  };
+  function renderFieldIcm(lab, view) {
+    for (const section of view.sections) {
+      const card = el('div', null, 'lab-summary ui-card');
+      card.append(el('h2', section.title, 'ui-h3'), el('p', `${section.sampling}${section.model?.cv != null ? ` · 변동계수 ${section.model.cv}` : ''}`, 'ui-caption'));
+      card.append(fiTable(['좌석', '스택', '기대 상금', '지분', '비고'], section.seats.map((row) => [`${row.hero ? '영웅 ' : ''}좌석 ${row.seat}`, row.stack, row.value, row.share, row.notes.join(' · ')])));
+      card.append(el('p', section.field, 'ui-caption'));
+      if (section.bubble.length) {
+        card.append(el('h3', '영웅의 버블 팩터(각 상대 좌석과 칩을 걸 때)', 'ui-h3'));
+        const list = el('ul', null, 'lab-explain');
+        for (const row of section.bubble) list.append(el('li', `상대 좌석 ${row.villain}: ${row.lines.join(' · ')}`));
+        card.append(list);
+      }
+      lab.append(card);
+    }
+    if (view.range.length) {
+      const card = el('div', null, 'lab-summary ui-card');
+      card.append(el('h2', '필드 모형을 바꿨을 때의 범위(초과분)', 'ui-h3'));
+      card.append(fiTable(['좌석', '보장', '초과분 범위', '차이', '비고'], view.range.map((row) => [`좌석 ${row.seat}`, row.floor ?? '—', row.span, row.diff ?? '—', row.note ?? ''])));
+      card.append(el('p', view.rangeNote, 'ui-caption'));
+      lab.append(card);
+    }
+    const foot = el('div', null, 'lab-summary ui-card');
+    fiAssumptions(foot, view.assumptions, view.notes);
+    lab.append(foot);
+  }
+  function renderFgs(lab, view) {
+    const card = el('div', null, 'lab-summary ui-card');
+    card.append(el('h2', '게임 시뮬레이션', 'ui-h3'), el('p', view.headline, 'ui-caption'));
+    if (view.kind === 'fgs') card.append(fiTable(['좌석', '기대 상금(FGS)'], view.values.map((row) => [`좌석 ${row.seat}`, fiCell(row.cell)])));
+    else card.append(fiTable(['시점', '폴드', '푸시', '푸시−폴드'], view.horizons.map((h) => [h.title, fiCell(h.fold), fiCell(h.shove), fiCell(h.gain)])));
+    if (view.diagnostics.length) {
+      const list = el('ul', null, 'lab-explain');
+      for (const line of view.diagnostics) list.append(el('li', line));
+      card.append(el('h3', '진단', 'ui-h3'), list);
+    }
+    lab.append(card);
+    const foot = el('div', null, 'lab-summary ui-card');
+    fiAssumptions(foot, view.assumptions, view.notes);
+    lab.append(foot);
+  }
+  function paintFieldIcm(lab, asking) {
+    const ui = state.icmUi;
+    if (ui.error) lab.append(el('p', computeError(ui.error.code, ui.error.detail), 'ui-banner ui-banner--warn'));
+    if (ui.busy) lab.append(el('p', '계산하고 있습니다. 끝나기 전에 다른 계산은 시작할 수 없습니다.', 'ui-muted'));
+    const held = state.icm;
+    if (!held) { if (asking && !ui.busy && !ui.error) lab.append(el('p', '입력을 넣고 "계산"을 누르세요.', 'ui-muted')); return; }
+    if (held.refusal) { lab.append(el('p', computeError(held.refusal.code, held.refusal.detail), 'ui-banner ui-banner--warn')); return; }
+    if (held.route === controller.FGS_ROUTE) renderFgs(lab, fgsView(held.answer));
+    else renderFieldIcm(lab, fieldIcmView(held.answer));
+  }
   function renderPfGrid(box, grid, kind) {
     const board = el('div', null, 'lab-matrix');
     board.setAttribute('role', 'group');
@@ -2658,14 +2851,18 @@ export function mountLab({ doc = document, location = window.location, history =
   }
 
   function paint(lab, status) {
-    for (const mode of ['spot', 'trainer', 'mine', 'icm', 'pushfold']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
+    for (const mode of ['spot', 'trainer', 'mine', 'icm', 'pushfold', 'fieldIcm']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
     const pfMode = state.mode === 'icm' || state.mode === 'pushfold';
+    const fiMode = state.mode === 'fieldIcm';
+    $('fi-form').hidden = !fiMode || !state.presets?.fieldIcm;
+    $('help-fi').hidden = !fiMode;
+    $('fi-submit').disabled = state.icmUi.busy || controller.authLost() || state.veiled || state.locked;
     const pfOffered = Boolean(state.presets?.pushFold);
-    $('spot-form').hidden = pfMode || state.mode === 'mine' || !state.presets;
+    $('spot-form').hidden = pfMode || fiMode || state.mode === 'mine' || !state.presets;
     $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
     $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
     $('help-pf').hidden = !pfMode;
-    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : LAB_HONESTY_KO;
+    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : LAB_HONESTY_KO;
     $('f-side-field').hidden = state.mode !== 'trainer';
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
@@ -2681,7 +2878,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // The solve is continued from the tab that shows its spot.
     const shown = controller.onItsTab() && !state.veiled;
     const unread = solve?.state === 'done' && (solve.iteration ?? 0) < 1;
-    $('solve-panel').hidden = pfMode || (!solve && !state.occupied);
+    $('solve-panel').hidden = pfMode || fiMode || (!solve && !state.occupied);
     const flop = state.spot?.spec?.street === 'flop';
     // (Of a flop solve nothing is known while it starts, after it failed, and until its status comes again.)
     const measured = !flop || solve?.state === 'running' || solve?.state === 'done';
@@ -2742,6 +2939,7 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     // The push/fold and ICM tabs draw their own content; nothing of the postflop spot is shown on them.
     if (pfMode) { paintPf(lab, asking); return; }
+    if (fiMode) { paintFieldIcm(lab, asking); return; }
     // The trainer record's card: on the trainer tab of a service that keeps the record, with or without a spot.
     // (After a refused authorization no spot can be made and nothing can be asked: the notice above says what to do.)
     const records = state.mode === 'trainer' && state.presets?.trainerLog === true && asking;

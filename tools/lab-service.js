@@ -25,6 +25,11 @@ import { createPushFoldLab } from './pushfold-lab-service.js';
 import { pushFoldTablesStatus } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
 import { admitLab } from './lab-solver-job.js';
+import { LAB_MEMORY_BOUNDS_MB } from '../training/pushfold/pf-lab-job.js';
+import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
+import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
+import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
+import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
@@ -92,6 +97,16 @@ export const LAB_LIMITS = Object.freeze({
   queueMs: 600_000,
 });
 // Solver errors as the lab's client errors.
+// What the lab's solves may take of this machine at most, in bytes, beside a large-field computation (design 15.4): the larger of
+// the CFR solve's budget (what its start passes) and a push/fold thread's whole share (heap bound with its young generation, and
+// the typed arrays outside the heap), plus the all-in tables a push/fold request reads and checks before it lets go of a live
+// solve (they are read whole, whichever solve is live).
+const MIB = 1024 * 1024;
+const PUSHFOLD_WORKER_BYTES = (LAB_MEMORY_BOUNDS_MB.independent.heap * PUSHFOLD_LIMITS.headroom + PUSHFOLD_LIMITS.youngMb + LAB_MEMORY_BOUNDS_MB.independent.external) * MIB;
+const PUSHFOLD_TABLE_BYTES = [2, 3].reduce((sum, table) => sum + HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes, 0);
+/** What the lab's other solves may take, in bytes, beside a large-field computation: the larger of a CFR solve's budget and the push/fold worker, and the push/fold tables a check reads. */
+export const icmReservedBytes = (cfrBytes) => Math.max(cfrBytes, PUSHFOLD_WORKER_BYTES) + PUSHFOLD_TABLE_BYTES;
+
 const SOLVER_CODES = Object.freeze({
   SOLVER_SPEC_INVALID: 'LAB_SPEC_INVALID', SOLVER_LINE_INVALID: 'LAB_SPEC_INVALID', SOLVER_PATH_INVALID: 'LAB_SPEC_INVALID',
   SOLVER_RANGE_EMPTY: 'LAB_RANGE_EMPTY', SOLVER_TOO_LARGE: 'LAB_TOO_LARGE',
@@ -186,7 +201,8 @@ function sameRange(a, b) {
  * `yieldTurn()` resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
  * asked once as the service is made and aborted as it closes), `memory(total, share)` and `playing()` are what a solve may
  * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
- * machine's memory).
+ * machine's memory). `icmSlot` is the large-field slot (a double), `icmMachine` the machine it is told of (`physical()`,
+ * `constrained()` in bytes).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
@@ -197,7 +213,7 @@ function sameRange(a, b) {
  */
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
-  maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined,
+  maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
@@ -205,6 +221,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   let solve = null;             // the one live solve
   // The push/fold solve lives beside it, in a thread of this process: one solve of either kind at a time (below).
   const pf = pushFold ?? createPushFoldLab({ tablesDir: pushFoldTablesDir });
+  // The large-field ICM and game-simulation computations (#472): a slot of their own, never the solve slot (tools/lab-icm-slot.js).
+  const icmWork = icmSlot ?? createIcmSlot({ reserved: () => icmReservedBytes(memory()), ...icmMachine });
   let chain = Promise.resolve();
   let closed = false;
   let idle = null;
@@ -304,6 +322,28 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // What was computed from a push/fold solve leaves only while that solve is the live one.
   const pushingStill = (entry) => () => { if (pf.live() !== entry || entry.retired) throw coded('LAB_NOT_FOUND', 'the solve was replaced'); };
   // The hand-over the gate calls, keeping the caller's "is anybody still there" test.
+  // One large-field computation, and the way out of its answer (or of a refusal that carries counts, gated the same).
+  async function computed(kind, request, send, name) {
+    let done;
+    try { done = await icmWork.run(kind, request, { gone: send?.gone }); } catch (error) {
+      // What the simulation says of the input itself (a stack outside the model, a history not reached) is derived from the
+      // request alone, not from a chart; it leaves as a refusal, through the same gate, so a locked store shows nothing of it.
+      if (error?.code === 'LAB_FGS_UNREACHED' || error?.code === 'LAB_FGS_OUT_OF_RANGE') {
+        const detail = error.code === 'LAB_FGS_UNREACHED' ? { accepted: error.accepted, attempts: error.attempts } : null;
+        const refuse = typeof send?.refuse === 'function' ? send.refuse : null;
+        // Through the gate either way; a caller that cannot take a refusal gets the code alone, never the counts.
+        await release([], handing(send, () => { if (refuse) refuse(422, { code: error.code, ...(detail ? { detail } : {}) }); }));
+        if (refuse) return { refused: error.code };
+        throw coded(error.code, 'the input is refused');
+      }
+      throw error;
+    }
+    // A client that hung up gets nothing.
+    if (done === null) throw coded('CLIENT_GONE', 'nobody is waiting for the answer');
+    const payload = { [name]: { kind, ...done.result } };
+    await release([], handing(send, () => send(payload)));
+    return payload;
+  }
   const handing = (send, run) => Object.assign(run, { gone: send?.gone });
 
   // ---- what is said about a flop ------------------------------------------------------------------------------
@@ -857,7 +897,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         limitsVersion: LIMITS_VERSION,
         replay: readHand !== null,
         // The push/fold and ICM tabs: which all-in tables there are (a size check; nothing is read). No chart content.
-        pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) } };
+        pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) },
+        // The large-field ICM tab: the deadlines the page waits for (no chart content).
+        fieldIcm: { fieldMs: ICM_LIMITS.fieldMs, fgsMs: ICM_LIMITS.fgsMs } };
     },
 
     /** Whether lab content may be shown right now. Writes nothing. */
@@ -1300,6 +1342,25 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return { pushfold: pf.stop(solveId) };
     },
 
+    // ---- Large-field ICM and the game simulation (#472 PR-C) -----------------------------------------------
+    // Computed in a child process of their own, one at a time (LAB_BUSY), whatever solve is live: none is replaced, none is
+    // asked. Nothing is written or recorded. The answer leaves through the same gate (a measurement run that is open locks it:
+    // GRID_LOCKED), with no spot keys; a refusal that says what the input did (the history was not reached) leaves the same way.
+
+    /** The estimators of expected prize shares for a field of many players: `{ players, totalChips, table, prizes, ... }`. */
+    async fieldIcm(body, send) {
+      open();
+      const { kind, request } = fieldRequest(body);
+      return computed(kind, request, send, 'fieldIcm');
+    },
+
+    /** The game simulation of the forced-hero first choice or of a whole deal: `{ stacks, prizes, blinds, button, depth, ... }`. */
+    async fgs(body, send) {
+      open();
+      const { kind, request } = fgsRequest(body);
+      return computed(kind, request, send, 'fgs');
+    },
+
     /** Stops everything: no new request is taken, waiting ones fail, the worker is terminated. */
     dispose() {
       // Every caller waits for the same closing. One that could not confirm a worker gone is not kept: the next call
@@ -1307,15 +1368,21 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (closing) return closing;
       const attempt = (async () => {
         closed = true;
+        // The large-field slot is closed in this step (a computation that waits for a stuck child must not start one after it) and
+        // ends beside the retirement of the solves, whatever that takes; its failure is read with the others below.
+        const icmEnded = Promise.allSettled([icmWork.dispose()]);
         lookup.abort();
         if (idle) clearTimeout(idle);
         solve = null;
         spots.clear();
         // Every worker this lab ever spawned and has not seen exit, one that is still starting included. None is added
         // once the lab is closed, and each is waited for once: the study service's end waits for this.
-        await Promise.all([...owned].map((entry) => retire(entry, 'closed')));
-        await pf.dispose();
+        const retired = await Promise.allSettled([...owned].map((entry) => retire(entry, 'closed')));
+        // Independent owners: each is asked to end whatever the others say; the first failure is reported after all have tried.
+        const ended = [...retired, ...await Promise.allSettled([pf.dispose()]), ...await icmEnded];
         await chain;
+        const failed = ended.find((result) => result.status === 'rejected');
+        if (failed) throw failed.reason;
         // Rejects when a worker could not be confirmed gone: the caller is told, not reassured.
         if (owned.size) throw coded('LAB_FAILED', 'a solver could not be stopped');
       })();
