@@ -156,6 +156,7 @@ async function open(t, { svc = service(), search = '' } = {}) {
   const deadlines = [];
   const repeats = [];
   const paintErrors = [];
+  const withdrawals = [];
   const $ = (id) => doc.getElementById(id);
   const views = kept($('lab-view'));
   const solveLine = $('solve-line'); // (read off the element itself: a test may keep the page from finding it)
@@ -164,14 +165,14 @@ async function open(t, { svc = service(), search = '' } = {}) {
   const controller = mountLab({ doc, location: { href: `http://127.0.0.1:1/lab.html${search}#token=${TOKEN}`, reload() {} }, history: { replaceState() {} }, fetcher: svc.fetcher,
     controllerOptions: { setTimer: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.live = false; },
       setDeadline: (fn) => { const entry = { fn, live: true }; deadlines.push(entry); return entry; }, clearDeadline: (entry) => { entry.live = false; },
-      onPaintError: (error) => paintErrors.push(error) },
+      onPaintError: (error) => paintErrors.push(error), onWithdraw: (kind) => withdrawals.push(kind) },
     every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery() {},
     heartbeat: (options) => startReplayHeartbeat({ ...options, setInterval: () => 'beat', clearInterval() {} }) });
   t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
   t.after(() => assert.deepEqual(paintErrors.map((error) => error.stack), [], 'no paint threw'));
   await until(() => $('f-seated').children.length > 0, 'the presets arrived');
   await controller.settled();
-  const page = { svc, doc, $, controller, views, lines, notes, estimates, statuses, timers,
+  const page = { svc, doc, $, controller, views, lines, notes, estimates, statuses, timers, withdrawals,
     view: () => $('lab-view').textContent, line: () => solveLine.textContent, status: () => $('lab-status').textContent,
     estimate: () => $('flop-estimate').textContent,
     live: () => timers.filter((timer) => timer.live),
@@ -813,62 +814,216 @@ test('a flop spot the service does not know any more: its solve is gone too, whi
     await turnOver();
     const since = sinceNow(page);
     const estimates = svc.sent('/api/lab/estimate').length;
-    // (Whatever is asked for next is kept: the page is looked at as it is after that one answer.)
-    const next = svc.hold('/api/lab/estimate', { answered: false });
     answered.go();
-    for (let round = 0; round < 40; round += 1) await turnOver();
+    await page.settled();
     since.nothing('it is heard');
     assert.equal(page.controller.state.solve, null);
     assert.equal(page.live().length, 0, 'nothing is left to ask about');
-    svc.refusals['/api/lab/estimate'] = gone;
-    next.go();
-    await page.settled();
-    since.nothing('later');
-    assert.equal(page.status(), labError('LAB_NOT_FOUND'));
-    assert.ok(svc.sent('/api/lab/estimate').length <= estimates + 1, 'it is not asked for again and again');
+    assert.ok(svc.sent('/api/lab/estimate').length <= estimates + 1, 'what it takes is not asked for again and again');
+    await lostFlop(page, what);
   });
 });
 
-test('a flop solve that was let go of while it was off the screen: as the page comes back it says so, and that its spot can be solved again as it is', async (t) => {
+/** That the flop's place is back where a spot is made (`notice`: with the notice that says why): nothing of the spot that was there
+ * is kept, looked at, offered or asked for, whatever is pressed; the form holds what it held, and makes that spot again. (`pushFold`:
+ * a push/fold solve of this page took the solve's place, and is looked at itself.) */
+async function lostFlop(page, what, { notice = true, pushFold = false } = {}) {
+  const { svc, controller } = page;
+  const { state } = controller;
+  assert.deepEqual([state.spot, state.solve, state.retry, state.occupied, state.editor, state.flop.estimate, state.flop.error],
+    [null, null, null, null, null, null, null], `${what}: nothing of it is kept`);
+  if (notice) assert.equal(page.status(), labError('FLOP_LOST'), `${what}: why`);
+  assert.doesNotMatch(page.status(), /스팟은 그대로/, what);
+  assert.deepEqual([page.$('flop-panel').hidden, page.$('lab-retry-change').hidden, page.live().length], [true, true, pushFold ? 1 : 0], `${what}: nothing of it on screen or looked at`);
+  assert.deepEqual([page.$('f-street').value, page.$('f-tree').value, page.$('f-depth').value], ['flop', 'light', '100'], `${what}: the form as it was`);
+  assert.doesNotMatch(page.view(), NODE, what);
+  const asked = svc.requests.length;
+  for (const id of ['flop-solve', 'occupied-replace', 'solve-more', 'flop-estimate-again', 'lab-retry-change']) page.$(id).click();
+  await controller.solve();
+  await controller.solve({ replace: `flop-${'1'.repeat(24)}` });
+  await controller.retryChange();
+  await controller.more();
+  await controller.estimateAgain();
+  controller.openEditor();
+  await page.settled();
+  assert.deepEqual(svc.requests.slice(asked).map(({ route }) => route).filter((route) => route !== '/api/lab/gate'), [], `${what}: nothing of it is asked for`);
+  // The same spot is made again with one press (nothing is refused from here on).
+  svc.refusals = {};
+  const spots = svc.sent('/api/lab/spot').length;
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.equal(svc.sent('/api/lab/spot').length, spots + 1, `${what}: made again`);
+  assert.deepEqual([svc.sent('/api/lab/spot').at(-1).body.street, svc.sent('/api/lab/spot').at(-1).body.tree, svc.sent('/api/lab/spot').at(-1).body.depth], ['flop', 'light', 100], what);
+  assert.equal(page.$('flop-solve').disabled, false, `${what}: and it can be solved`);
+  assert.notEqual(page.status(), labError('FLOP_LOST'), what);
+}
+
+test('a flop solve or its spot heard to be gone takes the flop\'s place back to where a spot is made, one way, whichever request heard it', async (t) => {
+  const gone = { ok: false, code: 'LAB_NOT_FOUND' };
+  const OTHER = { solveId: `flop-${'1'.repeat(24)}`, spotId: 'spot-other', street: 'flop' };
+  const PF = { id: `pf-${'2'.repeat(24)}`, state: 'running', seats: 2 };
   const ways = {
-    'a cover': [(page) => page.controller.hide(), (page) => page.controller.resume()],
-    'another tab': [(page) => page.controller.setMode('trainer'), (page) => page.controller.setMode('spot')],
+    'a look at the solve that stands': [stoppedFlop, async (page) => { page.svc.solve = null; await page.poll(); }],
+    'a look at the solve that runs': [runningFlop, async (page) => { page.svc.solve = null; await page.poll(); }],
+    'a read of a node': [stoppedFlop, async (page) => { page.svc.refusals['/api/lab/node'] = gone; page.after('체크'); await page.settled(); }],
+    'going on with it': [stoppedFlop, async (page) => { page.svc.refusals['/api/lab/solve'] = gone; page.$('solve-more').click(); await page.settled(); }],
+    'a stop': [runningFlop, async (page) => { page.svc.refusals['/api/lab/stop'] = gone; page.$('solve-stop').click(); await page.settled(); }],
+    // (Another window made spots until this one was let go of.)
+    'a start': [flopSpot, async (page) => { page.svc.refusals['/api/lab/solve'] = gone; page.$('flop-solve').click(); await page.settled(); }],
+    'taking another solve\'s place': [flopSpot, async (page) => {
+      page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: OTHER };
+      page.$('flop-solve').click();
+      await page.settled();
+      page.svc.refusals['/api/lab/solve'] = gone;
+      page.$('occupied-replace').click();
+      await page.settled();
+    }],
+    'what it takes': [flopSpot, async (page) => { page.svc.refusals['/api/lab/estimate'] = gone; page.pick('flop-threads', '2'); await page.settled(); page.pick('flop-threads', ''); }],
+    'its ranges': [stoppedFlop, async (page) => { page.svc.refusals['/api/lab/spot-ranges'] = gone; page.controller.openEditor(); await page.settled(); }],
+    'a measurement run that comes and goes': [stoppedFlop, async (page) => {
+      page.svc.locked = 'GRID_LOCKED';
+      page.checkGate();
+      await page.settled();
+      page.svc.solve = null;
+      page.svc.locked = null;
+      await page.poll();
+      page.checkGate();
+      await page.settled();
+    }],
+    'a cover and back': [stoppedFlop, async (page) => { page.controller.hide(); await page.settled(); page.svc.solve = null; page.controller.resume(); await page.settled(); }],
+    'a cover and back, while it runs': [runningFlop, async (page) => { page.controller.hide(); await page.settled(); page.svc.solve = null; page.controller.resume(); await page.settled(); }],
+    'another tab and back': [stoppedFlop, async (page) => { await page.controller.setMode('trainer'); page.svc.solve = null; await page.controller.setMode('spot'); await page.settled(); }],
+    // (One the page put in its place itself: nothing to say of that.)
+    'a push/fold solve of this page in its place': [stoppedFlop, async (page) => {
+      page.svc.refusals['/api/lab/pushfold-solve'] = { ok: true, pushfold: PF };
+      await page.controller.setMode('pushfold');
+      await page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+      await page.settled();
+      await page.controller.setMode('spot');
+      await page.settled();
+    }, { notice: false, pushFold: true }],
   };
-  for (const [what, [leave, back]] of Object.entries(ways)) for (const state of ['done', 'running']) for (const spot of ['kept', 'gone too']) await t.test(`${what}, ${state}, its spot ${spot}`, async (tt) => {
+  for (const [what, [from, heard, options = {}]] of Object.entries(ways)) await t.test(what, async (tt) => {
     const page = await open(tt);
-    if (state === 'done') await stoppedFlop(page); else await runningFlop(page);
-    const { svc } = page;
-    await leave(page);
-    await page.settled();
-    // Nobody asked about it for a quarter of an hour.
-    svc.solve = null;
-    if (spot === 'gone too') svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
-    const since = sinceNow(page);
-    await back(page);
-    await page.settled();
-    since.nothing('as it comes back');
-    assert.deepEqual([page.controller.state.solve, page.line()], [null, '']);
-    if (spot === 'gone too') { assert.equal(page.status(), labError('LAB_NOT_FOUND')); return; }
-    assert.equal(page.status(), labError('FLOP_GONE'));
-    assert.match(page.status(), /내려갔습니다.*스팟은 그대로.*"풀기"/);
-    // And so it is: the same spot, solved anew, with the notice gone.
-    assert.deepEqual([page.$('flop-solve').hidden, page.$('flop-solve').disabled], [false, false]);
-    page.$('flop-solve').click();
-    await page.settled();
-    assert.equal(svc.sent('/api/lab/spot').length, 1, 'the spot was not made again');
-    assert.equal(page.controller.state.solve.spotId, svc.spot.spotId);
-    assert.notEqual(page.status(), labError('FLOP_GONE'));
+    await from(page);
+    const withdrawn = page.withdrawals.length;
+    await heard(page);
+    assert.deepEqual(page.withdrawals.slice(withdrawn).filter((kind) => kind === 'lost'), ['lost'], `${what}: put back by the one function, once`);
+    await lostFlop(page, what, options);
   });
 });
 
-test('a flop solve let go of while a measurement run had the page locked: as the run is over, what solving its spot again takes is asked for', async (t) => {
-  const cases = [['done', 'kept'], ['done', 'gone too'], ['running', 'kept'], ['running', 'gone too'], ['done, a request to go on that waited to be retried', 'kept']];
-  for (const [state, spot] of cases) await t.test(`${state}, its spot ${spot}`, async (tt) => {
+test('once the flop\'s place is back where a spot is made, nothing that happens to the page brings back the spot that was there', async (t) => {
+  const steps = {
+    'a setting': (page) => page.pick('flop-memory', '0.5'),
+    'another tab and back': async (page) => { await page.controller.setMode('trainer'); await page.controller.setMode('spot'); },
+    'a cover and back': async (page) => { page.controller.hide(); await page.settled(); page.controller.resume(); },
+    'a measurement run that comes and goes': async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); page.svc.locked = null; page.checkGate(); },
+  };
+  for (const [what, step] of Object.entries(steps)) await t.test(what, async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    page.svc.solve = null;
+    await page.poll();
+    const asked = page.svc.requests.length;
+    await step(page);
+    await page.settled();
+    assert.deepEqual(page.svc.requests.slice(asked).map(({ route }) => route).filter((route) => route !== '/api/lab/gate'), [], `${what}: nothing is asked of it`);
+    assert.deepEqual([page.controller.state.spot, page.controller.state.flop.estimate, page.$('flop-panel').hidden], [null, null, true], what);
+  });
+});
+
+test('a request to go on with a flop solve that waits to be retried goes with that solve, and is not made while where the solve stands is not known', async (t) => {
+  const PF = { id: `pf-${'2'.repeat(24)}`, state: 'running', seats: 2 };
+  const thens = {
+    'it is gone': async (page) => { page.svc.solve = null; await page.poll(); },
+    'a push/fold solve of this page takes its place': async (page) => {
+      page.svc.refusals['/api/lab/pushfold-solve'] = { ok: true, pushfold: PF };
+      await page.controller.setMode('pushfold');
+      await page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+      await page.settled();
+      await page.controller.setMode('spot');
+      await page.settled();
+    },
+    // Pressed while the page is covered, and again right as it comes back: where the solve stands is asked first.
+    'a cover, and it is gone': async (page) => {
+      page.controller.hide();
+      await page.settled();
+      page.svc.solve = null;
+      assert.equal(page.$('lab-retry-change').hidden, true, 'not offered while where it stands is not known');
+      await page.controller.retryChange();
+      const asked = page.svc.requests.length;
+      page.controller.resume();
+      void page.controller.retryChange();
+      void page.controller.more();
+      void page.controller.solve();
+      await page.settled();
+      // (What the page asked as it came back: the gate, and where the solve stands, before anything else.)
+      const first = page.svc.requests.slice(asked).find(({ route }) => route !== '/api/lab/gate');
+      assert.ok(first && statusRead(first.route, first.body), 'where it stands is asked first');
+    },
+  };
+  for (const code of ['LAB_BUSY', 'LOCKED']) for (const [then, step] of Object.entries(thens)) await t.test(`${code}, ${then}`, async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    const { svc } = page;
+    svc.refusals['/api/lab/solve'] = { ok: false, code };
+    page.$('solve-more').click();
+    await page.settled();
+    assert.equal(page.$('lab-retry-change').hidden, false, 'it waits to be retried');
+    const solves = svc.sent('/api/lab/solve', 'POST').length;
+    await step(page);
+    assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves, 'it is not made');
+    await lostFlop(page, then, then.includes('push/fold') ? { notice: false, pushFold: true } : {});
+  });
+  // Pressed while it may be, and covered before its turn comes: in its turn where the solve stands is not known, and it is not made.
+  await t.test('pressed, and covered before its turn', async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    const { svc } = page;
+    svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_BUSY' };
+    page.$('solve-more').click();
+    await page.settled();
+    const solves = svc.sent('/api/lab/solve', 'POST').length;
+    const ahead = svc.hold('/api/lab/gate', { answered: false });
+    page.checkGate();
+    await ahead.reached;
+    page.$('lab-retry-change').click();
+    page.controller.hide();
+    ahead.go();
+    await page.settled();
+    assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves, 'not made while where it stands is not known');
+  });
+  await t.test('a cover, and it is there', async (tt) => {
+    const page = await open(tt);
+    await stoppedFlop(page);
+    const { svc } = page;
+    svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_BUSY' };
+    page.$('solve-more').click();
+    await page.settled();
+    const solves = svc.sent('/api/lab/solve', 'POST').length;
+    page.controller.hide();
+    await page.settled();
+    assert.equal(page.$('lab-retry-change').hidden, true, 'not offered while where it stands is not known');
+    page.controller.resume();
+    await page.settled();
+    // Once where it stands is known it is offered again, and made.
+    assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves);
+    assert.equal(page.$('lab-retry-change').hidden, false);
+    page.$('lab-retry-change').click();
+    await page.settled();
+    assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves + 1);
+    assert.equal(page.controller.state.solve.solveId, 'solve-1', 'that solve, going on');
+  });
+});
+
+test('a flop solve let go of while a measurement run had the page locked: as the run is over, the flop\'s place is back where a spot is made', async (t) => {
+  const cases = ['done', 'running', 'done, a request to go on that waited to be retried'];
+  for (const state of cases) await t.test(state, async (tt) => {
     const page = await open(tt);
     if (state.startsWith('done')) await stoppedFlop(page); else await runningFlop(page);
     const { svc } = page;
     if (state !== 'done' && state !== 'running') {
-      // (The lock puts it away with the rest: what the run's end tells of the solve is said in the one slot.)
       svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_BUSY' };
       page.$('solve-more').click();
       await page.settled();
@@ -881,89 +1036,25 @@ test('a flop solve let go of while a measurement run had the page locked: as the
     // The run stayed open for a quarter of an hour, and is over: the look at the solve is answered before the gate is asked.
     svc.solve = null;
     svc.locked = null;
-    if (spot === 'gone too') svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
     const estimates = svc.sent('/api/lab/estimate').length;
     await page.poll();
-    // Until the page is unlocked nothing on it says that the spot is there: neither the line of notices nor the panel.
+    // Until the page is unlocked it says only that the solve went, and that the spot is to be made again.
     assert.equal(page.controller.state.locked, true);
-    assert.doesNotMatch(`${page.status()} ${page.view()}`, /스팟은 그대로/);
-    assert.match(page.view(), /내려갔습니다/);
+    assert.equal(page.view(), `${labError('FLOP_LOST')}지금 다시 확인`);
     page.checkGate();
     await page.settled();
     assert.equal(page.controller.state.locked, false);
-    assert.equal(svc.sent('/api/lab/estimate').length, estimates + 1, 'what it takes is asked for');
-    if (spot === 'gone too') {
-      assert.deepEqual([page.status(), page.$('flop-solve').disabled], [labError('LAB_NOT_FOUND'), true]);
-      return;
-    }
-    assert.equal(page.status(), labError('FLOP_GONE'));
-    assert.deepEqual([page.$('flop-solve').hidden, page.$('flop-solve').disabled], [false, false]);
+    assert.equal(svc.sent('/api/lab/estimate').length, estimates, 'nothing is asked of it');
+    await lostFlop(page, state);
   });
 });
 
-test('a flop solve that is gone while its spot is on the screen: what the spot takes is asked for again, and it is said to be there, and can be solved, only once it is known to be', async (t) => {
-  for (const state of ['done', 'running']) for (const spot of ['kept', 'gone too']) await t.test(`${state}, its spot ${spot}`, async (tt) => {
-    const page = await open(tt);
-    if (state === 'done') await stoppedFlop(page); else await runningFlop(page);
-    const { svc } = page;
-    assert.ok(page.controller.state.flop.estimate, 'what it took is known');
-    // Another window made spots until this one was let go of, or only took the place of its solve.
-    svc.solve = null;
-    if (spot === 'gone too') svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
-    const estimates = svc.sent('/api/lab/estimate').length;
-    const asked = svc.hold('/api/lab/estimate');
-    await page.poll({ wait: false });
-    for (let round = 0; round < 40 && svc.sent('/api/lab/estimate').length === estimates; round += 1) await turnOver();
-    assert.equal(svc.sent('/api/lab/estimate').length, estimates + 1, 'what it takes is asked for again');
-    await asked.reached;
-    await turnOver();
-    assert.equal(page.controller.state.flop.estimate, null, 'what it took is not known any more');
-    assert.equal(page.$('flop-solve').disabled, true);
-    assert.doesNotMatch(`${page.status()} ${page.view()}`, /스팟은 그대로/);
-    assert.match(page.status(), /내려갔습니다/);
-    asked.go();
-    await page.settled();
-    assert.equal(svc.sent('/api/lab/estimate').length, estimates + 1);
-    if (spot === 'gone too') {
-      assert.deepEqual([page.status(), page.$('flop-solve').disabled], [labError('LAB_NOT_FOUND'), true]);
-      // And so it stays: nothing more is asked of it.
-      await page.settled();
-      assert.equal(svc.sent('/api/lab/estimate').length, estimates + 1);
-      return;
-    }
-    assert.deepEqual([page.status(), page.$('flop-solve').disabled], [labError('FLOP_GONE'), false]);
-  });
-});
-
-test('a flop spot that its editor hears is gone takes what solving it took with it, and cannot be solved', async (t) => {
-  const page = await open(t);
-  await stoppedFlop(page);
-  const { svc } = page;
-  assert.ok(page.controller.state.flop.estimate);
-  svc.solve = null;
-  svc.refusals['/api/lab/spot-ranges'] = { ok: false, code: 'LAB_NOT_FOUND' };
-  page.controller.openEditor();
-  await page.settled();
-  assert.equal(page.controller.state.flop.estimate, null);
-  assert.deepEqual([page.status(), page.$('flop-solve').disabled], [labError('LAB_NOT_FOUND'), true]);
-});
-
-/** A stopped flop solve that is let go of, its spot too: so the page hears as it looks at the solve and asks what the spot takes. */
-async function goneFlopSpot(page) {
-  await stoppedFlop(page);
-  const { svc } = page;
-  svc.solve = null;
-  svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
-  await page.poll();
-  assert.equal(page.status(), labError('LAB_NOT_FOUND'));
-}
 /** That a flop spot on screen cannot be solved: no way to start it is offered or does anything, and nothing says otherwise. */
 async function notSolvable(page, what) {
   const { svc } = page;
   assert.equal(page.$('flop-solve').disabled, true, `${what}: "풀기" is off`);
   assert.equal(page.$('occupied-replace').disabled || page.$('occupied').hidden, true, `${what}: so is taking another's place`);
   assert.equal(page.$('lab-retry-change').hidden, true, `${what}: no start waits to be retried`);
-  assert.doesNotMatch(`${page.status()} ${page.view()}`, /스팟은 그대로/, what);
   assert.equal(page.view().includes(LAB_FLOP_UNSOLVED_KO), false, `${what}: no word of solving it`);
   const solves = svc.sent('/api/lab/solve', 'POST').length;
   page.$('flop-solve').click();
@@ -974,89 +1065,37 @@ async function notSolvable(page, what) {
   assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves, `${what}: no solve is asked for`);
 }
 
-test('a flop spot known to be gone stays so until another spot takes the screen: nothing that happens to the page asks about it again or offers to solve it', async (t) => {
-  const steps = {
-    'a setting': (page) => page.pick('flop-threads', '2'),
-    'another tab and back': async (page) => { await page.controller.setMode('trainer'); await page.controller.setMode('spot'); },
-    'a cover and back': async (page) => { page.hide(); await page.settled(); page.back(); },
-    'its editor': (page) => { page.svc.refusals['/api/lab/spot-ranges'] = { ok: false, code: 'LAB_NOT_FOUND' }; page.controller.openEditor(); },
-    'a measurement run that comes and goes': async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); page.svc.locked = null; page.checkGate(); },
-  };
-  for (const [what, step] of Object.entries(steps)) await t.test(what, async (tt) => {
-    const page = await open(tt);
-    await goneFlopSpot(page);
-    const { svc } = page;
-    const estimates = svc.sent('/api/lab/estimate').length;
-    // From here on what it takes would be refused for a while: no such answer may make it look solvable.
-    svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LOCKED' };
-    await step(page);
-    await page.settled();
-    assert.equal(svc.sent('/api/lab/estimate').length, estimates, 'nothing more is asked of it');
-    if (what === 'a measurement run that comes and goes') {
-      // (What a run takes off the page, a spot that has no solve to be kept with goes with: nothing of it is there after.)
-      assert.deepEqual([page.controller.state.spot, page.$('flop-panel').hidden], [null, true]);
-    } else {
-      assert.ok(page.estimate().includes(labError('LAB_NOT_FOUND')), 'what is said in place of what it takes');
-      assert.ok(page.view().includes(labError('LAB_NOT_FOUND')), 'but that it is gone');
-      assert.equal(page.$('flop-estimate-again').hidden, true, 'nothing to ask again');
-    }
-    await notSolvable(page, what);
-  });
-  // Another spot is another matter.
-  await t.test('another spot', async (tt) => {
-    const page = await open(tt);
-    await goneFlopSpot(page);
-    await flopSpot(page);
-    assert.equal(page.$('flop-solve').disabled, false);
-    assert.ok(page.controller.state.flop.estimate);
-  });
-});
-
 test('a flop spot is solved only once what solving it takes with the settings as they are is known to fit; a refusal of that says why, with a way to ask again', async (t) => {
-  for (const when of ['a new spot', 'after its solve was let go of']) await t.test(when, async (tt) => {
-    const page = await open(tt);
-    const { svc } = page;
-    if (when === 'a new spot') {
-      await flopSpot(page);
-      svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LOCKED' };
-      page.pick('flop-threads', '2');
-      await page.settled();
-    } else {
-      await stoppedFlop(page);
-      svc.solve = null;
-      svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LOCKED' };
-      await page.poll();
-      assert.equal(page.status(), labError('FLOP_SOLVE_GONE'));
-    }
-    assert.equal(page.controller.state.flop.estimate, null);
-    await notSolvable(page, 'not knowing what it takes');
-    assert.ok(page.estimate().includes(labError('LOCKED')), 'why it is not known');
-    assert.match(page.estimate(), /"다시 계산"/);
-    const again = page.$('flop-estimate-again');
-    assert.ok(again, 'a button to ask again');
-    assert.deepEqual([again.hidden, again.disabled], [false, false]);
-    const estimates = svc.sent('/api/lab/estimate').length;
-    again.click();
-    await page.settled();
-    assert.equal(svc.sent('/api/lab/estimate').length, estimates + 1);
-    assert.deepEqual([page.$('flop-solve').disabled, again.hidden], [false, true]);
-    if (when !== 'a new spot') assert.equal(page.status(), labError('FLOP_GONE'));
-    const solves = svc.sent('/api/lab/solve', 'POST').length;
-    page.$('flop-solve').click();
-    await page.settled();
-    assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves + 1);
-  });
-  await t.test('after its solve was let go of, with settings that do not fit', async (tt) => {
-    const page = await open(tt);
-    await stoppedFlop(page);
-    const { svc } = page;
-    svc.solve = null;
-    svc.estimate = { ...ESTIMATE, fits: false };
-    await page.poll();
-    assert.ok(page.controller.state.flop.estimate);
-    assert.equal(page.status(), labError('FLOP_SOLVE_GONE'));
-    await notSolvable(page, 'not fitting');
-  });
+  const page = await open(t);
+  const { svc } = page;
+  await flopSpot(page);
+  svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LOCKED' };
+  page.pick('flop-threads', '2');
+  await page.settled();
+  assert.equal(page.controller.state.flop.estimate, null);
+  await notSolvable(page, 'not knowing what it takes');
+  assert.ok(page.estimate().includes(labError('LOCKED')), 'why it is not known');
+  assert.match(page.estimate(), /"다시 계산"/);
+  const again = page.$('flop-estimate-again');
+  assert.ok(again, 'a button to ask again');
+  assert.deepEqual([again.hidden, again.disabled], [false, false]);
+  const estimates = svc.sent('/api/lab/estimate').length;
+  again.click();
+  await page.settled();
+  assert.equal(svc.sent('/api/lab/estimate').length, estimates + 1);
+  assert.deepEqual([page.$('flop-solve').disabled, again.hidden], [false, true]);
+  const solves = svc.sent('/api/lab/solve', 'POST').length;
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.equal(svc.sent('/api/lab/solve', 'POST').length, solves + 1);
+  // Settings that do not fit.
+  const other = await open(t);
+  await flopSpot(other);
+  other.svc.estimate = { ...ESTIMATE, fits: false };
+  other.pick('flop-memory', '0.4');
+  await other.settled();
+  assert.ok(other.controller.state.flop.estimate);
+  await notSolvable(other, 'not fitting');
 });
 
 test('every way to start a flop solve asks the same: the button that takes another solve\'s place, and a start that waits to be retried', async (t) => {
@@ -1075,12 +1114,6 @@ test('every way to start a flop solve asks the same: the button that takes anoth
     await page.settled();
     await notSolvable(page, 'settings that do not fit');
     assert.equal(page.$('occupied').hidden, false);
-    // And a spot that is gone.
-    svc.estimate = ESTIMATE;
-    svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
-    page.pick('flop-memory', '');
-    await page.settled();
-    await notSolvable(page, 'a spot that is gone');
   });
   await t.test('a start that waits to be retried', async (tt) => {
     const page = await open(tt);
@@ -1099,12 +1132,11 @@ test('every way to start a flop solve asks the same: the button that takes anoth
     page.pick('flop-memory', '');
     await page.settled();
     assert.equal(page.$('lab-retry-change').hidden, false);
-    // Its editor hears that the spot is gone.
+    // Its editor hears that the spot is gone: the start that waited goes with it.
     svc.refusals['/api/lab/spot-ranges'] = { ok: false, code: 'LAB_NOT_FOUND' };
     page.controller.openEditor();
     await page.settled();
-    await notSolvable(page, 'a spot that is gone');
-    assert.equal(page.status(), labError('LAB_NOT_FOUND'));
+    await lostFlop(page, 'a spot that is gone');
   });
 });
 
@@ -1342,7 +1374,7 @@ test('a flop solve the page gave up asking about: what was known of it goes, and
     page.$('solve-recheck').click();
     await page.settled();
     assert.equal(page.$('solve-recheck').hidden, true);
-    if (then === 'it is there') { assert.match(page.line(), /반복 40/); if (from === stoppedFlop) assert.match(page.view(), NODE); assert.equal(page.live().length, 1); } else { assert.doesNotMatch(page.view(), NODE); assert.deepEqual([page.controller.state.solve, page.controller.state.error], [null, 'FLOP_GONE']); }
+    if (then === 'it is there') { assert.match(page.line(), /반복 40/); if (from === stoppedFlop) assert.match(page.view(), NODE); assert.equal(page.live().length, 1); } else { assert.doesNotMatch(page.view(), NODE); assert.deepEqual([page.controller.state.spot, page.controller.state.solve, page.controller.state.error], [null, null, 'FLOP_LOST']); }
   });
 });
 
@@ -1600,8 +1632,8 @@ test('a stop of a flop solve that the service answers with its failure, or with 
     await page.settled();
     assert.equal(page.controller.state.solve?.state === 'failed', failed, code);
     assert.equal(page.controller.state.stopping, null, code);
-    // (A flop solve that is gone leaves its spot, which can be solved again.)
-    if (!failed) assert.deepEqual([page.controller.state.solve, page.controller.state.error], [null, 'FLOP_GONE'], code);
+    // (A flop solve that is gone takes the flop's place back to where a spot is made.)
+    if (!failed) assert.deepEqual([page.controller.state.spot, page.controller.state.solve, page.controller.state.error], [null, null, 'FLOP_LOST'], code);
   }
 });
 
