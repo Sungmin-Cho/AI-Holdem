@@ -19,7 +19,7 @@ import { addAbortListener } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf, wholeTyped } from '../training/solver/kernel-base.js';
 import { ownSpot } from '../training/solver/kernel-spot.js';
-import { createPart } from '../training/solver/kernel.js';
+import { checkLocks, createPart } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
 import { chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
@@ -119,11 +119,13 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   createWorker  (role) => a Worker, or what behaves as one: it does not touch the memory of a message it has sent
  *                 (tests inject faults here)
  *   lanes         0 or LANES (kernel.js) forces the kernel's terminal lanes in every part (tests); null chooses per block
+ *   locks         the decisions whose player does not choose (training/solver/locks.js packLocks), checked before any
+ *                 worker starts; every part of the solve reads the one shared copy
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
 export async function createWorkerSolver({ kernelSpot, threads = 0, active = Infinity, maxBytes = Infinity, utility = null, signal = null,
-  roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null } = {}) {
+  roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null, locks: given = null } = {}) {
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
   if (!activeOk(active)) throw coded('SOLVER_SPEC_INVALID', 'active');
   if (!(roundTripMs === Infinity || timerOk(roundTripMs)) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
@@ -132,16 +134,18 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, active = Inf
   let internal;
   let plan;
   let estimate;
+  let locks;
   try {
     spot = ownSpot(kernelSpot);
     internal = utility === null ? chipUtility(spot) : generalUtility(spot, utility);
     plan = planSplit(spot, { threads });
-    estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general });
+    locks = given === null ? null : checkLocks(spot, given);
+    estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general, locks });
   } catch (error) { throw asCoded(error); }
   if (!(estimate.total <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
   if (abortedNow(signal)) throw coded('SOLVER_CLOSED', 'cancelled before the start');
-  if (threads === 0) return localSolver({ spot, internal, lanes, estimate, signal });
-  return workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker, active });
+  if (threads === 0) return localSolver({ spot, internal, lanes, locks, estimate, signal });
+  return workerSolver({ spot, plan, internal, lanes, locks, estimate, signal, roundTripMs, terminateMs, createWorker, active });
 }
 
 // A promise, and what resolves it.
@@ -156,7 +160,7 @@ const copyOf = (pages) => ({ regrets: pages.regrets.map((page) => page.slice()),
 // threads: 0. An operation runs to its end in the call: the kernel is synchronous and reads nothing of its caller's on
 // the way. Whatever still gets in between and asks for another one is refused with SOLVER_BUSY, and once it has ended the
 // solve the operation is refused and its iteration not counted. A failure leaves the solver broken.
-function localSolver({ spot, internal, lanes, estimate, signal }) {
+function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
   let local;
   let state = 'ready';
   let failure = null;
@@ -176,7 +180,7 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
   // operation and again as the last thing before its result is taken: an earlier listener of the signal can ask for
   // something before this one has run.
   const cancelled = () => { if (abortedNow(signal)) end(coded('SOLVER_CLOSED', 'cancelled')); };
-  try { local = createLocalSolver({ spot, utility: internal, lanes, check: cancelled }); } catch (error) { throw asCoded(error); }
+  try { local = createLocalSolver({ spot, utility: internal, lanes, check: cancelled, locks }); } catch (error) { throw asCoded(error); }
   forget = onAbort(signal, cancelled);
   const refused = () => (failure ? refusal() : state === 'ready' ? null : coded('SOLVER_BUSY', 'another operation is running'));
   const operate = (run) => {
@@ -236,7 +240,7 @@ function localSolver({ spot, internal, lanes, estimate, signal }) {
   };
 }
 
-async function workerSolver({ spot, plan, internal, lanes, estimate, signal, roundTripMs, terminateMs, createWorker, active }) {
+async function workerSolver({ spot, plan, internal, lanes, locks, estimate, signal, roundTripMs, terminateMs, createWorker, active }) {
   const shards = plan.split;
   const size = [spot.hands[0].c1.length, spot.hands[1].c1.length];
   const records = [];
@@ -383,14 +387,15 @@ async function workerSolver({ spot, plan, internal, lanes, estimate, signal, rou
   const expected = estimate.workers.map((share) => share.storage);
   async function start() {
     if (shards) {
-      upper = createPart({ spot, utility: internal, lanes, role: 'upper' });
+      upper = createPart({ spot, utility: internal, lanes, role: 'upper', locks });
       lanesSeen.push(lanesOf(upper, 'upper'));
     }
     const roles = shards ? plan.entries.map(() => 'shard') : ['whole'];
     // A cancellation (even one inside a worker's constructor) stops the start: no further worker is made.
     for (let index = 0; index < roles.length && !failure; index += 1) startWorker(roles[index], index);
+    const locked = locks === null ? {} : { locks };
     const answers = await Promise.all(records.map((record, h) => request(record, 'init', 'ready',
-      shards ? { spot, utility: internal, entries: plan.entries[h], lanes } : { spot, utility: internal, lanes })));
+      shards ? { spot, utility: internal, entries: plan.entries[h], lanes, ...locked } : { spot, utility: internal, lanes, ...locked })));
     answers.forEach(({ answer }, h) => {
       if (answer.bytes !== expected[h] || answer.cells !== expected[h] / 8) throw coded('SOLVER_INTERNAL', 'a worker holds other storage than the estimate');
       const names = shards ? ['shard'] : ['upper', 'shard'];

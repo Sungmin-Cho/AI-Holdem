@@ -14,7 +14,7 @@ import { chipUtility } from '../training/solver/kernel-utility.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
 import { SOLUTION_LIMITS, createSolution } from '../training/solver/solution.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
-import { createWorkerHandler } from '../tools/solver-worker-thread.js';
+import { PROTOCOL, createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { referenceFor, spec, treeFor } from './helpers/solver-kernel-fixtures.mjs';
 import { createSolver } from '../training/solver/cfr.js';
 import { NODE } from '../training/solver/kernel-base.js';
@@ -489,7 +489,7 @@ test('a reach of the wrong kind or length is refused before anything is made: by
     const answers = [];
     const handle = createWorkerHandler(role, (message) => answers.push(message));
     let seq = 0;
-    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: PROTOCOL, seq, ...message }); return answers[0]; };
     say(role === 'shard' ? { type: 'init', spot: kernelSpot, utility, entries: plan.entries[0] } : { type: 'init', spot: kernelSpot, utility });
     if (role === 'whole') say({ type: 'iterate' });
     const address = role === 'shard' ? entry.found.part : entry.address;
@@ -825,7 +825,7 @@ test('a worker refuses a values message whose reach the public query refuses: a 
     const answers = [];
     const handle = createWorkerHandler(role, (message) => answers.push(message));
     let seq = 0;
-    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: PROTOCOL, seq, ...message }); return answers[0]; };
     assert.equal(say(init[role]).type, 'ready');
     if (role === 'whole') assert.equal(say({ type: 'iterate' }).type, 'done');
     for (const [name, opp] of bad) {
@@ -844,7 +844,7 @@ test('a shard worker refuses slots that are not distinct exits, and addresses th
   const answers = [];
   const handle = createWorkerHandler('shard', (message) => answers.push(message));
   let seq = 0;
-  const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+  const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: PROTOCOL, seq, ...message }); return answers[0]; };
   assert.equal(say({ type: 'init', spot: kernelSpot, utility, entries }).type, 'ready');
   const reach = new Float64Array(plan.slots * kernelSpot.hands[1].c1.length).fill(0.5);
   const evaluate = (slots) => say({ type: 'eval', previous: 0, pl: 0, mode: 2, reach, slots });
@@ -1135,7 +1135,7 @@ test('an evaluation of some slots fills theirs and zeroes the rest of a vector t
     const answers = [];
     const handle = createWorkerHandler('shard', (message) => answers.push(message));
     let seq = 0;
-    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: 1, seq, ...message }); return answers[0]; };
+    const say = (message) => { answers.length = 0; seq += 1; handle({ protocol: PROTOCOL, seq, ...message }); return answers[0]; };
     assert.equal(say({ type: 'init', spot: kernelSpot, utility, entries }).type, 'ready');
     const out = say({ type: 'eval', previous: 0, pl, mode: 2, reach, slots });
     assert.equal(out.type, 'outs');
