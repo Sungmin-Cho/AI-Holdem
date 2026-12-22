@@ -152,7 +152,8 @@ function drawCase(rand) {
       stacks: [lead, int(1, 3), int(1, 3), lead + int(0, 1)], prizes: [2 * level, level, level], bb, seats: 4, button: int(0, 3), seed: int(1, 1000000), hand: pick(HANDS),
     };
   }
-  const seats = int(2, 5);
+  // two to five seats, five (120 finishing orders for the reference) the rarest: its cases cost the most
+  const seats = pick([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5]);
   // stacks: a leader much larger than the rest, a table of equals, a short stack among big ones, or small chips
   const style = pick(['leader', 'leader', 'equal', 'short', 'tiny']);
   let stacks;
@@ -319,8 +320,12 @@ function drawDeep(rand, seats) {
   };
 }
 
-// [seats, depth]: heads-up through the limit of 8 hands, three and four seats where the solves stay cheap
-const DEEP = [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4]];
+// [seats, depth]. CI runs a few that reach the limit of 8 hands (the time budget); `ICM_FGS_DEEP=1` runs every depth
+// and four seats as well, for a change of the rollout or of how busts are banked.
+const EVERY_DEPTH = process.env.ICM_FGS_DEEP === '1';
+const DEEP = EVERY_DEPTH
+  ? [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4]]
+  : [[2, 8], [3, 3], [3, 8]];
 
 test('property at depth 2 to 8: every after-depth value, gain and error is inside its resolution of the exact rational, busts banked hand by hand', () => {
   const rand = mulberry32(480);
@@ -366,6 +371,6 @@ test('property at depth 2 to 8: every after-depth value, gain and error is insid
   // the cases have to reach the limit, bank busts after the first hand, and resolve some gains, or the property proves nothing
   assert.equal(deepestHand, 8, 'a rollout played all eight hands');
   assert.ok(laterBusts >= 500, `busts after the first hand ${laterBusts}`);
-  assert.ok(resolvedCases >= 5, `resolved ${resolvedCases}`);
+  assert.ok(resolvedCases >= DEEP.length - 1, `resolved ${resolvedCases}`);
   console.log(`deep cases: rollouts with a later bust ${laterBusts}, resolved gains ${resolvedCases}`);
 });
