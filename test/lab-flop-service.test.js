@@ -1363,6 +1363,37 @@ test('a flop start that would not fit ends nothing: the solve in the place it as
     assert.deepEqual(await errorOrNot((async () => service.status(first.solveId))()), { code: null, value: stood }, 'the solve in its place is as it was');
     assert.deepEqual([made.length, made.filter((solver) => solver.terminateCalls).length], [solvers, 0], 'nothing was made or ended');
   });
+  // The same spot with a share of memory that does not fit is another solve, refused as one: the solve of that spot stays.
+  await t.test('the same flop spot, another share of memory', async () => {
+    const { service, made, spot } = lab(t, { memory: (...asked) => (asked.length === 0 || asked[1] === 0.6 ? 64 * GIB : 1) });
+    const spotId = await spot();
+    const first = await service.solve({ spotId, memoryShare: 0.6, iterations: 3 });
+    const stood = await until(async () => { const status = await service.status(first.solveId); return status.state === 'done' ? status : null; }, 'it stands');
+    for (const replace of [undefined, first.solveId]) {
+      const refused = await errorOf(service.solve({ spotId, memoryShare: 0.4, iterations: 5, replace }));
+      assert.deepEqual([refused.code, refused.reason], ['LAB_TOO_LARGE', 'memory'], String(replace));
+    }
+    assert.deepEqual(await errorOrNot((async () => service.status(first.solveId))()), { code: null, value: stood }, 'the solve of that spot is as it was');
+    assert.deepEqual([made.length, made.filter((solver) => solver.terminateCalls).length], [1, 0], 'nothing was made or ended');
+  });
+  // A push/fold solve in the place it names stays too: its thread goes on.
+  await t.test('a push/fold solve', async () => {
+    const threads = [];
+    const pushFold = createPushFoldLab({ statusOf: () => ({ pair: 'present', triple: 'missing', tripleFile: '', build: [] }), load: () => undefined, makeThread: () => {
+      const thread = Object.assign(new EventEmitter(), { unref() {}, terminated: false,
+        postMessage: ({ id }) => { setImmediate(() => thread.emit('message', { id, ok: true, result: { progress: { phase: 'running', iterations: 0, maxIterations: 500, converged: false, done: false } } })); },
+        async terminate() { thread.terminated = true; setImmediate(() => thread.emit('exit', 1)); return 1; } });
+      threads.push(thread);
+      return thread;
+    } });
+    const { service, made, spot, send, said } = lab(t, { pushFold, memory: (...asked) => (asked.length === 0 ? 64 * GIB : 1) });
+    const { pushfold } = await service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+    const refused = await errorOf(service.solve({ spotId: await spot(), replace: pushfold.id }, send));
+    assert.deepEqual([refused.code, refused.reason], ['LAB_TOO_LARGE', 'memory']);
+    assert.deepEqual([threads.map((thread) => thread.terminated), made.length], [[false], 0], 'nothing was made or ended');
+    await service.pushfoldStatus(pushfold.id, send);
+    assert.equal(said.at(-1).payload.pushfold.id, pushfold.id, 'the push/fold solve is as it was');
+  });
 });
 
 test('what solving a spot takes is said only of a spot that is there as it is said: one let go of while the gate was asked is not found', async (t) => {
@@ -1383,6 +1414,37 @@ test('what solving a spot takes is said only of a spot that is there as it is sa
   assert.equal(await codeOf(service.spotRanges({ spotId }, () => {})), 'LAB_NOT_FOUND');
   go();
   assert.deepEqual(await asked, { code: 'LAB_NOT_FOUND' });
+});
+
+test('what solving a spot takes is said of the live solve\'s spot however many spots were made since, before the gate is asked or while it is', async (t) => {
+  for (const when of ['before', 'while the gate is asked']) await t.test(when, async () => {
+    let held = null;
+    const { service } = lab(t, { limits: { ...LAB_LIMITS, spots: 2 }, gate: async (dir, hooks) => {
+      if (held) { const it = held; held = null; it.reached(); await it.wait; }
+      return labGate(dir, hooks);
+    } });
+    const { spotId } = await service.spot(FLOP, () => {});
+    const solve = await service.solve({ spotId, iterations: 3 });
+    await until(async () => (await service.status(solve.solveId)).state === 'done', 'it stands');
+    const evict = async () => { for (const depth of [10, 20]) await service.spot({ ...FLOP, depth }, () => {}); };
+    let asked;
+    if (when === 'before') {
+      await evict();
+      asked = errorOrNot(service.estimate({ spotId }, () => {}));
+    } else {
+      let go;
+      let reached;
+      const there = new Promise((resolve) => { reached = resolve; });
+      held = { reached, wait: new Promise((resolve) => { go = resolve; }) };
+      asked = errorOrNot(service.estimate({ spotId }, () => {}));
+      await there;
+      await evict();
+      go();
+    }
+    const { code, value } = await asked;
+    assert.equal(code, null, 'the spot of the solve is there');
+    assert.equal(typeof value.estimate.fits, 'boolean');
+  });
 });
 
 test('a run that opens while the old solve is being let go of: the new one is not started, and the old one is gone', async (t) => {
