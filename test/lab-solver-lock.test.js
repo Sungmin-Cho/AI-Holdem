@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardInt, cardStr } from '../shared/poker-eval.js';
+import { createSolver } from '../training/solver/cfr.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
@@ -118,7 +119,7 @@ test('a player locked everywhere is answered by one exact best response: one ite
 
 test('the value and the locks\' digest are in every content answer; a status never carries the value', async () => {
   const locks = bettor(BLUFF);
-  const { lab } = await solved(POLARIZED, { locks });
+  const { lab, reply } = await solved(POLARIZED, { locks });
   const kings = ['Kh', 'Kd'];
   const answers = {
     deal: await lab.ask('deal', { seed: 5 }),
@@ -131,9 +132,12 @@ test('the value and the locks\' digest are in every content answer; a status nev
     assert.deepEqual(result.locked, { nodes: 2, hash: lockDigest(locks) }, type);
   }
   assert.equal(answers.grade.result.grade.comparable, true);
-  await lab.ask('status');
-  await lab.ask('stop');
-  await lab.ask('more', { target: 900, deadlineMs: 1e9 });
+  // The answers that are not content: the start says which locks, not what they are worth.
+  const told = { start: reply, status: await lab.ask('status'), stop: await lab.ask('stop'), more: await lab.ask('more', { target: 900, deadlineMs: 1e9 }) };
+  assert.deepEqual(Object.keys(told.start.result).sort(), ['bytes', 'locked', 'status']);
+  for (const [type, { result }] of Object.entries(told)) {
+    for (const number of numbersIn(result)) assert.ok(Math.abs(number - VALUE) > 1e-2 && Math.abs(number - (VALUE + POT / 2)) > 1e-2, `${type} says ${number}`);
+  }
   const statuses = lab.all.map((message) => message.status ?? message.result?.status).filter(Boolean);
   assert.ok(statuses.length >= 8);
   for (const status of statuses) {
@@ -233,6 +237,22 @@ test('a locked hand that its own strategy never brings to a node is not said to 
   assert.equal(exploit.hero, 1);
   const count = locks[0].strategy[0].length;
   assert.deepEqual(node.detail.map(({ reached, freq }) => (reached ? freq : null)), Array.from({ length: count }, (_, i) => (never(i) ? null : [0.75, 0.25])));
+  // A hand its strategy brings there however seldom plays there: one in 100,000 is a reach of 0 to four places.
+  const seldom = [lock(POLARIZED, [], second((ace, i) => (never(i) ? 1 - 1e-5 : 0))), locks[1]];
+  const rare = (await (await solved(POLARIZED, { locks: seldom })).lab.ask('node', { path: [0, 1], detail: 'KK' })).result.node;
+  assert.deepEqual(rare.detail.map(({ reached, reach, freq }) => [reached, reach, freq]), Array.from({ length: count }, (_, i) => [true, never(i) ? 0 : 1, [0.75, 0.25]]));
+  // And of the player in position, whose hand is counted by its own reach, not by the other's: queens bet behind a
+  // check but the first of them, QhQs, which checks behind, and call the check-shove that kings answer with; every lead
+  // is folded to. IP decides at [0] after a check (check, bet, all-in), [0, 1, 2] facing the shove (fold, call), [1]
+  // and [2] facing a lead.
+  const QUEENS = normalizeSpec(spotOf({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack: 15,
+    ranges: [{ KK: 1 }, { QQ: 1 }], tree: { bet: [0.5], raise: [0.5], maxRaises: 1 } }));
+  const only = (action) => (a) => Number(a === action);
+  const queens = [lock(QUEENS, [0], (a, i) => Number(a === (i === 0 ? 0 : 1))), lock(QUEENS, [0, 1, 2], only(1)), lock(QUEENS, [1], only(0)), lock(QUEENS, [2], only(0))];
+  const shoved = (await (await solved(QUEENS, { locks: queens })).lab.ask('node', { path: [0, 1, 2], detail: 'QQ' })).result;
+  assert.equal(shoved.exploit.hero, 0);
+  assert.deepEqual(shoved.node.detail.map(({ cards, reached, freq }) => [cards.join(''), reached ? freq : null]),
+    [['QhQs', null], ...['QdQs', 'QcQs', 'QdQh', 'QcQh', 'QcQd'].map((cards) => [cards, [0, 1]])]);
   // An action the locked player never takes has no value there: what follows it was never answered.
   const checks = (await solved(POLARIZED, { locks: [lock(POLARIZED, [0], second(0)), lock(POLARIZED, [1], second((ace) => Number(ace)))] })).lab;
   const bot = (await checks.ask('node', { path: [0] })).result.node;
@@ -259,6 +279,7 @@ test('locks that say anything else than one strategy per decision are refused, a
     'a row short by more than a rounding': altered((l) => { l.strategy[0][0] -= 5e-11; }),
     'a number above 1 in a row the rounding of a sum lets through': altered((l) => { l.strategy[0][0] = 1 + 5e-13; l.strategy[1][0] = 0; }),
     'a negative number': altered((l) => { l.strategy[0][0] = -0.5; l.strategy[1][0] = 1.5; }),
+    'a number below 0 in a row the rounding of a sum lets through': altered((l) => { l.strategy[0][0] = -5e-13; l.strategy[1][0] = 1; }),
     'a number that is none': altered((l) => { l.strategy[0][0] = NaN; }),
     'a missing number': altered((l) => { l.strategy[0][0] = null; }),
     'a hole': [sparse],
@@ -348,13 +369,18 @@ test('the memory the locks take is admitted to the byte, with a best response an
   const need = { exact: [exact, storage + lockBytes(exact) + CHILD_BYTES], partial: [partial, total + storage + lockBytes(partial) + CHILD_BYTES] };
   for (const [what, [locks, bytes]] of Object.entries(need)) {
     const fakes = fakeWorkers();
-    const lab = drive({ makeSolve: (spec, options) => make(spec, { ...options, createWorker: fakes.createWorker }) });
+    // How many decisions each solver of cfr.js was told of: of none for the answers' view, which makes no storage.
+    const made = [];
+    const makeSolver = (args) => { made.push(args.tree.decisions.length); return createSolver(args); };
+    const lab = drive({ makeSolve: (spec, options) => make(spec, { ...options, createWorker: fakes.createWorker, makeSolver }) });
     const start = (maxBytes) => lab.ask('start', { ...START, spec: POLARIZED, target: 1, locks, maxBytes });
     assert.equal((await start(bytes - 1)).code, 'SOLVER_TOO_LARGE', what);
     assert.equal(fakes.created.length, 0, `${what}: no worker was started`);
+    assert.deepEqual(made.filter((count) => count > 0), [], `${what}: no storage was made`);
     assert.equal((await start(bytes)).ok, true, what);
     await lab.settled();
     assert.equal(fakes.created.length, what === 'exact' ? 0 : 1, `${what}: a best response needs no worker`);
+    assert.equal(made.filter((count) => count > 0).length, what === 'exact' ? 1 : 0, `${what}: the storage of a best response, made once admitted`);
   }
   // Where the locks are what is too much for the workers that were asked for, there is one fewer. The river spot has
   // no street to split at, so this is the turn's, with OOP's first decision locked.

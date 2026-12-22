@@ -105,10 +105,10 @@ function lockedOf(tree, paths) {
  * this thread, with no kernel. It is held as a solve that has run its one iteration, so that everything said to it is
  * answered as after any solve's end. SOLVER_TOO_LARGE, before its storage is made, when it does not fit.
  */
-function bestResponseSolve({ tree, board, hands, hero, bytes, maxBytes }) {
+function bestResponseSolve({ tree, board, hands, hero, bytes, maxBytes, makeSolver }) {
   if (!(bytes + CHILD_BYTES <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
   const locks = new Map(tree.decisions.filter((node) => node.lock).map((node) => [node, node.lock]));
-  const solver = createSolver({ tree, board, hands, locks });
+  const solver = makeSolver({ tree, board, hands, locks });
   const value = solver.bestResponse(hero);
   const kernel = {
     iteration: 1,
@@ -135,11 +135,12 @@ function bestResponseSolve({ tree, board, hands, hero, bytes, maxBytes }) {
  *             what the best answer to those locks is worth (bb a pair), computed by the time this resolves
  *             (bestResponseSolve; `target` is then 1)
  *   locks     otherwise: { count, players: how many of each player's decisions }
+ * `makeSolver` is cfr.js's createSolver, which every solver of this solve is made by; a test gives its own to see when.
  */
-export async function createLabSolve(spec, { workers = 1, active = workers, maxBytes = Infinity, createWorker, locks: given } = {}) {
+export async function createLabSolve(spec, { workers = 1, active = workers, maxBytes = Infinity, createWorker, locks: given, makeSolver = createSolver } = {}) {
   const { tree, hands, board, bytes } = prepareSpot(spec);
   // A cfr.js solver makes arrays for every decision it is told of: told of none, it makes none and reads the nodes'.
-  const { size, averageStrategy, valuesAt, compatibleExact, pairs } = createSolver({ tree: { ...tree, decisions: [] }, board, hands });
+  const { size, averageStrategy, valuesAt, compatibleExact, pairs } = makeSolver({ tree: { ...tree, decisions: [] }, board, hands });
   const view = { size, averageStrategy, valuesAt, compatibleExact };
   const strategies = given === undefined ? null : readLocks(given, { tree, hands });
   if (strategies) { try { checkBlocking(hands, pairs); } catch (error) { throw coded('LAB_SPEC_INVALID', error.message); } }
@@ -165,7 +166,7 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
     const [hero] = asked;
     if (asked.length === 1 && players[hero] === 0) {
       const { storage, locks: lockBytes } = estimateKernelBytes(kernelSpot, { threads: 0, locks });
-      const { solver, ...solve } = bestResponseSolve({ tree, board, hands, hero, bytes: storage + lockBytes, maxBytes });
+      const { solver, ...solve } = bestResponseSolve({ tree, board, hands, hero, bytes: storage + lockBytes, maxBytes, makeSolver });
       return { tree, bytes, size, ...solve, solution: createSolution({ spec, tree, solver, hands, exact: hero, asked }), locked: lockedOf(tree, paths) };
     }
     held = { locks: { count: strategies.size, players }, locked: lockedOf(tree, paths) };

@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardInt } from '../shared/poker-eval.js';
 import { createSolver, pairMass } from '../training/solver/cfr.js';
+import { LOCK_LIMITS, checkBlocking } from '../training/solver/locks.js';
 import { prepareSpot } from '../training/solver/spot.js';
 import { mulberry32 } from './helpers/fixtures.js';
 import { CHIP, averageOf, enumerateValues, spec, utilityOfNode } from './helpers/solver-kernel-fixtures.mjs';
@@ -299,4 +300,7 @@ test('locks are refused where the ranges block each other almost everywhere, and
   const faint = { ...game, hands: game.hands.map((side) => ({ ...side, weight: side.weight.map((w) => w * 1e-6) })) };
   assert.ok(pairMass(faint.hands) < 1e-9);
   assert.equal(codeOf(() => solverOf(faint, lockOf(game, [[game.ipChecked, () => 0]]))), 'SOLVER_SPEC_INVALID');
+  // That floor itself is taken (two weights whose product is a tenth of it block each other little).
+  const thin = [{ weight: [1e-5] }, { weight: [1e-5] }];
+  assert.equal(codeOf(() => checkBlocking(thin, LOCK_LIMITS.pairs)), null);
 });

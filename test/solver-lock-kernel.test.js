@@ -329,6 +329,8 @@ test('locks that are not of the spot, or are no strategy, start nothing', async 
   // Laid again on one tree, the locks of the last solve are the only ones there.
   layLocks(kernelSpot, elsewhere, packed);
   assert.equal(elsewhere.filter((node) => node.lock).length, strategies.size);
+  // Each a view of the shared cells, not a copy: what was counted once is all there is.
+  assert.ok(elsewhere.every((node, k) => !node.lock || (node.lock.buffer === packed.cells.buffer && node.lock.byteOffset === 8 * packed.index[k])));
   layLocks(kernelSpot, elsewhere, packLocks(elsewhere, new Map([[elsewhere[first], strategies.get(first)]])));
   assert.deepEqual(elsewhere.flatMap((node, k) => (node.lock ? [k] : [])), [first]);
   assert.ok(same(elsewhere[first].lock, strategies.get(first)));
