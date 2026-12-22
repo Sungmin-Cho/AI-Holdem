@@ -310,3 +310,16 @@ test('a flop solve starts on the workers it was admitted with, or not at all; a 
   const tight = fakeWorkers({ tamper: ({ worker, message }) => (worker.index === 1 && message.type === 'ready' ? { ...message, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'injected' } : message) });
   assert.equal((await start({ workers: 2, maxBytes: flopBytes(kernelSpot, 2) }, { fakes: tight })).code, 'SOLVER_INTERNAL');
 });
+
+test('a flop start with locks is refused before a worker is made, and the next start is taken: locks are a turn or river solve\'s', async () => {
+  const fakes = fakeWorkers();
+  const lab = drive({ fakes });
+  const body = { spec: SPEC, target: 1, goal: 0, deadlineMs: 1e9, workers: 1, active: 1 };
+  const refused = await lab.ask('start', { ...body, locks: [{ path: [], strategy: [[1], [0]] }] });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, 'LAB_SPEC_INVALID');
+  assert.equal(fakes.created.length, 0, 'no worker was made');
+  const ended = lab.ends();
+  assert.equal((await lab.ask('start', body)).ok, true, 'the next start is taken');
+  assert.equal((await ended).event, 'done');
+});
