@@ -27,10 +27,12 @@ import { readList } from './input.js';
 import { createRngFromWords } from './prng.js';
 
 export class FgsError extends Error {
-  constructor(code, message) {
+  /** `counts` (only an unreached history has them): `{ accepted, attempts }`, how many deals matched out of how many were tried. */
+  constructor(code, message, counts = undefined) {
     super(`${code}: ${message}`);
     this.name = 'FgsError';
     this.code = code;
+    if (counts !== undefined) { this.accepted = counts.accepted; this.attempts = counts.attempts; }
   }
 }
 
@@ -60,7 +62,7 @@ export const FGS_ASSUMPTIONS = Object.freeze([
   'Every seat plays the push/fold equilibrium of its state (fold or all in; independent seats for three or more players, a pot of at most two seats), whatever the real opponents do.',
   'Odd chips go to the seats with the largest fractional share (whole chips), not clockwise as the engine does.',
   'The value is the FGS restricted to the policy set solved by the pilot; a rollout that leaves it ends there with the table ICM.',
-  'A decision a pot cap removed is a fold. Blinds and antes follow the levels given, one per hand.',
+  'A decision a pot cap removed is a fold, except the hero\'s first choice in a decision, which is played as asked and settled in the pot (several seats included). Blinds and antes follow the levels given, one per hand.',
   'A value is an estimate from stacks, blinds and the payout list, not a proof of skill or profit.',
 ]);
 
@@ -438,7 +440,7 @@ function createEngine(request, counters) {
         if (row !== undefined) bit = draw < row[CLASS_OF[cards[2 * seat] * 52 + cards[2 * seat + 1]]] ? 1 : 0;
         if (watch !== undefined && watch.seat === seat) {
           bit = watch.bit;
-          if (row === undefined) counters.outside += 1; // the cap removed the hero's own decision: still the hero's choice
+          if (row === undefined) { counters.outside += 1; counters.heroOutside = true; } // the cap removed the hero's own decision: still the hero's choice
         } else if (row === undefined) {
           counters.outside += 1; // the pot cap removed this decision: a fold
         }
@@ -499,7 +501,7 @@ function createEngine(request, counters) {
 }
 
 const newCounters = (depth) => ({
-  solves: 0, unconverged: 0, decisions: 0, outside: 0, range: new Array(depth).fill(0), policySet: new Array(depth).fill(0),
+  solves: 0, unconverged: 0, decisions: 0, outside: 0, heroOutside: false, range: new Array(depth).fill(0), policySet: new Array(depth).fill(0),
 });
 
 /** Plays hands `from`..`depth - 1` of one rollout from `state`; counts what stopped it; returns the state it ended in. */
@@ -532,7 +534,7 @@ const rootOf = (request) => ({
 /**
  * The FGS of every seat: `{ stacks, button, blinds, prizes, depth, samples?, seed?, maxSolves?, pairTable }`.
  * Returns `{ depth, samples, seed, values: [{ seat, value, se }], solves, unconverged, truncated: { range, policySet },
- * lowCoverage, outsideModel, assumptions }`. Depth 0 is `icmEquities` itself, defined on every input.
+ * lowCoverage, outsideModel, decisionVisits, assumptions }` (`decisionVisits`: the decisions the rollouts passed, what `outsideModel` is a share of; a decision also says `heroOutside`). Depth 0 is `icmEquities` itself, defined on every input.
  */
 export function fgs(raw) {
   const request = readRequest(raw, false);
@@ -553,6 +555,7 @@ export function fgs(raw) {
       truncated: { range: [], policySet: [] },
       lowCoverage: false,
       outsideModel: 0,
+      decisionVisits: 0,
       assumptions: [...FGS_ASSUMPTIONS],
     };
   }
@@ -606,6 +609,7 @@ export function fgs(raw) {
     truncated: { range: scoring.range, policySet: scoring.policySet },
     lowCoverage: cut > FGS_LIMITS.lowCoverage * request.samples,
     outsideModel: counters.decisions === 0 ? 0 : counters.outside / counters.decisions,
+    decisionVisits: counters.decisions,
     assumptions: [...FGS_ASSUMPTIONS],
   };
 }
@@ -691,6 +695,7 @@ export function fgsDecision(raw) {
   counters.solves = request.maxSolves;
   counters.decisions = 0;
   counters.outside = 0;
+  counters.heroOutside = false;
   const scoring = newCounters(request.depth);
   const one = { fold: moments(), shove: moments(), gain: moments() };
   const deep = { fold: moments(), shove: moments(), gain: moments() };
@@ -703,7 +708,7 @@ export function fgsDecision(raw) {
     const bN = continueRollout(engine, request, shove, 1, ctx, false, scoring)[request.hero];
     push(deep.fold, aN); push(deep.shove, bN); push(deep.gain, bN - aN);
   });
-  if (scored.count < FGS_LIMITS.minAccepted) throw new FgsError('FGS_HISTORY_UNREACHED', `only ${scored.count} of ${scored.attempts} deals matched the history`);
+  if (scored.count < FGS_LIMITS.minAccepted) throw new FgsError('FGS_HISTORY_UNREACHED', `only ${scored.count} of ${scored.attempts} deals matched the history`, { accepted: scored.count, attempts: scored.attempts });
   const cut = scoring.policySet.reduce((a, b) => a + b, 0);
   const offsetOfHero = request.offset[request.hero];
   const signOfHero = request.sign[request.hero];
@@ -733,6 +738,8 @@ export function fgsDecision(raw) {
     truncated: { range: scoring.range, policySet: scoring.policySet },
     lowCoverage: cut > FGS_LIMITS.lowCoverage * 2 * scored.count,
     outsideModel: counters.decisions === 0 ? 0 : counters.outside / counters.decisions,
+    decisionVisits: counters.decisions,
+    heroOutside: counters.heroOutside,
     assumptions: [...FGS_ASSUMPTIONS],
   };
 }

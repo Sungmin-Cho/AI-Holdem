@@ -73,6 +73,7 @@ const CLIENT_ERRORS = new Map([
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
+  ['LAB_TIMEOUT', 504], ['LAB_ICM_INVALID', 400], ['LAB_ICM_LIMIT', 413], ['LAB_FGS_OUT_OF_RANGE', 422], ['LAB_FGS_UNREACHED', 422],
   ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
@@ -163,10 +164,20 @@ const finiteNumber = (value) => typeof value === 'number' && Number.isFinite(val
 const labStacks = (value) => Array.isArray(value) && value.length >= 2 && value.length <= 9 && value.every(finiteNumber);
 const labPayouts = (value) => value === null || (typeof value === 'string' && /^[a-z0-9-]{1,32}$/.test(value))
   || (Array.isArray(value) && value.length >= 1 && value.length <= 9 && value.every((share) => Number.isInteger(share) && share >= 1 && share <= 10000));
+const wholeNumber = (value) => Number.isSafeInteger(value);
+// (No ceiling: a large guaranteed prize is a valid request; what the numbers may be is the estimators' to say.)
+const plainNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const labObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const LAB_FIELDS = {
   icm: [{ stacks: labStacks, payouts: labPayouts }, ['stacks', 'payouts']],
   'pushfold-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, ante: (value) => typeof value === 'boolean',
     payouts: labPayouts, replace: labToken }, ['seats', 'stacksBb', 'ante', 'payouts']],
+  // Large-field ICM and the game simulation (#472): shapes and sizes only; what the numbers mean is the modules' to say.
+  'field-icm': [{ players: wholeNumber, totalChips: plainNumber, table: labObject, prizes: (value) => Array.isArray(value) && value.length <= 10000 && value.every(plainNumber),
+    samples: wholeNumber, seed: wholeNumber, models: (value) => value === 'range' || value === 'one', field: labObject }, ['players', 'totalChips', 'table', 'prizes']],
+  fgs: [{ stacks: (value) => Array.isArray(value) && value.length >= 1 && value.length <= 9 && value.every(plainNumber), prizes: (value) => Array.isArray(value) && value.length >= 1 && value.length <= 9 && value.every(plainNumber),
+    blinds: (value) => Array.isArray(value) && value.length >= 1 && value.length <= 64 && value.every((level) => level !== null && typeof level === 'object' && !Array.isArray(level)),
+    button: wholeNumber, depth: wholeNumber, samples: wholeNumber, maxSolves: wholeNumber, seed: wholeNumber, decision: labObject }, ['stacks', 'prizes', 'blinds', 'button', 'depth']],
   'pushfold-node': [{ id: labToken, key: string(32) }, ['id', 'key']],
   'pushfold-stop': [{ id: labToken }, ['id']],
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
@@ -290,7 +301,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
         // A client that hung up gets nothing, so nothing is recorded as shown to it.
         send.gone = () => res.destroyed || res.writableEnded;
-        if (route === 'solve') send({ solve: await service.solve(body) });
+        // A refusal that is derived from the request alone and still has to leave through the lab's gate.
+        send.refuse = (status, payload) => sendJson(res, status, { ok: false, ...payload });
+        if (route === 'field-icm') await service.fieldIcm(body, send);
+        else if (route === 'fgs') await service.fgs(body, send);
+        else if (route === 'solve') send({ solve: await service.solve(body) });
         else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
         else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
         else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
@@ -378,6 +393,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         ...(nextAvailableAt ? { nextAvailableAt } : {}),
         // Another tab's solve is open: say which, so the page can offer to take its place.
         ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
+        // What the module said of the input (a sentence of its own, printable text only). A history that was not reached leaves as a refusal of the service (send.refuse) with its counts.
+        ...((code === 'LAB_ICM_INVALID' || code === 'LAB_ICM_LIMIT') && typeof error.detail === 'string' && /^[\x20-\x7e]{1,200}$/.test(error.detail) ? { detail: error.detail } : {}),
         // Which all-in table a refusal is about (the page marks only that one).
         ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
     }
