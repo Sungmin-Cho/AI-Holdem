@@ -488,6 +488,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // The order in which flop solves were asked to go on and to stop: a request to go on that waited while a later one stopped
   // the solve does not set it going again.
   let turns = 0;
+  /** A request about a flop takes its place among those to go on and to stop as it is told apart, before anything waits (`enter`, `stop`). */
+  const arrive = (send) => { send.turn ??= (turns += 1); };
   // A running solve must keep reporting: one that goes quiet past its own deadline is stopped from here.
   function watch(entry) {
     clearTimeout(entry.watchdog);
@@ -610,6 +612,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const holder = live ? live.solveId : pushing ? pushing.id : null;
     if (holder === null || replace === holder) return null;
     return Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: live ? occupantOf(live) : { solveId: pushing.id } });
+  }
+  /**
+   * A start that names no flop is told of a live flop solve as it comes (LAB_OCCUPIED, of the flop only which it is): it takes
+   * no place in the queue, where it would wait behind what is asked of that flop, and hear how long that took. (Its turn
+   * looks again, as before: `clearPlace`.)
+   */
+  function flopInTheWay(replace) {
+    if (!alive()?.flop) return;
+    const held = occupied(replace);
+    if (held) throw held;
   }
   // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
   async function vacate() {
@@ -957,7 +969,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      * Asks the gate before anything is done for a request that names a flop. What keeps it out is said there (`send.refuse`),
      * and thrown. Its place among the requests to go on and to stop is where it came in (`send.turn`), however long it waits here.
      */
-    async enter(send) { open(); send.turn = (turns += 1); await passes(send, () => {}); },
+    async enter(send) { open(); arrive(send); await passes(send, () => {}); },
+    arrive,
 
     /**
      * What a solve of a spot takes with these settings, and whether it is one the machine may give (`fits`). Its numbers
@@ -1035,6 +1048,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       settingsOf(entry.spec.street, { threads: count, memoryShare });
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
       const forFlop = namesFlop(replace);
+      if (!forFlop) flopInTheWay(replace);
       const turn = () => turnOf(forFlop, send, async () => {
         open();
         const live = alive();
@@ -1088,7 +1102,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (namesFlop(solveId)) {
         try {
           const entry = liveSolve(solveId);
-          entry.stopTurn = (turns += 1);
+          entry.stopTurn = send?.turn ?? (turns += 1);
           if (entry.state === 'starting') { await entry.started; liveSolve(solveId); }
           await askToStop(entry);
         } catch (error) { return refuse(send, error, () => { standing(solveId); }); }
@@ -1230,6 +1244,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     async pushfoldSolve({ replace = null, ...request }, send) {
       open();
       const forFlop = namesFlop(replace);
+      // (Before its tables are read.)
+      if (!forFlop) flopInTheWay(replace);
       const turn = () => turnOf(forFlop, send, async () => {
         open();
         const prepared = pf.check(request);

@@ -270,7 +270,13 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   function more({ target, deadlineMs }) {
     need();
     if (job.failed) throw coded('LAB_FAILED', 'the solve failed');
-    if (job.running) { job.target = Math.max(job.target, target); return { status: snapshot() }; }
+    if (job.running) {
+      job.target = Math.max(job.target, target);
+      // A flop solve's request to go on that came after a stop takes its place: the service sends one only once it was asked
+      // to go on later than to stop. (A turn's or river's stops, as in main.)
+      if (job.live) job.halt = false;
+      return { status: snapshot() };
+    }
     if (target > job.kernel.iteration) {
       job.target = target;
       job.deadlineMs = job.elapsed + deadlineMs;

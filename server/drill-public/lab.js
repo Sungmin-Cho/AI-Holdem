@@ -300,8 +300,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
     if (code === 'LAB_NOT_FOUND' || code === 'FLOP_GONE') {
       unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error';
-      // (What solving a flop spot again takes is asked for, if that is not known any more.)
-      if (isFlop()) void enqueue(show);
+      // (What solving a flop spot again takes is asked for anew: whether the spot is still there is known only from that.)
+      if (isFlop()) { clearEstimate(); void enqueue(show); }
     }
     state[slot] = code;
     if (serviceLost(code)) lose(code);
@@ -426,6 +426,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!isFlop() || state.spot.spotId !== spotId) return;
     if (state.solve) failure('LAB_NOT_FOUND');
     for (const slot of ['error', 'readError']) if (state[slot] === 'FLOP_GONE') state[slot] = 'LAB_NOT_FOUND';
+    // Nothing of it can be solved: what it took goes, and why is said in its place.
+    clearEstimate();
+    state.flop.error = { ok: false, code: 'LAB_NOT_FOUND' };
   }
   /** What a solve of the flop spot takes with the settings as they are: asked for whenever it is not known. */
   async function estimateNow() {
@@ -1288,9 +1291,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!open || period !== gatePeriod || away) return;
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).
+      const wasLocked = state.locked;
       unlock();
-      // (What the tab shows is read behind whatever is waiting, another gate check included.)
-      if (state.veiled || (isFlop() && isUnseen() && state.mode === 'spot')) { state.veiled = false; void enqueue(show); }
+      // (What the tab shows is read behind whatever is waiting, another gate check included. A flop's spot whose solve went
+      // while the page was locked has had nothing asked of it since: what solving it takes is.)
+      if (state.veiled || (isFlop() && state.mode === 'spot' && (isUnseen() || (wasLocked && !state.flop.estimate)))) { state.veiled = false; void enqueue(show); }
     });
     gateWaiting = run;
     return run;
@@ -2601,7 +2606,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const start = $('flop-solve');
     start.textContent = there ? '바꾼 설정으로 새로 풀기' : '풀기';
     start.hidden = there && (solve.state === 'unseen' || controller.flopAsStarted());
-    start.disabled = !asking || state.busy || (estimate ? !estimate.fits : !error);
+    start.disabled = !asking || state.busy || (estimate ? !estimate.fits : !error || error.code === 'LAB_NOT_FOUND');
   }
 
   function paint(lab, status) {
@@ -2617,7 +2622,9 @@ export function mountLab({ doc = document, location = window.location, history =
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
     syncSubmit();
-    const said = [controller.refusal(), state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code, state.refused));
+    // (That a flop's spot is still there, and can be solved again, is said once what solving it takes is known.)
+    const sure = (code) => (code === 'FLOP_GONE' && !state.flop.estimate ? 'FLOP_SOLVE_GONE' : code);
+    const said = [controller.refusal(), state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(sure(code), state.refused));
     status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
     $('lab-retry-change').hidden = !state.retry || state.busy;

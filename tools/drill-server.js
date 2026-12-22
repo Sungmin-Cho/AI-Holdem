@@ -330,7 +330,13 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // Before anything is done for it, a form refused included, a request that names a flop passes the gate, whatever its
         // route: while a measurement run is open it is told so and does nothing. A stop alone is done all the same (what it is
         // told passes the gate like the rest).
-        const enter = async () => { if (send.flop && route !== 'stop') await labOf().enter(send); };
+        // (Its place among the requests to go on and to stop is taken as it is told apart, a stop's too, before anything waits.)
+        const enter = async () => {
+          if (!send.flop) return;
+          const service = labOf();
+          service.arrive(send);
+          if (route !== 'stop') await service.enter(send);
+        };
         try {
           if (req.method === 'GET') {
             await enter();

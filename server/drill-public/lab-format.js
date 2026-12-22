@@ -46,6 +46,8 @@ const ERRORS = {
   LAB_NOT_FOUND: '풀이가 만료되었습니다. 스팟을 다시 만들어 주세요.',
   // (The page's own: of a flop, whose spot outlives its solve.)
   FLOP_GONE: '이 플랍 풀이는 내려갔습니다(15분 동안 보지 않았거나 다른 창에서 다른 풀이를 시작했습니다). 스팟은 그대로이니 "풀기"를 눌러 다시 풀어 주세요.',
+  // (The same, while it is not known yet whether the spot is still there.)
+  FLOP_SOLVE_GONE: '이 플랍 풀이는 내려갔습니다(15분 동안 보지 않았거나 다른 창에서 다른 풀이를 시작했습니다).',
   LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
   LAB_STALE: '풀이가 더 진행되어 이전 내용과 맞지 않습니다. 다시 불러옵니다.',
   LAB_NO_QUESTION: '이번에는 그 자리의 결정이 뽑히지 않았습니다. 다시 시도해 주세요.',
