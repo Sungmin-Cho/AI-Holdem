@@ -158,7 +158,13 @@ const COMING_UP = {
     return null;
   },
 };
-for (const [what, show] of Object.entries(COMING_UP)) {
+// With `transientCheck`, the fresh path check of the verdict fails once the way a Windows lookup does for a moment (a
+// pending-read failure): it is asked again, and the open still attaches to the other client's service.
+const comingUpCases = [
+  ...Object.entries(COMING_UP).map(([what, show]) => ({ what, show, transientCheck: false })),
+  { what: 'a read that answers no lock while the other client\'s lock is there, and a path check that fails once for a moment', show: COMING_UP['a read that answers no lock while the other client\'s lock is there'], transientCheck: true },
+];
+for (const { what, show, transientCheck } of comingUpCases) {
   test(`#418: after the child's refusal, ${what} is another client's service coming up: the open reads again and attaches to it`,
     { timeout: 3 * BUDGET }, async (t) => {
       const api = await service();
@@ -167,6 +173,7 @@ for (const [what, show] of Object.entries(COMING_UP)) {
       let other = null;
       let calls = 0;
       let shown = 0;
+      let checks = 0;
       const restore = api.injectSpawnedLockReader((ctx, read) => {
         if (exits[0]?.exitedAt == null) return read(ctx);
         if (other === null) { other = otherClient(storeDir); other.catch(() => {}); }
@@ -176,6 +183,10 @@ for (const [what, show] of Object.entries(COMING_UP)) {
         const answer = show(calls, real, lockPath(storeDir));
         if (answer !== real) shown += 1;
         return answer;
+      }, (ctx, real) => {
+        checks += 1;
+        if (transientCheck && checks === 1) throw Object.assign(new Error('STUDY_DESCRIPTOR_CORRUPT read'), { code: 'STUDY_DESCRIPTOR_CORRUPT', reclaimPending: true });
+        return real(ctx);
       });
       t.after(restore);
       const opened = await api.ensureStudyService(storeDir, { onChild, testOptions: { lockDirectoryError: 'EACCES' } }).then((handle) => ({ handle }), (error) => error);
@@ -185,6 +196,7 @@ for (const [what, show] of Object.entries(COMING_UP)) {
       assert.equal(exits[0].status, 73, 'the first child ended with the refusal status');
       assert.ok(!(opened instanceof Error), `the open ended with ${opened?.code}: ${opened?.message}`);
       assert.ok(shown > 0, 'the reads after the refusal showed the coming-up lock');
+      if (transientCheck) assert.ok(checks >= 2, 'the path check failed once and was asked again');
       assert.equal(opened.handle.instanceId, second.instanceId, 'the open attached to the other client\'s service');
     });
 }

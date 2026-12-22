@@ -704,12 +704,18 @@ const readLockInWait = (ctx) => (waitLockReader ? waitLockReader(ctx, readLock) 
 // #418 test seam: the lock reads of `ensureOwned`'s loop (the ensure that started a child) go through `read(ctx, readLock)`, so a
 // test can make the read after a child's refusal return a lock that is not yet proven or was replaced. Production never sets it.
 let spawnedLockReader = null;
-export function injectSpawnedLockReader(read) {
+// `absent(ctx, lockPathAbsent)` does the same for the fresh path check that the refusal verdict makes.
+let spawnedLockAbsent = null;
+export function injectSpawnedLockReader(read, absent = null) {
   const previous = spawnedLockReader;
+  const previousAbsent = spawnedLockAbsent;
   spawnedLockReader = read;
-  return () => { spawnedLockReader = previous; };
+  spawnedLockAbsent = absent;
+  return () => { spawnedLockReader = previous; spawnedLockAbsent = previousAbsent; };
 }
 const readLockInSpawned = (ctx) => (spawnedLockReader ? spawnedLockReader(ctx, readLock) : readLock(ctx));
+const lockPathAbsent = (ctx) => statOrNull(path.join(ctx.training, LOCK)) === null;
+const lockAbsentInSpawned = (ctx) => (spawnedLockAbsent ? spawnedLockAbsent(ctx, lockPathAbsent) : lockPathAbsent(ctx));
 // #437: the lock `owner` was proved alive on, read again whose start time cannot be looked up just now
 // (`unknown`, which Windows gives for a moment): the same lock, the same pid and the same recorded start time,
 // only the status unproven. That is a read to make again, never a verdict: nothing is adopted, signalled,
@@ -1025,8 +1031,9 @@ async function ensureOwned(ctx, options, deadline, coldDeadline) {
     // made after it ended found no lock at all: nothing will start, whatever the descriptor says. Said with its own code, at
     // once. A lock that is replaced, not yet proven or alive is another client's service coming up: read again as before.
     // `readLock` also answers `null` for a lock that vanished while it was read, which can be the lock another client's
-    // service has just installed in its place (`vanishedPath`): the verdict asks the path itself once more.
-    if (refusedBefore && plainRead && owner === null && statOrNull(path.join(ctx.training, LOCK)) === null) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
+    // service has just installed in its place (`vanishedPath`): the verdict asks the path itself once more, and that
+    // question settles like every other read (a failure that is only transient on Windows is asked again, not a verdict).
+    if (refusedBefore && plainRead && owner === null && await readSettled(() => lockAbsentInSpawned(ctx), deadline)) fail('STUDY_LOCK_PERMISSION_DENIED', 'the training directory refuses a new subdirectory (permission denied); give the permission back and open again — the recovery tool does not help');
     await sleep(Math.max(1, Math.min(50, deadline - platformNow())));
   }
   fail();
