@@ -174,13 +174,14 @@ test('B11: with workers the workers decompose consecutive owner ranges that cove
   await exact.close();
 });
 
-test('B11: factors from one worker that are not its range break the start: NaN, other owners, short, missing, another rank, a plain array, a worker error', async () => {
+test('B11: factors from one worker that are not its range break the start: NaN, other owners, short, long, missing, another rank, a plain array, a worker error', async () => {
   const { spec, tables } = six;
   const cases = [
     ['NaN', (m) => { m.factors.U[m.factors.U.length - 1] = Number.NaN; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['infinite', (m) => { m.factors.sig[0] = Infinity; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['other owners', (m) => { m.factors.owners = [m.factors.owners[0], m.factors.owners[1] + 1]; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['short', (m) => { m.factors.lam = m.factors.lam.slice(1); return m; }, 'PREFLOP_WORKER_FAILED'],
+    ['long', (m) => { m.factors.lam = Float64Array.from([...m.factors.lam, 0]); return m; }, 'PREFLOP_WORKER_FAILED'],
     ['missing', (m) => { m.factors.P = null; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['another rank', (m) => { m.factors.r += 1; return m; }, 'PREFLOP_WORKER_FAILED'],
     ['a plain array', (m) => { m.factors.Qr = Array.from(m.factors.Qr); return m; }, 'PREFLOP_WORKER_FAILED'],
