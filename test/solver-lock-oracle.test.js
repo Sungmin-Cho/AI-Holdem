@@ -105,6 +105,10 @@ test('a lock is given back bit for bit, its storage is never written, and it doe
   const solver = solverOf(game, locks);
   for (let it = 0; it < 200; it += 1) solver.iterate();
   assert.deepEqual([...solver.averageStrategy(game.ipChecked)], before);
+  // What is given back is a copy: writing into it changes neither the lock nor what the solver plays there.
+  solver.averageStrategy(game.ipChecked).fill(0);
+  assert.deepEqual([...locks.get(game.ipChecked)], before);
+  assert.deepEqual([...solver.averageStrategy(game.ipChecked)], before);
   assert.ok(game.ipChecked.regret.every((x) => Object.is(x, 0)) && game.ipChecked.sum.every((x) => Object.is(x, 0)));
   assert.ok(game.oopFacing.sum.some((x) => x > 0), 'the rest of the game was solved');
   // A new solve on the same tree, without locks, is the solve of a fresh tree.
@@ -273,6 +277,18 @@ test('locks are refused where the ranges block each other almost everywhere, and
     const value = solverOf(game, locks).bestResponse(hero);
     const slow = enumerated(game, locks).best[hero];
     assert.ok(Math.abs(value - slow) < 5e-11 * (2000 / 2 + 2000), `${value}, not ${slow}`);
+  }
+  // At the limit itself, which is taken: the quotient is 100 to the last bit, though 100 times the pair mass is one unit
+  // short of the product.
+  const edge = prepareSpot(spec({ street: 'river', board: ['As', 'Ah', 'Ad', '2c', '3d'], pot: 2000, stack: 2000,
+    ranges: [{ AKs: 0.99 }, { AKo: 0.5586, KK: 0.0057 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
+  const [first, second] = edge.hands.map(({ weight }) => weight.reduce((sum, w) => sum + w, 0));
+  assert.ok(first * second / pairMass(edge.hands) === 100 && first * second > 100 * pairMass(edge.hands), 'the premise');
+  for (const hero of [0, 1]) {
+    const locks = locksOf(edge, hero);
+    const value = solverOf(edge, locks).bestResponse(hero);
+    const slow = enumerated(edge, locks).best[hero];
+    assert.ok(Math.abs(value - slow) < 5e-11 * (2000 / 2 + 2000), `at the limit: ${value}, not ${slow}`);
   }
   // Two aces and two kings are left for ranges that hold little else.
   const crowded = prepareSpot(spec({ street: 'river', board: ['As', 'Ah', 'Ad', 'Ks', 'Kh'], pot: 5.5, stack: 97.5,

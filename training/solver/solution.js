@@ -347,6 +347,7 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     const at = locate(path);
     if (at.node.type !== 'decision' || at.node.player !== side) throw coded('SOLVER_PATH_INVALID', 'not a decision of that side');
     if (!Number.isInteger(action) || action < 0 || action >= at.node.actions.length) throw coded('SOLVER_PATH_INVALID', 'action index');
+    if (at.node.lock) throw coded('SOLVER_PATH_INVALID', 'a locked decision is not graded');
     const numbers = decisionNumbers(at);
     const view = nodeView(at, { side, hand });
     const row = view.hand;

@@ -294,14 +294,15 @@ export function layStorage(given, nodes, pages) {
 
 /**
  * Puts the locks of a kernel solve (locks.js packLocks) under the decisions of a JS tree, `nodes` as for layStorage: each
- * locked decision gets its strategy as its `lock`, a view of the shared memory, and cfr.js's query methods read it there.
+ * locked decision gets its strategy as its `lock`, a view of the shared memory, and cfr.js's query methods read it there;
+ * every other decision has none (as cfr.js createSolver does, a lock an earlier solve of the tree laid goes).
  */
 export function layLocks(given, nodes, locks) {
   const spot = ownSpot(given);
   const { index, cells } = checkLocks(spot, locks);
   const lengths = decisionCells(spot);
   if (nodes.length !== lengths.length) throw coded('SOLVER_INTERNAL', 'the locks are not those of the tree');
-  nodes.forEach((node, k) => { if (index[k] >= 0) node.lock = cells.subarray(index[k], index[k] + lengths[k]); });
+  nodes.forEach((node, k) => { node.lock = index[k] >= 0 ? cells.subarray(index[k], index[k] + lengths[k]) : null; });
 }
 
 /**

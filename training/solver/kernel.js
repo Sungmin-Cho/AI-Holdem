@@ -84,11 +84,12 @@ export function checkLocks(spot, locks) {
   const whole = (array, Type) => array instanceof Type && array.buffer instanceof SharedArrayBuffer && array.byteLength === array.buffer.byteLength;
   const { index, cells } = isObject(locks) ? locks : {};
   if (!whole(index, Int32Array) || !whole(cells, Float64Array) || index.length !== spot.layout.decisionInstances) throw bad();
-  const shapes = new Array(index.length);
-  eachDecision(spot, (k, actions, player) => { shapes[k] = { actions, n: spot.layout.counts[player] }; });
+  // Read as the decisions are walked, which is in the order of their ordinals (a block's decisions before the blocks
+  // below it, kernel-spot.js), and with no table of them: a worker holds nothing per decision instance but the index.
   let at = 0;
-  shapes.forEach(({ actions, n }, k) => {
+  eachDecision(spot, (k, actions, player) => {
     if (index[k] === -1) return;
+    const n = spot.layout.counts[player];
     if (index[k] !== at) throw bad();
     checkStrategy(cells.subarray(at, at + actions * n), actions, n);
     at += actions * n;

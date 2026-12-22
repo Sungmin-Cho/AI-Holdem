@@ -4,6 +4,7 @@
 // other bytes. Also here: what the locks add to the memory estimate, the queries of a stopped solve, and the worker's
 // protocol version.
 import { afterEach, test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import assert from 'node:assert/strict';
 import { createSolver } from '../training/solver/cfr.js';
 import { LANES } from '../training/solver/kernel.js';
@@ -325,6 +326,12 @@ test('locks that are not of the spot, or are no strategy, start nothing', async 
   assert.throws(() => packLocks(nodes, new Map([[nodes[first], strategies.get(first)], [elsewhere[first], strategies.get(first)]])), { code: 'SOLVER_SPEC_INVALID' });
   assert.throws(() => layLocks(kernelSpot, elsewhere.slice(1), packed), { code: 'SOLVER_INTERNAL' });
   assert.ok(elsewhere.every((node) => !('lock' in node)), 'nothing was laid');
+  // Laid again on one tree, the locks of the last solve are the only ones there.
+  layLocks(kernelSpot, elsewhere, packed);
+  assert.equal(elsewhere.filter((node) => node.lock).length, strategies.size);
+  layLocks(kernelSpot, elsewhere, packLocks(elsewhere, new Map([[elsewhere[first], strategies.get(first)]])));
+  assert.deepEqual(elsewhere.flatMap((node, k) => (node.lock ? [k] : [])), [first]);
+  assert.ok(same(elsewhere[first].lock, strategies.get(first)));
   // Ranges that block each other almost everywhere (locks.js LOCK_LIMITS): refused with locks, solved without them.
   const crowded = spec({ street: 'river', board: ['As', 'Ah', 'Ad', 'Ks', 'Kh'], pot: 5.5, stack: 97.5,
     ranges: [{ AKs: 1, AQs: 0.0001 }, { AKs: 1, AJs: 1, KK: 0.0001 }], tree: { bet: [0.33, 0.75], raise: [0.6], maxRaises: 2 } });
@@ -351,4 +358,33 @@ test('a worker of the version before locks is told nothing it would leave out', 
     assert.equal(say({ locks: { ...packed, index: packed.index.subarray(1) } }).code, 'SOLVER_SPEC_INVALID', 'a worker checks what it is given');
   }
   assert.equal(PROTOCOL, 2);
+});
+
+test('the check of the locks holds nothing per decision: a worker of a small heap checks a spot of millions', async () => {
+  // 3,216,680 decision instances, the root locked. A table of them (an object each) would take some 80 MB; the check
+  // reads them as it walks, in a heap of 32 MB.
+  const url = (path) => new URL(path, import.meta.url).href;
+  const code = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    (async () => {
+      const { prepareKernelSpot } = await import(workerData.tree);
+      const { checkLocks } = await import(workerData.kernel);
+      const { spec } = await import(workerData.fixtures);
+      const spot = prepareKernelSpot(spec({ street: 'flop', board: ['As', 'Kh', 'Qd'], pot: 10, stack: 60, ranges: [{ AKs: 1 }, { QJs: 1 }],
+        tree: { bet: [0.25, 0.5, 1], raise: [0.5], maxRaises: 2 } }), { maxBytes: Infinity });
+      const index = new Int32Array(new SharedArrayBuffer(4 * spot.layout.decisionInstances)).fill(-1);
+      index[0] = 0;
+      const cells = new Float64Array(new SharedArrayBuffer(8 * 4 * spot.layout.counts[0])).fill(0.25);
+      checkLocks(spot, { index, cells });
+      parentPort.postMessage({ instances: spot.layout.decisionInstances });
+    })().catch((error) => parentPort.postMessage({ error: String(error) }));`;
+  const worker = new Worker(code, { eval: true, resourceLimits: { maxOldGenerationSizeMb: 32 },
+    workerData: { tree: url('../training/solver/kernel-tree.js'), kernel: url('../training/solver/kernel.js'), fixtures: url('./helpers/solver-kernel-fixtures.mjs') } });
+  const ended = await new Promise((resolve) => {
+    const said = [];
+    worker.on('message', (message) => said.push(message));
+    worker.on('error', (error) => said.push({ error: error.code ?? String(error) }));
+    worker.on('exit', (exitCode) => resolve({ said, exitCode }));
+  });
+  assert.deepEqual(ended, { said: [{ instances: 3_216_680 }], exitCode: 0 });
 });

@@ -256,6 +256,8 @@ test('locks that say anything else than one strategy per decision are refused, a
     'no path': altered((l) => { l.path = null; }),
     'a row that sums to less': altered((l) => { l.strategy[0][0] -= 1e-9; }),
     'a row that sums to more': altered((l) => { l.strategy[0][0] += 1e-9; }),
+    'a row short by more than a rounding': altered((l) => { l.strategy[0][0] -= 5e-11; }),
+    'a number above 1 in a row the rounding of a sum lets through': altered((l) => { l.strategy[0][0] = 1 + 5e-13; l.strategy[1][0] = 0; }),
     'a negative number': altered((l) => { l.strategy[0][0] = -0.5; l.strategy[1][0] = 1.5; }),
     'a number that is none': altered((l) => { l.strategy[0][0] = NaN; }),
     'a missing number': altered((l) => { l.strategy[0][0] = null; }),
@@ -319,6 +321,22 @@ test('no more locks than a message may carry', async () => {
   assert.equal((await start(wide, many)).code, 'LAB_SPEC_INVALID', 'too many numbers');
   assert.equal((await start(TURN, all.slice(0, LOCK_LIMITS.nodes))).ok, true, 'as many as there may be');
   await lab.settled();
+  // The limits are the design's, not only whatever the module says.
+  assert.deepEqual({ ...LOCK_LIMITS }, { nodes: 64, cells: 65_536, blocking: 100, pairs: 1e-9, rowSum: 1e-12 });
+  // Exactly as many numbers as there may be: 29 decisions of the light turn, of 2, 3 and 4 actions, add up to them.
+  const light = normalizeSpec(presetSpec('turn', 'light'));
+  const prepared = prepareSpot(light);
+  const wanted = new Map([[1216, 1], [1824, 1], [2168, 12], [2432, 15]]);
+  const edge = [];
+  for (const path of paths(light)) {
+    const { actions, player } = nodeOf(prepared, path);
+    const size = actions.length * prepared.hands[player].c1.length;
+    if (wanted.get(size) > 0) { wanted.set(size, wanted.get(size) - 1); edge.push(even(light, path)); }
+  }
+  assert.equal(edge.reduce((sum, { strategy }) => sum + strategy.length * strategy[0].length, 0), LOCK_LIMITS.cells);
+  const other = drive();
+  assert.equal((await other.ask('start', { ...START, spec: light, target: 1, locks: edge })).ok, true, 'as many numbers as there may be');
+  await other.settled();
 });
 
 test('the memory the locks take is admitted to the byte, with a best response and without', async () => {
@@ -351,6 +369,26 @@ test('the memory the locks take is admitted to the byte, with a best response an
     assert.equal((await lab.ask('start', { ...START, spec: TURN, target: 1, locks: first, workers: 2, active: 2, maxBytes })).ok, true);
     await lab.settled();
     assert.equal(fakes.created.length, workers, `${maxBytes} bytes`);
+  }
+});
+
+test('the solution itself does not grade a locked decision, with a best response and without', async () => {
+  for (const locks of [bettor(BLUFF), [bettor(BLUFF)[0]]]) {
+    const { solution } = await make(POLARIZED, { locks });
+    assert.throws(() => solution.grade([0], { side: 1, hand: ['Qh', 'Qd'], action: 0 }), { code: 'SOLVER_PATH_INVALID' }, `${locks.length} locks`);
+  }
+});
+
+test('the value of a best response is exact to the accuracy the design states, in every content answer', async () => {
+  // b = 0.77 is no binary fraction, and the value -(1 - b) P / 2 = -1.15 is none either.
+  const bluff = 0.77;
+  const { lab } = await solved(POLARIZED, { locks: bettor(bluff) });
+  const wanted = -(1 - bluff) * POT / 2;
+  const replies = { node: await lab.ask('node', { path: [] }), grade: await lab.ask('grade', { path: [0, 1], side: 0, hand: ['Kh', 'Kd'], action: 0 }),
+    deal: await lab.ask('deal', { seed: 5 }) };
+  for (const [type, { ok, code, result }] of Object.entries(replies)) {
+    assert.equal(ok, true, `${type}: ${code}`);
+    assert.ok(Math.abs(result.exploit.value - wanted) <= 5e-11 * (POT / 2 + POT), `${type}: ${result.exploit.value}, not ${wanted}`);
   }
 });
 

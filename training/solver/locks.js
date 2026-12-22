@@ -29,7 +29,8 @@ function coded(code, message) {
 /** SOLVER_SPEC_INVALID for ranges that block each other too much (LOCK_LIMITS); `pairs` is their pair mass (cfr.js pairMass). */
 export function checkBlocking(hands, pairs) {
   const [first, second] = [0, 1].map((p) => hands[p].weight.reduce((sum, weight) => sum + weight, 0));
-  if (!(pairs >= LOCK_LIMITS.pairs) || !(first * second <= LOCK_LIMITS.blocking * pairs)) {
+  // The quotient itself: 100 times the pair mass can round below a product whose quotient is the limit.
+  if (!(pairs >= LOCK_LIMITS.pairs) || !((first * second) / pairs <= LOCK_LIMITS.blocking)) {
     throw coded('SOLVER_SPEC_INVALID', 'the ranges block each other too much for a locked strategy');
   }
 }
