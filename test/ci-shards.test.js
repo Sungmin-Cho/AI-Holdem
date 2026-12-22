@@ -96,7 +96,7 @@ test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js']);
   assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js']);
   assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js',
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'study-lock-permission.test.js',
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
     'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
     'preflop-solver-split.test.js', 'preflop-solver-tree.test.js']);

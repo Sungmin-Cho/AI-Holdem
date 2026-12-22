@@ -61,6 +61,9 @@ export const NAMED = {
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
     'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js',
+    // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+    // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). Pinned in the shard with the lowest Windows max.
+    'study-lock-permission.test.js',
     // the deep preflop solver (#498): real worker threads and whole solves, kept off the shards near 35 minutes on
     // Windows (study-c had the lowest Windows maximum when they were added)
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
