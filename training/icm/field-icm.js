@@ -215,14 +215,14 @@ function estimateChecked(request, estimate) {
       const value = first * stack / request.totalChips;
       return { seat, stack, equity: { value, se: 0, excess: value }, share: stack / request.totalChips };
     });
-    fieldEquity = { value: first * request.fieldChips / request.totalChips, se: 0 };
+    { const value = first * request.fieldChips / request.totalChips; fieldEquity = { value, se: 0, excess: value }; }
     bubble = villains.map((villain) => bubbleOf(villain, shifted, 0, 0, null, null));
   } else if (estimate.method === 'exact') {
     const { base, bubble: rows } = exactResult(request, villains, shifted);
     seats = stacks.map((stack, seat) => ({
       seat, stack, equity: { value: floor + base.equities[seat], se: 0, excess: base.equities[seat] }, share: (floor + base.equities[seat]) / request.pool,
     }));
-    fieldEquity = { value: request.fieldPlayers * floor + base.fieldEquity, se: 0 };
+    fieldEquity = { value: request.fieldPlayers * floor + base.fieldEquity, se: 0, excess: base.fieldEquity };
     const steps = Math.min(request.fieldPlayers, request.prizes.length - 1);
     const units = steps + stacks.length + 3 + (steps + 1) * 2 ** (stacks.length - 1);
     bubble = rows.map((row) => bubbleOf(row.villain, shifted, row.dLose, row.dWin, null, { units, pool: shiftedPool }));
@@ -236,7 +236,7 @@ function estimateChecked(request, estimate) {
       share: (floor + run.base[seat].mean) / request.pool,
     }));
     seats.forEach((seat, i) => { seat.thin = isThin(run.places[i], shifted, n, seat.equity.se); });
-    fieldEquity = { value: request.fieldPlayers * floor + run.fieldMean, se: null };
+    fieldEquity = { value: request.fieldPlayers * floor + run.fieldMean, se: null, excess: run.fieldMean };
     bubble = villains.map((villain, v) => {
       // decided on the pilot half, estimated on the other half: what is published cannot select the estimate
       const lose = run.series[2 * v];
@@ -302,8 +302,9 @@ export function estimateFieldModels(raw, options = {}) {
     const a = seat.equity.excess;
     const b = spread.seats[i].equity.excess;
     const gapSe = Math.sqrt(seat.equity.se ** 2 + spread.seats[i].equity.se ** 2);
+    // `diff` is signed (the spread model minus the equal-stack one); `gap` is its absolute value
     return {
-      seat: seat.seat, low: Math.min(a, b), high: Math.max(a, b), gap: Math.abs(a - b), gapSe, floor: equal.floor,
+      seat: seat.seat, low: Math.min(a, b), high: Math.max(a, b), gap: Math.abs(a - b), diff: b - a, gapSe, floor: equal.floor,
     };
   });
   return { equal, spread, modelRange };
