@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PRE_RUN, GATE, RELAY_GATE, SHARD_NAMES, partition } from './ci-shards.mjs';
 import { LINUX_PARTITION_NAMES } from './ci-linux-partitions.mjs';
+import { AGENT_BROWSER, STEP_BUDGET_MS } from './ci-browser-install.mjs';
 import { loadWorkflow, jobLegs, legSteps } from './workflow-matrix.mjs';
 
 export const NODE_VERSIONS = ['20.x', '22.x'];
@@ -24,6 +25,14 @@ const LINUX_RUN = 'node test/helpers/ci-linux-partitions.mjs run ${{ matrix.part
 const WINDOWS_RUN = 'npm run test:ci:windows -- ${{ matrix.shard }}';
 const SETUP_NODE = /^actions\/setup-node@[0-9a-f]{40}$/;
 const TEST_JOBS = ['test', 'windows', 'linux-suite', 'windows-suite'];
+// #509: the browser journeys run in three jobs; together they run each journey once.
+export const UI_JOBS = ['ui-presentation', 'ui-sessions', 'ui-study'];
+const UI_NAMES = { 'ui-presentation': 'UI browser (presentation)', 'ui-sessions': 'UI browser (sessions)', 'ui-study': 'UI browser (study)' };
+const INSTALL_STEP = 'Install pinned browser and dependencies';
+const INSTALL_RUN = 'node test/helpers/ci-browser-install.mjs';
+const NPM_CI = 'npm ci --no-audit --no-fund';
+// The journeys that need the second Node setup of their job (#221).
+const NODE_26_JOURNEYS = ['learning-journey.mjs', 'replay-library-journey.mjs'];
 
 export function readWorkflow(root) {
   return loadWorkflow(fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8'));
@@ -270,7 +279,7 @@ export const checkAggregates = check('aggregate', (wf) => {
     assert.equal(hasKeyDeep(jobOf(wf, id), 'continue-on-error'), false, `${id}: continue-on-error`);
     if (id !== 'linux-suite' && id !== 'windows-suite') assert.equal(jobOf(wf, id).if, undefined, `${id}: a job-level if would silently disable it`);
     assert.equal(jobOf(wf, id).defaults, undefined, `${id}: job-level defaults`);
-    if (id !== 'ui-browser') assert.equal(jobOf(wf, id).env, undefined, `${id}: job-level env`);
+    if (!UI_JOBS.includes(id)) assert.equal(jobOf(wf, id).env, undefined, `${id}: job-level env`);
   }
   for (const id of Object.keys(wf.jobs)) {
     if (id === 'linux-suite' || id === 'windows-suite') continue;
@@ -278,34 +287,80 @@ export const checkAggregates = check('aggregate', (wf) => {
   }
 });
 
-// npm ci never audits, and the UI browser job keeps its cache and timeout contract.
+// npm ci never audits, and each UI browser job keeps its cache, timeout, install-step and evidence contract.
 export const checkNpmAndUi = check('npm-ui', (wf) => {
   let installs = 0;
   for (const [id, job] of Object.entries(wf.jobs)) {
     for (const step of runsOf(job)) {
       if (/^npm ci/.test(step.run)) {
         installs += 1;
-        assert.equal(step.run, 'npm ci --no-audit --no-fund', `${id}: ${step.run}`);
+        assert.equal(step.run, NPM_CI, `${id}: ${step.run}`);
       }
     }
   }
   assert.ok(installs > 0);
-  const ui = jobOf(wf, 'ui-browser');
-  assert.equal(ui['timeout-minutes'], '30');
-  assert.deepEqual(ui.env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_prefer_offline: 'true' });
-  const steps = stepsOf(ui);
-  const cacheAt = steps.findIndex((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/cache@'));
-  assert.ok(cacheAt >= 0);
-  const cache = steps[cacheAt];
-  assert.match(cache.uses, /^actions\/cache@caa296126883cff596d87d8935842f9db880ef25$/);
-  assert.equal(cache.with.path, '~/.npm');
-  assert.match(cache.with.key, /^ui-browser-npm-\$\{\{ runner\.os \}\}-agent-browser-0\.36\.0-\$\{\{ hashFiles\('package-lock\.json'\) \}\}$/);
-  assert.ok(steps.findIndex((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/setup-node@')) < cacheAt);
-  assert.ok(cacheAt < steps.findIndex((step) => step.run === 'npm ci --no-audit --no-fund'));
-  const keyVersion = /agent-browser-([0-9.]+)-/.exec(cache.with.key)?.[1];
-  const installVersions = steps.map((step) => /npx --yes agent-browser@([0-9.]+) install --with-deps$/.exec(step.run ?? '')?.[1]).filter(Boolean);
-  assert.deepEqual(installVersions, [keyVersion]);
-  assert.ok(!steps.some((step) => /\.agent-browser/.test(step.with?.path ?? '')));
+  const version = AGENT_BROWSER.split('@')[1];
+  const artifacts = [];
+  for (const id of UI_JOBS) {
+    const job = jobOf(wf, id);
+    assert.equal(job.name, UI_NAMES[id], `${id}: name`);
+    assert.deepEqual(keysOf(job), ['env', 'name', 'runs-on', 'steps', 'timeout-minutes'], `${id}: job keys`);
+    assert.equal(job['runs-on'], 'ubuntu-latest', `${id}: runs-on`);
+    assert.equal(job['timeout-minutes'], '30', `${id}: timeout`);
+    assert.deepEqual(job.env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_prefer_offline: 'true' }, `${id}: env`);
+    const steps = stepsOf(job);
+    const cacheAt = steps.findIndex((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/cache@'));
+    assert.ok(cacheAt >= 0, `${id}: cache step`);
+    const cache = steps[cacheAt];
+    assert.match(cache.uses, /^actions\/cache@caa296126883cff596d87d8935842f9db880ef25$/);
+    assert.equal(cache.with.path, '~/.npm');
+    assert.match(cache.with.key, /^ui-browser-npm-\$\{\{ runner\.os \}\}-agent-browser-0\.36\.0-\$\{\{ hashFiles\('package-lock\.json'\) \}\}$/);
+    assert.equal(/agent-browser-([0-9.]+)-/.exec(cache.with.key)?.[1], version, `${id}: the cache key names the installed version`);
+    assert.ok(!steps.some((step) => /\.agent-browser/.test(step.with?.path ?? '')), `${id}: the browser itself is not cached`);
+    assert.ok(steps.findIndex((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/setup-node@')) < cacheAt, `${id}: setup-node first`);
+    const npmAt = steps.findIndex((step) => step.run === NPM_CI);
+    assert.ok(cacheAt < npmAt, `${id}: npm ci after the cache`);
+
+    // One install step, the capped helper, after npm ci and before the first journey.
+    const install = stepNamed(job, INSTALL_STEP);
+    assert.deepEqual(keysOf(install), ['name', 'run', 'timeout-minutes'], `${id}: install step keys (no if, shell, env, continue-on-error)`);
+    assert.equal(install.run, INSTALL_RUN, `${id}: install command`);
+    assert.ok(Number(install['timeout-minutes']) * 60_000 >= STEP_BUDGET_MS, `${id}: the install step cap is under the attempts it holds`);
+    assert.ok(Number(install['timeout-minutes']) <= 11, `${id}: the install step cap keeps the job under 75% of its limit`);
+    const installAt = steps.indexOf(install);
+    assert.ok(installAt > npmAt, `${id}: install after npm ci`);
+    assert.equal(steps.filter((step) => mentions(step, 'agent-browser') || mentions(step, 'ci-browser-install')).length, 1, `${id}: one install`);
+    const firstJourney = steps.findIndex((step) => mentions(step, 'test/browser/') || mentions(step, ':browser'));
+    assert.ok(firstJourney > installAt, `${id}: journeys after the install`);
+    // Only the upload is conditional; a run step carries no key that could skip or mask it.
+    for (const step of steps) {
+      if (typeof step.run === 'string') {
+        assert.deepEqual(keysOf(step).filter((key) => !(step === install && key === 'timeout-minutes')), ['name', 'run'], `${id}: run step "${step.name}" keys`);
+      } else {
+        assert.equal(step.if, step.uses?.startsWith('actions/upload-artifact@') ? 'always()' : undefined, `${id}: if of "${step.uses}"`);
+      }
+    }
+
+    // The Node 26 journeys follow their own setup-node and npm ci, in the job that holds them.
+    const setups = steps.map((step, at) => ({ step, at })).filter(({ step }) => step.uses?.startsWith('actions/setup-node@'));
+    const needs26 = steps.map((step, at) => ({ step, at })).filter(({ step }) => NODE_26_JOURNEYS.some((name) => mentions(step, `test/browser/${name}`)));
+    assert.deepEqual(setups.map(({ step }) => step.with['node-version']), needs26.length ? ['22.x', '26.0.0'] : ['22.x'], `${id}: Node versions`);
+    for (const { step, at } of needs26) {
+      assert.ok(setups.length === 2 && setups[1].at < at, `${id}: "${step.name}" runs under Node 26`);
+      assert.ok(steps.slice(setups[1].at, at).some((other) => other.run === NPM_CI), `${id}: "${step.name}" after the Node 26 npm ci`);
+    }
+
+    // Evidence: one upload, last, its own name, the whole journey output folder.
+    const uploads = steps.filter((step) => step.uses?.startsWith('actions/upload-artifact@'));
+    assert.equal(uploads.length, 1, `${id}: one upload`);
+    assert.equal(steps.indexOf(uploads[0]), steps.length - 1, `${id}: the upload is the last step`);
+    assert.equal(uploads[0].with.path, 'output/playwright/ui-journey/', `${id}: evidence path`);
+    artifacts.push(uploads[0].with.name);
+  }
+  assert.equal(new Set(artifacts).size, artifacts.length, `artifact names collide: ${artifacts}`);
+  for (const [id, job] of Object.entries(wf.jobs)) {
+    if (!UI_JOBS.includes(id)) assert.ok(!runsOf(job).some((step) => mentions(step, 'test/browser/') || mentions(step, ':browser')), `${id}: a browser journey outside the UI jobs`);
+  }
 });
 
 export function checkWorkflowContract(wf, testDir) {

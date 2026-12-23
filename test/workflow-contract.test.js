@@ -140,11 +140,17 @@ test('every contract check passes on the real workflow', () => {
 
 // ---- mutations: each one must fail the check that guards it (and the composite) ----
 
+// An edit is [from, to] or [from, to, jobId]: with a job id the anchor is looked up in that job's block only.
 function mutate(text, edits) {
   let out = text;
-  for (const [from, to] of edits) {
-    assert.equal(out.split(from).length - 1, 1, `mutation anchor must occur once: ${JSON.stringify(from)}`);
-    out = out.replace(from, () => to);
+  for (const [from, to, job] of edits) {
+    const start = job ? out.indexOf(`\n  ${job}:\n`) : 0;
+    assert.ok(start >= 0, `no job ${job}`);
+    const rest = job ? out.slice(start + 1).search(/\n  [a-z][\w-]*:\n/) : -1;
+    const end = rest < 0 ? out.length : start + 1 + rest;
+    const block = out.slice(start, end);
+    assert.equal(block.split(from).length - 1, 1, `mutation anchor must occur once: ${JSON.stringify(from)}`);
+    out = out.slice(0, start) + block.replace(from, () => to) + out.slice(end);
   }
   assert.notEqual(out, text);
   return out;
@@ -159,6 +165,8 @@ const LINUX_RUN_STEP = '      - name: Run tests\n        run: node test/helpers/
 const WIN_SHARDS_END = '          - recovery\n          - study-c\n          - rest\n    steps:\n';
 const TEST_PARTITIONS = '        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n';
 
+const UI_STUDY_INSTALL = '      - name: Install pinned browser and dependencies\n';
+
 const MUTATIONS = [
   // review round 1: workflow-level settings that reach the aggregate command, the checkout's credential, ordering
   ['a non-breaking space starts a fake comment after the aggregate command', 'reader', [['        run: node test/helpers/ci-aggregate.mjs test\n', '        run: node test/helpers/ci-aggregate.mjs test\n          \u00A0# || true\n']]],
@@ -168,7 +176,7 @@ const MUTATIONS = [
   ['the Windows child-environment probe is a placeholder and the real step runs below the shard run', 'freshRetry', [['      - name: Verify the Windows child environment can prove privacy\n        run: node test/helpers/windows-child-environment-probe.mjs\n', '      - name: Verify the Windows child environment can prove privacy\n        run: echo checking\n'], [WIN_RUN, `${WIN_RUN}      - name: Verify the Windows child environment can prove privacy\n        run: node test/helpers/windows-child-environment-probe.mjs\n`]]],
   ['a preparation step is given an if', 'freshRetry', [['        run: node test/helpers/windows-child-environment-probe.mjs\n', "        run: node test/helpers/windows-child-environment-probe.mjs\n        if: matrix.shard != 'study-a'\n"]]],
   ['windows-publisher gets a job-level if: false', 'aggregates', [['  windows-publisher:\n', '  windows-publisher:\n    if: false\n']]],
-  ['ui-browser gets continue-on-error', 'aggregates', [['  ui-browser:\n', '  ui-browser:\n    continue-on-error: true\n']]],
+  ['ui-presentation gets continue-on-error', 'aggregates', [['  ui-presentation:\n', '  ui-presentation:\n    continue-on-error: true\n']]],
   ['the diagnostics preparation is a placeholder and the real one runs below the shard run under another name', 'freshRetry', [['      - name: Prepare Windows diagnostics directory\n        run: |\n          $dir = Join-Path $env:RUNNER_TEMP \'holdem-diag\'\n          New-Item -ItemType Directory -Force -Path $dir | Out-Null\n          echo "AI_HOLDEM_PLATFORM_DIAGNOSTICS=$dir" >> $env:GITHUB_ENV\n', "      - name: Prepare Windows diagnostics directory\n        run: echo 'holdem-diag GITHUB_ENV'\n"], [WIN_RUN, `${WIN_RUN}      - name: Prepare it for real\n        run: |\n          $dir = Join-Path $env:RUNNER_TEMP 'holdem-diag'\n`]]],
   ['a workflow-level env sets NODE_TEST_CONTEXT', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', "permissions:\n  contents: read\n\nenv:\n  NODE_TEST_CONTEXT: '1'\n\n# A Windows run"]]],
   ['workflow-level defaults set another shell', 'aggregates', [['permissions:\n  contents: read\n\n# A Windows run', 'permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: bash\n\n# A Windows run']]],
@@ -216,7 +224,18 @@ const MUTATIONS = [
   ['the partition run comes before its gate', 'linuxRun', [['      - name: Verify learning runtime on the runner platform\n        run: node --test --test-concurrency=1 test/platform-learning-runtime.test.js\n      - name: Verify relay proxy ownership and transport\n        run: node --test --test-concurrency=1 test/relay-access.test.js test/relay-proxy.test.js test/relay-proxy-live.test.js\n      - name: Run tests\n        run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}\n',
     '      - name: Run tests\n        run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}\n      - name: Verify learning runtime on the runner platform\n        run: node --test --test-concurrency=1 test/platform-learning-runtime.test.js\n      - name: Verify relay proxy ownership and transport\n        run: node --test --test-concurrency=1 test/relay-access.test.js test/relay-proxy.test.js test/relay-proxy-live.test.js\n']]],
   ['a Windows step names a test file in the wrong shard', 'namedFiles', [["        if: matrix.shard == 'study-a'\n        run: node --test --test-name-pattern", "        if: matrix.shard == 'recovery'\n        run: node --test --test-name-pattern"]]],
-  ['npm ci audits again', 'npmUi', [['        run: npm ci --no-audit --no-fund\n      - name: Install pinned browser', '        run: npm ci\n      - name: Install pinned browser']]],
+  ['npm ci audits again', 'npmUi', [['          node-version: 26.0.0\n      - name: Install project dependencies\n        run: npm ci --no-audit --no-fund\n', '          node-version: 26.0.0\n      - name: Install project dependencies\n        run: npm ci\n']]],
+  // #509: the three UI browser jobs
+  ['a UI job loses its install step cap', 'npmUi', [[`${UI_STUDY_INSTALL}        timeout-minutes: 11\n`, UI_STUDY_INSTALL, 'ui-study']]],
+  ['a UI install step cap is under its attempts', 'npmUi', [[`${UI_STUDY_INSTALL}        timeout-minutes: 11\n`, `${UI_STUDY_INSTALL}        timeout-minutes: 5\n`, 'ui-study']]],
+  ['a UI install step cap pushes the job over 75% of its limit', 'npmUi', [[`${UI_STUDY_INSTALL}        timeout-minutes: 11\n`, `${UI_STUDY_INSTALL}        timeout-minutes: 20\n`, 'ui-study']]],
+  ['a UI install failure is masked', 'npmUi', [[`${UI_STUDY_INSTALL}        timeout-minutes: 11\n        run: node test/helpers/ci-browser-install.mjs\n`, `${UI_STUDY_INSTALL}        timeout-minutes: 11\n        run: node test/helpers/ci-browser-install.mjs || true\n`, 'ui-study']]],
+  ['a UI journey step is retried on failure', 'npmUi', [['        run: npm run test:lobby:browser\n', '        run: npm run test:lobby:browser || npm run test:lobby:browser\n        continue-on-error: true\n']]],
+  ['a UI journey step is given an if', 'npmUi', [['        run: npm run test:lobby:browser\n', '        run: npm run test:lobby:browser\n        if: false\n']]],
+  ['two UI jobs upload evidence under one name', 'npmUi', [['name: ui-browser-evidence-study', 'name: ui-browser-evidence-sessions']]],
+  ['a UI job stops uploading after a failure', 'npmUi', [['      - name: Preserve UI check results and screenshots\n        if: always()\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n        with:\n          name: ui-browser-evidence-study\n', '      - name: Preserve UI check results and screenshots\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n        with:\n          name: ui-browser-evidence-study\n']]],
+  ['the Node 26 journeys run on the job default Node', 'npmUi', [['          node-version: 26.0.0\n', '          node-version: 22.x\n']]],
+  ['a UI job limit is raised', 'npmUi', [['    name: UI browser (study)\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n', '    name: UI browser (study)\n    runs-on: ubuntu-latest\n    timeout-minutes: 45\n']]],
   // #407: the new aggregate steps
   ['Linux aggregate step is deleted', 'aggregates', [[AGG_LINUX, '']]],
   ['Windows aggregate step is deleted', 'aggregates', [[AGG_WINDOWS, '']]],
