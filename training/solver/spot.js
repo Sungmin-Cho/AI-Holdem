@@ -8,9 +8,9 @@ import { normalizeRange, rangeHands } from './ranges.js';
 import { estimateBytes, pairMass } from './cfr.js';
 
 export const SPOT_SCHEMA_VERSION = 1;
-// The first version solves the turn and the river. A flop subgame is two
-// orders of magnitude larger (see the limits below).
-export const SOLVED_STREETS = Object.freeze(['turn', 'river']);
+// The streets a spot may start on. A flop subgame is two orders of magnitude larger than the others: what one may be
+// is decided by its shape and its memory (flop-limits.js), not by the limits below, which are prepareSpot's.
+export const SOLVED_STREETS = Object.freeze(['flop', 'turn', 'river']);
 export const SPOT_LIMITS = Object.freeze({
   minPotBb: 0.5,
   maxPotBb: 2000,
@@ -88,9 +88,14 @@ export function normalizeSpotFields(spec, streets) {
   };
 }
 
-/** The normal form of a spot the lab solves, or SOLVER_SPEC_INVALID. */
+/**
+ * The normal form of a spot the lab solves, or SOLVER_SPEC_INVALID. A flop spot has no line and no observed action: only
+ * a played hand gives a spot those, and the lab takes its turn and river decisions (from-replay.js).
+ */
 export function normalizeSpec(spec) {
-  return normalizeSpotFields(spec, SOLVED_STREETS);
+  const normalized = normalizeSpotFields(spec, SOLVED_STREETS);
+  if (normalized.street === 'flop' && (normalized.line !== null || normalized.observed !== null)) throw coded('SOLVER_SPEC_INVALID', 'a flop spot has no line');
+  return normalized;
 }
 
 /** SHA-256 of the normal form: the same spot has the same digest. */
@@ -106,7 +111,8 @@ function runoutsFrom(street) {
 /**
  * Builds the tree and the two expanded ranges of a normalized spot and checks
  * them against the limits. Throws SOLVER_RANGE_EMPTY, SOLVER_TOO_LARGE or
- * SOLVER_LINE_INVALID.
+ * SOLVER_LINE_INVALID. For the turn and the river: a flop spot's whole tree is
+ * not built (kernel-tree.js prepareKernelSpot, lazyTree).
  *
  * A spot with a line is about one decision: `focus` is the path to it and the
  * player who makes it (see focusOf).
