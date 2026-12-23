@@ -199,7 +199,8 @@ function sameRange(a, b) {
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
- * `digestOf(spec)` is a spot's digest, training/solver/spot.js specDigest, made before the gate; `yieldTurn()` resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
+ * `digestOf(spec)` is a spot's digest, training/solver/spot.js specDigest, made before the gate; `yieldTurn()`
+ * resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
  * asked once as the service is made and aborted as it closes), `memory(total, share)` and `playing()` are what a solve may
  * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
  * machine's memory). `icmSlot` is the large-field slot (a double), `icmMachine` the machine it is told of (`physical()`,
