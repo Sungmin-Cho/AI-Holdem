@@ -1,0 +1,16 @@
+{
+ "schemaVersion": 1,
+ "run": 1,
+ "headSha": "1111111111111111111111111111111111111111",
+ "event": "push",
+ "attempt": 1,
+ "expected": { "windows": ["a", "b"], "linux": ["x", "y"] },
+ "jobs": [
+  { "os": "windows", "node": "20", "shard": "a", "jobMinutes": 17.0, "testMinutes": 15.4, "files": ["f1.test.js", "f2.test.js"], "minutes": { "f1.test.js": 10, "f2.test.js": 5 } },
+  { "os": "windows", "node": "20", "shard": "b", "jobMinutes": 12.0, "testMinutes": 10.2, "files": ["f3.test.js", "f4.test.js"], "minutes": { "f3.test.js": 8, "f4.test.js": 2 } },
+  { "os": "windows", "node": "22", "shard": "a", "jobMinutes": 20.0, "testMinutes": 18.1, "files": ["f1.test.js", "f2.test.js"], "minutes": { "f1.test.js": 12, "f2.test.js": 6 } },
+  { "os": "windows", "node": "22", "shard": "b", "jobMinutes": 14.0, "testMinutes": 12.0, "files": ["f3.test.js", "f4.test.js"], "minutes": { "f3.test.js": 9, "f4.test.js": 3 } },
+  { "os": "linux", "node": "20", "shard": "x", "jobMinutes": 9.0, "testMinutes": 8.3, "files": ["f1.test.js", "f3.test.js", "gate.test.js"], "minutes": { "f1.test.js": 4, "f3.test.js": 3, "gate.test.js": 1 } },
+  { "os": "linux", "node": "20", "shard": "y", "jobMinutes": 6.0, "testMinutes": 5.0, "files": ["f2.test.js", "f4.test.js", "gate.test.js"], "minutes": { "f2.test.js": 2, "f4.test.js": 1, "gate.test.js": 1.5 } }
+ ]
+}
