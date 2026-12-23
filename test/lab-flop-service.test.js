@@ -15,6 +15,7 @@ import { createPushFoldLab, PUSHFOLD_LIMITS } from '../tools/pushfold-lab-servic
 import { startDrillServer } from '../tools/drill-server.js';
 import { labGate } from '../tools/drill-cli.js';
 import { CHILD_BYTES } from '../tools/lab-solver-job.js';
+import { solverMemory } from '../tools/solver-resources.js';
 import { FLOP_MAX_ACTIONS, flopBytes, perIterationMs } from '../training/solver/flop-limits.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
@@ -963,11 +964,22 @@ test('what is decided before a spot or a solve is looked at stays what it is, an
     assert.deepEqual(one, want, `${what}: a river`);
     for (const [route, body] of asked) assert.deepEqual(await said(route, body, options), one, `${what}: ${route}`);
   }
-  // (A run is open.) The body cannot be read, or is larger than any: whichever spot it would have named.
-  for (const id of [flop.spotId, river]) {
-    assert.deepEqual(await said('spot-ranges', null, { raw: `{"spotId":"${id}"` }), [400, '{"ok":false,"code":"BAD_JSON"}']);
-    assert.deepEqual(await said('spot-ranges', null, { raw: JSON.stringify({ spotId: id, pad: 'x'.repeat(70_000) }) }), [413, '{"ok":false,"code":"PAYLOAD_TOO_LARGE"}']);
-  }
+  // (A run is open.) The body cannot be read, whichever spot it would have named.
+  for (const id of [flop.spotId, river]) assert.deepEqual(await said('spot-ranges', null, { raw: `{"spotId":"${id}"` }), [400, '{"ok":false,"code":"BAD_JSON"}']);
+  // Or it is larger than any: that is told by its length alone, before a byte of it is read, and the connection is closed.
+  // (So it is not sent: on Windows the reset of that close can come before the answer. A connection of its own.)
+  const oversized = await new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/lab/spot-ranges', agent: false,
+      headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json', 'content-length': String(70_000) } }, (incoming) => {
+      let text = '';
+      incoming.once('error', reject);
+      incoming.on('data', (chunk) => { text += chunk; });
+      incoming.on('end', () => resolve([incoming.statusCode, text]));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.deepEqual(oversized, [413, '{"ok":false,"code":"PAYLOAD_TOO_LARGE"}']);
 });
 
 test('during a measurement run stop stops the flop solve', async (t) => {
@@ -977,9 +989,10 @@ test('during a measurement run stop stops the flop solve', async (t) => {
   await until(async () => ((await json('GET', `solve?id=${solveId}`)).solve.iteration ?? 0) > 0);
   session(store, openRun());
   assert.deepEqual(await ask('POST', 'stop', { solveId }).then(({ status, text }) => [status, text]), [409, '{"ok":false,"code":"GRID_LOCKED"}']);
-  await sleep(40);
+  await until(() => made[0].types().includes('stop'), 'the stop reaches the solve while the run is open');
   session(store, null);
-  const stopped = (await json('GET', `solve?id=${solveId}`)).solve;
+  // The solve ends at the end of the iterations under way, however long they take.
+  const stopped = await until(async () => { const { solve } = await json('GET', `solve?id=${solveId}`); return solve.running ? null : solve; }, 'the solve stops');
   assert.deepEqual([stopped.state, stopped.stopped, stopped.running], ['done', 'stopped', false]);
   assert.ok(stopped.iteration > 0 && stopped.iteration < 1000);
   await sleep(40);
@@ -1677,12 +1690,13 @@ test('the memory a flop solve may take is the share asked for; it runs on the th
   await service.solve({ spotId, memoryShare: 0.6, iterations: 3 });
   assert.deepEqual([made[0].posted[0].workers, made[0].posted[0].maxBytes], [2, two.limit], 'the child is told what it was admitted with');
 
-  // A turn or river spot: what its solve is admitted by now, and no time.
+  // A turn or river spot: what its solve is admitted by now, and no time. Its limit is the lab's own, as before (40% of
+  // this machine's memory, at most 16 GiB), not one computed from the total a flop's share is taken of.
   total = 48 * GIB;
   const river = await service.spot(RIVER, () => {});
   const { estimate } = await service.estimate({ spotId: river.spotId }, () => {});
   const { total: bytes, storage } = estimateKernelBytes(prepareKernelSpot(river.spec), { threads: 3 });
-  assert.deepEqual([estimate.street, estimate.actions, estimate.maxActions, estimate.bytes, estimate.limit, estimate.threads, estimate.fits, estimate.perIterationMs], ['river', null, null, bytes + storage + CHILD_BYTES, 16 * GIB, 3, true, null]);
+  assert.deepEqual([estimate.street, estimate.actions, estimate.maxActions, estimate.bytes, estimate.limit, estimate.threads, estimate.fits, estimate.perIterationMs], ['river', null, null, bytes + storage + CHILD_BYTES, solverMemory(), 3, true, null]);
 });
 
 test('a flop spot comes with its estimate, an edited one too, and its shape is what an edit cannot change', async (t) => {
