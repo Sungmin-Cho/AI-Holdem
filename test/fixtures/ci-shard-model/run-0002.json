@@ -1,0 +1,13 @@
+{
+ "schemaVersion": 1,
+ "run": 2,
+ "headSha": "2222222222222222222222222222222222222222",
+ "event": "push",
+ "attempt": 1,
+ "expected": { "windows": ["a", "b"], "linux": ["x", "y"] },
+ "jobs": [
+  { "os": "windows", "node": "20", "shard": "a", "jobMinutes": 19.0, "testMinutes": 17.0, "files": ["f1.test.js", "f2.test.js"], "minutes": { "f1.test.js": 11, "f2.test.js": 6 } },
+  { "os": "windows", "node": "20", "shard": "b", "jobMinutes": 13.0, "testMinutes": 11.0, "files": ["f3.test.js", "f4.test.js", "f6.test.js"], "minutes": { "f3.test.js": 9, "f4.test.js": 1, "f6.test.js": 1 } },
+  { "os": "windows", "node": "22", "shard": "a", "jobMinutes": 22.0, "testMinutes": 20.0, "files": ["f1.test.js", "f2.test.js"], "minutes": { "f1.test.js": 13, "f2.test.js": 7 } }
+ ]
+}
