@@ -95,12 +95,14 @@ test('#417: stop of a store that has no service ends cleanly and makes nothing',
 test('#417: the commands refuse a missing or extra store argument, an unknown verb and a relative store, and create nothing',
   { timeout: BUDGET }, async () => {
     const { wanted } = twoStores();
+    assert.equal(path.isAbsolute(path.join('relative-store-417', 'store')), false);
     const cases = [
       { name: 'open without a store', args: ['open'], store: undefined },
       { name: 'stop without a store', args: ['stop'], store: undefined },
       { name: 'a second store after the first (what an unquoted pattern becomes)', args: ['open'], store: [wanted, path.join(path.dirname(wanted), 'store1')] },
       { name: 'an unknown verb', args: ['restart'], store: wanted },
-      { name: 'a relative store', args: ['open'], store: path.relative(ROOT, wanted) },
+      // A fixed relative name: `path.relative` answers with an absolute path when the store is on another drive (Windows CI).
+      { name: 'a relative store', args: ['open'], store: path.join('relative-store-417', 'store') },
     ];
     for (const row of cases) {
       const result = await documented(row.args, row.store);
@@ -108,6 +110,7 @@ test('#417: the commands refuse a missing or extra store argument, an unknown ve
       assert.equal(result.stdout, '', `${row.name}: nothing on stdout`);
       assert.match(result.stderr, /\S/, `${row.name}: a message on stderr`);
       assert.equal(fs.existsSync(path.join(wanted, '.training')), false, `${row.name}: no training directory was made`);
+      assert.equal(fs.existsSync(path.join(ROOT, 'relative-store-417')), false, `${row.name}: nothing was made under the working directory`);
     }
   });
 
