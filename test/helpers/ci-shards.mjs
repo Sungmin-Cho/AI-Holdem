@@ -23,14 +23,19 @@ export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 
 // game-loop-body-deadline (5.1/5.3) from learning-a to loop-b, timed-levels-loop
 // (2.0/2.2) from learning-a to study-a. Summed per run, every shard's max is then
 // 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
-// Pin a heavy new file in the NAMED shard with the lowest max in that table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
+// #514 added a tenth Windows shard, loop-c, when the flop service files put loop-b, study-a and learning-a over 35 min;
+// the notes below give its moves with Windows Node 20 median/max minutes over the 17 runs listed in the header of
+// test.yml (#514). Pin a heavy new file in the NAMED shard with the lowest max in the test.yml header table, check the
+// max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for
+// new unnamed files.
 export const NAMED = {
   // #470 emptied study-a of four files that took it to 29.4 / 36 min once table-display-contract (#397, about 8 min) joined:
   // participant-api (10.9 / 13.4 min on Windows) went to loop-b, study-service to learning-a, policy-loop and timed-levels-loop
   // (1.6 / 2.1 min each) to study-c. lobby-engine-fault came here from loop (12.0 / 14.9 min; #383).
   // table-display-contract (#397): the table page on the recorded relay and two 1,000-seed sweeps, 6.9 / 8.9 min on
-  // Windows Node 20 / 22 and 6.8 / 6.0 on Linux (PR 463's run 50232281251); #470 kept its place here.
-  'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js'],
+  // Windows Node 20 / 22 and 6.8 / 6.0 on Linux (PR 463's run 50232281251); #470 kept its place here and #514 moved it
+  // to loop-c. game-loop-publish-rejection (1.3 / 1.4) came from the hashed files.
+  'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'game-loop-publish-rejection.test.js'],
   // owned-release-delete-pending alone is 19.5 / 20.8 min on Windows (median / max over four runs, #489). policy-v3-gates and
   // game-loop-identity-changed (3.0 and 3.5 min, #470 pinned them here from rest) left it for loop-b and loop at #489:
   // study-b ran 36.4 / 37.3 min on Node 20, over the 35 minute line.
@@ -56,14 +61,25 @@ export const NAMED = {
   // in their PR's run 51205853249. Over seven runs (50806190844, 50868347614, 51038161709, 51068388379, 51069310592, 51202300447,
   // 51205853249) no shard keeps its max at 33 min or less with them; loop-b is the lowest whose median stays at 33 or less on both
   // Node versions: 32.3 / 39.3 min (median / max) on Node 20 and 31.2 / 38.0 on Node 22 with them, against 26.1 / 33.2 and
-  // 25.2 / 32.0 without. That fills loop-b: the tenth Windows shard is #514. On Linux they run in mixed (21.4 / 23.5 and 23.1 / 23.5).
-  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'policy-v3-gates.test.js',
-    'lab-flop-service.test.js', 'lab-flop-child.test.js'],
+  // 25.2 / 32.0 without. That filled loop-b (36.1 / 39.2 on Node 20 over the #514 runs), so #514 moved participant-api to
+  // loop-c. lab-page (2.2 / 2.7, hashed) and server-security-gates (1.8 / 2.5, from recovery) came here into the room left.
+  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
+    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js'],
+  // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
+  // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
+  'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
+    // the deep preflop solver (#498): real worker threads and whole solves, 1.2 / 0.65 min together on Windows Node 20 / 22
+    // and about 1.0 on Linux in its PR's run 51239588381 (then in study-c). #514's table sends the next heavy file to study-a,
+    // then loop-c (28.6 max on Node 20; Linux services, 26.8); #498 keeps out of study-a, so loop-c.
+    'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
+    'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
+    'preflop-solver-split.test.js', 'preflop-solver-tree.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
+  // server-security-gates left for loop-b at #514.
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
   // 1.7 / 1.8 min on Windows Node 20 / 22 and 1.4 / 1.5 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
@@ -74,14 +90,9 @@ export const NAMED = {
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
   // lab-solver-differential (#445: the lab's solver child against main's worker, with real processes) came from loop-b at #489:
   // 5.6 / 7.0 min on Windows (median / max over four runs) and 2.3 / 3.4 on Linux in its PR's first run.
-  'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js',
-    // the deep preflop solver (#498): real worker threads and whole solves, 1.3 / 0.9 min together on Windows Node 20 / 22
-    // and 0.7 / 0.8 on Linux in its PR's run 51221951474, with the other lab files. With #489's layout study-c's Windows
-    // Node 20 maximum is then 34.0 min over that run and main's runs 51154012394 and 51111465349 (scripts/ci-shard-timing.mjs).
-    'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
-    'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
-    'preflop-solver-split.test.js', 'preflop-solver-tree.test.js'],
+  // timed-levels-loop left for loop-c at #514.
+  'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
