@@ -235,7 +235,9 @@ test('a spot\'s digest is made before the gate: a spot whose digest cannot be ma
   let failing = false;
   const digestOf = (spec) => { events.push('digest'); if (failing) throw Object.assign(new Error('no digest'), { code: 'SOLVER_SPEC_INVALID' }); return specDigest(spec); };
   const gate = (dir, options) => { events.push('gate'); return labGate(dir, options); };
-  const { store, service } = lab(t, { digestOf, gate, threads: () => 1 });
+  // A clock of the test's: a chart view is recorded again only after an hour, so each refusal comes two hours later.
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const { store, service } = lab(t, { digestOf, gate, threads: () => 1, now: () => clock });
   for (const input of [{ ...RIVER, depth: 10, icm: ICM }, { ...FLOP, depth: 10, icm: ICM }]) {
     const what = input.street;
     // Made, as preset and edited: the digest, then the gate.
@@ -246,9 +248,10 @@ test('a spot\'s digest is made before the gate: a spot whose digest cannot be ma
     await service.editSpot({ spotId, ranges: RANGES }, () => {});
     assert.deepEqual(events, ['digest', 'gate'], `${what} edited`);
     // Refused: no chart view is recorded and nothing is sent (a flop's refusal leaves through the gate with no chart).
-    const before = JSON.stringify(exposures(store));
     failing = true;
     for (const ask of [(send) => service.spot(input, send), (send) => service.editSpot({ spotId, ranges: RANGES }, send)]) {
+      clock += 2 * 3_600_000;
+      const before = JSON.stringify(exposures(store));
       events.length = 0;
       const sent = [];
       assert.equal(await codeOf(ask((payload) => sent.push(payload))), 'LAB_SPEC_INVALID', what);
@@ -257,6 +260,10 @@ test('a spot\'s digest is made before the gate: a spot whose digest cannot be ma
       assert.equal(JSON.stringify(exposures(store)), before, what);
     }
     failing = false;
+    // The control: at that time a spot whose digest is made records its views again.
+    const rows = exposures(store)[0].length;
+    await service.spot(input, () => {});
+    assert.ok(exposures(store)[0].length > rows, `${what}: the views are recorded again`);
   }
 });
 

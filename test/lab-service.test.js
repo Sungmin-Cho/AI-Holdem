@@ -493,6 +493,35 @@ test('a played hand: its decisions are listed without touching the store, and a 
   assert.equal(await codeOf(bare.service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: 'd' }, () => {})), 'NOT_FOUND');
 });
 
+test('#445: a played decision\'s spot digest is made before the gate; one that cannot be made records nothing', async (t) => {
+  const store = createOwnedTempDir('lab-service');
+  const game = await playScriptedHands(store, { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+    script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
+      turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } }] });
+  const readHand = async (_gameId, handNo) => ({ replay: game.replays[handNo - 1] });
+  const events = [];
+  let failing = false;
+  const digestOf = (spec) => { events.push('digest'); if (failing) throw Object.assign(new Error('no digest'), { code: 'SOLVER_SPEC_INVALID' }); return specDigest(spec); };
+  const gate = (dir, options) => { events.push('gate'); return labGate(dir, options); };
+  // A chart view is recorded again only after an hour: the refusal comes two hours later, and so does the control.
+  let clock = Date.parse('2026-12-01T00:00:00.000Z');
+  const { service } = lab(t, { store, readHand, digestOf, gate, now: () => clock });
+  const { decisions } = await service.hand({ gameId: game.gameId, handNo: 1 });
+  const ask = (send) => service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: decisions[1].decisionId }, send);
+  assert.equal((await ask(() => {})).eligible, true);
+  assert.deepEqual(events, ['digest', 'gate']);
+  const rows = JSON.stringify(ledgerRows(store));
+  failing = true;
+  clock += 2 * 3_600_000;
+  events.length = 0;
+  const sent = [];
+  assert.equal(await codeOf(ask((payload) => sent.push(payload))), 'LAB_SPEC_INVALID');
+  assert.deepEqual([events, sent, JSON.stringify(ledgerRows(store))], [['digest'], [], rows]);
+  failing = false;
+  await ask(() => {});
+  assert.equal(ledgerRows(store).length, 2 * KEYS.length, 'at that time a spot whose digest is made records its views again');
+});
+
 test('#445: a played hand gives the child nothing of the other seats\' cards or of the streets after the decision', async (t) => {
   const script = { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
     turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } };

@@ -1091,9 +1091,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         return refusal;
       }
       const context = { ...made.context, gameId };
+      // Before the gate, as for a preset spot.
+      let digest;
+      try { digest = digestOf(made.spec); } catch (error) { throw translate(error); }
       let payload;
       await release(made.spotKeys, handing(send, () => {
-        payload = { eligible: true, spotId: keep({ spec: made.spec, digest: digestOf(made.spec), context, hero: made.hero, spotKeys: made.spotKeys }),
+        payload = { eligible: true, spotId: keep({ spec: made.spec, digest, context, hero: made.hero, spotKeys: made.spotKeys }),
           spec: handed(made.spec), context: handed(context), hero: handed(made.hero) };
         send(payload);
       }));
