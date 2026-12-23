@@ -510,13 +510,14 @@ test('#445: a played decision\'s spot digest is made before the gate; one that c
   const ask = (send) => service.handSpot({ gameId: game.gameId, handNo: 1, decisionId: decisions[1].decisionId }, send);
   assert.equal((await ask(() => {})).eligible, true);
   assert.deepEqual(events, ['digest', 'gate']);
-  const rows = JSON.stringify(ledgerRows(store));
   failing = true;
   clock += 2 * 3_600_000;
+  // Both chart-view files, with their times: a refresh of a recent view would show.
+  const rows = JSON.stringify([ledgerRows(store), recent(store)]);
   events.length = 0;
   const sent = [];
   assert.equal(await codeOf(ask((payload) => sent.push(payload))), 'LAB_SPEC_INVALID');
-  assert.deepEqual([events, sent, JSON.stringify(ledgerRows(store))], [['digest'], [], rows]);
+  assert.deepEqual([events, sent, JSON.stringify([ledgerRows(store), recent(store)])], [['digest'], [], rows]);
   failing = false;
   await ask(() => {});
   assert.equal(ledgerRows(store).length, 2 * KEYS.length, 'at that time a spot whose digest is made records its views again');

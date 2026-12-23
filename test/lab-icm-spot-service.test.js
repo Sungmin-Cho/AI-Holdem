@@ -223,6 +223,9 @@ test('HTTP: a tournament spot, its refusals by reason, and its fields at the doo
   assert.equal(JSON.stringify(files()), before, 'nothing was written');
 });
 
+// The two chart-view files as they are, byte for byte (a refresh of a recent view's time shows too).
+const exposureBytes = (store) => ['grid-exposure-log.json', 'grid-exposures.json']
+  .map((name) => (fs.existsSync(training(store, name)) ? fs.readFileSync(training(store, name), 'utf8') : null));
 // The chart views a store has on record (the ledger's rows and the file's), less the time they were recorded at.
 const exposures = (store) => ['grid-exposure-log.json', 'grid-exposures.json'].map((name) => {
   if (!fs.existsSync(training(store, name))) return [];
@@ -251,13 +254,13 @@ test('a spot\'s digest is made before the gate: a spot whose digest cannot be ma
     failing = true;
     for (const ask of [(send) => service.spot(input, send), (send) => service.editSpot({ spotId, ranges: RANGES }, send)]) {
       clock += 2 * 3_600_000;
-      const before = JSON.stringify(exposures(store));
+      const before = exposureBytes(store);
       events.length = 0;
       const sent = [];
       assert.equal(await codeOf(ask((payload) => sent.push(payload))), 'LAB_SPEC_INVALID', what);
       assert.deepEqual(events, what === 'flop' ? ['digest', 'gate'] : ['digest'], what);
       assert.deepEqual(sent, [], what);
-      assert.equal(JSON.stringify(exposures(store)), before, what);
+      assert.deepEqual(exposureBytes(store), before, what);
     }
     failing = false;
     // The control: at that time a spot whose digest is made records its views again.
