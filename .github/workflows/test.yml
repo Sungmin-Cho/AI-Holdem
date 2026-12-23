@@ -38,7 +38,7 @@ concurrency:
 # Linux services (then all of NAMED) 30.1/35.7 | 28.4/30.3. loop's 34.6 is one
 # slow runner on game-loop.test.js alone, which no placement changes.
 # Where a new file goes: one that takes a minute or more on Windows is pinned in NAMED (rest cannot be pinned: it takes only
-# the hashed files) in the shard with the lowest max in the newest table below (#489), and the max of its Linux partition
+# the hashed files) in the shard with the lowest max in the newest table below (#514), and the max of its Linux partition
 # (LINUX_NAMED_PARTITION) is checked there too; the rest is left to the hash, so keep rest light.
 # Targets: jobs <= 40 min, files <= 36 min; caps remain 60 and 45 min.
 # A shard whose tests run over 35 min writes a ::warning:: annotation. Remeasure
@@ -90,6 +90,53 @@ concurrency:
 #   final  Windows study-a 34.0/34.2 | 24.7/32.0   study-b 32.5/33.4 | 29.9/31.8   learning-a 34.0/34.4 | 27.2/29.4   learning-b 31.3/33.7 | 32.4/32.7
 #          loop 30.8/31.5 | 28.3/29.1   loop-b 25.7/26.5 | 25.2/32.0   recovery 22.7/30.5 | 29.6/30.6   study-c 26.7/29.2 | 29.9/32.0   rest 29.3/31.1 | 23.7/30.2
 #          Linux services 16.3/21.1 | 21.6/21.9   loops 26.0/29.5 | 25.1/25.9   mixed 21.3/23.9 | 24.0/24.3   rest 29.7/32.5 | 27.1/30.1
+# #514 (a tenth Windows shard): with the flop service files of #445 PR-B2 in loop-b, that shard's median/max on Node 20 was 36.1/39.2
+# and study-a and learning-a reached 35.3. Re-planned with scripts/ci-shard-timing.mjs from 17 runs, first attempts only, Node 20 and
+# 22 each (main push runs 51300634470, 51222463915, 51154012394, 51111465349, 51068388379; PR runs 51279332463, 51218490637,
+# 51205853249, 51202300447, 51166851262, 51161327095, 51140887755, 51126640482, 51121390369, 51087890048, 51069310592, 51069304372).
+# A job that did not succeed leaves only its own files out of its sample (`table` names such samples as partial). Test minutes,
+# median/max, Node 20 | Node 22:
+# before (the layout of main 8c36097), Windows:
+#   study-a 29.0/35.3 | 22.7/32.7
+#   study-b 31.2/33.9 | 28.3/32.9
+#   learning-a 32.1/35.3 | 27.7/35.3
+#   learning-b 31.8/34.6 | 29.1/32.7
+#   loop 28.3/31.6 | 27.1/29.5
+#   loop-b 36.1/39.2 | 32.7/38.4
+#   recovery 26.0/34.6 | 28.5/30.6
+#   study-c 31.6/34.8 | 30.2/32.1
+#   rest 28.8/31.4 | 28.0/32.3
+# before (the layout of main 8c36097), Linux:
+#   services 18.4/22.9 | 19.0/24.3
+#   loops 28.9/31.4 | 24.0/27.0
+#   mixed 22.4/24.6 | 21.1/23.6
+#   rest 28.9/34.3 | 25.9/30.1
+# after, Windows:
+#   study-a 22.2/27.4 | 16.8/24.0
+#   study-b 29.9/32.4 | 27.2/31.6
+#   learning-a 28.3/30.7 | 24.6/30.7
+#   learning-b 29.3/31.9 | 27.3/30.1
+#   loop 28.3/31.6 | 27.1/29.5
+#   loop-b 28.2/30.1 | 27.0/30.0
+#   loop-c 24.7/28.6 | 24.3/28.6
+#   recovery 24.2/32.2 | 26.5/28.4
+#   study-c 29.6/32.7 | 28.6/30.5
+#   rest 28.8/31.4 | 28.0/32.3
+# after, Linux:
+#   services 21.3/25.9 | 21.5/26.8
+#   loops 27.9/30.4 | 23.5/26.4
+#   mixed 22.1/24.0 | 20.6/23.0
+#   rest 27.1/32.3 | 24.4/28.2
+# Checked again with an 18th run, of the tree main had after PR 513 (51303836542): the layout stays at 33.0 min or less on every
+# Windows shard and 32.2 or less on every Linux partition, and no Windows median is over 30.6.
+# Moves: participant-api loop-b -> loop-c, table-display-contract study-a -> loop-c, timed-levels-loop study-c -> loop-c,
+# retained-session-resume hashed -> loop-c, lab-page hashed -> loop-b, server-security-gates recovery -> loop-b and
+# game-loop-publish-rejection hashed -> study-a; loop-c is in the Linux services partition. The next heavy file goes to study-a
+# (27.4 max on Node 20; Linux services, 26.8 max), then loop-c (28.6). Cost: a run has 20 Windows + 8 Linux matrix jobs (before:
+# 18 + 8), 33 jobs with UI browser, Publisher shutdown and the suite checks (before: 31), against the 20 concurrent jobs of
+# GitHub's Free plan for hosted runners, so more of them wait for a slot at the start of a run; each added job also spends its
+# own set-up outside the test run (job minutes minus test minutes: 0.6 median / 1.2 max over the 300 Windows jobs of these
+# runs), once per Node version.
 # Re-plan: `node scripts/ci-shard-timing.mjs collect <run>... --out <dir>` (gh, first attempts; push runs), then
 # `node scripts/ci-shard-timing.mjs table <dir> --header [--assume <file>=<minutes>]` prints the lines above for the tree's layout and
 # exits 1 over 35 minutes; `validate <dir>` compares the model with each job. The model is test/helpers/ci-shard-model.mjs.
@@ -357,6 +404,7 @@ jobs:
           - learning-b
           - loop
           - loop-b
+          - loop-c
           - recovery
           - study-c
           - rest

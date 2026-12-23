@@ -172,11 +172,11 @@ test('partition rejects unknown names and a named file missing from the inventor
 });
 
 test('every NAMED shard has one named partition and each named partition gets a shard', () => {
-  // The layout of #470 written out on its own: a mapping edited in the helper alone must not slip through the checks below,
+  // The layout of #514 written out on its own: a mapping edited in the helper alone must not slip through the checks below,
   // which derive their expectations from it (a Linux partition at 36.8 min was one edit away).
   assert.deepEqual(LINUX_NAMED_PARTITION, {
     'study-a': 'services', 'study-b': 'mixed', 'learning-a': 'mixed', 'learning-b': 'services',
-    loop: 'loops', 'loop-b': 'mixed', recovery: 'mixed', 'study-c': 'loops',
+    loop: 'loops', 'loop-b': 'mixed', 'loop-c': 'services', recovery: 'mixed', 'study-c': 'loops',
   });
   assert.deepEqual(Object.keys(LINUX_NAMED_PARTITION).sort(), Object.keys(NAMED).sort());
   for (const [shard, partition] of Object.entries(LINUX_NAMED_PARTITION)) {

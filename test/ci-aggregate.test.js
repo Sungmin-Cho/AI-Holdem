@@ -29,7 +29,7 @@ const noise = () => [job('Node 20.x (ubuntu-latest)', { status: 'in_progress', c
 
 test('the aggregate waits for the legs the workflow matrix expands to, with no list of its own', () => {
   assert.equal(LINUX.length, 8);
-  assert.equal(WINDOWS.length, 18);
+  assert.equal(WINDOWS.length, 20);
   assert.ok(LINUX.includes('Node 22.x (ubuntu-latest, loops)'));
   assert.ok(WINDOWS.includes('Node 20.x (windows-latest, study-b)'));
   assert.throws(() => expectedLegNames(WORKFLOW_TEXT, 'nope'), /not in the workflow/);
@@ -345,7 +345,7 @@ test('main fails on an unreadable or unsupported workflow, an unknown job and mi
 test('main names the windows legs for the windows job id', async () => {
   const run = await runMain({ argv: ['windows'], fetchFn: scriptedFetch([page(greenJobs(WINDOWS))]).fetchFn });
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /18 legs expected of job "windows"/);
+  assert.match(run.out, /20 legs expected of job "windows"/);
 });
 
 // ---- the command line, against a local server ----

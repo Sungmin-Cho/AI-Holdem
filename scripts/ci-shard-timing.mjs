@@ -4,9 +4,10 @@
 //
 //   node scripts/ci-shard-timing.mjs collect <run>... --out <dir> [--repo owner/name] [--allow-pr]
 //       Per run: its first attempt's jobs (a rerun copy is never read), the test tree of the run's own commit
-//       (git archive), each completed job's log through tap-file-timing limited to the files the job ran, and one
-//       <dir>/run-<run>.json. Push runs only: a pull_request run tests a merge commit the API does not name
-//       (--allow-pr takes the head commit's tree instead, which is the same only for a branch that has main in it).
+//       (git archive), each successful job's log through tap-file-timing limited to the files the job ran, and one
+//       <dir>/run-<run>.json (a job that did not succeed is left out, and `table` reports its run as partial). Push
+//       runs only: a pull_request run tests a merge commit the API does not name (--allow-pr takes the head commit's
+//       tree instead, which is the same only for a branch that has main in it).
 //   node scripts/ci-shard-timing.mjs table <dir|file>... [--tree <root>] [--assume file=min,...] [--limit 35] [--header]
 //       The layout of the tree (default: this repository) over the runs' samples: median and max test minutes per
 //       shard and Linux partition, per Node version. Exits 1 when a max passes --limit. --header prints the lines
@@ -122,8 +123,8 @@ export async function main(argv = process.argv.slice(2), { stdout = process.stdo
     const assume = parseAssume(flags.assume);
     let bad = 0;
     for (const osName of ['windows', 'linux']) {
-      const { samples, skipped } = samplesOf(runs, osName);
-      for (const entry of skipped) stdout.write(`skipped ${entry.os} Node ${entry.node} of run ${entry.run}: ${entry.reason}\n`);
+      const { samples, partial } = samplesOf(runs, osName);
+      for (const entry of partial) stdout.write(`partial ${entry.os} Node ${entry.node} of run ${entry.run}: ${entry.reason} (its files count as ones the run did not have)\n`);
       if (!samples.length) continue;
       const model = modelLayout(samples, layout[osName], { assume });
       stdout.write(`${renderTable(osName, model, { limit })}\n`);
