@@ -23,7 +23,7 @@ export const SPREAD = { 'learning-a': 3, 'study-b': 2, 'learning-b': 2, rest: 3 
 // game-loop-body-deadline (5.1/5.3) from learning-a to loop-b, timed-levels-loop
 // (2.0/2.2) from learning-a to study-a. Summed per run, every shard's max is then
 // 29.4 or less, except loop: game-loop.test.js alone, 34.6 once on a slow runner.
-// #514 added a tenth Windows shard, loop-c, when the flop service files left no shard under 35 min; the notes below give
+// #514 added a tenth Windows shard, loop-c, when the flop service files put loop-b, study-a and learning-a over 35 min; the notes below give
 // its moves with Windows Node 20 median/max minutes over the 17 runs listed in the header of test.yml (#514).
 // Pin a heavy new file in the NAMED shard with the lowest max in the test.yml header table, check the max of the Linux partition LINUX_NAMED_PARTITION (ci-linux-partitions.mjs) gives that shard, and keep rest light for new unnamed files.
 export const NAMED = {

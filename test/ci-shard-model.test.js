@@ -60,6 +60,10 @@ test('a sample whose run lacks one of its shards keeps the files its other jobs 
   // A run with no job of an os at all gives nothing for it, and is not a partial sample.
   assert.deepEqual(samplesOf(RUNS(), 'linux').samples.map((sample) => [sample.run, sample.node]), [[1, '20']]);
   assert.deepEqual(samplesOf(RUNS(), 'linux').partial, []);
+  // Two jobs short is still one partial sample, and it names both.
+  const [, two] = RUNS();
+  two.expected.windows.push('c');
+  assert.deepEqual(samplesOf([two], 'windows').partial.filter((entry) => entry.node === '22'), [{ run: 2, node: '22', os: 'windows', reason: 'no job for b, c' }]);
 });
 
 test('the files of a job that did not succeed take the same rule as the files a run was too old to have', () => {
