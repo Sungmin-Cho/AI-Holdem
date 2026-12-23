@@ -89,8 +89,37 @@ test('a tournament spot: one share, each player\'s gain over what the pot is wor
   // reach a goal of 0.3%; the larger share would say neither.
   const apart = await solve(ICM, shares(0.001, 0.007));
   assert.deepEqual([apart.status.converged, apart.converged], [true, true]);
+  // ... the plain mean, to the bit (not one weighted by the pot's worth, nor the larger).
+  const apartGains = [0.001 * POT_VALUES[0], 0.007 * POT_VALUES[1]];
+  assert.equal(apart.status.exploitabilityShare, (apartGains[0] / POT_VALUES[0] + apartGains[1] / POT_VALUES[1]) / 2);
   const reached = await solve(ICM, shares(0.001, 0.004), { goal: 0.003 });
   assert.deepEqual([reached.status.stopped, reached.status.iteration, reached.status.converged, reached.converged], ['goal', 20, true, true]);
+});
+
+test('a tournament spot\'s share at the band\'s edge and at the goal: at it counts, a bit above does not', async () => {
+  const shareOf = (g) => (g[0] / POT_VALUES[0] + g[1] / POT_VALUES[1]) / 2;
+  const up = (value) => { const bits = new Float64Array([value]); new BigUint64Array(bits.buffer)[0] += 1n; return bits[0]; };
+  const down = (value) => { const bits = new Float64Array([value]); new BigUint64Array(bits.buffer)[0] -= 1n; return bits[0]; };
+  // Gains whose share is the band's edge exactly, and the next gain up (found here, a few bits from the plain product).
+  const g1 = CONVERGED_SHARE * POT_VALUES[1];
+  let g0 = CONVERGED_SHARE * POT_VALUES[0];
+  for (let k = 0; shareOf([g0, g1]) !== CONVERGED_SHARE; k += 1) {
+    assert.ok(k < 64, 'a gain at the edge');
+    g0 = shareOf([g0, g1]) > CONVERGED_SHARE ? down(g0) : up(g0);
+  }
+  let over = up(g0);
+  while (shareOf([over, g1]) === CONVERGED_SHARE) over = up(over);
+  const at = await solve(ICM, () => ({ gains: [g0, g1] }));
+  assert.deepEqual([at.status.exploitabilityShare, at.status.converged, at.converged], [CONVERGED_SHARE, true, true]);
+  const above = await solve(ICM, () => ({ gains: [over, g1] }));
+  assert.deepEqual([above.status.converged, above.converged], [false, false]);
+  // The goal: reached at a share equal to it, not a bit below it.
+  const gains = [0.002 * POT_VALUES[0], 0.003 * POT_VALUES[1]];
+  const goal = shareOf(gains);
+  const reached = await solve(ICM, () => ({ gains }), { goal });
+  assert.deepEqual([reached.status.stopped, reached.status.iteration], ['goal', 20]);
+  const missed = await solve(ICM, () => ({ gains }), { goal: down(goal) });
+  assert.deepEqual([missed.status.stopped, missed.status.iteration], ['target', 60]);
 });
 
 test('a tournament spot is solved without locks: refused before anything is made, on the river and on the flop', async () => {

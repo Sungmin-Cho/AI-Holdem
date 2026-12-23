@@ -1557,6 +1557,29 @@ test('a solve over the limit is refused before any worker starts; at the limit i
   }
 });
 
+test('a tournament spot is measured with its general utility: taken at that many bytes, refused at one less', async () => {
+  for (const description of [ICM_TURN, ICM_FLOP]) {
+    const { geometry } = (({ utility: _utility, ...rest }) => ({ geometry: rest }))(description);
+    const general = estimateKernelBytes(prepareKernelSpot(geometry), { threads: 0, general: true }).total;
+    const chips = estimateKernelBytes(prepareKernelSpot(geometry), { threads: 0 }).total;
+    assert.notEqual(general, chips, `${description.street}: the two utilities differ in what they hold`);
+    // The preparation of the spot: at its general size, not its size in chips.
+    assert.equal(prepareKernelSpot(description, { maxBytes: general }).bytes, general);
+    assert.throws(() => prepareKernelSpot(description, { maxBytes: general - 1 }), { code: 'SOLVER_TOO_LARGE' });
+    const kernelSpot = prepareKernelSpot(description);
+    for (const threads of [0, 1, 2]) {
+      const { total } = estimateKernelBytes(kernelSpot, { threads, general: true });
+      assert.equal(total, estimateKernelBytes(kernelSpot, { threads }).total, 'the spot says its utility');
+      const fakes = fakeWorkers();
+      await assert.rejects(createWorkerSolver({ kernelSpot, threads, maxBytes: total - 1, createWorker: fakes.createWorker }), { code: 'SOLVER_TOO_LARGE' });
+      assert.equal(fakes.created.length, 0);
+      const solver = await createWorkerSolver({ kernelSpot, threads, maxBytes: total, createWorker: fakes.createWorker, ...FAST });
+      assert.equal(solver.bytes, total);
+      assert.deepEqual(await solver.close(), { confirmed: true });
+    }
+  }
+});
+
 test('a general utility on workers: the storage and the two gains of the same solve in this thread, whole or split', async () => {
   const kernelSpot = prepareKernelSpot(TURN);
   // Each player's own values differ (a mix-up of the two players changes the numbers).

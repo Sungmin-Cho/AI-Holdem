@@ -76,6 +76,20 @@ test('a showdown: the winner takes the pot and the other\'s chips, a tie splits 
   assert.ok(-all.lose[0] > all.win[0]);
 });
 
+test('nine seats, every place paid (the final table split, written out): folds and showdowns against every order of nine', () => {
+  // The cutoff (seat 6, 22.5 behind) against the big blind (seat 8, 14 behind); 9 in the pot; seven seats out of it.
+  const table = { stacks: [31, 18, 44.5, 9, 27, 12.5, 22.5, 39, 14], pot: 9, seats: [6, 8], payouts: [2800, 1850, 1350, 1050, 850, 700, 580, 450, 370] };
+  const model = icmModel(spotOf(table));
+  const end = (cutoff, blind) => table.stacks.map((stack, seat) => (seat === 6 ? cutoff : seat === 8 ? blind : stack));
+  // The big blind folds having put in 3 (amount 4.5 + 3); the cutoff calls it all in and both put in 14 (amount 18.5).
+  close(model.terminal('fold', 1, 7.5).u, expected(table, end(22.5 + 9 + 3, 11)), 'the big blind folds at 3');
+  const all = model.terminal('showdown', null, 18.5);
+  close([all.win[0], all.lose[1]], expected(table, end(22.5 + 9 + 14, 0)), 'the cutoff wins all in: the big blind is ninth');
+  close([all.lose[0], all.win[1]], expected(table, end(8.5, 14 + 9 + 14)), 'the big blind wins all in');
+  // Every place paid: busting is ninth's prize, more than nothing, and still a loss.
+  assert.ok(all.lose[1] < 0 && all.lose[1] > -(14 + 4.5));
+});
+
 test('a bust in a structure that pays every place is worth the prize of the place below the survivors', () => {
   const paid = { stacks: [8, 8, 30], pot: 6, seats: [1, 0], payouts: [5000, 3000, 2000] };
   const model = icmModel(spotOf(paid));

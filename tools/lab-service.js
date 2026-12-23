@@ -932,10 +932,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const flop = input.street === 'flop';
       let made;
       let spec;
+      let digest;
       let kernelSpot;
       try {
         made = preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
         spec = normalizeSpec(made.spec);
+        // Before the gate: a spot whose digest cannot be made is refused before any chart view is recorded for it.
+        digest = specDigest(spec);
         if (flop) {
           const { depth } = made.context;
           const { actions, maxActions, taken } = flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth });
@@ -946,13 +949,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (flop) {
         return say(made.spotKeys, send, () => {
           const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf('flop', {}));
-          return { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+          return { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
             spec: handed(spec), context: handed(made.context), estimate };
         });
       }
       let payload;
       await release(made.spotKeys, handing(send, () => {
-        payload = { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+        payload = { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
           spec: handed(spec), context: handed(made.context) };
         send(payload);
       }));
@@ -970,12 +973,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const flop = namesFlop(spotId);
       let base;
       let spec;
+      let digest;
       let kernelSpot;
       try {
         const copies = editedRanges(ranges);
         base = spotFor(spotId);
         if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
         spec = normalizeSpec({ ...base.spec, ranges: copies });
+        digest = specDigest(spec);
         // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
         // spot past the memory limit. The tree is built again when the solve starts. (A flop's tree is the one its spot
         // was made with, so its shape is taken already; whether its solve fits in memory, the solve says.)
@@ -985,13 +990,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (flop) {
         return say(base.spotKeys, send, () => {
           const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf('flop', {}));
-          return { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
+          return { spotId: keep({ spec, digest, context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
             spec: handed(spec), context: handed(context), defaults: handed(base.defaults), estimate };
         });
       }
       let payload;
       await release(base.spotKeys, handing(send, () => {
-        payload = { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
+        payload = { spotId: keep({ spec, digest, context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
           spec: handed(spec), context: handed(context), defaults: handed(base.defaults) };
         send(payload);
       }));

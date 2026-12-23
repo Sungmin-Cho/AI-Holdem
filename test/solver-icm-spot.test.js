@@ -117,6 +117,18 @@ test('a tournament spot: every seat\'s stack behind, the payouts, and the two pl
   const flopBet = round4(0.33 * (2 * OPEN + 1.5));
   assert.deepEqual(turn.spec.utility.stacks, [30, 25, round4(20 - OPEN - flopBet), round4(24 - OPEN - flopBet), 14.5, 11]);
   assert.deepEqual(turn.spec.utility.seats, [2, 3]);
+  // Two earlier streets of bets, with the ante and both blinds dead (the big blind folded): by hand, the cutoff (20) and
+  // the button (24) each put in 2.5, then 2.475 (a third of 7.5, as 0.33), then 9.3375 (0.75 of 12.45).
+  const river = presetSpot({ ...TURN, street: 'river', turnLine: 'bet75-call', board: ['Qs', '8d', '3c', '7h', '2d'], depth: 20, ante: 'bb',
+    icm: { stacks: [30, 25, 20, 24, 15, 12], payouts: [5000, 3000, 2000] } }, chartOf);
+  assert.deepEqual([river.spec.pot, river.spec.stack, river.spec.utility.stacks, river.spec.utility.seats],
+    [31.125, 5.6875, [30, 25, 5.6875, 9.6875, 14.5, 10], [2, 3]]);
+  // ... and in a three-bet pot (8.5 each): 6.435 on the flop (0.33 of 19.5), 24.2775 on the turn (0.75 of 32.37).
+  const threeBet = presetSpot({ ...TURN, potType: '3bp', street: 'river', turnLine: 'bet75-call', board: ['Qs', '8d', '3c', '7h', '2d'], depth: 60, ante: 'bb',
+    icm: { stacks: [70, 65, 60, 64, 15, 12], payouts: [5000, 3000, 2000] } }, chartOf);
+  assert.deepEqual([threeBet.spec.pot, threeBet.spec.stack, threeBet.spec.utility.stacks],
+    [80.925, 20.7875, [70, 65, 20.7875, 24.7875, 14.5, 10]]);
+  assert.deepEqual(normalizeSpec(threeBet.spec).utility, threeBet.spec.utility);
   // A spot in chips, and the same in a tournament, are different spots.
   const chips = normalizeSpec(presetSpot({ ...RIVER, depth: 10, ante: 'bb' }, chartOf).spec);
   assert.notEqual(specDigest(chips), specDigest(spec));
@@ -148,6 +160,9 @@ test('what a preset refuses, by the rule', () => {
   refused(icm([30, 25, 0, 10, 15, 12]), 'SOLVER_SPEC_INVALID', 'icm-stacks');
   refused(icm([30, 25, '20', 10, 15, 12]), 'SOLVER_SPEC_INVALID', 'icm-stacks');
   refused(icm([30, 2001, 20, 10, 15, 12]), 'SOLVER_SPEC_INVALID', 'icm-stacks');
+  // The bound is of the stack a seat starts with: 2000 is taken, a bit more is not, even when a blind would bring it under.
+  assert.deepEqual(icm([30, 25, 20, 10, 15, 2000])().spec.utility.stacks, [30, 25, 20, 7.5, 14.5, 1997.5]);
+  refused(icm([30, 25, 20, 10, 15, 2000.0001]), 'SOLVER_SPEC_INVALID', 'icm-stacks');
   refused(icm([30, 25, 20, 11, 15, 12]), 'SOLVER_SPEC_INVALID', 'icm-stacks');
   refused(icm([30, 25, 20, 10, 15, 9]), 'SOLVER_SPEC_INVALID', 'icm-stacks');
   refused(() => presetSpot({ ...RIVER, depth: 10, icm: { stacks: STACKS, payouts: 'sng-50-30-20', more: 1 } }, chartOf), 'SOLVER_SPEC_INVALID', 'icm-stacks');
@@ -250,6 +265,11 @@ test('an answer is read only from a solver of the spot\'s own game, with the mod
   const foreign = icmModel(other);
   assert.notEqual(model.key, foreign.key);
   assert.equal(icmModel(structuredClone(spec)).key, model.key, 'the key is the game, not the object');
+  // Each part of the game is in the key: the pot, a seat's stack, the payouts, which seats play.
+  const out = spec.utility.stacks.findIndex((_, seat) => !spec.utility.seats.includes(seat));
+  const others = [{ ...spec, pot: spec.pot + 0.5 }, { ...spec, utility: { ...spec.utility, stacks: spec.utility.stacks.map((value, seat) => (seat === out ? value + 1 : value)) } },
+    { ...spec, utility: { ...spec.utility, payouts: [6000, 3000, 1000] } }, { ...spec, utility: { ...spec.utility, seats: [...spec.utility.seats].reverse() } }];
+  assert.equal(new Set([model.key, ...others.map((one) => icmModel(one).key)]).size, 5);
   // The model keeps the game it was made of: what becomes of the arrays it was given does not reach it.
   // (Terminals it has not valued yet: a model remembers those it has.)
   const given = structuredClone(spec);
@@ -268,7 +288,8 @@ test('an answer is read only from a solver of the spot\'s own game, with the mod
   // cfr.js: a solver of chips, or of another model object of the same game, beside the spot's model; or another game's
   // model on both sides (the solver and the answer agree, the spot does not); or none.
   for (const [solver, utility] of [[createSolver({ tree, board, hands }), model], [createSolver({ tree, board, hands, utility: icmModel(spec) }), model],
-    [createSolver({ tree, board, hands, utility: foreign }), foreign], [createSolver({ tree, board, hands }), null]]) {
+    [createSolver({ tree, board, hands, utility: foreign }), foreign], [createSolver({ tree, board, hands }), null],
+    ...others.map((one) => icmModel(one)).map((one) => [createSolver({ tree, board, hands, utility: one }), one])]) {
     assert.throws(() => createSolution({ spec, tree, solver, hands, utility }), { code: 'SOLVER_INTERNAL' });
   }
   // ... and a chip spot is answered with no model at all.

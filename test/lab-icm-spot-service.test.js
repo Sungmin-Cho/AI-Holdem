@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createLabService } from '../tools/lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { startLabSolver } from '../tools/lab-solver-process.js';
+import { labGate } from '../tools/drill-cli.js';
 import { normalizeSpec, specDigest } from '../training/solver/spot.js';
 import { expectedAt, solveIcm } from './helpers/icm-oracle.mjs';
 import { openRun } from './helpers/lab-flop-worker.mjs';
@@ -32,7 +33,7 @@ const training = (store, name) => path.join(store, '.training', name);
 const record = (store) => (fs.existsSync(training(store, 'lab-trainer.json')) ? fs.readFileSync(training(store, 'lab-trainer.json'), 'utf8') : null);
 const codeOf = async (promise) => { try { await promise; return null; } catch (error) { return error.code ?? String(error); } };
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-const close = (actual, want, tolerance, what) => assert.ok(Math.abs(actual - want) <= tolerance, `${what}: ${actual} against ${want}`);
+const close = (actual, want, tolerance, what) => assert.ok(typeof actual === 'number' && Math.abs(actual - want) <= tolerance, `${what}: ${actual} against ${want}`);
 
 function lab(t, options = {}) {
   const store = createOwnedTempDir('lab-icm');
@@ -67,7 +68,7 @@ test('the lab\'s child solves a tournament river, turn and flop, and answers in 
     { input: { ...FLOP, depth: 10, icm: ICM }, iterations: 3, threads: 2, asked: [[[], 0, 'AA'], [[0], 1, 'QQ'], [[1], 1, 'AQo'], [[1, 1, '2c'], 0, '76s']] },
   ];
   let previous = null;
-  const seen = { outside: 0, inside: 0, graded: 0, rows: 0 };
+  const seen = { outside: 0, inside: 0, graded: {}, rows: 0 };
   for (const { input, iterations, threads, asked } of cases) {
     const spot = await edited(service, input);
     assert.equal(spot.spec.utility.kind, 'icm');
@@ -97,14 +98,17 @@ test('the lab\'s child solves a tournament river, turn and flop, and answers in 
       const best = Math.max(...want.ev);
       for (let action = 0; action < want.ev.length; action += 1) {
         const { grade } = await tagged(`grade ${input.street} ${route} ${hand} ${action}`, service.grade({ solveId: done.solveId, path: route, side, hand, action, revision: done.revision }, () => {}));
-        if (!grade.comparable) continue;
+        // Every action of these decisions has a value: each grade is a comparison.
+        assert.equal(grade.comparable, true, `${input.street} ${route} ${hand} ${action}: ${grade.reason}`);
         close(grade.gapShare, (best - want.ev[action]) / want.potValue, SHARE, `${input.street} ${route} ${hand} share of ${action}`);
-        seen.graded += 1;
+        const where = `${input.street} ${want.outside ? 'outside' : 'inside'}`;
+        seen.graded[where] = (seen.graded[where] ?? 0) + 1;
       }
     }
   }
   // Not a comparison of nothing: hands in and outside the ranges, graded, and every hand of the flop's classes.
-  assert.ok(seen.outside >= 2 && seen.inside >= 5 && seen.graded >= 15 && seen.rows >= 12, JSON.stringify(seen));
+  assert.ok(seen.outside >= 2 && seen.inside >= 5 && seen.rows >= 12, JSON.stringify(seen));
+  for (const where of ['river inside', 'river outside', 'turn inside', 'turn outside']) assert.ok(seen.graded[where] >= 2, `${where}: ${JSON.stringify(seen.graded)}`);
 });
 
 test('a tournament flop has no time estimate until its own is measured; the same flop in chips has the one it had', async (t) => {
@@ -117,14 +121,27 @@ test('a tournament flop has no time estimate until its own is measured; the same
 });
 
 test('questions of a tournament, ante or other-depth spot carry no id and are not recorded; a 100BB chip spot\'s are', async (t) => {
-  const { store, service } = lab(t, { dealSeed: () => 7 });
+  let hold = null;
+  const gate = async (dir, options) => { if (hold) await hold(); return labGate(dir, options); };
+  const { store, service } = lab(t, { dealSeed: () => 7, gate });
   const chips = await edited(service, RIVER);
   const first = await solved(service, chips.spotId, { iterations: 20 });
+  // A record with a row in it: one chip question answered.
+  const seeded = await service.deal({ solveId: first.solveId, side: 1 }, () => {});
+  assert.equal((await service.answer({ questionId: seeded.question.questionId, action: 0 }, () => {})).recorded, true);
+  assert.equal(JSON.parse(record(store)).rows.length, 1);
   const asked = await service.deal({ solveId: first.solveId, side: 1 }, () => {});
   assert.match(asked.question.questionId, /^[0-9a-f]{24}$/);
   const history = JSON.stringify(await service.trainerHistory({ period: 'all' }, () => {}));
   const bytes = record(store);
-  let previous = first.solveId;
+  // An answer to the chip question, held at the gate while a tournament solve takes the chip solve's place: refused,
+  // nothing written, nothing sent.
+  let previous;
+  hold = async () => { hold = null; previous = (await solved(service, (await service.spot({ ...RIVER, depth: 10, icm: ICM }, () => {})).spotId, { iterations: 12, replace: first.solveId })).solveId; };
+  const sent = [];
+  assert.equal(await codeOf(service.answer({ questionId: asked.question.questionId, action: 0 }, (payload) => sent.push(payload))), 'LAB_NOT_FOUND');
+  assert.deepEqual([sent, record(store)], [[], bytes]);
+  assert.equal(typeof previous, 'string', 'the tournament solve took its place while the answer waited');
   // Each alone (a tournament spot at the 100BB of a chip spot, no ante: the button has 100 and the big blind more), then together.
   const deep = { stacks: [130, 125, 120, 100, 115, 112], payouts: 'sng-50-30-20' };
   for (const input of [{ ...RIVER, icm: deep }, { ...RIVER, ante: 'bb' }, { ...RIVER, depth: 40 }, { ...RIVER, depth: 10, ante: 'bb', icm: ICM }]) {
@@ -146,7 +163,7 @@ test('questions of a tournament, ante or other-depth spot carry no id and are no
   const again = await solved(service, chips.spotId, { iterations: 20, replace: previous });
   const fresh = await service.deal({ solveId: again.solveId, side: 1 }, () => {});
   await service.answer({ questionId: fresh.question.questionId, action: 0 }, () => {});
-  assert.equal(JSON.parse(record(store)).rows.length, 1);
+  assert.equal(JSON.parse(record(store)).rows.length, 2);
   assert.notEqual(JSON.stringify(await service.trainerHistory({ period: 'all' }, () => {})), history);
 });
 
@@ -192,9 +209,40 @@ test('HTTP: a tournament spot, its refusals by reason, and its fields at the doo
   // a chip spot is (before the gate: what was asked, nothing of the chart).
   assert.deepEqual(await ask('POST', 'spot', { ...RIVER, depth: 10, ante: 'bb', icm: ICM }), { status: 409, body: { ok: false, code: 'GRID_LOCKED' } });
   assert.deepEqual(await ask('POST', 'spot', { ...RIVER, depth: 10 }), { status: 409, body: { ok: false, code: 'GRID_LOCKED' } });
+  assert.deepEqual(await ask('POST', 'spot', { ...FLOP, depth: 10, icm: ICM }), { status: 409, body: { ok: false, code: 'GRID_LOCKED' } });
   assert.deepEqual(await refused({ ...RIVER, depth: 10, icm: { ...ICM, payouts: 'winner-take-all' } }), invalid('icm-chip'));
   assert.deepEqual(await refused({ ...RIVER, depth: 5, flopLine: 'bet75-call', turnLine: 'bet75-call' }), invalid('depth'));
   assert.equal(JSON.stringify(files()), before, 'nothing was written');
+});
+
+test('HTTP: a flop tree whose raise cap is written -0 is the spot of 0; one refused for what was asked records nothing', async (t) => {
+  // Raw JSON: JSON.stringify writes -0 as 0, so the bodies are written out by hand.
+  const body = (maxRaises, bet = '0.5') => `{"seated":3,"potType":"srp","opener":"BTN","defender":"BB","street":"flop","board":["Ks","9d","4c"],"depth":5,`
+    + `"icm":{"stacks":[5,10,12],"payouts":[6500,3500]},"tree":{"bet":[${bet}],"raise":[],"maxRaises":${maxRaises}}}`;
+  assert.equal(JSON.parse(body('-0')).tree.maxRaises, -0);
+  const made = [];
+  for (const maxRaises of ['-0', '0']) {
+    const { store, service } = lab(t);
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
+    t.after(() => handle.close());
+    const raw = async (text) => {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/spot`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json' }, body: text });
+      return { status: response.status, body: JSON.parse(await response.text()) };
+    };
+    const written = () => (fs.existsSync(path.join(store, '.training')) ? fs.readdirSync(path.join(store, '.training')).sort() : []);
+    const refused = await raw(body(maxRaises, '0'));
+    assert.deepEqual([refused.status, refused.body.code], [400, 'LAB_SPEC_INVALID'], JSON.stringify(refused.body));
+    assert.deepEqual(written(), [], 'nothing of the chart is recorded for a spot refused for what was asked');
+    const spot = await raw(body(maxRaises));
+    assert.equal(spot.status, 200, JSON.stringify(spot.body));
+    assert.equal(spot.body.spec.tree.maxRaises, 0);
+    made.push({ spec: spot.body.spec, estimate: spot.body.estimate, written: written() });
+  }
+  // The same spot, and the same chart views recorded for it.
+  assert.equal(specDigest(normalizeSpec(made[0].spec)), specDigest(normalizeSpec(made[1].spec)));
+  assert.deepEqual(made[0].estimate, made[1].estimate);
+  assert.deepEqual(made[0].written, made[1].written);
+  assert.ok(made[0].written.length > 0, 'the chart views are recorded once the spot is sent');
 });
 
 test('a tournament solve whose child is lost says nothing of what it had: no value, question or grade, nothing recorded', async (t) => {
@@ -212,8 +260,10 @@ test('a tournament solve whose child is lost says nothing of what it had: no val
     for (let k = 0; (await service.status(done.solveId)).state !== 'failed'; k += 1) { assert.ok(k < 400, 'the loss is seen'); await sleep(15); }
     const sent = [];
     const asked = [() => service.node({ solveId: done.solveId, path: [], revision: done.revision }, (payload) => sent.push(payload)),
-      ...(input.street === 'flop' ? [] : [() => service.deal({ solveId: done.solveId, side: 0 }, (payload) => sent.push(payload)),
-        () => service.grade({ solveId: done.solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision }, (payload) => sent.push(payload))])];
+      () => service.node({ solveId: done.solveId, path: [], detail: 'AA', revision: done.revision }, (payload) => sent.push(payload)),
+      () => service.deal({ solveId: done.solveId, side: 0 }, (payload) => sent.push(payload)),
+      () => service.grade({ solveId: done.solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision }, (payload) => sent.push(payload))];
+    // (A flop's trainer and grade, and a turn's class detail, are refused as for any failed solve: nothing is read.)
     for (const ask of asked) assert.equal(await codeOf(ask()), 'LAB_FAILED', input.street);
     assert.equal(sent.some((payload) => payload?.node || payload?.question || payload?.grade), false, input.street);
     assert.equal(record(store), bytes);

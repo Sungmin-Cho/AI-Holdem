@@ -15,7 +15,10 @@ import { expectedAt, otherFoldsNow, solveIcm, worth } from './helpers/icm-oracle
 import { chartOf } from './helpers/solver-kernel-fixtures.mjs';
 import { naiveLocate } from './helpers/solver-oracle.mjs';
 
-const close = (actual, want, tolerance, what) => assert.ok(Math.abs(actual - want) <= tolerance, `${what}: ${actual} against ${want}`);
+const close = (actual, want, tolerance, what) => assert.ok(typeof actual === 'number' && Math.abs(actual - want) <= tolerance, `${what}: ${actual} against ${want}`);
+// The display band of a share (solution.js DISPLAY_BANDS, written out): null when a share is this near an edge.
+const EDGE = 1e-6;
+const bandOf = (share) => (Math.abs(share - 0.01) <= EDGE || Math.abs(share - 0.05) <= EDGE ? null : share <= 0.01 ? 'close' : share <= 0.05 ? 'clear' : 'wide');
 // A node's values are shown to the third decimal; a grade's share is not rounded.
 const SHOWN = 5e-4 + 1e-9;
 
@@ -73,6 +76,7 @@ test('a turn of a tournament spot: every action of hands in and outside the rang
     [[1, 1, '2c'], 0, [['Ah', 'Kh'], ['Ad', 'Ks'], ['Qc', 'Qd'], ['5c', '5d']]],
   ];
   const committed = new Set();
+  const banded = new Set();
   let outside = 0;
   let inside = 0;
   for (const [path, side, hands] of QUERIES) {
@@ -86,16 +90,31 @@ test('a turn of a tournament spot: every action of hands in and outside the rang
       want.ev.forEach((value, a) => close(view.hand.ev[a], value, SHOWN, `${path} ${hand} action ${a}`));
       // Every action's gap, unrounded, of the pot's worth to this player here.
       const best = Math.max(...want.ev);
-      // (every action has a value here, so every grade is comparable)
+      // (every action has a value here, so every grade is comparable). The band is of the share of what the pot is worth
+      // to the player (a hand outside the range has none; nor has a solve not converged).
       want.ev.forEach((value, action) => {
         const graded = solved.solution.grade(path, { side, hand, action, converged: true });
         assert.equal(graded.comparable, true, `${path} ${hand} action ${action}`);
-        close(graded.exact.gapShare, (best - value) / want.potValue, 1e-6, `${path} ${hand} gap of ${action}`);
+        const share = (best - value) / want.potValue;
+        close(graded.exact.gapShare, share, 1e-6, `${path} ${hand} gap of ${action}`);
+        const band = want.outside ? null : bandOf(share);
+        if (want.outside || band !== null) {
+          assert.equal(graded.band, band, `${path} ${hand} band of ${action}`);
+          if (band !== null) banded.add(band);
+        }
+        assert.equal(solved.solution.grade(path, { side, hand, action, converged: false }).band, null);
       });
     }
   }
   assert.deepEqual([outside, inside], [9, 16], 'both kinds of hand were asked about');
   assert.deepEqual([...committed], ['1,2', '1,1,2c'], 'decisions after chips went in on this street');
+  assert.deepEqual([...banded].sort(), ['clear', 'close', 'wide'], 'every band was asked about');
+  // Where the band is of what the pot is worth, not of the pot: the call of 7h6h facing a bet is 'wide' at about 5.8% of
+  // the pot's worth to the caller, 'clear' at 4.5% of the pot itself.
+  const at = solved.solution.grade([1], { side: 1, hand: ['7h', '6h'], action: 0, converged: true });
+  assert.equal(at.band, 'wide');
+  const node = solved.solution.node([1], { side: 1, hand: ['7h', '6h'] });
+  assert.ok(at.exact.gapShare * expectedAt(solved, [1], 1, ['7h', '6h']).potValue / node.pot <= 0.05, 'in chips the band would be clear');
 });
 
 test('the same spot in chips is answered as before, and a spot is answered with its own model only', () => {

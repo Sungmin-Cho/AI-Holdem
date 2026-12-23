@@ -224,6 +224,8 @@ function icmStarts(icm, seats, sides, depth) {
   const { stacks } = icm;
   if (!Array.isArray(stacks) || stacks.length !== seats.length) throw refused('icm-stacks', 'one stack per seat');
   const starts = Array.from({ length: stacks.length }, (_, seat) => stacks[seat]);
+  // The bound is of what a seat starts the hand with (what it has behind is never more): a request is refused by what
+  // it says, before anything is taken off.
   if (!starts.every((value) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= SPOT_LIMITS.maxStackBb)) {
     throw refused('icm-stacks', 'a stack');
   }
