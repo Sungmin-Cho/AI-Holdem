@@ -49,9 +49,12 @@ function matcher(raw, template) {
   return { test: (name) => re.test(name), score: parts.join('').length };
 }
 
-function main(argv = process.argv.slice(2)) {
-const [logPath, testDir] = argv;
-const files = fs.readdirSync(testDir).filter((f) => f.endsWith('.test.js')).sort();
+// Per-file wall time of one job log. `only`, when given, is the list of test files the job ran (its shard's, which
+// the layout of the run's commit says): a TAP name is then matched to one of those only, so a name two files share
+// (app-command-store's and app-recovery-exit's) cannot land on a file that was not in the job (#473).
+export function measure(logText, testDir, { only = null } = {}) {
+const present = fs.readdirSync(testDir).filter((f) => f.endsWith('.test.js')).sort();
+const files = only ? present.filter((f) => only.includes(f)) : present;
 const nameRe = /\b(?:test|it)\s*\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`)/g;
 const patterns = new Map();
 for (const f of files) {
@@ -65,7 +68,7 @@ for (const f of files) {
 // Best score a file reaches for this TAP name; -1 when none of its names match.
 const score = (f, name) => patterns.get(f).reduce((best, p) => (p.test(name) && p.score > best ? p.score : best), -1);
 // Actions API logs use CRLF.
-const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+const lines = logText.split(/\r?\n/);
 const tsRe = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z) (.*)$/;
 const events = [];
 for (const line of lines) {
@@ -110,12 +113,18 @@ for (const e of events) {
 }
 if (cur && !cur.end) cur.end = events.at(-1).ts;
 const rows = spans.map((s) => ({ ...s, min: (s.end - s.start) / 60000 }));
+const missing = files.filter((f) => !rows.some((r) => r.file === f));
+return { rows, unmatched, files, missing };
+}
+
+function main(argv = process.argv.slice(2)) {
+const [logPath, testDir] = argv;
+const { rows, unmatched, files, missing } = measure(fs.readFileSync(logPath, 'utf8'), testDir);
 const total = rows.reduce((a, r) => a + r.min, 0);
 console.log(`files seen: ${rows.length}/${files.length}  total: ${total.toFixed(1)} min  unmatched subtests: ${unmatched}`);
 for (const r of [...rows].sort((a, b) => b.min - a.min)) {
   console.log(`${r.min.toFixed(2).padStart(7)} min  ${r.file.padEnd(44)} tests=${String(r.tests).padStart(3)} skip=${String(r.skips).padStart(2)} fail=${r.fails.length}${r.cancelled ? ' CANCELLED' : ''}`);
 }
-const missing = files.filter((f) => !rows.some((r) => r.file === f));
 console.log(`\nnot reached: ${missing.length}`); if (missing.length) console.log(missing.join(', '));
 console.log('\nfailures by file:');
 for (const r of rows) for (const f of r.fails) console.log(`  ${r.file}: ${f}`);
