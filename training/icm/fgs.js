@@ -80,7 +80,9 @@ const CLASS_INDEX = new Map(HAND_CLASSES.map((name, cls) => [name, cls]));
 const PURPOSE = Object.freeze({ deal: 0, action: 1, hero: 2 });
 
 // The deficit form is used only by a seat that is much nearer to first prize than to the floor: it takes a sum over every
-// lower place, whose rounding is noise for a payoff that is constant, so it must buy at least this factor of precision.
+// lower place, whose rounding is noise for a payoff that is constant, so it is used only when the seat is more than this
+// factor nearer (at exactly the factor the excess form is kept). The factor is a tuning constant: it weighs the precision
+// gained against the extra sum, and no test asserts the number for its own sake (the boundary test is written for it).
 const DEFICIT_FACTOR = 16;
 
 // Rounding noise of a value. The terms of an ICM sum (prizes x probabilities, in `excess` or `deficit` form) are never
@@ -91,6 +93,8 @@ const DEFICIT_FACTOR = 16;
 const EPS = 2 ** -52;
 const errorUnits = (n) => 5 * n * 2 ** (n - 1) + 2 * n;
 const noiseOf = (roster, depth, largest) => (errorUnits(roster) + 4 * (depth + 1)) * EPS * largest;
+// (`largest` here may include the largest gain of a decision, which never exceeds the larger of the two actions' values:
+// every value of a domain is non-negative, so a difference of two of them is no larger than the larger one.)
 // The running mean adds `n` terms of size at most `largest`, each add rounded (a bound that does not assume the order or
 // the cancellation of the terms), and a reported value adds the prize offset back to a centred one (one more rounding of
 // either size).
@@ -190,8 +194,9 @@ function endStacks(start, nets, seats) {
 }
 
 /** The pieces of the rules the tests look at on their own (not part of the service contract). */
-// Test seam: a function that sees the settled state of every scoring sample (the exact whole-chip stacks), so a test can value
-// them in exact arithmetic. It is set only inside `probing` and is null in every other call.
+// Test seam: a function that sees the settled state of every scoring sample (the exact whole-chip stacks, and the stacks
+// before and after every hand played, where the busts are), so a test can value them in exact arithmetic. It is set only
+// inside `probing` and is null in every other call.
 let probe = null;
 
 export const fgsRules = Object.freeze({
@@ -280,7 +285,7 @@ function readRequest(raw, decision) {
   // A value is a sum of prizes weighted by place probabilities; two exact rewritings keep a small difference between two
   // actions from drowning in the rounding of a large prize. `excess` values the prizes above the last place when every
   // place is paid (everybody gets that much); `deficit` values what a seat falls short of first place. A seat is valued in
-  // the one in which its table value is at least 16 times nearer to zero (floating point is finest there), the excess form otherwise: value = floor + excess value =
+  // the one in which its table value is more than 16 times nearer to zero (floating point is finest there), the excess form otherwise: value = floor + excess value =
   // top - deficit value. The policies are still solved for the prizes as they are.
   const top = prizes[0];
   const floor = prizes.length === roster ? prizes[prizes.length - 1] : 0;
@@ -475,7 +480,9 @@ function createEngine(request, counters) {
     }
     const survivors = [];
     next.forEach((chips, seat) => { if (chips > 0) survivors.push(seat); });
-    return { stacks: next, bank, button: survivors.length > 0 ? nextButton(survivors, state.button) : state.button };
+    const settled = { stacks: next, bank, button: survivors.length > 0 ? nextButton(survivors, state.button) : state.button };
+    if (probe !== null) settled.hands = [...(state.hands ?? []), { start: state.stacks.slice(), end: next.slice() }];
+    return settled;
   }
 
   /** What each seat is worth after the rollout, in the domain of that seat (see readRequest): `sign` of the value above `offset`. */
@@ -533,6 +540,8 @@ const rootOf = (request) => ({
 
 /**
  * The FGS of every seat: `{ stacks, button, blinds, prizes, depth, samples?, seed?, maxSolves?, pairTable }`.
+ * Exception to the output contract: a value of depth 0 is `icmEquities` itself, exact by the definition of the shared
+ * ICM, so it carries no `resolution`; every value of depth 1 or more (and of `fgsDecision`) does.
  * Returns `{ depth, samples, seed, values: [{ seat, value, se }], solves, unconverged, truncated: { range, policySet },
  * lowCoverage, outsideModel, decisionVisits, assumptions }` (`decisionVisits`: the decisions the rollouts passed, what `outsideModel` is a share of; a decision also says `heroOutside`). Depth 0 is `icmEquities` itself, defined on every input.
  */
@@ -581,7 +590,7 @@ export function fgs(raw) {
   const m2 = new Float64Array(request.roster);
   for (let sample = 0; sample < request.samples; sample += 1) {
     const settled = rolloutState(engine, request, root, 0, { phase: 1, sample, attempt: 0 }, false, scoring);
-    if (probe !== null) probe({ kind: 'fgs', sample, stacks: settled.stacks.slice() });
+    if (probe !== null) probe({ kind: 'fgs', sample, stacks: settled.stacks.slice(), hands: settled.hands ?? [] });
     const values = engine.leafOf(settled);
     const n = sample + 1;
     for (let seat = 0; seat < request.roster; seat += 1) {
@@ -700,12 +709,19 @@ export function fgsDecision(raw) {
   const one = { fold: moments(), shove: moments(), gain: moments() };
   const deep = { fold: moments(), shove: moments(), gain: moments() };
   const scored = accepted(1, request.samples, false, (fold, shove, ctx) => {
-    if (probe !== null) probe({ kind: 'decision', sample: ctx.sample, fold: fold.stacks.slice(), shove: shove.stacks.slice() });
     const a1 = engine.leafOf(fold)[request.hero];
     const b1 = engine.leafOf(shove)[request.hero];
     push(one.fold, a1); push(one.shove, b1); push(one.gain, b1 - a1);
-    const aN = continueRollout(engine, request, fold, 1, ctx, false, scoring)[request.hero];
-    const bN = continueRollout(engine, request, shove, 1, ctx, false, scoring)[request.hero];
+    const foldEnd = rolloutState(engine, request, fold, 1, ctx, false, scoring);
+    const shoveEnd = rolloutState(engine, request, shove, 1, ctx, false, scoring);
+    if (probe !== null) {
+      probe({
+        kind: 'decision', sample: ctx.sample, fold: fold.stacks.slice(), shove: shove.stacks.slice(),
+        foldLast: foldEnd.stacks.slice(), shoveLast: shoveEnd.stacks.slice(), foldHands: foldEnd.hands, shoveHands: shoveEnd.hands,
+      });
+    }
+    const aN = engine.leafOf(foldEnd)[request.hero];
+    const bN = engine.leafOf(shoveEnd)[request.hero];
     push(deep.fold, aN); push(deep.shove, bN); push(deep.gain, bN - aN);
   });
   if (scored.count < FGS_LIMITS.minAccepted) throw new FgsError('FGS_HISTORY_UNREACHED', `only ${scored.count} of ${scored.attempts} deals matched the history`, { accepted: scored.count, attempts: scored.attempts });
