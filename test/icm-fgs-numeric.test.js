@@ -330,9 +330,9 @@ function drawDeep(rand, seats) {
 const EVERY_DEPTH = process.env.ICM_FGS_DEEP === '1';
 // Four seats with all places paid: a seat busted in an earlier hand holds a banked prize above the floor. With three seats
 // only the worst place can bust before the last hand, and its excess over the floor is nothing, so a lost bank would not show.
-// Table values only: both APIs bank in the same rollout, the table already shows a lost bank, and the decision would nearly
-// double the case's time.
-const BANKED = [4, 3, { stacks: [3, 3, 12, 12], prizes: [50, 30, 15, 5], bb: 2, button: 0, seed: 5, hand: 'AKs', tableOnly: true }];
+// CI checks its table values only: both APIs bank in the same rollout, the table already shows a lost bank, and the decision
+// would nearly double the case's time. The run of every depth checks the decision too.
+const BANKED = [4, 3, { stacks: [3, 3, 12, 12], prizes: [50, 30, 15, 5], bb: 2, button: 0, seed: 5, hand: 'AKs', tableOnly: !EVERY_DEPTH }];
 const DEEP = EVERY_DEPTH
   ? [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4], BANKED]
   : [[2, 8], [3, 3], BANKED];
