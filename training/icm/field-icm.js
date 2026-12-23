@@ -301,6 +301,9 @@ export function estimateFieldModels(raw, options = {}) {
     // distances are taken on the excess over the guaranteed prize (the floor is common to both runs)
     const a = seat.equity.excess;
     const b = spread.seats[i].equity.excess;
+    // (The two runs are taken as independent. Only a forced sampler on a field of one player samples both from the same
+    // seed and the same one group, so their draws are shared; the covariance left out is positive, so this overstates the
+    // standard error of the gap. The public path never forces the sampler.)
     const gapSe = Math.sqrt(seat.equity.se ** 2 + spread.seats[i].equity.se ** 2);
     // `diff` is signed (the spread model minus the equal-stack one); `gap` is its absolute value
     return {

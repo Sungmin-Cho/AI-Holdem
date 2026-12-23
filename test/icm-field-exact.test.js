@@ -9,6 +9,25 @@ import { createRng } from '../training/icm/prng.js';
 const near = (a, b, tolerance, what) => assert.ok(Math.abs(a - b) <= tolerance, `${what}: ${a} vs ${b}`);
 const sum = (list) => list.reduce((x, y) => x + y, 0);
 
+// How far the exact sum of the doubles of `values` is from `whole`, relative to `whole`. The sum is taken in units of
+// 2^-1074 (every finite non-negative double is a whole number of them), so that the check adds no rounding of its own.
+const unitsOf = (value) => {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, value);
+  const bits = view.getBigUint64(0);
+  const exponent = (bits >> 52n) & 0x7ffn;
+  const fraction = bits & 0xfffffffffffffn;
+  return exponent === 0n ? fraction : (fraction | 0x10000000000000n) << (exponent - 1n);
+};
+const relativeSumError = (values, whole) => {
+  const gap = values.reduce((total, value) => total + unitsOf(value), 0n) - unitsOf(whole);
+  return Number((gap < 0n ? -gap : gap) * 10n ** 30n / unitsOf(whole)) / 1e30;
+};
+// The largest error of that sum measured for up to twenty equal stacks (whole and fractional, short and full payout lists)
+// is 1.9e-15 of the pool; without the carried low bits it is up to 6.7e-12.
+const MEASURED_SUM_ERROR = 1.9e-15;
+const SUM_ERROR_MARGIN = 5;
+
 test('the oracle is exactly shared/icm.js for 1 to 9 players (bit for bit), and keeps the order of the sums', () => {
   const rng = createRng(2024);
   for (let n = 1; n <= 9; n += 1) {
@@ -34,7 +53,7 @@ test('the oracle reproduces the hand-computed Malmuth-Harville values of the epi
 test('the oracle goes to 20 players, refuses 21 and every bad input', () => {
   assert.equal(ORACLE_MAX_PLAYERS, 20);
   const twenty = oracleEquities(Array.from({ length: 20 }, (_, i) => 10 + i), [100, 60, 40, 20]);
-  near(sum(twenty), 220, 1e-9, 'twenty players share the pool');
+  assert.ok(relativeSumError(twenty, 220) <= MEASURED_SUM_ERROR * SUM_ERROR_MARGIN, 'twenty players share the pool');
   const refuse = (stacks, prizes) => assert.throws(() => oracleEquities(stacks, prizes), (e) => e.code === 'FIELD_ICM_INVALID');
   refuse(new Array(21).fill(1), [1]);
   refuse([], [1]);
@@ -46,6 +65,27 @@ test('the oracle goes to 20 players, refuses 21 and every bad input', () => {
   refuse([1, 1], [-1]);
   refuse([1, 1], [2 ** 53]);
   refuse('12', [1]);
+});
+
+test('past nine players every equity carries the low bits of its sum: eleven, twelve and twenty equal stacks give the pool back to 1e-14 of it', () => {
+  // the plain sums miss the bound from eleven equal stacks on (1.6e-14 of the pool at eleven, 3.4e-12 at twenty)
+  for (const n of [11, 12, 20]) {
+    const lists = {
+      'four places': [100, 60, 40, 20],
+      'every place, falling': Array.from({ length: n }, (_, i) => 1000 * (n - i)),
+      'every place, nearly flat': Array.from({ length: n }, (_, i) => 100000 - i),
+      'every place, huge': Array.from({ length: n }, (_, i) => Math.floor(1e14 / (i + 1))),
+      'every place, falling, huge': Array.from({ length: n }, (_, i) => (n - i) * 1e12),
+      'every place, one unit': new Array(n).fill(1),
+    };
+    for (const [name, prizes] of Object.entries(lists)) {
+      for (const stack of [1000, 7, 0.3]) {
+        const got = oracleEquities(new Array(n).fill(stack), prizes);
+        const error = relativeSumError(got, sum(prizes));
+        assert.ok(error <= MEASURED_SUM_ERROR * SUM_ERROR_MARGIN, `${n} players, ${name}, stacks of ${stack}: ${error}`);
+      }
+    }
+  }
 });
 
 test('the equal-field DP is the oracle on the same players written out (cases: seats, field size, payouts, K = N, no payout past 1st)', () => {

@@ -222,6 +222,14 @@ test('review i1: depth 0 has its own note and assumptions (nothing about samplin
   assert.match(view.horizons[1].title, /깊이 2 뒤/);
 });
 
+test('a depth-0 answer carries no resolution and is shown as the exact values, not judged by the resolution rule', () => {
+  const answer = fgs({ ...FGS, depth: 0 });
+  assert.ok(answer.values.every((row) => !('resolution' in row)), 'the contract of depth 0');
+  const view = fgsView({ kind: 'fgs', ...answer });
+  assert.equal(view.exact, true);
+  assert.deepEqual(view.values.map((row) => row.cell), answer.values.map((row) => ({ text: String(row.value), gray: false, note: null })));
+});
+
 test('review i2: a sampled estimate has the decimals its error needs, an exact value is in full, a share keeps a positive error, and the resolution is told', () => {
   // a value of a billion with an error of 0.1 is not shown as a rounded billion; fold and shove differ by the gain that is shown
   const big = fgs({ ...FGS, prizes: [1000000030, 1000000010, 1000000000], depth: 1, samples: 100, seed: 1 });

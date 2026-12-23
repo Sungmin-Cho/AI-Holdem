@@ -63,16 +63,25 @@ function snapshotCell(cell, needField) {
 const invalid = (message) => new FieldIcmError('FIELD_ICM_INVALID', message);
 const snapshotCells = (cells, needField) => readList(cells, 1, 100000, 'cells must be a list', invalid).map((cell) => snapshotCell(cell, needField));
 
-// A sum with the lost low bits carried (Neumaier): a huge table stack must not round the small stacks behind it away.
-function compensatedSum(values) {
-  let sum = 0;
-  let lost = 0;
+// The exact sum of positive finite doubles, in units of 2^-1074 (every finite double is a whole number of them): a sum
+// of doubles is rounded, so `2^52 + 0.25` would pass a whole-number check after it.
+function exactUnits(values) {
+  const view = new DataView(new ArrayBuffer(8));
+  let units = 0n;
   for (const value of values) {
-    const next = sum + value;
-    lost += Math.abs(sum) >= Math.abs(value) ? (sum - next) + value : (value - next) + sum;
-    sum = next;
+    view.setFloat64(0, value);
+    const bits = view.getBigUint64(0);
+    const exponent = (bits >> 52n) & 0x7ffn;
+    const fraction = bits & 0xfffffffffffffn;
+    units += exponent === 0n ? fraction : (fraction | 0x10000000000000n) << (exponent - 1n);
   }
-  return sum + lost;
+  return units;
+}
+
+// The number of chips `units` stands for, or null when it is not a whole safe number of chips.
+function wholeChips(units) {
+  const chips = units >> 1074n;
+  return chips << 1074n === units && chips <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(chips) : null;
 }
 
 /**
@@ -208,11 +217,11 @@ export function buildModelTable({ cells, samples, seed }) {
       const all = [...cell.stacks, ...cell.fieldStacks];
       const floor = cell.prizes.length < all.length ? 0 : cell.prizes[cell.prizes.length - 1];
       const truth = oracleEquities(all, cell.prizes.map((p) => p - floor)); // the excess over the guaranteed prize
-      // table (whole chips) and field apart: one addition, exact when both subtotals and the total are whole chips
-      const tableChips = compensatedSum(cell.stacks);
-      const fieldChips = compensatedSum(cell.fieldStacks);
-      const totalChips = tableChips + fieldChips;
-      if (!(Number.isSafeInteger(tableChips) && Number.isSafeInteger(fieldChips) && Number.isSafeInteger(totalChips))) throw invalid('the chips of the table and of the field must each add up to a whole safe number of chips');
+      // table (whole chips) and field apart, on their exact sums
+      const tableUnits = exactUnits(cell.stacks);
+      const fieldUnits = exactUnits(cell.fieldStacks);
+      const totalChips = wholeChips(tableUnits + fieldUnits); // a whole total and a whole field leave a whole table
+      if (wholeChips(fieldUnits) === null || totalChips === null) throw invalid('the chips of the table and of the field must each add up to a whole safe number of chips');
       const models = estimateFieldModels({
         players: all.length, totalChips, table: { stacks: cell.stacks, hero: cell.hero }, prizes: cell.prizes, samples, seed,
       }, { minPlayers: 2 });
