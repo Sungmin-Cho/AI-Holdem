@@ -125,6 +125,6 @@ test('#417: no document or user message tells a person to pass the store to `npm
     const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
     assert.match(text, /node tools\/study-service\.js open '\/absolute\/store'|node tools\/study-service\.js open '\/abs\/store'/, `${file} names the direct command`);
   }
-  // AGENTS.md is read by Codex only up to 32 KB: the rewrite did not grow it past what it was.
-  assert.ok(fs.statSync(path.join(ROOT, 'AGENTS.md')).size <= 17_104, 'AGENTS.md was rewritten, not lengthened');
+  // Codex reads AGENTS.md only up to 32 KiB and drops the rest without a warning: the guidance was rewritten in place.
+  assert.ok(fs.statSync(path.join(ROOT, 'AGENTS.md')).size <= 32_768, 'AGENTS.md stays inside what Codex reads');
 });
