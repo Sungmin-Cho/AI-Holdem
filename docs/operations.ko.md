@@ -347,7 +347,7 @@ node --test
 
 인자 없이 실행한다. **`node --test test/`처럼 디렉터리 인자를 주면 Node v26에서 실패하므로 금지.** 단건은 `node --test test/<파일>.test.js`.
 
-CI는 프로세스·락 통합 테스트끼리의 교차 부하를 피하기 위해 테스트 파일만 직렬화하는 `npm run test:ci`를 사용한다. Windows는 8샤드다. 각 테스트가 내부에서 만드는 동시성·race는 그대로 검증한다.
+CI는 프로세스·락 통합 테스트끼리의 교차 부하를 피하기 위해 테스트 파일만 직렬화하는 `npm run test:ci`를 사용한다. Windows는 10샤드다. 각 테스트가 내부에서 만드는 동시성·race는 그대로 검증한다.
 
 멀티플레이 브라우저 저니(`npm run test:multiplayer:browser`)는 접속 가능한 LAN IPv4가 필요하며, 없으면 실패로 종료한다.
 
