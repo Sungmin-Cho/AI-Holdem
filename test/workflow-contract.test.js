@@ -103,10 +103,10 @@ test('a condition is evaluated for the leg: matrix equality, always(), and nothi
   }
 });
 
-test('the real workflow expands to 8 Linux legs, 18 Windows legs and the three required checks', () => {
+test('the real workflow expands to 8 Linux legs, 20 Windows legs and the three required checks', () => {
   const wf = wfOf(TEXT);
   assert.equal(jobLegs(wf, 'test').length, 8);
-  assert.equal(jobLegs(wf, 'windows').length, 18);
+  assert.equal(jobLegs(wf, 'windows').length, 20);
   assert.deepEqual(jobLegs(wf, 'linux-suite').map((leg) => leg.name), ['Node 20.x (ubuntu-latest)', 'Node 22.x (ubuntu-latest)']);
   assert.deepEqual(jobLegs(wf, 'windows-suite').map((leg) => leg.name), ['Windows suite']);
   // The fresh-retry step runs on one leg of each Node version and the gate pair only on rest.
