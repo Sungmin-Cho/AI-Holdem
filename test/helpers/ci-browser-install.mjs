@@ -14,18 +14,31 @@ export const ATTEMPTS = [
   { capMs: 3.5 * 60_000, dropAzureMirror: false },
   { capMs: 6 * 60_000, dropAzureMirror: true },
 ];
-export const GRACE_MS = 5_000; // TERM to KILL, and again from KILL to giving up
+export const GRACE_MS = 4_000; // TERM to KILL, and again from KILL to giving up
 export const MIRROR_CAP_MS = 5_000;
 export const LOCK_WAIT_MS = 10_000;
 export const CONFIGURE_CAP_MS = 30_000;
-// The longest the step can take; the workflow's timeout-minutes is a backstop at or above it.
-export const STEP_BUDGET_MS = ATTEMPTS.reduce((sum, attempt) => sum + attempt.capMs + 2 * GRACE_MS, 0)
-  + (MIRROR_CAP_MS + 2 * GRACE_MS) + LOCK_WAIT_MS + (CONFIGURE_CAP_MS + 2 * GRACE_MS);
+// The longest the step can take (each command: its cap, then two graces); the workflow's timeout-minutes is at
+// or above it, so the step is not cut before the helper has written its record.
+export const STEP_BUDGET_MS = [...ATTEMPTS.map((attempt) => attempt.capMs), MIRROR_CAP_MS, LOCK_WAIT_MS, CONFIGURE_CAP_MS]
+  .reduce((sum, capMs) => sum + capMs + 2 * GRACE_MS, 0);
 export const MIRROR_LIST = '/etc/apt/apt-mirrors.txt';
 export const APT_LOCKS = ['/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock', '/var/lib/apt/lists/lock', '/var/cache/apt/archives/lock'];
-// dpkg and apt hold fcntl locks, which flock(1) does not see.
-const LOCK_PROBE = 'import fcntl, sys\nfor p in sys.argv[1:]:\n    with open(p, "a") as f:\n        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n';
-const LOCK_PROBES = 5;
+// dpkg and apt hold fcntl locks, which flock(1) does not see. Exits 0 once every lock can be taken, 1 when one
+// is still held after argv[1] seconds.
+export const LOCK_PROBE = `import fcntl, sys, time
+deadline = time.monotonic() + float(sys.argv[1])
+while True:
+    try:
+        for p in sys.argv[2:]:
+            with open(p, "a") as f:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except (BlockingIOError, PermissionError):
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(min(0.5, float(sys.argv[1]) / 10))
+`;
 
 /** The mirror list without the azure mirror, or null when there is nothing to drop or nothing would remain. */
 export function withoutAzureMirror(text) {
@@ -52,18 +65,18 @@ export function membersOf(leader, rows, seen = new Set()) {
 }
 
 // apt-get runs as root below a sudo, so the runner user cannot signal it: the runner signals with sudo.
-function sudoSignal(name, targets) {
-  try { execFileSync('sudo', ['kill', `-${name}`, '--', ...targets.map(String)], { stdio: 'ignore' }); } catch { /* some already gone */ }
+function sudoSignal(name, targets, timeout) {
+  try { execFileSync('sudo', ['kill', `-${name}`, '--', ...targets.map(String)], { stdio: 'ignore', timeout }); } catch { /* some already gone */ }
 }
 
-const readProcessTable = () => execFileSync('ps', ['-e', '-o', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8' });
+const readProcessTable = (timeout) => execFileSync('ps', ['-e', '-o', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8', timeout });
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
 // TERM, then KILL, to the whole process group and to any descendant that left it. Returns what is still alive.
 async function stopGroup(leader, { graceMs, signal, table }) {
   const seen = new Set();
   const alive = () => {
-    const members = membersOf(leader, processRows(table()), seen);
+    const members = membersOf(leader, processRows(table(graceMs)), seen);
     for (const row of members) seen.add(row.pid);
     return members;
   };
@@ -71,7 +84,7 @@ async function stopGroup(leader, { graceMs, signal, table }) {
   for (const name of ['TERM', 'KILL']) {
     if (!left.length) break;
     const strays = left.filter((row) => row.pgid !== leader).map((row) => row.pid);
-    signal(name, [...(strays.length < left.length ? [-leader] : []), ...strays]);
+    signal(name, [...(strays.length < left.length ? [-leader] : []), ...strays], graceMs);
     for (let waited = 0; waited < 10 && left.length; waited += 1) {
       await sleep(graceMs / 10);
       left = alive();
@@ -84,17 +97,25 @@ async function stopGroup(leader, { graceMs, signal, table }) {
 export function runCapped(command, args, { capMs, graceMs, stdio = 'inherit', input, signal = sudoSignal, table = readProcessTable }) {
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: input === undefined ? stdio : ['pipe', 'ignore', 'inherit'], detached: true });
-    if (input !== undefined) child.stdin.end(input);
+    if (input !== undefined) {
+      child.stdin.on('error', () => {}); // a command that ends without reading: its code is the result
+      child.stdin.end(input);
+    }
     let stopping = null;
-    const timer = setTimeout(() => { stopping = stopGroup(child.pid, { graceMs, signal, table }); }, capMs);
     let settled = false;
     const settle = async (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (stopping === null) return resolve({ code, timedOut: false, left: [] });
-      return resolve({ code: null, timedOut: true, left: await stopping });
+      const left = await stopping;
+      child.unref(); // a process that outlived KILL must not keep the helper, and its record, waiting
+      return resolve({ code: null, timedOut: true, left });
     };
+    const timer = setTimeout(() => {
+      stopping = stopGroup(child.pid, { graceMs, signal, table });
+      stopping.then(() => settle(null));
+    }, capMs);
     child.once('error', () => settle(127));
     child.once('exit', (code) => settle(code));
   });
@@ -111,18 +132,15 @@ async function recover(attempt, { run, readFile, log, ms }) {
       const mirrors = next.split('\n').filter(Boolean).map((line) => line.split(/\s+/)[0]).join(' ');
       log(written.code === 0
         ? `browser-install: mirror: removed azure.archive.ubuntu.com from ${MIRROR_LIST}; apt now uses ${mirrors}`
-        : `browser-install: mirror: unchanged, writing ${MIRROR_LIST} failed (${written.code})`);
+        : `browser-install: mirror: writing ${MIRROR_LIST} failed (${written.code ?? 'cap'})`);
     } else if (text !== null) {
       log(`browser-install: mirror: unchanged, no other mirror in ${MIRROR_LIST} to fall back to`);
     }
   }
-  let free = false;
-  const slice = ms(LOCK_WAIT_MS) / (2 * LOCK_PROBES);
-  for (let probe = 0; probe < LOCK_PROBES && !free; probe += 1) {
-    free = (await run('sudo', ['python3', '-I', '-c', LOCK_PROBE, ...APT_LOCKS], { capMs: slice, graceMs: ms(GRACE_MS), stdio: 'ignore' })).code === 0;
-    if (!free) await sleep(slice);
-  }
-  log(`browser-install: apt locks ${free ? 'free' : 'still held'}`);
+  // The probe itself waits for the locks, for half the cap: a python that starts slowly still reports.
+  const probe = await run('sudo', ['python3', '-I', '-c', LOCK_PROBE, String(ms(LOCK_WAIT_MS) / 2_000), ...APT_LOCKS],
+    { capMs: ms(LOCK_WAIT_MS), graceMs: ms(GRACE_MS) });
+  log(`browser-install: apt locks ${probe.code === 0 ? 'free' : 'still held'}`);
   const configured = await run('sudo', ['dpkg', '--configure', '-a'], { capMs: ms(CONFIGURE_CAP_MS), graceMs: ms(GRACE_MS) });
   log(`browser-install: dpkg --configure -a ${configured.timedOut ? 'ran over its cap' : `exited with ${configured.code}`}`);
 }
@@ -148,6 +166,7 @@ export async function installBrowser({
   throw new Error(`browser install failed after ${ATTEMPTS.length} attempts`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// `node --test` runs every .mjs under test/ as a test file: there the helper must install nothing.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && !process.env.NODE_TEST_CONTEXT) {
   installBrowser().catch((error) => { console.error(error.message); process.exitCode = 1; });
 }

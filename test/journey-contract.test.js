@@ -56,7 +56,15 @@ test('UI browser CI executes every journey exactly once across its jobs', () => 
   for (const line of commands.filter((line) => line.includes('test/browser/'))) {
     assert.doesNotMatch(line, /\|\||;|&&/, 'journey failures must propagate');
   }
-  assert.ok(commands.includes('mkdir -p "$GITHUB_WORKSPACE/game"'));
+  // #509: each job prepares its own protected default store before its first journey.
+  for (const id of UI_JOBS) {
+    const runs = wf.jobs[id].steps.filter((step) => typeof step.run === 'string').map((step) => expand(step.run));
+    const made = runs.indexOf('mkdir -p "$GITHUB_WORKSPACE/game"');
+    assert.ok(made >= 0 && made < runs.findIndex((line) => line.includes('test/browser/')), `${id}: the store is prepared before the journeys`);
+  }
+  // A journey step runs the real checks: no self-test controls, and the presentation checks in CI mode.
+  for (const line of commands.filter((line) => line.includes('test/browser/'))) assert.doesNotMatch(line, /--self-test|--omit/);
+  assert.ok(commands.includes('node test/browser/ui-presentation-journey.mjs -- --ci'));
   assert.ok(commands.some((line) => line.includes('--user-store-dir "$GITHUB_WORKSPACE/game"')));
   for (const name of journeys) {
     assert.equal(commands.filter((line) => line.startsWith(`node test/browser/${name} `)).length, 1, `${name}: runs in browser CI`);

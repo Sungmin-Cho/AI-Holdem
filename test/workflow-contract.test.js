@@ -235,6 +235,7 @@ const MUTATIONS = [
   ['two UI jobs upload evidence under one name', 'npmUi', [['name: ui-browser-evidence-study', 'name: ui-browser-evidence-sessions']]],
   ['a UI job stops uploading after a failure', 'npmUi', [['      - name: Preserve UI check results and screenshots\n        if: always()\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n        with:\n          name: ui-browser-evidence-study\n', '      - name: Preserve UI check results and screenshots\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n        with:\n          name: ui-browser-evidence-study\n']]],
   ['the Node 26 journeys run on the job default Node', 'npmUi', [['          node-version: 26.0.0\n', '          node-version: 22.x\n']]],
+  ['a UI install step is replaced by the uncapped command', 'npmUi', [[`${UI_STUDY_INSTALL}        timeout-minutes: 11\n        run: node test/helpers/ci-browser-install.mjs\n`, `${UI_STUDY_INSTALL}        timeout-minutes: 11\n        run: npx --yes agent-browser@0.36.0 install --with-deps\n`, 'ui-study']]],
   ['a UI job limit is raised', 'npmUi', [['    name: UI browser (study)\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n', '    name: UI browser (study)\n    runs-on: ubuntu-latest\n    timeout-minutes: 45\n']]],
   // #407: the new aggregate steps
   ['Linux aggregate step is deleted', 'aggregates', [[AGG_LINUX, '']]],

@@ -3,13 +3,13 @@
 // signalled. Time limits are the helper's own, shortened by its `scale`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  AGENT_BROWSER, APT_LOCKS, ATTEMPTS, CONFIGURE_CAP_MS, GRACE_MS, INSTALL_ARGS, LOCK_WAIT_MS, MIRROR_CAP_MS, MIRROR_LIST,
-  STEP_BUDGET_MS, installBrowser, membersOf, processRows, runCapped, withoutAzureMirror,
+  AGENT_BROWSER, APT_LOCKS, ATTEMPTS, CONFIGURE_CAP_MS, GRACE_MS, INSTALL_ARGS, LOCK_PROBE, LOCK_WAIT_MS, MIRROR_CAP_MS,
+  MIRROR_LIST, STEP_BUDGET_MS, installBrowser, membersOf, processRows, runCapped, withoutAzureMirror,
 } from './helpers/ci-browser-install.mjs';
 
 const MIRRORS = [
@@ -22,11 +22,10 @@ const SCALE = 1 / 1000;
 const OK = { code: 0, timedOut: false };
 const FAILED = { code: 1, timedOut: false };
 const CUT = { code: null, timedOut: true };
-const isProbe = (call) => call.args[0] === 'python3';
 const installs = (calls) => calls.filter((call) => call.command === 'npx');
 
-// Fake commands: `results` answers the installs in order, `probes` the lock probes (default: free).
-function harness(results, { probes = [], others = OK } = {}) {
+// Fake commands: `results` answers the installs in order, `probe` the lock probe, `others` the rest.
+function harness(results, { probe = OK, others = OK } = {}) {
   const calls = [];
   const logs = [];
   let clock = 0;
@@ -38,7 +37,7 @@ function harness(results, { probes = [], others = OK } = {}) {
       run: async (command, args, options) => {
         calls.push({ command, args, options });
         if (command === 'npx') { clock += 1_500; return results[installs(calls).length - 1]; }
-        if (args[0] === 'python3') return probes.shift() ?? OK;
+        if (args[0] === 'python3') return probe;
         return others;
       },
       readFile: (file) => { assert.equal(file, MIRROR_LIST); return MIRRORS; },
@@ -58,7 +57,7 @@ test('the step is retried once, with 3.5 and 6 minute caps, and only the second 
 });
 
 test('the step budget holds both attempts, their stops and the recovery, inside 11 minutes', () => {
-  assert.equal(STEP_BUDGET_MS, 210_000 + 360_000 + 4 * GRACE_MS + (MIRROR_CAP_MS + 2 * GRACE_MS) + LOCK_WAIT_MS + (CONFIGURE_CAP_MS + 2 * GRACE_MS));
+  assert.equal(STEP_BUDGET_MS, 210_000 + 360_000 + MIRROR_CAP_MS + LOCK_WAIT_MS + CONFIGURE_CAP_MS + 5 * 2 * GRACE_MS);
   assert.ok(STEP_BUDGET_MS <= 11 * 60_000, `${STEP_BUDGET_MS}`);
 });
 
@@ -106,27 +105,33 @@ test('two failed attempts fail the step, whatever the failure was', async () => 
   }
 });
 
-test('the second attempt waits for the apt locks before dpkg is configured', async () => {
-  const { calls, deps, logs } = harness([FAILED, OK], { probes: [FAILED, FAILED, OK] });
-  assert.equal(await installBrowser(deps), 2);
-  assert.equal(calls.filter(isProbe).length, 3);
-  assert.ok(calls.findLastIndex(isProbe) < calls.findIndex((call) => call.args[0] === 'dpkg'));
-  assert.ok(logs.includes('browser-install: apt locks free'));
-});
-
-test('locks that stay held are probed a bounded number of times and reported', async () => {
-  const { calls, deps, logs } = harness([FAILED, FAILED], { probes: Array(20).fill(FAILED) });
+test('locks that stay held are reported, and the second attempt still decides the step', async () => {
+  const { calls, deps, logs } = harness([FAILED, FAILED], { probe: FAILED });
   await assert.rejects(installBrowser(deps), /failed after 2 attempts/);
-  assert.equal(calls.filter(isProbe).length, 5);
   assert.ok(logs.includes('browser-install: apt locks still held'));
   assert.equal(installs(calls).length, 2);
+});
+
+// The probe as the runner runs it, against a lock file of this test held by another process.
+test('the lock probe waits for an fcntl lock and tells a free one from a held one', { skip: process.platform === 'win32' && 'fcntl' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-install-lock-'));
+  const lock = path.join(dir, 'lock');
+  const holder = spawn('python3', ['-I', '-c', 'import fcntl, sys\nf = open(sys.argv[1], "a")\nfcntl.lockf(f, fcntl.LOCK_EX)\nprint("held", flush=True)\nsys.stdin.read()', lock], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { holder.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); });
+  await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('error', reject); });
+  const probe = () => spawnSync('python3', ['-I', '-c', LOCK_PROBE, String((LOCK_WAIT_MS * SCALE * 100) / 2_000), path.join(dir, 'other'), lock], { timeout: LOCK_WAIT_MS * 3 });
+  assert.equal(probe().status, 1);
+  const exited = new Promise((resolve) => { holder.once('exit', resolve); });
+  holder.stdin.end();
+  await exited;
+  assert.equal(probe().status, 0);
 });
 
 test('recovery commands that fail do not stop the second attempt and do not pass it', async () => {
   const { calls, deps, logs } = harness([FAILED, FAILED], { others: { code: 100, timedOut: false } });
   await assert.rejects(installBrowser(deps), /failed after 2 attempts/);
   assert.equal(installs(calls).length, 2);
-  assert.ok(logs.includes(`browser-install: mirror: unchanged, writing ${MIRROR_LIST} failed (100)`));
+  assert.ok(logs.includes(`browser-install: mirror: writing ${MIRROR_LIST} failed (100)`));
   assert.ok(logs.includes('browser-install: dpkg --configure -a exited with 100'));
 });
 
@@ -216,6 +221,53 @@ test('a first attempt over its cap is gone, orphans included, when the second at
   assert.ok(!pids().some(running));
   assert.ok(logs.some((line) => line.startsWith('browser-install: attempt=1/2 result=cap ')), logs.join('\n'));
   assert.ok(!logs.some((line) => line.includes('still running after the stop')), logs.join('\n'));
+});
+
+// The helper as the workflow runs it, with fake npx and sudo first on PATH. The fake sudo records its
+// arguments and runs only `kill`, so nothing of the system is touched.
+function fakeCommands(t, npx) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-install-cli-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, 'calls');
+  fs.writeFileSync(path.join(dir, 'npx'), `#!/bin/sh\necho "npx $*" >> '${log}'\n${npx}\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'sudo'), `#!/bin/sh\necho "sudo $*" >> '${log}'\nif [ "$1" = kill ]; then exec "$@"; fi\nif [ "$1" = tee ]; then cat >/dev/null; fi\nexit 0\n`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` };
+  delete env.NODE_TEST_CONTEXT;
+  return { env, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []) };
+}
+const HELPER = 'test/helpers/ci-browser-install.mjs';
+
+test('the step exits 1 when both installs fail', POSIX, (t) => {
+  const { env, calls } = fakeCommands(t, 'exit 1');
+  const result = spawnSync(process.execPath, [HELPER], { env, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /failed after 2 attempts/);
+  assert.equal(calls().filter((line) => line.startsWith('npx --yes agent-browser@0.36.0 install --with-deps')).length, 2);
+  assert.ok(calls().some((line) => line.startsWith('sudo dpkg --configure -a')));
+});
+
+test('the step exits 0 when an install succeeds', POSIX, (t) => {
+  const { env } = fakeCommands(t, 'exit 0');
+  const result = spawnSync(process.execPath, [HELPER], { env, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('a command over its cap is signalled through sudo, as a process group', POSIX, (t) => {
+  const { env, calls } = fakeCommands(t, 'exit 1');
+  const script = `import('./${HELPER}').then(async (m) => {
+    const limits = { capMs: m.ATTEMPTS[0].capMs * ${SCALE}, graceMs: m.GRACE_MS / 4, stdio: 'ignore' };
+    console.log(JSON.stringify(await m.runCapped(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], limits)));
+  })`;
+  const result = spawnSync(process.execPath, ['-e', script], { env, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
+  assert.deepEqual(JSON.parse(result.stdout), { code: null, timedOut: true, left: [] }, result.stderr);
+  assert.match(calls()[0], /^sudo kill -TERM -- -\d+$/);
+});
+
+test('the helper installs nothing when node --test runs it as a test file', POSIX, (t) => {
+  const { env, calls } = fakeCommands(t, 'exit 1');
+  const result = spawnSync(process.execPath, [HELPER], { env: { ...env, NODE_TEST_CONTEXT: 'child-v8' }, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls(), []);
 });
 
 test('the helper is inert when imported', () => new Promise((resolve, reject) => {
