@@ -20,7 +20,7 @@
 // threads, which get no module hook of the main thread's and so are given one of their own) made to throw by a module
 // hook: one called and thrown away still shows. Each test counts the solver threads the child starts: the service is
 // given two. The `presets` step compares the solver's own keys only (SOLVER_PRESET_KEYS): other tabs add fields there on
-// purpose, and what the solver's lists gain on purpose (the flop in `streets`) is named in PRESETS_ADDED.
+// purpose, and what the solver gains on purpose (the flop's choices, the flop in `streets`) is named in PRESETS_ADDED.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -45,9 +45,16 @@ const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 // `presetOptions()` returns (a solver preset added there is compared too) and the few keys the service adds
 // to it for the solver tabs. Any other top-level key belongs to another tab (the push/fold tabs' `pushFold`, the
 // large-field ICM tab's `fieldIcm`: no solve reads them) and is left out, so a new tab needs no edit here.
-const SOLVER_PRESET_KEYS = Object.freeze([...Object.keys(presetOptions()), 'boardCards', 'edit', 'trainerLog', 'limits', 'replay']);
-// Of a compared list or object, what may be added on purpose: nothing else of it may change.
-const PRESETS_ADDED = Object.freeze({ limits: [], streets: [] });
+// Of the solver's keys and lists, PRESETS_ADDED names what was added on purpose since the answer was recorded:
+// nothing else of them may change. It is the flop's (#445 PR-B2): its trees, its depths, the trees of one's own,
+// and the limits of a flop solve (which are this machine's too: its memory and its threads).
+const PRESETS_ADDED = Object.freeze({
+  fields: ['streetTrees', 'flopTrees', 'flopDepths', 'custom'],
+  limits: ['streets', 'memory', 'threads', 'flopShape', 'queueMs'],
+  streets: ['flop'],
+});
+const SOLVER_PRESET_KEYS = Object.freeze([...Object.keys(presetOptions()), 'boardCards', 'edit', 'trainerLog', 'limits', 'replay']
+  .filter((key) => !PRESETS_ADDED.fields.includes(key)));
 // The kernel's query operations (training/solver/kernel-split.js): never read on a turn or river spot.
 const QUERIES = new Set(['strategies', 'valuesBelow']);
 

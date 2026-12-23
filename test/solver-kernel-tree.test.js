@@ -200,9 +200,9 @@ const SPEC = Object.freeze({
 });
 const codeOf = (fn) => { try { fn(); return null; } catch (error) { return error.code ?? error.message; } };
 
-test('prepareKernelSpot takes a flop spot, which the lab still refuses', () => {
+test('prepareKernelSpot takes a flop spot as the lab writes it down, and its templates are the tree buildTree makes', () => {
   const flop = { ...SPEC, street: 'flop', board: ['Ks', '9d', '4c'], stack: 5, tree: MINIMAL };
-  assert.equal(codeOf(() => normalizeSpec(flop)), 'SOLVER_SPEC_INVALID');
+  assert.deepEqual(prepareKernelSpot(normalizeSpec(flop)).board, prepareKernelSpot(flop).board);
   const spot = prepareKernelSpot(flop);
   assert.equal(spot.street, 'flop');
   assert.equal(spot.board.length, 3);

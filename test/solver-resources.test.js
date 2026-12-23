@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { gameRunning, lookUpSolverThreads, performanceCores, solverMemory, solverThreads } from '../tools/solver-resources.js';
+import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, performanceCores, solverMemory, solverThreads } from '../tools/solver-resources.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 const GIB = 1024 ** 3;
@@ -192,6 +192,16 @@ test('an abort of a lookup whose helper was never made signals nothing', async (
 test('memory: 40% of the machine, at most 16 GiB', () => {
   for (const [total, limit] of [[2 * GIB, Math.floor(0.8 * GIB)], [8 * GIB, Math.floor(3.2 * GIB)], [40 * GIB, 16 * GIB], [48 * GIB, 16 * GIB]]) assert.equal(solverMemory(total), limit);
   assert.ok(solverMemory() > 0);
+});
+
+test('memory a flop solve may be given on request: a share of the machine, with no other limit', () => {
+  assert.deepEqual(MEMORY_SHARES, { least: 0.4, most: 0.6 });
+  assert.equal(solverMemory(48 * GIB, null), 16 * GIB, 'without a share, as before');
+  assert.equal(solverMemory(48 * GIB, 0.6), Math.floor(48 * GIB * 0.6));
+  assert.equal(solverMemory(48 * GIB, 0.4), Math.floor(48 * GIB * 0.4));
+  assert.equal(solverMemory(8 * GIB, 0.55), Math.floor(8 * GIB * 0.55));
+  for (const share of [0.4, 0.41, 0.5, 0.57, 0.6]) assert.equal(isMemoryShare(share), true, String(share));
+  for (const share of [0.39, 0.61, 0.405, 0.4001, 0, 1, -0.5, NaN, Infinity, '0.5', null, undefined]) assert.equal(isMemoryShare(share), false, String(share));
 });
 
 test('a game is under way as long as its loop holds the lock of the store; what cannot be told is taken for one', () => {
