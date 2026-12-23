@@ -51,13 +51,30 @@ test('the median of an even count is the mean of the two middle values', () => {
   assert.ok(Number.isNaN(median([])));
 });
 
-test('a sample whose run lacks one of its shards is left out and named, the others are kept', () => {
-  const { samples, skipped } = samplesOf(RUNS(), 'windows');
-  assert.deepEqual(samples.map((sample) => [sample.run, sample.node]), [[1, '20'], [1, '22'], [2, '20']]);
-  assert.deepEqual(skipped, [{ run: 2, node: '22', os: 'windows', reason: 'no job for b' }]);
-  // A run with no job of an os at all gives nothing for it, and is not a skip.
+test('a sample whose run lacks one of its shards keeps the files its other jobs timed and is named as partial', () => {
+  const { samples, partial } = samplesOf(RUNS(), 'windows');
+  assert.deepEqual(samples.map((sample) => [sample.run, sample.node]), [[1, '20'], [1, '22'], [2, '20'], [2, '22']]);
+  // Run 2's Node 22 has no job for b: only a's files are timed.
+  assert.deepEqual(samples[3].minutes, { [F('f1')]: 13, [F('f2')]: 7 });
+  assert.deepEqual(partial, [{ run: 2, node: '22', os: 'windows', reason: 'no job for b' }]);
+  // A run with no job of an os at all gives nothing for it, and is not a partial sample.
   assert.deepEqual(samplesOf(RUNS(), 'linux').samples.map((sample) => [sample.run, sample.node]), [[1, '20']]);
-  assert.deepEqual(samplesOf(RUNS(), 'linux').skipped, []);
+  assert.deepEqual(samplesOf(RUNS(), 'linux').partial, []);
+});
+
+test('the files of a job that did not succeed take the same rule as the files a run was too old to have', () => {
+  const [one, two] = RUNS();
+  const layout = { a: [F('f1'), F('f2')], b: [F('f3'), F('f4')] };
+  // Run 2's Node 22 b job is missing: its files are filled with the median of the Node 22 samples that timed them (run 1: 9 and 3).
+  const model = modelLayout(samplesOf([one, two], 'windows').samples, layout);
+  assert.deepEqual(model.rows.filter((row) => row.node === '22').map((row) => [row.shard, row.n, row.median, row.max]), [['a', 2, 19, 20], ['b', 2, 12, 12]]);
+  assert.deepEqual([model.filled, model.missing], [[F('f3'), F('f4')], []]);
+  // With no sample of that Node version that timed them they count 0 and are listed, as any file no run timed is.
+  const alone = modelLayout(samplesOf([two], 'windows').samples, layout);
+  assert.deepEqual(alone.rows.filter((row) => row.node === '22').map((row) => [row.shard, row.median]), [['a', 20], ['b', 0]]);
+  assert.deepEqual([alone.filled, alone.missing], [[], [F('f3'), F('f4')]]);
+  // A file a failed job timed is not read in part: its other jobs' minutes are used as they are.
+  assert.equal(samplesOf([two], 'windows').samples.find((sample) => sample.node === '22').minutes[F('f1')], 13);
 });
 
 test('a file two jobs of a sample both timed keeps the larger time, whichever job comes first', () => {
@@ -84,21 +101,22 @@ test('the model of a layout is the median and max per Node version and shard ove
   assert.deepEqual(model.rows, [
     { node: '20', shard: 'a', n: 2, median: 19, max: 20 },
     { node: '20', shard: 'b', n: 2, median: 7, max: 7 },
-    { node: '22', shard: 'a', n: 1, median: 21, max: 21 },
-    { node: '22', shard: 'b', n: 1, median: 9, max: 9 },
+    { node: '22', shard: 'a', n: 2, median: 21.5, max: 22 },
+    { node: '22', shard: 'b', n: 2, median: 9.5, max: 10 },
   ]);
-  assert.deepEqual([model.unmapped, model.missing], [[F('f6')], [F('f5')]]);
+  assert.deepEqual([model.unmapped, model.missing, model.filled], [[F('f6')], [F('f5')], [F('f3'), F('f4')]]);
 });
 
 test('a file a run from before it lacks takes the median of the samples that timed it, by Node version, and counts 0 when none did', () => {
   const { samples } = samplesOf(RUNS(), 'windows');
   // f6 was timed by run 2's Node 20 sample only (1 min): Node 20's run 1 is filled with it; Node 22 has no sample that timed it.
   const model = modelLayout(samples, { a: [F('f1'), F('f6')], b: [F('f2'), F('f3'), F('f4')] });
-  assert.deepEqual(model.rows.filter((row) => row.shard === 'a').map((row) => [row.node, row.n, row.median, row.max]), [['20', 2, 11.5, 12], ['22', 1, 12, 12]]);
-  assert.deepEqual([model.filled, model.missing, model.unmapped], [[F('f6')], [F('f6')], []]);
+  assert.deepEqual(model.rows.filter((row) => row.shard === 'a').map((row) => [row.node, row.n, row.median, row.max]), [['20', 2, 11.5, 12], ['22', 2, 12.5, 13]]);
+  // f3 and f4 are filled too: run 2's Node 22 has no job for b, which ran them.
+  assert.deepEqual([model.filled, model.missing, model.unmapped], [[F('f3'), F('f4'), F('f6')], [F('f6')], []]);
   // `assume` wins over what the samples say.
   const assumed = modelLayout(samples, { a: [F('f1'), F('f6')] }, { assume: { [F('f6')]: 5 } });
-  assert.deepEqual(assumed.rows.map((row) => [row.node, row.max]), [['20', 16], ['22', 17]]);
+  assert.deepEqual(assumed.rows.map((row) => [row.node, row.max]), [['20', 16], ['22', 18]]);
   assert.deepEqual([assumed.filled, assumed.missing], [[], []]);
 });
 
@@ -125,18 +143,19 @@ test('the table and the header lines are rendered from the rows, with a mark on 
   const { samples } = samplesOf(RUNS(), 'windows');
   const model = modelLayout(samples, LAYOUT);
   assert.equal(renderTable('windows', model), [
-    'windows (median/max test minutes; Node 20: 2 samples, Node 22: 1 samples)',
-    '  a           19.0/20.0 | 21.0/21.0',
-    '  b           7.0/7.0 | 9.0/9.0',
+    'windows (median/max test minutes; Node 20: 2 samples, Node 22: 2 samples)',
+    '  a           19.0/20.0 | 21.5/22.0',
+    '  b           7.0/7.0 | 9.5/10.0',
     `  dropped (timed, not in the layout): ${F('f6')}`,
+    `  filled from the samples that timed them (a run from before the file, or a job of it that did not succeed): ${F('f3')}, ${F('f4')}`,
     `  counted 0 (in the layout, never timed): ${F('f5')}`,
   ].join('\n'));
-  assert.deepEqual(headerLines(model), ['a 19.0/20.0 | 21.0/21.0', 'b 7.0/7.0 | 9.0/9.0']);
-  assert.match(renderTable('windows', model, { limit: 20.5 }), /a {11}19\.0\/20\.0 \| 21\.0\/21\.0!/);
-  assert.deepEqual(overLimit(model.rows, 20.5).map((row) => [row.node, row.shard]), [['22', 'a']]);
+  assert.deepEqual(headerLines(model), ['a 19.0/20.0 | 21.5/22.0', 'b 7.0/7.0 | 9.5/10.0']);
+  assert.match(renderTable('windows', model, { limit: 21.5 }), /a {11}19\.0\/20\.0 \| 21\.5\/22\.0!/);
+  assert.deepEqual(overLimit(model.rows, 21.5).map((row) => [row.node, row.shard]), [['22', 'a']]);
   // The max is what is judged, not the median: shard a on Node 20 is 19 median, 20 max.
   assert.deepEqual(overLimit(model.rows, 19.5).map((row) => [row.node, row.shard]), [['20', 'a'], ['22', 'a']]);
-  assert.match(renderTable('windows', model, { limit: 19.5 }), /a {11}19\.0\/20\.0! \| 21\.0\/21\.0!/);
+  assert.match(renderTable('windows', model, { limit: 19.5 }), /a {11}19\.0\/20\.0! \| 21\.5\/22\.0!/);
   assert.equal(overLimit(model.rows).length, 0);
   assert.equal(WARN_MINUTES, 35);
 });
@@ -158,8 +177,8 @@ test('a run is checked against its own files, and against the median of the othe
   assert.equal(by['20/a'].over, false);
   assert.equal(by['20/a'].predicted, 17);
   assert.ok(Math.abs(by['20/a'].predictionDiff - (15.4 - 17)) < 1e-9);
-  // Run 2 has no complete Node 22 sample, so nothing predicts run 1's Node 22.
-  assert.ok(Number.isNaN(by['22/a'].predicted));
+  // Run 2's Node 22 has only a's job: it predicts a, and b's files, which no other run timed, count 0.
+  assert.deepEqual([by['22/a'].predicted, by['22/b'].predicted], [20, 0]);
   // A job's own files, not the sample's merge: Linux partition x timed gate at 1 min, y at 1.5, and x's files are 4 + 3 + 1 = 8.
   const linux = Object.fromEntries(validateRun(one, [two]).filter((row) => row.os === 'linux').map((row) => [row.shard, row]));
   assert.deepEqual([linux.x.attributed, linux.y.attributed], [8, 4.5]);
@@ -175,7 +194,7 @@ test('a run is checked against its own files, and against the median of the othe
   fast.jobs[0].testMinutes = 13;
   assert.ok(windowsA(fast).gap < 0);
   assert.equal(windowsA(fast).over, true);
-  // A job of a sample that lacks a shard (run 2's Windows Node 22 has no b) is still checked against its own files.
+  // A job of a partial sample (run 2's Windows Node 22 has no b) is checked against its own files.
   const partial = structuredClone(two);
   partial.jobs.find((job) => job.os === 'windows' && job.node === '22').testMinutes = 23;
   const checked22 = validateRun(partial, [one], 1.5).find((row) => row.os === 'windows' && row.node === '22' && row.shard === 'a');
@@ -228,17 +247,17 @@ test('the table command reads the runs, prints the model and fails when a max pa
   };
   const ok = await run([]);
   assert.equal(ok.code, 0);
-  assert.match(ok.out, /skipped windows Node 22 of run 2: no job for b/);
-  assert.match(ok.out, /windows \(median\/max test minutes; Node 20: 2 samples, Node 22: 1 samples\)/);
+  assert.match(ok.out, /^partial windows Node 22 of run 2: no job for b \(its files count as ones the run did not have\)$/m);
+  assert.match(ok.out, /windows \(median\/max test minutes; Node 20: 2 samples, Node 22: 2 samples\)/);
   assert.match(ok.out, /linux \(median\/max test minutes; Node 20: 1 samples\)/);
-  const over = await run(['--limit', '20.5', '--header']);
+  const over = await run(['--limit', '21.5', '--header']);
   assert.equal(over.code, 1);
-  assert.match(over.out, /1 shard row\(s\) over 20\.5 min/);
-  assert.match(over.out, /^#   a 19\.0\/20\.0 \| 21\.0\/21\.0$/m);
+  assert.match(over.out, /1 shard row\(s\) over 21\.5 min/);
+  assert.match(over.out, /^#   a 19\.0\/20\.0 \| 21\.5\/22\.0$/m);
   // A file no run timed takes the minutes `--assume` gives it.
   const assumed = await run(['--assume', `${F('f5')}=20`]);
   assert.equal(assumed.code, 0);
-  assert.match(assumed.out, /b {11}27\.0\/27\.0 \| 29\.0\/29\.0/);
+  assert.match(assumed.out, /b {11}27\.0\/27\.0 \| 29\.5\/30\.0/);
   assert.doesNotMatch(assumed.out, /counted 0/);
 });
 

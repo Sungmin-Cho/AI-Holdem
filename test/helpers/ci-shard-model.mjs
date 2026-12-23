@@ -12,9 +12,10 @@
 //
 // One rule for the files a layout and a sample do not share (`place`): a file the sample timed but the layout does not
 // have is dropped and reported (`unmapped`); a file the layout has but the sample did not time (a run from before the
-// file was added) takes the median of the other samples of its Node version that did (`filled`, reported), and counts 0
-// when none did (`missing`, reported). `assume` gives the minutes of a file no run has (one a pull request is about to
-// add) and wins over both. The check of a run against its own layout and the table of a new layout both go through it.
+// file was added, or a job of the run that did not succeed, so its files were not timed) takes the median of the other
+// samples of its Node version that did (`filled`, reported), and counts 0 when none did (`missing`, reported). `assume`
+// gives the minutes of a file no run has (one a pull request is about to add) and wins over both. The check of a run
+// against its own layout and the table of a new layout both go through it.
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -79,25 +80,26 @@ export function layoutOfRun(data) {
 }
 
 /**
- * The samples a set of runs gives for `os`: one per (run, Node version) whose every expected shard is present, its
- * per-file minutes merged over the shards (a file two jobs both timed, as the Linux partitions do the pre-steps, keeps
- * the larger). A (run, Node) with a shard short is left out and named in `skipped`.
+ * The samples a set of runs gives for `os`: one per (run, Node version) with at least one job, its per-file minutes
+ * merged over the jobs (a file two jobs both timed, as the Linux partitions do the pre-steps, keeps the larger). A
+ * (run, Node) with a shard short (the collector records successful jobs only) keeps what its other jobs timed and is
+ * named in `partial`: the files of the short shard are ones the sample did not time, and `place` handles them.
  */
 export function samplesOf(runs, os) {
   const samples = [];
-  const skipped = [];
+  const partial = [];
   for (const data of runs) {
     for (const node of [...new Set(data.jobs.map((job) => job.node))].sort()) {
       const jobs = data.jobs.filter((job) => job.os === os && job.node === node);
       if (!jobs.length) continue;
       const short = data.expected[os].filter((shard) => !jobs.some((job) => job.shard === shard));
-      if (short.length) { skipped.push({ run: data.run, node, os, reason: `no job for ${short.join(', ')}` }); continue; }
+      if (short.length) partial.push({ run: data.run, node, os, reason: `no job for ${short.join(', ')}` });
       const minutes = {};
       for (const job of jobs) for (const [file, value] of Object.entries(job.minutes)) minutes[file] = Math.max(minutes[file] ?? 0, value);
       samples.push({ run: data.run, node, os, minutes });
     }
   }
-  return { samples, skipped };
+  return { samples, partial };
 }
 
 /** The median minutes of each file over the samples that timed it, for the samples of one Node version. */
@@ -170,7 +172,7 @@ export function renderTable(os, model, { limit = WARN_MINUTES } = {}) {
     lines.push(`  ${shard.padEnd(11)} ${cells.join(' | ')}`);
   }
   if (model.unmapped.length) lines.push(`  dropped (timed, not in the layout): ${model.unmapped.join(', ')}`);
-  if (model.filled.length) lines.push(`  filled from the samples that timed them (a run from before the file): ${model.filled.join(', ')}`);
+  if (model.filled.length) lines.push(`  filled from the samples that timed them (a run from before the file, or a job of it that did not succeed): ${model.filled.join(', ')}`);
   if (model.missing.length) lines.push(`  counted 0 (in the layout, never timed): ${model.missing.join(', ')}`);
   return lines.join('\n');
 }
@@ -197,7 +199,7 @@ export function validateRun(data, others = [], tolerance = VALIDATE_TOLERANCE_MI
   for (const os of ['windows', 'linux']) {
     const { samples: own } = samplesOf([data], os);
     const { samples: rest } = samplesOf(others, os);
-    // Every node of this os with a job, complete sample or not: a job of an incomplete sample is still checked against its own files.
+    // Every node of this os with a job: a job of a partial sample is still checked against its own files.
     for (const node of [...new Set(data.jobs.filter((job) => job.os === os).map((job) => job.node))].sort()) {
       const sample = own.find((candidate) => candidate.node === node);
       const placed = sample ? place(sample, layout[os]) : { unmapped: [], missing: [] };
