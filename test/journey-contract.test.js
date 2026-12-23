@@ -65,6 +65,13 @@ test('UI browser CI executes every journey exactly once across its jobs', () => 
   // A journey step runs the real checks: no self-test controls, and the presentation checks in CI mode.
   for (const line of commands.filter((line) => line.includes('test/browser/'))) assert.doesNotMatch(line, /--self-test|--omit/);
   assert.ok(commands.includes('node test/browser/ui-presentation-journey.mjs -- --ci'));
+  // The journeys of one job share an artifact, so each writes into its own directory of the uploaded folder.
+  for (const id of UI_JOBS) {
+    const dirs = wf.jobs[id].steps.filter((step) => typeof step.run === 'string').map((step) => expand(step.run))
+      .filter((line) => line.includes('test/browser/')).map((line) => line.match(/--out-dir (\S+)/)?.[1] ?? 'output/playwright/ui-journey');
+    for (const dir of dirs) assert.match(dir, /^output\/playwright\/ui-journey(\/[\w-]+)?$/, `${id}: ${dir}`);
+    assert.equal(new Set(dirs).size, dirs.length, `${id}: one evidence directory per journey`);
+  }
   assert.ok(commands.some((line) => line.includes('--user-store-dir "$GITHUB_WORKSPACE/game"')));
   for (const name of journeys) {
     assert.equal(commands.filter((line) => line.startsWith(`node test/browser/${name} `)).length, 1, `${name}: runs in browser CI`);

@@ -14,14 +14,14 @@ export const ATTEMPTS = [
   { capMs: 3.5 * 60_000, dropAzureMirror: false },
   { capMs: 6 * 60_000, dropAzureMirror: true },
 ];
-export const GRACE_MS = 4_000; // TERM to KILL, and again from KILL to giving up
+export const GRACE_MS = 2_500; // TERM to KILL, and again from KILL to giving up
 export const MIRROR_CAP_MS = 5_000;
 export const LOCK_WAIT_MS = 10_000;
 export const CONFIGURE_CAP_MS = 30_000;
-// The longest the step can take (each command: its cap, then two graces); the workflow's timeout-minutes is at
-// or above it, so the step is not cut before the helper has written its record.
+// The longest the step can take (each command: its cap, then a stop of at most three graces); the workflow's
+// timeout-minutes is at or above it, so the step is not cut before the helper has written its record.
 export const STEP_BUDGET_MS = [...ATTEMPTS.map((attempt) => attempt.capMs), MIRROR_CAP_MS, LOCK_WAIT_MS, CONFIGURE_CAP_MS]
-  .reduce((sum, capMs) => sum + capMs + 2 * GRACE_MS, 0);
+  .reduce((sum, capMs) => sum + capMs + 3 * GRACE_MS, 0);
 export const MIRROR_LIST = '/etc/apt/apt-mirrors.txt';
 export const APT_LOCKS = ['/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock', '/var/lib/apt/lists/lock', '/var/cache/apt/archives/lock'];
 // dpkg and apt hold fcntl locks, which flock(1) does not see. Exits 0 once every lock can be taken, 1 when one
@@ -66,29 +66,35 @@ export function membersOf(leader, rows, seen = new Set()) {
 
 // apt-get runs as root below a sudo, so the runner user cannot signal it: the runner signals with sudo.
 function sudoSignal(name, targets, timeout) {
-  try { execFileSync('sudo', ['kill', `-${name}`, '--', ...targets.map(String)], { stdio: 'ignore', timeout }); } catch { /* some already gone */ }
+  try {
+    execFileSync('sudo', ['kill', `-${name}`, '--', ...targets.map(String)], { stdio: 'ignore', timeout, killSignal: 'SIGKILL' });
+  } catch { /* some already gone */ }
 }
 
-const readProcessTable = (timeout) => execFileSync('ps', ['-e', '-o', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8', timeout });
+const readProcessTable = (timeout) => execFileSync('ps', ['-e', '-o', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8', timeout, killSignal: 'SIGKILL' });
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
 // TERM, then KILL, to the whole process group and to any descendant that left it. Returns what is still alive.
+// ps and kill get a quarter grace each, so the whole stop ends within three graces whatever they take.
 async function stopGroup(leader, { graceMs, signal, table }) {
   const seen = new Set();
-  const alive = () => {
-    const members = membersOf(leader, processRows(table(graceMs)), seen);
-    for (const row of members) seen.add(row.pid);
-    return members;
+  let left = [{ pid: leader, pgid: leader }];
+  const look = () => {
+    try {
+      left = membersOf(leader, processRows(table(graceMs / 4)), seen);
+      for (const row of left) seen.add(row.pid);
+    } catch { /* the process table was not read: what was last seen counts as still running */ }
   };
-  let left = alive();
-  for (const name of ['TERM', 'KILL']) {
+  const started = Date.now();
+  look();
+  for (const [name, until] of [['TERM', started + graceMs], ['KILL', started + 2 * graceMs]]) {
     if (!left.length) break;
     const strays = left.filter((row) => row.pgid !== leader).map((row) => row.pid);
-    signal(name, [...(strays.length < left.length ? [-leader] : []), ...strays], graceMs);
-    for (let waited = 0; waited < 10 && left.length; waited += 1) {
+    signal(name, [...(strays.length < left.length ? [-leader] : []), ...strays], graceMs / 4);
+    do {
       await sleep(graceMs / 10);
-      left = alive();
-    }
+      look();
+    } while (left.length && Date.now() < until);
   }
   return left.map((row) => row.pid);
 }
@@ -121,7 +127,8 @@ export function runCapped(command, args, { capMs, graceMs, stdio = 'inherit', in
   });
 }
 
-// Before the second attempt: the other mirror, free apt locks, and no half configured package.
+// Before the second attempt: the other mirror, free apt locks, and no half configured package. Returns why the
+// attempt must not start, or null: it would run into what the first one left behind.
 async function recover(attempt, { run, readFile, log, ms }) {
   if (attempt.dropAzureMirror) {
     let text = null;
@@ -141,25 +148,38 @@ async function recover(attempt, { run, readFile, log, ms }) {
   const probe = await run('sudo', ['python3', '-I', '-c', LOCK_PROBE, String(ms(LOCK_WAIT_MS) / 2_000), ...APT_LOCKS],
     { capMs: ms(LOCK_WAIT_MS), graceMs: ms(GRACE_MS) });
   log(`browser-install: apt locks ${probe.code === 0 ? 'free' : 'still held'}`);
+  if (probe.code !== 0) return 'the apt locks are not free';
   const configured = await run('sudo', ['dpkg', '--configure', '-a'], { capMs: ms(CONFIGURE_CAP_MS), graceMs: ms(GRACE_MS) });
   log(`browser-install: dpkg --configure -a ${configured.timedOut ? 'ran over its cap' : `exited with ${configured.code}`}`);
+  return configured.code === 0 ? null : 'dpkg --configure -a did not succeed';
 }
 
 /**
- * Resolves with the number of the attempt that succeeded; rejects when every attempt failed.
+ * Resolves with the number of the attempt that succeeded; rejects when none did, or when the second one
+ * could not be started cleanly.
  * `scale` multiplies every time limit (the tests shorten them; the workflow never sets it).
  */
 export async function installBrowser({
   run = runCapped, readFile = (file) => fs.readFileSync(file, 'utf8'), log = console.log, now = Date.now, scale = 1,
 } = {}) {
   const ms = (value) => value * scale;
+  let blocked = null;
   for (const [index, attempt] of ATTEMPTS.entries()) {
-    if (index > 0) await recover(attempt, { run, readFile, log, ms });
+    if (index > 0) {
+      blocked ??= await recover(attempt, { run, readFile, log, ms });
+      if (blocked) {
+        log(`browser-install: attempt=${index + 1}/${ATTEMPTS.length} result=skipped reason=${blocked}`);
+        throw new Error(`browser install failed: attempt ${index + 1} was not started, ${blocked}`);
+      }
+    }
     const started = now();
     const result = await run('npx', INSTALL_ARGS, { capMs: ms(attempt.capMs), graceMs: ms(GRACE_MS) });
     const outcome = result.timedOut ? 'cap' : result.code === 0 ? 'success' : 'error';
     log(`browser-install: attempt=${index + 1}/${ATTEMPTS.length} result=${outcome} code=${result.code ?? '-'} seconds=${((now() - started) / 1000).toFixed(1)}`);
-    if (result.left?.length) log(`browser-install: still running after the stop: ${result.left.join(' ')}`);
+    if (result.left?.length) {
+      log(`browser-install: still running after the stop: ${result.left.join(' ')}`);
+      blocked = 'processes of the attempt before it still run';
+    }
     if (outcome === 'success') return index + 1;
     log(`::warning title=Browser install::attempt ${index + 1} of ${ATTEMPTS.length} ended with ${outcome === 'cap' ? `its ${attempt.capMs / 60_000} min cap` : 'an error'}`);
   }

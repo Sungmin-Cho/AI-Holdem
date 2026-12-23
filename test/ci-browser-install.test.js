@@ -57,7 +57,7 @@ test('the step is retried once, with 3.5 and 6 minute caps, and only the second 
 });
 
 test('the step budget holds both attempts, their stops and the recovery, inside 11 minutes', () => {
-  assert.equal(STEP_BUDGET_MS, 210_000 + 360_000 + MIRROR_CAP_MS + LOCK_WAIT_MS + CONFIGURE_CAP_MS + 5 * 2 * GRACE_MS);
+  assert.equal(STEP_BUDGET_MS, 210_000 + 360_000 + MIRROR_CAP_MS + LOCK_WAIT_MS + CONFIGURE_CAP_MS + 5 * 3 * GRACE_MS);
   assert.ok(STEP_BUDGET_MS <= 11 * 60_000, `${STEP_BUDGET_MS}`);
 });
 
@@ -105,12 +105,21 @@ test('two failed attempts fail the step, whatever the failure was', async () => 
   }
 });
 
-test('locks that stay held are reported, and the second attempt still decides the step', async () => {
-  const { calls, deps, logs } = harness([FAILED, FAILED], { probe: FAILED });
-  await assert.rejects(installBrowser(deps), /failed after 2 attempts/);
-  assert.ok(logs.includes('browser-install: apt locks still held'));
-  assert.equal(installs(calls).length, 2);
-});
+// A second attempt that would run into the first one's leftovers is not started: the step fails instead.
+for (const [label, options, first, reason] of [
+  ['the apt locks stay held', { probe: FAILED }, FAILED, 'the apt locks are not free'],
+  ['the lock probe runs over its cap', { probe: CUT }, FAILED, 'the apt locks are not free'],
+  ['dpkg cannot be configured', { others: { code: 100, timedOut: false } }, FAILED, 'dpkg --configure -a did not succeed'],
+  ['a process of the first attempt survives its stop', {}, { ...CUT, left: [4242] }, 'processes of the attempt before it still run'],
+]) {
+  test(`there is no second attempt while ${label}`, async () => {
+    const { calls, deps, logs } = harness([first, OK], options);
+    await assert.rejects(installBrowser(deps), new RegExp(`attempt 2 was not started, ${reason}`));
+    assert.equal(installs(calls).length, 1);
+    assert.ok(logs.includes(`browser-install: attempt=2/2 result=skipped reason=${reason}`), logs.join('\n'));
+    assert.equal(logs.filter((line) => line.startsWith('browser-install: attempt=1/2 ')).length, 1);
+  });
+}
 
 // The probe as the runner runs it, against a lock file of this test held by another process.
 test('the lock probe waits for an fcntl lock and tells a free one from a held one', { skip: process.platform === 'win32' && 'fcntl' }, async (t) => {
@@ -127,12 +136,16 @@ test('the lock probe waits for an fcntl lock and tells a free one from a held on
   assert.equal(probe().status, 0);
 });
 
-test('recovery commands that fail do not stop the second attempt and do not pass it', async () => {
-  const { calls, deps, logs } = harness([FAILED, FAILED], { others: { code: 100, timedOut: false } });
+test('a mirror edit that fails is reported and does not stop the second attempt', async () => {
+  const { calls, deps, logs } = harness([FAILED, FAILED]);
+  const run = deps.run;
+  deps.run = async (command, args, options) => {
+    const result = await run(command, args, options);
+    return args[0] === 'tee' ? { code: 100, timedOut: false } : result;
+  };
   await assert.rejects(installBrowser(deps), /failed after 2 attempts/);
   assert.equal(installs(calls).length, 2);
   assert.ok(logs.includes(`browser-install: mirror: writing ${MIRROR_LIST} failed (100)`));
-  assert.ok(logs.includes('browser-install: dpkg --configure -a exited with 100'));
 });
 
 test('an unreadable mirror list skips the mirror edit only', async () => {
@@ -252,15 +265,30 @@ test('the step exits 0 when an install succeeds', POSIX, (t) => {
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('a command over its cap is signalled through sudo, as a process group', POSIX, (t) => {
+test('a command over its cap gets TERM then KILL through sudo, as a process group', POSIX, (t) => {
   const { env, calls } = fakeCommands(t, 'exit 1');
+  // The command ignores TERM, so only the KILL can end it.
   const script = `import('./${HELPER}').then(async (m) => {
-    const limits = { capMs: m.ATTEMPTS[0].capMs * ${SCALE}, graceMs: m.GRACE_MS / 4, stdio: 'ignore' };
-    console.log(JSON.stringify(await m.runCapped(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], limits)));
+    const limits = { capMs: m.ATTEMPTS[0].capMs * ${SCALE * 10}, graceMs: m.GRACE_MS, stdio: 'ignore' };
+    console.log(JSON.stringify(await m.runCapped('sh', ['-c', "trap '' TERM; exec sleep 30"], limits)));
   })`;
   const result = spawnSync(process.execPath, ['-e', script], { env, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
   assert.deepEqual(JSON.parse(result.stdout), { code: null, timedOut: true, left: [] }, result.stderr);
-  assert.match(calls()[0], /^sudo kill -TERM -- -\d+$/);
+  const [term, kill] = calls();
+  assert.match(term, /^sudo kill -TERM -- -\d+$/);
+  assert.equal(kill, term.replace('-TERM', '-KILL'));
+});
+
+test('a stop that cannot read the process table still ends, and counts the command as running', POSIX, async (t) => {
+  const limits = {
+    capMs: ATTEMPTS[0].capMs * SCALE, graceMs: GRACE_MS * SCALE * 10, stdio: 'ignore',
+    signal: () => {}, table: () => { throw new Error('no ps'); },
+  };
+  const result = await runCapped('sleep', ['30'], limits);
+  t.after(() => ownSignal('KILL', result.left.filter(running)));
+  assert.equal(result.timedOut, true);
+  assert.equal(result.left.length, 1);
+  assert.ok(running(result.left[0]));
 });
 
 test('the helper installs nothing when node --test runs it as a test file', POSIX, (t) => {
