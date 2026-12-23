@@ -115,7 +115,8 @@ test('#417: the commands refuse a missing or extra store argument, an unknown ve
 // form whose argument a shell expands. The npm scripts stay (the existing tests run them), only the guidance moves.
 test('#417: no document or user message tells a person to pass the store to `npm run study` or `study:stop`', () => {
   const files = ['AGENTS.md', 'README.md', 'README.ko.md', 'docs/operations.ko.md', '.agents/skills/start-game/SKILL.md',
-    'server/public/lobby.js', 'server/drill-public/lab-format.js', 'server/drill-public/lab.html', 'tools/game-loop.js'];
+    'server/public/lobby.js', 'server/drill-public/lab-format.js', 'server/drill-public/lab.html', 'tools/game-loop.js',
+    'package.json' /* the usage message an npm script prints when the store is missing */];
   for (const file of files) {
     const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
     assert.doesNotMatch(text, /npm run study(:stop)? --/, `${file} still guides with the npm form`);
