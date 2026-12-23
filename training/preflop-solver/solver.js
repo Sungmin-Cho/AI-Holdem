@@ -35,7 +35,7 @@ export function familiesOf(tree) {
 /**
  * What a solve of `spec` with `model` decomposes, after the checks of its inputs: { tree, families, rank, lowrank }
  * (`lowrank`: the independent model, not exact, with three-seat ends — the factors of `families` at `rank` are read).
- * The thread runner asks it before its workers compute the factors (each a range of owner classes).
+ * The thread runner asks it to check the inputs before it admits the memory; prepareSolve decomposes.
  */
 export function decompositionOf(spec, tables, model, { exact = false, rank: rankInput = null } = {}) {
   checkTables(spec, tables);
@@ -58,19 +58,18 @@ export function decompositionOf(spec, tables, model, { exact = false, rank: rank
 
 /**
  * Everything a solve reads before its first iteration: the tree, the decomposition (independent model, not exact, with
- * three-seat ends), the shared arrays, the spec hash and the label descriptor. `factors` may be given (computed apart,
- * e.g. by threads); it must be the decomposition of this model with this rank.
+ * three-seat ends; once, here, whatever the number of workers: DESIGN §4.9), the shared arrays, the spec hash and the
+ * label descriptor. `shared`: the factors and the symmetrized S on shared memory, which every worker reads in place.
  */
 export function prepareSolve(spec, tables, model, {
-  exact = false, rank: rankInput = null, factors = null, shared = false,
+  exact = false, rank: rankInput = null, shared = false,
 } = {}) {
   const {
     tree, families, rank, lowrank,
   } = decompositionOf(spec, tables, model, { exact, rank: rankInput });
   let F = null;
   if (lowrank) {
-    F = factors === null ? decompose(model, { rank, families, shared }) : factors;
-    if (F.r !== rank || F.classes !== model.classes || (families.S && F.U === null) || (families.Q && F.P === null)) throw internal('the factors are not this decomposition');
+    F = decompose(model, { rank, families, shared });
   }
   // the symmetrized S of the exact mode, once, here (on shared memory for every worker of a threaded solve), so that
   // no holder allocates its own (none when no end has three seats: nothing would read it)

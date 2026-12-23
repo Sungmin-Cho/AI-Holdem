@@ -214,6 +214,13 @@ test('B1 comparison: a wrong fold probability, a NaN in either action and a NaN 
   assert.equal(changed((r) => { r.strategy[first.inEdge * C] = Number.NaN; }).strategy, Infinity, 'a NaN in action');
   assert.equal(changed((r) => { r.strategy[first.foldEdge * C] = Number.NaN; }).strategy, Infinity, 'a NaN fold');
   assert.equal(changed((r) => { r.gains[1] = Number.NaN; }).gains, Infinity, 'a NaN gain');
+  // the class count is P2's: a strategy with a class left out, no strategy, or a P2 row of another length is no match
+  const compare = (result, p2 = run.p2Result) => compareWithP2(run.solver.tree, result, p2);
+  const withoutLast = Float64Array.from(run.result.strategy.filter((_, i) => i % C !== C - 1));
+  assert.equal(compare({ ...run.result, strategy: withoutLast }).strategy, Infinity, 'a class left out');
+  assert.equal(compare({ ...run.result, strategy: new Float64Array(0) }).strategy, Infinity, 'no strategy');
+  const shortRow = { ...run.p2Result, nodes: run.p2Result.nodes.map((node, k) => (k === 0 ? { ...node, act: node.act.slice(1) } : node)) };
+  assert.equal(compare(run.result, shortRow).strategy, Infinity, 'a P2 row of another length');
 });
 
 test('B1 tight: three seats on a synthetic bundle (Q differs from e, an all-in after a fold) agree with P2 to 1e-9', () => {

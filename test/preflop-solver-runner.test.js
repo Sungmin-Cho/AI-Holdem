@@ -10,7 +10,7 @@ import { independentModel, jointModel } from '../training/preflop-solver/model.j
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import {
-  BASE_BYTES, HEADER_REST, estimatePreflopBytes, modelBytes,
+  BASE_BYTES, HEADER_REST, estimatePreflopBytes, modelBytes, objectBytes,
 } from '../training/preflop-solver/footprint.js';
 import { createCore, planSplit } from '../training/preflop-solver/split.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
@@ -134,6 +134,51 @@ test('B11: the typed arrays each holder allocates are the estimate, byte for byt
     const factors = prep.factors === null ? 0 : ['U', 'lam', 'P', 'Qr', 'sig'].reduce((s, name) => s + (prep.factors[name]?.byteLength ?? 0), 0);
     assert.equal(estimate.arrays.factors, factors, `factors, exact ${exact}`);
     assert.equal(estimate.arrays.Ssym, prep.Ssym === null ? 0 : prep.Ssym.byteLength, `symmetrized S, exact ${exact}`);
+  }
+});
+
+/** The bytes of the typed arrays in `value` that are not on shared memory (what a structured clone copied). */
+function copiedBytes(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return 0;
+  seen.add(value);
+  if (ArrayBuffer.isView(value)) return value.buffer instanceof SharedArrayBuffer ? 0 : value.byteLength;
+  return Object.values(value).reduce((sum, x) => sum + copiedBytes(x, seen), 0);
+}
+
+test('B11: every worker\'s estimate counts the whole tree it rebuilds and the copies it receives, as they arrive', async () => {
+  // DESIGN §4.9 (ruling on i4): the tree is rebuilt in each worker and checked by its hash; the EQR grid and the
+  // model's small arrays are copied to each worker; the admission counts both for every worker
+  const eqrTable = buildEqrTable({
+    id: 'four-classes', status: 'test', position: 0.1, classes: 4, playByClass: [0, 0.1, -0.1, 0.05],
+  });
+  const withEqr = resolveSpec({
+    schema: 1, seats: 3, stacks: [3000, 3000, 3000], ante: 100, eqr: { id: eqrTable.id, hash: eqrTable.hash }, maxIterations: 2, gainTarget: 1e-12,
+  }, { eqrTable });
+  const twoSeats = B5_CASES['two seats 15 BB on the real pair table']();
+  for (const [label, { spec, tables }, model] of [
+    ['three seats, EQR none', three, threeModel(true)],
+    ['three seats, a four-class EQR table', withEqr, threeModel(true)],
+    ['six seats, independent', six, sixModel(true)],
+    ['two seats on the real pair table, EQR v1', twoSeats, twoSeats.model],
+  ]) {
+    const copied = [];
+    const createWorker = fakeWorkerFactory({ onRequest: (m, index) => { if (m.type === 'init') copied[index] = copiedBytes(m); } });
+    const solver = await createPreflopWorkerSolver({
+      spec, tables, model, threads: 2, createWorker,
+    });
+    const e = solver.estimate;
+    const own = objectBytes(buildTree(spec, tables), {
+      nodes: 0, terminals: 0, forced: 0, parts: 0,
+    });
+    assert.equal(copied.length, 2, label);
+    copied.forEach((bytes, w) => {
+      const h = w + 1;
+      assert.equal(e.copies[h], bytes, `${label}, worker ${w}: the copies it received`);
+      assert.ok(e.objects[h] >= own, `${label}, worker ${w}: the whole tree's objects`);
+      assert.equal(e.holders[h], e.typed[h] + e.objects[h] + e.messages[h].inputs + e.messages[h].answers + e.copies[h] + BASE_BYTES.worker, `${label}, worker ${w}`);
+    });
+    assert.equal(e.copies[0], 0, `${label}: the coordinator copies nothing`);
+    await solver.close();
   }
 });
 
@@ -309,6 +354,30 @@ test('B11: the admission starts when the allowance is the estimate and reads, bu
   await solver.close();
 });
 
+test('B11: an input that cannot be solved is refused as invalid before the admission and the cancel, and nothing starts', async () => {
+  // DESIGN §4.9: the inputs are checked before the memory is admitted. Each input below passes the estimate (which reads
+  // the model's descriptor, not the model) and fails the check that comes first (decompositionOf), so it is reported as
+  // invalid, not as too large nor as cancelled
+  const { spec, tables } = six;
+  const model = sixModel(true);
+  const inputs = [
+    ['a rank past the classes', { model, rank: model.classes + 1 }, /rank/],
+    ['a model without the three-seat table that three-seat showdowns read', { model: { ...model, S: null }, rank: null }, /three-seat table/],
+  ];
+  let workers = 0;
+  const createWorker = fakeWorkerFactory();
+  const counted = () => { workers += 1; return createWorker(); };
+  for (const [name, input, message] of inputs) {
+    assert.doesNotThrow(() => estimatePreflopBytes(spec, tables, descriptorOf(input.model), { threads: 2, rank: input.rank }), `${name}: the estimate alone accepts it`);
+    for (const [why, extra] of [['an allowance of one byte', { maxBytes: 1 }], ['a cancelled start', { signal: AbortSignal.abort() }]]) {
+      await assert.rejects(createPreflopWorkerSolver({
+        spec, tables, threads: 2, createWorker: counted, ...input, ...extra,
+      }), (error) => error?.code === 'PREFLOP_SPEC_INVALID' && message.test(error.message), `${name}, ${why}`);
+    }
+  }
+  assert.equal(workers, 0, 'no worker started');
+});
+
 test('B5 runner: the pinned bytes of B5 with one and five workers and in this thread; the coordinator decomposes and no worker is asked to', async () => {
   for (const [name, make] of Object.entries(B5_CASES)) {
     const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -404,6 +473,17 @@ test('B11: a wrong answer from one worker after the other has updated its units 
     assert.equal(solver.progress().iterations, 4, name);
     const expectCode = name === 'a worker error' ? 'PREFLOP_INTERNAL' : 'PREFLOP_WORKER_FAILED';
     await assertBroken(solver, expectCode, { active: solver.active });
+  }
+});
+
+test('B11 range: a best-response value of -1e308 alone, or with its excess (T + B is -Infinity), breaks the solver; iteration 25 is not published', async () => {
+  for (const [name, change] of [
+    ['t alone', (m) => { m.reply.units[0].t[0] = -1e308; return m; }],
+    ['t and b', (m) => { m.reply.units[0].t[0] = -1e308; m.reply.units[0].b[0] = -1e308; return m; }],
+  ]) {
+    const { solver } = await brokenBy('bestResponse', 25, change);
+    assert.equal(solver.progress().iterations, 24, name);
+    await assertBroken(solver, 'PREFLOP_WORKER_FAILED', { active: solver.active });
   }
 });
 

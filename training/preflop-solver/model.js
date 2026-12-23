@@ -117,11 +117,16 @@ function sharesOfRow(probs, offset, scale, shares) {
   };
 }
 
-/** The pair arrays of a pair source: W (normalized deals) and e (first seat's equity); also the raw rows for hashing. */
+/**
+ * The pair arrays of a pair source: W (normalized deals), e (first seat's equity) and `dealt` (1 where the source's own
+ * weight is positive: a weight whose normalized share is below the smallest double is still dealt and still has its
+ * equity); also the raw rows for hashing.
+ */
 function pairArrays(source, hashing) {
   const C = source.classes;
   const W = new Float64Array(C * C);
   const E = new Float64Array(C * C);
+  const dealt = new Uint8Array(C * C);
   const raw = hashing ? new Float64Array(C * C * (1 + PAIR_ORDERINGS)) : null;
   let total = 0;
   for (let a = 0; a < C; a += 1) {
@@ -134,6 +139,7 @@ function pairArrays(source, hashing) {
       const probs = source.outcomes(a, b);
       checkRow(probs, PAIR_ORDERINGS, `pair ${a},${b}`);
       W[cell] = w;
+      dealt[cell] = 1;
       E[cell] = probs[0] + 0.5 * probs[1];
       if (raw !== null) for (let o = 0; o < PAIR_ORDERINGS; o += 1) raw[cell * 4 + 1 + o] = probs[o];
       total += w;
@@ -142,7 +148,9 @@ function pairArrays(source, hashing) {
   if (!(total > 0)) throw invalid('the pair source deals no hand');
   if (!Number.isFinite(total)) throw invalid('the pair weights add up to more than a double holds');
   for (let cell = 0; cell < C * C; cell += 1) W[cell] /= total;
-  return { W, E, raw };
+  return {
+    W, E, dealt, raw,
+  };
 }
 
 /**
@@ -201,12 +209,12 @@ function tripleArrays(source, hashing, alloc) {
  * triple. A pair the pair source deals only the other way round takes the complement of that equity (an undealt cell
  * of the pair source is never read for outcomes and its equity is 0); a pair it deals neither way is refused.
  */
-function completePairs(C, W, E, W3) {
+function completePairs(C, dealt, E, W3) {
   const need = (a, b) => {
     const ab = a * C + b;
-    if (W[ab] > 0) return;
+    if (dealt[ab] === 1) return;
     const ba = b * C + a;
-    if (!(W[ba] > 0)) throw invalid(`classes ${a} and ${b} are dealt together by the triple source but not by the pair source`);
+    if (dealt[ba] !== 1) throw invalid(`classes ${a} and ${b} are dealt together by the triple source but not by the pair source`);
     E[ab] = 1 - E[ba];
   };
   for (let a = 0; a < C; a += 1) {
@@ -243,8 +251,8 @@ export function jointModel(seats, { pair, triple = null }, tables = null, { shar
   const two = pairArrays(pair, hashing);
   const three = seats === 3 ? tripleArrays(triple, hashing, float64Alloc(shared)) : null;
   const C = pair.classes;
-  checkShares(C, two.E, three === null ? null : three.shareAt, (cell) => two.W[cell] > 0, (cell) => three.W[cell] > 0);
-  if (three !== null) completePairs(C, two.W, two.E, three.W);
+  checkShares(C, two.E, three === null ? null : three.shareAt, (cell) => two.dealt[cell] === 1, (cell) => three.W[cell] > 0);
+  if (three !== null) completePairs(C, two.dealt, two.E, three.W);
   const identity = tables === null
     ? Object.freeze({
       kind: 'content', players: seats, classes: C, builder: MODEL_VERSION,

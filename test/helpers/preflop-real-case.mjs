@@ -45,6 +45,9 @@ const tReady = ms();
 let state;
 do state = await solver.step(25); while (!state.done);
 const tStopped = ms();
+// the run phase's RSS, the workers still holding their parts (B11 compares one worker with five on it)
+globalThis.gc?.();
+const rssRunMiB = process.memoryUsage().rss / 2 ** 20;
 const progress = solver.progress();
 const result = await solver.result();
 const bytes = encodeResult(result);
@@ -72,6 +75,8 @@ console.log(JSON.stringify({
     encode: (tEnd - tStopped) / 1000,
   },
   maxRssMiB: process.resourceUsage().maxRSS / 1024,
+  rssRunMiB,
+  estimateSharedMiB: solver.estimate.shared / 2 ** 20,
   estimateMiB: solver.estimate.total / 2 ** 20,
   estimatePhasesMiB: Object.fromEntries(Object.entries(solver.estimate.phases).map(([k, v]) => [k, v / 2 ** 20])),
   resultBytes: bytes.length,

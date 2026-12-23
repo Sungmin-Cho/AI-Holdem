@@ -126,20 +126,21 @@ export async function createPreflopWorkerSolver({
   if (!(roundTripMs === Infinity || timerOk(roundTripMs)) || !timerOk(terminateMs)) throw coded('PREFLOP_SPEC_INVALID', 'timeouts');
   if (signal !== null && !(signal instanceof AbortSignal)) throw coded('PREFLOP_SPEC_INVALID', 'signal');
   // the inputs are checked and the memory admitted before anything is prepared; then this thread prepares the solve
-  // (the decomposition included, once, whatever the number of workers: DESIGN §4.9) and the workers read it in place
+  // (the decomposition included, once, whatever the number of workers: DESIGN §4.9) and the workers read it in place.
+  // The split plan is made from the prepared tree, after the decomposition (whose phase holds no plan).
   let prep;
-  let plan;
   let bytes;
   try {
-    const { tree } = decompositionOf(spec, tables, model, { exact, rank });
-    plan = planSplit(tree, { threads });
+    decompositionOf(spec, tables, model, { exact, rank });
     bytes = estimate ?? estimatePreflopBytes(spec, tables, descriptorOf(model), { threads, exact, rank });
   } catch (error) { throw asCoded(error); }
   if (!(bytes.total <= maxBytes)) throw coded('PREFLOP_TOO_LARGE', 'the solve needs more memory than the limit');
   if (signal?.aborted) throw coded('PREFLOP_CLOSED', 'cancelled before the start');
   if (threads > 0 && !modelOnSharedMemory(model)) throw coded('PREFLOP_SPEC_INVALID', 'a threaded solve reads the model from shared memory (shared: true)');
+  let plan;
   try {
     prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0 });
+    plan = planSplit(prep.tree, { threads });
   } catch (error) { throw asCoded(error); }
   return threads === 0
     ? localSolver({ prep, estimate: bytes, signal })

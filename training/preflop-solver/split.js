@@ -24,6 +24,26 @@ const REACH_SLACK = 1e-12;
 const SIGMA_SLACK = 1e-9;
 const GAIN_FLOOR = -1e-9;
 
+/**
+ * The range of the values a part computes (DESIGN §4.9; the argument, with the kernel lines it reads, is in the PR
+ * notes). A value is an end state's payoff times probability weights that add up to at most one along the leaves below
+ * it (class weights normalized to one, reaches products of distributions). A payoff is a pot times a share minus the
+ * seat's debit: a pot and a debit are at most the chips in play, a share lies in [-1, 5/3] (two seats [0, 1]; three
+ * seats with EQR, R < 2), so |payoff| < 3 x the chips in play. A best response's excess is the difference of two such
+ * values. Every number a worker answers must lie within that argument times ANSWER_MARGIN; outside it, the worker is
+ * broken. Then no sum of answers overflows (at most every unit's answer goes into one sum).
+ */
+export const VALUE_BOUND = 3;
+export const ANSWER_MARGIN = 2;
+/** The bounds in chips: { chips, value, excess } (a page's class value is `value` in BB). */
+export function answerBounds(tree) {
+  const chips = tree.stacks.reduce((sum, x) => sum + x, 0);
+  const value = ANSWER_MARGIN * VALUE_BOUND * chips;
+  return { chips, value, excess: 2 * value };
+}
+/** The rounding allowed around the chip range of a published EV or gain, as a fraction of the chips in play. */
+const RANGE_SLACK = 1e-9;
+
 /** A unit's or the transport's broken answer: the solver that receives it is broken (DESIGN §4.6, §4.9). */
 export const badReply = (message) => new PreflopError('PREFLOP_WORKER_FAILED', message);
 
@@ -168,6 +188,10 @@ const finiteAll = (x) => {
   return true;
 };
 const isF64 = (x, length) => x instanceof Float64Array && x.length === length;
+const withinAll = (x, bound) => {
+  for (let i = 0; i < x.length; i += 1) if (!(Math.abs(x[i]) <= bound)) return false;
+  return true;
+};
 
 /**
  * Each seat's gain (best response minus the strategy's value) and EV in BB from the root part after a best-response
@@ -207,6 +231,7 @@ export function createCore(shared, plan, {
   const slotLen = Array.from({ length: unitCount }, (_, u) => slotLength(tree, C, u));
   const edgesOf = Array.from({ length: unitCount }, (_, u) => unitEdges(tree, u));
   const weights = classWeights(model, n);
+  const bounds = answerBounds(tree);
   const state = {
     t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null,
   };
@@ -235,26 +260,37 @@ export function createCore(shared, plan, {
   };
 
   const checkSlots = (u, x, names) => {
-    for (const name of names) {
+    for (const [name, bound] of names) {
       if (!isF64(x[name], slotLen[u])) throw badReply(`unit ${u}: ${name} is not ${slotLen[u]} numbers`);
       if (!finiteAll(x[name])) throw badReply(`unit ${u}: ${name} is not finite`);
+      if (!withinAll(x[name], bound)) throw badReply(`unit ${u}: ${name} has a value outside what a part can compute`);
     }
   };
 
   /**
-   * After a best response's answers are added into the root part: the excess B is finite. Answers of finite numbers can
-   * add up to an infinity at an edge two units write to. Every other sum shows one in the values it reaches (the
-   * regrets after an evaluation, the gains and EVs after a best response), but a -Infinity of B at one action is hidden
-   * by the max over the node's actions.
+   * Before an EV or a gain is published: each seat's EV lies between minus its own stack and the other seats' stacks,
+   * and its gain between the floor and the chips in play. A value outside is not one of this game's.
+   */
+  const checkPublished = (gains, ev) => {
+    const slack = (RANGE_SLACK * bounds.chips) / bb;
+    for (let s = 0; s < n; s += 1) {
+      const own = tree.stacks[s] / bb;
+      if (!(ev[s] >= -own - slack && ev[s] <= (bounds.chips / bb - own) + slack)) throw badReply(`seat ${s}: an EV outside the game's chip range`);
+      if (!(gains[s] <= bounds.chips / bb + slack)) throw badReply(`seat ${s}: a gain outside the game's chip range`);
+    }
+  };
+
+  /**
+   * After a best response's answers are added into the root part: the excess B is finite. With every answer inside the
+   * range above no sum of them overflows; this check and checkRoot stay as a second line (DESIGN §4.9).
    */
   const checkExcess = () => {
     if (!finiteAll(root.B)) throw badReply('the best-response answers add up to an excess that is not finite');
   };
 
   /**
-   * After the root part's update: its regrets finite and each sigma row adds up to one. Answers of
-   * finite numbers can still add up to Infinity in the root's sums (two units writing to one edge), and a row of
-   * regrets whose positive sum overflows gives a sigma row of zeros.
+   * After the root part's update: its regrets finite and each sigma row adds up to one (a row of regrets whose positive
+   * sum overflows gives a sigma row of zeros). A second line behind the range of the answers.
    */
   const checkRoot = () => {
     // the strategy sums take no answer (their rows are the root's own reach times sigma)
@@ -283,6 +319,7 @@ export function createCore(shared, plan, {
       if (!isF64(x[name], N * C)) throw badReply(`unit ${u}: ${name} is not ${N * C} numbers`);
       if (!finiteAll(x[name])) throw badReply(`unit ${u}: ${name} is not finite`);
     }
+    if (!withinAll(x.classValue, bounds.value / bb)) throw badReply(`unit ${u}: a class value outside what a part can compute`);
     let e = 0;
     unit.nodes.forEach((k, j) => {
       const node = tree.nodes[k];
@@ -312,7 +349,7 @@ export function createCore(shared, plan, {
     root.forward(root.sigma, null);
     const ask = request('eval', it);
     const reply = yield ask;
-    const answers = unitsOf(reply, ask, (u, x) => checkSlots(u, x, ['slots']));
+    const answers = unitsOf(reply, ask, (u, x) => checkSlots(u, x, [['slots', bounds.value]]));
     root.leaves();
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answers[u].slots, null);
     if (beforeUpdate !== null) beforeUpdate(root);
@@ -327,13 +364,14 @@ export function createCore(shared, plan, {
     root.forward(root.average, null);
     const askB = request('bestResponse', it);
     const replyB = yield askB;
-    const answersB = unitsOf(replyB, askB, (u, x) => checkSlots(u, x, ['t', 'b']));
+    const answersB = unitsOf(replyB, askB, (u, x) => checkSlots(u, x, [['t', bounds.value], ['b', bounds.excess]]));
     root.leaves();
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answersB[u].t, answersB[u].b);
     checkExcess();
     root.measure(bb);
     const { gains, ev } = rootValues(root, shared, bb);
     if (!gains.every((g) => Number.isFinite(g) && g >= GAIN_FLOOR) || !ev.every(Number.isFinite)) throw badReply('a gain below 0 or not finite');
+    checkPublished(gains, ev);
     const ok = gains.every((g) => g <= gainTarget);
     if (!ok && it !== maxIterations) {
       state.t = it;

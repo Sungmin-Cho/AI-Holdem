@@ -17,10 +17,12 @@ const gap = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b
 
 /**
  * The largest differences between a preflop result and a P2 result: { strategy, gains, matched, missing }.
- * `missing` lists P2 nodes with no preflop node (and the other way round).
+ * `missing` lists P2 nodes with no preflop node (and the other way round). The class count is P2's (the length of its
+ * rows), never the result's: a result with a class left out, or with no strategy, is a strategy difference of Infinity.
  */
 export function compareWithP2(tree, result, p2) {
-  const C = result.strategy.length / tree.edges;
+  const C = p2.nodes.length === 0 ? 0 : p2.nodes[0].act.length;
+  const shaped = C > 0 && p2.nodes.every((node) => node.act.length === C) && result.strategy.length === tree.edges * C;
   const map = nodeMap(tree);
   const byKey = new Map(map.map((x) => [x.key, x]));
   let strategy = 0;
@@ -37,6 +39,7 @@ export function compareWithP2(tree, result, p2) {
       }
     }
   }
+  if (!shaped) strategy = Infinity;
   const p2Keys = new Set(p2.nodes.map((n) => n.key));
   for (const x of map) if (!p2Keys.has(x.key)) missing.push(`preflop ${x.key}`);
   const gains = result.gains.length === p2.gains.length ? Math.max(...result.gains.map((g, s) => gap(g, p2.gains[s]))) : Infinity;

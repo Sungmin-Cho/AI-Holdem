@@ -1,13 +1,16 @@
 // B11 of #498 PR-A, the pure part (DESIGN §4.6, §4.10): the order of split.js checks every answer before it uses a
 // number of it. A wrong answer (length, NaN or infinity, a missing or doubled unit, another request's answer, a page out
-// of range) fails the solve with PREFLOP_WORKER_FAILED and nothing of it is counted or kept.
+// of range, a value outside the range of the values a part can compute) fails the solve with PREFLOP_WORKER_FAILED and
+// nothing of it is counted or kept; so does an EV or a gain outside the game's chip range before it is published.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { jointModel } from '../training/preflop-solver/model.js';
 import { planSplit } from '../training/preflop-solver/split.js';
-import { SLOT_EDGE, SLOT_ROOT_SCALAR, buildTree } from '../training/preflop-solver/tree.js';
+import {
+  SLOT_EDGE, SLOT_ROOT_SCALAR, SLOT_ROOT_VECTOR, buildTree,
+} from '../training/preflop-solver/tree.js';
 import { syntheticBundle } from './helpers/preflop-sources.mjs';
 import { splitSolve } from './helpers/preflop-split.mjs';
 
@@ -33,6 +36,33 @@ function failWith(kind, iteration, change, { threads = 2 } = {}) {
 }
 
 const unitOf = (reply, u) => reply.units.find((x) => x.unit === u);
+
+// The range rule (DESIGN §4.9, ruling on i4), from the spec, not from the module: a value a part computes is a payoff
+// times probability weights adding up to at most one, |payoff| < 3 x the chips in play; a best response's excess is
+// the difference of two values; the bound is that argument times a margin of 2. A page's class value is a value in BB.
+const CHIPS = spec.stacks.reduce((sum, x) => sum + x, 0);
+const VALUE = 2 * 3 * CHIPS;
+const EXCESS = 2 * VALUE;
+const BB = 100;
+/** The next double above a positive x. */
+const nextUp = (x) => {
+  const f = Float64Array.of(x);
+  const bits = new BigInt64Array(f.buffer);
+  bits[0] += 1n;
+  return f[0];
+};
+
+/** A unit and the place of one of its root-vector slots (its first class): a number there goes straight to a seat's EV. */
+function rootVectorSlot() {
+  for (let u = 0; u < tree.units.length; u += 1) {
+    let at = 0;
+    for (const slot of tree.units[u].outside) {
+      if (slot.kind === SLOT_ROOT_VECTOR) return [u, at];
+      at += slot.kind === SLOT_ROOT_SCALAR ? 1 : C + 1;
+    }
+  }
+  assert.fail('a unit writes a root vector');
+}
 
 test('the tree has units with decisions and units with none (whose result page is empty)', () => {
   assert.ok(withNodes >= 0 && terminalOnly >= 0);
@@ -135,11 +165,11 @@ test('B11: best-response answers of finite numbers that add up to -Infinity at t
   });
   assert.equal(run.core.state.gains, null, 'no gains');
   assert.equal(run.core.state.t, 24, 'iteration 25 is not counted');
-  // the same answers, each finite, kept apart (one unit's number alone) are a solve that goes on: what fails is the sum
+  // one unit's excess at the bound of the range, alone, is a solve that goes on (the best response takes another action)
   const one = splitSolve(spec, tables, model, {
     threads: 2,
     tamper: (reply) => {
-      if (reply.kind === 'bestResponse' && reply.iteration === 25) unitOf(reply, shared[0][0]).b[shared[0][1]] = -Number.MAX_VALUE / 4;
+      if (reply.kind === 'bestResponse' && reply.iteration === 25) unitOf(reply, shared[0][0]).b[shared[0][1]] = -EXCESS;
       return reply;
     },
   });
@@ -195,4 +225,116 @@ test('B11: values inside the bounds are accepted, and so is the empty page of a 
   run.step();
   assert.equal(run.core.state.done, true);
   assert.equal(run.result().iterations, 50);
+});
+
+test('B11 range: a best-response value of -1e308 alone (its excess untouched) fails; nothing is counted or published', () => {
+  // finite, and T + B stays finite: only the range of what a part can compute tells it from a value
+  for (const [name, change] of [
+    ['t alone', (x) => { x.t[0] = -1e308; }],
+    ['t and b, whose sum is -Infinity', (x) => { x.t[0] = -1e308; x.b[0] = -1e308; }],
+  ]) {
+    const run = failWith('bestResponse', 25, (reply) => { change(unitOf(reply, withNodes)); return reply; });
+    assert.equal(run.core.state.gains, null, `${name}: no gains`);
+    assert.equal(run.core.state.ev, null, `${name}: no EV`);
+    assert.equal(run.core.state.t, 24, `${name}: iteration 25 is not counted`);
+    assert.equal(run.core.state.done, false);
+  }
+});
+
+test('B11 range: an answer just outside the range fails and is not counted; at the bound it is taken', () => {
+  for (const [kind, iteration, name, bound] of [['eval', 3, 'slots', VALUE], ['bestResponse', 25, 't', VALUE], ['bestResponse', 25, 'b', EXCESS]]) {
+    for (const sign of [1, -1]) {
+      const run = failWith(kind, iteration, (reply) => { unitOf(reply, withNodes)[name][0] = sign * nextUp(bound); return reply; });
+      assert.equal(run.core.state.t, iteration - 1, `${name} ${sign * nextUp(bound)}: not counted`);
+    }
+  }
+  // at the bound: an evaluation value and an excess are taken and the solve goes on
+  const taken = splitSolve(spec, tables, model, {
+    threads: 2,
+    tamper: (reply) => {
+      if (reply.kind === 'eval' && reply.iteration === 3) unitOf(reply, withNodes).slots[0] = -VALUE;
+      if (reply.kind === 'bestResponse' && reply.iteration === 25) unitOf(reply, withNodes).b[0] = -EXCESS;
+      return reply;
+    },
+  });
+  taken.step(25);
+  assert.equal(taken.core.state.t, 25);
+  assert.ok(taken.core.state.gains.every(Number.isFinite));
+});
+
+test('B11 range: a value inside the range that puts an EV or a gain outside the chip range fails before it is published', () => {
+  // VALUE chips straight into a seat's EV: +-540 BB, beyond the 60 BB the other seats hold and the 30 BB of its own;
+  // EXCESS chips into its gain: 1080 BB, above the 90 BB in play
+  const [u, at] = rootVectorSlot();
+  for (const [name, change] of [
+    ['EV above', (x) => { x.t[at] = VALUE; }],
+    ['EV below', (x) => { x.t[at] = -VALUE; }],
+    ['gain above', (x) => { x.b[at] = EXCESS; }],
+  ]) {
+    const run = failWith('bestResponse', 25, (reply) => { change(unitOf(reply, u)); return reply; });
+    assert.equal(run.core.state.gains, null, `${name}: no gains`);
+    assert.equal(run.core.state.ev, null, `${name}: no EV`);
+    assert.equal(run.core.state.t, 24, `${name}: iteration 25 is not counted`);
+  }
+  // the honest EVs lie in the chip range: each seat between minus its own stack and the others' stacks
+  const honest = splitSolve(spec, tables, model, { threads: 2 });
+  honest.step(25);
+  honest.core.state.ev.forEach((ev, seat) => {
+    assert.ok(ev >= -spec.stacks[seat] / BB && ev <= (CHIPS - spec.stacks[seat]) / BB, `seat ${seat}: ${ev}`);
+  });
+});
+
+test('B11 range: the chip range of a published EV allows rounding of 1e-9 of the chips in play, no more', () => {
+  // the EV is linear in the number at a root-vector slot: two runs give its seat and slope, then a third puts the EV a
+  // given distance past the upper end of the chip range
+  const [u, at] = rootVectorSlot();
+  const withT = (value) => {
+    let before = null;
+    const run = splitSolve(spec, tables, model, {
+      threads: 2,
+      tamper: (reply) => {
+        if (reply.kind === 'bestResponse' && reply.iteration === 25) {
+          before = unitOf(reply, u).t[at];
+          if (value !== null) unitOf(reply, u).t[at] = value(before);
+        }
+        return reply;
+      },
+    });
+    try { run.step(25); } catch (error) { assert.equal(error.code, 'PREFLOP_WORKER_FAILED'); }
+    return { run, before };
+  };
+  const base = withT(null);
+  const moved = withT((t) => t + BB);
+  const evBase = base.run.core.state.ev;
+  const evMoved = moved.run.core.state.ev;
+  const seat = evMoved.findIndex((ev, s) => ev !== evBase[s]);
+  assert.ok(seat >= 0 && evMoved.every((ev, s) => s === seat || ev === evBase[s]), 'one seat\'s EV moves');
+  const slope = evMoved[seat] - evBase[seat];
+  assert.ok(Math.abs(slope - 1) < 1e-6, `one BB at the slot is one BB of EV (${slope})`);
+  const upper = (CHIPS - spec.stacks[seat]) / BB;
+  const slack = (1e-9 * CHIPS) / BB;
+  for (const [past, taken] of [[0.5, true], [2, false]]) {
+    const { run } = withT((t) => t + ((upper + past * slack - evBase[seat]) * BB) / slope);
+    if (taken) {
+      assert.equal(run.core.state.t, 25, `${past} x the allowance past the end: counted`);
+      assert.ok(run.core.state.ev[seat] > upper, `${past} x the allowance past the end: the EV ${run.core.state.ev[seat]} is past ${upper}`);
+    } else {
+      assert.equal(run.core.state.ev, null, `${past} x the allowance past the end: no EV`);
+      assert.equal(run.core.state.t, 24, `${past} x the allowance past the end: iteration 25 is not counted`);
+    }
+  }
+});
+
+test('B11 range: a result page\'s class value just outside the range fails; at the bound it is taken', () => {
+  for (const sign of [1, -1]) {
+    const run = failWith('result', 50, (reply) => { unitOf(reply, withNodes).classValue[0] = sign * nextUp(VALUE / BB); return reply; });
+    assert.equal(run.core.state.pages, null);
+    assert.equal(run.core.state.t, 49);
+  }
+  const run = splitSolve(spec, tables, model, {
+    threads: 2,
+    tamper: (reply) => { if (reply.kind === 'result') unitOf(reply, withNodes).classValue[0] = -VALUE / BB; return reply; },
+  });
+  run.step();
+  assert.equal(run.core.state.done, true);
 });

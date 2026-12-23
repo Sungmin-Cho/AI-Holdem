@@ -133,14 +133,16 @@ export function modelBytes({
   const files = (tableBytes.pair ?? 0) + (tableBytes.triple ?? 0);
   // a content identity hashes the raw rows a chunk at a time (identity.js float64LeStream)
   const hashing = source === 'content' ? HASH_CHUNK_BYTES : 0;
+  // the pair source's dealt cells (one byte each) live while a joint model is built
+  const dealt = C2;
   if (kind === 'joint2') {
     const kept = 2 * 8 * C2;
-    return { kept, shared: 0, peak: files + kept + (source === 'content' ? 4 * 8 * C2 + hashing : 0) };
+    return { kept, shared: 0, peak: files + kept + dealt + (source === 'content' ? 4 * 8 * C2 + hashing : 0) };
   }
   if (kind === 'joint3') {
     const tensors = 7 * 8 * C3;
     const kept = 2 * 8 * C2 + tensors;
-    const building = TRIPLE_ORDERINGS * 8 * C3 + (source === 'content' ? (1 + TRIPLE_ORDERINGS) * 8 * C3 + 4 * 8 * C2 + hashing : 0);
+    const building = dealt + TRIPLE_ORDERINGS * 8 * C3 + (source === 'content' ? (1 + TRIPLE_ORDERINGS) * 8 * C3 + 4 * 8 * C2 + hashing : 0);
     return { kept, shared: tensors, peak: files + kept + building };
   }
   // independent: P2's model, its snapshot (P2's is let go once it is made), then this model from the snapshot; P2
@@ -191,14 +193,19 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
       forced: holder.units.reduce((s, u) => s + tree.units[u].forced.length, 0) + (holder.root === null ? 0 : tree.forced.filter((f) => f.unit < 0).length),
       parts: parts.length,
     };
-    bytes += objectBytes(tree, counts);
+    // every holder builds the whole tree (a worker rebuilds it from the spec and checks its hash: DESIGN §4.9)
+    const objects = objectBytes(tree, counts);
+    bytes += objects;
     // a request's inputs and its answers (a best response answers two buffers) as they pass, here and at the other end
     const inputs = holder.units.reduce((s, u) => s + tree.units[u].entryLasts.filter((e) => e >= 0).length * width * 8, 0);
     const answers = holder.parts.reduce((s, p) => s + 2 * answerBytes(p.footprint(), C), 0);
     bytes += inputs + answers;
-    if (h > 0) bytes += eqrBytes + 2 * 8 * C * C + (kind === 'independent' ? 8 * C : 0); // a worker's copies (EQR, pair arrays)
+    // a worker's copies of what is not on shared memory (DESIGN §4.9): the EQR grid and the model's small arrays (the
+    // pair W and e of a joint model; the marginal and the pair e of an independent one)
+    const copies = h > 0 ? eqrBytes + (kind === 'independent' ? 8 * C * C + 8 * C : 2 * 8 * C * C) : 0;
+    bytes += copies;
     return {
-      bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker, inputs, answers,
+      bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker, inputs, answers, objects, copies,
     };
   });
   const sharedOnce = model.kept + factorBytes + ssymBytes + eqrBytes;
@@ -239,6 +246,8 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     phases,
     holders: perHolder.map((x) => x.bytes + x.base),
     typed: perHolder.map((x) => x.typed), // the typed arrays each holder allocates itself (exact; kernel.js bytes())
+    objects: perHolder.map((x) => x.objects), // each holder's tree and part objects (the whole tree in every holder)
+    copies: perHolder.map((x) => x.copies), // what a worker receives as a copy, not on shared memory
     arrays: {
       model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, treeObjects, result: arrays, pages, decomposing, coordinator, header, eqrLabel, encoding,
     },

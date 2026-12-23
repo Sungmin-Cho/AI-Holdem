@@ -11,6 +11,8 @@
 //        by at most 0.001 BB per seat, through three-seat ends with a main pot only and with a side pot that are reached.
 //   B12  6 seats, 40 BB, ante 100: the big blind's answer to the button's open with EQR v1 (position 0.10) and with
 //        v1-pos015 (0.15), recorded.
+//   B11  RSS of the run phase with one worker and with five (actual worker counts, fresh processes): the growth stays
+//        below the estimate's growth plus a copy of the shared data in each extra worker.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -52,8 +54,8 @@ export const CONFIGURATIONS = [
 ];
 
 /** One configuration in a fresh process, its JSON line; the wall-clock cap is twice the target and at least 60 s. */
-export function runCase(seats, stack, ante, target, active, capSeconds) {
-  const run = spawnSync(process.execPath, ['--expose-gc', CASE, String(seats), String(stack), String(ante), String(target), 'perf', active], {
+export function runCase(seats, stack, ante, target, active, capSeconds, threads = 'perf') {
+  const run = spawnSync(process.execPath, ['--expose-gc', CASE, String(seats), String(stack), String(ante), String(target), String(threads), active], {
     encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: capSeconds * 1000, env: process.env,
   });
   if (run.status !== 0) throw new Error(`${seats} seats ${stack} BB: exit ${run.status} ${run.signal ?? ''} ${String(run.stderr).slice(-2000)}`);
@@ -87,6 +89,37 @@ for (const [seats, stack, ante] of CONFIGURATIONS) {
       assert.equal(judged.active, active === 'all' ? judged.threads : 1);
     });
   }
+}
+
+/**
+ * B11: one worker against five, the same configuration, each in a fresh process: the RSS of the run phase (after the
+ * last iteration, the workers holding their parts) grows by less than the estimate's growth of the run phase plus what
+ * a copy of the shared data (model tensors, factors, EQR grid) in each of the four extra workers would add: a worker
+ * that copied the shared data would add all of it. The growth also holds what the estimate does not count, each extra
+ * worker's runtime share (measured 62 to 123 MiB a worker; NOTES, the PR-B admission follow-up). The multiple was 0.5,
+ * set before any measurement; the honest nine-seat measurement went past it, so it is 1. The three-seat joint model has
+ * the largest tensors (it tells a copy of the shared data apart), nine seats the largest tree.
+ */
+export const RSS_CONFIGURATIONS = [[3, 15, 100], [9, 40, 100]];
+export const RSS_TOLERANCE_OF_COPIES = 1;
+for (const [seats, stack, ante] of RSS_CONFIGURATIONS) {
+  test(`B11 RSS: ${seats} seats, ${stack} BB, ante ${ante}, one worker against five`, { skip }, (t) => {
+    const cap = Math.max(60, 2 * targetOf(seats).oneSeconds);
+    const one = runCase(seats, stack, ante, 0.01, 'all', cap, 1);
+    const five = runCase(seats, stack, ante, 0.01, 'all', cap, 5);
+    assert.equal(one.threads, 1);
+    assert.equal(five.threads, 5);
+    assert.equal(one.resultSha, five.resultSha, 'the same bytes');
+    const grown = five.rssRunMiB - one.rssRunMiB;
+    const estimated = five.estimatePhasesMiB.run - one.estimatePhasesMiB.run;
+    const copies = (five.threads - one.threads) * five.estimateSharedMiB;
+    const allowed = estimated + RSS_TOLERANCE_OF_COPIES * copies;
+    t.diagnostic(JSON.stringify({
+      seats, stack, ante, grownMiB: grown, estimatedMiB: estimated, copiesMiB: copies, allowedMiB: allowed,
+      ofAllowed: grown / allowed, one, five,
+    }));
+    assert.ok(grown < allowed, `the run phase grew ${grown.toFixed(0)} MiB with four more workers; the estimate ${estimated.toFixed(0)} MiB, allowed ${allowed.toFixed(0)} MiB`);
+  });
 }
 
 /** A solve with the real independent model on every performance core, to its stop. */

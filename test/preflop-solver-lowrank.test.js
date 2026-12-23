@@ -15,11 +15,22 @@ import { independentInput } from './helpers/preflop-sources.mjs';
 
 const TOL = 1e-9;
 
+/** The largest |a[i] - b[i]|; Infinity when the lengths differ or a number is not finite (no NaN passes a <= check). */
 const maxDiff = (a, b) => {
+  if (a.length !== b.length) return Infinity;
   let d = 0;
-  for (let i = 0; i < a.length; i += 1) d = Math.max(d, Math.abs(a[i] - b[i]));
+  for (let i = 0; i < a.length; i += 1) {
+    if (!Number.isFinite(a[i]) || !Number.isFinite(b[i])) return Infinity;
+    d = Math.max(d, Math.abs(a[i] - b[i]));
+  }
   return d;
 };
+
+test('B8: the comparison sees a length difference and a NaN', () => {
+  assert.equal(maxDiff(Float64Array.of(1, 2), Float64Array.of(1)), Infinity);
+  assert.equal(maxDiff(Float64Array.of(1, Number.NaN), Float64Array.of(1, 2)), Infinity);
+  assert.equal(maxDiff(Float64Array.of(1, 2), Float64Array.of(1, 2.5)), 0.5);
+});
 
 function xorshift(seed) {
   let x = seed >>> 0 || 1;
@@ -198,7 +209,7 @@ test('B8: a planted spectrum of a matrix that is not symmetric: singular values 
   assert.ok(Math.abs(residual - eckartYoung) <= 1e-9, `residual ${residual} vs ${eckartYoung}`);
 });
 
-test('B8: an S given unsymmetric is decomposed as its symmetric part; fewer classes than terms; same bytes; ranges join', () => {
+test('B8: an S given unsymmetric is decomposed as its symmetric part; fewer classes than terms; same bytes', () => {
   const C = 5;
   const rand = xorshift(17);
   const m = Float64Array.from([0.3, 0.1, 0.25, 0.2, 0.15]);

@@ -18,11 +18,22 @@ import { createReference, potsOf } from './helpers/preflop-reference.mjs';
 const TOL = 1e-9;
 const TINY_TARGET = 1e-12; // never reached: the solve runs to its last iteration
 
+/** The largest |a[i] - b[i]|; Infinity when the lengths differ or a number is not finite (no NaN passes a <= check). */
 const maxDiff = (a, b) => {
+  if (a.length !== b.length) return Infinity;
   let d = 0;
-  for (let i = 0; i < a.length; i += 1) d = Math.max(d, Math.abs(a[i] - b[i]));
+  for (let i = 0; i < a.length; i += 1) {
+    if (!Number.isFinite(a[i]) || !Number.isFinite(b[i])) return Infinity;
+    d = Math.max(d, Math.abs(a[i] - b[i]));
+  }
   return d;
 };
+
+test('B13: the comparison sees a length difference and a NaN', () => {
+  assert.equal(maxDiff(Float64Array.of(1, 2), Float64Array.of(1)), Infinity);
+  assert.equal(maxDiff(Float64Array.of(1, Number.NaN), Float64Array.of(1, 2)), Infinity);
+  assert.equal(maxDiff(Float64Array.of(1, 2), Float64Array.of(1, 2.5)), 0.5);
+});
 
 function specOf({ seats, stack, ante = 0, eqr = null, caps, maxIterations, gainTarget = TINY_TARGET }) {
   return resolveSpec({

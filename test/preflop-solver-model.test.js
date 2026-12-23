@@ -128,6 +128,19 @@ test('weights each finite whose total is not (a double overflows) are refused, n
   assert.equal(independentModel({ weight: Float64Array.of(1e300, 1e300, 1e300), pair, triple: null }).classes, 3);
 });
 
+test('a pair dealt with a positive weight that normalizes to zero still gives its equity to the three-seat ends', () => {
+  // every weight positive and the total finite; the diagonal's share of it is below the smallest double
+  const pairWeight = (a, b) => (a === b ? 1e-300 : 1e300);
+  const model = jointModel(3, syntheticBundle(2, 33, { pairWeight }));
+  assert.equal(model.classes, 2);
+  // such a pair is still held to the share invariants: shares of 0 against 1 and of 1 against 0 that do not add up
+  // to one are refused (the two cells normalize to zero here)
+  const across = (a, b) => (a === b ? 1e300 : 1e-300);
+  const bundle = syntheticBundle(2, 33, { pairWeight: across });
+  const skewed = { ...bundle.pair, outcomes: (a, b) => (a === 0 && b === 1 ? [1, 0, 0] : bundle.pair.outcomes(a, b)) };
+  assert.throws(() => jointModel(3, { pair: skewed, triple: bundle.triple }), { code: 'PREFLOP_SPEC_INVALID', message: /pair shares/ });
+});
+
 test('B16: the identity hashes the rows of every source of the bundle', () => {
   const a = jointModel(3, syntheticBundle(4, 21));
   const again = jointModel(3, syntheticBundle(4, 21));
