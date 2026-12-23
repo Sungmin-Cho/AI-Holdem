@@ -20,6 +20,7 @@ import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { createOutbox, SEND_LIMITS } from '../tools/lab-solver-child.js';
 import { CHILD_FLAG, CHILD_PROTOCOL, END_ASKS, PARENT_PIPE, startLabSolver } from '../tools/lab-solver-process.js';
 import { relayChild } from '../tools/lab-solver-relay.js';
+import { presetOptions } from '../training/solver/presets.js';
 import { normalizeSpec } from '../training/solver/spot.js';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -1304,7 +1305,10 @@ test('a child that was never made: the relay ends at once and signals nothing; a
 // on that got a place, none otherwise); and at most one notice from progress, which the lab sends only once the child has
 // said, with a progress event, that it heard every notice sent (tools/lab-service.js share; test/lab-service.test.js
 // counts them). Past `replyMs` without an answer the solve is retired. So: start + pending × (request + notice) + notice.
-test('the relay\'s write queue to a child that reads nothing holds at most 5,470 + 8 × (379 + 35) + 35 = 8,817 bytes', async () => {
+// A flop solve (#445 PR-B2) takes two requests more than its places: a stop, one at a time however many ask, and another when
+// it was told to go on in between (askToStop; test/lab-flop-service.test.js). Its notices are no more: past `pending` unheard none is sent, and one from its timer
+// waits, as one from progress does, until the last was heard. Its start is smaller (no line, no observed step).
+test('the relay\'s write queue to a child that reads nothing holds at most 5,470 + 8 × (379 + 35) + 35 = 8,817 bytes, a flop\'s two stops (34 each) more', async () => {
   const across = (value) => new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
     port2.once('message', (got) => { port1.close(); port2.close(); resolve(got); });
@@ -1333,6 +1337,14 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,470
   assert.deepEqual([start, Math.max(...requests), notice], [5470, 379, 35], 'the largest of each kind, in bytes');
   assert.deepEqual([LAB_LIMITS.pending, LAB_LIMITS.replyMs], [8, 30_000]);
   assert.equal(5470 + LAB_LIMITS.pending * (379 + 35) + 35, 8817);
+  // The flop's: its largest start (three cards, the largest tree one may make), and the stops beside its places.
+  const { custom } = presetOptions();
+  const sizes = Array.from({ length: custom.maxSizes }, (_, k) => 1.2345 + k / 10);
+  const flop = normalizeSpec({ ...presetSpec('river', 'big'), street: 'flop', board: ['Ks', '9d', '4c'], ranges: [full, full], line: null, observed: null,
+    tree: { bet: sizes, raise: sizes, maxRaises: custom.maxRaises } });
+  const flopStart = await frame({ id, type: 'start', spec: flop, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
+  assert.ok(flopStart <= 5470, `${flopStart}`);
+  assert.equal(await frame({ id, type: 'stop' }), 34);
 });
 
 test('terminate() asks for the child\'s end at most 4 times, then asks nothing and hands out promises of its own; the end seen later settles what was asked', async (t) => {

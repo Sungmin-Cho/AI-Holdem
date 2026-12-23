@@ -22,7 +22,7 @@
   <main class="lab-grid">
     <section class="lab-setup" aria-labelledby="lab-title">
       <h1 id="lab-title" class="ui-h1">솔버 연구실</h1>
-      <p class="ui-muted">턴·리버의 헤즈업 상황을 풀어 레인지 전체의 전략을 살펴보고, 그 자리에서 연습하고, 내가 한 선택과 견줍니다.</p>
+      <p class="ui-muted">두 사람이 남은 플랍 이후의 상황을 풀어 레인지 전체의 전략을 살펴보고, 그 자리에서 연습하고, 내가 한 선택과 견줍니다.</p>
       <div class="ui-segmented lab-tabs" role="group" aria-label="연구실 모드">
         <button type="button" id="tab-spot" aria-pressed="true">스팟 풀이</button>
         <button type="button" id="tab-trainer" aria-pressed="false">트레이너</button>
@@ -39,8 +39,9 @@
         <div class="ui-field"><label class="ui-label" for="f-seated">인원</label><span class="ui-select-wrap"><select id="f-seated" class="ui-select"></select></span></div>
         <div class="ui-field"><label class="ui-label" for="f-pot">팟 종류</label><span class="ui-select-wrap"><select id="f-pot" class="ui-select"></select></span></div>
         <div class="ui-field"><label class="ui-label" for="f-pair">프리플랍 상황</label><span class="ui-select-wrap"><select id="f-pair" class="ui-select"></select></span></div>
-        <div class="ui-field"><label class="ui-label" for="f-street">푸는 스트리트</label><span class="ui-select-wrap"><select id="f-street" class="ui-select"></select></span></div>
-        <div class="ui-field"><label class="ui-label" for="f-flop">플랍 라인</label><span class="ui-select-wrap"><select id="f-flop" class="ui-select"></select></span></div>
+        <div class="ui-field"><label class="ui-label" for="f-street">푸는 스트리트</label><span class="ui-select-wrap"><select id="f-street" class="ui-select" aria-describedby="f-street-note"></select></span><p id="f-street-note" class="ui-caption" hidden></p></div>
+        <div class="ui-field" id="f-depth-field" hidden><label class="ui-label" for="f-depth">시작 스택</label><span class="ui-select-wrap"><select id="f-depth" class="ui-select" aria-describedby="f-depth-note"></select></span><p id="f-depth-note" class="ui-caption">레인지는 100BB 기준표 그대로입니다(얕은 스택의 실제 레인지는 다릅니다).</p></div>
+        <div class="ui-field" id="f-flop-field"><label class="ui-label" for="f-flop">플랍 라인</label><span class="ui-select-wrap"><select id="f-flop" class="ui-select"></select></span></div>
         <div class="ui-field" id="f-turn-field" hidden><label class="ui-label" for="f-turn">턴 라인</label><span class="ui-select-wrap"><select id="f-turn" class="ui-select"></select></span></div>
         <div class="ui-field">
           <label class="ui-label" for="f-board">보드</label>
@@ -49,6 +50,12 @@
           <p id="f-board-error" class="ui-error" role="alert"></p>
         </div>
         <div class="ui-field"><label class="ui-label" for="f-tree">벳 크기 설정</label><span class="ui-select-wrap"><select id="f-tree" class="ui-select"></select></span></div>
+        <div id="f-custom" class="lab-custom" hidden>
+          <div class="ui-field"><label class="ui-label" for="f-bet">벳 크기(팟 대비 %, 쉼표로)</label><input id="f-bet" class="ui-input" type="text" autocomplete="off" spellcheck="false" aria-describedby="f-custom-error"></div>
+          <div class="ui-field"><label class="ui-label" for="f-raise">레이즈 크기(팟 대비 %, 쉼표로)</label><input id="f-raise" class="ui-input" type="text" autocomplete="off" spellcheck="false" aria-describedby="f-custom-error"></div>
+          <div class="ui-field"><label class="ui-label" for="f-raises">한 스트리트의 레이즈 횟수</label><span class="ui-select-wrap"><select id="f-raises" class="ui-select"></select></span></div>
+          <p id="f-custom-error" class="ui-error" role="alert"></p>
+        </div>
         <div class="ui-field" id="f-side-field" hidden><label class="ui-label" for="f-side">연습할 자리</label><span class="ui-select-wrap"><select id="f-side" class="ui-select"><option value="">무작위</option><option value="0">먼저 행동하는 쪽</option><option value="1">나중에 행동하는 쪽</option></select></span></div>
         <button id="spot-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">스팟 만들어 풀기</button>
       </form>
@@ -124,6 +131,18 @@
         <button id="fi-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">계산</button>
       </form>
       <section id="hand-panel" class="lab-hand" aria-label="플레이한 핸드의 내 결정" hidden></section>
+      <section id="flop-panel" class="lab-solve ui-card" aria-label="플랍 풀이 시작" hidden>
+        <div id="flop-estimate" class="lab-estimate" role="status" aria-live="polite"></div>
+        <button id="flop-estimate-again" class="ui-btn ui-btn--ghost" type="button" hidden>다시 계산</button>
+        <details class="ui-accordion">
+          <summary>고급 설정</summary>
+          <div class="ui-accordion__body">
+            <div class="ui-field"><label class="ui-label" for="flop-threads">스레드</label><span class="ui-select-wrap"><select id="flop-threads" class="ui-select"></select></span></div>
+            <div class="ui-field"><label class="ui-label" for="flop-memory">메모리 한도</label><span class="ui-select-wrap"><select id="flop-memory" class="ui-select"></select></span></div>
+          </div>
+        </details>
+        <button id="flop-solve" class="ui-btn ui-btn--primary ui-btn--lg" type="button">풀기</button>
+      </section>
       <section id="solve-panel" class="lab-solve ui-card" aria-label="풀이 진행" hidden>
         <p id="solve-line" role="status" aria-live="polite"></p>
         <p id="solve-note" class="ui-caption"></p>
@@ -148,8 +167,9 @@
     <details class="ui-accordion">
       <summary>이 화면의 수치가 뜻하는 것</summary>
       <ul class="lab-explain">
-        <li><strong>풀이</strong>: 고른 벳 크기만 있는 2인 게임을 반복 계산(CFR)으로 푼 근사 균형입니다. 플랍과 프리플랍은 풀지 않고, 두 사람의 레인지는 기준표 v3와 공개 행동 휴리스틱으로 추정합니다(레인지 편집으로 고쳤다면 그 레인지).</li>
+        <li><strong>풀이</strong>: 고른 벳 크기만 있는 2인 게임을 반복 계산(CFR)으로 푼 근사 균형입니다. 프리플랍과 세 명 이상이 남은 팟은 풀지 않고, 플랍은 "스팟 풀이" 탭에서만 풉니다. 두 사람의 레인지는 기준표 v3와 공개 행동 휴리스틱으로 추정합니다(레인지 편집으로 고쳤다면 그 레인지).</li>
         <li><strong>레인지 편집</strong>: "스팟 풀이" 탭에서 프리셋 스팟의 두 시작 레인지를 13×13 격자로 고쳐 새 스팟으로 풀 수 있습니다. 고친 레인지의 풀이는 기준표나 실제 상대가 아니라 직접 정한 레인지 기준이며, 고친 레인지는 저장되지 않습니다(새로고침하면 사라집니다). 편집기가 보여 주는 시작 레인지도 기준표 내용이므로 열 때마다 "차트 보기"와 같은 열람 기록 규칙을 거칩니다(연습 진행이 그대로인 동안 같은 차트의 열람은 노출 원장에 1시간에 한 번만 남고, 최근 열람 시각은 1분이 지나면 새로 적힙니다).</li>
+        <li><strong>플랍 풀이</strong>: 플랍부터 리버까지의 게임 전체를 풀어 메모리와 시간이 많이 듭니다. 스팟을 만들면 드는 메모리와 반복 한 번의 시간을 먼저 보이고, "풀기"를 눌러야 시작합니다. 한도를 넘는 스팟은 풀지 않습니다. 게임을 하는 동안에는 스레드 하나만 계산합니다. 측정 실행(평가·재평가·일반화 연습) 중에는 진행 상태도 보이지 않지만 풀이는 계속되고, 중지할 수 있습니다.</li>
         <li><strong>균형까지의 거리</strong>: 이 풀이의 전략이 서로에게 얼마나 더 착취될 수 있는지를 레인지 평균으로 잰 수치입니다(팟 대비 %). 0.5%를 넘으면 "덜 풀림"으로 표시합니다. 개별 손패 값의 오차 한계가 아닙니다.</li>
         <li><strong>값(BB)</strong>: 그 결정부터 두 사람 모두 이 풀이의 평균 전략으로 플레이한다고 볼 때의 기대 칩 변화입니다. 폴드는 0입니다. 칩 기준이며 토너먼트의 상금 가치는 반영하지 않습니다.</li>
         <li><strong>차이</strong>: 한 패에서 값이 가장 높은 행동과 고른 행동의 값 차이입니다. "거의 같음(팟 1% 이하) · 차이 있음(5% 이하) · 큰 차이"는 화면 표시용 구간이고, 풀이가 덜 풀렸거나 견줄 행동이 하나뿐이면 표시하지 않습니다.</li>

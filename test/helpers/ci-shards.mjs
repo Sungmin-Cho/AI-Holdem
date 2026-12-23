@@ -54,7 +54,14 @@ export const NAMED = {
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
   // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
   // Node 22 (#489, four runs); it joined the other lab files in study-c. policy-v3-gates (3.0 / 4.2 min) came from study-b.
-  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'policy-v3-gates.test.js'],
+  // lab-flop-service and lab-flop-child (#445 PR-B2: the lab's flop answers through the drill lock in every state of the lab, and a
+  // flop solved in a real solver child) took 5.6 / 5.7 and 0.4 / 0.4 min on Windows Node 22 / 20 and 1.7 / 1.1 and 0.3 / 0.2 on Linux
+  // in their PR's run 51205853249. Over seven runs (50806190844, 50868347614, 51038161709, 51068388379, 51069310592, 51202300447,
+  // 51205853249) no shard keeps its max at 33 min or less with them; loop-b is the lowest whose median stays at 33 or less on both
+  // Node versions: 32.3 / 39.3 min (median / max) on Node 20 and 31.2 / 38.0 on Node 22 with them, against 26.1 / 33.2 and
+  // 25.2 / 32.0 without. That fills loop-b: the tenth Windows shard is #514. On Linux they run in mixed (21.4 / 23.5 and 23.1 / 23.5).
+  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'policy-v3-gates.test.js',
+    'lab-flop-service.test.js', 'lab-flop-child.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same

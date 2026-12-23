@@ -9,7 +9,7 @@ import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
-import { createLabService } from './lab-service.js';
+import { createLabService, namesFlop } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY = 64 * 1024;
@@ -120,13 +120,69 @@ function readRawBody(req, res) {
     req.on('aborted', () => finish(null));
   });
 }
-async function readJsonBody(req, res) {
+// What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
+const LAB_REASONS = Object.freeze({
+  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'] }),
+  LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [] }),
+});
+function labReason(code, error) {
+  const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
+  if (typeof error.reason !== 'string' || !Object.hasOwn(reasons, error.reason)) return {};
+  return { reason: error.reason, ...Object.fromEntries(reasons[error.reason].filter((name) => error[name] === null || Number.isFinite(error[name])).map((name) => [name, error[name]])) };
+}
+function sendError(res, error) {
+  const code = CLIENT_ERRORS.has(error.code) ? error.code : 'ERROR';
+  const nextAvailableAt = code === 'RETEST_NOT_DUE' && typeof error.nextAvailableAt === 'string'
+    && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
+  sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
+    ...(nextAvailableAt ? { nextAvailableAt } : {}),
+    // Another tab's solve is open: say which, so the page can offer to take its place.
+    ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
+    ...labReason(code, error),
+    // What the module said of the input (a sentence of its own, printable text only). A history that was not reached leaves as a refusal of the service (send.refuse) with its counts.
+    ...((code === 'LAB_ICM_INVALID' || code === 'LAB_ICM_LIMIT') && typeof error.detail === 'string' && /^[\x20-\x7e]{1,200}$/.test(error.detail) ? { detail: error.detail } : {}),
+    // Which all-in table a refusal is about (the page marks only that one).
+    ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
+}
+// Whether anything in fields that were read (a query's, or a body's) names a flop: the word that is its street, or an id,
+// which says so itself. Wherever it stands, a name or a value, however deep: no place has to be thought of. (A street is taken
+// as it is spelled and an id as it was given, so nothing written another way is one: see the test of what the server takes.)
+function saysFlop(fields) {
+  const rest = fields.flat();
+  while (rest.length > 0) {
+    const one = rest.pop();
+    if (one === 'flop' || namesFlop(one)) return true;
+    if (one !== null && typeof one === 'object') for (const [key, value] of Object.entries(one)) rest.push(key, value);
+  }
+  return false;
+}
+// How the lab answers: content is handed to the response inside its gate (under the drill lock), so queued here, it is out.
+function labSend(res) {
+  const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
+  // A client that hung up gets nothing, so nothing is recorded as shown to it.
+  send.gone = () => res.destroyed || res.writableEnded;
+  // A refusal the lab writes inside its gate.
+  send.refuse = (error) => sendError(res, error);
+  return send;
+}
+// The way out of a large-field computation (tools/lab-service.js `computed`, #472): the lab's, but a refusal it writes itself
+// inside the gate (what the simulation said of the input, a history not reached with its counts) is a status and its body.
+function computeSend(res, send) {
+  return Object.assign((payload) => send(payload), { gone: send.gone, refuse: (status, payload) => sendJson(res, status, { ok: false, ...payload }) });
+}
+// What a body says, once it can be read (undefined: that was answered already), and that it is an object, as every one must be.
+async function readJson(req, res) {
   const raw = await readRawBody(req, res);
-  if (raw === null) return null;
-  let body;
-  try { body = JSON.parse(raw); } catch { fail('BAD_JSON'); }
+  if (raw === null) return undefined;
+  try { return JSON.parse(raw); } catch { return fail('BAD_JSON'); }
+}
+function objectBody(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail('BAD_JSON');
   return body;
+}
+async function readJsonBody(req, res) {
+  const body = await readJson(req, res);
+  return body === undefined ? null : objectBody(body);
 }
 function typedBody(body, fields, required = []) {
   if (Object.keys(body).some((key) => !Object.hasOwn(fields, key))) fail('USAGE');
@@ -148,6 +204,8 @@ const START_FIELDS = {
 const CARD = (value) => typeof value === 'string' && /^[2-9TJQKA][shdc]$/.test(value);
 const cards = (min, max) => (value) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(CARD);
 const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
+// An id of a postflop spot or solve: a turn or river's as above, or a flop's, which says so.
+const labId = (value) => labToken(value) || (typeof value === 'string' && /^flop-[0-9a-f]{24}$/.test(value));
 const side = (value) => value === 0 || value === 1;
 // The largest a lab request's path and revision can be. What the lab can have waiting on its solver's channel is counted
 // from these (test/lab-solver-process.test.js, the write queue's bound): changing one changes that count.
@@ -168,10 +226,16 @@ const wholeNumber = (value) => Number.isSafeInteger(value);
 // (No ceiling: a large guaranteed prize is a valid request; what the numbers may be is the estimators' to say.)
 const plainNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const labObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+// Bet sizes of the user's own (a flop spot's): the shape alone, as above.
+const labSizes = (value) => Array.isArray(value) && value.length <= 8 && value.every(finiteNumber);
+const labTree = (value) => string(16)(value) || (value !== null && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).sort().join(',') === 'bet,maxRaises,raise' && labSizes(value.bet) && labSizes(value.raise) && Number.isInteger(value.maxRaises));
+// What a flop solve may be asked to take of the machine.
+const LAB_SETTINGS = { threads: (value) => Number.isInteger(value) && value >= 1 && value <= 1024, memoryShare: (value) => finiteNumber(value) && value <= 1 };
 const LAB_FIELDS = {
   icm: [{ stacks: labStacks, payouts: labPayouts }, ['stacks', 'payouts']],
   'pushfold-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, ante: (value) => typeof value === 'boolean',
-    payouts: labPayouts, replace: labToken }, ['seats', 'stacksBb', 'ante', 'payouts']],
+    payouts: labPayouts, replace: labId }, ['seats', 'stacksBb', 'ante', 'payouts']],
   // Large-field ICM and the game simulation (#472): shapes and sizes only; what the numbers mean is the modules' to say.
   'field-icm': [{ players: wholeNumber, totalChips: plainNumber, table: labObject, prizes: (value) => Array.isArray(value) && value.length <= 10000 && value.every(plainNumber),
     samples: wholeNumber, seed: wholeNumber, models: (value) => value === 'range' || value === 'one', field: labObject }, ['players', 'totalChips', 'table', 'prizes']],
@@ -181,17 +245,19 @@ const LAB_FIELDS = {
   'pushfold-node': [{ id: labToken, key: string(32) }, ['id', 'key']],
   'pushfold-stop': [{ id: labToken }, ['id']],
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
-    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(4, 5), tree: string(16) },
-  ['seated', 'potType', 'opener', 'defender', 'street', 'flopLine']],
+    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(3, 5), tree: labTree, depth: (value) => Number.isInteger(value) && value >= 1 && value <= 1000 },
+  ['seated', 'potType', 'opener', 'defender', 'street']],
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
     ['gameId', 'handNo', 'decisionId']],
-  'spot-edit': [{ spotId: labToken, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
-  'spot-ranges': [{ spotId: labToken }, ['spotId']],
-  solve: [{ spotId: labToken, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labToken }, ['spotId']],
-  stop: [{ solveId: labToken }, ['solveId']],
-  node: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
-  deal: [{ solveId: labToken, side, revision }, ['solveId']],
-  grade: [{ solveId: labToken, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
+  'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
+  'spot-ranges': [{ spotId: labId }, ['spotId']],
+  // (`solveId`: a flop solve to go on, by its id and its new target alone.)
+  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, solveId: labId, ...LAB_SETTINGS }, ['spotId']],
+  estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
+  stop: [{ solveId: labId }, ['solveId']],
+  node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
+  deal: [{ solveId: labId, side, revision }, ['solveId']],
+  grade: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
     // An answer is graded against the strategy its question came from: the revision is not optional here.
     ['solveId', 'path', 'side', 'hand', 'action', 'revision']],
   // A trainer answer names the question the lab issued and the action, nothing else: what the question was is the lab's.
@@ -199,6 +265,8 @@ const LAB_FIELDS = {
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
+// Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make.
+const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -266,57 +334,91 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
         const route = url.pathname.slice('/api/lab/'.length);
-        const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
-        if (req.method === 'GET') {
-          if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
-          if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
-          if (route === 'solve') {
-            const id = one('id');
-            if (!labToken(id)) fail('USAGE');
-            sendJson(res, 200, { ok: true, solve: labOf().status(id) }); return;
+        const send = labSend(res);
+        // Whether the request names a flop, in what is read of it: its query, and the body of a route that takes one. (A value
+        // that another of the same name took the place of, and a body no route reads, are not in the request, and change no
+        // answer.) Whatever it is told from here on is then said inside the lab's gate: an answer by the lab itself (`tell`
+        // writes what it has not), and a refusal, that of its form included, by the catch below. A flop can be named where a
+        // request says which spot or solve it is about, or whose place it asks for; anywhere else it is a form no route has,
+        // refused before anything is done.
+        const query = [...url.searchParams];
+        const named = saysFlop(query);
+        send.flop = named;
+        const tell = (payload) => { if (!send.flop) send(payload); };
+        const nowhereElse = (fields) => { if (saysFlop(fields)) fail('USAGE'); };
+        // Before anything is done for it, a form refused included, a request that names a flop passes the gate, whatever its
+        // route: while a measurement run is open it is told so and does nothing. A stop alone is done all the same (what it is
+        // told passes the gate like the rest).
+        // (Its place among the requests to go on and to stop is taken as it is told apart, a stop's too, before anything waits.)
+        const enter = async () => {
+          if (!send.flop) return;
+          const service = labOf();
+          service.arrive(send);
+          if (route !== 'stop') await service.enter(send);
+        };
+        try {
+          if (req.method === 'GET') {
+            await enter();
+            nowhereElse(route === 'solve' ? query.filter(([key]) => key !== 'id') : query);
+            const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
+            if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
+            if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
+            if (route === 'solve') {
+              const id = one('id');
+              if (!labId(id)) fail('USAGE');
+              tell({ solve: await labOf().status(id, send) }); return;
+            }
+            if (route === 'pushfold-solve') {
+              const id = one('id');
+              if (!labToken(id)) fail('USAGE');
+              await labOf().pushfoldStatus(id, send); return;
+            }
+            if (route === 'hand') {
+              const handNo = one('hand');
+              if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
+              sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
+            }
+            fail('NOT_FOUND');
           }
-          if (route === 'pushfold-solve') {
-            const id = one('id');
-            if (!labToken(id)) fail('USAGE');
-            const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
-            send.gone = () => res.destroyed || res.writableEnded;
-            await labOf().pushfoldStatus(id, send); return;
-          }
-          if (route === 'hand') {
-            const handNo = one('hand');
-            if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
-            sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
-          }
-          fail('NOT_FOUND');
+          if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
+          // (A body that cannot be read is refused as it is, whatever else the request says.)
+          send.flop = false;
+          const read = await readJson(req, res); if (read === undefined) return;
+          const fields = read !== null && typeof read === 'object' ? Object.entries(read) : [['', read]];
+          // A trainer answer names a question only: which solve it is an answer to, the lab says (one that is closing too).
+          send.flop = named || saysFlop(fields) || (route === 'answer' && lab?.answersFlop?.() === true);
+          await enter();
+          const body = objectBody(read);
+          nowhereElse(query);
+          nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
+          // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
+          // gate); between the two only this request's own body is read.
+          typedBody(body, ...LAB_FIELDS[route]);
+          // A hand is always some side's hand.
+          if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
+          // Three cards are a flop's board, and a flop has no line before it.
+          if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
+          const service = labOf();
+          if (route === 'field-icm') await service.fieldIcm(body, computeSend(res, send));
+          else if (route === 'fgs') await service.fgs(body, computeSend(res, send));
+          else if (route === 'solve') tell({ solve: await service.solve(body, send) });
+          else if (route === 'pushfold-solve') tell(await service.pushfoldSolve(body, send));
+          else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
+          else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
+          else if (route === 'stop') tell({ solve: await service.stop(body.solveId, send) });
+          else if (route === 'spot') await service.spot(body, send);
+          else if (route === 'hand-spot') await service.handSpot(body, send);
+          else if (route === 'spot-edit') await service.editSpot(body, send);
+          else if (route === 'spot-ranges') await service.spotRanges(body, send);
+          else if (route === 'answer') await service.answer(body, send);
+          else if (route === 'trainer-history') await service.trainerHistory(body, send);
+          else await service[route](body, send);
+        } catch (error) {
+          if (!send.flop || res.headersSent) throw error;
+          // (A listener that is closing has no lab, so no gate: whether a run is open cannot be known.)
+          if (disposed) fail('STUDY_BUSY');
+          await labOf().refuse(error, send);
         }
-        if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
-        const body = await readJsonBody(req, res); if (body === null) return;
-        // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
-        // gate); between the two only this request's own body is read.
-        typedBody(body, ...LAB_FIELDS[route]);
-        // A hand is always some side's hand.
-        if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
-        const service = labOf();
-        // Content is handed to the response inside the lab's gate (under the drill lock): queued here, it is out.
-        const send = (payload) => sendJson(res, 200, { ok: true, ...payload });
-        // A client that hung up gets nothing, so nothing is recorded as shown to it.
-        send.gone = () => res.destroyed || res.writableEnded;
-        // A refusal that is derived from the request alone and still has to leave through the lab's gate.
-        send.refuse = (status, payload) => sendJson(res, status, { ok: false, ...payload });
-        if (route === 'field-icm') await service.fieldIcm(body, send);
-        else if (route === 'fgs') await service.fgs(body, send);
-        else if (route === 'solve') send({ solve: await service.solve(body) });
-        else if (route === 'pushfold-solve') send(await service.pushfoldSolve(body));
-        else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
-        else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
-        else if (route === 'stop') send({ solve: await service.stop(body.solveId) });
-        else if (route === 'spot') await service.spot(body, send);
-        else if (route === 'hand-spot') await service.handSpot(body, send);
-        else if (route === 'spot-edit') await service.editSpot(body, send);
-        else if (route === 'spot-ranges') await service.spotRanges(body, send);
-        else if (route === 'answer') await service.answer(body, send);
-        else if (route === 'trainer-history') await service.trainerHistory(body, send);
-        else await service[route](body, send);
         return;
       }
       if (url.pathname === '/api/replays' || url.pathname.startsWith('/api/replays/')) {
@@ -386,17 +488,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         res.end(bytes);
       });
     } catch (error) {
-      const code = CLIENT_ERRORS.has(error.code) ? error.code : 'ERROR';
-      const nextAvailableAt = code === 'RETEST_NOT_DUE' && typeof error.nextAvailableAt === 'string'
-        && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
-      sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
-        ...(nextAvailableAt ? { nextAvailableAt } : {}),
-        // Another tab's solve is open: say which, so the page can offer to take its place.
-        ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
-        // What the module said of the input (a sentence of its own, printable text only). A history that was not reached leaves as a refusal of the service (send.refuse) with its counts.
-        ...((code === 'LAB_ICM_INVALID' || code === 'LAB_ICM_LIMIT') && typeof error.detail === 'string' && /^[\x20-\x7e]{1,200}$/.test(error.detail) ? { detail: error.detail } : {}),
-        // Which all-in table a refusal is about (the page marks only that one).
-        ...((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && (error.table === 'pair' || error.table === 'triple') ? { table: error.table } : {}) });
+      sendError(res, error);
     }
   };
   /** Ends what the handler started on its own: the lab's worker and timers. */

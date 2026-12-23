@@ -99,7 +99,7 @@ test('the whole flow over HTTP: presets, a spot, a solve, a node, a question and
   const presets = await call('GET', '/api/lab/presets');
   assert.equal(presets.ok, true);
   assert.deepEqual(presets.seated, [3, 4, 5, 6, 7, 8, 9]);
-  assert.deepEqual(Object.keys(presets.limits).sort(), ['bands', 'convergedShare', 'deadlineMs', 'defaultIterations', 'goalShare', 'maxIterations', 'maxPotBb', 'reachShare', 'supportShare']);
+  assert.deepEqual(Object.keys(presets.limits).sort(), ['bands', 'convergedShare', 'deadlineMs', 'defaultIterations', 'flopShape', 'goalShare', 'maxIterations', 'maxPotBb', 'memory', 'queueMs', 'reachShare', 'streets', 'supportShare', 'threads']);
   assert.deepEqual(await call('GET', '/api/lab/gate'), { status: 200, type: 'application/json; charset=utf-8', ok: true, locked: false });
   const spot = await call('POST', '/api/lab/spot', RIVER);
   assert.equal(spot.status, 200);

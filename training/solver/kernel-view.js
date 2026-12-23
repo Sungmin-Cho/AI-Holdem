@@ -109,7 +109,7 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
       pass = { strategies, values, zero, missedStrategies: new Map(), missedValues: [] };
       let result;
       let failure = null;
-      try { result = run(); } catch (error) { failure = error; } finally { pass.done = true; }
+      try { result = run(); } catch (error) { failure = error; }
       const { missedStrategies, missedValues, fatal: ended, wrong } = pass;
       pass = null;
       if (ended) throw ended;

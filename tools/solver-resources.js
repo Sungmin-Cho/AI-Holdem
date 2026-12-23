@@ -54,8 +54,15 @@ export function solverThreads({ cores = null, logical = os.availableParallelism(
 /** A promise of how many threads solve on this machine: solverThreads with the performance cores the system names. */
 export const lookUpSolverThreads = async ({ signal } = {}) => solverThreads({ cores: await performanceCores({ signal }) });
 
-/** The memory one solve may take: 40% of the machine's, at most 16 GiB. */
-export const solverMemory = (total = os.totalmem()) => Math.min(Math.floor(total * 0.4), 16 * GIB);
+/** What share of the machine's memory a flop solve may be given on request; without one, see solverMemory. */
+export const MEMORY_SHARES = Object.freeze({ least: 0.4, most: 0.6 });
+/**
+ * The memory one solve may take: 40% of the machine's, at most 16 GiB. A flop solve asked for with a `share` of its own
+ * may take that share of the machine's, whatever it comes to.
+ */
+export const solverMemory = (total = os.totalmem(), share = null) => (share === null ? Math.min(Math.floor(total * MEMORY_SHARES.least), 16 * GIB) : Math.floor(total * share));
+/** Whether `share` is one: 0.4 to 0.6, in steps of a hundredth. */
+export const isMemoryShare = (share) => typeof share === 'number' && share >= MEMORY_SHARES.least && share <= MEMORY_SHARES.most && Math.round(share * 100) / 100 === share;
 
 /**
  * Whether a game of this store may be under way: its loop holds `loop.lock.d` from its start to its end. The lock is
