@@ -19,6 +19,7 @@ import { PRE_RUN, NAMED, repoRootFrom } from './ci-shards.mjs';
 // kernel (#412) in recovery (4.5 / 5.1), loops took 30.7 / 34.7 min on Node 20 / 22 and services 13.2 / 12.2.
 // #470: the fourth partition, mixed, takes four Windows shards (study-b, learning-a, loop-b, recovery) and loops took loop and the ninth
 // shard study-c; Linux rest had reached 28.5 / 36.5 min and services 27.3 / 31.6 (median / max over eight samples).
+// #514: the tenth Windows shard, loop-c, is in services, the lightest partition once table-display-contract left study-a.
 // The test.yml header has the layout's before and after minutes.
 export const LINUX_PARTITION_NAMES = ['services', 'loops', 'mixed', 'rest'];
 export const LINUX_NAMED_PARTITION = {
@@ -28,6 +29,7 @@ export const LINUX_NAMED_PARTITION = {
   'learning-b': 'services',
   loop: 'loops',
   'loop-b': 'mixed',
+  'loop-c': 'services',
   recovery: 'mixed',
   'study-c': 'loops',
 };
