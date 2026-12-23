@@ -199,7 +199,7 @@ function sameRange(a, b) {
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
- * `yieldTurn()` resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
+ * `digestOf(spec)` is a spot's digest, training/solver/spot.js specDigest, made before the gate; `yieldTurn()` resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
  * asked once as the service is made and aborted as it closes), `memory(total, share)` and `playing()` are what a solve may
  * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
  * machine's memory). `icmSlot` is the large-field slot (a double), `icmMachine` the machine it is told of (`physical()`,
@@ -215,7 +215,7 @@ function sameRange(a, b) {
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
-  now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
+  now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
@@ -938,7 +938,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         made = preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
         spec = normalizeSpec(made.spec);
         // Before the gate: a spot whose digest cannot be made is refused before any chart view is recorded for it.
-        digest = specDigest(spec);
+        digest = digestOf(spec);
         if (flop) {
           const { depth } = made.context;
           const { actions, maxActions, taken } = flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth });
@@ -980,7 +980,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         base = spotFor(spotId);
         if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
         spec = normalizeSpec({ ...base.spec, ranges: copies });
-        digest = specDigest(spec);
+        digest = digestOf(spec);
         // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
         // spot past the memory limit. The tree is built again when the solve starts. (A flop's tree is the one its spot
         // was made with, so its shape is taken already; whether its solve fits in memory, the solve says.)
@@ -1093,7 +1093,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const context = { ...made.context, gameId };
       let payload;
       await release(made.spotKeys, handing(send, () => {
-        payload = { eligible: true, spotId: keep({ spec: made.spec, digest: specDigest(made.spec), context, hero: made.hero, spotKeys: made.spotKeys }),
+        payload = { eligible: true, spotId: keep({ spec: made.spec, digest: digestOf(made.spec), context, hero: made.hero, spotKeys: made.spotKeys }),
           spec: handed(made.spec), context: handed(context), hero: handed(made.hero) };
         send(payload);
       }));

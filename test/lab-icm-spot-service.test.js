@@ -9,6 +9,8 @@ import { createLabService } from '../tools/lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { startLabSolver } from '../tools/lab-solver-process.js';
 import { labGate } from '../tools/drill-cli.js';
+import { flopBytes } from '../training/solver/flop-limits.js';
+import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { normalizeSpec, specDigest } from '../training/solver/spot.js';
 import { expectedAt, solveIcm } from './helpers/icm-oracle.mjs';
 import { openRun } from './helpers/lab-flop-worker.mjs';
@@ -112,12 +114,18 @@ test('the lab\'s child solves a tournament river, turn and flop, and answers in 
 });
 
 test('a tournament flop has no time estimate until its own is measured; the same flop in chips has the one it had', async (t) => {
-  const { service } = lab(t);
+  const { service } = lab(t, { threads: () => 1 });
   const icm = await service.spot({ ...FLOP, depth: 10, icm: ICM }, () => {});
   const chips = await service.spot({ ...FLOP, depth: 10 }, () => {});
   assert.equal(icm.estimate.perIterationMs, null);
   assert.equal(typeof chips.estimate.perIterationMs, 'number');
   assert.equal(icm.estimate.cells, chips.estimate.cells);
+  // Its memory is counted with its own utility (general), the chip spot's in chips: the two differ.
+  for (const [made, utility] of [[icm, 'general'], [chips, 'chip']]) {
+    const kernelSpot = prepareKernelSpot(normalizeSpec(made.spec), { maxBytes: Infinity });
+    assert.equal(made.estimate.bytes, flopBytes(kernelSpot, made.estimate.threads), utility);
+  }
+  assert.notEqual(icm.estimate.bytes, chips.estimate.bytes);
 });
 
 test('questions of a tournament, ante or other-depth spot carry no id and are not recorded; a 100BB chip spot\'s are', async (t) => {
@@ -215,6 +223,43 @@ test('HTTP: a tournament spot, its refusals by reason, and its fields at the doo
   assert.equal(JSON.stringify(files()), before, 'nothing was written');
 });
 
+// The chart views a store has on record (the ledger's rows and the file's), less the time they were recorded at.
+const exposures = (store) => ['grid-exposure-log.json', 'grid-exposures.json'].map((name) => {
+  if (!fs.existsSync(training(store, name))) return [];
+  const read = JSON.parse(fs.readFileSync(training(store, name), 'utf8'));
+  return (Array.isArray(read) ? read : read.rows).map(({ at: _at, ...row }) => row);
+});
+
+test('a spot\'s digest is made before the gate: a spot whose digest cannot be made is refused with nothing recorded or sent', async (t) => {
+  const events = [];
+  let failing = false;
+  const digestOf = (spec) => { events.push('digest'); if (failing) throw Object.assign(new Error('no digest'), { code: 'SOLVER_SPEC_INVALID' }); return specDigest(spec); };
+  const gate = (dir, options) => { events.push('gate'); return labGate(dir, options); };
+  const { store, service } = lab(t, { digestOf, gate, threads: () => 1 });
+  for (const input of [{ ...RIVER, depth: 10, icm: ICM }, { ...FLOP, depth: 10, icm: ICM }]) {
+    const what = input.street;
+    // Made, as preset and edited: the digest, then the gate.
+    events.length = 0;
+    const { spotId } = await service.spot(input, () => {});
+    assert.deepEqual(events, ['digest', 'gate'], `${what} preset`);
+    events.length = 0;
+    await service.editSpot({ spotId, ranges: RANGES }, () => {});
+    assert.deepEqual(events, ['digest', 'gate'], `${what} edited`);
+    // Refused: no chart view is recorded and nothing is sent (a flop's refusal leaves through the gate with no chart).
+    const before = JSON.stringify(exposures(store));
+    failing = true;
+    for (const ask of [(send) => service.spot(input, send), (send) => service.editSpot({ spotId, ranges: RANGES }, send)]) {
+      events.length = 0;
+      const sent = [];
+      assert.equal(await codeOf(ask((payload) => sent.push(payload))), 'LAB_SPEC_INVALID', what);
+      assert.deepEqual(events, what === 'flop' ? ['digest', 'gate'] : ['digest'], what);
+      assert.deepEqual(sent, [], what);
+      assert.equal(JSON.stringify(exposures(store)), before, what);
+    }
+    failing = false;
+  }
+});
+
 test('HTTP: a flop tree whose raise cap is written -0 is the spot of 0; one refused for what was asked records nothing', async (t) => {
   // Raw JSON: JSON.stringify writes -0 as 0, so the bodies are written out by hand.
   const body = (maxRaises, bet = '0.5') => `{"seated":3,"potType":"srp","opener":"BTN","defender":"BB","street":"flop","board":["Ks","9d","4c"],"depth":5,`
@@ -222,7 +267,8 @@ test('HTTP: a flop tree whose raise cap is written -0 is the spot of 0; one refu
   assert.equal(JSON.parse(body('-0')).tree.maxRaises, -0);
   const made = [];
   for (const maxRaises of ['-0', '0']) {
-    const { store, service } = lab(t);
+    // (The same threads for both: the estimate is of them.)
+    const { store, service } = lab(t, { threads: () => 1 });
     const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service });
     t.after(() => handle.close());
     const raw = async (text) => {
@@ -236,13 +282,14 @@ test('HTTP: a flop tree whose raise cap is written -0 is the spot of 0; one refu
     const spot = await raw(body(maxRaises));
     assert.equal(spot.status, 200, JSON.stringify(spot.body));
     assert.equal(spot.body.spec.tree.maxRaises, 0);
-    made.push({ spec: spot.body.spec, estimate: spot.body.estimate, written: written() });
+    made.push({ spec: spot.body.spec, estimate: spot.body.estimate, written: written(), views: exposures(store) });
   }
   // The same spot, and the same chart views recorded for it.
   assert.equal(specDigest(normalizeSpec(made[0].spec)), specDigest(normalizeSpec(made[1].spec)));
   assert.deepEqual(made[0].estimate, made[1].estimate);
   assert.deepEqual(made[0].written, made[1].written);
-  assert.ok(made[0].written.length > 0, 'the chart views are recorded once the spot is sent');
+  assert.deepEqual(made[0].views, made[1].views);
+  assert.ok(made[0].views[0].length > 0 && made[0].views[1].length > 0, 'the chart views are recorded once the spot is sent');
 });
 
 test('a tournament solve whose child is lost says nothing of what it had: no value, question or grade, nothing recorded', async (t) => {

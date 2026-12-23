@@ -41,7 +41,10 @@ function expected({ stacks, pot, seats, payouts }, end) {
 
 const close = (actual, want, what) => {
   assert.equal(actual.length, want.length, what);
-  actual.forEach((value, i) => assert.ok(Math.abs(value - want[i]) <= 1e-9 * Math.max(1, Math.abs(want[i])), `${what} [${i}]: ${value} against ${want[i]}`));
+  // Every index, each a finite number (a hole or a null is no value, not a zero).
+  for (let i = 0; i < want.length; i += 1) {
+    assert.ok(Number.isFinite(actual[i]) && Math.abs(actual[i] - want[i]) <= 1e-9 * Math.max(1, Math.abs(want[i])), `${what} [${i}]: ${actual[i]} against ${want[i]}`);
+  }
 };
 
 // Three seats, two paid: the third seat is the bubble. Player 0 (seat 0) has 10 behind, player 1 (seat 1) 15 (5 of them

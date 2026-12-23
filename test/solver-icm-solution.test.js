@@ -97,6 +97,10 @@ test('a turn of a tournament spot: every action of hands in and outside the rang
         assert.equal(graded.comparable, true, `${path} ${hand} action ${action}`);
         const share = (best - value) / want.potValue;
         close(graded.exact.gapShare, share, 1e-6, `${path} ${hand} gap of ${action}`);
+        // The gap and the best value in prize-equivalent big blinds, as shown (to the third decimal), and the best action.
+        close(graded.gap, best - value, SHOWN, `${path} ${hand} gap in BB of ${action}`);
+        close(graded.best, best, SHOWN, `${path} ${hand} best value`);
+        if (want.ev.filter((other) => Math.abs(other - best) <= 1e-9).length === 1) assert.equal(graded.bestAction, want.ev.indexOf(best), `${path} ${hand} best action`);
         const band = want.outside ? null : bandOf(share);
         if (want.outside || band !== null) {
           assert.equal(graded.band, band, `${path} ${hand} band of ${action}`);
@@ -109,8 +113,8 @@ test('a turn of a tournament spot: every action of hands in and outside the rang
   assert.deepEqual([outside, inside], [9, 16], 'both kinds of hand were asked about');
   assert.deepEqual([...committed], ['1,2', '1,1,2c'], 'decisions after chips went in on this street');
   assert.deepEqual([...banded].sort(), ['clear', 'close', 'wide'], 'every band was asked about');
-  // Where the band is of what the pot is worth, not of the pot: the call of 7h6h facing a bet is 'wide' at about 5.8% of
-  // the pot's worth to the caller, 'clear' at 4.5% of the pot itself.
+  // Where the band is of what the pot is worth, not of the pot: folding 7h6h to a bet on the turn (action 0; the call is
+  // its best action) is 'wide' at about 5.8% of the pot's worth to it, and would be 'clear' at 4.5% of the pot itself.
   const at = solved.solution.grade([1], { side: 1, hand: ['7h', '6h'], action: 0, converged: true });
   assert.equal(at.band, 'wide');
   const node = solved.solution.node([1], { side: 1, hand: ['7h', '6h'] });
