@@ -59,8 +59,13 @@ export const NAMED = {
   // process (18 s on the dev machine). solver-kernel-query (#445 PR-B): queries of solves on up to five worker threads
   // (33 s on the dev machine). Both are new and run worker threads or a child: pinned with the
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
+  // lab-solver-policy (#487 PR-B1): a bot's policy turned into a lock on worker threads, every persona against the policy
+  // asked as the game loop asks it (87 s on the dev machine); lab-solver-match: engine matches of a bot against the
+  // hero's best answer (29 s). Hashed, the match file would go to study-b, the slowest Windows job of main acb2532's push
+  // run 51068388379 and PR 501's run 51038161709 (35.1-37.3 min); study-c was the fastest there (19.8-25.7, loops on Linux
+  // 15.8-22.9), so both are pinned here with the other lab files.
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js'],
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-policy.test.js', 'lab-solver-match.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
