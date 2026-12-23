@@ -1,5 +1,7 @@
 // Version constants of the preflop solver. Each one goes into the spec hash (DESIGN §4.8): changing what a part
-// computes means raising its version, so an old cached result never answers for a new rule.
+// computes means raising its version, so an old cached result never answers for a new rule. Version 1 of each is what
+// the first merge of this module (#498 PR-A) computes; from then on, a change that gives other result bytes for the same
+// spec hash raises the version of the part it changes (a model built another way: MODEL_VERSION).
 export const SPEC_SCHEMA = 1; // the spec's normal form
 export const TREE_VERSION = 1; // tree rules 1-9, the pushfold shape, units and outside slots
 export const MODEL_VERSION = 1; // how a model is built from the all-in tables or a synthetic source

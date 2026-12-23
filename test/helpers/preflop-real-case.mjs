@@ -45,9 +45,11 @@ const tReady = ms();
 let state;
 do state = await solver.step(25); while (!state.done);
 const tStopped = ms();
-// the run phase's RSS, the workers still holding their parts (B11 compares one worker with five on it)
+// the run phase's RSS, the workers still holding their parts (B11 compares one worker with five on it); the collection
+// and the reading are B11's, so their time is taken out of B10's encode and total
 globalThis.gc?.();
 const rssRunMiB = process.memoryUsage().rss / 2 ** 20;
+const probeSeconds = (ms() - tStopped) / 1000;
 const progress = solver.progress();
 const result = await solver.result();
 const bytes = encodeResult(result);
@@ -67,16 +69,20 @@ console.log(JSON.stringify({
   gains: progress.gains,
   stop: progress.converged ? 'converged' : 'max iterations',
   seconds: {
-    total: (tEnd - t0) / 1000,
+    total: (tEnd - t0) / 1000 - probeSeconds,
     tables: (tLoaded - t0) / 1000,
     prepare: (tReady - t0) / 1000,
     iterations: (tStopped - tReady) / 1000,
     perIteration: (tStopped - tReady) / 1000 / progress.iterations,
-    encode: (tEnd - tStopped) / 1000,
+    encode: (tEnd - tStopped) / 1000 - probeSeconds,
+    rssProbe: probeSeconds,
   },
   maxRssMiB: process.resourceUsage().maxRSS / 1024,
   rssRunMiB,
   estimateSharedMiB: solver.estimate.shared / 2 ** 20,
+  // what a worker would add by copying the arrays on shared memory: the shared data less what every worker already
+  // receives as a copy (the EQR grid and the model's small arrays, counted in the run phase's estimate)
+  estimateSharedArraysMiB: solver.estimate.copies.length > 1 ? (solver.estimate.shared - solver.estimate.copies[1]) / 2 ** 20 : null,
   estimateMiB: solver.estimate.total / 2 ** 20,
   estimatePhasesMiB: Object.fromEntries(Object.entries(solver.estimate.phases).map(([k, v]) => [k, v / 2 ** 20])),
   resultBytes: bytes.length,

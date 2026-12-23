@@ -145,7 +145,9 @@ test('B11: a best-response answer that is wrong, or whose gains fall below zero,
   for (const [name, change] of [
     ['short b', (reply) => { unitOf(reply, withNodes).b = new Float64Array(1); return reply; }],
     ['NaN t', (reply) => { unitOf(reply, withNodes).t[0] = Number.NaN; return reply; }],
-    ['a gain below zero', (reply) => { for (const x of reply.units) x.b.fill(-1e7); return reply; }],
+    // inside the range (|b| <= EXCESS): only the floor on the gains sees it; unit 9's b[10] at -100 chips puts a seat's
+    // gain at -0.90 BB
+    ['a gain below zero', (reply) => { unitOf(reply, 9).b[10] = -100; return reply; }],
     ['an evaluation answer for a best response', (reply) => ({ ...reply, kind: 'eval' })],
   ]) {
     const run = failWith('bestResponse', 25, change);
@@ -248,12 +250,16 @@ test('B11 range: an answer just outside the range fails and is not counted; at t
       assert.equal(run.core.state.t, iteration - 1, `${name} ${sign * nextUp(bound)}: not counted`);
     }
   }
-  // at the bound: an evaluation value and an excess are taken and the solve goes on
+  // at the bound: an evaluation value, a best-response value and an excess are taken and the solve goes on (t[0] of
+  // unit 0 at -VALUE moves a seat's EV to -22.04 BB and its gain to 22.40 BB, both inside the chip range)
   const taken = splitSolve(spec, tables, model, {
     threads: 2,
     tamper: (reply) => {
       if (reply.kind === 'eval' && reply.iteration === 3) unitOf(reply, withNodes).slots[0] = -VALUE;
-      if (reply.kind === 'bestResponse' && reply.iteration === 25) unitOf(reply, withNodes).b[0] = -EXCESS;
+      if (reply.kind === 'bestResponse' && reply.iteration === 25) {
+        unitOf(reply, withNodes).b[0] = -EXCESS;
+        unitOf(reply, 0).t[0] = -VALUE;
+      }
       return reply;
     },
   });

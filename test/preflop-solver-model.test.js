@@ -133,6 +133,18 @@ test('a pair dealt with a positive weight that normalizes to zero still gives it
   const pairWeight = (a, b) => (a === b ? 1e-300 : 1e300);
   const model = jointModel(3, syntheticBundle(2, 33, { pairWeight }));
   assert.equal(model.classes, 2);
+  // the equity is the source's own, bit for bit the equity of the same rows dealt with ordinary weights: the diagonal
+  // keeps its 0.5, not a zero for a weight that normalized away
+  const ordinary = jointModel(3, syntheticBundle(2, 33));
+  assert.deepEqual([model.pairW[0], model.pairW[3]], [0, 0]);
+  assert.deepEqual(model.pairE, ordinary.pairE);
+  assert.deepEqual([model.pairE[0], model.pairE[3]], [0.5, 0.5]);
+  // one direction of a pair normalizing to zero keeps its own equity too, not the complement of the other direction
+  // (which differs from it by a rounding, and a rounding grows over the iterations)
+  const oneWay = jointModel(3, syntheticBundle(2, 5, { pairWeight: (a, b) => (a === 0 && b === 1 ? 1e-300 : 1e300) }));
+  const oneWayOrdinary = jointModel(3, syntheticBundle(2, 5));
+  assert.equal(oneWay.pairW[1], 0);
+  assert.deepEqual(oneWay.pairE, oneWayOrdinary.pairE);
   // such a pair is still held to the share invariants: shares of 0 against 1 and of 1 against 0 that do not add up
   // to one are refused (the two cells normalize to zero here)
   const across = (a, b) => (a === b ? 1e300 : 1e-300);
