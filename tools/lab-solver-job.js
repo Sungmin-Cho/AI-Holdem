@@ -17,6 +17,7 @@ import { admitFlop } from '../training/solver/flop-limits.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { bindTree, layLocks, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createKernelView } from '../training/solver/kernel-view.js';
+import { icmModel } from '../training/solver/icm-table.js';
 import { LOCK_LIMITS, checkBlocking, checkStrategy, lockDigest, packLocks } from '../training/solver/locks.js';
 import { CONVERGED_SHARE, createSolution, nodeAt } from '../training/solver/solution.js';
 import { xorshift32 } from '../shared/poker-eval.js';
@@ -153,15 +154,19 @@ function bestResponseSolve({ tree, board, hands, hero, bytes, maxBytes, makeSolv
  * `makeSolver` is cfr.js's createSolver, which every solver of this solve is made by; a test gives its own to see when.
  */
 export async function createLabSolve(spec, { workers = 1, active = workers, maxBytes = Infinity, createWorker, lazyNodes, locks: given, makeSolver = createSolver } = {}) {
+  // A tournament spot is valued with its own model everywhere (training/solver/icm-table.js); its strategies are not locked:
+  // the exact best response a lock leads to is a number of chip EV (cfr.js bestResponse).
+  if (spec?.utility !== undefined && given !== undefined) throw Object.assign(coded('LAB_SPEC_INVALID', 'icm-locks'), { reason: 'icm-locks' });
+  const utility = spec?.utility === undefined ? null : icmModel(spec);
   if (spec?.street === 'flop') {
     // A flop solve has no locks: its tree is not whole until it is read (createFlopSolve).
     if (given !== undefined) throw coded('LAB_SPEC_INVALID', 'locks: a flop solve has none');
-    return createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes });
+    return createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes, utility });
   }
   const { tree, hands, board, bytes } = prepareSpot(spec);
   // A cfr.js solver makes arrays for every decision it is told of: told of none, it makes none and reads the nodes'.
-  const { size, averageStrategy, valuesAt, compatibleExact, pairs } = makeSolver({ tree: { ...tree, decisions: [] }, board, hands });
-  const view = { size, averageStrategy, valuesAt, compatibleExact };
+  const { size, averageStrategy, valuesAt, compatibleExact, pairs, utility: valued = null } = makeSolver({ tree: { ...tree, decisions: [] }, board, hands, ...(utility ? { utility } : {}) });
+  const view = { size, averageStrategy, valuesAt, compatibleExact, utility: valued };
   const strategies = given === undefined ? null : readLocks(given, { tree, hands });
   if (strategies) { try { checkBlocking(hands, pairs); } catch (error) { throw coded('LAB_SPEC_INVALID', error.message); } }
   let kernelSpot;
@@ -204,7 +209,7 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
     if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the kernel started');
     throw error;
   }
-  return { tree, bytes, size, kernel, ...held, solution: createSolution({ spec, tree, solver: view, hands, asked }), unsettle,
+  return { tree, bytes, size, kernel, ...held, solution: createSolution({ spec, tree, solver: view, hands, asked, utility }), unsettle,
     settle: async () => { layStorage(kernelSpot, nodes, await kernel.copyStorage()); } };
 }
 
@@ -217,7 +222,7 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
  * The service admitted it (tools/lab-service.js, with the same admitFlop) and says on how many workers; one that is not
  * admitted here on as many is a defect.
  */
-async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes = FLOP_LAZY_NODES }) {
+async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes = FLOP_LAZY_NODES, utility }) {
   const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
   const { fits, threads, bytes } = admitFlop(kernelSpot, { threads: workers, limit: maxBytes });
   if (!fits || threads !== workers) throw coded('SOLVER_INTERNAL', 'the solve is not the one that was admitted');
@@ -231,8 +236,8 @@ async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, 
   // What reads the solve: the tree, the view of the kernel over it, the solution over both. They go together.
   const read = () => {
     const lazy = lazyTree(kernelSpot);
-    const { view, answer } = createKernelView({ lazy, kernel, spot: kernelSpot });
-    return { lazy, answer, solution: createSolution({ spec, tree: lazy, solver: view, hands: kernelSpot.hands, structure: lazy.structure }), size: view.size };
+    const { view, answer } = createKernelView({ lazy, kernel, spot: kernelSpot, utility });
+    return { lazy, answer, solution: createSolution({ spec, tree: lazy, solver: view, hands: kernelSpot.hands, structure: lazy.structure, utility }), size: view.size };
   };
   let reader = read();
   return { decisions: kernelSpot.layout.decisionInstances, bytes, size: reader.size, kernel, live: true, get nodes() { return reader.lazy.nodes; }, settle: async () => {}, unsettle: () => {},
@@ -272,10 +277,13 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   function snapshot() {
     if (job.final) return structuredClone(job.final);
     return { iteration: job.kernel.iteration, revision: job.kernel.iteration, target: job.target, running: job.running, stopped: job.stopped,
-      // The gap was measured at `measuredAt`; while the solve runs that can be a few iterations behind.
-      exploitabilityBb: job.gap, exploitabilityShare: job.gap === null ? null : job.gap / job.spec.pot, measuredAt: job.measuredAt < 0 ? null : job.measuredAt,
-      converged: job.gap !== null && job.gap / job.spec.pot <= CONVERGED_SHARE, elapsedMs: job.elapsed + (job.running ? now() - job.since : 0),
+      // The gap was measured at `measuredAt`; while the solve runs that can be a few iterations behind. A tournament spot's
+      // is the mean of the two players' gains, in prize-equivalent big blinds, and its share the mean of each player's
+      // gain over what the starting pot is worth to that player (icm, below).
+      exploitabilityBb: job.gap, exploitabilityShare: job.gap === null ? null : job.icm ? job.icm.share : job.gap / job.spec.pot, measuredAt: job.measuredAt < 0 ? null : job.measuredAt,
+      converged: job.gap !== null && (job.icm ? job.icm.share : job.gap / job.spec.pot) <= CONVERGED_SHARE, elapsedMs: job.elapsed + (job.running ? now() - job.since : 0),
       decisions: job.decisions, hands: [...job.size],
+      ...(job.potValues ? { icm: { potValues: [...job.potValues], gains: job.icm ? [...job.icm.gains] : null, gainShares: job.icm ? [...job.icm.gainShares] : null } } : {}),
       // What the solve is, and not what it found: a status is told without the checks a content answer passes in the service.
       ...(job.exploit ? { exploit: { method: job.exploit.method, hero: job.exploit.hero } } : {}),
       ...(job.locks ? { locks: { count: job.locks.count, players: [...job.locks.players] } } : {}) };
@@ -287,7 +295,15 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   }
 
   async function measure() {
-    job.gap = await job.kernel.exploitability();
+    const measured = await job.kernel.exploitability();
+    if (job.potValues === null) job.gap = measured;
+    else {
+      // A tournament spot's kernel says what each player could gain (kernel-split.js exploitabilitySteps).
+      const gains = [...measured.gains];
+      const gainShares = gains.map((gain, p) => gain / job.potValues[p]);
+      job.icm = { gains, gainShares, share: (gainShares[0] + gainShares[1]) / 2 };
+      job.gap = (gains[0] + gains[1]) / 2;
+    }
     job.measuredAt = job.kernel.iteration;
   }
 
@@ -307,7 +323,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       const done = job.kernel.iteration;
       if (done % MEASURE_EVERY === 0 || done === job.target) {
         await measure();
-        if (job.gap <= job.goal * job.spec.pot) return 'goal';
+        if (job.icm ? job.icm.share <= job.goal : job.gap <= job.goal * job.spec.pot) return 'goal';
       }
       if (now() - job.since + job.elapsed >= job.deadlineMs) return 'deadline';
       if (now() - job.posted >= PROGRESS_MS) { job.posted = now(); post({ event: 'progress', status: snapshot(), notices }); }
@@ -370,9 +386,13 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     if (locking && (locks === undefined || Object.keys(body).some((field) => field !== 'locks' && !START_FIELDS.includes(field)))) {
       throw coded('LAB_SPEC_INVALID', 'a start with locks');
     }
+    // What the starting pot is worth to each player of a tournament spot: the units of its gap (snapshot). Known before
+    // anything is made, so nothing is made for a spot this cannot be said of.
+    const model = spec?.utility === undefined ? null : icmModel(spec);
+    const potValues = model === null ? null : [model.potValue(0, [0, 0]), model.potValue(1, [0, 0])];
     starting = true;
     makeSolve(spec, { workers, active, maxBytes, ...(locking ? { locks } : {}) }).then((made) => {
-      job = { ...made, decisions: made.decisions ?? made.tree.decisions.length, spec, target: made.target ?? target, goal, deadlineMs, gap: null, measuredAt: -1,
+      job = { ...made, decisions: made.decisions ?? made.tree.decisions.length, spec, target: made.target ?? target, goal, deadlineMs, gap: null, potValues, icm: null, measuredAt: -1,
         running: false, lost: false, halt: false, stopped: null, failed: null, elapsed: 0, since: 0, posted: 0, cache: new Map(), laid: false };
       // A kernel that breaks while the solve runs fails what it was asked for (run). One that breaks while the solve stands
       // still (a thread of it lost) changes nothing that is seen, as main's solve, which stood still in its one thread,
@@ -451,7 +471,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     grade({ path, side, hand, action, revision = null }) {
       ready(revision);
       if (job.locked && nodeAt(job.tree, path).lock) throw coded('LAB_SPEC_INVALID', 'a strategy that was set is not graded');
-      const converged = job.gap / job.spec.pot <= CONVERGED_SHARE;
+      const converged = (job.icm ? job.icm.share : job.gap / job.spec.pot) <= CONVERGED_SHARE;
       return { grade: cached(JSON.stringify(['grade', path, side, hand, action]), () => job.solution.grade(path, { side, hand, action, converged })), ...lockFacts(), status: snapshot() };
     },
     deal({ side = null, seed = null, revision = null }) {

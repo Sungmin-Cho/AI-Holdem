@@ -2167,7 +2167,8 @@ test('the flop over HTTP: a spot, its estimate, a solve, a node, and refusals th
   assert.deepEqual(await refused('deal', { solveId }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-trainer' }]);
   assert.deepEqual(await refused('grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-trainer' }]);
   assert.deepEqual(await refused('spot', { ...FLOP, tree: 'standard', depth: 60 }), [413, { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 5_389_756, maxActions: FLOP_MAX_ACTIONS, depth: 60 }]);
-  assert.deepEqual(await refused('spot', { ...RIVER, depth: 100 }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-option' }]);
+  // (A depth is every street's since #445 PR-C: one the river does not offer is refused, as the flop's.)
+  assert.deepEqual(await refused('spot', { ...RIVER, depth: 30 }), [400, { ok: false, code: 'LAB_SPEC_INVALID' }]);
   assert.deepEqual(await refused('spot', { ...RIVER, tree: { bet: [0.5], raise: [], maxRaises: 0 } }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-option' }]);
   const river = await json('POST', 'spot', RIVER);
   assert.deepEqual(await refused('solve', { spotId: river.spotId, threads: 1 }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-option' }]);

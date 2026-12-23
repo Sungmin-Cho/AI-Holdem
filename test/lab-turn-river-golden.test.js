@@ -44,9 +44,10 @@ const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 // `pushFold` (#413, after 1a14f51) says which all-in tables this machine's cache folder holds: no digest could pin it.
 // The rest is the flop's (#445 PR-B2): its trees, its depths, the trees of one's own, and the limits of a flop solve
 // (which are this machine's too: its memory and its threads). `fieldIcm` (#472, after 1a14f51) names the large-field ICM
-// tab's limits and models: it is on the page for the other tab and no solve reads it.
+// tab's limits and models: it is on the page for the other tab and no solve reads it. `streetDepths` and `positions` are a
+// tournament spot's (#445 PR-C): the turn's and river's starting stacks, and the seats an ICM spot lists its stacks by.
 const PRESETS_ADDED = Object.freeze({
-  fields: ['pushFold', 'streetTrees', 'flopTrees', 'flopDepths', 'custom', 'limitsVersion', 'fieldIcm'],
+  fields: ['pushFold', 'streetTrees', 'flopTrees', 'flopDepths', 'custom', 'limitsVersion', 'fieldIcm', 'streetDepths', 'positions'],
   limits: ['streets', 'memory', 'threads', 'flopShape', 'queueMs'],
   streets: ['flop'],
 });

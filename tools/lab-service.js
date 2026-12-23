@@ -440,10 +440,18 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const { actions, maxActions } = flop ? flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth }) : { actions: null, maxActions: null };
     const { cells } = kernelSpot.layout;
     const { fits, threads: count, bytes, limit } = flop ? admit(kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
-    return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits, perIterationMs: flop ? perIterationMs(cells, count) : null };
+    // (How long an iteration lasts was measured in chips: a tournament spot's has its own terminals and no lanes, and no
+    // number is said of it until it is measured.)
+    return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits,
+      perIterationMs: flop && spec.utility === undefined ? perIterationMs(cells, count) : null };
   }
 
   const editable = (entry) => entry.hero === null && entry.context?.origin === 'preset' && entry.defaults !== null;
+  // Whether the trainer record can say what a question was about: a spot of no played hand, of 100 big blinds, with no
+  // ante and in chips. A row has no field for the rest (tools/lab-trainer-log.js trainerRow), so another spot's questions
+  // are graded (`grade`) and not recorded: they carry no id (#445; the record of them is the page's next step).
+  const recordable = (entry) => entry.hero === null && entry.spec.utility === undefined && entry.context?.ante === undefined
+    && entry.context?.depth === undefined;
 
   function randomBoard(count) {
     const cards = [];
@@ -1181,7 +1189,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
 
     /**
      * A training question from the solution: a hand, the play so far and the actions on offer. A question of a preset
-     * spot's solve carries a `questionId`, issued as it leaves: the one the lab takes an answer to (`answer`).
+     * spot's solve the record can describe (`recordable`) carries a `questionId`, issued as it leaves: the one the lab
+     * takes an answer to (`answer`).
      */
     async deal({ solveId, side = null, revision = null }, send) {
       open();
@@ -1193,7 +1202,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let payload;
       await release(entry.entry.spotKeys, handing(send, () => {
         const question = handed(result.question);
-        if (entry.entry.hero === null) question.questionId = issue(entry, result.question, asked);
+        if (recordable(entry.entry)) question.questionId = issue(entry, result.question, asked);
         payload = { question, solve: progress(entry) };
         send(payload);
       }), unchanged(entry, asked));
