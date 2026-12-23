@@ -19,7 +19,7 @@
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 
 export const CHILD_FLAG = '--lab-solver';
-export const CHILD_PROTOCOL = '1';
+export const CHILD_PROTOCOL = '2';
 // The child's end of the pipe it watches, as a file descriptor.
 export const PARENT_PIPE = 3;
 
