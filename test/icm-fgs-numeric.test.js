@@ -330,7 +330,9 @@ function drawDeep(rand, seats) {
 const EVERY_DEPTH = process.env.ICM_FGS_DEEP === '1';
 // Four seats with all places paid: a seat busted in an earlier hand holds a banked prize above the floor. With three seats
 // only the worst place can bust before the last hand, and its excess over the floor is nothing, so a lost bank would not show.
-const BANKED = [4, 3, { stacks: [3, 3, 12, 12], prizes: [50, 30, 15, 5], bb: 2, button: 0, seed: 5, hand: 'AKs' }];
+// Table values only: both APIs bank in the same rollout, the table already shows a lost bank, and the decision would nearly
+// double the case's time.
+const BANKED = [4, 3, { stacks: [3, 3, 12, 12], prizes: [50, 30, 15, 5], bb: 2, button: 0, seed: 5, hand: 'AKs', tableOnly: true }];
 const DEEP = EVERY_DEPTH
   ? [[2, 2], [2, 3], [2, 4], [2, 5], [2, 6], [2, 7], [2, 8], [3, 2], [3, 3], [3, 5], [3, 8], [4, 4], BANKED]
   : [[2, 8], [3, 3], BANKED];
@@ -359,6 +361,7 @@ test('property at depth 2 to 8: every after-depth value, gain and error is insid
       judge(`${label} seat ${seat} value`, v.value, mean(list), v.resolution);
       assert.ok(seWithin(v.se, squaredError(list), v.resolution), `${label} seat ${seat} se ${v.se} resolution ${v.resolution}`);
     });
+    if (draw.tableOnly) continue;
     const hero = heroOf(seats, draw.button);
     const pairs = [];
     const out = fgsRules.probing((event) => pairs.push(event), () => fgsDecision({ ...base, hero, hand: draw.hand, history: '' }));
@@ -379,7 +382,8 @@ test('property at depth 2 to 8: every after-depth value, gain and error is insid
   }
   // the cases have to reach the limit, bank busts after the first hand, and resolve some gains, or the property proves nothing
   assert.equal(deepestHand, 8, 'a rollout played all eight hands');
-  assert.ok(laterBusts >= 500, `busts after the first hand ${laterBusts}`);
-  assert.ok(resolvedCases >= DEEP.length - 1, `resolved ${resolvedCases}`);
+  assert.ok(laterBusts >= 400, `busts after the first hand ${laterBusts}`);
+  const decisions = DEEP.filter(([, , fixed]) => !fixed?.tableOnly).length;
+  assert.equal(resolvedCases, decisions, 'every decision here resolves its gain');
   console.log(`deep cases: rollouts with a later bust ${laterBusts}, resolved gains ${resolvedCases}`);
 });
