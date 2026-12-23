@@ -127,6 +127,8 @@ concurrency:
 #   loops 27.9/30.4 | 23.5/26.4
 #   mixed 22.1/24.0 | 20.6/23.0
 #   rest 27.1/32.3 | 24.4/28.2
+# Checked again with an 18th run, of the tree main had after PR 513 (51303836542): the layout stays at 33.0 min or less on every
+# Windows shard and 32.2 or less on every Linux partition, and no Windows median is over 30.6.
 # Moves: participant-api loop-b -> loop-c, table-display-contract study-a -> loop-c, timed-levels-loop study-c -> loop-c,
 # retained-session-resume hashed -> loop-c, lab-page hashed -> loop-b, server-security-gates recovery -> loop-b and
 # game-loop-publish-rejection hashed -> study-a; loop-c is in the Linux services partition. The next heavy file goes to study-a
