@@ -42,7 +42,8 @@ const RECORD = process.env.LAB_GOLDEN_RECORD === '1';
 const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 // What the presets answer may gain (by name) and lose of a list: nothing else of it may change.
 // `pushFold` (#413, after 1a14f51) says which all-in tables this machine's cache folder holds: no digest could pin it.
-const PRESETS_ADDED = Object.freeze({ fields: ['pushFold'], limits: [], streets: [] });
+// `fieldIcm` (#472, after 1a14f51) names the large-field ICM tab's limits and models: it is on the page for the other tab and no solve reads it.
+const PRESETS_ADDED = Object.freeze({ fields: ['pushFold', 'fieldIcm'], limits: [], streets: [] });
 // The kernel's query operations (training/solver/kernel-split.js): never read on a turn or river spot.
 const QUERIES = new Set(['strategies', 'valuesBelow']);
 

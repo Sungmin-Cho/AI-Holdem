@@ -31,8 +31,13 @@ export const NAMED = {
   // table-display-contract (#397): the table page on the recorded relay and two 1,000-seed sweeps, 6.9 / 8.9 min on
   // Windows Node 20 / 22 and 6.8 / 6.0 on Linux (PR 463's run 50232281251); #470 kept its place here.
   'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js'],
-  // policy-v3-gates and game-loop-identity-changed were hashed into rest (5.0 and 3.6 min on Windows, 3.3 and 1.0 on Linux): rest sat at 33-35 min (#470).
-  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js'],
+  // owned-release-delete-pending alone is 19.5 / 20.8 min on Windows (median / max over four runs, #489). policy-v3-gates and
+  // game-loop-identity-changed (3.0 and 3.5 min, #470 pinned them here from rest) left it for loop-b and loop at #489:
+  // study-b ran 36.4 / 37.3 min on Node 20, over the 35 minute line.
+  // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+  // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it here, the Windows
+  // shard with the lowest max after the move (study-c would reach 35.0 on Node 22 with it); on Linux study-b is in mixed, which has room.
+  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'study-lock-permission.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
@@ -41,16 +46,23 @@ export const NAMED = {
   // shard in those runs (17.5 / 13.2 min). #470 moved lobby-engine-fault on to study-a (8.7 / 5.2 min on Windows at #383,
   // 12.0 median over the runs behind #470) and gave loop the solver kernel and lab-trainer-log instead.
   // lab-trainer-log (8.8 / 6.0 min on Windows / Linux) was hashed into learning-a; solver-kernel (#412) came from recovery.
-  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js'],
+  // game-loop-identity-changed (3.5 / 3.9 min on Windows) came from study-b (#489).
+  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
-  // lab-solver-differential (#445): the lab's solver child against main's worker, with real processes; the room #470 kept
-  // here. 6.3 / 7.3 min on Windows Node 20 / 22 and 2.3 / 3.4 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
-  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'lab-solver-differential.test.js'],
+  // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
+  // Node 22 (#489, four runs); it joined the other lab files in study-c. policy-v3-gates (3.0 / 4.2 min) came from study-b.
+  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'policy-v3-gates.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
+  // lab-solver-policy (#487 PR-B1): a bot's policy turned into a lock on worker threads, every persona against the policy
+  // asked as the game loop asks it (87 s on the dev machine). The lab files of study-c took 2.0 / 2.9 times their dev-machine
+  // time on Windows Node 20 / 22 in main acb2532's push run 51068388379, which puts it at 2.9 / 4.2 min: in study-c (32.0 max on
+  // Node 22 in the #489 table) that is about 36. Pinned by the test.yml rule in the shard with the lowest max of that table
+  // (recovery, 30.5 / 30.6), with the other worker-thread solver file; on Linux recovery is in mixed (24.3 max), which has room.
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
+    'lab-solver-policy.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
   // 1.7 / 1.8 min on Windows Node 20 / 22 and 1.4 / 1.5 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
@@ -59,13 +71,13 @@ export const NAMED = {
   // process (18 s on the dev machine). solver-kernel-query (#445 PR-B): queries of solves on up to five worker threads
   // (33 s on the dev machine). Both are new and run worker threads or a child: pinned with the
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
-  // lab-solver-policy (#487 PR-B1): a bot's policy turned into a lock on worker threads, every persona against the policy
-  // asked as the game loop asks it (87 s on the dev machine); lab-solver-match: engine matches of a bot against the
-  // hero's best answer (29 s). Hashed, the match file would go to study-b, the slowest Windows job of main acb2532's push
-  // run 51068388379 and PR 501's run 51038161709 (35.1-37.3 min); study-c was the fastest there (19.8-25.7, loops on Linux
-  // 15.8-22.9), so both are pinned here with the other lab files.
+  // lab-solver-differential (#445: the lab's solver child against main's worker, with real processes) came from loop-b at #489:
+  // 5.6 / 7.0 min on Windows (median / max over four runs) and 2.3 / 3.4 on Linux in its PR's first run.
+  // lab-solver-match (#487 PR-B1): engine matches of a bot against the hero's best answer, 29 s on the dev machine and so
+  // about 1.0 / 1.4 min on Windows at the ratio above (study-c to about 33.4 max on Node 22). By name hash it would go to
+  // study-b; it stays with the lab files.
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-policy.test.js', 'lab-solver-match.test.js'],
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js', 'lab-solver-match.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;

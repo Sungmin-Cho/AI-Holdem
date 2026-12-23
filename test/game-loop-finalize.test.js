@@ -2914,7 +2914,7 @@ test('#288 waiver가 기록된 게임은 정리 단계에서 다시 멈춘 뒤 �
   fs.writeFileSync(solverRecord, '{');
   const first = waiverLoop(t, gameDir, {
     operationId: 'waive-8',
-    loopOpts: { trainingEnabled: true, finalizeBudgetMs: 6_000, finalizeCutoffLeadMs: 2_000 },
+    loopOpts: { trainingEnabled: true, finalizeBudgetMs: 6_000 * WIN32_SCALE, finalizeCutoffLeadMs: 2_000 * WIN32_SCALE },
     seed: () => finalizingStateWithHalt(gameDir, init.sessionToken),
   });
   await first.loop.resume();
@@ -2926,7 +2926,9 @@ test('#288 waiver가 기록된 게임은 정리 단계에서 다시 멈춘 뒤 �
   assert.equal(reviewWaivable(readJson(path.join(gameDir, 'state.json')), halted), true);
 
   fs.unlinkSync(solverRecord);
-  const plain = waiverLoop(t, gameDir, { loopOpts: { trainingEnabled: true, finalizeBudgetMs: 6_000, finalizeCutoffLeadMs: 2_000 } });
+  const plain = waiverLoop(t, gameDir, {
+    loopOpts: { trainingEnabled: true, finalizeBudgetMs: 6_000 * WIN32_SCALE, finalizeCutoffLeadMs: 2_000 * WIN32_SCALE },
+  });
   await plain.loop.resume();
   await plain.loop.run();
 
@@ -3051,7 +3053,7 @@ test('#288 REVIEW_WAIVED도 종료를 확인하지 못한 학습 solver가 있�
   fs.writeFileSync(path.join(gameDir, '.solver-child.json'), '{');
   const { loop, calls, resolverCalls } = waiverLoop(t, gameDir, {
     operationId: 'waive-6',
-    loopOpts: { trainingEnabled: true, finalizeBudgetMs: 6_000, finalizeCutoffLeadMs: 2_000 },
+    loopOpts: { trainingEnabled: true, finalizeBudgetMs: 6_000 * WIN32_SCALE, finalizeCutoffLeadMs: 2_000 * WIN32_SCALE },
     seed: () => finalizingStateWithHalt(gameDir, init.sessionToken),
   });
 
