@@ -143,7 +143,7 @@ concurrency:
 # npm ci skips the audit request: on main ae74aaa a stalled bulk advisory call
 # held every install for up to 5 min (npm's fetch-timeout) and cancelled two jobs.
 jobs:
-  # #509: one UI browser job (30 min cap) was cancelled three times at 30.3 min, so it is three jobs.
+  # #509: one UI browser job (30 min cap) was cancelled three times at 30.2-30.3 min, so it is three jobs.
   # Step minutes of the single job over 59 first attempts (2026-12-19..23; slow = job of 25 min or
   # more, 18 runs; median/max, slow | fast): install 0.3/12.8 | 0.3/1.4; presentation 9.6/10.3 |
   # 6.6/9.1; lobby session 3.4/3.5 | 2.5/4.0; short phone 3.2/3.5 | 2.3/3.0; learning 2.0/2.1 |
@@ -159,8 +159,9 @@ jobs:
   # Journeys per job, summed per run (51 successful runs, median/max): presentation 7.7/10.3, sessions
   # 6.5/8.2, study 6.8/8.9. With the install step at its 11 min cap the worst job is 21.7 min, under
   # 22.5 (75% of the 30 min cap); with a normal install the jobs take 9-11 min.
-  # Cost: three jobs for one, against the 20 concurrent jobs of the Free plan, and each spends its own
-  # set-up (checkout, Node, npm, browser install: about 1 min when the mirror is healthy).
+  # Cost: three jobs for one, so a run has 35 jobs where the #514 note above counts 33, against the 20
+  # concurrent jobs of the Free plan; each spends its own set-up (checkout, Node, npm, browser install:
+  # about 1 min when the mirror is healthy).
   ui-presentation:
     name: UI browser (presentation)
     runs-on: ubuntu-latest
