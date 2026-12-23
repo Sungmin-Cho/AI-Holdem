@@ -120,7 +120,7 @@ test('preset choices: tables of three to nine, every earlier-position opener aga
   assert.ok(options.pairs[6].every((pair) => pair.opener !== 'BB'));
   assert.deepEqual(positionPairs(2), [], 'heads-up tables are not offered');
   assert.deepEqual(options.potTypes, ['srp', '3bp']);
-  assert.deepEqual(options.streets, ['turn', 'river']);
+  assert.deepEqual(options.streets, ['flop', 'turn', 'river']);
   assert.deepEqual(options.lines, Object.keys(STREET_LINES));
   assert.deepEqual(Object.keys(options.trees), Object.keys(TREE_PRESETS));
   assert.deepEqual(treePreset('light'), { bet: [0.5], raise: [0.6], maxRaises: 1 });

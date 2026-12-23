@@ -1,5 +1,6 @@
 // Solver lab journey: a turn spot is made and solved by the real study server and its real worker thread, solved
-// further, and walked through down to a river decision in a real browser.
+// further, and walked through down to a river decision in a real browser; then a flop of the smallest tree, started once
+// what it takes was shown, and read down to a turn decision.
 import { finishJourney, selfTestJourney, cleanupJourney } from './journey-exit.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -18,11 +19,15 @@ export const requiredJourneyChecks = Object.freeze([
   'node-after-an-action',
   'river-card-dealt',
   'river-decision-shown',
+  'flop-estimate-shown',
+  'flop-solve-finishes',
+  'flop-turn-decision-shown',
   'no-uncaught-errors',
   'owned-cleanup',
 ]);
 
 const BOARD = 'Ks 9d 4c 7h';
+const FLOP_BOARD = 'Ks 9d 4c';
 
 // One read of what the page shows of the solve and of the node.
 const UI_EXPRESSION = `JSON.stringify((() => {
@@ -34,7 +39,8 @@ const UI_EXPRESSION = `JSON.stringify((() => {
     iteration: done === undefined ? null : Number(done), running: line.startsWith('푸는 중'), more: q('#solve-more')?.hidden === false && !q('#solve-more').disabled,
     head: text('#lab-view .lab-node .lab-node-head'), crumbs: [...document.querySelectorAll('#lab-view .lab-crumbs button')].map((node) => node.textContent),
     actions: [...document.querySelectorAll('#lab-view .lab-node .lab-action')].map((node) => [node.querySelector('.lab-action-label').textContent, node.querySelector('.lab-action-share').textContent]),
-    cards: document.querySelectorAll('#lab-view .lab-picker button').length, cells: document.querySelectorAll('#lab-view .lab-node [data-lab-cell]').length };
+    cards: document.querySelectorAll('#lab-view .lab-picker button').length, cells: document.querySelectorAll('#lab-view .lab-node [data-lab-cell]').length,
+    estimate: q('#flop-panel')?.hidden === false ? text('#flop-estimate') : '', mayStart: q('#flop-solve')?.hidden === false && !q('#flop-solve').disabled };
 })())`;
 const total = (actions) => actions.reduce((sum, [, share]) => sum + Number.parseFloat(share), 0);
 const isStrategy = (ui) => ui.actions.length > 1 && ui.cells > 0 && Math.abs(total(ui.actions) - 100) < 0.5;
@@ -114,6 +120,25 @@ export async function runLabJourney(outDir) {
     const river = await waitUi((value) => value.crumbs.length === 4 && isStrategy(value), 'the river decision');
     check('river-decision-shown', { head: river.head, crumbs: river.crumbs, actions: river.actions });
     await browser(['screenshot', path.join(outDir, 'river-decision.png')]);
+
+    // A flop is not solved as it is made: what it takes is shown first.
+    await evaluate(`(() => { const set = (id, value) => { const node = document.querySelector(id); node.value = value; node.dispatchEvent(new Event('change')); };
+      set('#f-street', 'flop'); set('#f-depth', '5'); set('#f-tree', 'minimal'); document.querySelector('#f-board').value = ${JSON.stringify(FLOP_BOARD)}; return true; })()`);
+    await browser(['click', '#spot-submit']);
+    const made = await waitUi((value) => value.mayStart && /메모리/.test(value.estimate), 'the flop spot and what it takes');
+    assert.equal(made.actions.length, 0, 'nothing of the turn solve is on screen');
+    check('flop-estimate-shown', { estimate: made.estimate });
+    await browser(['click', '#flop-solve']);
+    const flop = await waitUi((value) => value.more && value.iteration > 0 && value.crumbs.length === 1 && isStrategy(value), 'the flop solve and its first node', SOLVE_MS);
+    check('flop-solve-finishes', { line: flop.line, head: flop.head, actions: flop.actions });
+    assert.equal(await descend('/체크/'), true, 'a check on the flop');
+    await waitUi((value) => value.crumbs.length === 2 && isStrategy(value), 'the flop after a check');
+    assert.equal(await descend('/체크/'), true, 'a check behind on the flop');
+    assert.equal((await waitUi((value) => value.cards > 0, 'the turn cards')).cards, 49);
+    assert.equal(await evaluate(`(() => { const card = document.querySelector('#lab-view .lab-picker button'); card?.click(); return Boolean(card); })()`), true, 'a turn card');
+    const turn = await waitUi((value) => value.crumbs.length === 4 && isStrategy(value), 'the turn decision');
+    check('flop-turn-decision-shown', { head: turn.head, crumbs: turn.crumbs, actions: turn.actions });
+    await browser(['screenshot', path.join(outDir, 'flop-turn-decision.png')]);
 
     const errors = await browser(['errors']);
     assert.deepEqual(errors?.errors, []);
