@@ -12,7 +12,8 @@
 //   B12  6 seats, 40 BB, ante 100: the big blind's answer to the button's open with EQR v1 (position 0.10) and with
 //        v1-pos015 (0.15), recorded.
 //   B11  RSS of the run phase with one worker and with five (actual worker counts, fresh processes): the growth stays
-//        below the estimate's growth plus a copy of the shared data in each extra worker.
+//        below the estimate's growth plus a copy of the shared data in each extra worker. A coarse check that catches a
+//        copy only while the copy is resident; the main guard is the shared-input check of the runner tests (B5).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -96,9 +97,17 @@ for (const [seats, stack, ante] of CONFIGURATIONS) {
  * last iteration, the workers holding their parts) grows by less than the estimate's growth of the run phase plus what
  * a copy of the shared data (model tensors, factors, EQR grid) in each of the four extra workers would add: a worker
  * that copied the shared data would add all of it. The growth also holds what the estimate does not count, each extra
- * worker's runtime share (measured 62 to 123 MiB a worker; NOTES, the PR-B admission follow-up). The multiple was 0.5,
+ * worker's runtime share (measured 56 to 123 MiB a worker; NOTES, the PR-B admission follow-up). The multiple was 0.5,
  * set before any measurement; the honest nine-seat measurement went past it, so it is 1. The three-seat joint model has
- * the largest tensors (it tells a copy of the shared data apart), nine seats the largest tree.
+ * the largest tensors, nine seats the largest tree.
+ *
+ * This is a coarse check outside CI: it catches a worker that copies the shared data only while that copy is resident
+ * when the RSS is read. Two mutations that copy inside the worker and still report shared inputs were each caught on
+ * nine seats in every run, and on three seats in one of two runs (a survivor grew by about half the copies, alike in
+ * the RSS and in the macOS footprint, which also counts compressed pages; the cause is not known, NOTES). The main
+ * guard is the shared-input check: every worker reports whether the big arrays reached it on shared memory, the
+ * coordinator refuses a worker that says no, and the runner tests (B5, real worker threads, in CI) require it of every
+ * worker. That check sees how the arrays arrive; a copy made later inside the worker is what this one looks for.
  */
 export const RSS_CONFIGURATIONS = [[3, 15, 100], [9, 40, 100]];
 export const RSS_TOLERANCE_OF_COPIES = 1;
