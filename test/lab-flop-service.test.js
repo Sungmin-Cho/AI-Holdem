@@ -46,9 +46,16 @@ const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 async function until(found, what = 'it happens') { for (let k = 0; k < 4000; k += 1) { const got = await found(); if (got) return got; await sleep(2); } throw new Error(`not in time: ${what}`); }
 const locked = (store) => fs.existsSync(training(store, 'drill.lock.d'));
 
+// One private directory for the whole file: on Windows each `createOwnedTempDir` starts a PowerShell to set the directory's
+// access list, and these tests make a hundred stores and more. Nothing in the lab or in its store reads who owns a
+// directory or what it allows, so every store is a new plain directory inside this one. The fixtures remove it, and all
+// of them with it, after the file's tests.
+const stores = createOwnedTempDir('lab-flop');
+const newStore = () => fs.mkdtempSync(path.join(stores, 'store-'));
+
 /** A lab on a store of its own, its solver in this process. `said` is what it was given to send, as it was given. */
 function lab(t, { workers = {}, ...options } = {}) {
-  const store = options.store ?? createOwnedTempDir('lab-flop');
+  const store = options.store ?? newStore();
   const solver = flopWorkers(workers);
   const service = createLabService({ storeDir: store, createWorker: solver.createWorker, threads: () => 2, playing: () => false, maxThreads: 8, ...options });
   t.after(() => service.dispose().catch(() => {}));
@@ -633,7 +640,7 @@ test('a start that names no flop and finds the queue full while no flop solve is
 
 test('a lab that is not offered answers every lab request NOT_FOUND, a flop named or not, while a run is open too: the gate is not asked', async (t) => {
   // An exception by name: what such a server says is decided before a spot or a solve is looked at (it has neither).
-  const store = createOwnedTempDir('lab-flop-off');
+  const store = newStore();
   let asked = 0;
   const { pushFold } = stillPushFold();
   const service = createLabService({ storeDir: store, createWorker: flopWorkers().createWorker, threads: () => 2, playing: () => false, pushFold, gate: (dir, hooks) => { asked += 1; return labGate(dir, hooks); } });
@@ -1340,7 +1347,7 @@ test('a flop solve is accepted under the lock, before its child stands ready; a 
   const { store, service, said, send, spot, made } = lab(t);
   const spotId = await spot();
   const memory = { value: Infinity };
-  const small = lab(t, { store: createOwnedTempDir('lab-flop'), memory: () => memory.value });
+  const small = lab(t, { store: newStore(), memory: () => memory.value });
   const answer = service.solve({ spotId, iterations: 30 }, send);
   await until(() => said.length === 1);
   const { payload, locked: held } = said[0];
@@ -2181,7 +2188,7 @@ test('the flop over HTTP: a spot, its estimate, a solve, a node, and refusals th
 });
 
 test('a refusal says no more than the names it may use, whatever a thrown error carries', async (t) => {
-  const store = createOwnedTempDir('lab-flop');
+  const store = newStore();
   let error;
   const labService = { solve: async () => { throw error; }, dispose: async () => {} };
   const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService });
