@@ -31,8 +31,13 @@ export const NAMED = {
   // table-display-contract (#397): the table page on the recorded relay and two 1,000-seed sweeps, 6.9 / 8.9 min on
   // Windows Node 20 / 22 and 6.8 / 6.0 on Linux (PR 463's run 50232281251); #470 kept its place here.
   'study-a': ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'table-display-contract.test.js'],
-  // policy-v3-gates and game-loop-identity-changed were hashed into rest (5.0 and 3.6 min on Windows, 3.3 and 1.0 on Linux): rest sat at 33-35 min (#470).
-  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'policy-v3-gates.test.js', 'game-loop-identity-changed.test.js'],
+  // owned-release-delete-pending alone is 19.5 / 20.8 min on Windows (median / max over four runs, #489). policy-v3-gates and
+  // game-loop-identity-changed (3.0 and 3.5 min, #470 pinned them here from rest) left it for loop-b and loop at #489:
+  // study-b ran 36.4 / 37.3 min on Node 20, over the 35 minute line.
+  // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+  // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it here, the Windows
+  // shard with the lowest max after the move (study-c would reach 35.0 on Node 22 with it); on Linux study-b is in mixed, which has room.
+  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'study-lock-permission.test.js'],
   'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
@@ -41,11 +46,12 @@ export const NAMED = {
   // shard in those runs (17.5 / 13.2 min). #470 moved lobby-engine-fault on to study-a (8.7 / 5.2 min on Windows at #383,
   // 12.0 median over the runs behind #470) and gave loop the solver kernel and lab-trainer-log instead.
   // lab-trainer-log (8.8 / 6.0 min on Windows / Linux) was hashed into learning-a; solver-kernel (#412) came from recovery.
-  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js'],
+  // game-loop-identity-changed (3.5 / 3.9 min on Windows) came from study-b (#489).
+  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
-  // lab-solver-differential (#445): the lab's solver child against main's worker, with real processes; the room #470 kept
-  // here. 6.3 / 7.3 min on Windows Node 20 / 22 and 2.3 / 3.4 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
-  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'lab-solver-differential.test.js'],
+  // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
+  // Node 22 (#489, four runs); it joined the other lab files in study-c. policy-v3-gates (3.0 / 4.2 min) came from study-b.
+  'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'participant-api.test.js', 'policy-v3-gates.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
@@ -59,13 +65,13 @@ export const NAMED = {
   // process (18 s on the dev machine). solver-kernel-query (#445 PR-B): queries of solves on up to five worker threads
   // (33 s on the dev machine). Both are new and run worker threads or a child: pinned with the
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
+  // lab-solver-differential (#445: the lab's solver child against main's worker, with real processes) came from loop-b at #489:
+  // 5.6 / 7.0 min on Windows (median / max over four runs) and 2.3 / 3.4 on Linux in its PR's first run.
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js',
-    // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
-    // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). Pinned in the shard with the lowest Windows max.
-    'study-lock-permission.test.js',
-    // the deep preflop solver (#498): real worker threads and whole solves, kept off the shards near 35 minutes on
-    // Windows (study-c had the lowest Windows maximum when they were added)
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js',
+    // the deep preflop solver (#498): real worker threads and whole solves, 1.3 / 0.9 min together on Windows Node 20 / 22
+    // and 0.7 / 0.8 on Linux in its PR's run 51221951474, with the other lab files. With #489's layout study-c's Windows
+    // Node 20 maximum is then 34.0 min over that run and main's runs 51154012394 and 51111465349 (scripts/ci-shard-timing.mjs).
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
     'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
     'preflop-solver-split.test.js', 'preflop-solver-tree.test.js'],
