@@ -24,9 +24,10 @@ const CALL_MS = studyBudget({ coldStarts: 1, warmCalls: 3 });
 // Runs `node tools/study-service.js <verb> '<store>'` as the documents print it: through `sh -c` with the path in single
 // quotes where there is a POSIX shell, and with the path as one argument on Windows (no pattern expansion there).
 function documented(args, store, options = {}) {
-  const [file, argv] = WIN32 || store === undefined
-    ? [process.execPath, [path.join(ROOT, 'tools/study-service.js'), ...args, ...(store === undefined ? [] : [store])]]
-    : ['sh', ['-c', `${JSON.stringify(process.execPath)} tools/study-service.js ${args.join(' ')} '${store}'`]];
+  const stores = store === undefined ? [] : [].concat(store);
+  const [file, argv] = WIN32 || stores.length === 0
+    ? [process.execPath, [path.join(ROOT, 'tools/study-service.js'), ...args, ...stores]]
+    : ['sh', ['-c', `${JSON.stringify(process.execPath)} tools/study-service.js ${args.join(' ')} ${stores.map((s) => `'${s}'`).join(' ')}`]];
   return new Promise((resolve) => {
     const child = execFile(file, argv, { encoding: 'utf8', cwd: ROOT, timeout: CALL_MS, ...options },
       (error, stdout, stderr) => resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr }));
@@ -97,6 +98,7 @@ test('#417: the commands refuse a missing or extra store argument, an unknown ve
     const cases = [
       { name: 'open without a store', args: ['open'], store: undefined },
       { name: 'stop without a store', args: ['stop'], store: undefined },
+      { name: 'a second store after the first (what an unquoted pattern becomes)', args: ['open'], store: [wanted, path.join(path.dirname(wanted), 'store1')] },
       { name: 'an unknown verb', args: ['restart'], store: wanted },
       { name: 'a relative store', args: ['open'], store: path.relative(ROOT, wanted) },
     ];
@@ -108,3 +110,20 @@ test('#417: the commands refuse a missing or extra store argument, an unknown ve
       assert.equal(fs.existsSync(path.join(wanted, '.training')), false, `${row.name}: no training directory was made`);
     }
   });
+
+// The documents and the messages a person reads must not hand them the npm form with the store after `--`: that is the
+// form whose argument a shell expands. The npm scripts stay (the existing tests run them), only the guidance moves.
+test('#417: no document or user message tells a person to pass the store to `npm run study` or `study:stop`', () => {
+  const files = ['AGENTS.md', 'README.md', 'README.ko.md', 'docs/operations.ko.md', '.agents/skills/start-game/SKILL.md',
+    'server/public/lobby.js', 'server/drill-public/lab-format.js', 'server/drill-public/lab.html', 'tools/game-loop.js'];
+  for (const file of files) {
+    const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    assert.doesNotMatch(text, /npm run study(:stop)? --/, `${file} still guides with the npm form`);
+  }
+  for (const file of ['AGENTS.md', 'README.md', 'README.ko.md', 'docs/operations.ko.md']) {
+    const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    assert.match(text, /node tools\/study-service\.js open '\/absolute\/store'|node tools\/study-service\.js open '\/abs\/store'/, `${file} names the direct command`);
+  }
+  // AGENTS.md is read by Codex only up to 32 KB: the rewrite did not grow it past what it was.
+  assert.ok(fs.statSync(path.join(ROOT, 'AGENTS.md')).size <= 17_104, 'AGENTS.md was rewritten, not lengthened');
+});
