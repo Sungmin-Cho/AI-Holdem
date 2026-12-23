@@ -19,10 +19,10 @@ import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../shared/preflop-key.js'
 import { policyById } from '../training/policies/catalog.js';
 import { distributionV3 } from '../training/policies/strategy-v3.js';
 import { SIZES_V3 } from '../training/ranges/charts-v3.js';
-import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, checkPolicyCalls, mapEntry, mixHand, policyCalls, seedPlan, sizeSummary } from '../training/solver/exploit.js';
+import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, checkPolicyCalls, mapEntry, mixHand, policyCalls, seedPlan, sizeSummaries } from '../training/solver/exploit.js';
 import { POT_TYPES } from '../training/solver/preflop.js';
 import { PRESET_SEATED, PRESET_STACK_BB, STREET_LINES, postflopOrder } from '../training/solver/presets.js';
-import { prepareSpot } from '../training/solver/spot.js';
+import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
 
 const WORKER = 'lab-solver-policy';
@@ -88,15 +88,17 @@ export function replaySpot(spec, replay, { handNo = 1, holes = null, upcoming = 
   const { game, byPosition, holders } = tableFor({ seated, opener, defender });
   const pids = openerSide === 0 ? [byPosition.get(opener), byPosition.get(defender)] : [byPosition.get(defender), byPosition.get(opener)];
 
-  // The deck: each holder's two cards in the engine's dealing order, then the board, then what comes after.
-  const fixed = [...spec.board, ...upcoming, ...(holes ? holes.flat() : [])];
+  // The deck: each holder's two cards in the engine's dealing order, then the board, then what comes after. The board as
+  // the solver reads it (a spec may spell a card another way the solver takes, such as `ks`; the engine reads only `Ks`).
+  const { board } = normalizeSpec(spec);
+  const fixed = [...board, ...upcoming, ...(holes ? holes.flat() : [])];
   if (new Set(fixed).size !== fixed.length) throw internal('a card of the replay is dealt twice');
   const pool = Array.from({ length: 52 }, (_, card) => cardStr(card)).filter((card) => !fixed.includes(card));
   const held = holders.map((pid) => {
     const side = pids.indexOf(pid);
     return holes && side >= 0 ? holes[side] : [pool.shift(), pool.shift()];
   });
-  const deck = [...held.map((cards) => cards[0]), ...held.map((cards) => cards[1]), ...spec.board, ...upcoming, ...pool];
+  const deck = [...held.map((cards) => cards[0]), ...held.map((cards) => cards[1]), ...board, ...upcoming, ...pool];
   let state = structuredClone(game);
   state.handNo = handNo - 1;
   state = startHand(state, { deck }).state;
@@ -130,7 +132,7 @@ export function replaySpot(spec, replay, { handNo = 1, holes = null, upcoming = 
   const { hand } = state;
   const stacks = pids.map((pid) => state.seats.find((seat) => seat.playerId === pid).stack);
   const pot = Object.values(hand.contribs).reduce((sum, put) => sum + put, 0);
-  if (hand.street !== spec.street || hand.board.join() !== spec.board.join() || pot !== chips(spec.pot)
+  if (hand.street !== spec.street || hand.board.join() !== board.join() || pot !== chips(spec.pot)
     || !stacks.every((stack) => stack === chips(spec.stack)) || legalFor(state).toAct !== pids[0]) {
     throw internal('the replay of the line is not the spot');
   }
@@ -171,8 +173,8 @@ export function locksOf(tree, offsets, cells, n) {
  * yields after each unit (a decision of the bot for these hands), so that its caller can stop between two. At each
  * decision of the bot it asks the policy once per hand and seed that comes there (reach above 0), maps every entry
  * onto the tree's actions (mapEntry), and writes the hands' mixed strategies into `cells` (mixHand); the hands' reach
- * below each action is what that action's probability leaves. `tally` counts the calls, the size errors and the raises
- * that had nowhere to go.
+ * below each action is what that action's probability leaves. `tally` counts the calls, and keeps each size error with
+ * its node (`errors`, `at`) and the node of each raise that had nowhere to go (`unmapped`).
  */
 export function* convertHands({ prepared, root, side, plan, config, offsets, cells, from, to }, tally) {
   const { tree } = prepared;
@@ -234,7 +236,8 @@ export function* convertHands({ prepared, root, side, plan, config, offsets, cel
             const mapped = mapEntry(node, entry, facts);
             freq[k * A + mapped.a] += entry.frequency;
             if (entry.action !== 'raise') continue;
-            if (mapped.unmapped) tally.unmapped += 1; else tally.errors.push(mapped.error);
+            if (mapped.unmapped) tally.unmapped.push(node.id);
+            else { tally.errors.push(mapped.error); tally.at.push(node.id); }
           }
           let sum = 0;
           for (let a = 0; a < A; a += 1) sum += freq[k * A + a];
@@ -276,8 +279,8 @@ function setUp({ spec, replay, policyId, side }) {
  *   run({ units })  goes on until every hand is converted ({ finished: true }), or until stop() (or `units` units per
  *                   worker) holds every worker between two units ({ finished: false }); a later run goes on from there
  *   stop()          holds the workers after the unit each is in
- *   result()        once finished: { plan, offsets, length, cells, calls, sizes }
- *   close()         ends the workers; resolves when every one of them has exited
+ *   result()        once finished, and not failed: { plan, offsets, length, cells, calls, sizes } (sizes: sizeSummaries)
+ *   close()         ends the workers (a run in progress fails); resolves when every one of them has exited
  */
 export function createConversion({ spec, replay, policyId, side, workers = 1, chunk = CHUNK_HANDS, createWorker = null }) {
   const { plan, prepared } = setUp({ spec, replay, policyId, side });
@@ -315,22 +318,36 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
     worker.busy = true;
     worker.post({ type: 'task', task: worker.task, units });
   };
-  for (let w = 0; w < Math.max(1, workers); w += 1) {
-    const thread = make(data);
-    const worker = { thread, task: null, busy: false, budget: 0, exited: new Promise((resolve) => { thread.once('exit', resolve); }), post: (message) => thread.postMessage(message) };
-    thread.on('message', (message) => {
-      if (message.type === 'failed') { worker.busy = false; fail(coded(message.code ?? 'SOLVER_INTERNAL', message.message)); return; }
-      worker.budget -= message.used;
-      if (message.type === 'done') {
-        done.set(message.task, { calls: message.calls, errors: message.errors, unmapped: message.unmapped });
-        worker.task = null;
-        worker.busy = false;
-        give(worker, worker.budget);
-      } else worker.busy = false;
-      settle();
-    });
-    thread.on('error', (error) => { worker.busy = false; fail(error); });
-    pool.push(worker);
+  try {
+    for (let w = 0; w < Math.max(1, workers); w += 1) {
+      const thread = make(data);
+      const worker = { thread, task: null, busy: false, budget: 0, post: (message) => thread.postMessage(message) };
+      worker.exited = new Promise((resolve) => {
+        thread.once('exit', () => {
+          // A worker that ends in the middle of its work (close() during a run, or a crash) fails the conversion.
+          if (worker.busy) { worker.busy = false; fail(internal('a worker of the conversion ended in the middle of its work')); }
+          resolve();
+        });
+      });
+      thread.on('message', (message) => {
+        // After a failure nothing a worker says counts, and no worker is given more.
+        if (failed || message.type === 'failed') { worker.busy = false; fail(failed ?? coded(message.code ?? 'SOLVER_INTERNAL', message.message)); return; }
+        worker.budget -= message.used;
+        if (message.type === 'done') {
+          done.set(message.task, { calls: message.calls, errors: message.errors, at: message.at, unmapped: message.unmapped });
+          worker.task = null;
+          worker.busy = false;
+          give(worker, worker.budget);
+        } else worker.busy = false;
+        settle();
+      });
+      thread.on('error', (error) => { worker.busy = false; fail(error); });
+      pool.push(worker);
+    }
+  } catch (error) {
+    // A worker that could not be made: the ones already made are ended, since no conversion is returned to close them.
+    for (const worker of pool) worker.thread.terminate();
+    throw error;
   }
 
   return {
@@ -348,11 +365,11 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
     },
     stop() { Atomics.store(halt, 0, 1); },
     result() {
+      if (failed) throw failed;
       if (done.size !== tasks.length) throw internal('the conversion has not finished');
       const parts = tasks.map((_, t) => done.get(t));
-      const errors = parts.flatMap((part) => [...part.errors]);
-      return { plan, offsets, length, cells, calls: parts.reduce((sum, part) => sum + part.calls, 0),
-        sizes: sizeSummary(errors, parts.reduce((sum, part) => sum + part.unmapped, 0)) };
+      const all = (field) => parts.flatMap((part) => [...part[field]]);
+      return { plan, offsets, length, cells, calls: parts.reduce((sum, part) => sum + part.calls, 0), sizes: sizeSummaries(all('errors'), all('at'), all('unmapped')) };
     },
     async close() {
       await Promise.all(pool.map((worker) => worker.thread.terminate()));
@@ -374,7 +391,9 @@ function serve({ spec, replay, policyId, side, offsets, cells, halt, tasks }) {
       const { done } = walk.next();
       if (done) {
         const errors = Float64Array.from(tally.errors);
-        parentPort.postMessage({ type: 'done', task, used, calls: tally.calls, errors, unmapped: tally.unmapped }, [errors.buffer]);
+        const at = Int32Array.from(tally.at);
+        const unmapped = Int32Array.from(tally.unmapped);
+        parentPort.postMessage({ type: 'done', task, used, calls: tally.calls, errors, at, unmapped }, [errors.buffer, at.buffer, unmapped.buffer]);
         walk = null;
         return;
       }
@@ -386,7 +405,7 @@ function serve({ spec, replay, policyId, side, offsets, cells, halt, tasks }) {
     try {
       if (message.type === 'task') {
         task = message.task;
-        tally = { calls: 0, errors: [], unmapped: 0 };
+        tally = { calls: 0, errors: [], at: [], unmapped: [] };
         walk = convertHands({ prepared, root, side, plan, config, offsets, cells, ...tasks[task] }, tally);
       }
       step(message.units);

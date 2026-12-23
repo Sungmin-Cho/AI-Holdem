@@ -19,7 +19,7 @@ import { snapshotDecision } from '../engine/decision.js';
 import { applyAction, blindsForLevel, legalFor } from '../engine/hand.js';
 import { cardInt, cardStr } from '../shared/poker-eval.js';
 import { createSolver } from '../training/solver/cfr.js';
-import { CHIPS_PER_BB, explainedByRounding, mapEntry, meanCi, seedPlan } from '../training/solver/exploit.js';
+import { CHIPS_PER_BB, explainedByRounding, gapCi, mapEntry, meanCi, seedPlan } from '../training/solver/exploit.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { decide } from './policy-player.js';
@@ -120,7 +120,9 @@ function playHand(ctx, d, rounded) {
     if (new Set(cards).size === 4) break;
   }
   const holes = pair.map((i, s) => [cardStr(prepared.hands[s].c2[i]), cardStr(prepared.hands[s].c1[i])]);
-  const dead = new Set([...spec.board, ...holes.flat()]);
+  // The board as the solver reads it (replaySpot deals the same cards).
+  const board = prepared.board.map((card) => cardStr(card));
+  const dead = new Set([...board, ...holes.flat()]);
   const upcoming = [];
   for (let c = BOARD_CARDS[spec.street]; c < 5; c += 1) {
     const left = Array.from({ length: 52 }, (_, card) => cardStr(card)).filter((card) => !dead.has(card));
@@ -213,7 +215,7 @@ function playHand(ctx, d, rounded) {
   const heroPid = root.pids[hero];
   const chips = st.lastHand.endStacks[heroPid] - Math.round(spec.stack * CHIPS_PER_BB) - Math.round(spec.pot * CHIPS_PER_BB) / 2;
   const actions = st.lastHand.actions.slice(root.state.hand.actions.length).map((record) => [record.playerId, record.action, record.amount]);
-  return { value: chips / CHIPS_PER_BB, counts, leaf: node, pair, board: [...spec.board, ...upcoming], handNo, path, ranOut, actions };
+  return { value: chips / CHIPS_PER_BB, counts, leaf: node, pair, board: [...board, ...upcoming], handNo, path, ranOut, actions };
 }
 
 /**
@@ -255,7 +257,7 @@ export function runMatch({ spec, replay, policyId, side, strategy, kind, seed, h
 
 /**
  * A row of the match table (design §3.5): the computed value against the check match's interval, the real match's
- * gap to it, the rounding's share F and whether F explains the gap. The real and paired matches must not share a
+ * gap to it with its interval (gapCi), the rounding's share F and whether F explains the gap. The real and paired matches must not share a
  * dealt hand's draws (two estimates whose errors add in squares), or SOLVER_INTERNAL.
  */
 export function matchRow({ value, seValue, check, real, paired }) {
@@ -266,7 +268,7 @@ export function matchRow({ value, seValue, check, real, paired }) {
     value,
     seValue,
     check: { ...per(check), contains: check.interval.low <= value && value <= check.interval.high },
-    real: { ...per(real), gap: real.interval.mean - value, positive: real.interval.low > 0 },
+    real: { ...per(real), ...gapCi(real.interval, value, seValue), positive: real.interval.low > 0 },
     paired: per(paired),
     explained: explainedByRounding({ mean: real.interval.mean, seMean: real.interval.se, value, seValue, f: paired.interval.mean, seF: paired.interval.se }),
   };

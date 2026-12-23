@@ -176,6 +176,18 @@ test('a match is fixed by its seed to the byte, and another seed deals other han
     assert.equal(bytes(Float64Array.from([...parts[0].values, ...parts[1].values])), bytes(whole.values), kind);
     assert.deepEqual(Object.fromEntries(Object.keys(whole.counts).map((name) => [name, parts[0].counts[name] + parts[1].counts[name]])), whole.counts);
   }
+  // A board spelled another way the solver takes (`ks` for `Ks`) deals the same hands, the same river cards and the same
+  // results: the engine is given the board as the solver reads it.
+  const turn = await turnLight();
+  const lower = { ...turn, spec: { ...turn.spec, board: turn.spec.board.map((card) => card[0].toLowerCase() + card[1]) } };
+  assert.notDeepEqual(lower.spec.board, turn.spec.board);
+  for (const kind of MATCH_KINDS) {
+    const canonical = runMatch({ ...turn, kind, seed: 'spelled', hands: 64, trace: true });
+    const spelled = runMatch({ ...lower, kind, seed: 'spelled', hands: 64, trace: true });
+    assert.equal(bytes(spelled.values), bytes(canonical.values), kind);
+    assert.deepEqual(spelled.leaves.map((leaf) => leaf.board), canonical.leaves.map((leaf) => leaf.board), kind);
+    assert.ok(canonical.leaves.every((leaf) => leaf.board.length === 5 && leaf.board.slice(0, 4).join() === turn.spec.board.join()), kind);
+  }
   const late = runMatch({ ...a, kind: 'real', seed: 'ci', hands: 3, from: 37, trace: true });
   assert.deepEqual(late.leaves.map(({ handNo }) => handNo), [38, 39, 40]);
   assert.equal(bytes(late.values), bytes(real.values.subarray(37)));
@@ -340,6 +352,7 @@ test('the real and the rounding match share no dealt hand, and a row whose two d
   }
   assert.equal(row.check.contains, row.check.low <= a.value && a.value <= row.check.high);
   assert.equal(row.real.gap, real.interval.mean - a.value);
+  assert.deepEqual([row.real.gapLow, row.real.gapHigh], [row.real.gap - 1.96 * row.real.gapSe, row.real.gap + 1.96 * row.real.gapSe]);
   assert.equal(row.real.positive, real.interval.low > 0);
   assert.equal(typeof row.explained, 'boolean');
   // The same seed, or a rounding match whose hands run into the real one's: refused; the same seed past them is not.
@@ -350,7 +363,17 @@ test('the real and the rounding match share no dealt hand, and a row whose two d
 
 test('a row says whether the check interval holds the value, whether the real gain is above zero, and whether the rounding explains the gap', () => {
   const counts = { moved: 0, unmapped: 0, desync: 0, clamped: 0 };
-  const match = (seed, mean, se) => ({ seed, from: 0, hands: 2, counts, interval: { n: 2, mean, se, low: mean - 2 * se, high: mean + 2 * se } });
+  const match = (seed, mean, se, told = counts) => ({ seed, from: 0, hands: 2, counts: told, interval: { n: 2, mean, se, low: mean - 2 * se, high: mean + 2 * se } });
+  // Each part of a row is its own match's interval and counts; the real gap has its interval, the match's and the
+  // seeds' errors added in squares.
+  const parts = { check: match('check', 1, 0.125, { moved: 1, unmapped: 2, desync: 3, clamped: 4 }), real: match('real', 1.5, 0.375, { moved: 5, unmapped: 6, desync: 7, clamped: 8 }),
+    paired: match('paired', 0.25, 0.01, { moved: 9, unmapped: 10, desync: 11, clamped: 12 }) };
+  const told = matchRow({ value: 1, seValue: 0.5, ...parts });
+  for (const name of ['check', 'real', 'paired']) {
+    const { contains, gap, gapSe, gapLow, gapHigh, positive, ...own } = told[name];
+    assert.deepEqual(own, { ...parts[name].interval, ...parts[name].counts }, name);
+  }
+  assert.deepEqual([told.real.gap, told.real.gapSe, told.real.gapLow, told.real.gapHigh], [0.5, 0.625, 0.5 - 1.96 * 0.625, 0.5 + 1.96 * 0.625]);
   const row = (value, { check = match('check', 1, 0.125), real = match('real', 1, 0.125), paired = match('paired', 0, 0.01) } = {}) => (
     matchRow({ value, seValue: 0.01, check, real, paired }));
   // The check interval is [0.75, 1.25]: a value inside it, at either end, above it and below it.

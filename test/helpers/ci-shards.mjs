@@ -47,7 +47,10 @@ export const NAMED = {
   // 12.0 median over the runs behind #470) and gave loop the solver kernel and lab-trainer-log instead.
   // lab-trainer-log (8.8 / 6.0 min on Windows / Linux) was hashed into learning-a; solver-kernel (#412) came from recovery.
   // game-loop-identity-changed (3.5 / 3.9 min on Windows) came from study-b (#489).
-  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js'],
+  // lab-solver-match (#487 PR-B1): engine matches of a bot against the hero's best answer, 1.5 / 1.1 min on Windows Node 20 / 22
+  // and 1.3 / 1.0 on Linux in its PR's first run (51247111091, in study-c). With lab-solver-policy in recovery, loop has the
+  // lowest max of the #489 table (31.5 / 29.1; study-c 29.2 / 32.0, and 35.2 on Node 20 in that run); hashed, it goes to study-b.
+  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-solver-match.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
   // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
   // Node 22 (#489, four runs); it joined the other lab files in study-c. policy-v3-gates (3.0 / 4.2 min) came from study-b.
@@ -57,10 +60,10 @@ export const NAMED = {
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
   // lab-solver-policy (#487 PR-B1): a bot's policy turned into a lock on worker threads, every persona against the policy
-  // asked as the game loop asks it (87 s on the dev machine). The lab files of study-c took 2.0 / 2.9 times their dev-machine
-  // time on Windows Node 20 / 22 in main acb2532's push run 51068388379, which puts it at 2.9 / 4.2 min: in study-c (32.0 max on
-  // Node 22 in the #489 table) that is about 36. Pinned by the test.yml rule in the shard with the lowest max of that table
-  // (recovery, 30.5 / 30.6), with the other worker-thread solver file; on Linux recovery is in mixed (24.3 max), which has room.
+  // asked as the game loop asks it: 3.8 / 4.5 min on Windows Node 20 / 22 and 4.6 / 4.5 on Linux in its PR's first run
+  // (51247111091). Pinned by the test.yml rule in the shard with the lowest max of the #489 table (recovery, 30.5 / 30.6),
+  // with the other worker-thread solver file: recovery took 28.9 / 34.3 min with it in that run, and its table max plus
+  // this file is 35.1 on Node 22, at the line (study-c would be 36.5). On Linux recovery is in mixed (24.3 max), which has room.
   recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'server-security-gates.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
     'lab-solver-policy.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
@@ -73,11 +76,8 @@ export const NAMED = {
   // other lab files in the shard with the lowest Windows max of the #470 table (study-c, 28.0 min; loops on Linux).
   // lab-solver-differential (#445: the lab's solver child against main's worker, with real processes) came from loop-b at #489:
   // 5.6 / 7.0 min on Windows (median / max over four runs) and 2.3 / 3.4 on Linux in its PR's first run.
-  // lab-solver-match (#487 PR-B1): engine matches of a bot against the hero's best answer, 29 s on the dev machine and so
-  // about 1.0 / 1.4 min on Windows at the ratio above (study-c to about 33.4 max on Node 22). By name hash it would go to
-  // study-b; it stays with the lab files.
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'timed-levels-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js', 'lab-solver-match.test.js'],
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;

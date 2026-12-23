@@ -3,6 +3,7 @@
 // (tools/policy-player.js distributionFor), what the lock is worth, and that threads, ranges of hands and stops change
 // no byte of it.
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,7 +21,7 @@ import {
 } from '../tools/lab-solver-policy.js';
 import { policyById } from '../training/policies/catalog.js';
 import { createSolver } from '../training/solver/cfr.js';
-import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, POLICY_CALL_LIMIT, mapEntry, policyCalls, seedPlan, sizeShare } from '../training/solver/exploit.js';
+import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, POLICY_CALL_LIMIT, mapEntry, policyCalls, seedPlan, sizeShare, sizeSummary } from '../training/solver/exploit.js';
 import { checkStrategy } from '../training/solver/locks.js';
 import { positionPairs, presetSpot } from '../training/solver/presets.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
@@ -103,6 +104,11 @@ function oracle({ spec, replay }, policyId, side) {
   const per = K / plan.blocks;
   const expected = new Map();
   const seen = { calls: 0, merged: 0, zeroBlock: 0, oneBlockLater: 0, blocked: 0, shortAllIn: 0, unmapped: 0, mapped: 0, ranOut: 0, earlierMix: 0 };
+  // Each raise's size error by node, worked out here from the tree action's chips and the policy's (design §3.3), and
+  // each raise that had nowhere to go.
+  const errors = new Map();
+  const unmappedAt = new Map();
+  const errorsOf = (id) => { if (!errors.has(id)) errors.set(id, []); return errors.get(id); };
   const visit = (node, st, legal, pid, data) => {
     const reach = data?.reach ?? new Float64Array(K * n).fill(1);
     const depth = data?.depth ?? 0;
@@ -126,6 +132,12 @@ function oracle({ spec, replay }, policyId, side) {
           f[k][a] += entry.frequency;
           if (entry.action !== 'raise') continue;
           if (unmapped) seen.unmapped += 1; else seen.mapped += 1;
+          if (unmapped) unmappedAt.set(node.id, (unmappedAt.get(node.id) ?? 0) + 1);
+          else {
+            const pot = facts.potBefore + facts.callAmount;
+            const to = Math.round((node.actions[a].to - node.base) * CHIPS_PER_BB);
+            errorsOf(node.id).push((to - facts.currentBet) / pot - (entry.amount - facts.currentBet) / pot);
+          }
           if (!unmapped) sizes[a].add(entry.amount);
           if (entry.amount === legal.maxRaiseTo && legal.minRaiseTo > legal.maxRaiseTo) seen.shortAllIn += 1;
         }
@@ -165,7 +177,12 @@ function oracle({ spec, replay }, policyId, side) {
     return { ...data, reach };
   };
   walkEngine({ spec, replay }, visit);
-  return { prepared, n, plan, expected, seen };
+  const ids = [...new Set([...errors.keys(), ...unmappedAt.keys()])].sort((x, y) => x - y);
+  const sizes = {
+    ...sizeSummary([...errors.values()].flat(), [...unmappedAt.values()].reduce((x, y) => x + y, 0)),
+    nodes: ids.map((node) => ({ node, ...sizeSummary(errors.get(node) ?? [], unmappedAt.get(node) ?? 0) })),
+  };
+  return { prepared, n, plan, expected, seen, sizes };
 }
 
 /** A finished conversion, run once; its result and the workers ended. */
@@ -233,6 +250,14 @@ test('the engine replays a preset to its spot: the pot, both stacks, and the pla
   assert.deepEqual(ids, ['d-1-river-7', 'd-1-river-10']);
   // The hand's number is the one asked for.
   assert.equal(replaySpot(spec, replay, { handNo: 17 }).state.handNo, 17);
+  // A board spelled another way the solver takes (`ks` for `Ks`) is the same board to the engine, and the deck holds every
+  // card once: the holes, the board and the cards left.
+  const lower = { ...RIVER_SPOT.spec, board: RIVER_SPOT.spec.board.map((card) => card[0].toLowerCase() + card[1]) };
+  assert.notDeepEqual(lower.board, RIVER_SPOT.spec.board);
+  const read = replaySpot(lower, RIVER_SPOT.replay).state;
+  assert.deepEqual(read.hand.board, RIVER_SPOT.spec.board);
+  const cards = [...Object.values(read.hand.holes).flat(), ...read.hand.board, ...read.hand.deck];
+  assert.deepEqual([cards.length, new Set(cards).size], [52, 52]);
 });
 
 test('a replay is the closed form or nothing, and one that is not the spot is a fault', () => {
@@ -285,12 +310,16 @@ test('a conversion is the policy\'s own, asked as the game loop asks it, for eve
     ['allin', TURN_3BP, 'maniac-v3', 0], ['allin', TURN_3BP, 'maniac-v3', 1], ['reach', TURN_REACH, 'maniac-v3', 0],
   ];
   const differs = [];
+  const sized = [];
   for (const [name, spot, policyId, side] of cases) {
     const want = oracle(spot, policyId, side);
     const got = await convertedOnce(name, spot, policyId, side);
     assert.equal(got.calls, want.seen.calls, `${name} ${policyId} calls`);
     assert.equal(got.sizes.unmapped, want.seen.unmapped, `${name} ${policyId}`);
     assert.equal(got.sizes.mapped, want.seen.mapped, `${name} ${policyId}`);
+    // The size errors themselves, for the spot and node by node (a raise moved by nothing has an error of 0).
+    assert.deepEqual(got.sizes, want.sizes, `${name} ${policyId} sizes`);
+    if (want.seen.mapped) sized.push(want.sizes);
     const { offsets } = offsetsOf(want.prepared.tree, side, want.n);
     assert.deepEqual([...got.offsets], [...offsets]);
     for (const node of want.prepared.tree.decisions) {
@@ -316,6 +345,8 @@ test('a conversion is the policy\'s own, asked as the game loop asks it, for eve
   // decision only one block came to, a hand a river card blocked, an all-in the engine ran out on the turn, a later
   // decision whose seeds are weighed by all of the bot's earlier probabilities, not by its last one alone.
   for (const key of Object.keys(seen)) assert.ok(seen[key] > 0, `${key}: ${JSON.stringify(seen)}`);
+  // Some raises were moved by a size, and on more than one node of a conversion.
+  assert.ok(sized.some((sizes) => sizes.max > 0 && sizes.nodes.filter((node) => node.mapped > 0).length > 1), JSON.stringify(sized));
 });
 
 test('the lock is worth what the bot is worth: a strategy against it earns the mean of what it earns against each block', async () => {
@@ -401,7 +432,7 @@ test('a walk whose engine is not the tree\'s is a fault: who acts, or an all-in 
     const n = prepared.hands[side].c1.length;
     const { offsets, length } = offsetsOf(prepared.tree, side, n);
     const cells = Array.from({ length: plan.blocks + 1 }, () => new Float64Array(length));
-    const tally = { calls: 0, errors: [], unmapped: 0 };
+    const tally = { calls: 0, errors: [], at: [], unmapped: [] };
     return caught(() => { for (const unit of convertHands({ prepared, root, side, plan, config: policyById('maniac-v3'), offsets, cells, from: 0, to: n }, tally)) void unit; });
   };
   assert.equal(walk(SHORT_SPOT, 1, () => {}), null);
@@ -482,6 +513,69 @@ test('a worker that fails fails its conversion, which says so again on the next 
   }
 });
 
+// A worker thread's stand-in: it records what it is told and says only what the test makes it say.
+class FakeWorker extends EventEmitter {
+  constructor() { super(); this.posts = []; this.ended = false; }
+  postMessage(message) { this.posts.push(message); }
+  terminate() { this.ended = true; setImmediate(() => this.emit('exit', 1)); return Promise.resolve(1); }
+}
+const settled = (promise) => Promise.race([promise.then(() => 'resolved', (error) => error), new Promise((resolve) => { setImmediate(() => setImmediate(() => resolve('pending'))); })]);
+
+test('a failure is final: a part a worker finishes after it is no result, no worker is given more, and a worker that ends mid-run fails it', async () => {
+  const n = prepareSpot(RIVER_SPOT.spec).hands[1].c1.length;
+  const start = (workers, make = () => new FakeWorker()) => {
+    const threads = [];
+    const conversion = createConversion({ spec: RIVER_SPOT.spec, replay: RIVER_SPOT.replay, policyId: 'tag-v3', side: 1, workers, chunk: Math.ceil(n / 3),
+      createWorker: () => { const thread = make(threads.length); threads.push(thread); return thread; } });
+    return { conversion, threads };
+  };
+  const part = (task) => ({ type: 'done', task, used: 1, calls: 1, errors: new Float64Array([0.25]), at: new Int32Array([0]), unmapped: new Int32Array(0) });
+
+  // Three ranges of hands on two workers: the second fails while the first works on. The first's part, finished after
+  // the failure, is not counted, the first is given no other range, and result() says what failed.
+  const { conversion, threads } = start(2);
+  const run = conversion.run();
+  assert.deepEqual(threads.map((thread) => thread.posts.map((message) => message.type)), [['task'], ['task']]);
+  const failure = new Error('a worker that could not start');
+  threads[1].emit('error', failure);
+  assert.equal(await settled(run), failure);
+  threads[0].emit('message', part(threads[0].posts[0].task));
+  assert.equal(threads[0].posts.length, 1);
+  assert.equal(caught(() => conversion.result()), failure);
+  await conversion.close();
+
+  // The same ranges with no failure: every part counted, and the result is given.
+  const fine = start(2);
+  const finished = fine.conversion.run();
+  assert.deepEqual(fine.threads.map((thread) => thread.posts.map((message) => message.task)), [[0], [1]]);
+  fine.threads[0].emit('message', part(0));
+  assert.deepEqual(fine.threads[0].posts.map((message) => message.task), [0, 2]);
+  fine.threads[1].emit('message', part(1));
+  fine.threads[0].emit('message', part(2));
+  assert.deepEqual(await finished, { finished: true });
+  assert.equal(fine.conversion.result().sizes.mapped, 3);
+  await fine.conversion.close();
+
+  // A run the conversion is closed in (or whose worker ends in the middle of its work) fails; it is not left waiting.
+  // (The run's outcome is taken before close(), which rejects it while close() is awaited; close() resolves only after
+  // every worker's exit, so by then the run has settled.)
+  const closing = start(2);
+  let ended = 'pending';
+  closing.conversion.run().then(() => { ended = 'resolved'; }, (error) => { ended = error; });
+  await closing.conversion.close();
+  await null;
+  assert.equal(ended?.code, 'SOLVER_INTERNAL');
+  assert.match(ended.message, /ended in the middle/);
+
+  // A worker that cannot be made: the ones made before it are ended, and the error is the caller's.
+  const refused = new Error('no thread');
+  const made = [];
+  const thrown = caught(() => createConversion({ spec: RIVER_SPOT.spec, replay: RIVER_SPOT.replay, policyId: 'tag-v3', side: 1, workers: 3,
+    createWorker: () => { if (made.length === 2) throw refused; const thread = new FakeWorker(); made.push(thread); return thread; } }));
+  assert.equal(thrown, refused);
+  assert.deepEqual(made.map((thread) => thread.ended), [true, true]);
+});
+
 test('the other seats\' cards are no input: the bot\'s snapshot and policy are the same whatever they hold, and so is the order of its own two', () => {
   for (const [spot, side] of [[TURN_SPOT, 0], [RIVER_SPOT, 1], [SHORT_SPOT, 0]]) {
     const { state, pids } = replaySpot(spot.spec, spot.replay, { holes: side === 0 ? [['Ac', 'Qc'], ['3h', '3d']] : [['3h', '3d'], ['Ac', 'Qc']] });
@@ -523,9 +617,11 @@ test('the conversion reaches no file, process or socket module, and not the engi
     execFileSync(process.execPath, [probe], { timeout: 30_000, stdio: 'ignore', env: { ...process.env, ROOT,
       RECORDER: pathToFileURL(path.join(ROOT, 'test/helpers/import-recorder.mjs')).href, RECORD_OUT: out, RECORD_FILE: path.join(ROOT, 'tools/lab-solver-policy.js') } });
     const reached = new Set();
+    // Paths relative to the repository with `/` on every platform (Windows gives `\`).
+    const relative = (url) => path.relative(ROOT, fileURLToPath(url)).split(path.sep).join('/');
     for (const line of fs.readFileSync(out, 'utf8').split('\n').filter(Boolean)) {
       const { parent, url } = JSON.parse(line);
-      if (parent.startsWith('file:') && !path.relative(ROOT, fileURLToPath(parent)).startsWith('..')) reached.add(url.startsWith('file:') ? path.relative(ROOT, fileURLToPath(url)) : url);
+      if (parent.startsWith('file:') && !relative(parent).startsWith('..')) reached.add(url.startsWith('file:') ? relative(url) : url);
     }
     assert.ok(reached.has('engine/hand.js') && reached.has('training/policies/strategy-v3.js'), [...reached].join(' '));
     const builtins = [...reached].filter((url) => url.startsWith('node:')).sort();
