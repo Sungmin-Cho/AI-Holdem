@@ -23,11 +23,23 @@ import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, checkPolicyCalls, mapEntry, mixHand, 
 import { POT_TYPES } from '../training/solver/preflop.js';
 import { PRESET_SEATED, PRESET_STACK_BB, STREET_LINES, postflopOrder } from '../training/solver/presets.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
+import { BASE_BYTES } from '../training/solver/kernel-split.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
 
 const WORKER = 'lab-solver-policy';
 /** Hands a worker takes at a time: a unit is one decision of the bot for this many hands. */
 export const CHUNK_HANDS = 64;
+/**
+ * The heap a worker of a conversion runs in (its resourceLimits): its own copy of the spot, the engine, the policy and
+ * the garbage of their calls. A worker that outgrows it ends, which fails its conversion. Chosen from the largest spots
+ * within the policy call limit, measured under the shared lock (PR body of #487 PR-B2a): their live heap after a full
+ * collection, and the most the heap reached without a limit.
+ */
+export const CONVERTER_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32 });
+/** What a worker of a conversion holds besides the reach of its walk: its heap at most, and the bytes of its isolate. */
+export const CONVERTER_BYTES = (CONVERTER_LIMITS.maxOldGenerationSizeMb + CONVERTER_LIMITS.maxYoungGenerationSizeMb) * 1024 ** 2 + BASE_BYTES.worker;
+/** The options a worker of a conversion is made with: no flags of the process, and its heap limit. */
+export const converterOptions = (data) => ({ execArgv: [], resourceLimits: { ...CONVERTER_LIMITS }, workerData: data });
 const REPLAY_KEYS = ['defender', 'lines', 'opener', 'potType', 'seated'];
 
 function coded(code, message) {
@@ -173,6 +185,21 @@ export function locksOf(tree, offsets, cells, n) {
 }
 
 /**
+ * The bytes `workers` workers of a conversion of `side` hold at most (CONVERTER_BYTES each, and the reach of the walk of
+ * CHUNK_HANDS hands: at each level of the tree, a reach for each action of the bot and seed, 8 bytes a hand).
+ */
+export function conversionBytes({ tree }, plan, workers) {
+  let actions = 1;
+  const depth = (node) => {
+    if (node.type !== 'decision' && node.type !== 'chance') return 0;
+    if (node.type === 'decision') actions = Math.max(actions, node.actions.length);
+    return 1 + Math.max(...node.children.map(depth));
+  };
+  const levels = depth(tree.root);
+  return workers * (CONVERTER_BYTES + levels * (actions + 1) * plan.seeds * CHUNK_HANDS * 8);
+}
+
+/**
  * The conversion of hands [from, to) of `side`: a generator that walks the whole tree with the engine beside it and
  * yields after each unit (a decision of the bot for these hands), so that its caller can stop between two. At each
  * decision of the bot it asks the policy once per hand and seed that comes there (reach above 0), maps every entry
@@ -281,17 +308,21 @@ function setUp({ spec: given, replay, policyId, side }) {
 /**
  * The conversion of a bot's policy into the locked strategies of its side (design §3.1): one strategy over all seeds
  * and one per block, in `cells` (SharedArrayBuffer, [offsets[node.id] + a * n + i]). `workers` threads take ranges of
- * CHUNK_HANDS hands in order. SOLVER_TOO_LARGE before anything starts when the policy would be asked more than
- * POLICY_CALL_LIMIT times, SOLVER_INTERNAL when the engine's replay is not the spot.
+ * CHUNK_HANDS hands in order, a unit at a time, and no more than `active` of them at once. SOLVER_TOO_LARGE before
+ * anything starts when the policy would be asked more than POLICY_CALL_LIMIT times, SOLVER_INTERNAL when the engine's
+ * replay is not the spot.
  *
  *   run({ units })  goes on until every hand is converted ({ finished: true }), or until stop() (or `units` units per
  *                   worker) holds every worker between two units ({ finished: false }); a later run goes on from there
  *   stop()          holds the workers after the unit each is in
+ *   setActive(n)    how many workers convert at once, from the next unit on (a worker that holds a range of hands goes on
+ *                   with it when its turn comes)
+ *   limits()        the resource limits of each worker's thread (converterOptions, unless `createWorker` made them)
  *   result()        once finished, and not failed: { plan, offsets, length, cells, calls, sizes } (sizes: sizeSummaries)
  *   close()         ends the workers (a run in progress fails, a later run is refused); resolves when every one of them
  *                   has exited. A worker that ends before close() fails the conversion.
  */
-export function createConversion({ spec, replay, policyId, side, workers = 1, chunk = CHUNK_HANDS, createWorker = null }) {
+export function createConversion({ spec, replay, policyId, side, workers = 1, active = workers, chunk = CHUNK_HANDS, createWorker = null }) {
   const { spec: normal, plan, prepared } = setUp({ spec, replay, policyId, side });
   const n = prepared.hands[side].c1.length;
   checkPolicyCalls(policyCalls(prepared, side, plan.seeds));
@@ -304,12 +335,15 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
   const queue = tasks.map((_, t) => t);
   const done = new Map();
   const data = { kind: WORKER, spec: normal, replay, policyId, side, offsets: shared, cells, halt, tasks };
-  const make = createWorker ?? ((workerData) => new Worker(new URL(import.meta.url), { workerData }));
+  const make = createWorker ?? ((workerData) => new Worker(new URL(import.meta.url), converterOptions(workerData)));
   const pool = [];
   let failed = null;
   let closed = false;
   let current = null; // { resolve, reject } of the run in progress
 
+  // How many convert at once: each is given one unit at a time, so another takes its turn between two.
+  const within = (count) => Math.max(1, Math.min(workers, count));
+  let at = within(active);
   const settle = () => {
     if (!current || pool.some((worker) => worker.busy)) return;
     const finished = done.size === tasks.length;
@@ -321,12 +355,19 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
     failed ??= error;
     if (current) { const { reject } = current; current = null; reject(failed); }
   };
-  const give = (worker, units) => {
-    if (worker.task !== null) { worker.busy = true; worker.post({ type: 'go', units }); return; }
+  const give = (worker) => {
+    if (worker.busy || !(worker.budget > 0) || Atomics.load(halt, 0) || pool.filter((other) => other.busy).length >= at) return;
+    if (worker.task !== null) { worker.busy = true; worker.post({ type: 'go', units: 1 }); return; }
     if (!queue.length) return;
     worker.task = queue.shift();
     worker.busy = true;
-    worker.post({ type: 'task', task: worker.task, units });
+    worker.post({ type: 'task', task: worker.task, units: 1 });
+  };
+  // The workers that hold a range of hands first, in order, then those that take the next one.
+  const fill = () => {
+    if (!current) return;
+    for (const worker of pool) if (worker.task !== null) give(worker);
+    for (const worker of pool) give(worker);
   };
   try {
     for (let w = 0; w < Math.max(1, workers); w += 1) {
@@ -349,9 +390,9 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
         if (message.type === 'done') {
           done.set(message.task, { calls: message.calls, errors: message.errors, at: message.at, unmapped: message.unmapped });
           worker.task = null;
-          worker.busy = false;
-          give(worker, worker.budget);
-        } else worker.busy = false;
+        }
+        worker.busy = false;
+        fill();
         settle();
       });
       thread.on('error', (error) => { worker.busy = false; if (!closed) fail(error); });
@@ -373,11 +414,15 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
       Atomics.store(halt, 0, 0);
       return new Promise((resolve, reject) => {
         current = { resolve, reject };
-        for (const worker of pool) { worker.budget = units; give(worker, units); }
+        for (const worker of pool) worker.budget = units;
+        fill();
         settle();
       });
     },
     stop() { Atomics.store(halt, 0, 1); },
+    setActive(count) { at = within(count); fill(); },
+    /** The limits each worker runs with, as its thread says (worker.resourceLimits; empty once it has ended). */
+    limits() { return pool.map((worker) => worker.thread.resourceLimits); },
     result() {
       if (failed) throw failed;
       if (done.size !== tasks.length) throw internal('the conversion has not finished');
