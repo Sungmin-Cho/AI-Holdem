@@ -11,7 +11,8 @@ import { LANES, createPart } from '../training/solver/kernel.js';
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { KERNEL_LIMITS, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { BASE_BYTES, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
-import { chipUtility } from '../training/solver/kernel-utility.js';
+import { chipUtility, spotUtility } from '../training/solver/kernel-utility.js';
+import { spotIcm } from '../training/solver/icm-table.js';
 import { WORKER_LIMITS, createWorkerSolver, defaultCreateWorker, workerOptions } from '../tools/solver-workers.js';
 import { PROTOCOL, createWorkerHandler } from '../tools/solver-worker-thread.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
@@ -24,6 +25,12 @@ const TURN = spec({ street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 6, sta
 // Nothing behind: cards to deal, no decision on any street.
 const ALL_IN = { ...TURN, stack: 0 };
 const FAST = { terminateMs: 300 };
+// The same spots as tournament spots (#445 PR-C): solved with no lanes, whatever the templates' showdowns.
+const ICM_FLOP = { ...FLOP, utility: { kind: 'icm', stacks: [5, 7.5, 9], payouts: [6500, 3500], seats: [0, 1] } };
+const ICM_TURN = { ...TURN, utility: { kind: 'icm', stacks: [9, 12, 40], payouts: [6500, 3500], seats: [0, 1] } };
+// The utility a spot's solve runs with, and the lanes it can be given (none forced with a general one).
+const utilityOf = (kernelSpot) => (spotIcm(kernelSpot) ? spotUtility(kernelSpot) : chipUtility(kernelSpot));
+const lanesOf = (kernelSpot) => (spotIcm(kernelSpot) ? [null, 0] : [null, 0, LANES]);
 
 async function solveFor(kernelSpot, options, iterations) {
   const solver = await createWorkerSolver({ kernelSpot, ...options });
@@ -1346,16 +1353,18 @@ test('the estimate counts the scratch memory of every holder to the byte, with t
     line: [{ player: 0, kind: 'bet', to: 5 }], observed: { player: 1, kind: 'raise', to: 21 } };
   // The last one starts after a check: its first decision has more actions than any other.
   const started = { ...presetSpec('river', 'light'), tree: { bet: [0.33, 0.75, 1.5], raise: [], maxRaises: 0 } };
-  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [twice], [seven], [started, { rootState: { player: 1, checked: true } }]]) {
+  for (const [description, options] of [[FLOP], [TURN], [ALL_IN], [presetSpec('river', 'light')], [presetSpec('turn', 'big')], [twice], [seven], [started, { rootState: { player: 1, checked: true } }], [ICM_FLOP], [ICM_TURN]]) {
     const kernelSpot = prepareKernelSpot(description, options);
-    const utility = chipUtility(kernelSpot);
+    const utility = utilityOf(kernelSpot);
     const { templates } = kernelSpot.templateSet;
     const nodes = templates.reduce((sum, T) => sum + T.size, 0);
     const decisions = templates.reduce((sum, T) => sum + T.decisions, 0);
     // The templates and the layout as they are in memory: their typed arrays, 52 bytes a node and 96 a decision for the rest.
     const typed = (value) => (ArrayBuffer.isView(value) ? value.byteLength : Array.isArray(value) || (value && typeof value === 'object') ? Object.values(value).reduce((sum, item) => sum + typed(item), 0) : 0);
     const held = typed(templates) + typed(kernelSpot.layout.templates);
-    for (const lanes of [null, 0, LANES]) {
+    // A tournament spot's estimate is not the chip one: the lanes a chip solve would take are not taken.
+    if (description.utility) assert.notEqual(estimateKernelBytes(kernelSpot).coordinator.scratch, estimateKernelBytes(kernelSpot, { general: false }).coordinator.scratch);
+    for (const lanes of lanesOf(kernelSpot)) {
       for (const threads of [0, 1, 2, 4]) {
         const plan = planSplit(kernelSpot, { threads });
         const estimate = estimateKernelBytes(kernelSpot, { threads, lanes });
@@ -1389,11 +1398,11 @@ test('a part makes the scratch memory its estimate says, not a byte more or less
   // Nothing behind (a block of one node) and two hands a player: what every part has besides its levels weighs most.
   const nothing = { ...presetSpec('river', 'light'), stack: 0, ranges: [{ KK: 1, QJs: 1 }, { 99: 1, '65s': 1 }] };
   const tiny = { ...presetSpec('river', 'light'), ranges: [{ KK: 1 }, { 99: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } };
-  for (const description of [nothing, { ...nothing, street: 'turn', board: nothing.board.slice(0, 4) }, tiny, FLOP, TURN, ALL_IN, presetSpec('river', 'light')]) {
+  for (const description of [nothing, { ...nothing, street: 'turn', board: nothing.board.slice(0, 4) }, tiny, FLOP, TURN, ALL_IN, presetSpec('river', 'light'), ICM_FLOP, ICM_TURN]) {
     const kernelSpot = prepareKernelSpot(description);
-    const utility = chipUtility(kernelSpot);
+    const utility = utilityOf(kernelSpot);
     const { slots, entries: [entries] } = planSplit(kernelSpot, { threads: 0 });
-    for (const lanes of [null, 0, LANES]) {
+    for (const lanes of lanesOf(kernelSpot)) {
       let upper;
       let shard;
       const made = madeBy(KINDS, () => {
@@ -1542,6 +1551,29 @@ test('a solve over the limit is refused before any worker starts; at the limit i
     assert.equal(fakes.created.length, 0);
     for (const maxBytes of [total, total + 1]) {
       const solver = await createWorkerSolver({ kernelSpot, threads, maxBytes, createWorker: fakes.createWorker, ...FAST });
+      assert.equal(solver.bytes, total);
+      assert.deepEqual(await solver.close(), { confirmed: true });
+    }
+  }
+});
+
+test('a tournament spot is measured with its general utility: taken at that many bytes, refused at one less', async () => {
+  for (const description of [ICM_TURN, ICM_FLOP]) {
+    const { geometry } = (({ utility: _utility, ...rest }) => ({ geometry: rest }))(description);
+    const general = estimateKernelBytes(prepareKernelSpot(geometry), { threads: 0, general: true }).total;
+    const chips = estimateKernelBytes(prepareKernelSpot(geometry), { threads: 0 }).total;
+    assert.notEqual(general, chips, `${description.street}: the two utilities differ in what they hold`);
+    // The preparation of the spot: at its general size, not its size in chips.
+    assert.equal(prepareKernelSpot(description, { maxBytes: general }).bytes, general);
+    assert.throws(() => prepareKernelSpot(description, { maxBytes: general - 1 }), { code: 'SOLVER_TOO_LARGE' });
+    const kernelSpot = prepareKernelSpot(description);
+    for (const threads of [0, 1, 2]) {
+      const { total } = estimateKernelBytes(kernelSpot, { threads, general: true });
+      assert.equal(total, estimateKernelBytes(kernelSpot, { threads }).total, 'the spot says its utility');
+      const fakes = fakeWorkers();
+      await assert.rejects(createWorkerSolver({ kernelSpot, threads, maxBytes: total - 1, createWorker: fakes.createWorker }), { code: 'SOLVER_TOO_LARGE' });
+      assert.equal(fakes.created.length, 0);
+      const solver = await createWorkerSolver({ kernelSpot, threads, maxBytes: total, createWorker: fakes.createWorker, ...FAST });
       assert.equal(solver.bytes, total);
       assert.deepEqual(await solver.close(), { confirmed: true });
     }

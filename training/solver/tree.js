@@ -73,7 +73,8 @@ export function normalizeTreeConfig(config = {}) {
   const bet = sizeList(config.bet ?? [...DEFAULT_TREE.bet], 'bet');
   const raise = sizeList(config.raise ?? [...DEFAULT_TREE.raise], 'raise');
   if (!bet.length) throw coded('SOLVER_SPEC_INVALID', 'at least one bet size');
-  return { bet, raise, maxRaises, allInThreshold, allInMaxSpr };
+  // `+ 0` writes -0 as 0 and changes no other number: a spot's digest (canonicalJson) refuses -0.
+  return { bet, raise, maxRaises: maxRaises + 0, allInThreshold, allInMaxSpr: allInMaxSpr + 0 };
 }
 
 /**

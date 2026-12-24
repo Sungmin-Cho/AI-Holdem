@@ -6,6 +6,7 @@ import { cardInt, scoreCards } from '../../shared/poker-eval.js';
 import { parsePreflopKeyV3 } from '../../shared/preflop-key.js';
 import { chartForKey } from '../../training/ranges/charts-v3.js';
 import { createSolver } from '../../training/solver/cfr.js';
+import { icmModel } from '../../training/solver/icm-table.js';
 import { bindTree, decisionCells, terminalsOf } from '../../training/solver/kernel-tree.js';
 import { presetSpot } from '../../training/solver/presets.js';
 import { normalizeSpotFields } from '../../training/solver/spot.js';
@@ -36,10 +37,11 @@ export function treeFor(kernelSpot, description) {
     deck: Array.from(kernelSpot.templateSet.deck), line: normalized.line, observed: normalized.observed });
 }
 
-/** A cfr.js solver of the same game, with its tree and the tree's decisions by kernel ordinal. */
+/** A cfr.js solver of the same game (a tournament spot's valued with its own ICM model), with its tree and the tree's decisions by kernel ordinal. */
 export function referenceFor(kernelSpot, description) {
   const tree = treeFor(kernelSpot, description);
-  const solver = createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands });
+  const normalized = normalizeSpotFields(description, STREETS);
+  const solver = createSolver({ tree, board: kernelSpot.board, hands: kernelSpot.hands, ...(normalized.utility ? { utility: icmModel(normalized) } : {}) });
   return { tree, solver, nodes: bindTree(kernelSpot, tree) };
 }
 

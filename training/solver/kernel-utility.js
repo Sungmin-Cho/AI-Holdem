@@ -9,6 +9,7 @@
 // Inside the kernel a utility is { general, bound, tables }: per template a Float64Array of 6 per node, player p's
 // values of node i at 6i + 3p (a fold uses the first of its three).
 import { NODE, isObject, listOf, plainTyped } from './kernel-base.js';
+import { icmTable, spotIcm } from './icm-table.js';
 
 const { FOLD, SHOWDOWN } = NODE;
 // No utility value may exceed this in magnitude: a finite value can still overflow the f32 storage (1e39 turns a
@@ -82,11 +83,25 @@ export function generalUtility(spot, table) {
 }
 
 /**
+ * The utility a spot is solved with: its description says which game it is. A tournament spot's is its own ICM table
+ * (icm-table.js), and no table may be given for it (SOLVER_SPEC_INVALID): nothing but the description decides what its
+ * terminals are worth. Any other spot's is chip EV, or the general `table` given (tests, and what comes after). A
+ * tournament spot's names its spot (`description`): a part takes no other (utilityOfPart).
+ */
+export function spotUtility(spot, table = null) {
+  if (spotIcm(spot) !== null) {
+    if (table !== null) throw coded('SOLVER_SPEC_INVALID', 'a tournament spot is solved with its own utility');
+    return { ...generalUtility(spot, icmTable(spot)), description: spot.description };
+  }
+  return table === null ? chipUtility(spot) : generalUtility(spot, table);
+}
+
+/**
  * The kernel's own check of an internal utility (a worker receives it in a message, a local solve from its caller):
  * shape, the bound its kind has (chip EV: the pot and both stacks; a general table: UTILITY_LIMIT; a bound of its own
  * would let a value past every range check), and every value within it. Chip EV is the spot's own table and no other:
  * the batched terminals compute a win, a loss and a tie from the pot, so other values would give one answer in lanes
- * and another without. Returns a new utility with tables of its own: each table is read once, all before any is
+ * and another without. A tournament spot's is its own ICM table, value for value. Returns a new utility with tables of its own: each table is read once, all before any is
  * checked, and copied, and the copy is what is checked and solved, whatever is written into the given one later.
  */
 export function checkUtility(spot, utility) {
@@ -96,17 +111,35 @@ export function checkUtility(spot, utility) {
   const general = utility.general;
   const bound = utility.bound;
   const held = listOf(utility.tables, templates.length);
-  if (typeof general !== 'boolean' || held === null) throw bad();
-  const chips = general ? null : chipUtility(spot);
-  if (typeof bound !== 'number' || bound !== (general ? UTILITY_LIMIT : chips.bound) || !(bound > 0 && bound < Infinity)) throw bad();
+  const icm = spotIcm(spot) !== null;
+  // A tournament spot is never solved as chip EV, nor with any table but its own ICM (spotUtility): its description,
+  // and nothing given beside it, says what its terminals are worth.
+  if (typeof general !== 'boolean' || held === null || (!general && icm)) throw bad();
+  const own = general ? (icm ? spotUtility(spot) : null) : chipUtility(spot);
+  if (typeof bound !== 'number' || bound !== (general ? UTILITY_LIMIT : own.bound) || !(bound > 0 && bound < Infinity)) throw bad();
   const tables = templates.map((T, t) => {
     const typed = plainTyped(held[t], 'Float64Array');
     if (!typed || typed.length !== 6 * T.size) throw bad();
     const table = new Float64Array(held[t]);
     for (let i = 0; i < table.length; i += 1) {
-      if (!(Math.abs(table[i]) <= bound) || (chips && !Object.is(table[i], chips.tables[t][i]))) throw bad();
+      if (!(Math.abs(table[i]) <= bound) || (own && !Object.is(table[i], own.tables[t][i]))) throw bad();
     }
     return table;
   });
-  return { general, bound, tables };
+  // A tournament spot's, checked to be its own, names it: what a part of it takes (utilityOfPart).
+  return { general, bound, tables, ...(icm ? { description: spot.description } : {}) };
+}
+
+/**
+ * SOLVER_INTERNAL unless `utility` may be solved on `spot` by a part or a split solver (kernel.js createPart, kernel-split.js
+ * createSplitSolver), which take what they are given: a tournament spot's must be one spotUtility or checkUtility made for
+ * that spot and no other (both check it is its own ICM table), so no chip table, and no table of another spot, is solved
+ * as one. A chip spot's is taken as before. This guards the argument a caller most easily gets wrong; the other parts a
+ * caller assembles (trees, the upper part, the transport) are its own to take from one spot, as this repository's callers
+ * do (tools/lab-solver-job.js, tools/solver-workers.js) and as for a chip spot.
+ */
+export function utilityOfPart(spot, utility) {
+  if (spotIcm(spot) !== null && !(utility?.general === true && utility.description === spot.description)) {
+    throw coded('SOLVER_INTERNAL', 'a utility that was not made for this tournament spot');
+  }
 }

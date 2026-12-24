@@ -6,6 +6,7 @@ import { hashCanonical } from '../../shared/decision-observation.js';
 import { BOARD_CARDS, TREE_LIMITS, actionIndex, buildTree, normalizeTreeConfig, pathOfLine } from './tree.js';
 import { normalizeRange, rangeHands } from './ranges.js';
 import { estimateBytes, pairMass } from './cfr.js';
+import { icmModel } from './icm-table.js';
 
 export const SPOT_SCHEMA_VERSION = 1;
 // The streets a spot may start on. A flop subgame is two orders of magnitude larger than the others: what one may be
@@ -20,6 +21,11 @@ export const SPOT_LIMITS = Object.freeze({
   maxBytes: 192 * 1024 * 1024,
   maxLineSteps: TREE_LIMITS.maxLineSteps,
 });
+// A tournament spot's ICM utility (icm-table.js): the stacks behind of every seat at the start of the street, the payout
+// shares (shared/payouts.js: whole parts of 10000, a place never paid more than the one above it) and the two seats in
+// the hand, player 0's then player 1's. Winner-take-all is chip EV (the utility is dropped); a pot that is worth
+// next to nothing to a player is refused, as the units of the solve (training/solver/solution.js) divide by it.
+export const ICM_LIMITS = Object.freeze({ minSeats: 3, maxSeats: 9, payoutTotal: 10000, minPotValue: 1e-6 });
 const LINE_KINDS = Object.freeze(['check', 'call', 'bet', 'raise', 'allin']);
 const SIZED = new Set(['bet', 'raise', 'allin']);
 const round4 = (value) => Math.round(value * 10000) / 10000;
@@ -56,6 +62,46 @@ function normalizeLine(line) {
 // The elements of an array read index by index: map, some and Set skip or pass over the holes of a sparse array, so
 // a hole would otherwise go through every check as if it were not there.
 const everyIndex = (array) => Array.from({ length: array.length }, (_, i) => array[i]);
+// A number as its normal form writes it: -0 is 0 (canonicalJson, which digests the spec, refuses -0). `+ 0` does the same
+// to a number and changes no other.
+const plainZero = (value) => (typeof value === 'number' ? value + 0 : value);
+
+function normalizeUtility(utility, pot, stack) {
+  if (utility === undefined || utility === null) return null;
+  closed(utility, ['kind', 'stacks', 'payouts', 'seats'], 'utility');
+  if (utility.kind !== 'icm') throw coded('SOLVER_SPEC_INVALID', 'utility kind');
+  if (!Array.isArray(utility.stacks) || utility.stacks.length < ICM_LIMITS.minSeats || utility.stacks.length > ICM_LIMITS.maxSeats) {
+    throw coded('SOLVER_SPEC_INVALID', 'utility stacks');
+  }
+  const stacks = everyIndex(utility.stacks).map((value) => (typeof value === 'number' && Number.isFinite(value) ? round4(value) + 0 : NaN));
+  if (!Array.isArray(utility.seats) || utility.seats.length !== 2) throw coded('SOLVER_SPEC_INVALID', 'utility seats');
+  const seats = everyIndex(utility.seats).map(plainZero);
+  if (!seats.every((seat) => Number.isInteger(seat) && seat >= 0 && seat < stacks.length) || seats[0] === seats[1]) throw coded('SOLVER_SPEC_INVALID', 'utility seats');
+  // A seat out of the hand has chips (it would have no place to finish in otherwise); one in it may have put all in.
+  stacks.forEach((value, seat) => {
+    if (!(value >= (seats.includes(seat) ? 0 : SPOT_LIMITS.minStackBb) && value <= SPOT_LIMITS.maxStackBb)) throw coded('SOLVER_SPEC_INVALID', 'utility stacks');
+  });
+  if (Math.min(stacks[seats[0]], stacks[seats[1]]) !== stack) throw coded('SOLVER_SPEC_INVALID', 'utility stacks: the effective stack is not the spot\'s');
+  if (!Array.isArray(utility.payouts) || utility.payouts.length < 1 || utility.payouts.length > stacks.length) throw coded('SOLVER_SPEC_INVALID', 'utility payouts');
+  // (A share of -0 can only be last, after shares of 0 or none: it goes with the empty places below.)
+  const payouts = everyIndex(utility.payouts);
+  let total = 0;
+  payouts.forEach((share, place) => {
+    if (!Number.isSafeInteger(share) || share < 0 || (place > 0 && share > payouts[place - 1])) throw coded('SOLVER_SPEC_INVALID', 'utility payouts');
+    total += share;
+  });
+  if (total !== ICM_LIMITS.payoutTotal) throw coded('SOLVER_SPEC_INVALID', 'utility payouts');
+  while (payouts[payouts.length - 1] === 0) payouts.pop();
+  if (payouts.length === 1) return null;
+  const normalized = { kind: 'icm', stacks, payouts, seats };
+  const model = icmModel({ pot, utility: normalized });
+  for (const p of [0, 1]) {
+    if (!(model.potValue(p, [0, 0]) >= ICM_LIMITS.minPotValue * pot)) {
+      throw Object.assign(coded('SOLVER_SPEC_INVALID', 'utility: the pot is worth next to nothing to a player'), { reason: 'icm-flat' });
+    }
+  }
+  return normalized;
+}
 
 /**
  * The normal form of a spot whose street is one of `streets`, or SOLVER_SPEC_INVALID. The lab passes the streets it
@@ -63,18 +109,19 @@ const everyIndex = (array) => Array.from({ length: array.length }, (_, i) => arr
  * check: the board, the pot and stack limits, the two ranges, the tree config and the line.
  */
 export function normalizeSpotFields(spec, streets) {
-  closed(spec, ['schemaVersion', 'street', 'board', 'pot', 'stack', 'ranges', 'tree', 'line', 'observed'], 'spot');
+  closed(spec, ['schemaVersion', 'street', 'board', 'pot', 'stack', 'ranges', 'tree', 'line', 'observed', 'utility'], 'spot');
   if (spec.schemaVersion !== SPOT_SCHEMA_VERSION) throw coded('SOLVER_SPEC_INVALID', 'schemaVersion');
   if (!streets.includes(spec.street)) throw coded('SOLVER_SPEC_INVALID', 'street');
   if (!Array.isArray(spec.board) || spec.board.length !== BOARD_CARDS[spec.street]) throw coded('SOLVER_SPEC_INVALID', 'board');
   const board = everyIndex(spec.board).map((card) => cardInt(card));
   if (board.some((card) => card < 0) || new Set(board).size !== board.length) throw coded('SOLVER_SPEC_INVALID', 'board');
-  const number = (key) => (typeof spec[key] === 'number' && Number.isFinite(spec[key]) ? round4(spec[key]) : NaN);
+  const number = (key) => (typeof spec[key] === 'number' && Number.isFinite(spec[key]) ? round4(spec[key]) + 0 : NaN);
   const pot = number('pot');
   const stack = number('stack');
   if (!(pot >= SPOT_LIMITS.minPotBb && pot <= SPOT_LIMITS.maxPotBb)) throw coded('SOLVER_SPEC_INVALID', 'pot');
   if (!(stack === 0 || (stack >= SPOT_LIMITS.minStackBb && stack <= SPOT_LIMITS.maxStackBb))) throw coded('SOLVER_SPEC_INVALID', 'stack');
   if (!Array.isArray(spec.ranges) || spec.ranges.length !== 2) throw coded('SOLVER_SPEC_INVALID', 'ranges');
+  const utility = normalizeUtility(spec.utility, pot, stack);
   return {
     schemaVersion: SPOT_SCHEMA_VERSION,
     street: spec.street,
@@ -85,6 +132,8 @@ export function normalizeSpotFields(spec, streets) {
     tree: normalizeTreeConfig(spec.tree ?? {}),
     line: normalizeLine(spec.line),
     observed: spec.observed === null || spec.observed === undefined ? null : normalizeStep(spec.observed, true),
+    // A chip-EV spot has no key: its normal form, digest and description are what they were before tournaments.
+    ...(utility === null ? {} : { utility }),
   };
 }
 

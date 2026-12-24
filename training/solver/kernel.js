@@ -20,6 +20,7 @@ import { NODE, isObject, listOf, plainTyped, textOf, typedLengthOf } from './ker
 import { ownSpot } from './kernel-spot.js';
 import { pairMass } from './cfr.js';
 import { checkBlocking, checkStrategy } from './locks.js';
+import { utilityOfPart } from './kernel-utility.js';
 
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 
@@ -207,7 +208,8 @@ export function laneChoice(templates, lanes, general) {
 /**
  * One part of a solve. Arguments:
  *   spot     a kernel spot (kernel-tree.js prepareKernelSpot), taken as ownSpot takes it
- *   utility  the internal utility, as checkUtility (kernel-utility.js) returns it: { general, bound, tables }
+ *   utility  the internal utility, as checkUtility (kernel-utility.js) returns it: { general, bound, tables }; a
+ *            tournament spot's the one made for it (utilityOfPart)
  *   lanes    0, LANES or null (see laneChoice)
  *   role     'upper' (the root block; its exits are external) or 'shard'
  *   entries  a shard's roots: [{ slot, card, ord }] (the child block of root exit `slot` for `card`; its first
@@ -218,6 +220,7 @@ export function laneChoice(templates, lanes, general) {
  */
 export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null, locks = null }) {
   const spot = ownSpot(given);
+  utilityOfPart(spot, utility);
   if (binding !== null) {
     const sealed = SEALED.get(binding);
     if (sealed?.description !== spot.description) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
