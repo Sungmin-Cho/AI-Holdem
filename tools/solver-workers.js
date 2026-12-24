@@ -21,7 +21,7 @@ import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf, wholeTyped 
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { checkLocks, createPart } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
-import { chipUtility, generalUtility } from '../training/solver/kernel-utility.js';
+import { spotUtility } from '../training/solver/kernel-utility.js';
 import { PROTOCOL } from './solver-worker-thread.js';
 
 const WORKER_URL = new URL('./solver-worker-thread.js', import.meta.url);
@@ -111,7 +111,8 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   threads       0 (this thread), 1 (one whole worker) or more (shard workers, at most one per card)
  *   active        how many of the shard workers compute at once (all of them when omitted); see setActive
  *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more
- *   utility       a general utility table (kernel-utility.js generalUtility); chip EV when omitted
+ *   utility       a general utility table (kernel-utility.js generalUtility); omitted, the spot's own: chip EV, or a
+ *                 tournament spot's ICM table (spotUtility, which refuses one given for such a spot)
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
  *   roundTripMs   how long a worker may take to answer one request; Infinity sets no timer (the caller then decides
  *                 when a request took too long, and closes the solver)
@@ -137,7 +138,7 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, active = Inf
   let locks;
   try {
     spot = ownSpot(kernelSpot);
-    internal = utility === null ? chipUtility(spot) : generalUtility(spot, utility);
+    internal = spotUtility(spot, utility);
     plan = planSplit(spot, { threads });
     locks = given === null ? null : checkLocks(spot, given);
     estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general, locks });
@@ -197,6 +198,8 @@ function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
     }
   };
   return {
+    // The spot it solves (its description says the game: a tournament spot's names its ICM utility).
+    description: spot.description,
     get state() { return state; },
     get iteration() { return local.solver.iteration; },
     bytes: estimate.total,
@@ -539,6 +542,7 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, sign
     return canonicalPages(plan, own, holderPages);
   }
   return {
+    description: spot.description,
     get state() { return state; },
     // The coordinator's own count, published only by a completed operation (a split solver counts too, but a close
     // can land after its count and before the operation completes).

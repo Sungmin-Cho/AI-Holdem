@@ -21,6 +21,7 @@
 // so reading a decision again makes nothing.
 import { createSolver } from './cfr.js';
 import { plainTyped } from './kernel-base.js';
+import { icmKey, spotIcm } from './icm-table.js';
 import { SOLUTION_LIMITS } from './solution.js';
 
 export const VIEW_LIMITS = Object.freeze({ passes: 4, strategies: SOLUTION_LIMITS.maxPath + 1, valueDecisions: 1 });
@@ -41,11 +42,21 @@ const sameBytes = (a, b) => {
 /**
  * `lazy` is kernel-tree.js lazyTree of the spot; `kernel` answers strategies(addresses) and valuesBelow(address, pl, opp)
  * (tools/solver-workers.js); `spot` is the kernel spot (its board and hands). `check()`, called between passes, throws
- * when the solve may no longer be read (it iterated, or failed). Returns:
+ * when the solve may no longer be read (it iterated, or failed). `utility` is the ICM model of a tournament spot's
+ * description (icm-table.js icmModel), null for a spot in chips: the kernel values the spot by its description, and the
+ * view says which game that is (solution.js reads values only of its own). Of a tournament spot, the kernel must have
+ * solved that spot (its `description`) and the model must be of that game (its `key`). Returns:
  *   view             what solution.js reads as its solver: size, averageStrategy, valuesAt, compatibleExact
  *   answer(run)      runs `run()` (a synchronous computation over `view`) to an answer
  */
-export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
+export function createKernelView({ lazy, kernel, spot, check = () => {}, utility = null }) {
+  const icm = spotIcm(spot);
+  if ((icm !== null) !== (utility !== null)) {
+    throw coded('SOLVER_INTERNAL', 'the view of a tournament spot says its ICM model, and only it does');
+  }
+  if (icm !== null && (kernel?.description !== spot.description || utility.key !== icmKey({ pot: spot.pot, utility: icm }))) {
+    throw coded('SOLVER_INTERNAL', 'the view of a tournament spot reads its own solve, with its own model');
+  }
   // The opponents' combinations a hand can meet read the hands only: cfr.js's, with no decision arrays.
   const base = createSolver({ tree: { root: { type: 'showdown', amount: 0 }, decisions: [] }, board: spot.board, hands: spot.hands });
   const size = base.size;
@@ -59,6 +70,7 @@ export function createKernelView({ lazy, kernel, spot, check = () => {} }) {
 
   const view = {
     size,
+    utility,
     compatibleExact: (p, opp, out) => base.compatibleExact(p, opp, out),
     averageStrategy(node) {
       if (!pass) throw coded('SOLVER_INTERNAL', 'read outside an answer');
