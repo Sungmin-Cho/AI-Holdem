@@ -67,7 +67,13 @@ export const NAMED = {
     'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
-  'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js'],
+  'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
+    // the deep preflop solver (#498): real worker threads and whole solves, 1.2 / 0.65 min together on Windows Node 20 / 22
+    // and about 1.0 on Linux in its PR's run 51239588381 (then in study-c). #514's table sends the next heavy file to study-a,
+    // then loop-c (28.6 max on Node 20; Linux services, 26.8); #498 keeps out of study-a, so loop-c.
+    'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
+    'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
+    'preflop-solver-split.test.js', 'preflop-solver-tree.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
