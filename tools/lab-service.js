@@ -882,6 +882,23 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   async function content(solveId, type, body, shape, send, how = {}) {
     open();
     if (namesFlop(solveId)) return flopContent(solveId, type, body, send, shape, how);
+    // A read of the lab's views (#445 PR-D) says what refuses it inside the gate, as a flop's request does: a refusal with numbers
+    // (how long an equity would take) is of the solve's ranges, and during a measurement run it is GRID_LOCKED like the values.
+    // A read without them is refused as it always was (main's bytes).
+    if (how.views) {
+      let entry;
+      let result;
+      try {
+        entry = liveSolve(solveId);
+        result = await (how.long ? longRead(entry, () => ask(entry, type, body)) : ask(entry, type, body));
+      } catch (error) {
+        if (said.has(error)) throw error;
+        return refuse(send, translate(error));
+      }
+      const payload = { ...shape(result, entry), solve: progress(entry) };
+      await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, how.revision ?? result.status.revision));
+      return payload;
+    }
     const entry = liveSolve(solveId);
     let result;
     try { result = await (how.long ? longRead(entry, () => ask(entry, type, body)) : ask(entry, type, body)); } catch (error) { throw translate(error); }
@@ -1351,7 +1368,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const more = extra === true || equity === true;
       const body = { path, side, hand, detail, revision, ...(more ? { extra: extra === true, equity: equity === true } : {}) };
       return content(solveId, 'node', body, (result) => ({ node: result.node, ...(extra === true ? { extra: result.extra } : {}),
-        ...(equity === true ? { equity: result.equity } : {}) }), send, { long: equity === true, revision: more ? revision : null });
+        ...(equity === true ? { equity: result.equity } : {}) }), send, { long: equity === true, revision: more ? revision : null, views: more });
     },
 
     /** One action of one hand against the solution, with the node it was taken at. Nothing is recorded. */

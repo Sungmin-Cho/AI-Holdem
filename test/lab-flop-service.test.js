@@ -1312,7 +1312,8 @@ test('every answer and every refusal about a flop solve is written while the dri
   await until(async () => (await service.status(solveId)).state === 'done');
   const refusals = [
     [() => service.node({ solveId, path: [], revision: 99 }, send), 'LAB_STALE'], [() => service.node({ solveId, path: [9] }, send), 'LAB_SPEC_INVALID'],
-    [() => service.node({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'] }, send), 'LAB_SPEC_INVALID', 'flop-hand'],
+    // (A hand outside the ranges: since #445 PR-D a flop solve answers of a hand of its ranges, and refuses the others.)
+    [() => service.node({ solveId, path: [], side: 0, hand: ['Kh', 'Kd'] }, send), 'LAB_SPEC_INVALID', 'flop-hand'],
     [() => service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: 99 }, send), 'LAB_STALE'],
     [() => service.answer({ questionId: 'a'.repeat(24), action: 0 }, send), 'LAB_QUESTION_GONE'],
     [() => service.answer({ questionId: `flop-${'a'.repeat(24)}`, action: 0 }, send), 'LAB_QUESTION_GONE'],
@@ -2180,7 +2181,10 @@ test('the flop over HTTP: a spot, its estimate, a solve, a node, and refusals th
   const node = await json('POST', 'node', { solveId, path: [], revision: done.revision, detail: 'AA' });
   assert.deepEqual([node.status, node.node.kind, node.node.detail.length, node.solve.revision], [200, 'decision', 6, done.revision]);
   const refused = async (route, body) => { const { status, text } = await ask('POST', route, body); return [status, JSON.parse(text)]; };
-  assert.deepEqual(await refused('node', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'] }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' }]);
+  // A hand of the ranges is answered (#445 PR-D design 8.4); one outside them is refused, as every hand was before.
+  const own = await json('POST', 'node', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'] });
+  assert.deepEqual([own.status, [...own.node.hand.cards].sort()], [200, ['Ad', 'Ah']]);
+  assert.deepEqual(await refused('node', { solveId, path: [], side: 0, hand: ['Kh', 'Kd'] }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' }]);
   // A flop question is asked for at the revision seen (#445 PR-D); a grade always was.
   assert.deepEqual(await refused('deal', { solveId }), [400, { ok: false, code: 'USAGE' }]);
   const graded = await json('POST', 'grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision });

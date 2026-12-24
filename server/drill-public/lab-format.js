@@ -324,6 +324,8 @@ export const LAB_ICM_SPOT_KO = '토너먼트($EV) 스팟입니다. 행동 값·E
 export const LAB_RANGE_CAVEAT_KO = '레인지는 100BB 현금 기준표에서 추정한 것입니다. 앤티나 다른 스택 깊이, 토너먼트 상황에 맞춘 레인지가 아닙니다.';
 export const LAB_EXPLOIT_SHARES_KO = '토너먼트 스팟의 균형까지의 거리는 두 사람 몫의 평균입니다.';
 export const LAB_MINE_CHIP_ONLY_KO = '칩 EV로 풀었습니다(ICM 아님). 토너먼트 핸드지만 상금 가치는 반영하지 않았습니다.';
+/** Said in its place while whether the played hand is a tournament's is not known (its flop list was refused). */
+export const LAB_MINE_CHIP_UNKNOWN_KO = '칩 EV로 풀었습니다(ICM 아님). 이 핸드가 토너먼트 핸드인지 아직 확인하지 못했습니다. 토너먼트 핸드라면 상금 가치는 반영하지 않은 값입니다.';
 export const LAB_FLOP_ROW_WAIT_KO = '플랍 결정은 연구실 내용을 보여도 되는지 확인한 뒤에 읽습니다.';
 export const LAB_FLOP_ELSEWHERE_VIEWS_KO = '플랍 풀이의 상태는 그 스팟을 보이는 탭에서 봅니다.';
 const signedValue = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${value.toFixed(2)}` : '값 없음');
@@ -334,7 +336,8 @@ const signedValue = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : '
  * value is (an equity itself, an EV between the lowest and highest shown), null for a class without a value.
  */
 export function valueMatrixModel(node, values, kind, { unit = 'BB' } = {}) {
-  const base = matrixModel(node, 'strategy');
+  // (A line too rare for the strategy display has no class rows: its cells are the classes the values name, at one weight.)
+  const base = node.reached === false ? rareMatrix(values) : matrixModel(node, 'strategy');
   const known = [...values.values()].filter((value) => Number.isFinite(value));
   const low = known.length ? Math.min(...known) : 0;
   const high = known.length ? Math.max(...known) : 0;
@@ -347,6 +350,18 @@ export function valueMatrixModel(node, values, kind, { unit = 'BB' } = {}) {
   });
   return { cells };
 }
+function rareMatrix(values) {
+  const cells = [];
+  for (let row = 0; row < 13; row += 1) {
+    for (let col = 0; col < 13; col += 1) {
+      const cls = chartClassAt(row, col);
+      cells.push(values.has(cls) ? { cls, row, col, present: true, weight: 1, segments: [], label: cls } : { cls, row, col, present: false, label: `${cls}: 이 자리에 없음` });
+    }
+  }
+  return { cells };
+}
+/** What a line too rare for the strategy display shows of the lab's views, said where a view has nothing of it. */
+export const LAB_RARE_VIEWS_KO = '이 라인은 드물어 전략·EV·상대 레인지를 보이지 않습니다. 패 분류와 에퀴티는 이 라인에 오는 레인지로 봅니다.';
 /** Whether a hand of the listed detail is of the category picked (`filter` { group, id }), by what the views said of it. */
 export function inCategory(filter, kinds) {
   if (!filter || !kinds) return true;

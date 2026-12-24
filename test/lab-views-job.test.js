@@ -12,7 +12,7 @@ import { createSolution } from '../training/solver/solution.js';
 import { normalizeSpec } from '../training/solver/spot.js';
 import { equitySteps, equityView, madeCategory } from '../training/solver/views.js';
 import { TREE_PRESETS } from '../training/solver/presets.js';
-import { cardStr, toCardInts, xorshift32 } from '../shared/poker-eval.js';
+import { cardStr, scoreCards, toCardInts, xorshift32 } from '../shared/poker-eval.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { referenceFor, spec as spotOf } from './helpers/solver-kernel-fixtures.mjs';
 
@@ -73,7 +73,7 @@ function reference(spec, iterations) {
     let worth = null;
     if (equity && made.equity !== null) {
       const { listed, own, ...input } = made.equity;
-      const steps = equitySteps({ hands, ...input });
+      const steps = equitySteps({ hands, ...input, asked: [...listed, ...(own >= 0 ? [own] : [])] });
       let step = steps.next();
       while (!step.done) step = steps.next();
       const shown = equityView(step.value, { indexes: new Set([...listed, ...(own >= 0 ? [own] : [])]) });
@@ -200,6 +200,58 @@ test('a line too rare for the strategy display still has its reaches: its hands\
     // What a class's mix is worth needs values, which a line this rare does not have.
     assert.deepEqual([result.extra.classes, result.extra.hand.value], [[], null]);
   }
+});
+
+test('a hand asked about that its own strategy never brings to the node still has its equity and its category; its class counts only the hands that come (r3 of #445 PR-D)', async () => {
+  // AA against KK on a four-heart river, 2 iterations: at [check, bet] the AA hands with the ace of hearts (the nut flush) have
+  // no reach of their own (their strategy bet), and the others do. A hand's equity is the opponent reach it meets.
+  const board = ['Kh', '9h', '4h', '7h', '2s'];
+  const spec = normalizeSpec(spotOf({ street: 'river', board, pot: 5.5, stack: 2.5, ranges: [{ AA: 1 }, { KK: 1 }], tree: TREE_PRESETS.light }));
+  const at = reference(spec, 2);
+  const lab = await solvedTo(spec, 2);
+  const path = [0, 1];
+  const { reach } = at.solution.locate(path);
+  const hands = spec.hands ?? prepareKernelSpot(spec).hands;
+  const index = (cards) => { const [a, b] = toCardInts(cards); for (let i = 0; i < hands[0].c1.length; i += 1) if ((hands[0].c1[i] === a && hands[0].c2[i] === b) || (hands[0].c1[i] === b && hands[0].c2[i] === a)) return i; return -1; };
+  const own = index(['Ah', 'As']);
+  assert.ok(own >= 0 && reach[0][own] === 0 && reach[0].some((x) => x > 0), 'the hand asked about has no reach of its own here; others do');
+  // The oracle: the showdown against every opponent hand with reach that the hand does not block.
+  const ints = toCardInts(board);
+  const oracle = (i) => {
+    const mine = [hands[0].c1[i], hands[0].c2[i]];
+    let won = 0;
+    let met = 0;
+    for (let j = 0; j < hands[1].c1.length; j += 1) {
+      const theirs = [hands[1].c1[j], hands[1].c2[j]];
+      if (!(reach[1][j] > 0) || theirs.some((card) => mine.includes(card))) continue;
+      const s = scoreCards([...mine, ...ints]);
+      const t = scoreCards([...theirs, ...ints]);
+      met += reach[1][j];
+      won += reach[1][j] * (s > t ? 1 : s === t ? 0.5 : 0);
+    }
+    return met > 0 ? won / met : null;
+  };
+  assert.equal(oracle(own), 1);
+  const plain = await lab.ask('node', { path, revision: 2, side: 0, hand: ['Ah', 'As'], detail: 'AA' });
+  const answer = await lab.ask('node', { path, revision: 2, extra: true, equity: true, side: 0, hand: ['Ah', 'As'], detail: 'AA' });
+  assert.equal(answer.ok, true, answer.code);
+  const { result } = answer;
+  // The node itself is what it is without the views, byte for byte.
+  assert.equal(JSON.stringify(result.node), JSON.stringify(plain.result.node));
+  assert.equal(JSON.stringify(plain.result.node), JSON.stringify(at.solution.node(path, { side: 0, hand: ['Ah', 'As'], detail: 'AA' })));
+  assert.equal(result.node.hand.reach, 0);
+  assert.equal(result.equity.hand, 1);
+  assert.equal(result.extra.hand.made, 'flush');
+  assert.equal(typeof result.extra.hand.value, 'number', 'its strategy is worth what it is');
+  // The class's combos one by one: each against the oracle, with or without reach of its own.
+  const listed = result.node.detail.map((combo) => index(combo.cards));
+  assert.deepEqual(result.equity.detail, listed.map((i) => (oracle(i) === null ? null : Math.round(oracle(i) * 1e6) / 1e6)));
+  assert.ok(listed.some((i) => reach[0][i] === 0) && listed.some((i) => reach[0][i] > 0));
+  // The class is the hands that come here: those without the ace of hearts, which lose to every set of kings.
+  assert.deepEqual(result.equity.classes, [{ cls: 'AA', value: 0 }]);
+  // What is counted of the range is the same whether a hand is asked about or not.
+  const bare = (await lab.ask('node', { path, revision: 2, extra: true, equity: true })).result;
+  assert.deepEqual([bare.equity.classes, bare.extra.categories, bare.extra.classes], [result.equity.classes, result.extra.categories, result.extra.classes]);
 });
 
 test('the views neither read nor fill the nodes kept: a node kept is computed again with them, and one computed with them is not kept', async () => {

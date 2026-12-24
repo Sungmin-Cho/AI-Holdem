@@ -140,6 +140,18 @@ for (const record of KINDS) {
     assert.equal(fs.statSync(fileOf(good)).nlink, 1);
   });
 
+  test(`${record.name}: a record with a second name is neither read nor written; nothing is removed (r3)`, () => {
+    const dir = root();
+    write(dir, record.row(), '2026-12-01T10:00:00.000Z');
+    const before = fs.readFileSync(fileOf(dir));
+    const other = path.join(dir, 'backup.json');
+    fs.linkSync(fileOf(dir), other);
+    assert.equal(read(dir).status, 'unavailable');
+    assert.throws(() => write(dir, record.row(), '2026-12-01T10:01:00.000Z'), (error) => error.code === 'TRAINER_UNAVAILABLE');
+    assert.deepEqual([fs.existsSync(other), fs.statSync(fileOf(dir)).nlink], [true, 2]);
+    assert.ok(fs.readFileSync(fileOf(dir)).equals(before));
+  });
+
   test(`${record.name}: a directory or a link in its place is not read and not written over`, (t) => {
     const dir = root();
     fs.mkdirSync(fileOf(dir));

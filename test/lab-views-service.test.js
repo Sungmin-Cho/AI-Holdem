@@ -104,6 +104,8 @@ test('what the views read and a flop solve\'s question are of the revision the c
   const flopBefore = made[1].posted.length;
   assert.deepEqual(await json('POST', 'deal', { solveId: flop.solveId }), { status: 400, ok: false, code: 'USAGE' });
   assert.deepEqual(await json('POST', 'node', { solveId: flop.solveId, path: [], equity: true }), { status: 400, ok: false, code: 'USAGE' });
+  // A grade missing only its revision, as before (r3): refused, and not sent.
+  assert.deepEqual(await json('POST', 'grade', { solveId: flop.solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0 }), { status: 400, ok: false, code: 'USAGE' });
   assert.equal(made[1].posted.length, flopBefore);
   // With it, both are answered.
   const read = await json('POST', 'node', { solveId: flop.solveId, path: [], revision: flop.revision, extra: true, equity: true });
@@ -340,6 +342,30 @@ test('an equity that takes longer than its limit is refused with how long and th
   const plain = await json('POST', 'node', { solveId, path: [], revision, extra: true });
   assert.equal(plain.status, 200);
   assert.ok(plain.extra.classes.length > 0);
+});
+
+test('a turn or river views read refused while a measurement run is open says GRID_LOCKED: its numbers, and any other refusal of it, go through the gate', async (t) => {
+  let clock = 0;
+  let racing = false;
+  const { store, json, spot, solved, made } = await served(t, { workers: { now: () => (racing ? (clock += 3000) : clock) } });
+  const { solveId, revision } = await solved(await spot(RIVER), { iterations: 4 });
+  session(store, openRun());
+  racing = true;
+  const refused = await json('POST', 'node', { solveId, path: [], revision, equity: true });
+  racing = false;
+  assert.deepEqual(refused, { status: 409, ok: false, code: 'GRID_LOCKED' }, 'how long it would take is not said');
+  // A refusal found before the solver is asked, of a read with the views, is said inside the gate as well.
+  assert.deepEqual(await json('POST', 'node', { solveId, path: [], revision: revision + 1, extra: true }), { status: 409, ok: false, code: 'GRID_LOCKED' });
+  // As before (main's bytes): a node read without the views refused while a run is open is said as it always was.
+  assert.deepEqual(await json('POST', 'node', { solveId, path: [9] }), { status: 400, ok: false, code: 'LAB_SPEC_INVALID' });
+  // Once the run is over, the same reads are refused with what refused them.
+  session(store, null);
+  racing = true;
+  const open = await json('POST', 'node', { solveId, path: [], revision, equity: true });
+  racing = false;
+  assert.deepEqual([open.status, open.code, open.reason, open.needed], [400, 'LAB_SPEC_INVALID', 'equity-cost', 3000]);
+  assert.equal((await json('POST', 'node', { solveId, path: [], revision: revision + 1, extra: true })).code, 'LAB_STALE');
+  assert.ok(made.length > 0);
 });
 
 // ---------------------------------------------------------------- the flop's trainer (design 7)
@@ -583,8 +609,13 @@ test('a played flop decision\'s spot is made of the public actions up to it and 
   for (const game of [one, two]) made.push((await playedSpot(t, game, 'minimal')).made);
   for (const it of made) assert.equal(it.eligible, true);
   assert.deepEqual([made[1].spec, made[1].hero], [made[0].spec, made[0].hero]);
-  const said = JSON.stringify([made[0].spec, made[0].hero, made[0].context]);
-  for (const card of ['Qh', 'Qc', 'Jh', 'Jc', 'Th', 'Tc', '7h', '2s', 'Ah', '3d']) assert.equal(said.includes(`"${card}"`), false, `${card} is not in the spot`);
+  // Both contexts the same but for which game it is (r3): nothing of the other seats' cards or of what came after in either.
+  const ofHand = ({ gameId, ...rest }) => rest;
+  assert.deepEqual(ofHand(made[1].context), ofHand(made[0].context));
+  for (const it of made) {
+    const said = JSON.stringify([it.spec, it.hero, it.context]);
+    for (const card of ['Qh', 'Qc', 'Jh', 'Jc', 'Th', 'Tc', '7h', '2s', 'Ah', '3d']) assert.equal(said.includes(`"${card}"`), false, `${card} is not in the spot`);
+  }
 });
 
 test('a tournament hand\'s flop decisions are listed as one, and its spot is solved in chips', async (t) => {
@@ -663,8 +694,9 @@ test('the lab stopped with an equity read out at its solver and another waiting 
   assert.equal(made[0].terminated, true, 'its solver ended');
   const said = await Promise.race([Promise.all([first, second]), sleep(5000).then(() => 'still waiting')]);
   assert.notEqual(said, 'still waiting');
-  // (The one at its solver fails with it; the one waiting finds no solve.)
-  assert.deepEqual(said, ['LAB_FAILED', 'LAB_NOT_FOUND']);
+  // (Refused, as a flop's read would be: a read with the views says its refusal inside the gate, and a closed lab has no gate
+  // to pass, so whether a run is open cannot be said — STUDY_BUSY.)
+  assert.deepEqual(said, ['STUDY_BUSY', 'STUDY_BUSY']);
   assert.equal(equityReads(), 1, 'the one waiting was not sent to a solver');
 });
 
@@ -675,6 +707,8 @@ test('a flop question drawn at a revision is answered at it after the solve was 
   const spotId = await spot();
   const { solveId, revision } = await solved(spotId, { iterations: 4 });
   const { question } = await service.deal({ solveId, revision }, () => {});
+  const nodeAt = async () => { let said = null; await service.node({ solveId, path: [], revision, extra: true }, (payload) => { said = payload; }); return JSON.stringify(said.node) + JSON.stringify(said.extra); };
+  const before = await nodeAt();
   let open;
   gate = new Promise((resolve) => { open = resolve; });
   await service.solve({ spotId, solveId, iterations: 50 });
@@ -686,6 +720,8 @@ test('a flop question drawn at a revision is answered at it after the solve was 
   await stopping;
   const status = await until(async () => { const now = await service.status(solveId); return now.state === 'running' || now.state === 'starting' ? null : now; }, 'the solve stands');
   assert.equal(status.revision, revision, 'no iteration since the question was drawn');
+  // The strategy and the values are those the question was drawn from, byte for byte (r3).
+  assert.equal(await nodeAt(), before);
   const reply = await service.answer({ questionId: question.questionId, action: 0 }, () => {});
   assert.ok(reply.grade, JSON.stringify(reply));
   assert.equal(rowsOf(store, 'lab-trainer-flop-icm.json').length, 1);

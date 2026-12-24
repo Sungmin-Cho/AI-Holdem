@@ -44,16 +44,20 @@ export function classMixValues(numbers, hands, { indexes = null } = {}) {
   const rows = new Map();
   const combos = [];
   for (let i = 0; i < n; i += 1) {
-    if (!(weight[i] > 0)) continue;
+    // A hand asked about one by one is valued whatever its own reach (its strategy and values are there); only the hands the
+    // node's weight holds make their class's value.
+    const live = weight[i] > 0;
+    const asked = indexes?.has(i) ?? false;
+    if (!live && !asked) continue;
     const k = hands[p].cls[i];
-    let row = rows.get(k);
-    if (!row) rows.set(k, row = { hands: [], top: 0, missing: false });
+    let row = null;
+    if (live) { row = rows.get(k); if (!row) rows.set(k, row = { hands: [], top: 0, missing: false }); }
     // (Before the hand's own conditioning: a sliver of the opponent's reach does not make an untrained action valued.)
     let untrained = false;
     if (supported) for (let a = 0; a < actions && !untrained; a += 1) untrained = average[a * n + i] > 0 && !supported[a];
     if (untrained) {
-      row.missing = true;
-      if (indexes?.has(i)) combos.push([i, null]);
+      if (row) row.missing = true;
+      if (asked) combos.push([i, null]);
       continue;
     }
     if (!possible(i)) continue;
@@ -66,17 +70,23 @@ export function classMixValues(numbers, hands, { indexes = null } = {}) {
       if (v === null) { missing = true; break; }
       value += freq * v;
     }
-    if (indexes?.has(i)) combos.push([i, missing ? null : value]);
+    if (asked) combos.push([i, missing ? null : value]);
+    if (!row) continue;
     if (missing) { row.missing = true; continue; }
     row.hands.push(i, value);
     if (weight[i] > row.top) row.top = weight[i];
   }
-  // The mean is taken on the weights over the class's largest: a product of tiny weights and values would round in the
-  // subnormal range before it is divided (a weight is a product of reaches, which can be as small as a double goes).
+  // The mean is taken on the weights scaled by the power of two of the class's largest: a product of tiny weights and values
+  // would round in the subnormal range before it is divided (a weight is a product of reaches, which can be as small as a
+  // double goes), and a power of two scales every weight exactly (ordinary weights give what they gave unscaled).
   const mean = (row) => {
+    // (In two factors: 2^1074 is past the largest double, and each factor is a power of two the doubles hold.)
+    const shift = -split(row.top)[1];
+    const first = 2 ** Math.trunc(shift / 2);
+    const second = 2 ** (shift - Math.trunc(shift / 2));
     let sum = 0;
     let total = 0;
-    for (let j = 0; j < row.hands.length; j += 2) { const w = weight[row.hands[j]] / row.top; sum += w * row.hands[j + 1]; total += w; }
+    for (let j = 0; j < row.hands.length; j += 2) { const w = (weight[row.hands[j]] * first) * second; sum += w * row.hands[j + 1]; total += w; }
     return sum / total;
   };
   const classes = [...rows.entries()].sort((x, y) => x[0] - y[0]).map(([k, row]) => ({ cls: HAND_CLASSES[k],
@@ -125,18 +135,24 @@ export function rangeCategories(numbers, hands, board, { indexes = null } = {}) 
   const draws = of(DRAW_CATEGORIES);
   const combos = new Map();
   for (let i = 0; i < n; i += 1) {
-    if (!(weight[i] > 0)) continue;
+    // A hand asked about one by one has its categories whatever its own reach, if the board leaves it its cards; only the
+    // hands the node's weight holds are counted.
+    const live = weight[i] > 0;
+    const asked = indexes?.has(i) ?? false;
     const hole = [hands[p].c1[i], hands[p].c2[i]];
+    if (!live && !(asked && !board.includes(hole[0]) && !board.includes(hole[1]))) continue;
     const k = hands[p].cls[i];
     const id = madeCategory(hole, board);
     const drawing = drawCategories(hole, board);
-    for (const [table, key] of [[made, id], ...drawing.map((draw) => [draws, draw])]) {
-      const row = table.get(key);
-      row.combos += 1;
-      row.weight += weight[i];
-      row.classes.add(k);
+    if (live) {
+      for (const [table, key] of [[made, id], ...drawing.map((draw) => [draws, draw])]) {
+        const row = table.get(key);
+        row.combos += 1;
+        row.weight += weight[i];
+        row.classes.add(k);
+      }
     }
-    if (indexes?.has(i)) combos.set(i, { made: id, draws: drawing });
+    if (asked) combos.set(i, { made: id, draws: drawing });
   }
   const list = (table) => [...table.entries()].filter(([, row]) => row.combos > 0).map(([id, row]) => ({ id, combos: row.combos,
     share: total > 0 ? round(row.weight / total, 6) : 0, classes: [...row.classes].sort((x, y) => x - y).map((k) => HAND_CLASSES[k]) }));
@@ -166,11 +182,22 @@ function runoutsOf(board) {
   return out;
 }
 
+// The hands asked about one by one that have no reach of their own and that the board leaves their cards: valued besides.
+function valuedBesides(mine, rMine, board, asked) {
+  const out = new Set();
+  for (const i of asked) {
+    if (!Number.isInteger(i) || i < 0 || i >= mine.c1.length || rMine[i] > 0) continue;
+    if (board.includes(mine.c1[i]) || board.includes(mine.c2[i])) continue;
+    out.add(i);
+  }
+  return [...out];
+}
+
 /** How much work the equity of a node is (hand evaluations) and about how long it takes, in ms, before any is done. */
-export function equityWork({ hands, p, reach, board }) {
+export function equityWork({ hands, p, reach, board, asked = [] }) {
   const live = (q) => { let count = 0; for (let i = 0; i < reach[q].length; i += 1) if (reach[q][i] > 0) count += 1; return count; };
   const runouts = runoutsOf(board).length;
-  const evaluations = runouts * (live(p) + live(1 - p));
+  const evaluations = runouts * (live(p) + live(1 - p) + valuedBesides(hands[p], reach[p], board, asked).length);
   return { evaluations, ms: Math.ceil(evaluations / EQUITY_LIMITS.evaluationsPerMs), runouts, hands: hands[p].c1.length };
 }
 
@@ -194,7 +221,7 @@ export function equityWork({ hands, p, reach, board }) {
  * `tune` is a test seam (`direct: false` sums nothing again, `scale: false` weighs the class unscaled, `slack` another
  * slack, `threshold` another threshold, `report({ estimates, again })` hears each hand's estimate and those summed again).
  */
-export function* equitySteps({ hands, p, reach, board }, tune = {}) {
+export function* equitySteps({ hands, p, reach, board, asked = [] }, tune = {}) {
   const { direct = true, scale = true, slack = EQUITY_LIMITS.slack, threshold = EQUITY_LIMITS.threshold, report = null } = tune;
   const mine = hands[p];
   const them = hands[1 - p];
@@ -204,6 +231,9 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
   const m = them.c1.length;
   const liveMine = [];
   for (let i = 0; i < n; i += 1) if (rMine[i] > 0) liveMine.push(i);
+  // The hands valued: those with reach, and those asked about one by one whatever their own reach (a hand's equity is the
+  // opponent reach it meets; its own reach only weighs it in its class, where the hands without any are not).
+  const valued = [...liveMine, ...valuedBesides(mine, rMine, board, asked)];
   const liveThem = [];
   for (let j = 0; j < m; j += 1) if (rThem[j] > 0) liveThem.push(j);
   // The opponent hand of the same two cards as a hand of mine, if there is one.
@@ -211,7 +241,7 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
   {
     const byCards = new Map();
     for (const j of liveThem) byCards.set(Math.min(them.c1[j], them.c2[j]) * 52 + Math.max(them.c1[j], them.c2[j]), j);
-    for (const i of liveMine) sameOf[i] = byCards.get(Math.min(mine.c1[i], mine.c2[i]) * 52 + Math.max(mine.c1[i], mine.c2[i])) ?? -1;
+    for (const i of valued) sameOf[i] = byCards.get(Math.min(mine.c1[i], mine.c2[i]) * 52 + Math.max(mine.c1[i], mine.c2[i])) ?? -1;
   }
   const runouts = runoutsOf(board);
   const N = new Float64Array(n);
@@ -225,7 +255,7 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
   board.forEach((card, k) => { full[k] = card; });
   const strengthMine = new Int32Array(n);
   const strengthThem = new Int32Array(m);
-  const keysMine = new Float64Array(liveMine.length);
+  const keysMine = new Float64Array(valued.length);
   const keysThem = new Float64Array(liveThem.length);
   // Per card: the reach and the count of the opponent hands below the strength in hand (strict) and up to it (inclusive),
   // and in all.
@@ -239,7 +269,7 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
     let a = 0;
     for (const j of liveThem) { if (blocked(them.c1[j], them.c2[j])) continue; strengthThem[j] = score(them.c1[j], them.c2[j]); keysThem[a++] = strengthThem[j] * 4096 + j; }
     let b = 0;
-    for (const i of liveMine) { if (blocked(mine.c1[i], mine.c2[i])) continue; strengthMine[i] = score(mine.c1[i], mine.c2[i]); keysMine[b++] = strengthMine[i] * 4096 + i; }
+    for (const i of valued) { if (blocked(mine.c1[i], mine.c2[i])) continue; strengthMine[i] = score(mine.c1[i], mine.c2[i]); keysMine[b++] = strengthMine[i] * 4096 + i; }
     const them_ = keysThem.subarray(0, a).sort();
     const mine_ = keysMine.subarray(0, b).sort();
     return { them: them_, mine: mine_ };
@@ -300,7 +330,7 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
   // like any other hand's when the estimate says the sweep's may be off.
   const exact = new Map();
   const estimates = report ? new Map() : null;
-  for (const i of liveMine) {
+  for (const i of valued) {
     if (meets[i] === 0) continue;
     if (wins[i] === 0 && ties[i] === 0) exact.set(i, 0);
     else if (wins[i] === meets[i]) exact.set(i, 1);

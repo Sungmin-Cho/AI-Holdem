@@ -102,8 +102,12 @@ function faults(input, tune) {
     // A class all of whose hands win (or lose) against all they meet is 1 (or 0) exactly.
     if ((sum[0] === 0n || sum[0] === sum[1]) && value !== e) bad.push(['class exact', HAND_CLASSES[k], value, e]);
   }
-  // A class of the range none of whose hands meets an opponent hand has no value.
+  // A class of the range none of whose hands meets an opponent hand has no value — and is there with none.
   for (const [k, value] of out.classes) if (!classes.has(k) && value !== null) bad.push(['class none', HAND_CLASSES[k], value]);
+  const present = new Set();
+  for (let i = 0; i < hands[0].c1.length; i += 1) if (reach[0][i] > 0) present.add(hands[0].cls[i]);
+  for (const k of present) if (!out.classes.has(k)) bad.push(['class missing', HAND_CLASSES[k]]);
+  for (const k of out.classes.keys()) if (!present.has(k)) bad.push(['class not of the range', HAND_CLASSES[k]]);
   return { bad, worst };
 }
 
@@ -263,6 +267,16 @@ test('computeEquity: refused for what it would take before any is done, refused 
     const value = done.classes.get(HAND_CLASSES.indexOf(row.cls));
     assert.equal(row.value, value === null ? null : Math.round(value * 1e6) / 1e6);
   }
+  // So are the hands asked about one by one (r3): every one of the range's, to the same 6 places.
+  const all = new Set(Array.from({ length: done.combos.length }, (_, i) => i));
+  const each = equityView(done, { indexes: all });
+  assert.equal(each.combos.size, done.combos.length);
+  let fractional = 0;
+  for (const [i, value] of each.combos) {
+    assert.equal(value, Number.isNaN(done.combos[i]) ? null : Math.round(done.combos[i] * 1e6) / 1e6, String(i));
+    if (value !== null && Math.round(value * 1e5) !== value * 1e5) fractional += 1;
+  }
+  assert.ok(fractional > 0, 'some value has a sixth decimal to keep');
 });
 
 test('classMixValues: a class is its hands\' Σ freq × value weighted by reach; one using an action without a value has none', () => {
@@ -434,4 +448,38 @@ test('each hand of a board is in the made-hand category, and has the draws, a ru
   // The design's example: a high card with a flush draw and a double gutshot.
   assert.deepEqual([madeCategory(toCardInts(['6h', '8d']), toCardInts(['4h', '7h', 'Th'])), drawCategories(toCardInts(['6h', '8d']), toCardInts(['4h', '7h', 'Th']))],
     ['high-card', ['flush-draw', 'double-gutshot']]);
+});
+
+test('equity of hands asked about one by one: valued whatever their own reach, counted in the cost, never in their class (r3 of #445 PR-D)', () => {
+  // AA against KK on a four-heart river; the AA hands with the ace of hearts have no reach of their own.
+  const input = spot('Kh 9h 4h 7h 2s', { AA: 1 }, { KK: 1 }, (hands, reach) => {
+    for (let i = 0; i < hands[0].c1.length; i += 1) if (hands[0].c1[i] === cardInt('Ah') || hands[0].c2[i] === cardInt('Ah')) reach[0][i] = 0;
+  });
+  const hearts = [];
+  for (let i = 0; i < input.hands[0].c1.length; i += 1) if (input.reach[0][i] === 0) hearts.push(i);
+  assert.equal(hearts.length, 3);
+  const bare = run(equitySteps(input));
+  assert.ok(hearts.every((i) => Number.isNaN(bare.combos[i])), 'not asked: not valued');
+  const asked = run(equitySteps({ ...input, asked: hearts }));
+  assert.deepEqual(hearts.map((i) => asked.combos[i]), [1, 1, 1], 'the nut flush beats every set');
+  assert.deepEqual([...asked.classes], [...bare.classes], 'the class is the hands that come');
+  assert.deepEqual([...asked.classes.values()], [0]);
+  // Their work is counted before any is done; a hand asked about that has reach, or that the board blocks, adds none.
+  const plain = equityWork(input);
+  assert.equal(equityWork({ ...input, asked: hearts }).evaluations, plain.evaluations + plain.runouts * 3);
+  const live = input.reach[0].findIndex((x) => x > 0);
+  assert.equal(equityWork({ ...input, asked: [live, live, -1, 9999] }).evaluations, plain.evaluations);
+});
+
+test('classMixValues: weights are scaled by a power of two, so ordinary ones round as they did and unequal subnormal ones keep their proportions (r3 of #445 PR-D)', () => {
+  const hands = [{ cls: [0, 0, 0] }, { cls: [] }];
+  // 15/16 exactly: the module rounds it up, as it did before the weights were scaled.
+  const tie = classMixValues({ p: 0, n: 3, actions: 1, average: [1, 1, 1], weight: [5, 5, 6], possible: () => true, ev: (a, i) => [0.75, 0.75, 1.25][i] }, hands);
+  assert.deepEqual(tie.classes, [{ cls: HAND_CLASSES[0], value: 0.938 }]);
+  // Weights of MIN_VALUE × 1, 3, 7 worth 1, 2, 4: (1 + 6 + 28) / 11.
+  const tiny = classMixValues({ p: 0, n: 3, actions: 1, average: [1, 1, 1], weight: [1, 3, 7].map((k) => k * Number.MIN_VALUE), possible: () => true, ev: (a, i) => [1, 2, 4][i] }, hands);
+  assert.deepEqual(tiny.classes, [{ cls: HAND_CLASSES[0], value: 3.182 }]);
+  // A hand asked about without weight has its own value, and none in its class.
+  const asked = classMixValues({ p: 0, n: 3, actions: 1, average: [1, 1, 1], weight: [2, 2, 0], possible: () => true, ev: (a, i) => [1, 1, 9][i] }, hands, { indexes: new Set([2]) });
+  assert.deepEqual([asked.classes, asked.combos.get(2)], [[{ cls: HAND_CLASSES[0], value: 1 }], 9]);
 });

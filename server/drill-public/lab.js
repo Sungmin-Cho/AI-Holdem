@@ -12,8 +12,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
   ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
   FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
-  ICM_UNIT_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
-  LAB_MINE_CHIP_ONLY_KO, LAB_RANGE_CAVEAT_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel } from './lab-format.js';
+  ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
+  LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -852,13 +852,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const latest = () => mine === turn;
     // (A flop decision whose hand is outside its range has no comparison: the range's node is read instead.)
     if (state.spot.hero) {
-      if (state.mineRefused) { if (!state.node) await goNow(state.spot.hero.path, state.spot.hero.line.map((step) => stepLabel(step)), null, latest); return; }
+      // A flop's comparison made again (its view or filter changed), or refused for a hand outside the range, goes back to where
+      // the user was on its tree afterwards.
+      const place = isFlop() && flopWanted?.solveId === state.solve.solveId ? flopWanted : null;
+      const away = place && (JSON.stringify(place.path) !== JSON.stringify(state.spot.hero.path) || place.detail !== null);
+      const back = () => goNow(place.path, place.steps, state.view !== 'opponent' ? place.detail : null, latest);
+      if (state.mineRefused) {
+        if (!state.node) await (away ? back() : goNow(state.spot.hero.path, state.spot.hero.line.map((step) => stepLabel(step)), null, latest));
+        return;
+      }
       if (!state.mine) {
-        // A flop's comparison made again (its view or filter changed) goes back to where the user was on its tree afterwards.
-        const place = isFlop() && flopWanted?.solveId === state.solve.solveId ? flopWanted : null;
-        const away = place && (JSON.stringify(place.path) !== JSON.stringify(state.spot.hero.path) || place.detail !== null);
         await compareNow(latest, { views: !away });
-        if (away && state.mine && latest()) await goNow(place.path, place.steps, state.view !== 'opponent' ? place.detail : null, latest);
+        if (away && (state.mine || state.mineRefused) && latest()) await back();
         return;
       }
       // A comparison kept on screen whose views are not (they went with a failure, or their read was refused or left): read now.
@@ -1241,7 +1246,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (outside.reason !== 'flop-hand') { state.readError = outside.code; return; }
     Object.assign(state, { mine: null, mineRefused: outside, node: null, more: null });
     emit();
-    await goNow(hero.path, hero.line.map((step) => stepLabel(step)), null, latest);
+    // (Read where the caller goes back to, when it does: the decision's node is not read on the way.)
+    if (views) await goNow(hero.path, hero.line.map((step) => stepLabel(step)), null, latest);
   }
 
   // ---- played hands ---------------------------------------------------------------------------------------------
@@ -2293,8 +2299,10 @@ export function mountLab({ doc = document, location = window.location, history =
       input.id = `f-icm-stack-${k}`;
       input.type = 'number';
       input.inputMode = 'decimal';
-      input.min = '0.5';
-      input.step = '0.5';
+      // (Any positive number of big blinds, as the service takes them: it keeps four decimals. Off under chip EV, where the form
+      // has no stacks to check.)
+      input.step = 'any';
+      input.disabled = !isIcmForm();
       input.dataset.seat = seat;
       input.value = old.get(seat) ?? String(formDepth() || 100);
       label.htmlFor = input.id;
@@ -2306,6 +2314,8 @@ export function mountLab({ doc = document, location = window.location, history =
   function syncIcmForm() {
     const icm = isIcmForm();
     $('f-icm').hidden = !icm;
+    // (A control that is hidden is still checked on submit unless it is off: under chip EV none of them is the form's.)
+    for (const control of [...spotIcm.stacks.querySelectorAll('input'), spotIcm.payouts, spotIcm.custom]) control.disabled = !icm;
     $('f-street-depth-field').hidden = isFlopForm();
     $('f-icm-custom-field').hidden = spotIcm.payouts.value !== 'custom';
     $('f-icm-note').textContent = icm ? LAB_RANGE_CAVEAT_KO : '';
@@ -2701,8 +2711,11 @@ export function mountLab({ doc = document, location = window.location, history =
       const th = el('th');
       th.append(cards(combo.cards));
       tr.append(th);
-      if (!combo.reached) { const td = el('td', '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length + (rows ? 2 : 0) + (equities ? 1 : 0); tr.append(td); table.append(tr); return; }
-      combo.freq.forEach((share, a) => tr.append(el('td', `${pct(share)} · ${combo.ev[a] === null ? '값 없음' : combo.ev[a].toFixed(2)}`, 'ui-num')));
+      // (On a line too rare to show, no hand has a strategy; one the board leaves its cards still has its categories and equity.)
+      const rare = !combo.reached && node.reached === false && Boolean(kinds?.made);
+      if (!combo.reached && !rare) { const td = el('td', '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length + (rows ? 2 : 0) + (equities ? 1 : 0); tr.append(td); table.append(tr); return; }
+      if (rare) { const td = el('td', '드문 라인 · 전략 없음'); td.colSpan = node.actions.length; tr.append(td); }
+      else combo.freq.forEach((share, a) => tr.append(el('td', `${pct(share)} · ${combo.ev[a] === null ? '값 없음' : combo.ev[a].toFixed(2)}`, 'ui-num')));
       if (rows) {
         tr.append(el('td', Number.isFinite(kinds?.value) ? `${kinds.value >= 0 ? '+' : ''}${kinds.value.toFixed(2)}` : '값 없음', 'ui-num'),
           el('td', kinds ? [kinds.made ? categoryLabel('made', kinds.made) : '', ...(kinds.draws ?? []).map((id) => categoryLabel('draws', id))].filter(Boolean).join(' · ') : ''));
@@ -2752,7 +2765,13 @@ export function mountLab({ doc = document, location = window.location, history =
     const head = el('p', null, 'lab-node-head');
     head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}`));
     box.append(head);
-    if (!node.reached) { box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn')); return; }
+    if (!node.reached) {
+      box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn'));
+      // (A line that rare still has its reaches: the lab's views show its hands' categories and equities. Of a strategy, a
+      // value or the opponent's range it has nothing, as before.)
+      if (controller.viewsOn() && key === 'node') renderRareViews(box, node, { picked, select, key });
+      return;
+    }
     box.append(el('p', `이 보드에서 이 라인이 나오는 비율 ${pct(node.lineShare, 1)}`, 'ui-caption'));
     renderLegend(box, node, { navigate });
     // The lab's views are the browser's (the node on screen); a trainer answer's node shows its strategy as before.
@@ -2784,6 +2803,27 @@ export function mountLab({ doc = document, location = window.location, history =
       box.append(el('p', '칸을 누르면 그 패의 콤보별 전략과 값을 봅니다. 흐린 칸은 이 자리에 드물게 오는 패입니다.', 'ui-caption'));
       renderDetail(box, node, picked, { more, unit, filter: views ? state.filter : null });
     } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
+  }
+  function renderRareViews(box, node, { picked, select, key }) {
+    const more = state.more;
+    const view = state.view;
+    const toggle = el('div', null, 'ui-segmented');
+    for (const [name, text] of Object.entries(VIEW_LABELS)) {
+      const b = button(text, () => controller.setView(name), '');
+      b.setAttribute('aria-pressed', String(view === name));
+      toggle.append(b);
+    }
+    box.append(toggle);
+    if (view === 'ev' || view === 'opponent') { box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption')); return; }
+    renderFilters(box, more?.extra);
+    if (view === 'equity') {
+      const refused = state.equityRefused?.at === nodeKeyOf(state.path) ? state.equityRefused.answer : null;
+      if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
+      const source = more?.equity?.classes;
+      if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
+      box.append(el('p', LAB_EQUITY_NOTE_KO, 'ui-caption'));
+    } else box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
+    renderDetail(box, node, picked, { more, unit: tournament() ? ICM_UNIT_KO : 'BB', filter: state.filter });
   }
   const tournament = () => state.spot?.spec?.utility !== undefined && state.spot?.spec?.utility !== null;
   const nodeKeyOf = (path) => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(path)}`;
@@ -3437,9 +3477,10 @@ export function mountLab({ doc = document, location = window.location, history =
       return;
     }
     // A played hand of a tournament was solved in chips (design 8.4): said at the head of the comparison, above its values.
-    if (state.spot.hero && state.flopHand?.tournament === true && state.flopHand.gameId === state.spot.origin?.gameId && state.flopHand.handNo === state.spot.origin?.handNo) {
-      lab.append(el('p', LAB_MINE_CHIP_ONLY_KO, 'ui-banner lab-chip-only'));
-    }
+    // While that is not known (the hand's flop list was refused), it is said that it may be.
+    const ofHand = Boolean(state.spot.hero) && state.flopHand?.gameId === state.spot.origin?.gameId && state.flopHand?.handNo === state.spot.origin?.handNo;
+    if (ofHand && state.flopHand.tournament === true) lab.append(el('p', LAB_MINE_CHIP_ONLY_KO, 'ui-banner lab-chip-only'));
+    else if (ofHand && state.flopHand.tournament === null) lab.append(el('p', LAB_MINE_CHIP_UNKNOWN_KO, 'ui-banner lab-chip-only'));
     if (state.spot.hero && state.mineRefused) {
       const held = el('p', null, 'lab-node-head');
       held.append(el('span', '내 패 '), cards(state.spot.hero.hand));

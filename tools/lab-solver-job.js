@@ -500,7 +500,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     let worth = null;
     if (equity && made.equity !== null) {
       const { listed, own, ...input } = made.equity;
-      const computed = await computeEquity({ hands: job.hands, ...input }, { now, pause: yieldTurn, check: standing });
+      // (The hands asked about one by one are valued whatever their own reach: views.js equitySteps `asked`.)
+      const asked = [...listed, ...(own >= 0 ? [own] : [])];
+      const computed = await computeEquity({ hands: job.hands, ...input, asked }, { now, pause: yieldTurn, check: standing });
       const shown = equityView(computed, { indexes: new Set([...listed, ...(own >= 0 ? [own] : [])]) });
       worth = { classes: shown.classes, ...(detail === null ? {} : { detail: listed.map((i) => shown.combos.get(i)) }),
         ...(hand === null ? {} : { hand: own >= 0 ? shown.combos.get(own) : null }) };
