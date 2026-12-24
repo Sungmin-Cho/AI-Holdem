@@ -60,10 +60,11 @@ const TURN_REACH = preset({ street: 'turn', ranges: [{ KTs: 1 }, { AA: 1, JJ: 1 
 
 /**
  * Walks a spot with the engine beside it, independently of the module's walk: calls visit(node, state, legal, pid) at
- * every decision; at a chance node the engine's last card becomes the tree's card.
+ * every decision; at a chance node the engine's last card becomes the tree's card. The tree is the spot's normal form's,
+ * the one the solver and the conversion build.
  */
 function walkEngine({ spec, replay }, visit, { prune = () => false } = {}) {
-  const { tree } = prepareSpot(spec);
+  const { tree } = prepareSpot(normalizeSpec(spec));
   const { state, pids } = replaySpot(spec, replay);
   const walk = (node, st, data) => {
     if (node.type === 'fold' || node.type === 'showdown') return;
@@ -96,7 +97,7 @@ function walkEngine({ spec, replay }, visit, { prune = () => false } = {}) {
  * over all, the reach-weighted mixture. Also counts the cases the design names, so that a test can see they were met.
  */
 function oracle({ spec, replay }, policyId, side) {
-  const prepared = prepareSpot(spec);
+  const prepared = prepareSpot(normalizeSpec(spec));
   const { c1, c2 } = prepared.hands[side];
   const n = c1.length;
   const plan = seedPlan(spec.street);
@@ -247,6 +248,14 @@ test('the engine replays a preset to its spot: the pot, both stacks, and the pla
   const played = threeBet.state.hand.actions.filter((action) => action.action !== 'fold');
   assert.deepEqual(played.map(({ playerId, street, action, amount }) => [threeBet.pids.indexOf(playerId), street, action, amount]),
     [[0, 'preflop', 'raise', 25000], [1, 'preflop', 'raise', 85000], [0, 'preflop', 'call', 60000], [0, 'flop', 'check', 0], [1, 'flop', 'raise', 138750], [0, 'flop', 'call', 138750]]);
+  // Out of position as well: the button opens, the big blind 3-bets to 8.5 bb and, after the call, bets a third of the
+  // flop's 17.5 bb first; the bot's first decision id is d-1-turn-9.
+  const oop = preset({ potType: '3bp', street: 'turn', flopLine: 'bet33-call' });
+  const oopRoot = replaySpot(oop.spec, oop.replay);
+  assert.deepEqual(oopRoot.state.hand.actions.filter((action) => action.action !== 'fold').map(({ playerId, street, action, amount }) => [oopRoot.pids.indexOf(playerId), street, action, amount]),
+    [[1, 'preflop', 'raise', 25000], [0, 'preflop', 'raise', 85000], [1, 'preflop', 'call', 60000], [0, 'flop', 'raise', 57750], [1, 'flop', 'call', 57750]]);
+  assert.equal(snapshotDecision(oopRoot.state, oopRoot.pids[0], null, { blinds: blindsForLevel(oopRoot.state.level, oopRoot.state.config.blinds0), legal: legalFor(oopRoot.state) }).decisionId,
+    'd-1-turn-9');
   // The hole cards asked for are the ones each player holds, in the order given.
   const dealt = replaySpot(TURN_SPOT.spec, TURN_SPOT.replay, { holes: [['Qh', 'Jh'], ['3c', '2d']] });
   assert.deepEqual(dealt.pids.map((pid) => dealt.state.hand.holes[pid]), [['Qh', 'Jh'], ['3c', '2d']]);
@@ -589,6 +598,9 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
   assert.deepEqual(await finished, { finished: true });
   assert.equal(fine.conversion.result().sizes.mapped, 3);
   await fine.conversion.close();
+  // What a worker says after close(), an error included, changes nothing: the finished result stands.
+  fine.threads[1].emit('error', new Error('an error after close()'));
+  assert.equal(fine.conversion.result().sizes.mapped, 3);
 
   // A run the conversion is closed in fails at once; parts already on their way are not counted and give no worker more,
   // and a later run is refused. (The run's outcome is taken before close(), which rejects it.)

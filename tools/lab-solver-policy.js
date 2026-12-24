@@ -340,7 +340,7 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
         });
       });
       thread.on('message', (message) => {
-        // After a failure or close() nothing a worker says counts, and no worker is given more.
+        // After a failure or close() nothing a worker says counts (its errors neither), and no worker is given more.
         if (failed || closed) { worker.busy = false; return; }
         if (message.type === 'failed') { worker.busy = false; fail(coded(message.code ?? 'SOLVER_INTERNAL', message.message)); return; }
         worker.budget -= message.used;
@@ -352,7 +352,7 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
         } else worker.busy = false;
         settle();
       });
-      thread.on('error', (error) => { worker.busy = false; fail(error); });
+      thread.on('error', (error) => { worker.busy = false; if (!closed) fail(error); });
       pool.push(worker);
     }
   } catch (error) {

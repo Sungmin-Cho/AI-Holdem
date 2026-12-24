@@ -14,7 +14,7 @@ import {
   FITTED_TREE, MATCH_KINDS, bestAnswer, dealKey, dealKeys, drawStream, fitAction, fittedSpec, matchRow, pick, runMatch,
 } from '../tools/lab-solver-match.js';
 import { createSolver } from '../training/solver/cfr.js';
-import { EXPLOIT_POLICY_IDS } from '../training/solver/exploit.js';
+import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS } from '../training/solver/exploit.js';
 import { locksOf } from '../tools/lab-solver-policy.js';
 import { presetSpot } from '../training/solver/presets.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
@@ -249,6 +249,28 @@ test('the rounding match differs from the tree\'s only where the policy rounded,
   assert.deepEqual([...new Set(kept.values)], [0]);
 });
 
+test('the rounding match keeps a raise exactly half a small blind from the tree\'s', () => {
+  // The small blind opens and bets three quarters of the flop. On the river the fitted tree bets 0.66 of 12.5 bb (82,500
+  // chips), and the policy's bet is 85,000: half a small blind away. The hero only checks and calls, so that the hand
+  // stays on the tree.
+  const made = presetSpot({ seated: 6, potType: 'srp', opener: 'SB', defender: 'BB', street: 'river', flopLine: 'bet75-call', turnLine: 'xx', board: RIVER, tree: 'standard' }, chartOf);
+  const spec = fittedSpec(normalizeSpec({ ...made.spec, ranges: [{ AA: 1, KQs: 1, QJs: 1, '77': 1 }, { KJs: 1, '99': 1, A9s: 1, T8s: 1 }] }));
+  const prepared = prepareSpot(spec);
+  assert.deepEqual(prepared.tree.decisions[0].actions.map(({ kind, to }) => [kind, to === null ? null : Math.round(to * CHIPS_PER_BB)]), [['check', null], ['bet', 82_500]]);
+  const n = prepared.hands[1].c1.length;
+  const strategy = new Map(prepared.tree.decisions.filter((node) => node.player !== 0).map((node) => {
+    const a = node.actions.findIndex((action) => action.kind === 'call' || action.kind === 'check');
+    const row = new Float64Array(node.actions.length * n);
+    for (let i = 0; i < n; i += 1) row[a * n + i] = 1;
+    return [node.id, row];
+  }));
+  const paired = runMatch({ spec, replay: replayOf(made.context), policyId: 'tag-v3', side: 0, prepared, strategy, kind: 'paired', seed: 'half', hands: 32 });
+  assert.ok(paired.counts.moved > 0, JSON.stringify(paired.counts));
+  // Each hand the bot bets is called for 2,500 chips more or less: a quarter of a big blind won or lost.
+  assert.deepEqual([...new Set(paired.values)].sort((x, y) => x - y), [-0.25, 0, 0.25]);
+  assert.equal(paired.values.filter((value) => value !== 0).length, paired.counts.moved);
+});
+
 /**
  * A pure strategy of the hero's (one action per node and hand, as a best answer is), not an answer to anything: at
  * its k-th node, hand i takes action (7k + 3i + salt) mod the node's actions, or with `last` the node's last action.
@@ -409,6 +431,8 @@ test('a row says whether the check interval holds the value, whether the real ga
   assert.equal(row(1, { real: match('real', 1.5, 0.3), paired: match('paired', 0, 0.01) }).explained, true);
   assert.equal(row(1, { real: match('real', 1.5, 0.01), paired: match('paired', 0, 0.3) }).explained, true);
   assert.equal(row(1, { real: match('real', 1.5, 0.01), paired: match('paired', 0, 0.01) }).explained, false);
+  // And so does the seeds' error: the same 0.5 is within it when the computed value's error is 0.3.
+  assert.equal(matchRow({ value: 1, seValue: 0.3, check: match('check', 1, 0.125), real: match('real', 1.5, 0.01), paired: match('paired', 0, 0.01) }).explained, true);
 });
 
 test('a spot as presetSpot gives it plays as its normal form, and each match\'s interval is its hands\' own', async () => {
