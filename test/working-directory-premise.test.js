@@ -78,3 +78,47 @@ test('#402: the one source that changes the working directory takes no engine lo
   for (const name of ['withMutation', 'withNamedLock', 'acquireOwnedLock', 'releaseOwnedLock']) assert.ok(locks.includes(name), name);
   assert.deepEqual(locks.filter((name) => new RegExp(`\\b${name}\\b`).test(source)), [], `${EXCEPTION} names an engine lock function`);
 });
+
+// #416: the command that runs on every Node. It is a CommonJS file because only a CommonJS module is told by node
+// whether it is the module node started (`require.main`, the module's parent, the thread); a path or argv comparison in
+// an ES module can be forged by a preload, a wrapper or a worker (the review rounds of #416 and #402 d4-d8).
+const ENTRY = 'tools/study-recovery-run.cjs';
+const GUARD = 'if (require.main === module && module.parent === null && isMainThread) {';
+const code = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8').split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
+
+test('#416: the command entry has no export, no static import, one worker_threads require and one import() inside its guard', () => {
+  const source = code(ENTRY);
+  assert.deepEqual(source.split('\n').filter((line) => /^\s*import\b/.test(line)), [], 'a static import');
+  assert.ok(!/\bexport\b|\bmodule\.exports\b|\bexports\s*[.[=]/.test(source), 'the entry exports something');
+  assert.deepEqual([...source.matchAll(/\brequire\s*\(\s*(['"])([^'"]+)\1\s*\)/g)].map((match) => match[2]), ['node:worker_threads'], 'the entry requires something');
+  assert.ok(!/\bcreateRequire\b|\brequire\s*\(\s*[^'"\s]/.test(source), 'the entry loads a module another way');
+  const imports = [...source.matchAll(/\bimport\s*\(/g)];
+  assert.equal(imports.length, 1, 'one dynamic import');
+  assert.match(source, /\bimport\(\s*'\.\/study-recovery-plan\.js'\s*\)/, 'it loads the plan module and nothing else');
+  assert.equal(source.split(GUARD).length, 2, 'the guard is there once, as the plan: require.main, the parent, the thread');
+  // The import is in the guard's block (after it), never above it: a loader that is not the command loads nothing.
+  assert.ok(imports[0].index > source.indexOf(GUARD), 'the plan module is loaded before the decision');
+  assert.ok(source.indexOf(GUARD) > source.indexOf("require('node:worker_threads')"), 'isMainThread is read before the decision');
+  assert.ok(source.trimEnd().endsWith('}'), 'nothing runs after the guard\'s block');
+  // No file system access of its own, no engine lock.
+  assert.ok(!/\bfs\b|\bprocess\.chdir\b|\bchild_process\b/.test(source), 'the entry reaches the file system itself');
+  const state = fs.readFileSync(path.join(ROOT, 'engine', 'state.js'), 'utf8');
+  const names = [...state.matchAll(/^export (?:async )?(?:function\*?|const|let|class) (\w+)/gm)].map((match) => match[1])
+    .filter((name) => /mutation|mutex|acquire|release|ensure|lock/i.test(name));
+  assert.deepEqual(names.filter((name) => new RegExp(`\\b${name}\\b`).test(source)), [], 'the entry names an engine lock function');
+});
+
+test('#416: the runbook\'s plan and removal steps run the command that works on every Node', () => {
+  const runbook = fs.readFileSync(path.join(ROOT, 'docs', 'operations.ko.md'), 'utf8');
+  // Both shells' examples of step 3 (plan) and step 4 (removal); the old path only as the one that needs Node 22.18+.
+  for (const example of [
+    'node tools/study-recovery-run.cjs "$STORE"', 'node tools/study-recovery-run.cjs $store',
+    'node tools/study-recovery-run.cjs --remove <계획 id> "$STORE"', 'node tools/study-recovery-run.cjs --remove <계획 id> $store',
+  ]) assert.ok(runbook.includes(example), `the runbook lacks ${example}`);
+  assert.ok(!/node tools\/study-recovery-plan\.js/.test(runbook), 'a runbook step still runs the command that needs Node 22.18+');
+  // Beside the refusal a Node 20 operator sees, the way out.
+  const refusal = runbook.split('\n').find((line) => line.includes('refused runtime (needs Node 22.18+ or 24.2+)'));
+  assert.ok(refusal && refusal.includes('tools/study-recovery-run.cjs'), 'the runbook names the command next to the runtime refusal');
+  // The tool's own file names the command a refused operator needs, in the guidance the project loads.
+  assert.ok(fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8').includes('tools/study-recovery-run.cjs'), 'AGENTS.md names the command');
+});
