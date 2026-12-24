@@ -100,6 +100,23 @@ test('#416: the command entry has no export, no static import, one worker_thread
   assert.ok(imports[0].index > source.indexOf(GUARD), 'the plan module is loaded before the decision');
   assert.ok(source.indexOf(GUARD) > source.indexOf("require('node:worker_threads')"), 'isMainThread is read before the decision');
   assert.ok(source.trimEnd().endsWith('}'), 'nothing runs after the guard\'s block');
+  // The whole of what it runs, exactly (comments aside): a body that loads or runs the plan module outside the guard, or
+  // that sets a flag in the guard and acts on it elsewhere, is a different entry and goes through the design again.
+  assert.equal(source.trim(), [
+    "'use strict';",
+    "const { isMainThread } = require('node:worker_threads');",
+    '',
+    GUARD,
+    "  import('./study-recovery-plan.js').then(({ studyRecoveryCommand }) => {",
+    '    const { code, lines } = studyRecoveryCommand(process.argv.slice(2));',
+    "    console.log(lines.join('\\n'));",
+    '    process.exitCode = code;',
+    '  }, () => {',
+    "    console.log(['refused runtime (cannot load the plan module)', 'plan withheld'].join('\\n'));",
+    '    process.exitCode = 1;',
+    '  });',
+    '}',
+  ].join('\n'), 'the entry is not the one the design reviewed');
   // No file system access of its own, no engine lock.
   assert.ok(!/\bfs\b|\bprocess\.chdir\b|\bchild_process\b/.test(source), 'the entry reaches the file system itself');
   const state = fs.readFileSync(path.join(ROOT, 'engine', 'state.js'), 'utf8');

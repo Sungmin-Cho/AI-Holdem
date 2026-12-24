@@ -8,6 +8,10 @@
 // main thread (a worker started on this file is its own main module). It looks at no path, no argv and no file: a
 // program that loads this file starts nothing and reads nothing. The plan and the removal are the plan module's, as
 // they are; this file only hands them the arguments and prints the answer.
+// The trust boundary is a program that loads this file by any of the ways node itself records (require, import(), a
+// preload, -e, stdin, a worker). A program that rewrites node's own records first (process.mainModule, the receiver of
+// module.require, a property of worker_threads) is outside it, public API or not: such a program can import the plan
+// module and call its functions without this file.
 const { isMainThread } = require('node:worker_threads');
 
 if (require.main === module && module.parent === null && isMainThread) {

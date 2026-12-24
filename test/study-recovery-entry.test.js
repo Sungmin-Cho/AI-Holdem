@@ -74,7 +74,8 @@ test('#416: the entry that cannot load the plan module refuses and reads nothing
 });
 
 // What a program that loads the entry is watched by: a preload that records every file system call whose path is in
-// the store (and the working directory changes), and writes the record when the process ends.
+// the store (and the working directory changes), and writes the record when its thread ends. Each thread writes its own
+// record (the file name carries the thread id), so a worker's reads are not overwritten by the main thread's exit.
 function observer(dir) {
   const file = path.join(dir, 'observer.cjs');
   fs.writeFileSync(file, `
@@ -90,7 +91,8 @@ for (const method of ['lstatSync', 'statSync', 'readdirSync', 'openSync', 'readF
 }
 const chdir = process.chdir;
 process.chdir = function watched(...args) { touched.push(['chdir', String(args[0])]); return chdir.apply(this, args); };
-process.on('exit', () => { fs.writeFileSync(process.env.OBSERVE_OUT, JSON.stringify(touched)); });
+const { threadId } = require('node:worker_threads');
+process.on('exit', () => { fs.writeFileSync(process.env.OBSERVE_OUT + '.' + threadId, JSON.stringify(touched)); });
 `);
   return file;
 }
@@ -148,12 +150,21 @@ test('#416: a program that loads the entry starts no plan and no removal, and re
     return /^plan ([0-9a-f]{16})$/m.exec(planned.stdout)?.[1];
   })();
   assert.ok(id, 'a plan id to try the removal with');
-  const observe = (extra, args, env) => {
-    const out = path.join(dir, `observed-${Math.random().toString(16).slice(2)}.json`);
-    const result = node(['--require', watch, ...extra.flags, ...(extra.file ? [extra.file] : []), ...args], {
-      cwd: dir, input: extra.input, env: { ...process.env, OBSERVE_STORE: extra.store, OBSERVE_OUT: out, ...(extra.env ?? {}) },
+  const posix = (file) => file.replace(/\\/g, '/');
+  const observe = (extra, args) => {
+    const name = `observed-${Math.random().toString(16).slice(2)}`;
+    const out = path.join(dir, `${name}.json`);
+    // Where the program loads from NODE_OPTIONS (it runs before any command-line preload), the watch is the first of
+    // them; elsewhere it is the command line's first preload.
+    const env = { ...process.env, OBSERVE_STORE: extra.store, OBSERVE_OUT: out, ...(extra.env ?? {}) };
+    if (extra.env?.NODE_OPTIONS) env.NODE_OPTIONS = `--require ${posix(watch)} ${extra.env.NODE_OPTIONS}`;
+    const result = node([...(extra.env?.NODE_OPTIONS ? [] : ['--require', watch]), ...extra.flags, ...(extra.file ? [extra.file] : []), ...args], {
+      cwd: dir, input: extra.input, env,
     });
-    return { result, touched: fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, 'utf8')) : null };
+    // One record per thread: none at all (a thread that was not watched) is not "nothing touched".
+    const records = fs.readdirSync(dir).filter((file) => file.startsWith(`${name}.json.`));
+    const touched = records.flatMap((file) => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')));
+    return { result, touched, threads: records.length };
   };
 
   // The control: the real command under the same watch reads the store (so the watch sees what a plan does).
@@ -161,6 +172,16 @@ test('#416: a program that loads the entry starts no plan and no removal, and re
   assert.equal(control.result.status, 0, control.result.stderr + control.result.stdout);
   assert.match(control.result.stdout, /plan ready/);
   assert.ok(control.touched.some(([method, file]) => method === 'lstatSync' && file === s.descriptor), 'the watch sees a plan\'s reads');
+  // The controls for the two places the first watch missed: a read from a worker, and one from a NODE_OPTIONS preload.
+  const reader = path.join(dir, 'reader.cjs');
+  fs.writeFileSync(reader, "require('node:fs').lstatSync(process.env.OBSERVE_STORE);\n");
+  const readsStore = (seen) => seen.touched.some(([method, file]) => method === 'lstatSync' && file === s.root);
+  const workerRead = observe({ flags: ['-e', `new (require('node:worker_threads').Worker)(${JSON.stringify(`require(${JSON.stringify(reader)})`)}, { eval: true })`], store: s.root }, []);
+  assert.equal(workerRead.result.status, 0, workerRead.result.stderr);
+  assert.ok(workerRead.threads >= 2 && readsStore(workerRead), 'the watch sees a worker\'s reads');
+  const optionsRead = observe({ flags: [], file: path.join(dir, 'reader.cjs'), store: s.root, env: { NODE_OPTIONS: `--require ${posix(reader)}` } }, []);
+  assert.equal(optionsRead.result.status, 0, optionsRead.result.stderr);
+  assert.ok(readsStore(optionsRead), 'the watch sees a NODE_OPTIONS preload\'s reads');
 
   for (const program of programs(dir)) {
     for (const [label, store, args] of [
@@ -172,6 +193,7 @@ test('#416: a program that loads the entry starts no plan and no removal, and re
       const where = `${program.name}: ${label}`;
       assert.equal(seen.result.status, 0, `${where}: ${seen.result.stderr}`);
       assert.equal(seen.result.stdout, '', `${where}: the entry says nothing when it was not started as the command`);
+      assert.ok(seen.threads >= 1, `${where}: the watch ran`);
       assert.deepEqual(seen.touched, [], `${where}: the store is not read, planned or removed`);
       assert.ok(intact(s), `${where}: nothing removed`);
     }
