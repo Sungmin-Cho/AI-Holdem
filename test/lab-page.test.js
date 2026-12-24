@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, botLabel, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -1739,6 +1739,12 @@ test('#487 a solve against a bot: picked on the form, named by every request to 
   assert.ok(page.$('f-bot-field'), 'the form has a field for the bot');
   assert.ok(page.shown('f-bot-field'));
   assert.equal(page.shown('f-bot-side-wrap'), false);
+  // The bots offered are the service's, each by its catalog name, after the choice of none (the small DOM's select takes
+  // any value, so the options are read here).
+  const policies = page.controller.state.presets.exploit.policies;
+  assert.ok(policies.includes('calling-station-v3') && policies.length > 1);
+  assert.deepEqual(page.$('f-bot').children.map((one) => [one.value, one.textContent]),
+    [['', '없음(균형 풀이)'], ...policies.map((id) => [id, botLabel(id)])]);
   page.$('f-street').value = 'flop';
   page.$('f-street').dispatch('change');
   assert.equal(page.shown('f-bot-field'), false);
@@ -1795,4 +1801,22 @@ test('#487 a solve against a bot: picked on the form, named by every request to 
   await until(() => page.view().includes('고른 행동'), 'its feedback');
   assert.deepEqual([page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, true]);
   assert.match(page.view(), /이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개 · 고정한 상대로 답한 1개는 이 평균과 따로입니다/);
+});
+
+test('#487 a service that offers no bots: the field for one is not on the form on any street, and a solve names none', async (t) => {
+  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', answer: (body) => { const { exploit: _none, ...older } = body; return older; } }] });
+  assert.equal(Object.hasOwn(page.controller.state.presets, 'exploit'), false);
+  for (const street of ['turn', 'river']) {
+    page.$('f-street').value = street;
+    page.$('f-street').dispatch('change');
+    assert.equal(page.shown('f-bot-field'), false, street);
+  }
+  assert.deepEqual(page.$('f-bot').children.map((one) => one.value), ['']);
+  const solves = [];
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname === '/api/lab/solve' && init.method === 'POST') solves.push(JSON.parse(init.body)); return false; } });
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.controller.state.solve?.state === 'done', 'the solve is done');
+  await bounded(page.settled(), 'the queue is through');
+  assert.ok(solves.length > 0);
+  for (const body of solves) assert.equal(Object.hasOwn(body, 'exploit'), false);
 });
